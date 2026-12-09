@@ -9,6 +9,7 @@
 //! entry point admits through `resolve_turn_model_and_attachments`, so the
 //! admission decision cannot drift from execution.
 
+use swage_protocol::plugin::ReplyControlRequest;
 use swage_storage::MessageOrigin;
 
 use super::{
@@ -27,9 +28,19 @@ use super::{
 pub struct TurnInput {
     /// Correlates this send with its client's optimistic row.
     pub client_id: Option<Uuid>,
+    /// The instructions the session's agent works under for this turn, in
+    /// place of the ones its definition holds; the rest of the definition
+    /// — its tools, its model — stands. Set only by a plugin's turn that
+    /// names its own (`swage.runTurn`).
+    pub instructions: Option<String>,
     pub text: String,
     pub attachments: Vec<MessageAttachment>,
     pub origin: MessageOrigin,
+    /// What a plugin's reply control asked of the reply it started, for
+    /// that plugin's hooks, slots and steps in this turn.
+    pub(crate) reply_request: Option<Box<ReplyControlRequest>>,
+    /// Selected by the host caller for this reply alone.
+    pub(crate) step_failure_plan: Option<crate::turn_graph::steps::StepFailurePlan>,
 }
 
 impl Default for TurnInput {
@@ -42,23 +53,43 @@ impl TurnInput {
     pub fn text(text: impl Into<String>) -> Self {
         Self {
             client_id: None,
+            instructions: None,
             text: text.into(),
             attachments: Vec::new(),
             origin: MessageOrigin::User,
+            reply_request: None,
+            step_failure_plan: None,
         }
     }
 
     pub fn with_attachments(text: impl Into<String>, attachments: Vec<MessageAttachment>) -> Self {
         Self {
             client_id: None,
+            instructions: None,
             text: text.into(),
             attachments,
             origin: MessageOrigin::User,
+            reply_request: None,
+            step_failure_plan: None,
         }
     }
 
     pub fn with_client_id(mut self, client_id: Option<Uuid>) -> Self {
         self.client_id = client_id;
+        self
+    }
+
+    /// Run this turn under `instructions` in place of the agent
+    /// definition's own.
+    pub fn with_instructions(mut self, instructions: Option<String>) -> Self {
+        self.instructions = instructions;
+        self
+    }
+
+    /// Hand a plugin's reply-control request to the plugin's own hooks,
+    /// slots and steps in the turn.
+    pub(crate) fn with_reply_request(mut self, request: ReplyControlRequest) -> Self {
+        self.reply_request = Some(Box::new(request));
         self
     }
 
@@ -163,7 +194,7 @@ pub(crate) fn check_attachment_support(
     }
     for MessageAttachment::ImageUrl { url } in attachments {
         let reason = if !capabilities.vision() {
-            Some("the selected provider does not accept image attachments")
+            Some("the selected model does not read images")
         } else if !capabilities.accepts_image_reference(url) {
             Some(
                 "the selected provider cannot resolve this image reference: attach the image inline as a base64 data URL",
@@ -209,13 +240,14 @@ pub(crate) async fn resolve_turn_admission_config(
     state: &AppState,
     scope: &swage_core::ScopeLocation,
     session: &swage_storage::Session,
+    instructions: Option<&str>,
 ) -> Result<(swage_config::ResolvedConfig, bool), GatewayError> {
     let topic_id = session.topic_id;
     let session_id = session.id;
     // The session's topic and agent layers overlaid on the running
     // configuration, with its durable agent definition on top. A present but
     // invalid scope file fails admission before any user message is written.
-    let config = load_agent_config(state, scope, &session.agent_id, topic_id).await?;
+    let config = load_agent_config(state, scope, &session.agent_id, topic_id, instructions).await?;
 
     // A worker session carries the full lineage of dispatching contexts in
     // its session record: the worker's grants are the intersection of its own
@@ -316,8 +348,7 @@ pub(crate) async fn admit_attachments(
     session_id: Uuid,
     attachments: &[MessageAttachment],
 ) -> Result<(), GatewayError> {
-    let workflow_capabilities =
-        crate::capabilities::WorkflowCapabilities::for_protocol(config.default_provider_protocol());
+    let workflow_capabilities = crate::capabilities::WorkflowCapabilities::for_config(config);
     if let Err(refusal) = check_attachment_support(
         &workflow_capabilities,
         &config.runtime.attachments,
@@ -433,7 +464,7 @@ mod tests {
         assert!(refusal.reason.contains("cannot resolve"));
         let refusal =
             check_attachment_support(&WorkflowCapabilities::default(), &policy, &http).unwrap_err();
-        assert!(refusal.reason.contains("does not accept image"));
+        assert!(refusal.reason.contains("does not read images"));
     }
 }
 

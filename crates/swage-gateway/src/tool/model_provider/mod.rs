@@ -25,7 +25,7 @@ use crate::config_change::ConfigChangeCaller;
 use crate::error::ApiError;
 use crate::settings::{
     ModelSettings, ProviderOverview, SettingsEdit, SettingsEntity, SettingsResponse,
-    change_settings, load_settings, provider_default_reasoning_replay, provider_overview,
+    change_settings, configured_provider_protocol, load_settings, provider_overview,
 };
 use crate::tool::Given;
 
@@ -45,6 +45,12 @@ enum Request {
         #[serde(default)]
         reasoning_replay: Given<ReasoningReplay>,
         #[serde(default)]
+        accepts_supplied_reasoning: Given<bool>,
+        #[serde(default)]
+        drops_earlier_reasoning: Given<bool>,
+        #[serde(default)]
+        reads_images: Given<bool>,
+        #[serde(default)]
         make_default: bool,
     },
 }
@@ -62,6 +68,8 @@ struct ModelListing<'a> {
     settings: &'a ModelSettings,
     #[serde(flatten)]
     reasoning_replay: ReasoningReplayInForce,
+    #[serde(flatten)]
+    reasoning_answers: ReasoningAnswersInForce,
 }
 
 /// How far a model's earlier reasoning is sent back as Settings stand, and
@@ -83,20 +91,84 @@ impl ReasoningReplayInForce {
     /// A model whose provider is not configured is sent none, as a turn on
     /// it would be.
     fn of(settings: &SettingsResponse, model: &ModelSettings) -> Result<Self, ApiError> {
-        Ok(match model.capabilities.reasoning_replay {
+        let protocol = settings
+            .providers
+            .get(&model.provider_id)
+            .map(|provider| configured_provider_protocol(&provider.protocol))
+            .transpose()?;
+        let model_override = protocol
+            .as_ref()
+            .filter(|protocol| protocol.supports_reasoning_replay())
+            .and(model.capabilities.reasoning_replay);
+        Ok(match model_override {
             Some(reasoning_replay) => Self {
                 reasoning_replay,
                 reasoning_replay_source: ReasoningReplaySource::Model,
             },
             None => Self {
-                reasoning_replay: settings
-                    .providers
-                    .get(&model.provider_id)
-                    .map(provider_default_reasoning_replay)
-                    .transpose()?
+                reasoning_replay: protocol
+                    .as_ref()
+                    .map(swage_config::Protocol::default_reasoning_replay)
                     .unwrap_or(ReasoningReplay::Off),
                 reasoning_replay_source: ReasoningReplaySource::ProviderDefault,
             },
+        })
+    }
+}
+
+/// A model's answers as Settings stand — its two supplied-reasoning answers
+/// and whether it reads images — each with whether the model's own setting
+/// decides it or its protocol's default.
+#[derive(Serialize)]
+struct ReasoningAnswersInForce {
+    accepts_supplied_reasoning: bool,
+    accepts_supplied_reasoning_source: AnswerSource,
+    drops_earlier_reasoning: bool,
+    drops_earlier_reasoning_source: AnswerSource,
+    reads_images: bool,
+    reads_images_source: AnswerSource,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AnswerSource {
+    Model,
+    ProtocolDefault,
+}
+
+impl ReasoningAnswersInForce {
+    /// The answers a turn on `model` reads, from the same resolution.
+    fn of(settings: &SettingsResponse, model: &ModelSettings) -> Result<Self, ApiError> {
+        let provider = settings.providers.get(&model.provider_id).ok_or_else(|| {
+            ApiError::internal(format!(
+                "model's provider '{}' is not configured",
+                model.provider_id
+            ))
+        })?;
+        let protocol = configured_provider_protocol(&provider.protocol)?;
+        let model = swage_config::ModelEndpointConfig::from(model);
+        let source = |settled: swage_config::SettledAnswer| match settled.source {
+            swage_config::AnswerSource::Model => AnswerSource::Model,
+            swage_config::AnswerSource::Default => AnswerSource::ProtocolDefault,
+        };
+        let accepts = model.accepts_supplied_reasoning(&protocol);
+        let drops = model.drops_earlier_reasoning(&protocol);
+        // Over an adapter that cannot carry images the protocol decides: a
+        // model reads none, whatever its own setting says
+        // (`ModelEndpointConfig::reads_images`).
+        let reads_images_source =
+            if protocol.carries_images() && model.capabilities.reads_images.is_some() {
+                AnswerSource::Model
+            } else {
+                AnswerSource::ProtocolDefault
+            };
+        Ok(Self {
+            accepts_supplied_reasoning: accepts.answer,
+            accepts_supplied_reasoning_source: source(accepts),
+            drops_earlier_reasoning: drops.answer,
+            drops_earlier_reasoning_source: source(drops),
+            reads_images: model.reads_images(&protocol).answer,
+            reads_images_source,
         })
     }
 }
@@ -160,6 +232,9 @@ impl super::Tool for ModelProviderTool {
                                         reasoning_replay: ReasoningReplayInForce::of(
                                             &settings, model,
                                         )?,
+                                        reasoning_answers: ReasoningAnswersInForce::of(
+                                            &settings, model,
+                                        )?,
                                     },
                                 ))
                             })
@@ -184,11 +259,17 @@ impl super::Tool for ModelProviderTool {
                 model,
                 default_effort,
                 reasoning_replay,
+                accepts_supplied_reasoning,
+                drops_earlier_reasoning,
+                reads_images,
                 make_default,
             } => {
                 if !make_default
                     && default_effort == Given::Absent
                     && reasoning_replay == Given::Absent
+                    && accepts_supplied_reasoning == Given::Absent
+                    && drops_earlier_reasoning == Given::Absent
+                    && reads_images == Given::Absent
                 {
                     return Err(super::invalid_configuration_call(
                         NAME,
@@ -201,9 +282,23 @@ impl super::Tool for ModelProviderTool {
                     caller,
                     SettingsEntity::ModelProvider(&provider),
                     |document| {
-                        if !document.providers.contains_key(&provider) {
-                            return Err(ApiError::validation(format!(
+                        let endpoint = document.providers.get(&provider).ok_or_else(|| {
+                            ApiError::validation(format!(
                                 "no provider '{provider}'; list returns the configured provider ids"
+                            ))
+                        })?;
+                        if reasoning_replay != Given::Absent
+                            && !configured_provider_protocol(&endpoint.protocol)?.supports_reasoning_replay()
+                        {
+                            return Err(ApiError::validation(format!(
+                                "Provider '{provider}' does not support Earlier reasoning."
+                            )));
+                        }
+                        if reads_images == Given::Value(true)
+                            && !configured_provider_protocol(&endpoint.protocol)?.carries_images()
+                        {
+                            return Err(ApiError::validation(format!(
+                                "Provider '{provider}' cannot carry images, so model '{model}' cannot be set to read them."
                             )));
                         }
                         let mut summary = Vec::new();
@@ -235,6 +330,36 @@ impl super::Tool for ModelProviderTool {
                             });
                             actions.push("set_model_reasoning_replay");
                         }
+                        if accepts_supplied_reasoning != Given::Absent {
+                            let answer = accepts_supplied_reasoning.into_option();
+                            entry.capabilities.accepts_supplied_reasoning = answer;
+                            summary.push(match answer {
+                                Some(true) => format!("Supplied reasoning of model {model} set to accepted"),
+                                Some(false) => format!("Supplied reasoning of model {model} set to not accepted"),
+                                None => format!("Supplied reasoning of model {model} returned to the protocol default"),
+                            });
+                            actions.push("set_model_accepts_supplied_reasoning");
+                        }
+                        if drops_earlier_reasoning != Given::Absent {
+                            let answer = drops_earlier_reasoning.into_option();
+                            entry.capabilities.drops_earlier_reasoning = answer;
+                            summary.push(match answer {
+                                Some(true) => format!("Reasoning before the last message of model {model} set to dropped"),
+                                Some(false) => format!("Reasoning before the last message of model {model} set to kept"),
+                                None => format!("Reasoning before the last message of model {model} returned to the protocol default"),
+                            });
+                            actions.push("set_model_drops_earlier_reasoning");
+                        }
+                        if reads_images != Given::Absent {
+                            let answer = reads_images.into_option();
+                            entry.capabilities.reads_images = answer;
+                            summary.push(match answer {
+                                Some(true) => format!("Reads images of model {model} set to yes"),
+                                Some(false) => format!("Reads images of model {model} set to no"),
+                                None => format!("Reads images of model {model} returned to the protocol default"),
+                            });
+                            actions.push("set_model_reads_images");
+                        }
                         if make_default {
                             document.default_model.clone_from(&model);
                             document.default_provider.clone_from(&provider);
@@ -258,12 +383,20 @@ impl super::Tool for ModelProviderTool {
                 })?;
                 let reasoning_replay = ReasoningReplayInForce::of(&settings, entry)
                     .map_err(|error| super::configuration_call_error(NAME, error))?;
+                let answers = ReasoningAnswersInForce::of(&settings, entry)
+                    .map_err(|error| super::configuration_call_error(NAME, error))?;
                 Ok(json!({
                     "provider": provider,
                     "model": model,
                     "default_effort": entry.default_effort,
                     "reasoning_replay": reasoning_replay.reasoning_replay,
                     "reasoning_replay_source": reasoning_replay.reasoning_replay_source,
+                    "accepts_supplied_reasoning": answers.accepts_supplied_reasoning,
+                    "accepts_supplied_reasoning_source": answers.accepts_supplied_reasoning_source,
+                    "drops_earlier_reasoning": answers.drops_earlier_reasoning,
+                    "drops_earlier_reasoning_source": answers.drops_earlier_reasoning_source,
+                    "reads_images": answers.reads_images,
+                    "reads_images_source": answers.reads_images_source,
                     "default_model": settings.default_model,
                 }))
             }
@@ -312,8 +445,9 @@ mod tests {
             },
             "default_model": "local:fast",
             "models": {
-                "local:fast": {"provider_id": "local", "model_id": "fast-wire", "aliases": []},
-                "other:fast": {"provider_id": "other", "model_id": "other-wire", "aliases": []}
+                "local:fast": {"provider_id": "local", "model_id": "fast-wire", "aliases": [], "capabilities": {"effort": {"control": "levels", "levels": ["low", "medium", "high"], "can_disable": false}}},
+                "local:plain": {"provider_id": "local", "model_id": "plain-wire", "aliases": []},
+                "other:fast": {"provider_id": "other", "model_id": "other-wire", "aliases": [], "capabilities": {"effort": {"control": "levels", "levels": ["low", "medium", "high"], "can_disable": false}}}
             },
             "generation_presets": {},
         }))
@@ -392,6 +526,30 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_default_effort_no_request_would_carry_is_refused() {
+        let (context, state, _session_id, _home) = configured_session().await;
+        let error = ModelProviderTool
+            .execute(
+                json!({
+                    "action": "update", "provider": "local", "model": "local:plain", "default_effort": "high"
+                }),
+                &context,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("model 'local:plain'") && error.contains("remove the setting"),
+            "{error}"
+        );
+        assert_eq!(
+            state.active_config().models.entries["local:plain"].default_effort,
+            None
+        );
+        assert!(provider_changes(&state).await.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn provider_list_and_defaults_use_the_live_settings_catalogue() {
         let (context, state, session_id, _home) = configured_session().await;
 
@@ -413,7 +571,7 @@ mod tests {
         assert_eq!(before["providers"]["other"]["has_credential"], true);
         assert_eq!(
             before["providers"]["other"]["base_url"],
-            "https://127.0.0.1:65534/v1"
+            "https://127.0.0.1:65534"
         );
         assert!(!before.to_string().contains("SWAGE_TEST_OTHER_KEY"));
 
@@ -433,10 +591,21 @@ mod tests {
             "low"
         );
 
+        // The provider that gained the default and the one that lost it.
         let changes = provider_changes(&state).await;
-        assert_eq!(changes.len(), 1);
-        let provider_change = &changes[0];
+        assert_eq!(changes.len(), 2);
+        let provider_change = changes
+            .iter()
+            .find(|change| change.entity_id == "other")
+            .unwrap();
         assert_eq!(provider_change.session_id, Some(session_id));
+        let lost = changes
+            .iter()
+            .find(|change| change.entity_id == "local")
+            .unwrap();
+        assert_eq!(lost.session_id, Some(session_id));
+        assert_eq!(lost.metadata["prior_state"]["default_model"], "local:fast");
+        assert_eq!(lost.metadata["new_state"]["default_model"], "other:fast");
         assert_eq!(state.active_config().providers.default, "other");
         let record = provider_change.metadata.to_string();
         for credential in ["fixture-password", "fixture-token"] {
@@ -450,6 +619,65 @@ mod tests {
             model_change.metadata["prior_state"]["default_model"],
             "local:fast"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn earlier_reasoning_updates_are_refused_for_plugin_and_codex_providers() {
+        let (context, state, _session_id, _home) = configured_session().await;
+        for protocol in [
+            swage_config::Protocol::Plugin,
+            swage_config::Protocol::Codex,
+        ] {
+            // Seed the serving configuration directly because the settings
+            // loader currently rejects enabling the built-in Codex runtime.
+            let mut config = state.active_config();
+            config.providers.entries.get_mut("local").unwrap().protocol = protocol;
+            config
+                .models
+                .entries
+                .get_mut("local:fast")
+                .unwrap()
+                .capabilities
+                .reasoning_replay = Some(ReasoningReplay::EveryRequest);
+            state.replace_runtime(
+                config,
+                state.active_provider(),
+                crate::tool::ToolDispatcher::allow_all(vec![]),
+            );
+
+            for setting in [json!("tool_rounds"), Value::Null] {
+                let error = ModelProviderTool
+                    .execute(
+                        json!({
+                            "action": "update", "provider": "local", "model": "local:fast",
+                            "reasoning_replay": setting, "default_effort": "high"
+                        }),
+                        &context,
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("does not support Earlier reasoning")
+                );
+            }
+            let model = &state.active_config().models.entries["local:fast"];
+            assert_eq!(
+                model.capabilities.reasoning_replay,
+                Some(ReasoningReplay::EveryRequest)
+            );
+            assert_eq!(model.default_effort, None);
+            let listing = ModelProviderTool
+                .execute(json!({"action": "list"}), &context)
+                .await
+                .unwrap();
+            assert_eq!(
+                listing["providers"]["local"]["models"]["local:fast"]["reasoning_replay"],
+                "off"
+            );
+        }
+        assert!(provider_changes(&state).await.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -518,6 +746,211 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn supplied_reasoning_answers_are_listed_with_their_source_and_set_or_cleared() {
+        let (context, state, _session_id, _home) = configured_session().await;
+        let in_force = |listing: &Value| {
+            let model = &listing["providers"]["local"]["models"]["local:plain"];
+            [
+                "accepts_supplied_reasoning",
+                "accepts_supplied_reasoning_source",
+                "drops_earlier_reasoning",
+                "drops_earlier_reasoning_source",
+            ]
+            .map(|field| model[field].clone())
+        };
+        let list = || ModelProviderTool.execute(json!({"action": "list"}), &context);
+        let update = |arguments: Value| {
+            let mut call = json!({"action": "update", "provider": "local", "model": "local:plain"});
+            call.as_object_mut()
+                .unwrap()
+                .extend(arguments.as_object().unwrap().clone());
+            ModelProviderTool.execute(call, &context)
+        };
+
+        // The local provider speaks Chat Completions, whose defaults are
+        // that supplied reasoning is taken and earlier reasoning dropped.
+        assert_eq!(
+            in_force(&list().await.unwrap()),
+            [
+                json!(true),
+                json!("protocol_default"),
+                json!(true),
+                json!("protocol_default")
+            ]
+        );
+
+        let changed = update(json!({
+            "accepts_supplied_reasoning": false, "drops_earlier_reasoning": false
+        }))
+        .await
+        .unwrap();
+        assert_eq!(changed["accepts_supplied_reasoning"], false);
+        assert_eq!(changed["accepts_supplied_reasoning_source"], "model");
+        assert_eq!(changed["drops_earlier_reasoning"], false);
+        assert_eq!(changed["drops_earlier_reasoning_source"], "model");
+        let capabilities = state.active_config().models.entries["local:plain"]
+            .capabilities
+            .clone();
+        assert_eq!(capabilities.accepts_supplied_reasoning, Some(false));
+        assert_eq!(capabilities.drops_earlier_reasoning, Some(false));
+        assert_eq!(
+            in_force(&list().await.unwrap()),
+            [json!(false), json!("model"), json!(false), json!("model")]
+        );
+        let changes = provider_changes(&state).await;
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].metadata["action"], "update_model_settings");
+        for named in [
+            "Supplied reasoning of model local:plain set to not accepted",
+            "Reasoning before the last message of model local:plain set to kept",
+        ] {
+            assert!(
+                changes[0].summary.contains(named),
+                "{named} missing from {}",
+                changes[0].summary
+            );
+        }
+        let labels: Vec<_> = changes[0].metadata["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|change| change["label"].clone())
+            .collect();
+        assert!(labels.contains(&json!("Models › local:plain › Supplied reasoning")));
+        assert!(labels.contains(&json!(
+            "Models › local:plain › Reasoning before the last message"
+        )));
+
+        let cleared = update(json!({"accepts_supplied_reasoning": null}))
+            .await
+            .unwrap();
+        assert_eq!(cleared["accepts_supplied_reasoning"], true);
+        assert_eq!(
+            cleared["accepts_supplied_reasoning_source"],
+            "protocol_default"
+        );
+        assert_eq!(cleared["drops_earlier_reasoning_source"], "model");
+        let changes = provider_changes(&state).await;
+        assert_eq!(changes.len(), 2);
+        assert!(
+            changes
+                .iter()
+                .any(|change| change.metadata["action"] == "set_model_accepts_supplied_reasoning")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn whether_a_model_reads_images_is_listed_with_its_source_and_set_or_cleared() {
+        let (context, state, _session_id, _home) = configured_session().await;
+        let in_force = |listing: &Value| {
+            let model = &listing["providers"]["local"]["models"]["local:plain"];
+            (
+                model["reads_images"].clone(),
+                model["reads_images_source"].clone(),
+            )
+        };
+        let list = || ModelProviderTool.execute(json!({"action": "list"}), &context);
+        let update = |reads: Value| {
+            ModelProviderTool.execute(
+                json!({"action": "update", "provider": "local", "model": "local:plain", "reads_images": reads}),
+                &context,
+            )
+        };
+
+        // Chat Completions carries images, so a model that sets nothing
+        // reads them.
+        assert_eq!(
+            in_force(&list().await.unwrap()),
+            (json!(true), json!("protocol_default"))
+        );
+
+        let changed = update(json!(false)).await.unwrap();
+        assert_eq!(changed["reads_images"], false);
+        assert_eq!(changed["reads_images_source"], "model");
+        assert_eq!(
+            state.active_config().models.entries["local:plain"]
+                .capabilities
+                .reads_images,
+            Some(false)
+        );
+        let changes = provider_changes(&state).await;
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].metadata["action"], "set_model_reads_images");
+        assert_eq!(
+            changes[0].metadata["changes"],
+            json!([{
+                "path": ["models", "local:plain", "capabilities", "reads_images"],
+                "label": "Models › local:plain › Reads images",
+                "prior": null,
+                "new": false,
+            }])
+        );
+
+        let cleared = update(Value::Null).await.unwrap();
+        assert_eq!(cleared["reads_images"], true);
+        assert_eq!(cleared["reads_images_source"], "protocol_default");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reading_images_is_refused_for_a_provider_that_cannot_carry_them() {
+        let (context, state, _session_id, _home) = configured_session().await;
+        let mut config = state.active_config();
+        config.providers.entries.get_mut("local").unwrap().protocol =
+            swage_config::Protocol::Plugin;
+        state.replace_runtime(
+            config,
+            state.active_provider(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+        );
+
+        let error = ModelProviderTool
+            .execute(
+                json!({
+                    "action": "update", "provider": "local", "model": "local:plain",
+                    "reads_images": true, "default_effort": "high"
+                }),
+                &context,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("cannot carry images"), "{error}");
+        let model = &state.active_config().models.entries["local:plain"];
+        assert_eq!(model.capabilities.reads_images, None);
+        assert_eq!(model.default_effort, None);
+        assert!(provider_changes(&state).await.is_empty());
+
+        let listing = list_plain(&context).await;
+        assert_eq!(listing["reads_images"], false);
+        assert_eq!(listing["reads_images_source"], "protocol_default");
+
+        // A model's own `false` is listed as the protocol's answer too.
+        let mut config = state.active_config();
+        config
+            .models
+            .entries
+            .get_mut("local:plain")
+            .unwrap()
+            .capabilities
+            .reads_images = Some(false);
+        state.replace_runtime(
+            config,
+            state.active_provider(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+        );
+        let listing = list_plain(&context).await;
+        assert_eq!(listing["reads_images"], false);
+        assert_eq!(listing["reads_images_source"], "protocol_default");
+    }
+
+    async fn list_plain(context: &GatewayToolContext) -> Value {
+        ModelProviderTool
+            .execute(json!({"action": "list"}), context)
+            .await
+            .unwrap()["providers"]["local"]["models"]["local:plain"]
+            .clone()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn an_update_changing_several_settings_is_recorded_as_one_change_naming_each() {
         let (context, state, _session_id, _home) = configured_session().await;
 
@@ -532,10 +965,17 @@ mod tests {
             .await
             .unwrap();
 
+        // One record for the provider addressed; the provider that lost the
+        // default model has its own.
         let changes = provider_changes(&state).await;
-        assert_eq!(changes.len(), 1);
-        assert_eq!(changes[0].metadata["action"], "update_model_settings");
-        let summary = &changes[0].summary;
+        let addressed: Vec<_> = changes
+            .iter()
+            .filter(|change| change.entity_id == "other")
+            .collect();
+        assert_eq!(addressed.len(), 1);
+        assert!(changes.iter().any(|change| change.entity_id == "local"));
+        assert_eq!(addressed[0].metadata["action"], "update_model_settings");
+        let summary = &addressed[0].summary;
         for named in [
             "Default effort of model other:fast set to low",
             "Earlier reasoning of model other:fast set to off",

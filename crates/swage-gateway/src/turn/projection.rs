@@ -13,10 +13,9 @@
 //! agent has settled.
 
 use super::{
-    AgentEvent, AppState, Arc, Mutex, ProviderFailureObserver, ProviderSnapshotCapturePath,
-    ServerEvent, SubscriptionState, Uuid, WorkflowProviderRoundOutcome,
-    apply_provider_snapshot_event, mpsc, open_provider_round_record, record_durability,
-    settle_provider_round_record,
+    AgentEvent, AppState, Arc, Mutex, ProviderSnapshotCapturePath, ServerEvent, SubscriptionState,
+    Uuid, WorkflowProviderRoundOutcome, WorkflowTurnObserver, apply_provider_snapshot_event, mpsc,
+    open_provider_round_record, record_durability, settle_provider_round_record,
 };
 use crate::lifecycle::ActivityTracker;
 use swage_config::PricingConfig;
@@ -42,7 +41,7 @@ pub(super) struct TurnProjection<'a> {
     /// The configured provider and endpoint serving the turn, named in the
     /// error a provider failure shows.
     pub(super) provider_route: Option<&'a str>,
-    pub(super) provider_failure_observer: Option<&'a ProviderFailureObserver>,
+    pub(super) workflow_observer: Option<&'a WorkflowTurnObserver>,
 }
 
 /// What the loop learned that the coordinator acts on after the agent
@@ -56,6 +55,21 @@ pub(super) struct ProjectedTurn {
     /// as a degradation (record_durability.rs). The coordinator fails the
     /// turn loudly rather than leave it looking auditable.
     pub(super) record_integrity_lost: Option<String>,
+}
+
+pub(super) fn append_compaction_record(
+    report: &mut serde_json::Value,
+    record: &swage_protocol::client::context::CompactionRecord,
+) {
+    if let Some(records) = report
+        .get_mut("compaction_applied")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        records.push(
+            serde_json::to_value(record)
+                .unwrap_or_else(|error| serde_json::json!({ "error": error.to_string() })),
+        );
+    }
 }
 
 /// Drain the agent's events until its sender closes, projecting each one.
@@ -76,7 +90,7 @@ pub(super) async fn project_agent_events(
         pricing_config,
         model_name,
         provider_route,
-        provider_failure_observer,
+        workflow_observer,
     } = projection;
     let mut turn_id: Option<Uuid> = None;
     let mut record_integrity_lost: Option<String> = None;
@@ -139,16 +153,7 @@ pub(super) async fn project_agent_events(
                 turn_id: snapshot_turn_id,
                 record,
             } => {
-                if let Some(records) = report_json
-                    .get_mut("compaction_applied")
-                    .and_then(serde_json::Value::as_array_mut)
-                {
-                    records.push(
-                        serde_json::to_value(record).unwrap_or_else(
-                            |error| serde_json::json!({ "error": error.to_string() }),
-                        ),
-                    );
-                }
+                append_compaction_record(report_json, &record);
                 if let Err(error) = state
                     .storage
                     .store_snapshot(snapshot_turn_id, &report_json.to_string())
@@ -562,9 +567,11 @@ pub(super) async fn project_agent_events(
                 } else {
                     message
                 };
-                if provider_failure && let Some(observer) = provider_failure_observer {
-                    *observer.lock().unwrap_or_else(|error| error.into_inner()) =
-                        Some(message.clone());
+                if provider_failure && let Some(observer) = workflow_observer {
+                    observer
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .provider_failure = Some(message.clone());
                 }
                 if let Some(reason) = record_failure_explanation(
                     state,

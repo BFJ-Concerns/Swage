@@ -19,6 +19,9 @@ export const settingsLabels = {
   "judge.model": "Judge model",
   "memory.curator": "Memory curator",
   "memory.curator_idle_minutes": "Memory curation",
+  "models.*.capabilities.accepts_supplied_reasoning": "Supplied reasoning",
+  "models.*.capabilities.drops_earlier_reasoning": "Reasoning before the last message",
+  "models.*.capabilities.reads_images": "Reads images",
   "models.*.capabilities.reasoning_replay": "Earlier reasoning",
   "models.*.default_effort": "Default effort",
   "models.*.generation_preset": "Model compatibility",
@@ -27,7 +30,7 @@ export const settingsLabels = {
   "providers.*.adapter": "Adapter",
   "providers.*.api_key": "API key",
   "providers.*.api_key_env": "API key environment variable",
-  "providers.*.api_key_secret_ref": "Stored credential",
+  "providers.*.api_key_secret_ref": "Governed credential",
   "providers.*.base_url": "Base URL",
   "providers.*.has_credential": "Credential",
   "providers.*.plaintext_credentials": "Plaintext credentials",
@@ -41,7 +44,7 @@ export const settingsLabels = {
   "tools.require_approval": "Approval-gated tools",
   "tools.search": "Web search",
   "tools.search.base_url": "Base URL (required)",
-  "tools.search.provider_type": "Provider type (required)",
+  "tools.search.provider_type": "Search provider",
   "voice.speech_model": "Speech model",
   "voice.transcription_model": "Transcription model"
 } as const;

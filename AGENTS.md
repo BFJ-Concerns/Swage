@@ -16,8 +16,10 @@ sequences by hand:
 
 - `just check` for the narrow workspace/frontend type check only.
 - `just check-gate` for the fast, pre-test static gate: tracked-local-state,
-  formatting, workspace/frontend checking, frontend design-token checking, and
-  clippy.
+  the generated documentation indexes (`llms-full.txt` and the rest, rebuilt
+  with `shipped/skills/project-docs/scripts/doc-indexes.sh`), formatting, the
+  frontend type check, frontend design-token checking, and
+  clippy over every Rust target, which is also its Rust type check.
 - `just build-dev-embedded` when the gateway needs the current frontend embedded.
 - `just test` for the full Rust, frontend, and desktop-smoke suite.
 - `just verify` before landing (`just ci` is an alias). It runs `check-gate`,

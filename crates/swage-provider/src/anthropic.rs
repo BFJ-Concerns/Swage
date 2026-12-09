@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use swage_core::ToolResult;
 use swage_core::{
-    ChatMessage, CompletionRequest, CompletionResponse, ContentPart, Effort, EffortCapability,
+    ChatMessage, CompletionRequest, CompletionResponse, ContentPart, EffortCapability,
     EffortControl, FinishReason, NativeReasoning, NativeReasoningFormat,
     ProviderAttemptDestination, ProviderContentBlockWitness, ProviderError,
     ProviderResponseWitness, Role, StreamChunk, TokenUsage, ToolCall, ToolCompletionRequest,
@@ -19,6 +19,9 @@ use crate::http::{HttpClient, SseEvent, StreamResponseMetadata, request_destinat
 use crate::provider::{
     CallObservation, CallReport, LlmProvider, ProviderConfig, ReasoningOrigin,
     spawn_stream_forwarder, stream_ended_early,
+};
+use swage_config::effort_control::{
+    anthropic_effort_capability as model_effort_capability, matches_anthropic_model_id,
 };
 
 /// The name this adapter's reasoning is kept under when its configuration
@@ -94,26 +97,6 @@ struct AnthropicThinkingConfig {
     display: Option<&'static str>,
 }
 
-/// The effort control Anthropic documents for the Messages API: named
-/// levels on `output_config.effort` from `low` to `max`, with adaptive
-/// thinking beside them, and `thinking.type = "disabled"` as a true off.
-/// Declared for Claude models only — the adapter vouches for the models
-/// Anthropic documents, and answers `None` for anything else routed to it.
-pub(crate) fn anthropic_effort_capability() -> EffortCapability {
-    EffortCapability::Levels {
-        levels: vec![Effort::Low, Effort::Medium, Effort::High, Effort::Max],
-        can_disable: true,
-    }
-}
-
-pub(crate) fn model_effort_capability(model: &str) -> Option<EffortCapability> {
-    model
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("claude")
-        .then(anthropic_effort_capability)
-}
-
 /// The Messages API's largest `max_tokens` for the model ids and aliases
 /// Anthropic documents at platform.claude.com/docs/en/models/overview and its
 /// linked model pages (read 2026-10-19): 128K on the listed 5-generation ids,
@@ -147,15 +130,6 @@ pub(crate) fn anthropic_output_limit(model: &str) -> Option<u32> {
         .iter()
         .find(|(id, _)| matches_anthropic_model_id(&model, id))
         .map(|(_, limit)| *limit)
-}
-
-fn matches_anthropic_model_id(model: &str, id: &str) -> bool {
-    model.strip_prefix(id).is_some_and(|suffix| {
-        suffix.is_empty()
-            || suffix.strip_prefix('-').is_some_and(|date| {
-                date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit())
-            })
-    })
 }
 
 // Sampling controls are accepted by older Claude models. Opus 4.7 and
@@ -260,9 +234,12 @@ impl StatedOutputLimits {
 /// The two Anthropic request fields a resolved effort becomes. Adapters
 /// express the resolved `control` only — the intent has already been
 /// reconciled with the declared capability, so a level here is one the
-/// wire accepts.
+/// wire accepts. A level travels with adaptive thinking except on a model
+/// that refuses `"adaptive"` (Opus 4.5, per the thinking page's per-model
+/// table), where the level is sent alone.
 fn anthropic_effort_controls(
     control: EffortControl,
+    model: &str,
 ) -> (
     Option<AnthropicOutputConfig>,
     Option<AnthropicThinkingConfig>,
@@ -272,7 +249,7 @@ fn anthropic_effort_controls(
             Some(AnthropicOutputConfig {
                 effort: level.as_str(),
             }),
-            Some(AnthropicThinkingConfig {
+            accepts_adaptive_thinking(model).then_some(AnthropicThinkingConfig {
                 kind: "adaptive",
                 display: Some("omitted"),
             }),
@@ -286,6 +263,14 @@ fn anthropic_effort_controls(
         ),
         EffortControl::Budget { .. } | EffortControl::Omitted => (None, None),
     }
+}
+
+fn accepts_adaptive_thinking(model: &str) -> bool {
+    const REFUSES_ADAPTIVE: &[&str] = &["claude-opus-4-5", "claude-opus-4-5@20251101"];
+    let model = model.trim().to_ascii_lowercase();
+    !REFUSES_ADAPTIVE
+        .iter()
+        .any(|id| matches_anthropic_model_id(&model, id))
 }
 
 /// Request body for POST /v1/messages/count_tokens — the messages-request
@@ -988,7 +973,7 @@ impl AnthropicProvider {
         headers
     }
 
-    fn make_http_client(&self, stream: bool) -> HttpClient {
+    fn make_http_client(&self, stream: bool) -> Result<HttpClient, ProviderError> {
         HttpClient::new(
             self.config.provider_id_or(ADAPTER),
             self.config.base_url.clone(),
@@ -1174,7 +1159,9 @@ impl AnthropicProvider {
 
     /// A message's content, opened by the thinking that led to it where
     /// `sends_back` accepts it: it goes back as the API returned it,
-    /// signature and all.
+    /// signature and all. Reasoning a step supplied goes as a thinking block
+    /// with no signature, which only an endpoint that accepts supplied
+    /// reasoning is sent.
     fn message_content_for_anthropic(
         message: &ChatMessage,
         sends_back: &dyn Fn(&NativeReasoning) -> bool,
@@ -1184,6 +1171,11 @@ impl AnthropicProvider {
             .iter()
             .filter(|kept| sends_back(kept))
             .map(|kept| kept.item.clone())
+            .chain(
+                message
+                    .supplied_reasoning()
+                    .map(|text| serde_json::json!({ "type": "thinking", "thinking": text })),
+            )
             .collect();
         let content = Self::message_body_for_anthropic(message);
         if blocks.is_empty() {
@@ -1275,7 +1267,23 @@ impl AnthropicProvider {
                     call_id,
                     content,
                     is_error,
+                    images,
                 } => {
+                    // Images the result carries go inside its content,
+                    // after the text that names where each is saved.
+                    let carried: Vec<serde_json::Value> = images
+                        .iter()
+                        .filter_map(|image| image.data_url())
+                        .map(|url| Self::image_block(&url))
+                        .collect();
+                    let content = if carried.is_empty() {
+                        serde_json::json!(content)
+                    } else {
+                        let mut blocks =
+                            vec![serde_json::json!({ "type": "text", "text": content })];
+                        blocks.extend(carried);
+                        serde_json::Value::Array(blocks)
+                    };
                     let mut block = serde_json::json!({
                         "type": "tool_result",
                         "tool_use_id": call_id,
@@ -1297,13 +1305,15 @@ impl AnthropicProvider {
     /// when present.
     /// `messages` as the request to `model` sends them, carrying the thinking
     /// this provider's `model` produced, unless the model is set to have none
-    /// sent back.
+    /// sent back, and the reasoning a step supplied where the model accepts
+    /// it.
     fn wire_messages(
         &self,
         messages: &[ChatMessage],
         model: &str,
     ) -> (Option<String>, Vec<AnthropicMessage>) {
-        Self::to_anthropic_messages(messages, &|kept| {
+        let messages = self.config.messages_for_model(messages);
+        Self::to_anthropic_messages(&messages, &|kept| {
             self.config.sends_back(
                 kept,
                 NativeReasoningFormat::AnthropicMessages,
@@ -1326,7 +1336,7 @@ impl AnthropicProvider {
         let (output_config, thinking) = request
             .effort
             .as_ref()
-            .map(|effort| anthropic_effort_controls(effort.control))
+            .map(|effort| anthropic_effort_controls(effort.control, &model))
             .unwrap_or((None, None));
         let max_tokens = self.max_tokens_for(request.max_tokens, &model);
         MessagesRequest {
@@ -1438,14 +1448,13 @@ impl AnthropicProvider {
         body: &MessagesRequest,
         report: &CallReport<'_>,
     ) -> Result<MessagesResponse, ProviderError> {
+        let client = self.make_http_client(false)?;
         report(CallObservation::RequestSent {
             model: body.model.clone(),
             request: Self::request_document(body, temperature, false),
         });
-        let result: Result<MessagesResponse, _> = self
-            .make_http_client(false)
-            .post_json(ANTHROPIC_MESSAGES_PATH, body)
-            .await;
+        let result: Result<MessagesResponse, _> =
+            client.post_json(ANTHROPIC_MESSAGES_PATH, body).await;
         match &result {
             Ok(response) => {
                 if let Some(model) = &response.model {
@@ -1552,7 +1561,7 @@ impl LlmProvider for AnthropicProvider {
         request: &CompletionRequest,
     ) -> Result<Option<u64>, ProviderError> {
         let body = self.build_count_request(request);
-        let client = self.make_http_client(false);
+        let client = self.make_http_client(false)?;
         let response: CountTokensResponse =
             client.post_json(ANTHROPIC_COUNT_TOKENS_PATH, &body).await?;
         Ok(Some(response.input_tokens))
@@ -1658,6 +1667,13 @@ impl LlmProvider for AnthropicProvider {
         let origin = self.config.reasoning_origin(ADAPTER, &body.model);
 
         spawn_stream_forwarder(move |tx| async move {
+            let client = match client {
+                Ok(client) => client,
+                Err(error) => {
+                    let _ = tx.send(crate::http::client_build_failure(error));
+                    return;
+                }
+            };
             let (metadata, sse_stream) = match client
                 .post_stream(ANTHROPIC_MESSAGES_PATH, &body, HeaderMap::new())
                 .await
@@ -1684,7 +1700,7 @@ impl LlmProvider for AnthropicProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use swage_core::ReasoningReplay;
+    use swage_core::{Effort, ReasoningReplay};
 
     #[tokio::test]
     async fn continuity_recorded_proxy_summary_decodes_through_complete() {
@@ -2533,7 +2549,11 @@ mod tests {
     }
 
     fn resolved(level: Effort) -> swage_core::ResolvedEffort {
-        swage_core::resolve_effort(level, &anthropic_effort_capability())
+        resolved_for("claude-opus-4-6", level)
+    }
+
+    fn resolved_for(model: &str, level: Effort) -> swage_core::ResolvedEffort {
+        swage_core::resolve_effort(level, &model_effort_capability(model).unwrap())
     }
 
     fn effort_request(effort: Option<swage_core::ResolvedEffort>) -> CompletionRequest {
@@ -2661,34 +2681,95 @@ mod tests {
         }
     }
 
-    /// The declaration is bound to the documented control: every level the
-    /// wire accepts is declared, and the wire accepts every declared level.
+    /// The declaration is bound to the documented control: each model is
+    /// offered the levels Anthropic's effort page gives it, and the wire
+    /// sends every declared level as itself.
     #[test]
-    fn the_declared_capability_matches_the_documented_control() {
-        let capability = anthropic_effort_capability();
-        capability.validate().unwrap();
-        let EffortCapability::Levels {
-            levels,
-            can_disable,
-        } = capability
-        else {
-            panic!("Anthropic declares named levels");
-        };
-        assert!(can_disable, "thinking.type = disabled is a true off");
-        let mut declared = levels.clone();
-        declared.sort();
-        assert_eq!(
-            declared,
-            vec![Effort::Low, Effort::Medium, Effort::High, Effort::Max]
-        );
-        for level in levels {
-            let (output_config, _) = anthropic_effort_controls(EffortControl::Level { level });
-            assert_eq!(
-                output_config.map(|config| config.effort),
-                Some(level.as_str()),
-                "{level} is sent as itself"
-            );
+    fn each_documented_model_is_offered_its_documented_levels() {
+        let to_high = vec![Effort::Low, Effort::Medium, Effort::High];
+        let to_max = vec![Effort::Low, Effort::Medium, Effort::High, Effort::Max];
+        let to_xhigh_and_max = vec![
+            Effort::Low,
+            Effort::Medium,
+            Effort::High,
+            Effort::Xhigh,
+            Effort::Max,
+        ];
+        for (model, expected, expected_disable) in [
+            ("claude-fable-5-2", &to_xhigh_and_max, false),
+            ("claude-fable-5-1", &to_xhigh_and_max, false),
+            ("claude-fable-5", &to_xhigh_and_max, false),
+            ("claude-mythos-5-2", &to_xhigh_and_max, false),
+            ("claude-mythos-5-1", &to_xhigh_and_max, false),
+            ("claude-mythos-5", &to_xhigh_and_max, false),
+            ("claude-opus-5-5", &to_xhigh_and_max, false),
+            ("claude-opus-5", &to_xhigh_and_max, true),
+            ("claude-opus-5-20261001", &to_xhigh_and_max, true),
+            ("claude-sonnet-5-5", &to_xhigh_and_max, false),
+            ("claude-sonnet-5", &to_xhigh_and_max, true),
+            ("claude-haiku-5-5", &to_xhigh_and_max, true),
+            ("claude-opus-4-7", &to_xhigh_and_max, true),
+            ("claude-opus-4-6", &to_max, true),
+            ("claude-sonnet-4-6", &to_max, true),
+            ("claude-mythos-preview", &to_max, false),
+            ("claude-opus-4-5-20251101", &to_high, true),
+        ] {
+            let capability = model_effort_capability(model).unwrap();
+            capability.validate().unwrap();
+            let EffortCapability::Levels {
+                mut levels,
+                can_disable,
+            } = capability
+            else {
+                panic!("Anthropic declares named levels");
+            };
+            assert_eq!(can_disable, expected_disable, "{model}");
+            levels.sort();
+            assert_eq!(&levels, expected, "{model}");
+            for level in levels {
+                let (output_config, _) =
+                    anthropic_effort_controls(EffortControl::Level { level }, model);
+                assert_eq!(
+                    output_config.map(|config| config.effort),
+                    Some(level.as_str()),
+                    "{level} is sent as itself"
+                );
+            }
         }
+        for model in ["claude-haiku-4-5", "claude-sonnet-4-5", "claude-3-7-sonnet"] {
+            assert!(model_effort_capability(model).is_none(), "{model}");
+        }
+    }
+
+    /// Opus 4.5 refuses `thinking: {type: "adaptive"}`, so its level is
+    /// sent without it; a model that takes adaptive thinking gets both.
+    #[test]
+    fn a_level_goes_without_adaptive_thinking_where_the_model_refuses_it() {
+        for (model, adaptive) in [
+            ("claude-opus-4-5-20251101", false),
+            ("claude-opus-4-6", true),
+        ] {
+            let provider = AnthropicProvider::new("key", model);
+            let body = serde_json::to_value(provider.build_request_for_completion(
+                &effort_request(Some(resolved_for(model, Effort::Medium))),
+                false,
+            ))
+            .unwrap();
+            assert_eq!(body["output_config"]["effort"], "medium", "{model}");
+            assert_eq!(body.get("thinking").is_some(), adaptive, "{model}");
+        }
+    }
+
+    #[test]
+    fn xhigh_reaches_the_wire_as_itself_where_the_model_takes_it() {
+        let provider = AnthropicProvider::new("key", "claude-opus-5-5");
+        let level = resolved_for("claude-opus-5-5", Effort::Xhigh);
+        assert_eq!(level.clamped_to, None);
+        let body = serde_json::to_value(
+            provider.build_request_for_completion(&effort_request(Some(level)), false),
+        )
+        .unwrap();
+        assert_eq!(body["output_config"]["effort"], "xhigh");
     }
 
     #[test]
@@ -3090,6 +3171,51 @@ mod tests {
                 "signature": signature,
             }),
         }
+    }
+
+    /// The image a tool result carries goes inside its `tool_result` block,
+    /// after the result's text, for a model that reads images; an image read
+    /// as its reference alone, and every image for a model that reads none,
+    /// leaves the content as text.
+    #[test]
+    fn a_tool_result_image_goes_inside_the_tool_result_block() {
+        use crate::test_support::{RESULT_IMAGE, tool_result_image_body};
+        let read = tool_result_image_body(AnthropicProvider::from_config, true);
+        let result = &read["messages"][2]["content"][0];
+        assert_eq!(result["type"], "tool_result");
+        let content = result["content"].as_array().expect("text and image blocks");
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(
+            content[1],
+            serde_json::json!({
+                "type": "image",
+                "source": { "type": "base64", "media_type": "image/png", "data": RESULT_IMAGE },
+            })
+        );
+        let unread = tool_result_image_body(AnthropicProvider::from_config, false);
+        assert!(unread["messages"][2]["content"][0]["content"].is_string());
+        assert!(!unread.to_string().contains(RESULT_IMAGE));
+    }
+
+    /// Reasoning a step supplied opens its assistant message as a thinking
+    /// block without a signature where the model accepts supplied
+    /// reasoning, in the request the inspector shows; otherwise the message
+    /// goes as it would with none.
+    #[test]
+    fn supplied_reasoning_goes_as_an_unsigned_thinking_block_where_accepted() {
+        use crate::test_support::{SUPPLIED, supplied_reasoning_body};
+        let accepted = supplied_reasoning_body(AnthropicProvider::from_config, true);
+        assert_eq!(
+            accepted["messages"][1]["content"],
+            serde_json::json!([
+                { "type": "thinking", "thinking": SUPPLIED },
+                { "type": "text", "text": "Yes." },
+            ])
+        );
+        let refused = supplied_reasoning_body(AnthropicProvider::from_config, false);
+        assert_eq!(refused["messages"][1]["content"], "Yes.");
+        assert!(!refused.to_string().contains(SUPPLIED));
     }
 
     fn provider_for(provider: &str, replay: Option<ReasoningReplay>) -> AnthropicProvider {

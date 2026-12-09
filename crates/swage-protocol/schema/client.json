@@ -1838,6 +1838,7 @@
             "read",
             "write"
           ],
+          "description": "What the topic's sessions may do in the folder. Left out, they may\nread it and change its files; an empty list lets them read it alone.",
           "items": {
             "type": "string"
           },
@@ -1868,6 +1869,32 @@
       "required": [
         "element",
         "reason"
+      ],
+      "type": "object"
+    },
+    "DeclaredPlacement": {
+      "description": "One placement a serving package declares, as the gateway composed it.",
+      "properties": {
+        "outcome": {
+          "$ref": "#/$defs/PlacementOutcome"
+        },
+        "placement": {
+          "$ref": "#/$defs/GraphPlacement"
+        },
+        "since": {
+          "description": "When the gateway first reached this outcome for this declaration.",
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/$defs/PlacementSource",
+          "description": "The package revision that declares it."
+        }
+      },
+      "required": [
+        "source",
+        "placement",
+        "outcome",
+        "since"
       ],
       "type": "object"
     },
@@ -2766,6 +2793,57 @@
       },
       "type": "object"
     },
+    "GraphPlacement": {
+      "description": "Where a package's manifest asks to attach in the turn graph (its\n`[graph]` table): an added step around a slot, or a hook at a point.",
+      "oneOf": [
+        {
+          "description": "An added step, its ID also the function the package registers with\n`swage.provide.slot`.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "step",
+              "type": "string"
+            },
+            "position": {
+              "$ref": "#/$defs/StepPosition"
+            },
+            "slot": {
+              "$ref": "#/$defs/TurnSlot"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "slot",
+            "position"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A direct hook attachment at `point`.",
+          "properties": {
+            "kind": {
+              "const": "hook",
+              "type": "string"
+            },
+            "mode": {
+              "$ref": "#/$defs/HookMode"
+            },
+            "point": {
+              "$ref": "#/$defs/HookPoint"
+            }
+          },
+          "required": [
+            "kind",
+            "point",
+            "mode"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "HitlConfig": {
       "additionalProperties": false,
       "description": "How long a question to the person waits for an answer.\n\nA question has no timer unless one is set: it waits until the person\nanswers it or the turn is stopped. `timeout` sets a timer for every\nkind of question, and a table named for a kind (`[hitl.location]`,\nsay) sets one for that kind alone, field by field. A tool's own entry\nin `require_approval` may set one for that tool's calls. The tables\nfor each kind are unlabelled: they have no Settings control, and a\ngeneral save carries them unchanged.",
@@ -2875,6 +2953,17 @@
         "mode": {
           "$ref": "#/$defs/HookMode",
           "description": "The most the selected hook may do at this position."
+        },
+        "placed_by": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlacementSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The package whose manifest placed this hook, in the graph a turn\nserves. The gateway sets it; a proposed revision never carries it."
         },
         "plugin": {
           "description": "The package to run for a direct attachment, or the default for a shared function.",
@@ -2987,6 +3076,13 @@
     "InstallPluginRequest": {
       "description": "Install a plugin package from a directory on the gateway's host. A\npackage already installed under its name becomes a new revision.",
       "properties": {
+        "enable": {
+          "$ref": "#/$defs/PluginInstallEnablement",
+          "default": {
+            "scope": "install"
+          },
+          "description": "Where the install enables the plugin, in the same act. Absent: the\nwhole install."
+        },
         "source_path": {
           "description": "The package directory: the one holding `plugin.toml`.",
           "type": "string"
@@ -3427,6 +3523,13 @@
         "instruction": {
           "type": "string"
         },
+        "on_step_failure": {
+          "additionalProperties": {
+            "$ref": "#/$defs/StepFailureAction"
+          },
+          "description": "How this pass handles failures of named added steps in its graph.",
+          "type": "object"
+        },
         "scope": {
           "$ref": "#/$defs/MemoryScopeSelector"
         }
@@ -3453,6 +3556,12 @@
         },
         "reply": {
           "type": "string"
+        },
+        "step_failure_notices": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "turn_id": {
           "format": "uuid",
@@ -3716,6 +3825,13 @@
         "role": {
           "type": "string"
         },
+        "step_failure_notices": {
+          "description": "The reasons of failed steps whose caller asked for them to be\nreported. Each site falls back as it does for any failure; where that\nfallback is to fail, the turn fails too.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "submitted_content": {
           "description": "Text to resubmit when repeating a person-authored input whose\nrecorded content was rewritten on admission.",
           "type": [
@@ -3770,6 +3886,20 @@
     "ModelCapabilitiesConfig": {
       "additionalProperties": false,
       "properties": {
+        "accepts_supplied_reasoning": {
+          "description": "Whether the model takes reasoning a plugin's step supplies on an\nassistant message, sent in its provider's own form; absent, the\ndefault for the provider's protocol applies.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "drops_earlier_reasoning": {
+          "description": "Whether the provider drops reasoning from replies before the latest\nuser message, so that the model no longer sees it; absent, the\ndefault for the provider's protocol applies.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "effort": {
           "anyOf": [
             {
@@ -3790,6 +3920,13 @@
             "null"
           ]
         },
+        "reads_images": {
+          "description": "Whether the model reads images: those a person attaches, and those a\ntool returns with its result. Absent, the default for the provider's\nprotocol applies, which is whether its adapter can carry images at\nall; a model cannot be set to read images over an adapter that\ncannot carry them.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "reasoning_replay": {
           "anyOf": [
             {
@@ -3800,27 +3937,76 @@
             }
           ],
           "description": "Whether the model's earlier reasoning is sent back to it, and how far;\nabsent, the provider's default applies (see [`ReasoningReplay`])."
+        },
+        "short_replies": {
+          "description": "Whether requests ask the model for short replies, in the form its\nprovider's API takes that preference (OpenAI's low verbosity);\nabsent, what is known of the model on its provider's endpoint\napplies.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "type": "object"
     },
+    "ModelCapabilitiesDraft": {
+      "additionalProperties": false,
+      "description": "One model row: the model the provider serves, and the effort control the\nrow declares, if it declares one.",
+      "properties": {
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffortCapability"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "model_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "model_id"
+      ],
+      "type": "object"
+    },
     "ModelCatalogueBaseline": {
       "additionalProperties": false,
-      "description": "Model catalogue the Settings page read before making its edits.",
+      "description": "Providers, models, generation presets and defaults the Settings page\nread before editing.",
       "properties": {
         "default_model": {
           "type": "string"
+        },
+        "default_provider": {
+          "type": "string"
+        },
+        "generation_presets": {
+          "additionalProperties": {
+            "$ref": "#/$defs/GenerationPresetConfig"
+          },
+          "type": "object"
         },
         "models": {
           "additionalProperties": {
             "$ref": "#/$defs/ModelSettings"
           },
           "type": "object"
+        },
+        "providers": {
+          "additionalProperties": {
+            "$ref": "#/$defs/SaveProviderSettings"
+          },
+          "type": "object"
         }
       },
       "required": [
+        "default_provider",
+        "providers",
         "default_model",
-        "models"
+        "models",
+        "generation_presets"
       ],
       "type": "object"
     },
@@ -4311,6 +4497,85 @@
         }
       ]
     },
+    "PlacementOutcome": {
+      "description": "What became of one declared placement against the active revision.",
+      "oneOf": [
+        {
+          "description": "Composed into the graph: turns run it wherever the package serves.",
+          "properties": {
+            "status": {
+              "const": "placed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The active revision places this step or attaches this hook itself,\nso the revision's placement serves and the declaration adds nothing.",
+          "properties": {
+            "status": {
+              "const": "taken_by_revision",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The active revision declines this package's placements.",
+          "properties": {
+            "status": {
+              "const": "declined",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The placement cannot serve; `reason` says why.",
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "status": {
+              "const": "refused",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PlacementSource": {
+      "description": "The installed package revision whose manifest declared a placement.",
+      "properties": {
+        "plugin": {
+          "type": "string"
+        },
+        "revision": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "plugin",
+        "revision"
+      ],
+      "type": "object"
+    },
     "PlaintextCredentialPolicy": {
       "description": "What a provider does with a request that would carry its credential over\nplain `http://` to an address that is not loopback: refuse every request,\nsend after one recorded warning, or send silently.",
       "enum": [
@@ -4340,6 +4605,55 @@
       ],
       "type": "object"
     },
+    "PluginInstallEnablement": {
+      "description": "Where an install enables the plugin it installs.",
+      "oneOf": [
+        {
+          "description": "The whole install: every topic that has not switched the plugin off.",
+          "properties": {
+            "scope": {
+              "const": "install",
+              "type": "string"
+            }
+          },
+          "required": [
+            "scope"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "One topic.",
+          "properties": {
+            "scope": {
+              "const": "topic",
+              "type": "string"
+            },
+            "topic_id": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          "required": [
+            "scope",
+            "topic_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Enablement stays as it is: a plugin installed for the first time is\nenabled nowhere, and a new revision serves wherever the plugin is\nenabled already.",
+          "properties": {
+            "scope": {
+              "const": "unchanged",
+              "type": "string"
+            }
+          },
+          "required": [
+            "scope"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "PluginListResponse": {
       "properties": {
         "plugins": {
@@ -4351,6 +4665,29 @@
       },
       "required": [
         "plugins"
+      ],
+      "type": "object"
+    },
+    "PluginPlacement": {
+      "description": "A turn-graph placement a plugin's manifest declares (its `[graph]`\ntable), and what the gateway made of it.",
+      "properties": {
+        "outcome": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlacementOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What became of it against the serving turn-graph revision. Absent\nwhile the plugin is enabled nowhere or does not load: the gateway\ncomposes only the placements of a plugin that serves somewhere."
+        },
+        "placement": {
+          "$ref": "#/$defs/GraphPlacement"
+        }
+      },
+      "required": [
+        "placement"
       ],
       "type": "object"
     },
@@ -4500,8 +4837,21 @@
       "type": "object"
     },
     "PluginServiceState": {
-      "description": "Whether the plugin's isolate is up.",
+      "description": "Whether an installed plugin has a revision available to serve calls.",
       "oneOf": [
+        {
+          "description": "The plugin has saved revisions but none is active.",
+          "properties": {
+            "state": {
+              "const": "inactive",
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        },
         {
           "description": "The isolate serves calls — or, for a process plugin, the gateway\nstarts a session's process on its first call.",
           "properties": {
@@ -4582,6 +4932,40 @@
       ],
       "description": "The default determines the field's editor and the type accepted on save."
     },
+    "PluginSettingsDimension": {
+      "description": "A catalogue whose keys can each have their own section values.",
+      "enum": [
+        "model"
+      ],
+      "type": "string"
+    },
+    "PluginSettingsEdit": {
+      "anyOf": [
+        {
+          "additionalProperties": {
+            "$ref": "#/$defs/PluginSettingValue"
+          },
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "All declared fields, or null to return a catalogue key to its default."
+    },
+    "PluginSettingsQuery": {
+      "additionalProperties": false,
+      "description": "The key within the section's declared dimension. Omit to address the default.",
+      "properties": {
+        "key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "PluginSettingsSection": {
       "additionalProperties": false,
       "description": "A section in this plugin's settings, with fields keyed by stable name.",
@@ -4597,6 +4981,17 @@
         },
         "name": {
           "type": "string"
+        },
+        "varies_by": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PluginSettingsDimension"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Omit for a single shared section. Otherwise, values can vary by catalogue key."
         }
       },
       "required": [
@@ -4608,8 +5003,15 @@
     },
     "PluginSettingsSectionValues": {
       "additionalProperties": false,
-      "description": "The complete values read or written for a named section. Writes apply to\nthe revision the person edited.",
+      "description": "The effective values for the addressed section and the revision serving.",
       "properties": {
+        "overridden": {
+          "description": "For a catalogue key, whether it has saved values of its own.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "revision": {
           "format": "uint32",
           "minimum": 0,
@@ -4664,18 +5066,29 @@
         "name": {
           "type": "string"
         },
+        "placements": {
+          "description": "Where the serving revision's manifest attaches in the turn graph,\nin the order it declares them, each with what became of it.",
+          "items": {
+            "$ref": "#/$defs/PluginPlacement"
+          },
+          "type": "array"
+        },
         "profile": {
-          "description": "How the plugin runs: `isolate` (a script in a V8 isolate the kernel\nbuilds) or `process` (a process the gateway brokers per session).",
-          "type": "string"
+          "description": "How the plugin runs: `isolate` (a script in a V8 isolate the kernel\nbuilds) or `process` (a process the gateway brokers per session).\nNull when no revision is active.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "provenance": {
           "$ref": "#/$defs/PluginProvenance",
-          "description": "The active revision's provenance."
+          "description": "The provenance of the revision described by `revision`."
         },
         "provides": {
           "$ref": "#/$defs/PluginProvides"
         },
         "revision": {
+          "description": "The active revision number, or the highest saved revision number.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
@@ -4711,7 +5124,7 @@
           "type": "array"
         },
         "version": {
-          "description": "The active revision's version.",
+          "description": "The version of the active revision, or the latest saved revision.",
           "type": "string"
         }
       },
@@ -4721,6 +5134,7 @@
         "version",
         "revision",
         "provides",
+        "placements",
         "grants",
         "secrets",
         "variant_of",
@@ -4730,7 +5144,6 @@
         "enabled_topics",
         "disabled_topics",
         "service",
-        "profile",
         "sessions"
       ],
       "type": "object"
@@ -4825,6 +5238,22 @@
       },
       "required": [
         "graph"
+      ],
+      "type": "object"
+    },
+    "ProtocolDefault": {
+      "description": "The answer a provider's protocol gives a model that sets nothing of its\nown, and what that answer rests on.",
+      "properties": {
+        "answer": {
+          "type": "boolean"
+        },
+        "grounds": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "answer",
+        "grounds"
       ],
       "type": "object"
     },
@@ -4993,6 +5422,71 @@
         "route_id",
         "started_at_ms",
         "outcome"
+      ],
+      "type": "object"
+    },
+    "ProviderCapabilitiesRequest": {
+      "additionalProperties": false,
+      "description": "A provider's protocol and model rows as the Settings page holds them,\nsaved or not, to be answered with what a turn on that provider does\nwith each model.",
+      "properties": {
+        "models": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ModelCapabilitiesDraft"
+          },
+          "description": "Model rows keyed as in the catalogue.",
+          "type": "object"
+        },
+        "protocol": {
+          "$ref": "#/$defs/ProviderProtocol"
+        }
+      },
+      "required": [
+        "protocol",
+        "models"
+      ],
+      "type": "object"
+    },
+    "ProviderCapabilitiesResponse": {
+      "description": "What a turn on the provider does with each model row.",
+      "properties": {
+        "accepts_supplied_reasoning": {
+          "$ref": "#/$defs/ProtocolDefault",
+          "description": "Whether a model on the provider takes reasoning a plugin's step\nsupplies, where its row sets nothing."
+        },
+        "carries_images": {
+          "description": "Whether the provider's adapter can carry images at all, and so\nwhether a row may be set to read them.",
+          "type": "boolean"
+        },
+        "drops_earlier_reasoning": {
+          "$ref": "#/$defs/ProtocolDefault",
+          "description": "Whether the provider drops reasoning from replies before the latest\nuser message, where a row sets nothing."
+        },
+        "effort_levels": {
+          "additionalProperties": {
+            "items": {
+              "$ref": "#/$defs/Effort"
+            },
+            "type": "array"
+          },
+          "description": "The effort levels each row's model is served at as asked, lowest\nfirst; empty where the provider's requests carry no effort for it.",
+          "type": "object"
+        },
+        "reads_images": {
+          "$ref": "#/$defs/ProtocolDefault",
+          "description": "Whether a model on the provider reads images, where its row sets\nnothing."
+        },
+        "sends_earlier_reasoning": {
+          "description": "Whether the provider can be sent a model's earlier reasoning, and so\nwhether a row's earlier-reasoning setting can be honoured.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "sends_earlier_reasoning",
+        "effort_levels",
+        "accepts_supplied_reasoning",
+        "drops_earlier_reasoning",
+        "carries_images",
+        "reads_images"
       ],
       "type": "object"
     },
@@ -6081,12 +6575,21 @@
       ],
       "type": "object"
     },
-    "ReplyControlResult": {
-      "additionalProperties": false,
-      "description": "Plain-text feedback from the control's handler after its action finishes.",
+    "ReplyControlOutcome": {
+      "description": "What a person's use of a reply control came to: the handler's feedback,\nand the reply it started where it asked for one.",
       "properties": {
         "message": {
           "type": "string"
+        },
+        "started_reply": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StartedReply"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -6290,6 +6793,25 @@
           "type": "string"
         }
       ]
+    },
+    "SavePluginSettingsSection": {
+      "additionalProperties": false,
+      "description": "Change the addressed section's values against the named revision.",
+      "properties": {
+        "revision": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "values": {
+          "$ref": "#/$defs/PluginSettingsEdit"
+        }
+      },
+      "required": [
+        "revision",
+        "values"
+      ],
+      "type": "object"
     },
     "SaveProviderSettings": {
       "properties": {
@@ -8806,6 +9328,16 @@
         "memory": {
           "$ref": "#/$defs/MemoryConfig"
         },
+        "model_effort_levels": {
+          "additionalProperties": {
+            "items": {
+              "$ref": "#/$defs/Effort"
+            },
+            "type": "array"
+          },
+          "description": "Effort levels the configured provider serves for each catalogue entry.",
+          "type": "object"
+        },
         "models": {
           "additionalProperties": {
             "$ref": "#/$defs/ModelSettings"
@@ -8844,6 +9376,7 @@
         "providers",
         "default_provider",
         "models",
+        "model_effort_levels",
         "default_model",
         "generation_presets",
         "sandbox",
@@ -9107,6 +9640,37 @@
         "args"
       ],
       "type": "object"
+    },
+    "StartedReply": {
+      "description": "A fresh reply a reply control started: the branch it runs on and its turn.",
+      "properties": {
+        "branch": {
+          "$ref": "#/$defs/ConversationBranchResponse"
+        },
+        "turn_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "branch",
+        "turn_id"
+      ],
+      "type": "object"
+    },
+    "StepFailureAction": {
+      "oneOf": [
+        {
+          "const": "report",
+          "description": "Show the failure and take the site's usual fallback.",
+          "type": "string"
+        },
+        {
+          "const": "stop",
+          "description": "Show the failure and end the reply as failed.",
+          "type": "string"
+        }
+      ]
     },
     "StepFiller": {
       "description": "What runs in a slot's place.",
@@ -9839,6 +10403,15 @@
           "$ref": "#/$defs/PythonExecuteToolConfig",
           "description": "Python execution, shared by python-backed features."
         },
+        "recent_result_images": {
+          "description": "How many of the most recent images that tool results carry reach\na model that reads images as images; older ones reach it as the\ntext naming where each is saved. Zero sends none. Unset, three.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "require_approval": {
           "default": [],
           "description": "Tools that ask a person before each call: a tool name, or a table\nwith `tool` and its own `timeout` and `timeout_policy`.",
@@ -9928,6 +10501,15 @@
           "$ref": "#/$defs/PythonExecuteToolConfig",
           "description": "Python execution, shared by python-backed features."
         },
+        "recent_result_images": {
+          "description": "How many of the most recent images that tool results carry reach\na model that reads images as images; older ones reach it as the\ntext naming where each is saved. Zero sends none. Unset, three.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "search": {
           "anyOf": [
             {
@@ -9987,7 +10569,7 @@
       "type": "string"
     },
     "ToolInvocation": {
-      "description": "A tool call by its content: the tool named and the arguments given.\n\nIt carries no call ID. A call is identified by the ID the model raised it\nunder, which stays the call's own through every rewrite and approval, so\nan invocation is always read beside the record or event holding that ID.\n\nA carrier of a call — its stored record, its view, the event that ends it\n— holds one in a field named `admitted_as`: the invocation the dispatcher\nhanded to execution in place of the raised call, where a hook replaced\nthe call's tool or arguments and the replacement passed every gate. The\nfield is absent where the call was handed over as raised, where nothing\nwas handed over, and where the call was refused after it was handed over\n(a location it then asked for was refused, so it ran nothing);\n[`ToolExecution`] says which, and how far the work got. The arguments are the ones the gates checked, before any secret\nthey refer to is resolved, and a carrier masks them as it masks the\nraised call's arguments; nothing bounds the size of either.",
+      "description": "A tool call by its content: the tool named and the arguments given.\n\nIt carries no call ID. A call is identified by the ID the model raised it\nunder, which stays the call's own through every rewrite and approval, so\nan invocation is always read beside the record or event holding that ID.\n\nA carrier of a call — its stored record, its view, the event that ends it\n— holds one in a field named `admitted_as`: the invocation the dispatcher\nhanded to execution in place of the raised call, where a hook replaced\nthe call's tool or arguments and the replacement passed every gate. The\nfield is absent where the call was handed over as raised, where nothing\nwas handed over, and where the call was refused after it was handed over\n(a location it then asked for was refused or left unanswered, so it ran\nnothing). Read beside the call's [`ToolExecution`], the record tells\napart a replacement that ran (its stage started, finished or unknown),\none handed over and stopped before its execution began (stage\n`not_started`, the field still present), and a call that ran nothing\nbecause it was refused (outcome `refused`, the field absent). The\narguments are the ones the gates checked, before any secret they refer\nto is resolved, and a carrier masks them as it masks the raised call's\narguments; nothing bounds the size of either.",
       "properties": {
         "arguments": true,
         "tool": {
@@ -10233,6 +10815,13 @@
           },
           "type": "array"
         },
+        "declined_placements": {
+          "description": "Packages whose declared placements this revision does not take:\ntheir steps and hooks run only where the revision places them itself.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "hooks": {
           "default": [],
           "items": {
@@ -10321,6 +10910,20 @@
           "description": "Whether the attachments present in both run in a different order —\norder is executable, since each hook at a point sees the event as\nthe one before left it.",
           "type": "boolean"
         },
+        "placements_declined": {
+          "description": "Packages whose declared placements the later revision declines and\nthe earlier one took.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "placements_readmitted": {
+          "description": "Packages whose declared placements the earlier revision declined and\nthe later one takes.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "steps_added": {
           "items": {
             "$ref": "#/$defs/TurnStep"
@@ -10363,17 +10966,30 @@
         "hooks_detached",
         "hooks_reordered",
         "branches_added",
-        "branches_removed"
+        "branches_removed",
+        "placements_declined",
+        "placements_readmitted"
       ],
       "type": "object"
     },
     "TurnGraphResponse": {
-      "description": "The graph as it stands: the active revision and every revision recorded.",
+      "description": "The graph as it stands: the active revision, every revision recorded,\nthe placements serving packages declare, and the graph they compose.",
       "properties": {
         "active": {
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "composed": {
+          "$ref": "#/$defs/TurnGraph",
+          "description": "The active revision with every placed declaration composed in. A\nturn runs a placed step or hook only where its package serves."
+        },
+        "placements": {
+          "description": "Every placement declared by a package serving in some scope, in the\norder the gateway composes them.",
+          "items": {
+            "$ref": "#/$defs/DeclaredPlacement"
+          },
+          "type": "array"
         },
         "revisions": {
           "items": {
@@ -10384,7 +11000,9 @@
       },
       "required": [
         "active",
-        "revisions"
+        "revisions",
+        "placements",
+        "composed"
       ],
       "type": "object"
     },
@@ -10661,6 +11279,17 @@
         "id": {
           "description": "The step's own name in the graph, unique across the live path and\nits branches.",
           "type": "string"
+        },
+        "placed_by": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlacementSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The package whose manifest placed this step, in the graph a turn\nserves. The gateway sets it; a proposed revision never carries it."
         },
         "position": {
           "$ref": "#/$defs/StepPosition"
@@ -11308,6 +11937,30 @@
             "availability",
             "input_tokens",
             "output_tokens"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Recorded spend on a failed call, combining input and output tokens.",
+          "properties": {
+            "availability": {
+              "const": "recorded_spend",
+              "type": "string"
+            },
+            "incomplete": {
+              "description": "Some usage is unknown, so the recorded spend is a lower bound.",
+              "type": "boolean"
+            },
+            "tokens": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "availability",
+            "tokens",
+            "incomplete"
           ],
           "type": "object"
         },
@@ -13591,7 +14244,7 @@
         },
         {
           "const": "call_did_not_settle",
-          "description": "The call never settled, so no usage was ever collected.",
+          "description": "The call did not complete and has no recorded usage.",
           "type": "string"
         }
       ]
@@ -14259,6 +14912,9 @@
     "plugin_list": {
       "$ref": "#/$defs/PluginListResponse"
     },
+    "plugin_settings_query": {
+      "$ref": "#/$defs/PluginSettingsQuery"
+    },
     "plugin_settings_section_values": {
       "$ref": "#/$defs/PluginSettingsSectionValues"
     },
@@ -14273,6 +14929,12 @@
     },
     "propose_turn_graph_request": {
       "$ref": "#/$defs/ProposeTurnGraphRequest"
+    },
+    "provider_capabilities": {
+      "$ref": "#/$defs/ProviderCapabilitiesResponse"
+    },
+    "provider_capabilities_request": {
+      "$ref": "#/$defs/ProviderCapabilitiesRequest"
     },
     "provider_sign_in_state": {
       "$ref": "#/$defs/ProviderSignInState"
@@ -14301,14 +14963,17 @@
     "reply_control_offers": {
       "$ref": "#/$defs/ReplyControlOffers"
     },
-    "reply_control_result": {
-      "$ref": "#/$defs/ReplyControlResult"
+    "reply_control_outcome": {
+      "$ref": "#/$defs/ReplyControlOutcome"
     },
     "restart_status": {
       "$ref": "#/$defs/RestartStatusResponse"
     },
     "rotate_secret_request": {
       "$ref": "#/$defs/RotateSecretRequest"
+    },
+    "save_plugin_settings_section": {
+      "$ref": "#/$defs/SavePluginSettingsSection"
     },
     "save_provider_settings": {
       "$ref": "#/$defs/SaveProviderSettings"
@@ -14574,11 +15239,13 @@
     "install_plugin_request",
     "plugin_enablement_request",
     "set_plugin_secret_binding",
+    "plugin_settings_query",
+    "save_plugin_settings_section",
     "plugin_settings_section_values",
     "reply_control_offers",
     "invoke_offered_reply_control",
     "invoke_reply_control",
-    "reply_control_result",
+    "reply_control_outcome",
     "turn_graph",
     "propose_turn_graph_request",
     "turn_graph_diff",
@@ -14596,6 +15263,8 @@
     "page_token_query",
     "save_security_settings",
     "model_discovery",
+    "provider_capabilities_request",
+    "provider_capabilities",
     "save_provider_settings",
     "restart_status",
     "provider_sign_in_state",

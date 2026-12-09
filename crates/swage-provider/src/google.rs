@@ -19,11 +19,14 @@ use swage_core::{
     TokenUsage, ToolCall, ToolCompletionRequest, ToolCompletionResponse, ToolReplayPart,
 };
 
-use crate::http::{provider_client_builder, request_destination, sse_stream_from_bytes};
+use crate::http::{
+    build_provider_client, provider_client_builder, request_destination, sse_stream_from_bytes,
+};
 use crate::provider::{
     CallObservation, CallReport, LlmProvider, ProviderConfig, ReasoningOrigin,
     spawn_stream_forwarder, stream_ended_early,
 };
+use swage_config::effort_control::google_effort_capability;
 
 /// The name this adapter's reasoning is kept under when its configuration
 /// names no provider.
@@ -141,6 +144,7 @@ fn text_part(text: &str, signature: Option<&str>) -> GeminiPart {
         function_call: None,
         function_response: None,
         thought_signature: signature.map(str::to_owned),
+        thought: None,
     }
 }
 
@@ -167,28 +171,6 @@ struct GenerateContentRequest {
 #[serde(rename_all = "camelCase")]
 struct GeminiThinkingConfig {
     thinking_budget: u32,
-}
-
-/// The documented Gemini 2.5 Flash control is a numeric thinking budget from
-/// zero through 24,576 tokens. The adapter vouches only for that family;
-/// catalogue declarations govern every other Google model.
-pub(crate) fn google_effort_capability(model: &str) -> Option<EffortCapability> {
-    let model = model.trim().to_ascii_lowercase();
-    if model.starts_with("gemini-2.5-flash-lite") {
-        Some(EffortCapability::Budget {
-            min_tokens: 512,
-            max_tokens: 24_576,
-            can_disable: true,
-        })
-    } else if model.starts_with("gemini-2.5-flash") {
-        Some(EffortCapability::Budget {
-            min_tokens: 1,
-            max_tokens: 24_576,
-            can_disable: true,
-        })
-    } else {
-        None
-    }
 }
 
 /// The request builder expresses an already-resolved control only.
@@ -228,6 +210,10 @@ struct GeminiPart {
     /// back on the same part so the model can resume from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     thought_signature: Option<String>,
+    /// Marks a part as the model's thinking; reasoning a step supplied goes
+    /// as such a part, opening the model's turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thought: Option<bool>,
 }
 
 /// Raw media bytes carried in a Gemini `inlineData` part.
@@ -282,6 +268,17 @@ struct GeminiFunctionResponse {
     id: Option<String>,
     name: String,
     response: serde_json::Value,
+    /// Images the function's result carries, as the multimodal function
+    /// responses of the Gemini API take them: inline data beside `response`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    parts: Vec<GeminiFunctionResponsePart>,
+}
+
+/// One image within a function response.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+struct GeminiFunctionResponsePart {
+    inline_data: GeminiBlob,
 }
 
 /// Generation configuration (temperature, max tokens, stop sequences).
@@ -520,22 +517,22 @@ impl GoogleProvider {
         let api_key = self.config.api_key.as_deref();
         let authenticated = api_key.is_some();
         // reqwest does not strip custom auth headers on cross-origin redirects.
-        let client = provider_client_builder(stream)
-            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                if authenticated
-                    && attempt
-                        .previous()
-                        .first()
-                        .is_some_and(|original| original.origin() != attempt.url().origin())
-                {
-                    return attempt.stop();
-                }
-                reqwest::redirect::Policy::default().redirect(attempt)
-            }))
-            .build()
-            .map_err(|error| ProviderError::InvalidConfig {
-                message: error.to_string(),
-            })?;
+        let builder = || {
+            provider_client_builder(stream).redirect(reqwest::redirect::Policy::custom(
+                move |attempt| {
+                    if authenticated
+                        && attempt
+                            .previous()
+                            .first()
+                            .is_some_and(|original| original.origin() != attempt.url().origin())
+                    {
+                        return attempt.stop();
+                    }
+                    reqwest::redirect::Policy::default().redirect(attempt)
+                },
+            ))
+        };
+        let client = build_provider_client(self.config.provider_id_or(ADAPTER), &url, builder)?;
         let mut request = client.post(url).json(body);
         if let Some(key) = self.config.api_key.as_deref() {
             let mut value =
@@ -599,6 +596,7 @@ impl GoogleProvider {
                     function_call: None,
                     function_response: None,
                     thought_signature: None,
+                    thought: None,
                 }],
             })
         };
@@ -608,7 +606,8 @@ impl GoogleProvider {
 
     /// `messages` as the request to `model` sends them, carrying the thought
     /// signatures this provider's `model` returned, unless the model is set
-    /// to have none sent back.
+    /// to have none sent back. Reasoning a step supplied opens its message
+    /// as a thought part.
     fn wire_contents(&self, messages: &[&ChatMessage], model: &str) -> Vec<GeminiContent> {
         Self::convert_messages(messages, &|kept| {
             self.config.sends_back(
@@ -641,7 +640,14 @@ impl GoogleProvider {
                     Role::System => "user", // Should not happen — system is extracted
                 };
 
-                let mut parts = Vec::new();
+                let mut parts: Vec<GeminiPart> = msg
+                    .supplied_reasoning()
+                    .map(|text| GeminiPart {
+                        thought: Some(true),
+                        ..text_part(text, None)
+                    })
+                    .into_iter()
+                    .collect();
 
                 if let Some(replay) = msg.tool_replay() {
                     parts.extend(Self::convert_tool_replay_parts(
@@ -686,6 +692,7 @@ impl GoogleProvider {
                         function_call: None,
                         function_response: None,
                         thought_signature: None,
+                        thought: None,
                     });
                 }
 
@@ -731,10 +738,14 @@ impl GoogleProvider {
                         }),
                         function_response: None,
                         thought_signature: signatures.by_call.get(call_id).cloned(),
+                        thought: None,
                     }]
                 }
                 ToolReplayPart::ToolResult {
-                    call_id, content, ..
+                    call_id,
+                    content,
+                    images,
+                    ..
                 } => vec![GeminiPart {
                     text: None,
                     inline_data: None,
@@ -748,8 +759,20 @@ impl GoogleProvider {
                             .unwrap_or(call_id)
                             .to_owned(),
                         response: serde_json::json!({ "result": content }),
+                        parts: images
+                            .iter()
+                            .filter_map(|image| {
+                                Some(GeminiFunctionResponsePart {
+                                    inline_data: GeminiBlob {
+                                        mime_type: image.media_type.clone(),
+                                        data: image.data.clone()?,
+                                    },
+                                })
+                            })
+                            .collect(),
                     }),
                     thought_signature: None,
+                    thought: None,
                 }],
             }))
             .collect()
@@ -776,6 +799,7 @@ impl GoogleProvider {
                 function_call: None,
                 function_response: None,
                 thought_signature: None,
+                thought: None,
             }
         } else {
             GeminiPart {
@@ -787,13 +811,15 @@ impl GoogleProvider {
                 function_call: None,
                 function_response: None,
                 thought_signature: None,
+                thought: None,
             }
         }
     }
 
     /// Build the request body for a text-only completion.
     fn build_request(&self, request: &CompletionRequest) -> GenerateContentRequest {
-        let (system_instruction, remaining) = Self::extract_system(&request.messages);
+        let messages = self.config.messages_for_model(&request.messages);
+        let (system_instruction, remaining) = Self::extract_system(&messages);
         let contents = self.wire_contents(
             &remaining,
             request.model.as_deref().unwrap_or(&self.config.model),
@@ -859,7 +885,8 @@ impl GoogleProvider {
 
     /// Build the request body for a tool-calling completion.
     fn build_tool_request(&self, request: &ToolCompletionRequest) -> GenerateContentRequest {
-        let (system_instruction, remaining) = Self::extract_system(&request.messages);
+        let messages = self.config.messages_for_model(&request.messages);
+        let (system_instruction, remaining) = Self::extract_system(&messages);
         let contents = self.wire_contents(
             &remaining,
             request.model.as_deref().unwrap_or(&self.config.model),
@@ -1186,9 +1213,7 @@ impl LlmProvider for GoogleProvider {
             let request = match request {
                 Ok(request) => request,
                 Err(error) => {
-                    let _ = tx.send(StreamChunk::Error {
-                        message: error.to_string(),
-                    });
+                    let _ = tx.send(crate::http::client_build_failure(error));
                     return;
                 }
             };
@@ -1974,6 +1999,7 @@ mod tests {
                         function_call: None,
                         function_response: None,
                         thought_signature: None,
+                        thought: None,
                     }],
                 }),
                 finish_reason: Some("STOP".into()),
@@ -2010,6 +2036,7 @@ mod tests {
                         }),
                         function_response: None,
                         thought_signature: None,
+                        thought: None,
                     }],
                 }),
                 finish_reason: Some("STOP".into()),
@@ -2208,6 +2235,51 @@ mod tests {
                 {"text": "Last part.", "thoughtSignature": "sig-last"},
             ])
         );
+    }
+
+    /// The image a tool result carries goes inside its function response as
+    /// inline data, for a model that reads images; for one that reads none
+    /// the response carries the result's text alone.
+    #[test]
+    fn a_tool_result_image_goes_inside_the_function_response() {
+        use crate::test_support::{RESULT_IMAGE, tool_result_image_body};
+        let read = tool_result_image_body(GoogleProvider::from_config, true);
+        let response = read["contents"]
+            .as_array()
+            .expect("contents")
+            .iter()
+            .flat_map(|content| content["parts"].as_array().cloned().unwrap_or_default())
+            .find_map(|part| part.get("functionResponse").cloned())
+            .expect("the call's response");
+        assert_eq!(
+            response["parts"],
+            serde_json::json!([{ "inlineData": { "mimeType": "image/png", "data": RESULT_IMAGE } }])
+        );
+        assert!(response["response"]["result"].is_string());
+        let unread = tool_result_image_body(GoogleProvider::from_config, false);
+        assert!(!unread.to_string().contains(RESULT_IMAGE));
+    }
+
+    /// Reasoning a step supplied opens the model's turn as a thought part
+    /// where the model accepts supplied reasoning, in the request the
+    /// inspector shows; otherwise the turn goes as it would with none.
+    #[test]
+    fn supplied_reasoning_opens_the_reply_as_a_thought_part_where_accepted() {
+        use crate::test_support::{SUPPLIED, supplied_reasoning_body};
+        let accepted = supplied_reasoning_body(GoogleProvider::from_config, true);
+        assert_eq!(
+            accepted["contents"][1]["parts"],
+            serde_json::json!([
+                { "text": SUPPLIED, "thought": true },
+                { "text": "Yes." },
+            ])
+        );
+        let refused = supplied_reasoning_body(GoogleProvider::from_config, false);
+        assert_eq!(
+            refused["contents"][1]["parts"],
+            serde_json::json!([{ "text": "Yes." }])
+        );
+        assert!(!refused.to_string().contains(SUPPLIED));
     }
 
     /// Kept signatures go back on the parts they came on: the call's on its

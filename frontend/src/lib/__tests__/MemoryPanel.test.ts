@@ -26,6 +26,8 @@ function gateway(options: {
   topic: Array<{ reference: string; summary: string | null }>;
   secondTopic?: Array<{ reference: string; summary: string | null }>;
   bodies: Record<string, string>;
+  sources?: Record<string, Array<{ position: number; content: string }>>;
+  threads?: Record<string, { session_id: string; messages: Array<{ position: number; content: string }> }>;
   instruct?: (body: unknown) => Response | Promise<Response>;
 }) {
   return vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -45,6 +47,14 @@ function gateway(options: {
       return body === undefined
         ? json({ error: "not found" }, 404)
         : json({ reference, summary: null, body });
+    }
+    if (url.pathname.startsWith("/api/conversations/")) {
+      const messages = options.sources?.[url.pathname.split("/").at(-1)!];
+      return messages ? json({ messages }) : json({ error: "not found" }, 404);
+    }
+    if (url.pathname.startsWith("/api/threads/")) {
+      const thread = options.threads?.[url.pathname.split("/").at(-1)!];
+      return thread ? json(thread) : json({ error: "not found" }, 404);
     }
     if (url.pathname === "/api/memory/instructions" && init?.method === "POST") {
       return options.instruct?.(JSON.parse(String(init.body))) ?? json({ error: "unexpected" }, 500);
@@ -88,19 +98,54 @@ describe("MemoryPanel", () => {
     const text = `<b>Fact</b> ${citation}
 (settings instruction, 2026-12-07)
 (conversation invalid, message 0)`;
-    gateway({
+    const requests = gateway({
       general: [{ reference: "general/profile", summary: null }],
       topic: [],
       bodies: { "general:general/profile": text },
+      sources: { "594632a2-1afb-4e1f-a7ab-5d7975ea1677": [{ position: 12, content: "I label beds north to south." }] },
     });
     component = mount(MemoryPanel, {
       target: document.body, props: { topics, page: { scope: "general", reference: "general/profile" } },
     });
-    await vi.waitFor(() => expect(document.querySelector("pre")?.textContent).toBe(text));
+    await vi.waitFor(() => expect(document.querySelector("pre")?.textContent)
+      .toBe(text.replace(citation, "I label beds north to south.")));
+    expect(requests.mock.calls.filter(([url]) => String(url).includes("/api/conversations/"))).toHaveLength(1);
     const links = document.querySelectorAll("pre a");
     expect(links).toHaveLength(1);
-    expect(links[0]?.textContent).toBe(citation);
+    expect(links[0]?.textContent).toBe("I label beds north to south.");
     expect(links[0]?.getAttribute("href")).toBe("/conversations/594632a2-1afb-4e1f-a7ab-5d7975ea1677#message-12");
+  });
+
+  it("links and labels two sources at the same position on different threads", async () => {
+    const conversationId = "594632a2-1afb-4e1f-a7ab-5d7975ea1677";
+    const branchId = "594632a2-1afb-4e1f-a7ab-5d7975ea1678";
+    const reference = "general/profile";
+    gateway({
+      general: [{ reference, summary: null }],
+      topic: [],
+      bodies: {
+        [`general:${reference}`]: `(conversation ${conversationId}, message 12)
+(conversation ${conversationId}, branch ${branchId}, message 12)`,
+      },
+      sources: { [conversationId]: [{ position: 12, content: "I take Fridays off." }] },
+      threads: {
+        [branchId]: {
+          session_id: conversationId,
+          messages: [{ position: 12, content: "I take Mondays off." }],
+        },
+      },
+    });
+    component = mount(MemoryPanel, {
+      target: document.body, props: { topics, page: { scope: "general", reference } },
+    });
+    const links = () => Array.from(document.querySelectorAll("pre a"));
+    await vi.waitFor(() => expect(links().map(link => link.textContent)).toEqual([
+      "I take Fridays off.", "I take Mondays off.",
+    ]));
+    expect(links().map(link => link.getAttribute("href"))).toEqual([
+      `/conversations/${conversationId}#message-12`,
+      `/conversations/${conversationId}?branch=${branchId}#branch-${branchId}-message-12`,
+    ]);
   });
 
   it("lists every page of the general scope and of each topic, and opens one to read", async () => {

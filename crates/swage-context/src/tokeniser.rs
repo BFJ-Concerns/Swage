@@ -4,7 +4,7 @@
 //! The trait is extensible for provider-specific counting in future.
 
 use swage_core::{message::ChatMessage, render_message_for_model_context};
-use tiktoken_rs::{CoreBPE, cl100k_base, o200k_base};
+use tiktoken_rs::{CoreBPE, cl100k_base_singleton, o200k_base_singleton};
 
 /// Synchronous token counting over text and message sequences.
 ///
@@ -28,8 +28,16 @@ pub trait Tokeniser: Send + Sync {
 /// (GPT-4o / o1 / o3 series) based on the model name supplied at
 /// construction. Accepts ~5–15% estimation error for non-OpenAI models —
 /// a reasonable trade-off for a synchronous, offline counter.
+///
+/// Each encoding is built once per process and shared: building one decodes
+/// its whole vocabulary and compiles its pattern, which costs more than the
+/// counting a turn does with it.
 pub struct TiktokenTokeniser {
-    bpe: CoreBPE,
+    bpe: &'static CoreBPE,
+    /// Whether reasoning a step supplied counts: it is sent only to a model
+    /// that accepts it, and counting it for any other would drop history
+    /// to make room for text the request leaves out.
+    counts_supplied_reasoning: bool,
 }
 
 impl TiktokenTokeniser {
@@ -40,12 +48,29 @@ impl TiktokenTokeniser {
     /// unknown model string.
     pub fn new(model: &str) -> Self {
         let bpe = if is_o200k_model(model) {
-            o200k_base().expect("o200k_base tokeniser failed to initialise")
+            o200k_base_singleton()
         } else {
             // cl100k_base is used for GPT-4, Claude, and unknown models.
-            cl100k_base().expect("cl100k_base tokeniser failed to initialise")
+            cl100k_base_singleton()
         };
-        Self { bpe }
+        Self {
+            bpe,
+            counts_supplied_reasoning: true,
+        }
+    }
+
+    /// This tokeniser counting reasoning a step supplied only where the
+    /// model it counts for `accepts` it.
+    #[must_use]
+    pub fn for_supplied_reasoning(mut self, accepts: bool) -> Self {
+        self.counts_supplied_reasoning = accepts;
+        self
+    }
+
+    /// Whether the model this tokeniser counts for accepts supplied
+    /// reasoning, so that it counts.
+    pub fn counts_supplied_reasoning(&self) -> bool {
+        self.counts_supplied_reasoning
     }
 }
 
@@ -80,8 +105,6 @@ impl Tokeniser for TiktokenTokeniser {
                 .encode_with_special_tokens(&msg.role().to_string())
                 .len();
 
-            // Image URL references carry no token cost here since the model bills
-            // image tokens separately via vision pricing.
             total += self
                 .bpe
                 .encode_with_special_tokens(&render_message_for_model_context(msg))
@@ -89,6 +112,13 @@ impl Tokeniser for TiktokenTokeniser {
 
             // Replayed reasoning is opaque, so it is estimated, not encoded.
             total += msg.reasoning_token_estimate();
+            if self.counts_supplied_reasoning {
+                total += msg.supplied_reasoning_token_estimate();
+            }
+
+            // An image is billed by its size, not as text, so each one the
+            // message carries is estimated from its pixels.
+            total += msg.image_token_estimate();
 
             // An explicit name field occupies its own tokens plus one separator.
             if let Some(name) = msg.name() {
@@ -117,6 +147,41 @@ mod tests {
 
     // ── count_text ────────────────────────────────────────────────────────────
 
+    /// A tool-result image carried to the model counts by its size; one read
+    /// only as its text reference adds nothing beyond that text.
+    #[test]
+    fn a_carried_tool_result_image_is_counted_by_its_size() {
+        let t = TiktokenTokeniser::new("gpt-4");
+        let image = |data: Option<&str>| swage_core::ToolResultImage {
+            path: "/out/shot.png".into(),
+            media_type: "image/png".into(),
+            width: Some(1000),
+            height: Some(750),
+            data: data.map(str::to_owned),
+        };
+        let result = |data| {
+            build_tool_round_messages(
+                &[ToolCall {
+                    call_id: "c1".into(),
+                    name: "browser_click".into(),
+                    arguments: serde_json::json!({}),
+                }],
+                &[ToolResult {
+                    call_id: "c1".into(),
+                    content: "{\"images\":[{\"path\":\"/out/shot.png\"}]}".into(),
+                    is_error: false,
+                }],
+                "",
+            )
+            .pop()
+            .expect("results message")
+            .with_result_images("c1", vec![image(data)])
+        };
+        let referenced = t.count_messages(&[result(None)]);
+        let carried = t.count_messages(&[result(Some("aW1hZ2U="))]);
+        assert_eq!(carried - referenced, 1000);
+    }
+
     #[test]
     fn replayed_reasoning_is_counted_with_its_message() {
         let t = TiktokenTokeniser::new("gpt-4");
@@ -133,6 +198,24 @@ mod tests {
             t.count_messages(&[reply]) + with_reasoning.reasoning_token_estimate()
         );
         assert!(with_reasoning.reasoning_token_estimate() >= 1000);
+    }
+
+    #[test]
+    fn supplied_reasoning_counts_only_for_a_model_that_accepts_it() {
+        let reply = text_message(Role::Assistant, "Counted.");
+        let supplied = reply
+            .clone()
+            .with_supplied_reasoning(Some("x".repeat(4000)));
+        let accepting = TiktokenTokeniser::new("gpt-4");
+        assert_eq!(
+            accepting.count_messages(std::slice::from_ref(&supplied)),
+            accepting.count_messages(std::slice::from_ref(&reply)) + 1000
+        );
+        let refusing = TiktokenTokeniser::new("gpt-4").for_supplied_reasoning(false);
+        assert_eq!(
+            refusing.count_messages(&[supplied]),
+            refusing.count_messages(&[reply])
+        );
     }
 
     #[test]

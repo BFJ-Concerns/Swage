@@ -47,7 +47,10 @@ tokio::task_local! {
 /// Run `completion` as one `plugin` asked for from inside an invocation.
 /// Its invocations run one at a time, so its own adapter could not serve
 /// the completion until that invocation ended: the adapter refuses it
-/// instead of waiting for ever.
+/// instead of waiting for ever. A turn a plugin waits on is marked through
+/// [`PluginInvocations::awaiting_turn`] instead, since its rounds run on
+/// tasks of their own; they carry the turn's attribution, and the adapter
+/// refuses them the same way.
 pub(crate) async fn completion_for_plugin<F: std::future::Future>(
     plugin: &str,
     completion: F,
@@ -166,9 +169,13 @@ impl AdapterRef {
             })
             .ok_or_else(unavailable)?;
 
-        if WAITING_PLUGIN
-            .try_with(|waiting| *waiting == binding.owner)
-            .unwrap_or(false)
+        let awaited_turn = attribution
+            .and_then(|scope| scope.turn_id)
+            .is_some_and(|turn_id| invocations.turn_awaited_by(turn_id, &binding.owner));
+        if awaited_turn
+            || WAITING_PLUGIN
+                .try_with(|waiting| *waiting == binding.owner)
+                .unwrap_or(false)
         {
             return Err(ProviderError::InvalidConfig {
                 message: format!(
@@ -268,11 +275,11 @@ impl EndpointTranslator for PluginEndpointTranslator {
         // A shared adapter's route is known only once this round binds.
         let owner = self.adapter.function.private_to.as_ref()?;
         let installed = self.plugins.read();
-        let plugin = installed.get(owner)?;
-        Function::provided_by(&plugin.manifest)
+        let active = installed.get(owner)?.active.as_ref()?;
+        Function::provided_by(&active.manifest)
             .any(|function| function == self.adapter.function)
             .then_some(())?;
-        plugin
+        active
             .manifest
             .provides
             .providers
@@ -326,7 +333,18 @@ impl ServingAdapter {
             .await;
         }
         tracing::warn!(plugin = %self.owner, %error, step, "provider adapter failed");
-        ProviderError::ProviderAnomaly(format!("The adapter '{}' could not {step}", self.label))
+        // A result of the wrong shape is the author's to mend, so what was
+        // wrong with it goes where the failure is shown, not to the log alone.
+        match error {
+            PluginError::UnreadableResult(detail) => ProviderError::ProviderAnomaly(format!(
+                "The adapter '{}' could not {step}: {detail}",
+                self.label
+            )),
+            _ => ProviderError::ProviderAnomaly(format!(
+                "The adapter '{}' could not {step}",
+                self.label
+            )),
+        }
     }
 }
 
@@ -388,9 +406,13 @@ pub async fn discover_models(
         base_url.trim_end_matches('/'),
         serving.declaration.models_path
     );
-    let mut get = reqwest::Client::new()
-        .get(&url)
-        .timeout(std::time::Duration::from_secs(30));
+    let client = swage_provider::http::build_client_for(&url, reqwest::Client::builder).map_err(
+        |reason| ProviderError::ClientUnavailable {
+            provider: serving.declaration.name.clone(),
+            message: reason,
+        },
+    )?;
+    let mut get = client.get(&url).timeout(std::time::Duration::from_secs(30));
     if let Some(key) = api_key {
         get = get.bearer_auth(key);
     }

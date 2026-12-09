@@ -147,7 +147,7 @@ fn plain_words(key: &str) -> String {
 const DOCUMENT_SETTINGS: &[(&str, &str)] = &[
     ("default_model", "Default model"),
     ("tools.search", "Web search"),
-    ("tools.search.provider_type", "Provider type (required)"),
+    ("tools.search.provider_type", "Search provider"),
     ("tools.search.base_url", "Base URL (required)"),
     ("sandbox.enabled", "Sandbox"),
     ("sandbox.network", "Sandbox network"),
@@ -161,7 +161,7 @@ const DOCUMENT_SETTINGS: &[(&str, &str)] = &[
     ("providers.*.adapter", "Adapter"),
     ("providers.*.api_key", "API key"),
     ("providers.*.api_key_env", "API key environment variable"),
-    ("providers.*.api_key_secret_ref", "Stored credential"),
+    ("providers.*.api_key_secret_ref", "Governed credential"),
     ("providers.*.has_credential", "Credential"),
     ("providers.*.plaintext_credentials", "Plaintext credentials"),
     ("models.*.default_effort", "Default effort"),
@@ -169,6 +169,15 @@ const DOCUMENT_SETTINGS: &[(&str, &str)] = &[
         "models.*.capabilities.reasoning_replay",
         "Earlier reasoning",
     ),
+    (
+        "models.*.capabilities.accepts_supplied_reasoning",
+        "Supplied reasoning",
+    ),
+    (
+        "models.*.capabilities.drops_earlier_reasoning",
+        "Reasoning before the last message",
+    ),
+    ("models.*.capabilities.reads_images", "Reads images"),
     ("models.*.generation_preset", "Model compatibility"),
     ("generation_presets.*.max_tokens", "Max tokens"),
     ("generation_presets.*.temperature", "Temperature"),

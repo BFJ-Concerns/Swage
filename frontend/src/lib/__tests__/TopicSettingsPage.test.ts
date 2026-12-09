@@ -169,6 +169,20 @@ describe("TopicSettingsPage", () => {
     expect(onSessionSignal).toBeUndefined();
   });
 
+  it("loads workspace attachments when a directly opened topic arrives after mount", async () => {
+    const selected = writable<Topic | null>(null);
+    const selectedTopic = fromStore(selected);
+    component = mount(TopicSettingsPage, {
+      target: document.body,
+      props: { get topic() { return selectedTopic.current; }, tab: "workspaces" },
+    });
+    await flushUi();
+    expect(topicsApi.listTopicWorkspaces).not.toHaveBeenCalled();
+    selected.set(topic);
+    await vi.waitFor(() => expect(topicsApi.listTopicWorkspaces).toHaveBeenCalledWith(topic.id));
+    await vi.waitFor(() => expect(document.body.textContent).toContain("/work/source"));
+  });
+
   it("waits for the workspace load before showing an empty list", async () => {
     let finish!: (value: Awaited<ReturnType<typeof topicsApi.listTopicWorkspaces>>) => void;
     vi.mocked(topicsApi.listTopicWorkspaces).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));

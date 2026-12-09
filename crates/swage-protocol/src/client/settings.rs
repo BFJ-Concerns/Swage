@@ -85,6 +85,41 @@ pub enum EffortCapability {
 }
 
 impl EffortCapability {
+    /// The levels a model serves as asked, lowest first: a level outside the
+    /// list is clamped to another, and an empty list means the model takes no
+    /// effort setting at all. `off` is in the list where the model can switch
+    /// reasoning off. The effort resolver never clamps other levels to it.
+    pub fn levels_served_as_asked(&self) -> Vec<Effort> {
+        let (mut levels, can_disable) = match self {
+            Self::None => return Vec::new(),
+            Self::Levels {
+                levels,
+                can_disable,
+            } => (
+                levels
+                    .iter()
+                    .copied()
+                    .filter(|level| *level != Effort::Off)
+                    .collect::<Vec<_>>(),
+                *can_disable,
+            ),
+            // A budget expresses every level as a distinct token count.
+            Self::Budget { can_disable, .. } => (
+                Effort::ALL
+                    .into_iter()
+                    .filter(|level| *level != Effort::Off)
+                    .collect(),
+                *can_disable,
+            ),
+        };
+        if can_disable {
+            levels.push(Effort::Off);
+        }
+        levels.sort();
+        levels.dedup();
+        levels
+    }
+
     /// A declaration that could not be honoured as written, named so the
     /// catalogue can refuse it at load rather than resolve nonsense.
     pub fn validate(&self) -> Result<(), String> {
@@ -230,10 +265,43 @@ pub struct ModelCapabilitiesConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub output_limit: Option<u32>,
+    /// Whether the model takes reasoning a plugin's step supplies on an
+    /// assistant message, sent in its provider's own form; absent, the
+    /// default for the provider's protocol applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub accepts_supplied_reasoning: Option<bool>,
+    /// Whether the provider drops reasoning from replies before the latest
+    /// user message, so that the model no longer sees it; absent, the
+    /// default for the provider's protocol applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub drops_earlier_reasoning: Option<bool>,
+    /// Whether the model reads images: those a person attaches, and those a
+    /// tool returns with its result. Absent, the default for the provider's
+    /// protocol applies, which is whether its adapter can carry images at
+    /// all; a model cannot be set to read images over an adapter that
+    /// cannot carry them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub reads_images: Option<bool>,
+    /// Whether requests ask the model for short replies, in the form its
+    /// provider's API takes that preference (OpenAI's low verbosity);
+    /// absent, what is known of the model on its provider's endpoint
+    /// applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub short_replies: Option<bool>,
 }
 impl ModelCapabilitiesConfig {
     pub fn is_empty(&self) -> bool {
-        self.reasoning_replay.is_none() && self.effort.is_none() && self.output_limit.is_none()
+        self.reasoning_replay.is_none()
+            && self.effort.is_none()
+            && self.output_limit.is_none()
+            && self.accepts_supplied_reasoning.is_none()
+            && self.drops_earlier_reasoning.is_none()
+            && self.reads_images.is_none()
+            && self.short_replies.is_none()
     }
 }
 
@@ -482,6 +550,8 @@ pub struct SettingsResponse {
     pub providers: BTreeMap<String, ProviderSettings>,
     pub default_provider: String,
     pub models: BTreeMap<String, ModelSettings>,
+    /// Effort levels the configured provider serves for each catalogue entry.
+    pub model_effort_levels: BTreeMap<String, Vec<Effort>>,
     pub default_model: String,
     pub generation_presets: HashMap<String, GenerationPresetConfig>,
     pub sandbox: SandboxConfig,
@@ -491,12 +561,16 @@ pub struct SettingsResponse {
     pub can_restart: bool,
 }
 
-/// Model catalogue the Settings page read before making its edits.
+/// Providers, models, generation presets and defaults the Settings page
+/// read before editing.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct ModelCatalogueBaseline {
+    pub default_provider: String,
+    pub providers: HashMap<String, SaveProviderSettings>,
     pub default_model: String,
     pub models: HashMap<String, ModelSettings>,
+    pub generation_presets: HashMap<String, GenerationPresetConfig>,
 }
 
 /// A general settings save. The sandbox and approval requirements are saved
@@ -537,6 +611,59 @@ pub struct ModelDiscoveryResponse {
     pub provider_id: String,
     pub models: Vec<DiscoveredModel>,
 }
+/// A provider's protocol and model rows as the Settings page holds them,
+/// saved or not, to be answered with what a turn on that provider does
+/// with each model.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderCapabilitiesRequest {
+    pub protocol: ProviderProtocol,
+    /// Model rows keyed as in the catalogue.
+    pub models: BTreeMap<String, ModelCapabilitiesDraft>,
+}
+
+/// One model row: the model the provider serves, and the effort control the
+/// row declares, if it declares one.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(optional_fields = nullable)]
+pub struct ModelCapabilitiesDraft {
+    pub model_id: String,
+    #[serde(default)]
+    pub effort: Option<EffortCapability>,
+}
+
+/// What a turn on the provider does with each model row.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ProviderCapabilitiesResponse {
+    /// Whether the provider can be sent a model's earlier reasoning, and so
+    /// whether a row's earlier-reasoning setting can be honoured.
+    pub sends_earlier_reasoning: bool,
+    /// The effort levels each row's model is served at as asked, lowest
+    /// first; empty where the provider's requests carry no effort for it.
+    pub effort_levels: BTreeMap<String, Vec<Effort>>,
+    /// Whether a model on the provider takes reasoning a plugin's step
+    /// supplies, where its row sets nothing.
+    pub accepts_supplied_reasoning: ProtocolDefault,
+    /// Whether the provider drops reasoning from replies before the latest
+    /// user message, where a row sets nothing.
+    pub drops_earlier_reasoning: ProtocolDefault,
+    /// Whether the provider's adapter can carry images at all, and so
+    /// whether a row may be set to read them.
+    pub carries_images: bool,
+    /// Whether a model on the provider reads images, where its row sets
+    /// nothing.
+    pub reads_images: ProtocolDefault,
+}
+
+/// The answer a provider's protocol gives a model that sets nothing of its
+/// own, and what that answer rests on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ProtocolDefault {
+    pub answer: bool,
+    pub grounds: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 pub struct RestartStatusResponse {

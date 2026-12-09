@@ -3,6 +3,7 @@
 
 pub mod agent_guidance;
 pub mod discovery;
+pub mod effort_control;
 pub mod error;
 pub mod instructions;
 mod masked_string;
@@ -26,16 +27,17 @@ pub const RESERVED_WORKFLOW_AGENT_ID: &str = "__workflow_ephemeral__";
 // Resolved config types
 pub use masked_string::MaskedString;
 pub use model::{
-    AccessGateMode, AttachmentsConfig, BrowserScreenshotPolicy, BrowserToolConfig, ChannelsConfig,
-    CommunicationConfig, ContextConfig, ContextTransferConfig, ContextTransferField,
-    ContextTransferMode, ContextTransferTargetConfig, GenerationConfig, GenerationPresetConfig,
-    HierarchyLevel, HitlConfig, JudgeConfig, LogLevel, LoggingConfig, MemoryConfig,
-    ModelCapabilitiesConfig, ModelCatalogConfig, ModelEndpointConfig, ModelPricing,
+    AccessGateMode, AnswerSource, AttachmentsConfig, BrowserScreenshotPolicy, BrowserToolConfig,
+    ChannelsConfig, CommunicationConfig, ContextConfig, ContextTransferConfig,
+    ContextTransferField, ContextTransferMode, ContextTransferTargetConfig, GenerationConfig,
+    GenerationPresetConfig, HierarchyLevel, HitlConfig, JudgeConfig, LogLevel, LoggingConfig,
+    MemoryConfig, ModelCapabilitiesConfig, ModelCatalogConfig, ModelEndpointConfig, ModelPricing,
     ObservabilityConfig, OutputConfig, PlaintextCredentialPolicy, PricingConfig, Protocol,
     ProviderCatalogConfig, ProviderEndpointConfig, ProviderRoute, PythonExecuteToolConfig,
     PythonRuntimePolicy, QuestionTimers, ReasoningReplay, RequireApprovalEntry, ResolvedConfig,
     SandboxConfig, SandboxNetwork, SearchProviderConfig, ServerConfig, SessionsConfig,
-    TelegramChannelConfig, ToolConfig, ToolPermissionConfig, VoiceConfig, resolve_provider_route,
+    SettledAnswer, TelegramChannelConfig, ToolConfig, ToolPermissionConfig, VoiceConfig,
+    resolve_provider_route,
 };
 
 // Error types

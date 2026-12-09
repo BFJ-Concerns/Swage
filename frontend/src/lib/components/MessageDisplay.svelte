@@ -120,6 +120,7 @@
   import ToolCallDisplay from "./ToolCallDisplay.svelte";
   import ReplyControls from "./ReplyControls.svelte";
   import { listReplyControls, type AvailableReplyControl } from "../api/plugins";
+  import type { StartedReply } from "../protocol/StartedReply";
   import TurnContextInspectorTrigger from "./TurnContextInspectorTrigger.svelte";
 
   /**
@@ -157,11 +158,16 @@
     /** Injected by App.svelte — provides streaming state. */
     streamingStore?: StreamingStore;
     displayPreferences?: DisplayPreferences;
+    threadAbandoned?: boolean;
     onNavigate?: (path: string) => void;
     sendRequest?: (content: string, attachments?: MessageAttachment[]) => void | Promise<string | null>;
   }
 
-  let { store, streamingStore, onNavigate, sendRequest, displayPreferences = DEFAULT_DISPLAY_PREFERENCES }: Props = $props();
+  let {
+    store, streamingStore, onNavigate, sendRequest,
+    displayPreferences = DEFAULT_DISPLAY_PREFERENCES,
+    threadAbandoned = false,
+  }: Props = $props();
 
   function messageLinks(node: HTMLElement) {
     return {
@@ -208,6 +214,7 @@
   }
 
   let previousView = "";
+  let previousSourceTarget: Element | null = null;
   let previousInput: string | undefined;
   let previousQueuedInput: string | undefined;
 
@@ -215,7 +222,7 @@
     const element = scrollEl;
     const view = `${store?.activeConversation?.id ?? ""}/${store?.activeThreadId ?? ""}`;
     const lastInput = messages.findLast(isPersonsMessage)?.client_id;
-    const lastQueuedInput = queued.at(-1)?.client_id;
+    const lastQueuedInput = waiting.at(-1)?.client_id ?? queued.at(-1)?.client_id;
     const opened = view !== previousView;
     const sent = (lastInput && lastInput !== previousInput) ||
       (lastQueuedInput && lastQueuedInput !== previousQueuedInput);
@@ -228,13 +235,19 @@
 
     if (!element) return;
     if (opened || sent) userScrolledUp = false;
-    if (userScrolledUp) return;
+    const scrolledUp = userScrolledUp;
+    const sourceFragment = fragment;
 
     const frame = requestAnimationFrame(() => {
       // On a direct link, the row arrives after the browser's fragment lookup.
-      const target = opened && (element.querySelector(":target") ?? document.getElementById(fragment.slice(1)));
-      if (target && element.contains(target)) target.scrollIntoView({ block: "start" });
-      else element.scrollTop = element.scrollHeight;
+      const target = sourceFragment ? document.getElementById(sourceFragment.slice(1)) : null;
+      const source = target && element.contains(target) ? target : null;
+      if (source && (opened || source !== previousSourceTarget)) {
+        source.scrollIntoView({ block: "start" });
+      } else if (!scrolledUp) {
+        element.scrollTop = element.scrollHeight;
+      }
+      previousSourceTarget = source;
     });
     return () => cancelAnimationFrame(frame);
   });
@@ -278,6 +291,9 @@
   const stream = $derived(
     streamingStore?.streamFor?.(store?.activeConversation?.id ?? null),
   );
+  const waiting = $derived((stream?.waitingSends ?? []).filter(
+    (send) => send.thread_id === (store?.activeThreadId ?? null),
+  ));
   const streamInView = $derived(
     (stream?.threadId ?? store?.activeConversation?.root_thread_id ?? null) ===
       (threadInView ?? null),
@@ -484,11 +500,18 @@
     }
   }
 
+  // A reply control's fresh reply runs on a branch of its own, opened as
+  // "Ask again" opens its branch while the person is still in the
+  // conversation the control was used in.
+  async function openStartedReply(conversation: string, reply: StartedReply) {
+    await store?.openBranch?.(conversation, reply.branch);
+  }
+
   // What Retry resends for a failed turn, shown on the message holding the
   // turn's account: the request itself when no reply came, or — under a
   // partial reply — the request that partial reply answered.
   function retryRequest(message: (typeof messages)[number]): ReturnType<typeof turnRequest> {
-    if (message.turn_state !== "failed" || !isLastTurnMessage(message)) return null;
+    if (threadAbandoned || message.turn_state !== "failed" || !isLastTurnMessage(message)) return null;
     if (endedWithoutReply(message) && !message.turn_id) return message;
     return turnRequest(message);
   }
@@ -566,17 +589,18 @@
       <p class="empty-help">Pick up a conversation from the selector above, or start a new one there.</p>
       <p class="empty-label">Empty · Conversation</p>
     </div>
-  {:else if messages.length === 0 && !isStreaming}
+  {:else if messages.length === 0 && !isStreaming && !store?.historyRecoveryIncomplete
+    && queued.length === 0 && waiting.length === 0}
     <!-- Conversation created but no messages exchanged yet. -->
     <div class="empty-state">
       <p class="empty-headline">No messages</p>
-      <p class="empty-help">Send a message below to start the conversation.</p>
+      {#if !threadAbandoned}<p class="empty-help">Send a message below to start the conversation.</p>{/if}
     </div>
   {:else}
     <!-- ---- Committed messages from conversation history ---- -->
     {#each messages as message (message.id ?? message.timestamp)}
       {@const isReply = message.role === "assistant"}
-      {@const anchor = store?.activeThreadId || message.position == null ? undefined : messageAnchor(message.position)}
+      {@const anchor = message.position == null ? undefined : messageAnchor(message.position, store?.activeThreadId)}
       <div
         class="message"
         id={anchor}
@@ -660,7 +684,7 @@
             {/if}
           </div>
         {/if}
-        {#if message.origin === "platform" && message.turn_state === "refused" && streamingStore}
+        {#if message.origin === "platform" && message.turn_state === "refused" && streamingStore && !threadAbandoned}
           {@const input = turnRequest(message)}
           {#if input !== null}
             <button class="branch-link" disabled={isStreaming} onclick={() => retry(input)}>Retry request</button>
@@ -680,6 +704,11 @@
             </p>
           {/if}
         {/if}
+        {#each message.step_failure_notices ?? [] as notice}
+          {#if notice !== message.failure_message}
+            <p class="interrupted-notice">{notice}</p>
+          {/if}
+        {/each}
         {#if message.failure_message && isLastTurnMessage(message)}
           {@render failureNotice(message.failure_message, message.model, retryRequest(message), message.turn_state === "interrupted")}
         {/if}
@@ -707,6 +736,7 @@
               turnId={message.turn_id}
               threadId={message.thread_id ?? threadInView ?? null}
               controls={replyControls}
+              onReplyStarted={openStartedReply}
             />
           {/key}
         {/if}
@@ -746,16 +776,6 @@
         {/each}
       </div>
     {/if}
-
-    <!-- ---- Messages held for the next turn ---- -->
-    {#each queued as held (held.id)}
-      <div class="message queued" class:user={held.origin === "user"} aria-label="Queued message">
-        <span class="role-label" class:user-label={held.origin === "user"}>
-          {authorLabel({ role: "user", origin: held.origin })} · queued
-        </span>
-        <div class="message-content user-content queued-content">{held.content}{@render attachedImages(held.attachments)}</div>
-      </div>
-    {/each}
 
     <!-- ---- Live streaming content: grows as tokens arrive ---- -->
     {#if isGenerating || streamedContent}
@@ -797,12 +817,44 @@
 
     {#if store?.historyRecoveryIncomplete}
       <p class="interrupted-notice" role="status">Could not recover the complete conversation. The messages and queue shown may be incomplete.</p>
+      {#if store.selectThread}
+        <button type="button" class="branch-link" onclick={() => store?.selectThread?.(store.activeThreadId ?? null)}>Retry reading thread</button>
+      {/if}
     {/if}
 
     <!-- ---- Turn error: shown inline after any partial response ---- -->
     {#if turnError && !recordedFailure}
       {@render failureNotice(turnError.message, undefined, null, liveInterruption)}
     {/if}
+
+    <!-- ---- Messages held for the next turn ---- -->
+    {#each queued as held (held.id)}
+      <div class="message queued" class:user={held.origin === "user"} aria-label="Queued message">
+        <span class="role-label" class:user-label={held.origin === "user"}>
+          {authorLabel({ role: "user", origin: held.origin })} · queued
+        </span>
+        <div class="message-content user-content queued-content">{held.content}{@render attachedImages(held.attachments)}</div>
+      </div>
+    {/each}
+    <!-- Sent while the turn runs, not yet held or run by the gateway. -->
+    {#each waiting as send (send.client_id)}
+      <div class="message queued user" aria-label="Waiting message">
+        <span class="role-label user-label">You · {send.unconfirmed ? "not confirmed" : "waiting"}</span>
+        <div class="message-content user-content queued-content">{send.content}{@render attachedImages(send.attachments)}</div>
+        {#if send.unconfirmed}
+          <p class="waiting-note" role="status">{send.unconfirmed}</p>
+          <div class="error-actions">
+            {#if !threadAbandoned}
+              <button type="button" class="branch-link" onclick={() => {
+                if (streamingStore?.clearUnconfirmedSend?.(send.client_id)) retry(send);
+              }}>Send again</button>
+            {/if}
+            <button type="button" class="branch-link"
+              onclick={() => streamingStore?.clearUnconfirmedSend?.(send.client_id)}>Clear</button>
+          </div>
+        {/if}
+      </div>
+    {/each}
   {/if}
 </div>
 
@@ -1020,6 +1072,12 @@
   .message.queued .queued-content {
     opacity: 0.7;
     border-style: dashed;
+  }
+
+  .waiting-note {
+    margin: 4px 0 0;
+    font-size: var(--font-meta);
+    color: var(--ink-soft);
   }
 
   /* ---- Message content ---------------------------------------------------- */

@@ -42,20 +42,18 @@ pub use voice::{
     VoiceProvider,
 };
 
-/// Effort control documented by the completion adapter for this model.
-/// Codex declares its capabilities through its own runtime.
-pub fn documented_effort_capability(
-    protocol: &swage_config::Protocol,
-    model: &str,
-) -> Option<swage_core::EffortCapability> {
+/// The address that lists the models served at `base_url`, joined to it as
+/// the protocol's adapter joins its request paths, so a Base URL lists
+/// models from the same place a turn sends its requests. `None` for a
+/// protocol whose adapter has no listing of its own.
+pub fn model_listing_url(protocol: &swage_config::Protocol, base_url: &str) -> Option<String> {
     use swage_config::Protocol;
 
     match protocol {
-        Protocol::Anthropic => anthropic::model_effort_capability(model),
+        Protocol::Anthropic => Some(format!("{base_url}/v1/models")),
         Protocol::OpenAi | Protocol::OpenAiResponses | Protocol::OpenRouter => {
-            openai::model_effort_capability(model)
+            Some(format!("{base_url}/models"))
         }
-        Protocol::Google => google::google_effort_capability(model),
-        Protocol::Codex | Protocol::Plugin => None,
+        Protocol::Google | Protocol::Codex | Protocol::Plugin => None,
     }
 }

@@ -6,14 +6,15 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use swage_core::ToolError;
-use swage_protocol::client::plugin::{PluginSettingValue, PluginSettingsSectionValues};
+use swage_protocol::client::plugin::{PluginSettingsEdit, SavePluginSettingsSection};
 use swage_tool::{
     configuration, context::ToolContext, normalisation::without_ignored_arguments,
     session_policy::CallEffect,
 };
 
 use crate::config_change::ConfigChangeCaller;
-use crate::plugin::{PluginService, PluginServiceError};
+use crate::plugin::{PluginServiceError, settings};
+use crate::state::AppState;
 
 pub struct PluginSettingsTool;
 
@@ -26,12 +27,14 @@ enum Request {
     Read {
         plugin: String,
         section: String,
+        key: Option<String>,
     },
     Save {
         plugin: String,
         section: String,
+        key: Option<String>,
         revision: u32,
-        values: BTreeMap<String, PluginSettingValue>,
+        values: PluginSettingsEdit,
     },
 }
 
@@ -72,29 +75,29 @@ impl super::Tool for PluginSettingsTool {
             "Plugin settings require a gateway session.",
         )?;
         let settings = match request {
-            Request::List => return list_sections(&state.plugins).await,
-            Request::Read { plugin, section } => {
-                state
-                    .plugins
-                    .settings_section_values(&plugin, &section)
-                    .await
-            }
+            Request::List => return list_sections(state).await,
+            Request::Read {
+                plugin,
+                section,
+                key,
+            } => settings::read(state, &plugin, &section, key.as_deref()).await,
             Request::Save {
                 plugin,
                 section,
+                key,
                 revision,
                 values,
             } => {
                 let caller = ConfigChangeCaller::from_tool(PLUGIN_SETTINGS, context)?;
-                state
-                    .plugins
-                    .save_settings_section(
-                        &plugin,
-                        &section,
-                        PluginSettingsSectionValues { revision, values },
-                        caller,
-                    )
-                    .await
+                settings::save(
+                    state,
+                    &plugin,
+                    &section,
+                    key.as_deref(),
+                    SavePluginSettingsSection { revision, values },
+                    caller,
+                )
+                .await
             }
         }
         .map_err(map_service_error)?;
@@ -102,8 +105,9 @@ impl super::Tool for PluginSettingsTool {
     }
 }
 
-async fn list_sections(service: &PluginService) -> Result<Value, ToolError> {
-    let plugins: Vec<_> = service
+async fn list_sections(state: &AppState) -> Result<Value, ToolError> {
+    let plugins: Vec<_> = state
+        .plugins
         .list()
         .await
         .map_err(map_service_error)?
@@ -120,13 +124,20 @@ async fn list_sections(service: &PluginService) -> Result<Value, ToolError> {
                         .into_iter()
                         .map(|(name, field)| (name, field.label))
                         .collect();
-                    json!({ "name": section.name, "label": section.label, "fields": fields })
+                    let mut entry =
+                        json!({ "name": section.name, "label": section.label, "fields": fields });
+                    if let Some(dimension) = section.varies_by {
+                        entry["varies_by"] = json!(dimension);
+                    }
+                    entry
                 })
                 .collect();
             json!({ "name": plugin.name, "sections": sections })
         })
         .collect();
-    Ok(json!({ "plugins": plugins }))
+    let mut models: Vec<_> = state.active_config().models.entries.into_keys().collect();
+    models.sort();
+    Ok(json!({ "plugins": plugins, "keys": { "model": models } }))
 }
 
 fn invalid(message: String) -> ToolError {
@@ -141,12 +152,15 @@ fn map_service_error(error: PluginServiceError) -> ToolError {
     match error {
         PluginServiceError::Refused(_)
         | PluginServiceError::NotFound(_)
+        | PluginServiceError::TopicNotFound(_)
         | PluginServiceError::Stale(_) => invalid(error.to_string()),
-        PluginServiceError::Unrecorded(_) => ToolError::ExecutionFailed {
-            name: PLUGIN_SETTINGS.into(),
-            message: error.to_string(),
+        PluginServiceError::Unrecorded(_) | PluginServiceError::Incomplete(_) => {
+            ToolError::ExecutionFailed {
+                name: PLUGIN_SETTINGS.into(),
+                message: error.to_string(),
+            }
+            .after_execution()
         }
-        .after_execution(),
         PluginServiceError::Storage(_) => ToolError::ExecutionFailed {
             name: PLUGIN_SETTINGS.into(),
             message:

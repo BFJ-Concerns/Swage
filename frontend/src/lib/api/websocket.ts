@@ -106,17 +106,22 @@ export function createWebSocketClient(
     for (const handler of statusHandlers) handler(status, message, sentPendingMessages);
   }
 
-  // A frame could not be delivered and will not be retried. Surfaced as a
-  // turn error rather than swallowed: the streaming store treats it like any
-  // other failed turn, so the UI never shows a working timer for a message
-  // that went nowhere.
-  function emitDeliveryFailure(): void {
+  function emitDeliveryFailure(frame: ClientEvent): void {
     const deliveryError: ServerEvent = {
       type: "error",
-      code: "not_connected",
-      message: "Not connected to the conversation — the message was not sent.",
+      code: frame.type === "send_message" ? "not_connected" : "frame_not_sent",
+      message: frame.type === "send_message"
+        ? "Not connected to the conversation — the message was not sent."
+        : "Not connected to the conversation — the action was not sent.",
+      ...(frame.type === "send_message" && frame.client_id ? { deliveryClientId: frame.client_id } : {}),
     };
     for (const handler of eventHandlers) handler(deliveryError);
+  }
+
+  function takePendingFrames(): ClientEvent[] {
+    const frames = pendingFrames;
+    pendingFrames = [];
+    return frames;
   }
 
   function scheduleReconnect(): void {
@@ -150,12 +155,10 @@ export function createWebSocketClient(
         // paired: the same as a socket that failed to open.
         if (thisAttempt !== attempt) return;
         readingAddress = false;
-        if (pendingFrames.length > 0) {
-          pendingFrames = [];
-          emitDeliveryFailure();
-        }
+        const frames = takePendingFrames();
         emitStatus("reconnecting");
-        scheduleReconnect();
+        frames.forEach(emitDeliveryFailure);
+        if (thisAttempt === attempt) scheduleReconnect();
       },
     );
   }
@@ -190,13 +193,11 @@ export function createWebSocketClient(
             ...parsed,
             message: "This conversation is open in another tab. Switch to that tab to continue, or close it and retry here.",
           };
-          if (pendingFrames.length > 0) {
-            pendingFrames = [];
-            emitDeliveryFailure();
-          }
+          const frames = takePendingFrames();
           ws = null;
           socket.close(1000, "connection refused");
           emitStatus("error", parsed.message);
+          frames.forEach(emitDeliveryFailure);
           // Ownership refusal describes this connection, not the running turn.
           return;
         }
@@ -225,14 +226,13 @@ export function createWebSocketClient(
       // A replaced socket can close after its successor has opened. It no
       // longer owns this client's status or reconnect timer.
       if (ws !== socket) return;
-      if (pendingFrames.length > 0) {
-        pendingFrames = [];
-        // After the upgrade the gateway may already have read these frames.
-        // Reconnect to recover their state without reporting failure or resending.
-        if (!opened) emitDeliveryFailure();
-      }
+      // After the upgrade the gateway may already have read these frames.
+      // Reconnect to recover their state without reporting failure or resending.
+      const frames = takePendingFrames();
       emitStatus("reconnecting");
       if (!opened) {
+        frames.forEach(emitDeliveryFailure);
+        if (ws !== socket) return;
         // Browsers hide the HTTP upgrade response. Ask the detail endpoint
         // whether this conversation can still be opened; network/server
         // failures remain retryable, while a missing or invalid id does not.
@@ -279,7 +279,7 @@ export function createWebSocketClient(
     send(event: ClientEvent): void {
       // Callers should not need to track readyState themselves: an open
       // socket sends now, a connecting one queues for the open flush, and
-      // anything else is a delivery failure surfaced as a turn error.
+      // anything else reports which send failed.
       if (ws !== null && ws.readyState === WebSocket.OPEN) {
         if (!ownershipConfirmed) pendingFrames.push(event);
         ws.send(JSON.stringify(event));
@@ -289,7 +289,7 @@ export function createWebSocketClient(
         pendingFrames.push(event);
         return;
       }
-      emitDeliveryFailure();
+      emitDeliveryFailure(event);
     },
 
     disconnect(): void {

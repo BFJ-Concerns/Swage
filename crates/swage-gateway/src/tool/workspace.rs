@@ -9,9 +9,7 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use swage_core::ToolError;
 use swage_protocol::client::question::LocationAccess;
-use swage_tool::context::ToolContext;
-
-const TOOL_OUTPUT_ROOT: &str = ".swage/tool-output";
+use swage_tool::context::{TOOL_OUTPUT_ROOT, ToolContext};
 
 /// The text classification sample size, before completing a split character.
 const BINARY_SAMPLE_BYTES: usize = 8192;

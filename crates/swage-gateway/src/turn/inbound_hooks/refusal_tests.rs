@@ -82,6 +82,7 @@ async fn state_with_refusing_plugin(
         point: HookPoint::MessageInbound,
         plugin: "refuser".into(),
         mode: HookMode::Veto,
+        placed_by: None,
     });
     let revision = state.turn_graph.propose(graph, None).await.unwrap();
     assert_eq!(
@@ -526,12 +527,14 @@ async fn shared_inbound_hook_draws_once_and_keeps_its_ordered_position() {
             point: HookPoint::MessageInbound,
             plugin: "normalise-a".into(),
             mode: HookMode::Rewrite,
+            placed_by: None,
         },
         HookAttachment {
             function: None,
             point: HookPoint::MessageInbound,
             plugin: "tail".into(),
             mode: HookMode::Rewrite,
+            placed_by: None,
         },
     ];
     let revision = state.turn_graph.propose(graph.clone(), None).await.unwrap();

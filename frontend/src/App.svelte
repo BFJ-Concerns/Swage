@@ -34,6 +34,7 @@
     createStreamingStore,
     withConversationAutoCreate,
     type ConversationCreation,
+    type WaitingSend,
   } from "./lib/stores/streaming";
   import { createTopicStore } from "./lib/stores/topics";
   import { watchOpenConversation } from "./lib/open-conversation-updates";
@@ -54,11 +55,20 @@
   // ---------------------------------------------------------------------------
 
   const topicStore = createTopicStore();
-  const conversationStore = createConversationStore();
+  let streamingStore: ReturnType<typeof createStreamingStore>;
+  const waitingSendsBeforeReconnect = new WeakSet<WaitingSend>();
+  const conversationStore = createConversationStore(
+    (record, threadId, checkMissing) => {
+      streamingStore.reconcileWaitingSends(record.id, threadId, record.messages, record.queued, checkMissing);
+    },
+    (conversationId, threadId) => new Set(streamingStore.streamFor(conversationId).waitingSends
+      .filter((send) => send.thread_id === threadId && waitingSendsBeforeReconnect.has(send))
+      .map((send) => send.client_id)),
+    (conversationId, threadId) => router.replaceConversationThread(conversationId, threadId),
+  );
 
   // A turn can outlive its socket and the view that sent it. Keep its
   // thread and generation until the gateway record accounts for the ending.
-  let streamingStore: ReturnType<typeof createStreamingStore>;
   type TurnRecovery = {
     generation: number;
     threadId: string | null;
@@ -132,6 +142,13 @@
     onReconnect: (conversationId, sentPendingMessages) => {
       streamingStore.clearConnectionError(conversationId);
       const stream = streamingStore.streamFor(conversationId);
+      // Frames flushed on reconnect may still be on their way. Keep earlier
+      // sends eligible for later reads if the first read fails or finds a turn running.
+      if (!sentPendingMessages) {
+        for (const send of stream.waitingSends) {
+          if (!send.unconfirmed) waitingSendsBeforeReconnect.add(send);
+        }
+      }
       if (connectionStore.hasLocalStream(conversationId)) {
         recoveringTurns.set(conversationId, {
           generation: stream.activeTurnGeneration,
@@ -144,10 +161,13 @@
       const recovery = recoveringTurn(conversationId);
       if (recovery) void refreshRecoveringTurn(conversationId, recovery);
 
-      const selectedThread = conversationStore.activeThreadId ?? null;
-      if (conversationStore.activeConversation?.id === conversationId &&
-          (!recovery || conversationStore.branchIdFor(conversationId, recovery.threadId) !== selectedThread)) {
-        void conversationStore.refreshConversationRecord(conversationId, selectedThread, { reportFailure: true });
+      const threads = new Set(stream.waitingSends.map((send) => send.thread_id));
+      if (conversationStore.activeConversation?.id === conversationId) {
+        threads.add(conversationStore.activeThreadId ?? null);
+      }
+      if (recovery) threads.delete(conversationStore.branchIdFor(conversationId, recovery.threadId));
+      for (const threadId of threads) {
+        void conversationStore.refreshConversationRecord(conversationId, threadId, { reportFailure: true });
       }
     },
   });
@@ -211,25 +231,44 @@
     if (activeSurface === "operator") activeSurface = "conversation";
   }
 
-  async function openConversation(id: string, isCurrent: () => boolean): Promise<void> {
+  async function openConversation(
+    id: string, isCurrent: () => boolean, sourceThread?: string | null,
+  ): Promise<void> {
     actionError = null;
     scopeGeneration += 1;
     await conversationStore.selectConversation(id, isCurrent, (record) => {
       connectionStore.connectTo(id);
       if (!connectionStore.hasLocalStream(id)) return;
       const stream = streamingStore.streamFor(id);
-      // A terminal row for this turn retires its live output in the same
-      // update as the selected transcript, even if the socket missed the ending.
-      if (conversationStore.branchIdFor(id, stream.threadId) === null &&
-          streamingStore.recordedTurnEnding(id)(record.messages)) {
-        streamingStore.reconcileAfterReconnect(
-          stream.activeTurnGeneration, id, record.messages, record.queued, false,
-        );
+      const generation = stream.activeTurnGeneration;
+      // A terminal row for this turn retires its live output, even if the
+      // socket missed the ending: in the same update as the selected
+      // transcript when the turn ran there, else once its own thread is read.
+      const settleFrom = (messages: MessageView[], queued: ConversationDetail["queued"]) => {
+        if (!streamingStore.recordedTurnEnding(id)(messages)) return;
+        streamingStore.reconcileAfterReconnect(generation, id, messages, queued, false);
         recoveringTurn(id);
+      };
+      if (conversationStore.branchIdFor(id, stream.threadId) === null) {
+        settleFrom(record.messages, record.queued);
+        return;
       }
+      void conversationStore.refreshConversationRecord(id, stream.threadId, {
+        isCurrent: () => stream.activeTurnGeneration === generation,
+        reportFailure: true,
+      }).then((thread) => {
+        if (thread) settleFrom(thread.messages, thread.queued);
+      });
     });
     if (!isCurrent()) return;
-    if (currentRoute.surfaceId) activeSurface = "surfaces";
+    if (sourceThread && !conversationStore.branches?.some(branch => branch.child_thread_id === sourceThread)) {
+      actionError = "Could not open conversation branch";
+    } else if (sourceThread) {
+      await conversationStore.selectThread!(sourceThread);
+      if (!isCurrent()) return;
+    }
+    if (sourceThread !== undefined) activeSurface = "conversation";
+    else if (currentRoute.surfaceId) activeSurface = "surfaces";
     else keepSurfaceForConversation();
     pendingStart = null;
 
@@ -381,8 +420,20 @@
       conversationStore.clearQueuedMessages(conversationId, queuedIds),
     refreshActiveConversation: (shouldInstall) =>
       conversationStore.refreshActiveConversation(shouldInstall),
-    selectThread: (threadId) => conversationStore.selectThread!(threadId),
+    async selectThread(threadId) {
+      const id = conversationStore.activeConversation?.id;
+      const previous = conversationStore.activeThreadId ?? null;
+      if (id && threadId === previous) {
+        const recovery = recoveringTurn(id);
+        if (recovery && conversationStore.branchIdFor(id, recovery.threadId) === threadId) {
+          await refreshRecoveringTurn(id, recovery);
+          return;
+        }
+      }
+      await conversationStore.selectThread!(threadId);
+    },
     branchFrom: (messageId, before, signal) => conversationStore.branchFrom!(messageId, before, signal),
+    openBranch: (conversationId, branch) => conversationStore.openBranch!(conversationId, branch),
     abandonActiveBranch: () => conversationStore.abandonActiveBranch!(),
   };
 

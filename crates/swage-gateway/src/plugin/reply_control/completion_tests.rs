@@ -49,8 +49,10 @@ async fn fixture(mut config: ResolvedConfig) -> Fixture {
                     swage.complete({ messages: [{ role: "user", content }], model });
                 const check = async (caller) => {
                     const implicit = await complete(caller + " implicit");
-                    const explicit = await complete(caller + " explicit", "install-model");
-                    return { message: implicit.content + " / " + explicit.content };
+                    const explicit = await complete(caller + " explicit", "writer");
+                    const refused = await complete(caller + " invalid", "shared-upstream")
+                        .then(() => "sent", (error) => error.name);
+                    return { message: implicit.content + " / " + explicit.content + " / " + refused };
                 };
                 swage.provide.replyControl("check_route", () => check("reply"));
                 swage.provide.tool("check_route", () => check("tool"));
@@ -125,6 +127,7 @@ async fn dispatch(fixture: &Fixture, tool: &str) -> (Uuid, Value) {
             session_id: Some(session.id),
             turn_id: Some(turn.id),
             call_hook: None,
+            conversation_position: None,
         },
     )
     .await
@@ -144,15 +147,12 @@ async fn dispatch(fixture: &Fixture, tool: &str) -> (Uuid, Value) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reply_controls_and_installed_tools_default_to_the_serving_session_model() {
+async fn reply_controls_and_installed_tools_resolve_catalogue_models() {
     let (install_url, install_seen) = endpoint("installation").await;
     let (session_url, session_seen) = endpoint("session").await;
     let mut config = ResolvedConfig::default();
     config.models.default = "install".into();
-    for (key, model, url) in [
-        ("install", "install-model", install_url),
-        ("session", "session-model", session_url),
-    ] {
+    for (key, url) in [("install", install_url), ("session", session_url)] {
         config.providers.entries.insert(
             key.into(),
             swage_config::ProviderEndpointConfig {
@@ -165,7 +165,11 @@ async fn reply_controls_and_installed_tools_default_to_the_serving_session_model
             key.into(),
             swage_config::ModelEndpointConfig {
                 provider_id: key.into(),
-                model_id: model.into(),
+                model_id: "shared-upstream".into(),
+                aliases: (key == "install")
+                    .then(|| "writer".into())
+                    .into_iter()
+                    .collect(),
                 ..Default::default()
             },
         );
@@ -197,8 +201,11 @@ async fn reply_controls_and_installed_tools_default_to_the_serving_session_model
     .await
     .unwrap();
     let (turn_id, tool_result) = dispatch(&fixture, "check_route").await;
-    assert_eq!(result.message, "session / installation");
-    assert_eq!(tool_result["message"], "session / installation");
+    assert_eq!(
+        result.message,
+        "session / installation / ModelSelectionError"
+    );
+    assert_eq!(tool_result["message"], result.message);
 
     let observed = |requests: Arc<Mutex<Vec<Value>>>| -> Vec<(Value, Value)> {
         requests
@@ -216,15 +223,15 @@ async fn reply_controls_and_installed_tools_default_to_the_serving_session_model
     assert_eq!(
         observed(install_seen),
         vec![
-            (json!("install-model"), json!("reply explicit")),
-            (json!("install-model"), json!("tool explicit")),
+            (json!("shared-upstream"), json!("reply explicit")),
+            (json!("shared-upstream"), json!("tool explicit")),
         ]
     );
     assert_eq!(
         observed(session_seen),
         vec![
-            (json!("session-model"), json!("reply implicit")),
-            (json!("session-model"), json!("tool implicit")),
+            (json!("shared-upstream"), json!("reply implicit")),
+            (json!("shared-upstream"), json!("tool implicit")),
         ]
     );
     let events = fixture
@@ -232,16 +239,42 @@ async fn reply_controls_and_installed_tools_default_to_the_serving_session_model
         .list_audit_events_by_session(fixture.session_id)
         .await
         .unwrap();
-    let tool_completions: Vec<_> = events
-        .iter()
-        .filter(|event| {
-            event.event_kind == "plugin_completion" && event.metadata["function_kind"] == "tool"
-        })
-        .collect();
-    assert_eq!(tool_completions.len(), 2);
-    for event in tool_completions {
-        assert_eq!(event.metadata["turn_id"], turn_id.to_string());
-        assert_eq!(event.metadata["parent_call_id"], "plugin-call");
+    for kind in ["tool", "reply_control"] {
+        let completions: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event.event_kind == "plugin_completion" && event.metadata["function_kind"] == kind
+            })
+            .collect();
+        assert_eq!(completions.len(), 3);
+        let account = |suffix| {
+            &completions
+                .iter()
+                .find(|event| {
+                    event.metadata["request"]["messages"][0]["content"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with(suffix)
+                })
+                .unwrap()
+                .metadata
+        };
+        for (suffix, key) in [("explicit", "install"), ("implicit", "session")] {
+            assert_eq!(account(suffix)["model_key"], key);
+            assert_eq!(account(suffix)["provider_id"], key);
+            assert_eq!(account(suffix)["model"], "shared-upstream");
+        }
+        assert_eq!(account("invalid")["outcome"], "failed");
+        assert_eq!(
+            account("invalid")["error"]["message"],
+            "model 'shared-upstream' is not in the catalogue"
+        );
+        if kind == "tool" {
+            for event in completions {
+                assert_eq!(event.metadata["turn_id"], turn_id.to_string());
+                assert_eq!(event.metadata["parent_call_id"], "plugin-call");
+            }
+        }
     }
 }
 
@@ -255,4 +288,83 @@ async fn an_installed_tool_can_call_granted_python_under_the_turn() {
     assert_eq!(calls[0].tool, "python_execute");
     assert_eq!(calls[0].parent_call_id.as_deref(), Some("plugin-call"));
     assert_eq!(calls[0].status.as_deref(), Some("success"));
+}
+
+/// A reply control reads the model the conversation is served by — the
+/// session's own choice where it made one — with what is known of how it
+/// takes reasoning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_control_reads_the_conversation_s_model() {
+    let mut config = ResolvedConfig::default();
+    config.models.default = "install".into();
+    for (key, protocol) in [
+        ("install", swage_config::Protocol::Anthropic),
+        ("session", swage_config::Protocol::OpenAi),
+    ] {
+        config.providers.entries.insert(
+            key.into(),
+            swage_config::ProviderEndpointConfig {
+                protocol,
+                ..Default::default()
+            },
+        );
+        config.models.entries.insert(
+            key.into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: key.into(),
+                model_id: format!("{key}-model"),
+                ..Default::default()
+            },
+        );
+    }
+    let fixture = fixture_with_package(
+        FIXTURE_AGENT_ID,
+        config,
+        Package {
+            name: "model-reader",
+            manifest: r#"
+                name = "model-reader"
+                version = "1"
+                description = "Reads the conversation's model."
+                script = "plugin.js"
+                [[provides.reply_controls]]
+                name = "read_model"
+                label = "Read model"
+            "#,
+            script: r#"
+                swage.provide.replyControl("read_model", async () => {
+                    const model = await swage.model();
+                    return { message: `${model.model} ${model.accepts_supplied_reasoning.answer}` };
+                });
+            "#,
+            tools: Vec::new(),
+        },
+        |_| async {},
+    )
+    .await;
+    let state = &fixture.state;
+    fixture
+        .storage
+        .set_session_selected_model(fixture.session_id, Some("session".into()))
+        .await
+        .unwrap();
+
+    let offer = list_offered(state, fixture.session_id)
+        .await
+        .unwrap()
+        .controls
+        .remove(0);
+    let result = invoke_offered(
+        state,
+        fixture.session_id,
+        fixture.reply_id,
+        &offer.function,
+        InvokeOfferedReplyControlRequest {
+            binding: offer.binding,
+            text: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.message, "session true");
 }

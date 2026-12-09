@@ -602,6 +602,10 @@ runtime_settings! {
         /// Bytes of a tool's result kept before the rest is cut.
         #[ts(type = "number")]
         max_output_bytes: usize = 100_000,
+        /// How many of the most recent images that tool results carry reach
+        /// a model that reads images as images; older ones reach it as the
+        /// text naming where each is saved. Zero sends none. Unset, three.
+        recent_result_images: Option<u32> = None,
         /// The web search backend. Unset, web search is off.
         search: Option<SearchProviderConfig> = None,
         /// The gateway-hosted browser.

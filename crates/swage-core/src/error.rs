@@ -111,6 +111,12 @@ pub enum ProviderError {
     #[error("authentication failed for provider {provider}")]
     Auth { provider: String },
 
+    /// This machine could not make the HTTP client that calls the provider —
+    /// no certificate store to verify it with, for instance (permanent: the
+    /// machine has to change before any call can be made).
+    #[error("could not make the HTTP client for provider {provider}: {message}")]
+    ClientUnavailable { provider: String, message: String },
+
     /// Invalid provider configuration (permanent).
     #[error("invalid provider configuration: {message}")]
     InvalidConfig { message: String },
@@ -300,6 +306,21 @@ pub enum ToolError {
         reason: PermissionDeniedReason,
     },
 
+    /// The call was refused before any of it ran, by something that looks at
+    /// calls ahead of the dispatcher's gates rather than by the session's
+    /// grants or the tool itself. Nothing ran, so the declaration is fixed:
+    /// no wrapper restates it.
+    #[error(
+        "tool {name} did not run: the call was refused{}",
+        .reason.as_deref().map(|reason| format!(": {reason}")).unwrap_or_default()
+    )]
+    Refused {
+        name: String,
+        /// The refuser's own words, whole, in as many lines as it gave; the
+        /// model reads them as given. `None` where it gave none.
+        reason: Option<String>,
+    },
+
     /// Tool requires human approval before it may execute.
     ///
     /// Returned by the permission check when an allowed tool also appears in
@@ -404,6 +425,7 @@ impl ToolError {
             Self::RequiresApproval { .. }
             | Self::RequiresLocationApproval { .. }
             | Self::RequiresDelegation { .. }
+            | Self::Refused { .. }
             | Self::InvalidParameters { .. }
             | Self::BeforeExecution { .. }
             | Self::AfterExecution { .. }
@@ -421,6 +443,7 @@ impl ToolError {
             Self::RequiresApproval { .. }
             | Self::RequiresLocationApproval { .. }
             | Self::RequiresDelegation { .. }
+            | Self::Refused { .. }
             | Self::BeforeExecution { .. }
             | Self::AfterExecution { .. }
             | Self::ExecutionUncertain { .. } => self,
@@ -435,6 +458,7 @@ impl ToolError {
             Self::RequiresApproval { .. }
             | Self::RequiresLocationApproval { .. }
             | Self::RequiresDelegation { .. }
+            | Self::Refused { .. }
             | Self::AfterExecution { .. } => self,
             _ => Self::AfterExecution {
                 source: Box::new(self),
@@ -684,6 +708,10 @@ pub enum GatewayError {
     #[error("runtime error: {0}")]
     RuntimeError(String),
 
+    /// A dependency of the requested reply failed.
+    #[error("{0}")]
+    RequiredStepFailed(String),
+
     /// The selected provider does not expose the requested sign-in flow.
     #[error("provider sign-in is unsupported: {0}")]
     SignInUnsupported(String),
@@ -714,6 +742,7 @@ impl GatewayError {
             | GatewayError::ValidationError(_)
             | GatewayError::DeliveryFailed(_)
             | GatewayError::RuntimeError(_)
+            | GatewayError::RequiredStepFailed(_)
             | GatewayError::SignInUnsupported(_)
             | GatewayError::SignInFailed(_)
             | GatewayError::ProviderRuntimeUnavailable(_) => false,
@@ -925,6 +954,42 @@ mod tests {
             duration: Duration::from_secs(30),
         };
         assert!(err.is_retriable());
+    }
+
+    /// A refused call never ran, whatever a caller's wrapping says of it:
+    /// the dispatcher's executor wraps every error it hands back, and the
+    /// record must still read the call as not run.
+    #[test]
+    fn a_refused_call_stays_not_run_through_every_wrapper() {
+        let refused = || ToolError::Refused {
+            name: "shell".to_string(),
+            reason: Some("Cannot proceed\nAccepted: commands under /srv/app".to_string()),
+        };
+        for wrapped in [
+            refused(),
+            refused().execution_uncertain(),
+            refused().before_execution(),
+            refused().after_execution(),
+        ] {
+            assert!(matches!(wrapped, ToolError::Refused { .. }), "{wrapped:?}");
+            assert_eq!(
+                wrapped.execution(),
+                swage_protocol::client::conversation::ToolExecution::refused()
+            );
+            assert!(!wrapped.is_retriable());
+        }
+        assert_eq!(
+            refused().to_string(),
+            "tool shell did not run: the call was refused: Cannot proceed\nAccepted: commands under /srv/app"
+        );
+        assert_eq!(
+            ToolError::Refused {
+                name: "shell".to_string(),
+                reason: None,
+            }
+            .to_string(),
+            "tool shell did not run: the call was refused"
+        );
     }
 
     #[test]

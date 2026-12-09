@@ -4,12 +4,11 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use swage_config::{ProviderRoute, ResolvedConfig, resolve_provider_route};
 use swage_context::succession::SummaryCapture;
-use swage_core::{ChatMessage, CompletionRequest, Role};
+use swage_core::{ChatMessage, CompletionRequest};
 use swage_plugin::HostCallFailure;
-use swage_protocol::plugin::isolate::{
-    CompletionRole, PluginCompletionReply, PluginCompletionRequest,
-};
+use swage_protocol::plugin::isolate::{PluginCompletionReply, PluginCompletionRequest};
 use swage_provider::{
     LlmProvider,
     attribution::{COMPLETION_ATTRIBUTION, CompletionAttribution},
@@ -33,36 +32,23 @@ pub(super) struct CompletionCaller {
     pub name: String,
     pub turn_id: Option<Uuid>,
     pub parent_call_id: Option<String>,
-    pub default_model: Option<String>,
-}
-
-/// Resolve the provider and the default model from the same serving configuration.
-pub(super) async fn complete_for_conversation(
-    state: &AppState,
-    config: &swage_config::ResolvedConfig,
-    lifetime: &InvocationLifetime,
-    caller: &CompletionCaller,
-    request: Value,
-) -> Result<Value, HostCallFailure> {
-    let mut caller = caller.clone();
-    let model = config.default_model_id();
-    caller.default_model = (!model.is_empty()).then(|| model.to_owned());
-    let provider = crate::startup::conversation_completion_provider(state, config).await;
-    complete(state, lifetime, &caller, provider, request).await
 }
 
 pub(super) async fn complete(
     state: &AppState,
+    config: Arc<ResolvedConfig>,
     lifetime: &InvocationLifetime,
     caller: &CompletionCaller,
-    provider: Arc<dyn LlmProvider>,
+    conversation_provider: Option<Arc<dyn LlmProvider>>,
     request: Value,
 ) -> Result<Value, HostCallFailure> {
     let reply = lifetime
         .effect(ModelCompletion {
             state: state.clone(),
+            config,
             caller: caller.clone(),
-            provider,
+            conversation_provider,
+            route: None,
             request,
             summary_capture: SUMMARY_CAPTURE.try_with(Arc::clone).ok(),
         })
@@ -72,8 +58,10 @@ pub(super) async fn complete(
 
 struct ModelCompletion {
     state: AppState,
+    config: Arc<ResolvedConfig>,
     caller: CompletionCaller,
-    provider: Arc<dyn LlmProvider>,
+    conversation_provider: Option<Arc<dyn LlmProvider>>,
+    route: Option<(String, String)>,
     request: Value,
     summary_capture: Option<Arc<SummaryCapture>>,
 }
@@ -91,11 +79,41 @@ impl InvocationEffect for ModelCompletion {
             json!({"requested_model": self.request.get("model")}),
         )
         .await?;
+        let input = PluginCompletionRequest::deserialize(&self.request).map_err(|error| {
+            HostCallFailure {
+                name: "TypeError".into(),
+                message: format!("invalid model completion request: {error}"),
+            }
+        })?;
+        let explicit = input.model.is_some();
+        let route = match input.model.as_deref() {
+            Some(name) => Some(named_route(&self.config, name)?),
+            None => resolve_provider_route(&self.config.models, &self.config.providers, None),
+        };
+        self.route = route.map(|route| (route.model_key.to_owned(), route.provider_id.to_owned()));
+        let (provider, model) = if let Some(route) = route.filter(|_| explicit) {
+            let provider =
+                crate::startup::pinned_completion_provider(&self.state, &self.config, route)
+                    .await
+                    .map_err(provider_error)?;
+            (provider, Some(route.model.model_id.clone()))
+        } else {
+            let provider = match &self.conversation_provider {
+                Some(provider) => Arc::clone(provider),
+                None => {
+                    crate::startup::conversation_completion_provider(&self.state, &self.config)
+                        .await
+                }
+            };
+            let model = self.config.default_model_id();
+            (provider, (!model.is_empty()).then(|| model.to_owned()))
+        };
         request_completion(
             call,
             &self.caller,
-            self.provider.as_ref(),
-            &self.request,
+            provider.as_ref(),
+            input,
+            model,
             self.summary_capture.as_deref(),
         )
         .await
@@ -124,6 +142,10 @@ impl InvocationEffect for ModelCompletion {
         };
         if detail.get("model").is_none() {
             detail["model"] = json!(self.request.get("model").and_then(Value::as_str));
+        }
+        if let Some((model_key, provider_id)) = &self.route {
+            detail["model_key"] = json!(model_key);
+            detail["provider_id"] = json!(provider_id);
         }
         detail["request"] = self.request.take();
         self.record(call, "plugin_completion", call.call_id, outcome, detail)
@@ -176,30 +198,61 @@ impl ModelCompletion {
     }
 }
 
+fn named_route<'a>(
+    config: &'a ResolvedConfig,
+    name: &str,
+) -> Result<ProviderRoute<'a>, HostCallFailure> {
+    let invalid = |message| HostCallFailure {
+        name: "ModelSelectionError".into(),
+        message,
+    };
+    let (model_key, model) = config
+        .models
+        .lookup(name)
+        .map_err(|_| {
+            invalid(format!(
+                "model alias '{name}' matches more than one catalogue entry"
+            ))
+        })?
+        .ok_or_else(|| invalid(format!("model '{name}' is not in the catalogue")))?;
+    let (provider_id, endpoint) = config
+        .providers
+        .entries
+        .get_key_value(&model.provider_id)
+        .ok_or_else(|| {
+            invalid(format!(
+                "model '{model_key}' names missing provider '{}'",
+                model.provider_id
+            ))
+        })?;
+    Ok(ProviderRoute {
+        model_key,
+        provider_id,
+        endpoint,
+        model,
+    })
+}
+
+fn provider_error(error: swage_core::ProviderError) -> HostCallFailure {
+    HostCallFailure {
+        name: "ProviderError".into(),
+        message: error.to_string(),
+    }
+}
+
 async fn request_completion(
     call: &InvocationCall,
     caller: &CompletionCaller,
     provider: &dyn LlmProvider,
-    request: &Value,
+    input: PluginCompletionRequest,
+    model: Option<String>,
     summary_capture: Option<&SummaryCapture>,
 ) -> Result<PluginCompletionReply, HostCallFailure> {
-    let input = PluginCompletionRequest::deserialize(request).map_err(|error| HostCallFailure {
-        name: "TypeError".into(),
-        message: format!("invalid model completion request: {error}"),
-    })?;
-    let model = input.model.or_else(|| caller.default_model.clone());
     let completion = CompletionRequest {
         messages: input
             .messages
             .into_iter()
-            .map(|message| {
-                let role = match message.role {
-                    CompletionRole::System => Role::System,
-                    CompletionRole::User => Role::User,
-                    CompletionRole::Assistant => Role::Assistant,
-                };
-                ChatMessage::new(role, message.content)
-            })
+            .map(|message| ChatMessage::new(message.role.into(), message.content))
             .collect(),
         model: model.clone(),
         effort: None,
@@ -232,10 +285,7 @@ async fn request_completion(
         }
         None => future.await,
     }
-    .map_err(|error| HostCallFailure {
-        name: "ProviderError".into(),
-        message: error.to_string(),
-    })?;
+    .map_err(provider_error)?;
     Ok(PluginCompletionReply {
         content: response.content,
         model: response

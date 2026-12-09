@@ -335,12 +335,7 @@ async fn git_get_answers_from_the_operators_helper_never_a_registered_secret() {
     policy
         .environment
         .insert("HOME".into(), root.path().display().to_string());
-    let mut sandbox = swage_sandbox::BubblewrapSandbox::new(
-        policy,
-        swage_sandbox::llm_handler::HostLlmHandler::new::<_, _, swage_core::CompletionResponse>(
-            |_| async { unreachable!("git uses no model") },
-        ),
-    );
+    let mut sandbox = swage_sandbox::BubblewrapSandbox::new(policy);
     let started = sandbox.spawn_agent().await;
     assert!(
         started.is_ok(),
@@ -474,12 +469,7 @@ async fn sandboxed_git_refuses_inherited_askpass_and_audits_each_lookup() {
         policy
             .environment
             .insert("HOME".into(), root.path().display().to_string());
-        let mut sandbox = swage_sandbox::BubblewrapSandbox::new(
-            policy,
-            swage_sandbox::llm_handler::HostLlmHandler::new::<_, _, swage_core::CompletionResponse>(
-                |_| async { unreachable!("git uses no model") },
-            ),
-        );
+        let mut sandbox = swage_sandbox::BubblewrapSandbox::new(policy);
         sandbox.spawn_agent().await.unwrap();
         for (host, expected) in [("scratch.example", true), ("unlisted.example", false)] {
             let result = sandbox
@@ -849,12 +839,7 @@ finally:
     policy
         .environment
         .insert("HOME".into(), root.path().display().to_string());
-    let mut sandbox = swage_sandbox::BubblewrapSandbox::new(
-        policy,
-        swage_sandbox::llm_handler::HostLlmHandler::new::<_, _, swage_core::CompletionResponse>(
-            |_| async { unreachable!("git uses no model") },
-        ),
-    );
+    let mut sandbox = swage_sandbox::BubblewrapSandbox::new(policy);
     sandbox.spawn_agent().await.unwrap();
     let result = sandbox
         .execute_tool("shell", json!({"command": "python3 fetch.py"}))
@@ -1351,12 +1336,7 @@ async fn sandboxed_git_commits_are_signed_on_the_host_with_the_operators_key() {
     policy
         .environment
         .insert("TMPDIR".into(), temporary.display().to_string());
-    let mut sandbox = swage_sandbox::BubblewrapSandbox::new(
-        policy,
-        swage_sandbox::llm_handler::HostLlmHandler::new::<_, _, swage_core::CompletionResponse>(
-            |_| async { unreachable!("git uses no model") },
-        ),
-    );
+    let mut sandbox = swage_sandbox::BubblewrapSandbox::new(policy);
     sandbox.spawn_agent().await.expect("sandbox starts");
     let result = sandbox
         .execute_tool(
@@ -1451,12 +1431,7 @@ async fn a_sandboxed_command_reaches_the_host_network_only_when_shared() {
             .host_network(shared)
             .build()
             .unwrap();
-        let mut sandbox = swage_sandbox::BubblewrapSandbox::new(
-            policy,
-            swage_sandbox::llm_handler::HostLlmHandler::new::<_, _, swage_core::CompletionResponse>(
-                |_| async { unreachable!("the command uses no model") },
-            ),
-        );
+        let mut sandbox = swage_sandbox::BubblewrapSandbox::new(policy);
         sandbox.spawn_agent().await.unwrap();
         let result = sandbox
             .execute_tool(
@@ -1500,12 +1475,7 @@ async fn a_masked_token_inside_a_writable_cache_reads_as_empty() {
         .masked_path(&token)
         .build()
         .unwrap();
-    let mut sandbox = swage_sandbox::BubblewrapSandbox::new(
-        policy,
-        swage_sandbox::llm_handler::HostLlmHandler::new::<_, _, swage_core::CompletionResponse>(
-            |_| async { unreachable!("the command uses no model") },
-        ),
-    );
+    let mut sandbox = swage_sandbox::BubblewrapSandbox::new(policy);
     sandbox.spawn_agent().await.unwrap();
     let result = sandbox
         .execute_tool(
@@ -1667,12 +1637,7 @@ async fn sandboxed_git_commits_are_signed_with_the_operators_openpgp_key() {
     policy
         .environment
         .insert("HOME".into(), root.path().display().to_string());
-    let mut sandbox = swage_sandbox::BubblewrapSandbox::new(
-        policy,
-        swage_sandbox::llm_handler::HostLlmHandler::new::<_, _, swage_core::CompletionResponse>(
-            |_| async { unreachable!("git uses no model") },
-        ),
-    );
+    let mut sandbox = swage_sandbox::BubblewrapSandbox::new(policy);
     sandbox.spawn_agent().await.expect("sandbox starts");
     let result = sandbox
         .execute_tool(
@@ -1768,12 +1733,7 @@ async fn a_path_scoped_operator_helper_answers_the_sandboxed_git() {
     policy
         .environment
         .insert("HOME".into(), root.path().display().to_string());
-    let mut sandbox = swage_sandbox::BubblewrapSandbox::new(
-        policy,
-        swage_sandbox::llm_handler::HostLlmHandler::new::<_, _, swage_core::CompletionResponse>(
-            |_| async { unreachable!("git uses no model") },
-        ),
-    );
+    let mut sandbox = swage_sandbox::BubblewrapSandbox::new(policy);
     sandbox.spawn_agent().await.unwrap();
     for (path, expected) in [("owner/repo.git", true), ("owner/other.git", false)] {
         let result = sandbox

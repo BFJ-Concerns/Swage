@@ -8,7 +8,8 @@ use ts_rs::TS;
 use uuid::Uuid;
 
 use super::PluginCallContext;
-use crate::client::plugin::{PluginSettingValue, ReplyControlResult};
+use crate::client::plugin::PluginSettingValue;
+use crate::provider::message::{ProviderMessage, Role};
 use crate::provider::{FinishReason, ToolCall, ToolResult};
 
 pub type PluginSettings = BTreeMap<String, BTreeMap<String, PluginSettingValue>>;
@@ -37,18 +38,61 @@ pub struct ReplyControlInput {
     pub text: Option<String>,
 }
 
-/// The text messages accepted by `swage.complete`.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, TS)]
+/// What a control's handler returns when its action finishes: plain-text
+/// feedback for the person, and whether to start a fresh reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[ts(optional_fields = nullable)]
+pub struct ReplyControlResult {
+    pub message: String,
+    /// Ask for a fresh reply to the request the reply answered, on a new
+    /// branch, as "Ask again" does. Absent leaves the conversation as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub fresh_reply: Option<FreshReply>,
+}
+
+/// A fresh reply a control's handler asks for. The reply's turn hands
+/// `data` to the plugin's own hooks, slots and steps, beside the control
+/// and what the person typed in its text field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FreshReply {
+    /// Any JSON value; absent is null.
+    #[serde(default)]
+    #[ts(type = "unknown")]
+    pub data: serde_json::Value,
+    /// How this reply handles failures of named added steps in its graph.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub on_step_failure:
+        std::collections::BTreeMap<String, crate::client::turn_graph::StepFailureAction>,
+}
+
+/// The roles a message written as text takes: in a request to
+/// `swage.complete`, and in what a step or a context program returns. A tool
+/// result is never written as text, since it answers a call by the call's id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "lowercase")]
-pub enum CompletionRole {
+pub enum TextRole {
     System,
     User,
     Assistant,
 }
 
+impl From<TextRole> for Role {
+    fn from(role: TextRole) -> Self {
+        match role {
+            TextRole::System => Self::System,
+            TextRole::User => Self::User,
+            TextRole::Assistant => Self::Assistant,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 pub struct PluginCompletionMessage {
-    pub role: CompletionRole,
+    pub role: TextRole,
     pub content: String,
 }
 
@@ -58,6 +102,7 @@ pub struct PluginCompletionMessage {
 #[ts(optional_fields = nullable)]
 pub struct PluginCompletionRequest {
     pub messages: Vec<PluginCompletionMessage>,
+    /// Catalogue key or unique alias. Omit to use the conversation's model.
     pub model: Option<String>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f64>,
@@ -77,7 +122,71 @@ pub struct PluginCompletionReply {
     pub provider_stop_reason: Option<String>,
 }
 
-/// One message of a context a step hands on.
+/// Request for one agent turn, made by a slot's handler with
+/// `swage.runTurn`.
+///
+/// The turn runs in the session the slot was invoked for, as that session's
+/// agent: the handler names no session, model or tool, and the turn holds
+/// exactly the tools the agent's definition grants. It is recorded as any
+/// turn of the session is, its tool calls checked under the session's grants
+/// and approvals.
+///
+/// An invocation runs one turn: a second request is refused. So is a turn
+/// that would call back into the plugin asking for it, such as one a hook of
+/// the same plugin is attached to, since an isolate serves one call at a
+/// time. A turn that has started is never run again: a handler that fails
+/// after its turn fails its step, and nothing reruns the turn in its place.
+/// A site with no session for a turn to run in refuses the request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(optional_fields = nullable)]
+pub struct PluginTurnRequest {
+    /// What the agent is sent: the turn's input, read as a message that
+    /// arrives in the session.
+    pub message: String,
+    /// The instructions the agent works under for this turn, in place of the
+    /// ones its definition holds. Omitted or null, the turn runs under the
+    /// definition's own, as the host selects and records them.
+    pub instructions: Option<String>,
+}
+
+/// One tool call an agent turn made, as the host recorded it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct PluginTurnToolCall {
+    pub name: String,
+    /// The arguments as the agent gave them.
+    #[ts(type = "unknown")]
+    pub arguments: serde_json::Value,
+    /// Whether the tool ran and reported success. A call that was refused,
+    /// rejected or failed is listed with `false`.
+    pub succeeded: bool,
+}
+
+/// A reply to `swage.runTurn`: the turn as the host recorded it. The handler
+/// builds its slot's output from this.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct PluginTurnReply {
+    /// The session the turn ran in.
+    pub session_id: Uuid,
+    pub turn_id: Uuid,
+    /// The agent's closing reply.
+    pub reply: String,
+    /// Every tool call the turn made, in the order they were made.
+    pub tool_calls: Vec<PluginTurnToolCall>,
+}
+
+/// One message of a context a step or a context program hands on.
+///
+/// An assistant message may carry `supplied_reasoning`, in either shape:
+/// reasoning the plugin wrote or another model call produced, which the
+/// model is sent as reasoning that led to the message, in its provider's own
+/// form, where it accepts supplied reasoning (`swage.model()` says whether
+/// it does). Where it does not, the reasoning is left out and the turn's
+/// record says why. A message that also carries the model's own `reasoning`
+/// cannot take supplied reasoning: clear `reasoning` to supply it in its
+/// place.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(
     untagged,
@@ -88,14 +197,44 @@ pub enum StepMessage {
     /// handed back as it came or changed within that shape, such as a tool
     /// result with its text shortened. A message that carries a tool call
     /// or a tool result always takes this shape.
-    Whole(crate::provider::message::ProviderMessage),
+    Whole(ProviderMessage),
     /// Text the step wrote, under the role `system`, `user` or `assistant`.
     /// The host makes it a message of the conversation, and a later step
     /// receives it whole.
     Text {
-        role: crate::provider::message::Role,
+        role: TextRole,
         content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        supplied_reasoning: Option<String>,
     },
+}
+
+/// What `swage.model()` answers: the model the session's turns are served
+/// by, what is known of how it takes reasoning, and whether it reads images.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct SessionModel {
+    /// The catalogue entry, by the name Settings lists it under.
+    pub model: String,
+    /// Whether the model takes reasoning supplied on an assistant message
+    /// (`supplied_reasoning`), sent in its provider's own form.
+    pub accepts_supplied_reasoning: ModelAnswer,
+    /// Whether the provider drops reasoning from replies before the latest
+    /// user message, so that the model no longer sees it on later requests.
+    pub drops_earlier_reasoning: ModelAnswer,
+    /// Whether the model reads images. One that reads none is never sent an
+    /// image: an image attachment is refused at intake, and a tool result's
+    /// images reach it only as the text naming where each is saved.
+    pub reads_images: ModelAnswer,
+}
+
+/// One answer about a model, with why it is so.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+pub struct ModelAnswer {
+    pub answer: bool,
+    /// Why, in a sentence a plugin may show a person: the model's own
+    /// setting, or what the default for its provider's protocol rests on.
+    pub why: String,
 }
 
 /// The messages one round of a turn is about to send the model: what a step
@@ -148,23 +287,33 @@ pub struct SuccessionSummary {
     pub summary: String,
 }
 
-/// The host composes the brief from an attended conversation or an operator
-/// instruction. The serving curator definition supplies its prompt and tools.
+/// What a curation pass starts from, handed to each step before the pass
+/// and to the slot's body. The host composes the brief from an attended
+/// conversation or an operator instruction.
+///
+/// The body runs the pass as one turn of the curator, which reads the brief
+/// as its message (`swage.runTurn`), and returns a [`CuratorOutput`]. The
+/// curator's definition supplies the turn's tools, and its instructions
+/// unless the body names its own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct CuratorInput {
     pub brief: String,
 }
 
-/// The reply to a curation pass. After steps may edit the reply. The session,
-/// turn and ordered page references must match the host's record of the pass.
+/// A curation pass as it ended: what the slot's body returns, and what each
+/// step after the pass receives and returns. Only `reply` is the body's or a
+/// step's to write. The session, turn and ordered page references must match
+/// the host's record of the pass, so the body takes them from the turn it
+/// ran and a step returns them as given.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct CuratorOutput {
     pub curator_session_id: Uuid,
     pub turn_id: Uuid,
     pub reply: String,
-    /// Successful memory_write references in call order.
+    /// The `reference` argument of each `memory_write` call of the pass's
+    /// turn that succeeded, in call order.
     pub entries_written: Vec<String>,
 }
 
@@ -180,6 +329,16 @@ pub struct PluginIsolateSurface {
     read_secret_reply: String,
     completion_request: PluginCompletionRequest,
     completion_reply: PluginCompletionReply,
+    /// Successful result of `swage.model()`.
+    session_model: SessionModel,
+    /// Passed to the context program, and to and from each step before it.
+    context_program_input: super::ContextProgramInput,
+    /// Returned by the context program, and passed to and returned by each
+    /// step after it.
+    context_program_output: super::ContextProgramOutput,
+    /// Argument to swage.runTurn, under the `run_turn` grant.
+    turn_request: PluginTurnRequest,
+    turn_reply: PluginTurnReply,
     /// Passed to and returned by each step before the model call.
     model_call_input: ModelRequest,
     /// Passed to and returned by each step after the model call.

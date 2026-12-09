@@ -460,6 +460,7 @@ mod tests {
                     call_id: "probe-call".into(),
                     content: "a, b".into(),
                     is_error: false,
+                    images: Vec::new(),
                 }],
             ),
             make(Role::Assistant, "There are two models."),

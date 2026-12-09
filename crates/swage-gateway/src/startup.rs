@@ -227,6 +227,16 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
             );
         }
     }
+    // Overrides for models a hand edit removed leave memory whatever happens;
+    // a failed discard keeps them stored until the next start or until the
+    // key is added again, which settles it first.
+    if let Err(error) = state
+        .plugins
+        .prune_model_settings(&state.active_config().models)
+        .await
+    {
+        warn!(%error, "settings for removed models could not be discarded from storage");
+    }
     // A provider entry an installed plugin serves was built before the
     // plugins loaded; build the chain again now that its adapter can serve.
     if config
@@ -613,25 +623,25 @@ pub(crate) async fn create_voice_provider(
     }
 }
 
-fn provider_base_url(config: &swage_config::ProviderEndpointConfig) -> &str {
-    config.base_url.as_deref().unwrap_or(match config.protocol {
-        swage_config::Protocol::OpenAi | swage_config::Protocol::OpenAiResponses => {
-            "https://api.openai.com/v1"
-        }
-        swage_config::Protocol::Anthropic => "https://api.anthropic.com",
-        swage_config::Protocol::Google => "https://generativelanguage.googleapis.com",
-        swage_config::Protocol::OpenRouter => "https://openrouter.ai/api/v1",
-        swage_config::Protocol::Codex | swage_config::Protocol::Plugin => "",
-    })
-}
-
 async fn resolve_provider_config(
     provider: &swage_config::ProviderEndpointConfig,
     model: &swage_config::ModelEndpointConfig,
     secret_manager: &crate::secret::SecretManager,
 ) -> Result<swage_provider::ProviderConfig, swage_core::ProviderError> {
-    let base_url = provider_base_url(provider).to_string();
+    let base_url = provider.request_base_url().to_string();
+    Ok(match provider_api_key(provider, secret_manager).await? {
+        Some(api_key) => swage_provider::ProviderConfig::new(api_key, &model.model_id, base_url),
+        None => swage_provider::ProviderConfig::keyless(&model.model_id, base_url),
+    })
+}
 
+/// The key sent to `provider`'s endpoint, by turns and model discovery
+/// alike: its governed credential, which must be stored as a provider key,
+/// else the environment variable it names, else none.
+pub(crate) async fn provider_api_key(
+    provider: &swage_config::ProviderEndpointConfig,
+    secret_manager: &crate::secret::SecretManager,
+) -> Result<Option<String>, swage_core::ProviderError> {
     if let Some(reference) = provider.api_key_secret_ref.as_deref() {
         let resolved = secret_manager.resolve(reference).await.map_err(|error| {
             swage_core::ProviderError::Auth {
@@ -646,28 +656,16 @@ async fn resolve_provider_config(
                 ),
             });
         }
-        return Ok(swage_provider::ProviderConfig::new(
-            resolved.value,
-            &model.model_id,
-            base_url,
-        ));
+        return Ok(Some(resolved.value));
     }
-
     if let Some(api_key_env) = provider.api_key_env.as_deref() {
-        let api_key = std::env::var(api_key_env).map_err(|_| swage_core::ProviderError::Auth {
-            provider: format!("environment variable '{api_key_env}' is not set"),
-        })?;
-        return Ok(swage_provider::ProviderConfig::new(
-            api_key,
-            &model.model_id,
-            base_url,
-        ));
+        return std::env::var(api_key_env)
+            .map(Some)
+            .map_err(|_| swage_core::ProviderError::Auth {
+                provider: format!("environment variable '{api_key_env}' is not set"),
+            });
     }
-
-    Ok(swage_provider::ProviderConfig::keyless(
-        &model.model_id,
-        base_url,
-    ))
+    Ok(None)
 }
 
 async fn create_telegram_client(
@@ -918,7 +916,10 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         Arc::new(WebSearchTool {
             provider_config: config.runtime.tools.search.clone(),
         }),
-        Arc::new(UrlFetchTool::default()),
+        Arc::new(UrlFetchTool {
+            max_output_bytes: max_output,
+            ..UrlFetchTool::default()
+        }),
         Arc::new(ToolResultReadTool {
             max_output_bytes: max_output,
         }),
@@ -953,6 +954,7 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         Arc::new(crate::tool::topic::TopicTool),
         Arc::new(crate::tool::security_settings::SecuritySettingsTool),
         Arc::new(crate::tool::session_permission_preset::SessionPermissionPresetTool),
+        Arc::new(crate::tool::plugin_package::PluginPackageTool),
         Arc::new(crate::tool::plugin_settings::PluginSettingsTool),
         Arc::new(TaskDefinitionTool),
         Arc::new(WakeMeLaterTool),
@@ -1194,6 +1196,40 @@ pub(crate) async fn catalogue_entry_provider(
     selected_model_provider(state, &entry_config).await
 }
 
+/// Build a completion adapter pinned to this catalogue route. Credential
+/// resolution must succeed before the adapter can send anything.
+pub(crate) async fn pinned_completion_provider(
+    state: &crate::state::AppState,
+    config: &swage_config::ResolvedConfig,
+    route: swage_config::ProviderRoute<'_>,
+) -> Result<Arc<dyn swage_provider::LlmProvider>, swage_core::ProviderError> {
+    use swage_core::ProviderError;
+
+    if route.endpoint.protocol == swage_config::Protocol::Codex {
+        return Err(ProviderError::InvalidConfig {
+            message: format!(
+                "model '{}' cannot serve completions: {CODEX_COMPLETION_UNSUPPORTED_REASON}",
+                route.model_key
+            ),
+        });
+    }
+    let provider_config =
+        resolve_provider_config(route.endpoint, route.model, &state.secret_manager).await?;
+    let provider = recorded_completion_adapter(
+        route,
+        provider_config,
+        &state.secret_manager,
+        &state.storage,
+        Some((state, false)),
+        config,
+    )
+    .await;
+    Ok(build_provider_chain(
+        vec![provider],
+        swage_provider::retry::RetryConfig::default(),
+    ))
+}
+
 fn runtime_serves_selected_route(
     runtime_config: &swage_config::ResolvedConfig,
     config: &swage_config::ResolvedConfig,
@@ -1203,20 +1239,60 @@ fn runtime_serves_selected_route(
     };
     let first_serving_model = ordered_runtime_model_ids(runtime_config)
         .into_iter()
-        .filter_map(|entry| runtime_config.models.entries.get(&entry))
-        .find(|model| model.model_id == selected.model_id);
+        .filter_map(|key| {
+            let model = runtime_config.models.entries.get(&key)?;
+            Some((key, model))
+        })
+        .find(|(_, model)| model.model_id == selected.model_id);
     first_serving_model
-        .and_then(|model| {
+        .and_then(|(key, model)| {
             let runtime_endpoint = runtime_config.providers.entries.get(&model.provider_id)?;
             let selected_endpoint = config.providers.entries.get(&selected.provider_id)?;
             Some(
                 model.provider_id == selected.provider_id
-                    && model.capabilities.reasoning_replay
-                        == selected.capabilities.reasoning_replay
-                    && same_connection(runtime_endpoint, selected_endpoint),
+                    && same_connection(runtime_endpoint, selected_endpoint)
+                    && EntryServing::of(&key, model, runtime_endpoint)
+                        == EntryServing::of(&config.models.default, selected, selected_endpoint),
             )
         })
         .unwrap_or(false)
+}
+
+/// What a catalogue entry's provider is built with beyond its connection
+/// and upstream model id. Two entries may share both and still differ
+/// here, so an entry reuses another's provider only when these agree.
+#[derive(Debug, PartialEq, Eq)]
+struct EntryServing {
+    reasoning_replay: Option<swage_config::ReasoningReplay>,
+    /// Set where the entry's model does not take supplied reasoning; it
+    /// names the entry, so the record of reasoning left out names the
+    /// entry the request was made under.
+    refused_reasoning: Option<crate::completion_record::RefusedReasoning>,
+    /// Whether the entry's model reads images, and so is sent the images
+    /// tool results carry.
+    reads_images: bool,
+    short_replies: bool,
+}
+
+impl EntryServing {
+    fn of(
+        key: &str,
+        model: &swage_config::ModelEndpointConfig,
+        provider: &swage_config::ProviderEndpointConfig,
+    ) -> Self {
+        let accepts = model.accepts_supplied_reasoning(&provider.protocol);
+        Self {
+            reasoning_replay: model.capabilities.reasoning_replay,
+            short_replies: model.asks_for_short_replies(provider).answer,
+            refused_reasoning: (!accepts.answer).then(|| {
+                crate::completion_record::RefusedReasoning {
+                    model: key.to_owned(),
+                    why: accepts.why(),
+                }
+            }),
+            reads_images: model.reads_images(&provider.protocol).answer,
+        }
+    }
 }
 
 /// Two provider entries connect identically: every setting agrees once an
@@ -1228,7 +1304,7 @@ fn same_connection(
     let resolved =
         |endpoint: &swage_config::ProviderEndpointConfig| swage_config::ProviderEndpointConfig {
             display_name: None,
-            base_url: Some(provider_base_url(endpoint).to_owned()),
+            base_url: Some(endpoint.request_base_url().to_owned()),
             ..endpoint.clone()
         };
     resolved(a) == resolved(b)
@@ -1245,7 +1321,7 @@ pub(crate) fn selected_provider_route(config: &swage_config::ResolvedConfig) -> 
     Some(format!(
         "provider '{}' at {}",
         model.provider_id,
-        provider_base_url(provider)
+        provider.request_base_url()
     ))
 }
 
@@ -1359,32 +1435,25 @@ async fn create_provider_with_retry(
                 );
                 ProviderConfig::keyless(
                     &model_endpoint.model_id,
-                    provider_base_url(provider_endpoint),
+                    provider_endpoint.request_base_url(),
                 )
             }
         };
         providers.push(
-            match crate::provider_credential_exposure::judge(
-                storage.as_ref(),
-                &model_endpoint.provider_id,
-                provider_config
-                    .plaintext_credential_verdict(provider_endpoint.plaintext_credentials),
+            recorded_completion_adapter(
+                swage_config::ProviderRoute {
+                    model_key: &model_id,
+                    provider_id: &model_endpoint.provider_id,
+                    endpoint: provider_endpoint,
+                    model: model_endpoint,
+                },
+                provider_config,
+                secret_manager,
+                storage,
+                plugin_host,
+                config,
             )
-            .await
-            {
-                Ok(()) => concrete_provider(
-                    provider_endpoint,
-                    provider_config
-                        .with_provider_id(&model_endpoint.provider_id)
-                        .with_reasoning_replay(model_endpoint.capabilities.reasoning_replay),
-                    plugin_host,
-                    config,
-                ),
-                Err(reason) => Box::new(swage_provider::UnsupportedLlmProvider::for_model(
-                    reason,
-                    &model_endpoint.model_id,
-                )),
-            },
+            .await,
         );
     }
 
@@ -1394,19 +1463,56 @@ async fn create_provider_with_retry(
         ));
     }
 
-    // Each model's provider records its own attempts, inside retry and
-    // failover, so a completion is recorded under the model that served it.
-    let providers = providers
-        .into_iter()
-        .map(|provider| {
-            Box::new(crate::completion_record::RecordingProvider::new(
-                Arc::from(provider),
-                Arc::clone(storage),
-                secret_manager.clone(),
-            )) as Box<dyn swage_provider::LlmProvider>
-        })
-        .collect();
     build_provider_chain(providers, retry)
+}
+
+async fn recorded_completion_adapter(
+    route: swage_config::ProviderRoute<'_>,
+    provider_config: swage_provider::ProviderConfig,
+    secret_manager: &crate::secret::SecretManager,
+    storage: &Arc<dyn swage_storage::store::Storage>,
+    plugin_host: Option<(&crate::state::AppState, bool)>,
+    config: &swage_config::ResolvedConfig,
+) -> Box<dyn swage_provider::LlmProvider> {
+    let swage_config::ProviderRoute {
+        model_key,
+        provider_id,
+        endpoint,
+        model,
+    } = route;
+    let serving = EntryServing::of(model_key, model, endpoint);
+    let provider = match crate::provider_credential_exposure::judge(
+        storage.as_ref(),
+        provider_id,
+        provider_config.plaintext_credential_verdict(endpoint.plaintext_credentials),
+    )
+    .await
+    {
+        Ok(()) => concrete_provider(
+            endpoint,
+            provider_config
+                .with_provider_id(provider_id)
+                .with_reasoning_replay(serving.reasoning_replay)
+                .with_supplied_reasoning(serving.refused_reasoning.is_none())
+                .with_images_read(serving.reads_images)
+                .with_short_replies(serving.short_replies),
+            plugin_host,
+            config,
+        ),
+        Err(reason) => Box::new(swage_provider::UnsupportedLlmProvider::for_model(
+            reason,
+            &model.model_id,
+        )),
+    };
+    // Record each adapter's attempts inside retry and failover.
+    Box::new(
+        crate::completion_record::RecordingProvider::new(
+            Arc::from(provider),
+            Arc::clone(storage),
+            secret_manager.clone(),
+        )
+        .refusing_supplied_reasoning(serving.refused_reasoning),
+    )
 }
 
 fn ordered_runtime_model_ids(config: &swage_config::ResolvedConfig) -> Vec<String> {
@@ -2725,6 +2831,124 @@ mod tests {
         }
     }
 
+    /// Two entries may serve one upstream model on one provider, one taking
+    /// supplied reasoning and one not. Whichever is the runtime's, a
+    /// completion under the other is sent, and recorded, by its own setting:
+    /// reasoning sent where it accepts it, and left out with a record naming
+    /// it where it does not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_entry_sharing_an_upstream_model_keeps_its_supplied_reasoning_setting() {
+        let (url, bodies) =
+            crate::test_support::spawn_rejecting_capture_endpoint("/v1/chat/completions").await;
+        let entry = |accepts| ModelEndpointConfig {
+            capabilities: swage_config::ModelCapabilitiesConfig {
+                accepts_supplied_reasoning: Some(accepts),
+                ..Default::default()
+            },
+            ..model("house", "shared-model")
+        };
+        let config = |selected: &str| swage_config::ResolvedConfig {
+            providers: ProviderCatalogConfig {
+                default: "house".to_string(),
+                entries: [("house".to_string(), endpoint(Protocol::OpenAi, url.clone()))]
+                    .into_iter()
+                    .collect(),
+            },
+            models: ModelCatalogConfig {
+                default: selected.to_string(),
+                entries: [
+                    ("accepting".to_string(), entry(true)),
+                    ("refusing".to_string(), entry(false)),
+                ]
+                .into_iter()
+                .collect(),
+            },
+            ..Default::default()
+        };
+        let request = swage_core::CompletionRequest {
+            messages: vec![
+                swage_core::ChatMessage::new(swage_core::Role::User, "hi"),
+                swage_core::ChatMessage::new(swage_core::Role::Assistant, "Hello.")
+                    .with_supplied_reasoning(Some("Greet briefly.".into())),
+                swage_core::ChatMessage::new(swage_core::Role::User, "Go on."),
+            ],
+            ..selected_model_request("shared-model")
+        };
+        for runtime_entry in ["accepting", "refusing"] {
+            for selected in ["accepting", "refusing"] {
+                let case = format!("runtime {runtime_entry}, selected {selected}");
+                let storage =
+                    Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+                let runtime_config = config(runtime_entry);
+                let runtime = create_provider_with_retry(
+                    &runtime_config,
+                    &crate::secret::SecretManager::new(
+                        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>
+                    ),
+                    &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
+                    None,
+                    no_retry(),
+                )
+                .await;
+                let state = crate::state::AppState::for_test(
+                    Arc::clone(&storage) as Arc<dyn Storage>,
+                    Arc::clone(&storage) as Arc<dyn TopicStore>,
+                    runtime,
+                    runtime_config,
+                    crate::tool::ToolDispatcher::allow_all(vec![]),
+                    None,
+                );
+                bodies.lock().unwrap().clear();
+
+                let _ = selected_model_provider(&state, &config(selected))
+                    .await
+                    .complete(request.clone())
+                    .await;
+
+                let sent = bodies.lock().unwrap().first().cloned().expect(&case);
+                assert_eq!(
+                    sent["messages"][1]
+                        .get("reasoning_content")
+                        .and_then(Value::as_str),
+                    (selected == "accepting").then_some("Greet briefly."),
+                    "{case}: {sent}"
+                );
+                let expected: Vec<Value> = if selected == "refusing" {
+                    vec![json!("refusing")]
+                } else {
+                    vec![]
+                };
+                // The completion is recorded on a task of its own, and the
+                // record of reasoning left out right behind it on the same
+                // task: wait for the completion and for each record expected
+                // beside it, then give an unexpected one a moment to land.
+                let left_out = |events: &[swage_storage::AuditEvent]| {
+                    events
+                        .iter()
+                        .filter(|event| event.event_kind == "supplied_reasoning_left_out")
+                        .map(|event| event.metadata["model"].clone())
+                        .collect::<Vec<_>>()
+                };
+                let events = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    loop {
+                        let events = storage.list_audit_events().await.unwrap();
+                        if events.iter().any(|event| event.event_kind == "completion")
+                            && left_out(&events).len() >= expected.len()
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    storage.list_audit_events().await.unwrap()
+                })
+                .await
+                .expect(&case);
+                assert_eq!(left_out(&events), expected, "{case}");
+            }
+        }
+    }
+
     /// Two entries serve one upstream model on two providers — a
     /// subscription beside a key — and a completion asking for either entry
     /// is served, and billed, by the provider that entry names.
@@ -3141,6 +3365,56 @@ mod tests {
             &runtime,
             &config("luna-replayed")
         ));
+    }
+
+    /// An entry that does not take supplied reasoning names itself in the
+    /// record of it left out, so it shares no provider with an entry that
+    /// takes it, nor with another entry that refuses it.
+    #[test]
+    fn an_entry_set_apart_by_supplied_reasoning_does_not_reuse_the_runtime_route() {
+        let entry = |accepts| ModelEndpointConfig {
+            capabilities: swage_config::ModelCapabilitiesConfig {
+                accepts_supplied_reasoning: accepts,
+                ..Default::default()
+            },
+            ..model("proxy", "gpt-6-luna")
+        };
+        let config = |selected: &str| swage_config::ResolvedConfig {
+            providers: ProviderCatalogConfig {
+                default: "proxy".to_string(),
+                entries: [(
+                    "proxy".to_string(),
+                    endpoint(Protocol::OpenAi, "https://proxy.example/v1".to_owned()),
+                )]
+                .into_iter()
+                .collect(),
+            },
+            models: ModelCatalogConfig {
+                default: selected.to_string(),
+                entries: [
+                    ("accepting".to_string(), entry(None)),
+                    ("refusing".to_string(), entry(Some(false))),
+                    ("also-refusing".to_string(), entry(Some(false))),
+                ]
+                .into_iter()
+                .collect(),
+            },
+            ..Default::default()
+        };
+
+        for (runtime, selected, shared) in [
+            ("accepting", "accepting", true),
+            ("refusing", "refusing", true),
+            ("accepting", "refusing", false),
+            ("refusing", "accepting", false),
+            ("refusing", "also-refusing", false),
+        ] {
+            assert_eq!(
+                runtime_serves_selected_route(&config(runtime), &config(selected)),
+                shared,
+                "runtime {runtime}, selected {selected}"
+            );
+        }
     }
 
     async fn spawn_openai_compatible_server(

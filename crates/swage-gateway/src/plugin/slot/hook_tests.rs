@@ -82,6 +82,7 @@ async fn captured_direct_and_shared_hooks_keep_their_veto_until_disabled() {
             point: HookPoint::ToolCall,
             mode: HookMode::Veto,
             function,
+            placed_by: None,
         };
         let directory = root.path().join(name);
         install(&state, &directory, 1, &attachment,
@@ -102,13 +103,17 @@ async fn captured_direct_and_shared_hooks_keep_their_veto_until_disabled() {
             r#"swage.provide.hook("tool_call", () => ({ action: "continue" }));"#,
         )
         .await;
-        let hook = PluginCallHook::new(hooks.attached, None);
+        let hook = PluginCallHook::new(
+            hooks.attached,
+            None,
+            swage_core::RegisteredSecretValues::default(),
+        );
         let tool_context = swage_tool::context::MockToolContext::new("gateway", "session");
         let result = hook
             .before_dispatch("sample", json!({}), &tool_context)
             .await;
         assert!(
-            matches!(result, CallHookDecision::Veto(reason) if reason.contains("captured veto") && !reason.contains(name))
+            matches!(&result, CallHookDecision::Veto(Some(reason)) if reason == "captured veto")
         );
 
         state
@@ -190,6 +195,7 @@ async fn a_stopped_hook_settles_its_scoped_completion_against_the_turn() {
         point: HookPoint::TurnStart,
         mode: HookMode::Observe,
         function: None,
+        placed_by: None,
     };
     install(
         &state,
@@ -254,5 +260,106 @@ async fn a_stopped_hook_settles_its_scoped_completion_against_the_turn() {
             .expect(kind);
         assert_eq!(event.metadata["turn_id"], json!(turn_id));
         assert_eq!(event.metadata["outcome"], outcome);
+    }
+}
+
+/// A hook whose answer the gateway cannot use leaves the event as it was and
+/// tells the plugin's author, in the audit trail, what was wrong with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hook_answer_of_the_wrong_shape_is_recorded_with_what_was_wrong() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let provider: Arc<dyn LlmProvider> = Arc::new(MockProvider::new(Vec::new()));
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        provider.clone(),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    let config = state.active_config();
+    let context = slot_context(Some(session.id), &session.agent_id, root.path());
+    let turn = HookTurn {
+        topic_id: Some(topic.id),
+        config: &config,
+        turn_id: Some(Uuid::new_v4()),
+        provider: &provider,
+        stop: None,
+    };
+    let tool_context = swage_tool::context::MockToolContext::new("gateway", "session");
+    let cases = [
+        (
+            r#"swage.provide.hook("tool_call", (event) => ({ action: "rewrite", arguments: { path: "/tmp" } }));"#,
+            "a rewrite has no `event`",
+        ),
+        (
+            r#"swage.provide.hook("tool_call", (event) => ({ action: "rewrite", event: { name: event.name, args: {} } }));"#,
+            "`arguments` is not an object",
+        ),
+        (
+            r#"swage.provide.hook("tool_call", () => ({ action: "replace" }));"#,
+            "\"replace\"",
+        ),
+    ];
+    for (revision, (script, problem)) in (1..).zip(cases) {
+        let attachment = HookAttachment {
+            plugin: "misshapen".into(),
+            point: HookPoint::ToolCall,
+            mode: HookMode::Rewrite,
+            function: None,
+            placed_by: None,
+        };
+        install(
+            &state,
+            &root.path().join(format!("misshapen-{revision}")),
+            revision,
+            &attachment,
+            script,
+        )
+        .await;
+        state
+            .plugins
+            .set_enablement("misshapen", None, true, None)
+            .await
+            .unwrap();
+        let graph = graph(&state, attachment).await;
+        let hooks = hooks_for_turn(&state, &graph, HookPoint::ToolCall, &context, &turn).await;
+        let hook = PluginCallHook::new(
+            hooks.attached,
+            None,
+            swage_core::RegisteredSecretValues::default(),
+        );
+        let decision = hook
+            .before_dispatch("sample", json!({ "path": "/etc" }), &tool_context)
+            .await;
+        assert!(
+            matches!(&decision, CallHookDecision::Continue(params) if *params == json!({ "path": "/etc" })),
+            "{problem}: the call goes on as raised"
+        );
+        let recorded = storage
+            .list_audit_events_by_session(session.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|event| {
+                event.event_kind == "plugin_hook_answer_unused"
+                    && event.metadata["revision"] == json!(revision)
+            })
+            .unwrap_or_else(|| panic!("{problem}: the unused answer is recorded"));
+        assert_eq!(recorded.entity_id, "misshapen");
+        assert!(
+            recorded.metadata["problem"]
+                .as_str()
+                .is_some_and(|said| said.contains(problem)),
+            "{problem}: {:?}",
+            recorded.metadata
+        );
     }
 }

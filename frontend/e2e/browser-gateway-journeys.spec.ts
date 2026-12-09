@@ -800,6 +800,87 @@ async function holdReconnect(
   };
 }
 
+test("orders queued messages and recovers unconfirmed sends on another thread", async ({ page }) => {
+  const resend = "Send this again";
+  const clear = "Clear this send";
+  const dropped = new Set([resend, clear]);
+  const sent: string[] = [];
+  let firstSocket!: WebSocketRoute;
+  const resume = await holdReconnect(page, (socket, gateway) => {
+    firstSocket = socket;
+    socket.onMessage((frame) => {
+      const event = JSON.parse(String(frame));
+      if (event.type === "send_message" && dropped.delete(event.content)) return;
+      gateway.send(frame);
+    });
+  }, (socket, gateway) => {
+    socket.onMessage((frame) => {
+      const event = JSON.parse(String(frame));
+      if (event.type === "send_message") sent.push(event.content);
+      gateway.send(frame);
+    });
+  });
+
+  await send(page, "Make an earlier branch point");
+  const composer = page.getByRole("textbox", { name: "Message" });
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+  await page.getByLabel("Your message").getByRole("button", { name: "Branch from this message" }).click();
+  const threads = page.getByRole("combobox", { name: "Active thread" });
+  await expect(threads).not.toHaveValue("");
+  const branch = await threads.inputValue();
+  await threads.selectOption({ label: "Main thread" });
+  await expect(page.getByLabel("Your message")).toContainText("Make an earlier branch point");
+
+  async function submit(text: string): Promise<void> {
+    await composer.fill(text);
+    await composer.press("Enter");
+  }
+
+  await submit("keep the main thread running");
+  const reply = page.getByLabel("Assistant message").filter({ hasText: "The main thread is still working." });
+  await expect(reply).toBeVisible();
+  await submit("First queued message");
+  await submit("Second queued message");
+  const queued = page.getByLabel("Queued message");
+  await expect(queued).toHaveCount(2);
+  await expect(queued.nth(0)).toContainText("First queued message");
+  await expect(queued.nth(1)).toContainText("Second queued message");
+  expect(await reply.evaluate((node) => {
+    const first = node.parentElement!.querySelector('[aria-label="Queued message"]')!;
+    return Boolean(node.compareDocumentPosition(first) & Node.DOCUMENT_POSITION_FOLLOWING);
+  })).toBe(true);
+
+  await threads.selectOption(branch);
+  await submit(resend);
+  await submit(clear);
+  const waiting = page.getByLabel("Waiting message");
+  await expect(waiting).toHaveCount(2);
+  await threads.selectOption({ label: "Main thread" });
+  await expect(reply).toBeVisible();
+  const branchRead = page.waitForResponse((response) => new URL(response.url()).pathname === `/api/threads/${branch}`);
+  await firstSocket.close();
+  await resume();
+  await branchRead;
+
+  await threads.selectOption(branch);
+  const retryRow = waiting.filter({ hasText: resend });
+  const clearRow = waiting.filter({ hasText: clear });
+  await expect(retryRow).toContainText("not confirmed");
+  await expect(clearRow).toContainText("not confirmed");
+  await composer.fill("Keep my draft");
+  await clearRow.getByRole("button", { name: "Clear", exact: true }).click();
+  await expect(clearRow).toHaveCount(0);
+  await retryRow.getByRole("button", { name: "Send again" }).click();
+  await expect(queued.filter({ hasText: resend })).toBeVisible();
+  await expect(retryRow).toHaveCount(0);
+  await expect(composer).toHaveValue("Keep my draft");
+  expect(sent).toEqual([resend]);
+
+  await threads.selectOption({ label: "Main thread" });
+  await page.getByRole("button", { name: "Stop", exact: true }).click();
+  await expect(page.getByText("Response cancelled")).toBeVisible();
+});
+
 test("reconnects mid-stream and restores the completed conversation", async ({ page }) => {
   const gateId = randomUUID();
   const root = process.env.SWAGE_E2E_INVOCATION_DIR;
@@ -892,6 +973,38 @@ test("restores an unrecorded message and lets the person retry after reconnect",
   await expect.poll(async () => (await providerRequests()).filter((request) => request.prompt === prompt)).toHaveLength(1);
 });
 
+test("keeps a follow-up the gateway never received in view as not confirmed", async ({ page }) => {
+  const followUp = `a follow-up that never arrives ${randomUUID()}`;
+  let firstSocket: WebSocketRoute | undefined;
+  const reconnect = await holdReconnect(page, (socket, gateway) => {
+    firstSocket = socket;
+    // The follow-up's frame is lost on the way to the gateway.
+    socket.onMessage((message) => {
+      const frame = JSON.parse(String(message));
+      if (frame.type !== "send_message" || frame.content !== followUp) gateway.send(message);
+    });
+  });
+  await send(page, "hold for the batch");
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
+  const composer = page.getByRole("textbox", { name: "Message" });
+  await composer.fill(followUp);
+  await composer.press("Enter");
+
+  const waiting = page.getByLabel("Waiting message");
+  await expect(waiting).toContainText(followUp);
+  await expect(waiting).toContainText("waiting");
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible({ timeout: 15_000 });
+  await expect(waiting).toContainText(followUp);
+
+  await firstSocket!.close({ code: 4000 });
+  await reconnect();
+  await expect(waiting).toContainText("not confirmed");
+  await expect(waiting).toContainText(followUp);
+  await expect(waiting).toContainText("The gateway has no record of this message after reconnecting.");
+  const detail = await (await page.request.get(`/api${new URL(page.url()).pathname}`)).json();
+  expect(detail.messages.map((message: { content: string }) => message.content)).not.toContain(followUp);
+});
+
 test("stops generating when reconnect recovers an output-limited reply", async ({ page }) => {
   const reconnect = await holdReconnect(page, (socket, gateway) => {
     gateway.onMessage((message) => {
@@ -951,6 +1064,34 @@ for (const ending of ["reply", "failure"] as const) {
     ]));
   });
 }
+
+test("shows once a reply whose ending arrived while another conversation was open", async ({ page }) => {
+  await send(page, "Which conversation stays in view?");
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+  const other = new URL(page.url()).pathname;
+  await send(page, "finish an off-screen turn");
+  const running = new URL(page.url()).pathname;
+  await expect(page.getByLabel("Assistant message")).toContainText("The turn began.");
+  const switcher = page.getByRole("combobox", { name: "Active conversation" });
+  await switcher.selectOption(other.split("/").at(-1)!);
+  await expect(page).toHaveURL(other);
+
+  // The running conversation's socket stays open and delivers the ending off-screen.
+  const reply = "The turn began. The off-screen turn finished.";
+  await expect.poll(async () => {
+    const detail = await (await page.request.get(`/api${running}`)).json();
+    return detail.messages;
+  }).toEqual(expect.arrayContaining([
+    expect.objectContaining({ role: "assistant", content: reply, turn_state: "completed" }),
+  ]));
+
+  await switcher.selectOption(running.split("/").at(-1)!);
+  await expect(page).toHaveURL(running);
+  const shown = page.getByLabel("Assistant message");
+  await expect(shown).toHaveCount(1);
+  await expect(shown).toContainText(reply);
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+});
 
 test("settles a reconnected turn while another conversation is open", async ({ page }) => {
   await send(page, "Which conversation stays in view?");

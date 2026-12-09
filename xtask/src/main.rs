@@ -7,8 +7,9 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::{Child, Command, ExitCode, Stdio},
+    sync::Mutex,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use estate_leakage::{check_configured_estate_leakage, check_estate_leakage};
@@ -31,11 +32,47 @@ const TARGET_MAX_SIZE_BYTES: u64 = 50_000 * 1024 * 1024;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn main() -> ExitCode {
-    if let Err(error) = run() {
+    let started = Instant::now();
+    let result = run();
+    print_stage_timings(started.elapsed());
+    if let Err(error) = result {
         eprintln!("error: {error}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+/// How long each command the run started took, in the order they ran, so a
+/// gate's log says where its time went.
+static STAGE_TIMINGS: Mutex<Vec<(String, Duration, bool)>> = Mutex::new(Vec::new());
+
+fn record_stage_timing(label: &str, elapsed: Duration, succeeded: bool) {
+    let mut timings = STAGE_TIMINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    timings.push((label.to_owned(), elapsed, succeeded));
+}
+
+/// Prints the timings once a run has started more than one command; a single
+/// command's time is already on its own closing line.
+fn print_stage_timings(total: Duration) {
+    let timings = STAGE_TIMINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if timings.len() < 2 {
+        return;
+    }
+    println!("==> Time taken");
+    for (label, elapsed, succeeded) in timings.iter() {
+        let outcome = if *succeeded { "" } else { "  (failed)" };
+        println!("    {:>8}  {label}{outcome}", format_elapsed(*elapsed));
+    }
+    println!("    {:>8}  total", format_elapsed(total));
+}
+
+fn format_elapsed(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    format!("{}m{:02}s", seconds / 60, seconds % 60)
 }
 
 fn run() -> Result<()> {
@@ -373,16 +410,19 @@ fn fmt_check() -> Result<()> {
 }
 
 fn check() -> Result<()> {
-    setup()?;
     run_command(
         "Checking Rust workspace",
         command("cargo", ["check", "--workspace", "--all-targets"]),
     )?;
+    check_frontend_types()
+}
+
+fn check_frontend_types() -> Result<()> {
+    setup()?;
     run_command(
         "Checking frontend types",
         npm_command(FRONTEND_DIR, ["run", "check"]),
-    )?;
-    Ok(())
+    )
 }
 
 fn clippy() -> Result<()> {
@@ -404,13 +444,17 @@ fn clippy() -> Result<()> {
 
 /// The fast, pre-test gate. Keep every static check here so builders have one
 /// command that catches branch drift before the full verification gate.
+///
+/// Clippy over every target is the gate's Rust type check: it compiles all
+/// that `cargo check --workspace --all-targets` would and reports the same
+/// errors, so the gate does not compile the workspace a second time for it.
 fn check_gate() -> Result<()> {
     check_tracked_local_state()?;
     check_tracker_tags()?;
+    check_documentation_indexes()?;
     fmt_check()?;
-    check()?;
+    check_frontend_types()?;
     check_frontend_design_tokens()?;
-    check_shipped_workflows_parse()?;
     clippy()
 }
 
@@ -504,7 +548,13 @@ fn record_stage_result(failures: &mut Vec<String>, label: &str, command: Command
 
 fn run_command(label: &str, mut command: Command) -> Result<()> {
     println!("==> {label}");
-    let status = command.status()?;
+    let started = Instant::now();
+    let status = command.status();
+    let elapsed = started.elapsed();
+    let succeeded = status.as_ref().is_ok_and(|status| status.success());
+    record_stage_timing(label, elapsed, succeeded);
+    println!("<== {label}: {}", format_elapsed(elapsed));
+    let status = status?;
     if !status.success() {
         return Err(format!("{label} failed with {status}").into());
     }
@@ -779,29 +829,20 @@ fn check_tracked_local_state() -> Result<()> {
     check_configured_estate_leakage()
 }
 
-/// Product workflows are compile-time embedded, but their source is still a
-/// separate deliverable. Parse the complete shipped catalogue before it can be
-/// advertised by the gateway.
-fn check_shipped_workflows_parse() -> Result<()> {
-    let root = Path::new("shipped/skills");
-    let mut files = Vec::new();
-    collect_files(root, &mut files)?;
-    files.sort();
-
-    for path in files.into_iter().filter(|path| {
-        path.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new("workflows"))
-            && path.extension() == Some(std::ffi::OsStr::new("js"))
-    }) {
-        let source = fs::read_to_string(&path)?;
-        swage_workflow::parse_workflow(&source).map_err(|error| {
-            format!(
-                "shipped workflow {} does not parse: {error}",
-                path.display()
-            )
-        })?;
-        println!("==> Parsed shipped workflow {}", path.display());
-    }
-    Ok(())
+/// The indexes generated from the documentation pages (`llms-full.txt` and
+/// the index regions inside the pages) must match their pages. Needs no test
+/// run, so it belongs with the static checks.
+fn check_documentation_indexes() -> Result<()> {
+    run_command(
+        "Checking documentation indexes are current",
+        command(
+            "bash",
+            [
+                "shipped/skills/project-docs/scripts/doc-indexes.sh",
+                "--check",
+            ],
+        ),
+    )
 }
 
 /// Where swage-protocol's projection test writes the contract it projects.
@@ -815,16 +856,6 @@ const PROJECTION_DIRECTORIES: [&str; 2] =
 /// not track means a type the commit projects was never committed. Runs last,
 /// once the tests that regenerate them are done.
 fn check_projections_are_current() -> Result<()> {
-    run_command(
-        "Checking documentation indexes are current",
-        command(
-            "bash",
-            [
-                "shipped/skills/project-docs/scripts/doc-indexes.sh",
-                "--check",
-            ],
-        ),
-    )?;
     run_command("Checking protocol projections are current", {
         let mut diff = command("git", ["diff", "--exit-code", "--"]);
         diff.args(PROJECTION_DIRECTORIES);
@@ -932,13 +963,8 @@ fn install(options: &InstallOptions) -> Result<()> {
         options.clone()
     };
 
-    hot_swap_gateway_if_running(&installed_binary)?;
-    print_install_next_steps(
-        &options.prefix,
-        options.lan_mode,
-        options.host.as_deref(),
-        options.port,
-    )?;
+    let gateway_restarted = hot_swap_gateway_if_running(&installed_binary)?;
+    write_install_next_steps(&mut io::stdout(), &options, gateway_restarted)?;
     Ok(())
 }
 
@@ -986,7 +1012,7 @@ fn lan_configuration_command(binary: &Path, options: &InstallOptions) -> Command
     command
 }
 
-fn hot_swap_gateway_if_running(installed_binary: &Path) -> Result<()> {
+fn hot_swap_gateway_if_running(installed_binary: &Path) -> Result<bool> {
     let status = Command::new(installed_binary)
         .args(["gateway", "status"])
         .stderr(Stdio::null())
@@ -999,14 +1025,15 @@ fn hot_swap_gateway_if_running(installed_binary: &Path) -> Result<()> {
             .lines()
             .any(|line| line.starts_with("Gateway is running (PID "))
     {
-        return Ok(());
+        return Ok(false);
     }
 
     run_command("Hot-swapping running gateway", {
         let mut command = Command::new(installed_binary);
         command.args(["gateway", "restart"]);
         command
-    })
+    })?;
+    Ok(true)
 }
 
 fn install_frontend_deps_if_needed() -> Result<()> {
@@ -1448,22 +1475,12 @@ fn print_dev_urls(options: &DevOptions) {
     println!();
 }
 
-fn print_install_next_steps(
-    prefix: &Path,
-    lan_mode: bool,
-    host: Option<&str>,
-    port: Option<u16>,
-) -> io::Result<()> {
-    write_install_next_steps(&mut std::io::stdout(), prefix, lan_mode, host, port)
-}
-
 fn write_install_next_steps(
-    output: &mut impl std::io::Write,
-    prefix: &Path,
-    lan_mode: bool,
-    host: Option<&str>,
-    port: Option<u16>,
-) -> std::io::Result<()> {
+    output: &mut impl io::Write,
+    options: &InstallOptions,
+    gateway_restarted: bool,
+) -> io::Result<()> {
+    let prefix = &options.prefix;
     writeln!(output)?;
     writeln!(output, "Next steps:")?;
     if !path_contains(prefix) {
@@ -1480,10 +1497,17 @@ fn write_install_next_steps(
         )?;
         writeln!(output, "     Open a new shell after updating PATH.")?;
     }
-    writeln!(output, "  Start the gateway with swage gateway start.")?;
+    if !gateway_restarted {
+        writeln!(output, "  Start the gateway with swage gateway start.")?;
+    }
 
-    if lan_mode {
-        if let (Some(host), Some(port)) = (host, port)
+    if gateway_restarted {
+        writeln!(
+            output,
+            "  The gateway is running. Find its browser address with swage gateway status."
+        )?;
+    } else if options.lan_mode {
+        if let (Some(host), Some(port)) = (options.host.as_deref(), options.port)
             && port != 0
         {
             let bare_host = host.trim_start_matches('[').trim_end_matches(']');
@@ -1504,6 +1528,14 @@ fn write_install_next_steps(
                 "  Find the browser address after startup with swage gateway status."
             )?;
         }
+    } else {
+        writeln!(
+            output,
+            "  Open the address printed at startup in a browser."
+        )?;
+    }
+
+    if options.lan_mode {
         writeln!(
             output,
             "  Use network bindings only on trusted private networks."
@@ -1515,11 +1547,6 @@ fn write_install_next_steps(
         writeln!(
             output,
             "  If the UI asks you to pair, run swage gateway pair on this machine."
-        )?;
-    } else {
-        writeln!(
-            output,
-            "  Open the address printed at startup in a browser."
         )?;
     }
     Ok(())
@@ -1604,10 +1631,10 @@ mod tests {
         match call {
             "check_tracked_local_state" => "Tracked-local-state check",
             "check_tracker_tags" => "Tracker-tag check",
+            "check_documentation_indexes" => "Documentation-index check",
             "fmt_check" => "Format check",
-            "check" => "Type check",
+            "check_frontend_types" => "Frontend type check",
             "check_frontend_design_tokens" => "Frontend design-token check",
-            "check_shipped_workflows_parse" => "Shipped-workflow parse check",
             "clippy" => "Clippy",
             "run_test_suite" => "Test suite",
             "check_projections_are_current" => "Projection freshness",
@@ -1663,14 +1690,18 @@ mod tests {
         assert!(InstallOptions::parse(std::iter::empty()).is_ok());
     }
 
-    fn next_steps(host: &str, port: u16) -> String {
+    fn lan_next_steps(host: Option<&str>, port: Option<u16>) -> String {
         let mut output = Vec::new();
         super::write_install_next_steps(
             &mut output,
-            Path::new("/isolated/bin"),
-            true,
-            Some(host),
-            Some(port),
+            &InstallOptions {
+                prefix: PathBuf::from("/isolated/bin"),
+                lan_mode: true,
+                host: host.map(str::to_owned),
+                port,
+                skip_frontend: false,
+            },
+            false,
         )
         .unwrap();
         String::from_utf8(output).unwrap()
@@ -1684,7 +1715,7 @@ mod tests {
             ("192.0.2.10", "http://192.0.2.10:4321"),
             ("gateway.example", "http://gateway.example:4321"),
         ] {
-            let output = next_steps(host, 4321);
+            let output = lan_next_steps(Some(host), Some(4321));
             let urls: Vec<_> = output
                 .split_whitespace()
                 .filter(|word| word.contains("://"))
@@ -1695,7 +1726,7 @@ mod tests {
 
     #[test]
     fn next_steps_find_ephemeral_port_through_status() {
-        let output = next_steps("[::1]", 0);
+        let output = lan_next_steps(Some("[::1]"), Some(0));
         assert!(
             !output.contains("http://"),
             "ephemeral port is not a usable URL: {output}"
@@ -1717,18 +1748,51 @@ mod tests {
         let binary = root.join("swage");
         let calls = root.join("calls");
         // Only this fake can be executed; it records whether restart was requested.
-        std::fs::write(&binary, format!(
+        // The script is written beside it and copied into place by `cp`, so no
+        // file descriptor open for writing the executable ever exists in this
+        // process: a test thread forking meanwhile would inherit one, and
+        // running the fake would then fail as a busy text file.
+        let script = root.join("swage.sh");
+        std::fs::write(&script, format!(
             "#!/bin/sh\ncase \"$*\" in\n'gateway status') printf '%s\\n' '{status_output}'; exit {status_code};;\n'gateway restart') printf restart > \"${{0%/*}}/calls\";;\n*) exit 99;;\nesac\n"
         )).unwrap();
+        let copied = std::process::Command::new("cp")
+            .arg(&script)
+            .arg(&binary)
+            .status()
+            .unwrap();
+        assert!(copied.success(), "the fake could not be put in place");
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
         let result = super::hot_swap_gateway_if_running(&binary);
         let restarted = calls.exists();
         std::fs::remove_dir_all(&root).unwrap();
-        result.unwrap();
+        let gateway_restarted = result.unwrap();
+        assert_eq!(gateway_restarted, expected_restart);
         assert_eq!(
             restarted, expected_restart,
             "status {status_output:?} with exit {status_code}"
         );
+        for lan_mode in [false, true] {
+            let options = InstallOptions {
+                prefix: root.clone(),
+                lan_mode,
+                host: Some("0.0.0.0".into()),
+                port: Some(4321),
+                skip_frontend: true,
+            };
+            let mut output = Vec::new();
+            super::write_install_next_steps(&mut output, &options, gateway_restarted).unwrap();
+            let output = String::from_utf8(output).unwrap();
+            assert_eq!(
+                output.contains("swage gateway start"),
+                !restarted,
+                "{output}"
+            );
+            if restarted {
+                assert!(output.contains("swage gateway status"), "{output}");
+                assert!(!output.contains("http://127.0.0.1:4321"), "{output}");
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -1863,16 +1927,7 @@ mod tests {
     #[test]
     fn next_steps_for_unspecified_bindings_use_status() {
         for (host, port) in [(None, Some(4321)), (Some("127.0.0.1"), None), (None, None)] {
-            let mut output = Vec::new();
-            super::write_install_next_steps(
-                &mut output,
-                Path::new("/isolated/bin"),
-                true,
-                host,
-                port,
-            )
-            .unwrap();
-            let output = String::from_utf8(output).unwrap();
+            let output = lan_next_steps(host, port);
             assert!(
                 !output.contains("://"),
                 "unspecified saved binding was guessed: {output}"

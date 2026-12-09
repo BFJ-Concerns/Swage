@@ -342,6 +342,111 @@ fn isolated_cli(root: &std::path::Path) -> tokio::process::Command {
     command
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn detached_gateway_commands_work_without_a_certificate_store() {
+    let root = crate::support::scratch_tempdir();
+    let ca_dir = root.path().join("empty-ca");
+    std::fs::create_dir(&ca_dir).unwrap();
+    let command = |args: &[&str]| {
+        let mut cli = isolated_cli(root.path());
+        cli.arg("gateway")
+            .args(args)
+            .env("SSL_CERT_DIR", &ca_dir)
+            .env("SSL_CERT_FILE", ca_dir.join("no-certificates.pem"));
+        cli
+    };
+
+    let start = command(&["start", "--host", "127.0.0.1", "--port", "0"])
+        .output()
+        .await
+        .unwrap();
+    let status = command(&["status"]).output().await.unwrap();
+    let pair = command(&["pair"]).output().await.unwrap();
+    if start.status.success() {
+        model_discovery_works_without_a_certificate_store(root.path()).await;
+    }
+    let stop = command(&["stop"]).output().await.unwrap();
+    if !stop.status.success() {
+        let _ = command(&["stop", "--force"]).output().await;
+    }
+
+    for (name, output) in [
+        ("start", start),
+        ("status", status),
+        ("pair", pair),
+        ("stop", stop),
+    ] {
+        assert!(
+            output.status.success(),
+            "{name} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// Discover in Settings, on a gateway that has no certificate store, reaches
+/// a plain-HTTP listing and refuses an HTTPS one with the cause in words.
+#[cfg(target_os = "linux")]
+async fn model_discovery_works_without_a_certificate_store(root: &std::path::Path) {
+    use swage_protocol::client::settings::{
+        ModelDiscoveryResponse, ProviderProtocol, SaveProviderSettings,
+    };
+
+    let listing = Router::new().route(
+        "/v1/models",
+        axum::routing::get(|| async {
+            axum::Json(serde_json::json!({ "data": [{ "id": "listed-model" }] }))
+        }),
+    );
+    let (listing_address, listing_server) = start_live_server(listing).await;
+    let gateway =
+        swage_client::runtime::RuntimeMetadata::load_from(&root.join("run").join("metadata.json"))
+            .unwrap()
+            .address;
+    let discover = |base_url: String| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(format!("{gateway}/api/settings/providers/listed/models"))
+            .json(&SaveProviderSettings {
+                adapter: None,
+                display_name: None,
+                protocol: ProviderProtocol::OpenAi,
+                worker_staleness_threshold_ms: None,
+                base_url: Some(base_url),
+                api_key_secret_ref: None,
+                api_key_env: None,
+                api_key: None,
+                command: None,
+                state_dir: None,
+                plaintext_credentials: None,
+            })
+            .send()
+    };
+
+    let response = discover(format!("http://{listing_address}/v1"))
+        .await
+        .unwrap();
+    assert!(
+        response.status().is_success(),
+        "{}",
+        response.text().await.unwrap()
+    );
+    let discovered: ModelDiscoveryResponse = response.json().await.unwrap();
+    assert_eq!(discovered.models.len(), 1);
+    assert_eq!(discovered.models[0].id, "listed-model");
+
+    let response = discover(format!("https://{listing_address}/v1"))
+        .await
+        .unwrap();
+    assert!(response.status().is_client_error());
+    let body = response.text().await.unwrap();
+    assert!(body.contains("model discovery at https://"), "{body}");
+    listing_server.abort();
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn lan_bound_gateway_stops_gracefully() {

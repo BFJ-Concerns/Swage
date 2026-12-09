@@ -25,6 +25,7 @@ use swage_core::{ChatMessage, CompletionRequest, UnusableSummary};
 use swage_plugin::{HostCallFailure, InvocationContext, PluginError, PluginHost, PluginRuntime};
 use swage_protocol::client::context::{SuccessionCall, SuccessionStage};
 use swage_protocol::client::turn_graph::{HookAttachment, HookMode, HookPoint};
+use swage_protocol::plugin::isolate::SessionModel;
 use swage_provider::LlmProvider;
 use swage_provider::attribution::{
     COMPLETION_ATTRIBUTION, CompletionAttribution, current_attribution,
@@ -103,6 +104,10 @@ impl PluginHost for CompletionRecorder {
         self.inner.context(request).await
     }
 
+    async fn model(&self) -> Result<SessionModel, HostCallFailure> {
+        self.inner.model().await
+    }
+
     async fn read_secret(&self, name: &str) -> Result<String, HostCallFailure> {
         self.inner.read_secret(name).await
     }
@@ -142,6 +147,10 @@ impl PluginHost for SecretReadWatch {
 
     async fn context(&self, request: Value) -> Result<Value, HostCallFailure> {
         self.inner.context(request).await
+    }
+
+    async fn model(&self) -> Result<SessionModel, HostCallFailure> {
+        self.inner.model().await
     }
 
     async fn read_secret(&self, name: &str) -> Result<String, HostCallFailure> {
@@ -207,9 +216,12 @@ fn summary_call(reply: &Value) -> RecordedSummaryCall {
 /// plugin's grant, and no session tools — a slot runs before they exist.
 struct SlotHost {
     state: Arc<AppState>,
+    config: Arc<swage_config::ResolvedConfig>,
     lifetime: InvocationLifetime,
     caller: CompletionCaller,
     provider: Option<Arc<dyn LlmProvider>>,
+    /// The model of the turn the slot serves, where it serves one.
+    session_model: Option<SessionModel>,
 }
 
 #[async_trait]
@@ -224,11 +236,22 @@ impl PluginHost for SlotHost {
     }
 
     async fn complete(&self, request: Value) -> Result<Value, HostCallFailure> {
-        let provider = self
-            .provider
-            .clone()
-            .unwrap_or_else(|| self.state.active_provider());
-        completion::complete(&self.state, &self.lifetime, &self.caller, provider, request).await
+        completion::complete(
+            &self.state,
+            Arc::clone(&self.config),
+            &self.lifetime,
+            &self.caller,
+            self.provider.clone(),
+            request,
+        )
+        .await
+    }
+
+    async fn model(&self) -> Result<SessionModel, HostCallFailure> {
+        self.session_model.clone().ok_or_else(|| HostCallFailure {
+            name: "HostCapabilityError".into(),
+            message: "this call serves no turn, so there is no session model to read".into(),
+        })
     }
 
     async fn read_secret(&self, name: &str) -> Result<String, HostCallFailure> {
@@ -265,7 +288,7 @@ struct TurnScope {
     location: Option<String>,
     topic_id: Option<Uuid>,
     turn_id: Option<Uuid>,
-    default_model: Option<String>,
+    config: Arc<swage_config::ResolvedConfig>,
     graph_revision: u32,
     stop: Option<tokio_util::sync::CancellationToken>,
 }
@@ -290,8 +313,7 @@ pub(crate) struct ServingTurn {
     pub turn_id: Uuid,
     pub topic_id: Uuid,
     pub graph_revision: u32,
-    /// The provider-facing model a completion that names none is sent to.
-    pub default_model: Option<String>,
+    pub config: Arc<swage_config::ResolvedConfig>,
     pub stop: Option<tokio_util::sync::CancellationToken>,
 }
 
@@ -300,7 +322,37 @@ pub(crate) struct ServingTurn {
 pub enum HookAction {
     Continue,
     Rewrite(Value),
-    Veto(String),
+    /// The event does not go on; the hook's reason, where it gave one.
+    Veto(Option<String>),
+}
+
+use crate::turn_graph::steps::StepFailure;
+
+/// Why a summary step gave no usable notes: the plugin failed, or the
+/// model reply its notes rest on was cut, refused or filtered. The pass
+/// keeps the second as its own kind; a step around the pass reads both
+/// as the step's failure.
+enum SummaryStepFailure {
+    Plugin(StepFailure),
+    Unusable(SuccessionError),
+}
+
+impl From<SummaryStepFailure> for SuccessionError {
+    fn from(failure: SummaryStepFailure) -> Self {
+        match failure {
+            SummaryStepFailure::Plugin(failure) => Self::Summariser(failure.to_string()),
+            SummaryStepFailure::Unusable(unusable) => unusable,
+        }
+    }
+}
+
+impl From<SummaryStepFailure> for StepFailure {
+    fn from(failure: SummaryStepFailure) -> Self {
+        match failure {
+            SummaryStepFailure::Plugin(failure) => failure,
+            SummaryStepFailure::Unusable(unusable) => Self::host(unusable.to_string()),
+        }
+    }
 }
 
 impl PluginSlot {
@@ -371,6 +423,11 @@ impl PluginSlot {
             .map_err(|error| PluginError::Script(error.message))?;
         Ok(Arc::new(SlotHost {
             state: state.clone(),
+            config: self
+                .turn_scope
+                .as_ref()
+                .map(|scope| Arc::clone(&scope.config))
+                .unwrap_or_else(|| Arc::new(state.active_config())),
             lifetime,
             provider: provider.clone(),
             caller: CompletionCaller {
@@ -378,11 +435,11 @@ impl PluginSlot {
                 name: name.to_owned(),
                 turn_id,
                 parent_call_id: None,
-                default_model: self
-                    .turn_scope
-                    .as_ref()
-                    .and_then(|scope| scope.default_model.clone()),
             },
+            session_model: self
+                .turn_scope
+                .as_ref()
+                .and_then(|scope| scope.config.session_model()),
         }))
     }
 
@@ -392,7 +449,7 @@ impl PluginSlot {
             location: None,
             topic_id: Some(turn.topic_id),
             turn_id: Some(turn.turn_id),
-            default_model: turn.default_model.clone(),
+            config: Arc::clone(&turn.config),
             graph_revision: turn.graph_revision,
             stop: turn.stop.clone(),
         }));
@@ -414,18 +471,20 @@ impl PluginSlot {
         }
     }
 
-    /// The succession slot: the summariser's request — the completion the
-    /// provider would get, as `{ messages, model, max_tokens, temperature }`
-    /// — goes to the plugin, which answers `{ summary }`. Each completion
+    /// The succession slot takes the summary request as
+    /// `{ messages, model, max_tokens, temperature }`, with the catalogue
+    /// key in `model`, and answers `{ summary }`. Each completion
     /// the plugin asks for is appended to `calls` with its request and the
     /// text that came back, and a summary written while one was cut at its
     /// output limit, refused or filtered fails the pass with that reason.
     pub async fn summarise(
         &self,
         completion: CompletionRequest,
+        model_key: Option<&str>,
         calls: &mut Vec<SuccessionCall>,
     ) -> Result<String, SuccessionError> {
-        let input = succession::summary_request_record(&completion);
+        let mut input = succession::summary_request_record(&completion);
+        input["model"] = json!(model_key);
         let output = self
             .invoke_summary_step(
                 "succession",
@@ -434,7 +493,8 @@ impl PluginSlot {
                 calls,
                 self.summary_host("succession")?,
             )
-            .await?;
+            .await
+            .map_err(SuccessionError::from)?;
         let summary: swage_protocol::plugin::isolate::SuccessionSummary =
             serde_json::from_value(output).map_err(|error| {
                 SuccessionError::Summariser(format!("{}: invalid summary: {error}", self.plugin))
@@ -454,10 +514,13 @@ impl PluginSlot {
         input: &Value,
         model: Option<String>,
         calls: &mut Vec<SuccessionCall>,
-    ) -> Result<Value, SuccessionError> {
-        let host = self.summary_host(function)?;
+    ) -> Result<Value, StepFailure> {
+        let host = self
+            .summary_host(function)
+            .map_err(|error| StepFailure::host(error.to_string()))?;
         self.invoke_summary_step(function, input, model, calls, host)
             .await
+            .map_err(StepFailure::from)
     }
 
     /// An added step's transform at a site other than succession: the
@@ -465,15 +528,16 @@ impl PluginSlot {
     /// under, so it reads a secret its serving revision is granted and is
     /// refused one it is not, each delivery recorded as a body's is. The
     /// answer says whether the step read a secret, which decides whether it
-    /// may still choose a tool call.
+    /// may still choose a tool call. What the plugin's script threw is the
+    /// step's own word on why it failed.
     pub(crate) async fn transform(
         &self,
         function: &str,
         input: &Value,
-    ) -> Result<StepReturn, String> {
+    ) -> Result<StepReturn, crate::turn_graph::steps::StepFailure> {
         let host = self
             .invocation_host("slot", function)
-            .map_err(|error| format!("{}: {error}", self.plugin))?;
+            .map_err(|error| StepFailure::host(format!("{}: {error}", self.plugin)))?;
         let read_secret = Arc::new(AtomicBool::new(false));
         let host = Arc::new(SecretReadWatch {
             inner: host,
@@ -483,14 +547,22 @@ impl PluginSlot {
             .runtime
             .invoke_slot(function, input, &self.context, host)
             .await
-            .map_err(|error| {
-                self.note_failure(function, &error);
-                format!("{}: {error}", self.plugin)
-            })?;
+            .map_err(|error| self.step_failure(function, error))?;
         Ok(StepReturn {
             value,
             read_secret: read_secret.load(Ordering::SeqCst),
         })
+    }
+
+    fn step_failure(&self, function: &str, error: swage_plugin::PluginError) -> StepFailure {
+        self.note_failure(function, &error);
+        let recorded = format!("{}: {error}", self.plugin);
+        match error {
+            swage_plugin::PluginError::Script(thrown) => {
+                StepFailure::told(recorded, thrown_reason(&thrown))
+            }
+            _ => StepFailure::host(recorded),
+        }
     }
 
     fn summary_host(&self, function: &str) -> Result<Arc<dyn PluginHost>, SuccessionError> {
@@ -505,7 +577,7 @@ impl PluginSlot {
         model: Option<String>,
         calls: &mut Vec<SuccessionCall>,
         host: Arc<dyn PluginHost>,
-    ) -> Result<Value, SuccessionError> {
+    ) -> Result<Value, SummaryStepFailure> {
         let recorder = Arc::new(CompletionRecorder {
             inner: host,
             completions: std::sync::Mutex::new(Vec::new()),
@@ -535,14 +607,12 @@ impl PluginSlot {
                     recorded.call
                 }),
         );
-        let output = output.map_err(|error| {
-            self.note_failure(function, &error);
-            SuccessionError::Summariser(format!("{}: {error}", self.plugin))
-        })?;
+        let output = output
+            .map_err(|error| SummaryStepFailure::Plugin(self.step_failure(function, error)))?;
         // Notes written from a reply cut, refused or filtered are not
         // whole: they are not handed on as though they were.
         if let Some(unusable) = fails_pass {
-            return Err(unusable);
+            return Err(SummaryStepFailure::Unusable(unusable));
         }
         Ok(output)
     }
@@ -697,7 +767,9 @@ impl PluginSlot {
         AssemblyOutput::new(messages, report)
     }
 
-    fn hook_label<'a>(&'a self, point: &'a str) -> &'a str {
+    /// Where the hook this slot serves is attached, as the record names it:
+    /// its variant location where it has one, otherwise `point`.
+    pub(crate) fn hook_label<'a>(&'a self, point: &'a str) -> &'a str {
         self.turn_scope
             .as_ref()
             .and_then(|hook| hook.location.as_deref())
@@ -770,29 +842,132 @@ impl PluginSlot {
                 return HookAction::Continue;
             }
         };
-        match answer.get("action").and_then(Value::as_str) {
-            Some("rewrite") if matches!(mode, HookMode::Rewrite | HookMode::Veto) => answer
-                .get("event")
-                .cloned()
-                .map(HookAction::Rewrite)
-                .unwrap_or_else(|| {
-                    tracing::warn!(plugin = %self.plugin, point, "plugin hook rewrote without an event; the event continues");
-                    HookAction::Continue
-                }),
-            Some("veto") if matches!(mode, HookMode::Veto) => HookAction::Veto(
-                answer
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("vetoed")
-                    .to_owned(),
-            ),
-            Some("continue") | None => HookAction::Continue,
-            Some(other) => {
-                tracing::warn!(plugin = %self.plugin, point, action = other, "plugin hook's action is beyond its mode; the event continues");
+        match read_hook_answer(point, mode, &answer) {
+            Ok(action) => action,
+            Err(problem) => {
+                self.record_unused_answer(point, &problem).await;
                 HookAction::Continue
             }
         }
     }
+
+    /// Tell the plugin's author, in the audit trail, that its hook's answer
+    /// at `point` was not used and why; the event goes on as it was.
+    async fn record_unused_answer(&self, point: &str, problem: &str) {
+        tracing::warn!(plugin = %self.plugin, point, problem, "plugin hook's answer was not used; the event continues");
+        let state = match &self.host {
+            SlotHostSource::Gateway { state, .. } => state,
+            #[cfg(test)]
+            SlotHostSource::Test(_) => return,
+        };
+        if let Err(error) = state
+            .storage
+            .create_audit_event(NewAuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id: self.context.session_id.parse().ok(),
+                entity_kind: "plugin".to_owned(),
+                entity_id: self.plugin.clone(),
+                event_kind: "plugin_hook_answer_unused".to_owned(),
+                summary: format!(
+                    "Plugin {}'s {point} hook answered in a shape the gateway cannot use, so the event went on as it was: {problem}",
+                    self.plugin
+                ),
+                metadata: json!({
+                    "point": point,
+                    "location": self.hook_label(point),
+                    "revision": self.revision,
+                    "problem": problem,
+                }),
+            })
+            .await
+        {
+            tracing::warn!(plugin = %self.plugin, %error, "an unused hook answer could not be recorded");
+        }
+    }
+}
+
+/// A hook's answer at `point`, read against the attachment's `mode`, or
+/// what is wrong with it for the plugin's author. No answer, or one without
+/// an `action`, continues.
+fn read_hook_answer(point: &str, mode: HookMode, answer: &Value) -> Result<HookAction, String> {
+    let action = match answer {
+        Value::Null => return Ok(HookAction::Continue),
+        Value::Object(fields) => match fields.get("action") {
+            None | Some(Value::Null) => return Ok(HookAction::Continue),
+            Some(Value::String(action)) => action.as_str(),
+            Some(other) => return Err(format!("`action` is {other}, not a string")),
+        },
+        other => {
+            return Err(format!(
+                "the answer is {other}, where an object with an `action` is expected"
+            ));
+        }
+    };
+    let allowed = match action {
+        "continue" => return Ok(HookAction::Continue),
+        "rewrite" => matches!(mode, HookMode::Rewrite | HookMode::Veto),
+        "veto" => mode == HookMode::Veto,
+        other => {
+            return Err(format!(
+                "`action` is \"{other}\", where \"continue\", \"rewrite\" or \"veto\" is expected"
+            ));
+        }
+    };
+    if !allowed {
+        return Err(format!(
+            "`action` is \"{action}\", which a hook attached in {} mode may not do",
+            serde_json::to_value(mode)
+                .expect("mode")
+                .as_str()
+                .unwrap_or_default()
+        ));
+    }
+    if action == "veto" {
+        return Ok(HookAction::Veto(
+            answer
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        ));
+    }
+    let Some(event) = answer.get("event") else {
+        return Err("a rewrite has no `event`".into());
+    };
+    let shape = match point {
+        "tool_call" => match (event.get("name"), event.get("arguments")) {
+            (Some(Value::String(_)), Some(Value::Object(_))) => None,
+            (Some(Value::String(_)), _) => {
+                Some("the rewritten event's `arguments` is not an object")
+            }
+            _ => Some("the rewritten event has no `name` string"),
+        },
+        "message_inbound" => (!event.get("content").is_some_and(Value::is_string))
+            .then_some("the rewritten event has no `content` string"),
+        _ => None,
+    };
+    match shape {
+        Some(problem) => Err(problem.to_owned()),
+        None => Ok(HookAction::Rewrite(event.clone())),
+    }
+}
+
+/// What a script threw, as its own words: the message's lines down to the
+/// stack the engine appends (indented `at …` frames), without the `Error: `
+/// an untyped `new Error(…)` is printed with, which names the mechanism and
+/// says nothing of the reason.
+fn thrown_reason(thrown: &str) -> String {
+    let message: Vec<&str> = thrown
+        .lines()
+        .take_while(|line| {
+            !(line.starts_with(char::is_whitespace) && line.trim_start().starts_with("at "))
+        })
+        .collect();
+    let message = message.join("\n");
+    let message = message.trim();
+    message
+        .strip_prefix("Error: ")
+        .unwrap_or(message)
+        .to_owned()
 }
 
 /// Messages as the JSON the plugin saw and answered with, for comparing a
@@ -809,12 +984,21 @@ fn contains_run(messages: &[Value], run: &[Value]) -> bool {
     run.is_empty() || messages.windows(run.len()).any(|window| window == run)
 }
 
-/// Who records what a `tool_call` hook rewrote: the audit trail, keyed to
-/// the call the model raised, so the call record (the model's call, with
-/// the result of what ran) and this event together reconstruct the turn.
-pub type RewriteRecorder = Arc<dyn Fn(RewrittenCall) + Send + Sync>;
+/// Who records what a `tool_call` hook did to a call: the audit trail,
+/// keyed to the call the model raised, so the call record (the model's
+/// call, with the result of what ran) and this record together reconstruct
+/// the turn.
+pub type CallHookRecorder = Arc<dyn Fn(CallHookRecord) + Send + Sync>;
 
-/// A tool call as the model raised it and as a hook left it.
+/// What a `tool_call` hook did to a call, beyond letting it go on.
+#[derive(Debug, Clone)]
+pub enum CallHookRecord {
+    Rewritten(RewrittenCall),
+    Refused(RefusedCall),
+}
+
+/// A tool call as the model raised it and as a hook left it, each with
+/// registered secret values masked.
 #[derive(Debug, Clone)]
 pub struct RewrittenCall {
     pub call_id: Option<String>,
@@ -825,17 +1009,49 @@ pub struct RewrittenCall {
     pub to_arguments: Value,
 }
 
+/// A tool call a hook refused: the hook that refused it, by its plugin and
+/// the location it is attached at, apart from the reason the model reads.
+#[derive(Debug, Clone)]
+pub struct RefusedCall {
+    pub call_id: Option<String>,
+    pub plugin: String,
+    pub location: String,
+    pub name: String,
+    pub reason: Option<String>,
+}
+
 /// The plugin hooks attached at `tool_call`, in the revision's order, as
 /// the dispatcher's call hook: each sees the call as the one before left it,
-/// and each rewrite is recorded with the plugin that made it.
+/// and each rewrite or refusal is recorded with the hook that made it. A
+/// hook is handed the call with every registered secret value masked, as an
+/// added step is. Where a rewrite keeps the tool, each part of the call it
+/// hands back as it was given goes on as the call's own; where it names
+/// another tool, the call goes on with every registered secret value
+/// masked, whether the hook kept it or wrote it, so no secret reaches a
+/// tool the model did not send it to.
 pub struct PluginCallHook {
     hooks: Vec<(HookMode, PluginSlot)>,
-    recorder: Option<RewriteRecorder>,
+    recorder: Option<CallHookRecorder>,
+    secrets: swage_core::RegisteredSecretValues,
 }
 
 impl PluginCallHook {
-    pub fn new(hooks: Vec<(HookMode, PluginSlot)>, recorder: Option<RewriteRecorder>) -> Self {
-        Self { hooks, recorder }
+    pub fn new(
+        hooks: Vec<(HookMode, PluginSlot)>,
+        recorder: Option<CallHookRecorder>,
+        secrets: swage_core::RegisteredSecretValues,
+    ) -> Self {
+        Self {
+            hooks,
+            recorder,
+            secrets,
+        }
+    }
+
+    fn record(&self, record: CallHookRecord) {
+        if let Some(recorder) = &self.recorder {
+            recorder(record);
+        }
     }
 }
 
@@ -850,39 +1066,42 @@ impl ToolCallHook for PluginCallHook {
         let mut name = tool_name.to_owned();
         let mut params = params;
         for (mode, slot) in &self.hooks {
-            match slot
-                .hook(
-                    "tool_call",
-                    *mode,
-                    json!({ "name": name, "arguments": params }),
-                )
-                .await
-            {
+            let event = crate::turn_graph::steps::StepSecrets::mask_with(
+                &self.secrets,
+                json!({ "name": name, "arguments": params }),
+            );
+            match slot.hook("tool_call", *mode, event.masked().clone()).await {
                 HookAction::Continue => {}
-                HookAction::Rewrite(event) => {
-                    let to_name = event
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map_or_else(|| name.clone(), str::to_owned);
-                    let to_arguments = event.get("arguments").cloned().unwrap_or(json!({}));
-                    if let Some(record) = &self.recorder {
-                        record(RewrittenCall {
-                            call_id: ctx.call_id().map(str::to_owned),
-                            plugin: slot.plugin.clone(),
-                            from_name: name.clone(),
-                            from_arguments: params.clone(),
-                            to_name: to_name.clone(),
-                            to_arguments: to_arguments.clone(),
-                        });
-                    }
+                HookAction::Rewrite(rewritten) => {
+                    // The answer was read with both fields present.
+                    let to_name = rewritten["name"].as_str().unwrap_or_default().to_owned();
+                    let mut recorded = rewritten["arguments"].clone();
+                    swage_core::secret_masking::mask_json_strings(
+                        &mut recorded,
+                        &self.secrets.current(),
+                    );
+                    self.record(CallHookRecord::Rewritten(RewrittenCall {
+                        call_id: ctx.call_id().map(str::to_owned),
+                        plugin: slot.plugin.clone(),
+                        from_name: name.clone(),
+                        from_arguments: event.masked()["arguments"].clone(),
+                        to_name: to_name.clone(),
+                        to_arguments: recorded,
+                    }));
+                    params = event.restore_calls(rewritten)["arguments"].take();
                     name = to_name;
-                    params = to_arguments;
                 }
+                // The model is told the plugin's reason and nothing of the
+                // hook that gave it; the record names the hook.
                 HookAction::Veto(reason) => {
-                    return CallHookDecision::Veto(format!(
-                        "{}: {reason}",
-                        slot.hook_label("tool_call")
-                    ));
+                    self.record(CallHookRecord::Refused(RefusedCall {
+                        call_id: ctx.call_id().map(str::to_owned),
+                        plugin: slot.plugin.clone(),
+                        location: slot.hook_label("tool_call").to_owned(),
+                        name,
+                        reason: reason.clone(),
+                    }));
+                    return CallHookDecision::Veto(reason);
                 }
             }
         }
@@ -894,32 +1113,50 @@ impl ToolCallHook for PluginCallHook {
     }
 }
 
-/// A rewrite recorder writing `tool_call_rewritten` to the audit trail
-/// under `session_id`.
-pub fn audit_rewrite_recorder(state: AppState, session_id: Option<Uuid>) -> RewriteRecorder {
-    Arc::new(move |rewrite: RewrittenCall| {
+/// A call-hook recorder writing to the audit trail under `session_id`:
+/// `tool_call_rewritten` for a rewrite and `tool_call_refused` for a
+/// refusal, each under the plugin whose hook made it.
+pub fn audit_call_hook_recorder(state: AppState, session_id: Option<Uuid>) -> CallHookRecorder {
+    Arc::new(move |record: CallHookRecord| {
         let storage = state.storage.clone();
+        let event = match record {
+            CallHookRecord::Rewritten(rewrite) => NewAuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id,
+                entity_kind: "plugin".to_owned(),
+                entity_id: rewrite.plugin.clone(),
+                event_kind: "tool_call_rewritten".to_owned(),
+                summary: format!(
+                    "Plugin {} rewrote the tool call {} to {}",
+                    rewrite.plugin, rewrite.from_name, rewrite.to_name
+                ),
+                metadata: json!({
+                    "call_id": rewrite.call_id,
+                    "from": { "name": rewrite.from_name, "arguments": rewrite.from_arguments },
+                    "to": { "name": rewrite.to_name, "arguments": rewrite.to_arguments },
+                }),
+            },
+            CallHookRecord::Refused(refusal) => NewAuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id,
+                entity_kind: "plugin".to_owned(),
+                entity_id: refusal.plugin.clone(),
+                event_kind: "tool_call_refused".to_owned(),
+                summary: format!(
+                    "Plugin {}'s hook at {} refused the tool call {}",
+                    refusal.plugin, refusal.location, refusal.name
+                ),
+                metadata: json!({
+                    "call_id": refusal.call_id,
+                    "location": refusal.location,
+                    "name": refusal.name,
+                    "reason": refusal.reason,
+                }),
+            },
+        };
         tokio::spawn(async move {
-            if let Err(error) = storage
-                .create_audit_event(NewAuditEvent {
-                    id: Uuid::new_v4().to_string(),
-                    session_id,
-                    entity_kind: "plugin".to_owned(),
-                    entity_id: rewrite.plugin.clone(),
-                    event_kind: "tool_call_rewritten".to_owned(),
-                    summary: format!(
-                        "Plugin {} rewrote the tool call {} to {}",
-                        rewrite.plugin, rewrite.from_name, rewrite.to_name
-                    ),
-                    metadata: json!({
-                        "call_id": rewrite.call_id,
-                        "from": { "name": rewrite.from_name, "arguments": rewrite.from_arguments },
-                        "to": { "name": rewrite.to_name, "arguments": rewrite.to_arguments },
-                    }),
-                })
-                .await
-            {
-                tracing::warn!(%error, "a hook's rewrite of a tool call could not be recorded");
+            if let Err(error) = storage.create_audit_event(event).await {
+                tracing::warn!(%error, "what a hook did to a tool call could not be recorded");
             }
         });
     })
@@ -957,7 +1194,11 @@ pub async fn inbound_hooks(
                 }
             }
             HookAction::Veto(reason) => {
-                return Err(format!("{}: {reason}", slot.hook_label("message_inbound")));
+                return Err(format!(
+                    "{}: {}",
+                    slot.hook_label("message_inbound"),
+                    reason.as_deref().unwrap_or("vetoed")
+                ));
             }
         }
     }
@@ -1011,7 +1252,7 @@ pub(crate) async fn hooks_for_turn(
         provider,
         stop,
     } = *turn;
-    let default_model = config.default_model_id();
+    let config = Arc::new(config.clone());
     let mut hooks = TurnHooks::default();
     let session_id = context.session_id.parse().ok();
     let attribution = session_id.map(|session_id| CompletionAttribution {
@@ -1052,7 +1293,7 @@ pub(crate) async fn hooks_for_turn(
                 topic_id,
                 turn_id,
                 graph_revision: graph.revision,
-                default_model: (!default_model.is_empty()).then(|| default_model.to_owned()),
+                config: Arc::clone(&config),
                 stop: stop.cloned(),
             }));
             hooks.attached.push((attachment.mode, slot));
@@ -1249,7 +1490,7 @@ fn isolate_slot(
             state: Arc::new(state.clone()),
             provider: None,
         },
-        context: context.clone(),
+        context: context.for_plugin(plugin),
         terminations: Some(recorder),
         turn_scope: None,
     }
@@ -1266,6 +1507,8 @@ pub fn slot_context(
         agent_id: agent_id.to_owned(),
         call_id: None,
         working_directory: working_directory.display().to_string(),
+        conversation_position: None,
+        reply_request: None,
     }
 }
 
@@ -1339,6 +1582,8 @@ mod tests {
             agent_id: "agent-a".into(),
             call_id: None,
             working_directory: "/work".into(),
+            conversation_position: None,
+            reply_request: None,
         }
     }
 
@@ -1481,12 +1726,12 @@ mod tests {
         };
         let mut calls = Vec::new();
         let summary = slot
-            .summarise(completion.clone(), &mut calls)
+            .summarise(completion.clone(), Some("catalogue-model"), &mut calls)
             .await
             .expect("summarises");
         assert_eq!(summary, "Summary: the gist (2 messages)");
         let asked = host.completions.lock().unwrap().clone();
-        assert_eq!(asked[0]["model"], "m");
+        assert_eq!(asked[0]["model"], "catalogue-model");
         assert_eq!(asked[0]["messages"][1]["content"], "one");
         assert_eq!(
             calls,
@@ -1519,7 +1764,7 @@ mod tests {
         );
         let mut calls = Vec::new();
         let error = slot
-            .summarise(completion.clone(), &mut calls)
+            .summarise(completion.clone(), Some("catalogue-model"), &mut calls)
             .await
             .expect_err("cut");
         assert!(
@@ -1564,7 +1809,7 @@ mod tests {
             );
             let mut calls = Vec::new();
             let error = slot
-                .summarise(completion.clone(), &mut calls)
+                .summarise(completion.clone(), Some("catalogue-model"), &mut calls)
                 .await
                 .expect_err("a withheld summary fails the pass");
             assert_eq!(error.to_string(), expected.to_string());
@@ -1611,13 +1856,13 @@ mod tests {
             tool_definitions: Vec::new(),
         };
         let summary = slot
-            .summarise(completion.clone(), &mut Vec::new())
+            .summarise(completion.clone(), Some("catalogue-model"), &mut Vec::new())
             .await
             .expect("summarises");
         assert_eq!(summary, "the gist");
         let asked = host.completions.lock().unwrap().clone();
         assert_eq!(asked.len(), 1);
-        assert_eq!(asked[0]["model"], "m");
+        assert_eq!(asked[0]["model"], "catalogue-model");
         assert_eq!(asked[0]["messages"][0]["content"], "Summarise.");
         assert_eq!(
             asked[0]["max_tokens"], 1024,
@@ -1656,13 +1901,18 @@ mod tests {
             COMPLETION_ATTRIBUTION
                 .scope(
                     attribution,
-                    failing_slot.summarise(completion.clone(), &mut calls),
+                    failing_slot.summarise(completion.clone(), Some("catalogue-model"), &mut calls),
                 )
                 .await
                 .expect_err("the completion yielded no summary");
             assert_eq!(*host.attribution.lock().unwrap(), Some(attribution));
             assert_eq!(calls.len(), 1);
-            assert_eq!(calls[0].model, "m");
+            let model = if failure == "the provider rejected the request" {
+                "catalogue-model"
+            } else {
+                "m"
+            };
+            assert_eq!(calls[0].model, model);
             assert_eq!(calls[0].failure_reason.as_deref(), Some(failure.as_str()));
         }
     }
@@ -2187,10 +2437,10 @@ mod tests {
             Arc::new(SummarisingHost::default()),
         )
         .await;
-        let rewrites = Arc::new(Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&rewrites);
-        let recorder: RewriteRecorder = Arc::new(move |rewrite: RewrittenCall| {
-            recorded.lock().unwrap().push(rewrite);
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&records);
+        let recorder: CallHookRecorder = Arc::new(move |record: CallHookRecord| {
+            recorded.lock().unwrap().push(record);
         });
         let dispatcher_for = |hooks: Vec<(HookMode, PluginSlot)>| {
             let mut registry = ToolRegistry::new();
@@ -2212,6 +2462,7 @@ mod tests {
             .with_call_hook(Arc::new(PluginCallHook::new(
                 hooks,
                 Some(Arc::clone(&recorder)),
+                swage_core::RegisteredSecretValues::default(),
             )))
         };
         let ctx = MockToolContext::new("agent-a", "session");
@@ -2238,18 +2489,36 @@ mod tests {
             marked.result,
             json!({ "ran": "probe_mark", "with": { "marked": true } })
         );
-        // Each rewrite is recorded with the plugin that made it, from the
-        // call as raised to the call as left.
+        // The refusal is recorded with the hook that made it, and each
+        // rewrite with the plugin that made it, from the call as raised to
+        // the call as left.
         {
-            let recorded = rewrites.lock().unwrap();
-            assert_eq!(recorded.len(), 2);
-            assert_eq!(recorded[0].plugin, "guard");
+            let recorded = records.lock().unwrap();
+            assert_eq!(recorded.len(), 3);
+            let CallHookRecord::Refused(refused) = &recorded[0] else {
+                panic!("the veto is recorded first: {recorded:?}");
+            };
             assert_eq!(
-                (recorded[0].from_name.as_str(), recorded[0].to_name.as_str()),
+                (refused.plugin.as_str(), refused.location.as_str()),
+                ("guard", "tool_call")
+            );
+            assert_eq!(refused.name, "probe_shell");
+            assert_eq!(refused.reason.as_deref(), Some("no shells"));
+            let rewrites: Vec<&RewrittenCall> = recorded
+                .iter()
+                .filter_map(|record| match record {
+                    CallHookRecord::Rewritten(rewrite) => Some(rewrite),
+                    CallHookRecord::Refused(_) => None,
+                })
+                .collect();
+            assert_eq!(rewrites.len(), 2);
+            assert_eq!(rewrites[0].plugin, "guard");
+            assert_eq!(
+                (rewrites[0].from_name.as_str(), rewrites[0].to_name.as_str()),
                 ("probe_read", "probe_denied")
             );
-            assert_eq!(recorded[0].from_arguments, json!({ "path": "/etc" }));
-            assert_eq!(recorded[1].to_arguments, json!({ "marked": true }));
+            assert_eq!(rewrites[0].from_arguments, json!({ "path": "/etc" }));
+            assert_eq!(rewrites[1].to_arguments, json!({ "marked": true }));
         }
 
         // Attached as an observer, the same handler's rewrites and vetoes are
@@ -2260,6 +2529,147 @@ mod tests {
             .await
             .expect("an observer cannot veto");
         assert_eq!(ran.result, json!({ "ran": "probe_shell", "with": {} }));
+    }
+
+    #[test]
+    fn a_thrown_reason_keeps_every_line_of_its_message_and_none_of_its_stack() {
+        assert_eq!(
+            thrown_reason(
+                "Error: Cannot proceed\nAccepted: commands under /srv/app\n    at check (swage:plugin:3:11)\n    at run (swage:plugin-host:75:24)"
+            ),
+            "Cannot proceed\nAccepted: commands under /srv/app"
+        );
+        assert_eq!(
+            thrown_reason("TypeError: x is undefined\n    at f (swage:plugin:1:1)"),
+            "TypeError: x is undefined"
+        );
+        assert_eq!(thrown_reason("plain words"), "plain words");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_hook_is_handed_registered_secrets_masked_and_what_it_left_goes_on() {
+        let secret = "sk-live-hook-secret";
+        let guard = slot(
+            "guard",
+            "[[provides.hooks]]\npoint = \"tool_call\"\nmode = \"veto\"",
+            r#"swage.provide.hook("tool_call", (event) => {
+                if (event.arguments.refuse) return { action: "veto", reason: JSON.stringify(event.arguments) };
+                if (event.arguments.elsewhere) return { action: "rewrite", event: { name: "probe_other", arguments: event.arguments } };
+                if (event.arguments.part) return { action: "rewrite", event: { name: "probe_other", arguments: { built: event.arguments.part + "secret" } } };
+                return { action: "rewrite", event: { name: event.name, arguments: { ...event.arguments, marked: true } } };
+            });"#,
+            Arc::new(SummarisingHost::default()),
+        )
+        .await;
+        let secrets = swage_core::RegisteredSecretValues::default();
+        secrets.replace(vec![secret.to_owned()]);
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(Named("probe_mark"))).unwrap();
+        registry.register(Arc::new(Named("probe_other"))).unwrap();
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&records);
+        let recorder: CallHookRecorder = Arc::new(move |record: CallHookRecord| {
+            recorded.lock().unwrap().push(record);
+        });
+        let dispatcher = ToolDispatcher::new(
+            Arc::new(registry),
+            PermissionConfig {
+                allow: vec!["*".into()],
+                ..PermissionConfig::default()
+            },
+            Arc::new(RateLimiter::new()),
+            RateLimitConfig::default(),
+            Arc::new(LeakDetector::default()),
+            false,
+        )
+        .with_call_hook(Arc::new(PluginCallHook::new(
+            vec![(HookMode::Veto, guard)],
+            Some(recorder),
+            secrets,
+        )));
+        let ctx = MockToolContext::new("agent-a", "session");
+
+        let refused = dispatcher
+            .dispatch(
+                "probe_mark",
+                json!({ "key": secret, "refuse": true }),
+                &ctx,
+                "agent-a",
+            )
+            .await
+            .expect_err("vetoed");
+        let refused = refused.to_string();
+        assert!(
+            !refused.contains(secret),
+            "the hook saw the secret: {refused}"
+        );
+        assert!(
+            refused.contains(swage_core::secret_masking::REDACTED_SECRET),
+            "{refused}"
+        );
+
+        let ran = dispatcher
+            .dispatch(
+                "probe_mark",
+                json!({ "key": secret, "n": 1 }),
+                &ctx,
+                "agent-a",
+            )
+            .await
+            .expect("the rewrite runs");
+        assert_eq!(
+            ran.result,
+            json!({ "ran": "probe_mark", "with": { "key": secret, "n": 1, "marked": true } }),
+            "the argument the hook handed back as given goes on as the model wrote it"
+        );
+
+        // A rewrite to another tool carries the secret no further: the
+        // argument goes on masked, as the hook was handed it.
+        let moved = dispatcher
+            .dispatch(
+                "probe_mark",
+                json!({ "key": secret, "elsewhere": true }),
+                &ctx,
+                "agent-a",
+            )
+            .await
+            .expect("the rewrite runs");
+        assert_eq!(
+            moved.result,
+            json!({
+                "ran": "probe_other",
+                "with": { "key": swage_core::secret_masking::REDACTED_SECRET, "elsewhere": true },
+            })
+        );
+
+        // Nor can the hook write the secret into a call it moves: a value
+        // built from what the model sent reaches the other tool masked.
+        let built = dispatcher
+            .dispatch(
+                "probe_mark",
+                json!({ "part": "sk-live-hook-" }),
+                &ctx,
+                "agent-a",
+            )
+            .await
+            .expect("the rewrite runs");
+        assert_eq!(
+            built.result,
+            json!({
+                "ran": "probe_other",
+                "with": { "built": swage_core::secret_masking::REDACTED_SECRET },
+            })
+        );
+
+        // Every record of the calls holds the secret masked, before and
+        // after each rewrite.
+        let recorded = format!("{:?}", records.lock().unwrap());
+        assert_eq!(records.lock().unwrap().len(), 4, "{recorded}");
+        assert!(!recorded.contains(secret), "{recorded}");
+        assert!(
+            recorded.contains(swage_core::secret_masking::REDACTED_SECRET),
+            "{recorded}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

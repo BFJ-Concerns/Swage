@@ -25,10 +25,10 @@ use super::agent_call::{
     resolve_agent_admission, validate_agent_call,
 };
 use super::budget::{
-    LiveBudgetReading, RouteAdmission, RouteTokenBudgetState, closing_partition_remaining,
-    completed_fallback_agent_usage_before, record_agent_budget_refusal, route_is_exhausted,
-    route_was_winding_down_before, terminal_budget_reading, token_reservation_per_call,
-    wind_down_reading,
+    FailedCallSpend, LiveBudgetReading, RouteAdmission, RouteTokenBudgetState,
+    closing_partition_remaining, fallback_agent_usage_before, record_agent_budget_refusal,
+    route_is_exhausted, route_was_winding_down_before, terminal_budget_reading,
+    token_reservation_per_call, wind_down_reading,
 };
 use super::captured_sources::complete_captured_sources;
 use super::child_run::{
@@ -162,6 +162,25 @@ pub(super) fn run_host_commands_with_budget(
         admission,
         commands,
     ))
+}
+
+async fn record_redispatch_refusal(
+    state: &AppState,
+    entry: &WorkflowJournalRecord,
+    reason: &str,
+    budget: &WorkflowBudget,
+    accounting: &Mutex<RouteTokenBudgetState>,
+    live_budget: &StdMutex<LiveBudgetReading>,
+    winding_down: bool,
+) -> Result<(), String> {
+    let spend = settle_agent_call_refusal(state, entry, reason, budget).await?;
+    let mut accounting = accounting.lock().await;
+    spend.record(&mut accounting.default);
+    if !winding_down {
+        accounting.credit_working_spend(spend.tokens, true);
+    }
+    *live_budget.lock().expect("live budget reading") = accounting.live_reading(budget);
+    Ok(())
 }
 
 async fn run_host_commands_inner(
@@ -611,7 +630,16 @@ async fn run_host_commands_inner(
                         {
                             let recorded = match existing_call {
                                 Some(entry) => {
-                                    settle_agent_call_refusal(&state, entry, &error).await
+                                    record_redispatch_refusal(
+                                        &state,
+                                        entry,
+                                        &error,
+                                        &budget,
+                                        &token_budget,
+                                        &live_budget,
+                                        winding_down,
+                                    )
+                                    .await
                                 }
                                 None => {
                                     record_agent_call_refusal(
@@ -654,7 +682,16 @@ async fn run_host_commands_inner(
                     };
                     if let Err(error) = admission.admit(route).await {
                         let reason = format!("{error} for provider '{route}'");
-                        let result = settle_agent_call_refusal(&state, entry, &reason).await;
+                        let result = record_redispatch_refusal(
+                            &state,
+                            entry,
+                            &reason,
+                            &budget,
+                            &token_budget,
+                            &live_budget,
+                            winding_down,
+                        )
+                        .await;
                         let result = result.map_or_else(Err, |_| {
                             agent_calls.fetch_sub(1, Ordering::SeqCst);
                             seq.fetch_add(1, Ordering::SeqCst);
@@ -730,14 +767,10 @@ async fn run_host_commands_inner(
                         let mut accounting = token_budget.lock().await;
                         if accounting.closing_limit.is_none() {
                             accounting.closing_limit = Some(
-                                completed_fallback_agent_usage_before(
-                                    &replay,
-                                    current_seq,
-                                    &budget,
-                                )
-                                .0
-                                .saturating_add(budget.reserved_closing_tokens.unwrap_or(0))
-                                .saturating_add(accounting.replayed_working_credit),
+                                fallback_agent_usage_before(&replay, current_seq, &budget)
+                                    .0
+                                    .saturating_add(budget.reserved_closing_tokens.unwrap_or(0))
+                                    .saturating_add(accounting.replayed_working_credit),
                             );
                             accounting.replayed_working_credit = 0;
                         }
@@ -753,7 +786,7 @@ async fn run_host_commands_inner(
                         // the transition is durable.
                         let mut accounting = token_budget.lock().await;
                         let transition_spent =
-                            completed_fallback_agent_usage_before(&replay, current_seq, &budget)
+                            fallback_agent_usage_before(&replay, current_seq, &budget)
                                 .0
                                 .saturating_add(accounting.replayed_working_credit);
                         let reserve = budget.reserved_closing_tokens.unwrap_or(0);
@@ -804,7 +837,7 @@ async fn run_host_commands_inner(
                         let unavailable = ledger.usage_unavailable_calls;
                         drop(accounting);
                         let error = format!(
-                            "BudgetUsageUnavailableError: token usage unavailable for {unavailable} completed call(s)"
+                            "BudgetUsageUnavailableError: token usage unavailable for {unavailable} call(s)"
                         );
                         seq.fetch_add(1, Ordering::SeqCst);
                         let result = record_agent_budget_refusal(
@@ -887,7 +920,7 @@ async fn run_host_commands_inner(
                             let unavailable = accounting.usage_unavailable_calls;
                             drop(accounting);
                             let error = format!(
-                                "BudgetUsageUnavailableError: token usage unavailable for {unavailable} completed call(s)"
+                                "BudgetUsageUnavailableError: token usage unavailable for {unavailable} call(s)"
                             );
                             seq.fetch_add(1, Ordering::SeqCst);
                             let result = record_agent_budget_refusal(
@@ -1058,7 +1091,7 @@ async fn run_host_commands_inner(
                         budget: Arc::clone(&admission_budget),
                         accounting: Arc::clone(&token_budget),
                     };
-                    let (journal_entry_id, result) = if let Some(entry) = existing {
+                    let (journal_entry_id, (result, failed_spend)) = if let Some(entry) = existing {
                         let journal_entry_id = entry.id;
                         if entry.status == "failed" {
                             // The original run observed this failure (and may
@@ -1066,12 +1099,14 @@ async fn run_host_commands_inner(
                             // error rather than re-executing the call.
                             (
                                 Some(journal_entry_id),
-                                Err(WorkflowHostError::Message(
-                                    entry
-                                        .error_message
-                                        .clone()
-                                        .unwrap_or_else(|| "recorded agent failure".to_string()),
-                                )),
+                                (
+                                    Err(WorkflowHostError::Message(
+                                        entry.error_message.clone().unwrap_or_else(|| {
+                                            "recorded agent failure".to_string()
+                                        }),
+                                    )),
+                                    FailedCallSpend::default(),
+                                ),
                             )
                         } else if entry.status == "completed" {
                             let result = entry
@@ -1090,7 +1125,7 @@ async fn run_host_commands_inner(
                                 )
                                 .await;
                             }
-                            (Some(journal_entry_id), result)
+                            (Some(journal_entry_id), (result, FailedCallSpend::default()))
                         } else {
                             (
                                 Some(journal_entry_id),
@@ -1100,7 +1135,7 @@ async fn run_host_commands_inner(
                                     topic_id,
                                     &dispatch_bound_agent_ids,
                                     &dispatch_bound_task_definition_ids,
-                                    journal_entry_id,
+                                    entry,
                                     request,
                                     resolved_working_directory,
                                     cancellation,
@@ -1135,7 +1170,7 @@ async fn run_host_commands_inner(
                                         topic_id,
                                         &dispatch_bound_agent_ids,
                                         &dispatch_bound_task_definition_ids,
-                                        journal_entry_id,
+                                        &intent,
                                         request,
                                         resolved_working_directory,
                                         cancellation,
@@ -1146,9 +1181,13 @@ async fn run_host_commands_inner(
                                     .await,
                                 )
                             }
-                            Err(error) => {
-                                (None, Err(WorkflowHostError::Message(error.to_string())))
-                            }
+                            Err(error) => (
+                                None,
+                                (
+                                    Err(WorkflowHostError::Message(error.to_string())),
+                                    FailedCallSpend::default(),
+                                ),
+                            ),
                         }
                     };
                     let result = if result.is_err()
@@ -1215,7 +1254,7 @@ async fn run_host_commands_inner(
                     } else {
                         None
                     };
-                    let actual = known.flatten().unwrap_or(0);
+                    let actual = known.flatten().unwrap_or(failed_spend.tokens);
                     let mut accounting = token_budget.lock().await;
                     if call_reservation > 0 {
                         if call_uses_closing_partition {
@@ -1251,18 +1290,12 @@ async fn run_host_commands_inner(
                             *limit = limit.saturating_add(actual);
                         }
                     } else {
-                        if matches!(known, Some(None)) {
-                            accounting.usage_unavailable_calls =
-                                accounting.usage_unavailable_calls.saturating_add(1);
+                        if matches!(known, Some(None)) || failed_spend.incomplete {
+                            accounting.note_unavailable_usage();
                         }
                         accounting.spent = accounting.spent.saturating_add(actual);
-                        if !call_uses_closing_partition && actual > 0 {
-                            if let Some(limit) = accounting.closing_limit.as_mut() {
-                                *limit = limit.saturating_add(actual);
-                            } else if started_replay {
-                                accounting.replayed_working_credit =
-                                    accounting.replayed_working_credit.saturating_add(actual);
-                            }
+                        if !call_uses_closing_partition {
+                            accounting.credit_working_spend(actual, started_replay);
                         }
                     }
                     *live_budget.lock().expect("live budget reading") =
@@ -2281,14 +2314,10 @@ async fn run_host_commands_inner(
                             let mut accounting = token_budget.lock().await;
                             if accounting.closing_limit.is_none() && reading.is_ok() {
                                 accounting.closing_limit = Some(
-                                    completed_fallback_agent_usage_before(
-                                        &replay,
-                                        current_seq,
-                                        &budget,
-                                    )
-                                    .0
-                                    .saturating_add(budget.reserved_closing_tokens.unwrap_or(0))
-                                    .saturating_add(accounting.replayed_working_credit),
+                                    fallback_agent_usage_before(&replay, current_seq, &budget)
+                                        .0
+                                        .saturating_add(budget.reserved_closing_tokens.unwrap_or(0))
+                                        .saturating_add(accounting.replayed_working_credit),
                                 );
                                 accounting.replayed_working_credit = 0;
                             }

@@ -404,10 +404,18 @@ fn compact_tool_replay_messages_with_retrieval(
         round_records.sort_by_key(|record| record.position);
         let mut tool_calls = Vec::new();
         let mut tool_results = Vec::new();
+        let mut result_images = Vec::new();
 
         for record in round_records {
+            // The images the result named travel by reference; the turn
+            // decides which are read again and sent (`carry_recent_result_images`).
+            // A result that cannot be replayed safely carries none of its
+            // images, and an image whose path now holds a registered secret
+            // is left out rather than named.
+            let replayed = replay_result(record, secret_values);
+            let images = replayable_images(record, &replayed, secret_values);
             let model_result =
-                model_facing_replay(replay_result(record, secret_values), retrieval, frame);
+                with_image_paths(model_facing_replay(replayed, retrieval, frame), &images);
             tool_calls.push(ToolCall {
                 call_id: record.call_id.clone(),
                 name: record.tool.clone(),
@@ -421,19 +429,91 @@ fn compact_tool_replay_messages_with_retrieval(
                 content: model_result,
                 is_error: record.status.as_deref() != Some("success"),
             });
+            if !images.is_empty() {
+                result_images.push((record.call_id.clone(), images));
+            }
         }
 
         if !tool_calls.is_empty() {
-            replay_messages.extend(build_tool_round_messages_with_reasoning(
+            let mut round_messages = build_tool_round_messages_with_reasoning(
                 &tool_calls,
                 &tool_results,
                 round_text.get(&round).map_or("", String::as_str),
                 replies.reasoning.get(&round).map_or(&[], Vec::as_slice),
-            ));
+            );
+            if let Some(results) = round_messages.last_mut() {
+                for (call_id, images) in result_images {
+                    *results = results.clone().with_result_images(&call_id, images);
+                }
+            }
+            replay_messages.extend(round_messages);
         }
     }
 
     Ok(replay_messages)
+}
+
+/// `text` naming where each of `images` is saved: a path the stored
+/// preview left out is named on a line before it, as the account a replay
+/// may open with, so the result still says where each image can be read
+/// when the image itself is not sent.
+fn with_image_paths(text: String, images: &[swage_core::ToolResultImage]) -> String {
+    let missing: Vec<&str> = images
+        .iter()
+        .map(|image| image.path.as_str())
+        .filter(|path| !names_path(&text, path))
+        .collect();
+    if missing.is_empty() {
+        return text;
+    }
+    format!("Images this result saved: {}\n{text}", missing.join(", "))
+}
+
+/// Whether `text` names `path` as a whole JSON string, quoted plainly or,
+/// inside a replay envelope's preview, with escaped quotes. A path that
+/// appears only within a longer string, such as `shot.png.backup`,
+/// `/cache/out/shot.png` or `shot.png (copy)`, is not named, so it is
+/// named again rather than left out.
+fn names_path(text: &str, path: &str) -> bool {
+    text.match_indices(path).any(|(at, _)| {
+        let before = &text[..at];
+        let after = &text[at + path.len()..];
+        if before.ends_with("\\\"") {
+            after.starts_with("\\\"")
+        } else {
+            before.ends_with('"') && after.starts_with('"')
+        }
+    })
+}
+
+/// The images a stored call's replay may carry: none where the result is
+/// withheld as [`REDACTED_SECRET`], and never one whose path now holds a
+/// registered secret.
+fn replayable_images(
+    record: &ToolCallRecord,
+    replayed: &str,
+    secret_values: Option<&[String]>,
+) -> Vec<swage_core::ToolResultImage> {
+    if replayed == REDACTED_SECRET {
+        return Vec::new();
+    }
+    record_result_images(record)
+        .into_iter()
+        .filter(|image| {
+            let mut path = image.path.clone();
+            !secret_values.is_some_and(|values| mask_record_text(&mut path, values))
+        })
+        .collect()
+}
+
+/// The images a stored call's result names, as its turn took them.
+fn record_result_images(record: &ToolCallRecord) -> Vec<swage_core::ToolResultImage> {
+    record
+        .result
+        .as_deref()
+        .and_then(|result| serde_json::from_str::<serde_json::Value>(result).ok())
+        .map(|result| swage_tool::result_images::recorded_result_images(&result))
+        .unwrap_or_default()
 }
 
 /// A stored replay as the model reads it: an elided envelope gains the note

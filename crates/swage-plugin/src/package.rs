@@ -20,12 +20,8 @@ pub enum PackageError {
         "plugin package {path} names process command {command}, which is not a file in the package"
     )]
     MissingCommand { path: PathBuf, command: String },
-    #[error("plugin {name} revision {revision} is already installed at {path}")]
-    AlreadyInstalled {
-        name: String,
-        revision: u32,
-        path: PathBuf,
-    },
+    #[error("plugin install directory {path} already exists")]
+    AlreadyInstalled { path: PathBuf },
     #[error(
         "plugin package {path} holds a symbolic link at {link}, which an install never follows"
     )]
@@ -105,37 +101,41 @@ pub fn install_dir(plugins_root: &Path, name: &str, revision: u32) -> PathBuf {
     plugins_root.join(name).join(revision.to_string())
 }
 
-/// Copy a package into the install root as `revision` of its plugin. The
-/// target must not already exist: a revision is immutable once installed.
-/// Returns the installed package, read back from its new root.
+/// Copy a package to a fresh directory and read it back from its new root.
+/// Claim the directory before copying so concurrent attempts cannot share it.
 pub fn install_package(
     package: &PluginPackage,
-    plugins_root: &Path,
-    revision: u32,
+    target: &Path,
 ) -> Result<PluginPackage, PackageError> {
     validate_plugin_name(&package.manifest.name)?;
-    let target = install_dir(plugins_root, &package.manifest.name, revision);
-    if target.exists() {
-        return Err(PackageError::AlreadyInstalled {
-            name: package.manifest.name.clone(),
-            revision,
-            path: target,
-        });
+    let io = |error: std::io::Error| PackageError::Io {
+        path: target.to_path_buf(),
+        message: error.to_string(),
+    };
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(io)?;
     }
-    if let Err(error) = copy_tree(&package.root, &package.root, &target) {
-        // The revision directory is the next install's claim on that number,
-        // so a refused copy must not leave it behind.
-        if let Err(cleanup) = std::fs::remove_dir_all(&target)
-            && cleanup.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(PackageError::Io {
-                path: target,
-                message: format!("{error}; the partial copy could not be removed: {cleanup}"),
+    match std::fs::create_dir(target) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(PackageError::AlreadyInstalled {
+                path: target.to_path_buf(),
             });
         }
-        return Err(error);
+        Err(error) => return Err(io(error)),
     }
-    read_package(&target)
+    let result =
+        copy_tree(&package.root, &package.root, target).and_then(|()| read_package(target));
+    if let Err(error) = &result
+        && let Err(cleanup) = std::fs::remove_dir_all(target)
+        && cleanup.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(PackageError::Io {
+            path: target.to_path_buf(),
+            message: format!("{error}; the partial copy could not be removed: {cleanup}"),
+        });
+    }
+    result
 }
 
 fn copy_tree(package_root: &Path, from: &Path, to: &Path) -> Result<(), PackageError> {
@@ -143,7 +143,6 @@ fn copy_tree(package_root: &Path, from: &Path, to: &Path) -> Result<(), PackageE
         path: path.to_path_buf(),
         message: error.to_string(),
     };
-    std::fs::create_dir_all(to).map_err(|error| io(to, error))?;
     for entry in std::fs::read_dir(from).map_err(|error| io(from, error))? {
         let entry = entry.map_err(|error| io(from, error))?;
         let source = entry.path();
@@ -156,6 +155,7 @@ fn copy_tree(package_root: &Path, from: &Path, to: &Path) -> Result<(), PackageE
             });
         }
         if kind.is_dir() {
+            std::fs::create_dir(&destination).map_err(|error| io(&destination, error))?;
             copy_tree(package_root, &source, &destination)?;
         } else {
             std::fs::copy(&source, &destination).map_err(|error| io(&source, error))?;
@@ -247,16 +247,35 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         write_package(source.path());
         let package = read_package(source.path()).unwrap();
-        let installed = install_package(&package, root.path(), 1).expect("installs");
+        let installed =
+            install_package(&package, &install_dir(root.path(), "echo", 1)).expect("installs");
         assert_eq!(installed.root, root.path().join("echo").join("1"));
         assert!(installed.root.join("README.md").is_file());
         assert_eq!(installed.script, package.script);
-        let error = install_package(&package, root.path(), 1).expect_err("immutable");
+        let error =
+            install_package(&package, &install_dir(root.path(), "echo", 1)).expect_err("immutable");
         assert!(
-            matches!(error, PackageError::AlreadyInstalled { revision: 1, .. }),
+            matches!(error, PackageError::AlreadyInstalled { .. }),
             "{error}"
         );
-        install_package(&package, root.path(), 2).expect("a new revision");
+        install_package(&package, &install_dir(root.path(), "echo", 2)).expect("a new revision");
+    }
+
+    #[test]
+    fn a_copied_package_that_fails_read_back_is_removed() {
+        let source = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        write_package(source.path());
+        let package = read_package(source.path()).unwrap();
+        std::fs::remove_file(source.path().join("src/plugin.js")).unwrap();
+
+        let target = install_dir(root.path(), "echo", 1);
+        let error = install_package(&package, &target).expect_err("refused");
+        assert!(
+            matches!(error, PackageError::MissingScript { .. }),
+            "{error}"
+        );
+        assert!(!target.exists());
     }
 
     #[cfg(unix)]
@@ -267,7 +286,8 @@ mod tests {
         write_package(source.path());
         std::os::unix::fs::symlink("/etc/hostname", source.path().join("hostname")).unwrap();
         let package = read_package(source.path()).unwrap();
-        let error = install_package(&package, root.path(), 1).expect_err("refused");
+        let error =
+            install_package(&package, &install_dir(root.path(), "echo", 1)).expect_err("refused");
         assert!(
             matches!(error, PackageError::SymbolicLink { .. }),
             "{error}"

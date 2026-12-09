@@ -1,6 +1,7 @@
 //! Ownership of a plugin invocation from admission through its last account write.
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
 use swage_plugin::HostCallFailure;
@@ -14,9 +15,34 @@ use uuid::Uuid;
 pub(crate) struct PluginInvocations {
     shutdown: CancellationToken,
     active: TaskTracker,
+    /// Each turn an invocation is waiting on, with the plugin waiting.
+    awaited_turns: Arc<Mutex<HashMap<Uuid, String>>>,
 }
 
 impl PluginInvocations {
+    /// Mark `turn_id` as awaited by an invocation of `plugin` until the
+    /// returned guard drops. A plugin runs one invocation at a time, so
+    /// nothing of its own may serve that turn meanwhile.
+    pub fn awaiting_turn(&self, plugin: &str, turn_id: Uuid) -> AwaitedTurn {
+        self.awaited_turns
+            .lock()
+            .expect("awaited turns")
+            .insert(turn_id, plugin.to_owned());
+        AwaitedTurn {
+            turns: Arc::clone(&self.awaited_turns),
+            turn_id,
+        }
+    }
+
+    /// Whether an invocation of `plugin` is waiting on `turn_id`.
+    pub fn turn_awaited_by(&self, turn_id: Uuid, plugin: &str) -> bool {
+        self.awaited_turns
+            .lock()
+            .expect("awaited turns")
+            .get(&turn_id)
+            .is_some_and(|waiting| waiting == plugin)
+    }
+
     pub fn begin(
         &self,
         plugin: &str,
@@ -60,6 +86,21 @@ impl PluginInvocations {
 
     pub async fn drained(&self) {
         self.active.wait().await;
+    }
+}
+
+/// A turn an invocation is waiting on, for as long as it waits.
+pub(crate) struct AwaitedTurn {
+    turns: Arc<Mutex<HashMap<Uuid, String>>>,
+    turn_id: Uuid,
+}
+
+impl Drop for AwaitedTurn {
+    fn drop(&mut self) {
+        self.turns
+            .lock()
+            .expect("awaited turns")
+            .remove(&self.turn_id);
     }
 }
 

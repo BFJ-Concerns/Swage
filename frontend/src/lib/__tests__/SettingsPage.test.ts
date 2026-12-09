@@ -24,7 +24,22 @@ import * as pluginsApi from "../api/plugins";
 import type { PluginSummary } from "../protocol/PluginSummary";
 import { makeSchedule } from "./fixtures/schedules";
 
+const protocolDefaults = {
+  accepts_supplied_reasoning: { answer: false, grounds: "the protocol's grounds for supplied reasoning" },
+  drops_earlier_reasoning: { answer: true, grounds: "the protocol's grounds for earlier reasoning" },
+  carries_images: true,
+  reads_images: { answer: true, grounds: "the protocol's grounds for images" },
+};
+
 vi.mock("../api/settings", () => ({
+  describeProviderCapabilities: vi.fn(async (request: { protocol: string }) => ({
+    sends_earlier_reasoning: request.protocol !== "plugin" && request.protocol !== "codex",
+    effort_levels: {},
+    accepts_supplied_reasoning: { answer: request.protocol === "openai", grounds: "the protocol's grounds for supplied reasoning" },
+    drops_earlier_reasoning: { answer: request.protocol !== "anthropic", grounds: "the protocol's grounds for earlier reasoning" },
+    carries_images: request.protocol !== "plugin" && request.protocol !== "codex",
+    reads_images: { answer: request.protocol !== "plugin" && request.protocol !== "codex", grounds: "the protocol's grounds for images" },
+  })),
   fetchInstallSecuritySettings: vi.fn(),
   saveInstallSecuritySettings: vi.fn(),
   discoverModels: vi.fn(),
@@ -52,6 +67,7 @@ vi.mock("../api/workflows", () => ({
 
 vi.mock("../api/plugins", () => ({
   listPlugins: vi.fn(async () => []),
+  getPluginSettingsSection: vi.fn(async () => ({ revision: 1, values: { mode: "normal" }, overridden: false })),
 }));
 
 vi.mock("../api/operator", () => ({
@@ -70,8 +86,14 @@ async function flushUi(): Promise<void> {
   }
 }
 
+// Autosave runs on the page's own debounce, against the real clock. The wait
+// below bounds a save that never comes, not how quickly one comes: a loaded
+// machine can stall these tests for seconds, so the bound and the file's
+// test timeout are generous.
+vi.setConfig({ testTimeout: 30_000 });
+
 async function waitForSaveCall(): Promise<void> {
-  const deadline = Date.now() + 2_000;
+  const deadline = Date.now() + 15_000;
   while (Date.now() < deadline) {
     await flushUi();
     if (vi.mocked(settingsApi.saveSettings).mock.calls.length > 0) return;
@@ -106,6 +128,7 @@ function pluginWithProviders(name: string, providers: string[], sharedLocations:
     version: "1",
     revision: 1,
     provides: { tools: [], providers },
+    placements: [],
     grants: [],
     secrets: [],
     variant_of: sharedLocations,
@@ -155,6 +178,7 @@ describe("SettingsPage", () => {
       }])),
       default_provider: payload.default_provider,
       models: payload.models,
+      model_effort_levels: {},
       default_model: payload.default_model,
       generation_presets: payload.generation_presets,
       tools: { ...emptySettings().tools, ...payload.tools },
@@ -230,6 +254,86 @@ describe("SettingsPage", () => {
     },
   );
 
+  it("saves a new generation preset once when the gateway answers its fields in another order", async () => {
+    const save = vi.mocked(settingsApi.saveSettings).getMockImplementation()!;
+    vi.mocked(settingsApi.saveSettings).mockImplementation(async (payload) => {
+      const answer = await save(payload);
+      // The gateway serialises a preset's fields in its own declared order.
+      answer.generation_presets = Object.fromEntries(Object.entries(answer.generation_presets).map(([id, preset]) => [id, {
+        max_tokens: preset.max_tokens ?? null,
+        temperature: preset.temperature ?? null,
+        stop_sequences: preset.stop_sequences ?? [],
+        ...(preset.metadata === undefined ? {} : { metadata: preset.metadata }),
+      }]));
+      return answer;
+    });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "generation" } });
+    await flushUi();
+    vi.useFakeTimers();
+    flushSync(() => buttonNamed("+ New").click());
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(settingsApi.saveSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it("takes up an externally added provider and its default model before the next save", async () => {
+    const initial = emptySettings();
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValueOnce(initial);
+    const revision = writable(0);
+    const revisionValue = fromStore(revision);
+    component = mount(SettingsPage, {
+      target: document.body, props: { get settingsRevision() { return revisionValue.current; } },
+    });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Add provider"));
+    const live = emptySettings();
+    live.providers.remote = {
+      display_name: "Remote gateway", protocol: "openai", base_url: "https://example.test/v1",
+      has_credential: false,
+    };
+    live.models.remote = { provider_id: "remote", model_id: "fast", aliases: [], generation_preset: null };
+    live.default_provider = "remote";
+    live.default_model = "remote";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+    revision.set(1);
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Remote gateway"));
+    expect(vi.mocked(settingsApi.saveSettings)).not.toHaveBeenCalled();
+
+    document.querySelector<HTMLButtonElement>('[aria-label="Remove provider Remote gateway"]')!.click();
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls[0]![0];
+    expect(sent.model_baseline?.providers.remote?.base_url).toBe("https://example.test/v1");
+    expect(sent.default_provider).toBe("");
+    expect(sent.providers.remote).toBeUndefined();
+  });
+
+  it("takes up a generation preset a model saved elsewhere uses, and sends it back with the next save", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValueOnce(configuredProvider());
+    const revision = writable(0);
+    const revisionValue = fromStore(revision);
+    component = mount(SettingsPage, {
+      target: document.body, props: { get settingsRevision() { return revisionValue.current; } },
+    });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Homelab proxy"));
+    const live = configuredProvider();
+    live.generation_presets.careful = { max_tokens: null, temperature: 0.2 };
+    live.models["proxy:MixedCase-Model"].generation_preset = "careful";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+    revision.set(1);
+    await flushUi();
+
+    vi.useFakeTimers();
+    flushSync(() => {
+      const input = document.querySelector<HTMLInputElement>('input[placeholder="model-id"]')!;
+      input.value = "added-model";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    flushSync(() => buttonNamed("+Add model").click());
+    await vi.advanceTimersByTimeAsync(700);
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls[0]![0];
+    expect(sent.generation_presets.careful).toBeDefined();
+    expect(sent.models["proxy:MixedCase-Model"].generation_preset).toBe("careful");
+    expect(sent.model_baseline?.generation_presets.careful).toBeDefined();
+  });
+
   it("saves a cleared approval timeout as no timer", async () => {
     const settings = configuredProvider();
     settings.hitl = { timeout: 1, timeout_policy: "reject" };
@@ -285,6 +389,25 @@ describe("SettingsPage", () => {
     if (source === "none") expect(document.body.textContent).not.toContain("Authenticated turns cannot run");
   });
 
+  it("offers the model's reported effort levels and saves the selected level", async () => {
+    const settings = configuredProvider();
+    const model = "proxy:MixedCase-Model";
+    settings.model_effort_levels[model] = ["low", "high", "xhigh"];
+    settings.models[model].default_effort = "max";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const select = document.querySelector<HTMLSelectElement>(`select[aria-label="Default effort for ${model}"]`)!;
+    expect(Array.from(select.options).filter(option => !option.disabled).map(option => option.textContent))
+      .toEqual(["No effort", "Low", "High", "Extra high"]);
+    expect(select.selectedOptions[0].textContent).toBe("Maximum (unavailable)");
+    choose(select, "xhigh");
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0];
+    expect(sent.models[model].default_effort).toBe("xhigh");
+    expect(sent).not.toHaveProperty("model_effort_levels");
+  });
+
   it("shows and saves whether a model's earlier reasoning is sent back", async () => {
     const settings = configuredProvider("stored");
     settings.models["proxy:MixedCase-Model"].capabilities = { reasoning_replay: "tool_rounds", effort: null };
@@ -302,6 +425,133 @@ describe("SettingsPage", () => {
     await waitForSaveCall();
     const cleared = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"];
     expect(cleared.capabilities?.reasoning_replay).toBeUndefined();
+  });
+
+  it("shows whether a model takes supplied reasoning and whether its provider drops earlier reasoning, and where each comes from", async () => {
+    const settings = configuredProvider("stored");
+    settings.models["proxy:MixedCase-Model"].capabilities = { drops_earlier_reasoning: false };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const supplied = document.querySelector<HTMLSelectElement>('select[aria-label="Supplied reasoning for proxy:MixedCase-Model"]')!;
+    const earlier = document.querySelector<HTMLSelectElement>('select[aria-label="Reasoning before the last message for proxy:MixedCase-Model"]')!;
+    await vi.waitFor(() => expect(supplied.options[0].textContent).toBe("Protocol default (Accepted)"));
+    expect(supplied.value).toBe("");
+    expect(supplied.closest("label")!.title).toContain("the protocol's grounds for supplied reasoning");
+    expect(earlier.value).toBe("false");
+    expect(earlier.options[0].textContent).toBe("Protocol default (Dropped)");
+    expect(earlier.selectedOptions[0].textContent).toBe("Kept");
+
+    choose(supplied, "false");
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"];
+    expect(sent.capabilities).toMatchObject({ accepts_supplied_reasoning: false, drops_earlier_reasoning: false });
+    vi.mocked(settingsApi.saveSettings).mockClear();
+    choose(earlier, "");
+    await waitForSaveCall();
+    const cleared = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"];
+    expect(cleared.capabilities?.drops_earlier_reasoning).toBeUndefined();
+    expect(cleared.capabilities?.accepts_supplied_reasoning).toBe(false);
+  });
+
+  it("keeps both reasoning answers through a save of an unrelated edit", async () => {
+    const settings = configuredProvider("stored");
+    settings.models["proxy:MixedCase-Model"].capabilities = { accepts_supplied_reasoning: true, drops_earlier_reasoning: false };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    choose(document.querySelector<HTMLSelectElement>('select[aria-label="Earlier reasoning for proxy:MixedCase-Model"]')!, "off");
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"];
+    expect(sent.capabilities).toMatchObject({ accepts_supplied_reasoning: true, drops_earlier_reasoning: false });
+  });
+
+  it("shows whether a model reads images and saves a text-only answer or a return to the protocol default", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const reads = document.querySelector<HTMLSelectElement>('select[aria-label="Reads images for proxy:MixedCase-Model"]')!;
+    await vi.waitFor(() => expect(reads.options[0].textContent).toBe("Protocol default (Reads images)"));
+    expect(reads.value).toBe("");
+    expect(reads.closest("label")!.title).toContain("the protocol's grounds for images");
+
+    choose(reads, "false");
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"];
+    expect(sent.capabilities).toMatchObject({ reads_images: false });
+    vi.mocked(settingsApi.saveSettings).mockClear();
+    choose(reads, "");
+    await waitForSaveCall();
+    const cleared = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"];
+    expect(cleared.capabilities?.reads_images).toBeUndefined();
+  });
+
+  it.each(["plugin", "codex"] as const)("omits Reads images for %s models, whose adapter carries none", async (protocol) => {
+    const settings = configuredProvider("stored");
+    settings.providers.proxy.protocol = protocol;
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    expect(document.body.textContent).toContain("MixedCase-Model");
+    await vi.waitFor(() => expect(document.querySelector('select[aria-label^="Supplied reasoning for"]')).not.toBeNull());
+    expect(document.querySelector('select[aria-label^="Reads images for"]')).toBeNull();
+  });
+
+  it.each(["plugin", "codex"] as const)("omits Earlier reasoning for %s models", async (protocol) => {
+    const settings = configuredProvider("stored");
+    settings.providers.proxy.protocol = protocol;
+    settings.models["proxy:MixedCase-Model"].capabilities = { reasoning_replay: "tool_rounds" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    expect(document.body.textContent).toContain("MixedCase-Model");
+    expect(document.querySelector('select[aria-label^="Earlier reasoning for"]')).toBeNull();
+  });
+
+  it("shows a just-added model's effort levels before the page saves", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider());
+    vi.mocked(settingsApi.saveSettings).mockImplementation(() => new Promise(() => {}));
+    vi.mocked(settingsApi.describeProviderCapabilities).mockImplementation(async (request) => ({
+      ...protocolDefaults,
+      sends_earlier_reasoning: true,
+      effort_levels: Object.fromEntries(Object.entries(request.models)
+        .map(([key, model]) => [key, model.model_id === "added-model" ? ["low", "xhigh"] : []])),
+    }));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    flushSync(() => {
+      const input = document.querySelector<HTMLInputElement>('input[placeholder="model-id"]')!;
+      input.value = "added-model";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    flushSync(() => buttonNamed("+Add model").click());
+    await vi.waitFor(() => {
+      const select = document.querySelector<HTMLSelectElement>('select[aria-label$="added-model"][aria-label^="Default effort"]');
+      expect(Array.from(select?.options ?? []).map(option => option.textContent)).toEqual(["No effort", "Low", "Extra high"]);
+    });
+    const asked = vi.mocked(settingsApi.describeProviderCapabilities).mock.calls.at(-1)![0];
+    expect(asked.protocol).toBe("openai");
+    expect(Object.values(asked.models).map(model => model.model_id).sort()).toEqual(["MixedCase-Model", "added-model"]);
+  });
+
+  it("drops a model's earlier-reasoning setting when the gateway answers that its provider cannot send it back", async () => {
+    const settings = configuredProvider("stored");
+    settings.models["proxy:MixedCase-Model"].capabilities = { reasoning_replay: "tool_rounds", effort: null };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    expect(document.querySelector('select[aria-label^="Earlier reasoning for"]')).not.toBeNull();
+    vi.mocked(settingsApi.describeProviderCapabilities).mockResolvedValue({ ...protocolDefaults, sends_earlier_reasoning: false, effort_levels: {} });
+    flushSync(() => {
+      const input = document.querySelector<HTMLInputElement>('input[placeholder="model-id"]')!;
+      input.value = "second-model";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    flushSync(() => buttonNamed("+Add model").click());
+    await vi.waitFor(() => expect(document.querySelector('select[aria-label^="Earlier reasoning for"]')).toBeNull());
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models["proxy:MixedCase-Model"];
+    expect(sent.capabilities?.reasoning_replay ?? null).toBeNull();
   });
 
   it.each(["env", "file"] as const)("renders governed %s credentials without offering pasted rotation", async (backend) => {
@@ -382,6 +632,25 @@ describe("SettingsPage", () => {
       adapter: "providers.archive",
       base_url: "http://127.0.0.1:9000/v1",
     }));
+  });
+
+  it("offers a plugin's per-model settings for each saved catalogue key", async () => {
+    vi.mocked(pluginsApi.listPlugins).mockResolvedValue([{
+      ...pluginWithProviders("tuned", []),
+      provides: { tools: [], settings_sections: [{
+        name: "editing", label: "Editing", varies_by: "model",
+        fields: { mode: { label: "Mode", default: "normal" } },
+      }] },
+    }]);
+    const model = { provider_id: "local", model_id: "upstream", aliases: [] };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue({
+      ...emptySettings(), models: { "quick-route": model, "slow-route": model },
+    });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "plugins" } });
+    await flushUi();
+    expect(document.querySelector('form[aria-label="quick-route"]')).not.toBeNull();
+    expect(document.querySelector('form[aria-label="slow-route"]')).not.toBeNull();
+    expect(pluginsApi.getPluginSettingsSection).toHaveBeenCalledWith("tuned", "editing", "slow-route");
   });
 
   it("offers no plugin kind while no installed plugin declares an adapter", async () => {

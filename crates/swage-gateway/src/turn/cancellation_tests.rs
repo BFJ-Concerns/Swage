@@ -584,14 +584,13 @@ async fn cancelled_hook_approval_persists_completed_round_text() {
         .await
     });
 
-    loop {
-        if matches!(
-            rx.recv().await.expect("approval event should be emitted"),
-            ServerEvent::ApprovalRequired { .. }
-        ) {
-            break;
+    let approval_id = loop {
+        if let ServerEvent::ApprovalRequired { approval_id, .. } =
+            rx.recv().await.expect("approval event should be emitted")
+        {
+            break approval_id;
         }
-    }
+    };
     cancel_turn(&state, session_id)
         .await
         .expect("cancel should succeed while hook approval is open");
@@ -599,6 +598,21 @@ async fn cancelled_hook_approval_persists_completed_round_text() {
         .await
         .expect("turn task should not panic")
         .expect("cancelled turn should settle cleanly");
+
+    let question = state
+        .storage
+        .get_approval(approval_id)
+        .await
+        .unwrap()
+        .expect("the question stays on record");
+    assert_eq!(
+        (question.state, question.decision_reason.as_deref()),
+        (
+            swage_storage::ApprovalState::Expired,
+            Some(super::STOPPED_BY_PERSON)
+        ),
+        "a question the person ended with Stop is recorded as stopped by them"
+    );
 
     let conversation = crate::service::ConversationService::new(
         Arc::clone(&state.storage),

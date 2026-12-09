@@ -35,9 +35,12 @@ fn typescript_bindings_are_regenerated() {
         PluginHandlerContext, ReplyControlInput, SuccessionSummary,
     };
     PluginHandlerContext::export_all(&cfg).expect("export plugin handler context");
+    plugin::PluginProcessCallContext::export_all(&cfg).expect("export plugin process context");
     ReplyControlInput::export_all(&cfg).expect("export reply control input");
     PluginCompletionRequest::export_all(&cfg).expect("export plugin completion request");
     PluginCompletionReply::export_all(&cfg).expect("export plugin completion reply");
+    plugin::isolate::PluginTurnRequest::export_all(&cfg).expect("export plugin turn request");
+    plugin::isolate::PluginTurnReply::export_all(&cfg).expect("export plugin turn reply");
     CuratorInput::export_all(&cfg).expect("export curator input");
     CuratorOutput::export_all(&cfg).expect("export curator output");
     swage_protocol::provider::ToolResult::export_all(&cfg).expect("export tool dispatch output");
@@ -125,6 +128,9 @@ fn typescript_bindings_are_regenerated() {
     client::plugin::InstallPluginRequest::export_all(&cfg).expect("export install plugin");
     client::plugin::PluginEnablementRequest::export_all(&cfg).expect("export plugin enablement");
     client::plugin::SetPluginSecretBinding::export_all(&cfg).expect("export plugin secret binding");
+    client::plugin::PluginSettingsQuery::export_all(&cfg).expect("export PluginSettingsQuery");
+    client::plugin::SavePluginSettingsSection::export_all(&cfg)
+        .expect("export SavePluginSettingsSection");
     client::plugin::PluginSettingsSectionValues::export_all(&cfg)
         .expect("export plugin section values");
     client::plugin::ReplyControlOffers::export_all(&cfg).expect("export reply control offers");
@@ -132,7 +138,7 @@ fn typescript_bindings_are_regenerated() {
         .expect("export offered reply control request");
     client::plugin::InvokeReplyControlRequest::export_all(&cfg)
         .expect("export reply control invocation");
-    client::plugin::ReplyControlResult::export_all(&cfg).expect("export reply control result");
+    client::plugin::ReplyControlOutcome::export_all(&cfg).expect("export reply control outcome");
     client::turn_graph::TurnGraphResponse::export_all(&cfg).expect("export turn graph");
     client::turn_graph::ProposeTurnGraphRequest::export_all(&cfg)
         .expect("export propose turn graph");
@@ -163,6 +169,10 @@ fn typescript_bindings_are_regenerated() {
     client::settings::EffortCapability::export_all(&cfg).expect("export effort capability");
     client::settings::SaveSettingsRequest::export_all(&cfg).expect("export save settings");
     client::settings::ModelDiscoveryResponse::export_all(&cfg).expect("export model discovery");
+    client::settings::ProviderCapabilitiesRequest::export_all(&cfg)
+        .expect("export provider capabilities request");
+    client::settings::ProviderCapabilitiesResponse::export_all(&cfg)
+        .expect("export provider capabilities");
     client::settings::RestartStatusResponse::export_all(&cfg).expect("export restart status");
     client::security_settings::SecuritySettingsResponse::export_all(&cfg)
         .expect("export security settings");

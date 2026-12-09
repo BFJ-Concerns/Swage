@@ -18,6 +18,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
+use uuid::Uuid;
 
 /// Pure context operations available through the `context` host grant.
 /// A named assembly is the one selected by the turn, never a path supplied
@@ -68,8 +69,10 @@ pub struct ContextProgramElement {
     /// returns each in the shape it was given, changed or not, or as text
     /// it wrote under `system`, `user` or `assistant`
     /// (`{ role, content }`). A tool call returns with its result and a
-    /// result with its call.
-    #[ts(type = "unknown[]")]
+    /// result with its call. Each is read as a `StepMessage`, one at a
+    /// time, so that a refusal names the message.
+    #[schemars(with = "Vec<isolate::StepMessage>")]
+    #[ts(as = "Vec<isolate::StepMessage>")]
     pub rendered_messages: Vec<Value>,
     /// The host's account of the element as given. It is not read back from
     /// a step: the report of the assembly describes what the step returned.
@@ -102,7 +105,10 @@ pub struct ContextProgramInput {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct ContextProgramOutput {
-    #[ts(type = "unknown[]")]
+    /// The messages the model is sent, in order, each read as a
+    /// `StepMessage` under the rules of an element's `rendered_messages`.
+    #[schemars(with = "Vec<isolate::StepMessage>")]
+    #[ts(as = "Vec<isolate::StepMessage>")]
     pub messages: Vec<Value>,
     #[serde(default)]
     pub report: Option<crate::client::context::AssemblyReport>,
@@ -110,6 +116,16 @@ pub struct ContextProgramOutput {
 
 /// The environment variable that names the socket the process connects to.
 pub const PLUGIN_SOCKET_ENV: &str = "SWAGE_PLUGIN_SOCKET";
+
+/// The selected branch at the start of the turn a plugin serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationPosition {
+    /// Earlier assistant replies retained on the branch.
+    pub prior_assistant_replies: u32,
+    /// Earlier retained turns whose recorded history compaction removed messages.
+    pub prior_compacted_turns: u32,
+}
 
 /// Where a tool call comes from, as the plugin's handler sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
@@ -120,6 +136,75 @@ pub struct PluginCallContext {
     pub agent_id: String,
     pub call_id: Option<String>,
     pub working_directory: String,
+    /// The stored branch position, present for conversation calls.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub conversation_position: Option<ConversationPosition>,
+    /// Present only on this plugin's hooks, slots and steps in a reply one of
+    /// its own reply controls started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub reply_request: Option<Box<ReplyControlRequest>>,
+}
+
+impl PluginCallContext {
+    /// The context as `plugin` is handed it: a reply control's request goes
+    /// to the plugin whose control made it and to no other.
+    pub fn for_plugin(&self, plugin: &str) -> Self {
+        let mut context = self.clone();
+        context
+            .reply_request
+            .take_if(|request| request.plugin != plugin);
+        context
+    }
+}
+
+/// Where a tool call comes from, as a plugin's tool process is told it. A
+/// process serves tools alone, never a reply's hooks, slots or steps, so it
+/// is never handed a reply control's request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[ts(optional_fields = nullable)]
+pub struct PluginProcessCallContext {
+    pub session_id: String,
+    pub agent_id: String,
+    pub call_id: Option<String>,
+    pub working_directory: String,
+    /// The stored branch position, present for conversation calls.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub conversation_position: Option<ConversationPosition>,
+}
+
+impl From<&PluginCallContext> for PluginProcessCallContext {
+    fn from(context: &PluginCallContext) -> Self {
+        Self {
+            session_id: context.session_id.clone(),
+            agent_id: context.agent_id.clone(),
+            call_id: context.call_id.clone(),
+            working_directory: context.working_directory.clone(),
+            conversation_position: context.conversation_position,
+        }
+    }
+}
+
+/// What a plugin's reply control asked of the reply it started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ReplyControlRequest {
+    /// The plugin whose control started the reply, which is always the
+    /// plugin reading it.
+    pub plugin: String,
+    /// The control's name, as the plugin declares it.
+    pub control: String,
+    /// The assistant reply the control was used on.
+    pub reply: Uuid,
+    /// What the person typed in the control's text field, if anything.
+    pub text: Option<String>,
+    /// What the control's handler handed on with `fresh_reply`; null when it
+    /// handed nothing.
+    #[ts(type = "unknown")]
+    pub data: Value,
 }
 
 /// Why the gateway is stopping the process.
@@ -134,6 +219,8 @@ pub enum PluginProcessStopReason {
     GatewayStopping,
     /// A newer revision of the plugin was installed.
     Superseded,
+    /// The plugin was removed from the installation.
+    Removed,
     /// The session's turns now place processes under another boundary — a
     /// sandbox switched on or off, or a different filesystem policy — so
     /// the process is started again under the new one.
@@ -171,7 +258,7 @@ pub enum PluginProcessRequest {
         tool: String,
         #[ts(type = "unknown")]
         params: Value,
-        context: PluginCallContext,
+        context: PluginProcessCallContext,
     },
     /// The answer to a host call the process made, by the call's `id`.
     Reply { id: String, reply: PluginHostReply },

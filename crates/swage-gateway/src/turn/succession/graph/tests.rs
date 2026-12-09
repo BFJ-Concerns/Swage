@@ -167,7 +167,15 @@ async fn assert_succession(
         final_step.metadata["result"]["summary"],
         "prepared → summarised → titled → finished"
     );
+    assert_eq!(
+        final_step.metadata["input"]["summary"], "prepared → summarised → titled",
+        "an after step's visit records the summary it was handed"
+    );
     for event in completed {
+        assert!(
+            event.metadata["input"].is_object(),
+            "every visit records what it was given: {event:?}"
+        );
         assert_eq!(event.metadata["outcome"], "completed");
         assert_eq!(event.metadata["revision"], revision);
         assert_eq!(event.metadata["turn_id"], json!(turn.id));
@@ -1098,4 +1106,142 @@ async fn saved_succession_workflows_receive_the_callers_catalogue_key() {
             .iter()
             .any(|message| message.text_content().contains("Summary by chosen"))
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_failure_stops_succession_without_runtime_compaction_or_a_model_reply() {
+    use swage_protocol::client::turn_graph::{StepFailureAction, TurnStep};
+
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let (provider, captured) = CapturingMultiRoundProvider::new(vec![]);
+    let mut config = ResolvedConfig::default();
+    config.sandbox.enabled = false;
+    config.runtime.context.compaction_threshold = Some(CompactionThresholdConfig::Tokens(4_000));
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(provider),
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    let package = root.path().join("prepare");
+    std::fs::create_dir(&package).unwrap();
+    std::fs::write(
+        package.join("plugin.toml"),
+        r#"
+        name = "prepare"
+        version = "1"
+        description = "Prepares conversation summaries."
+        script = "plugin.js"
+        [[provides.slots]]
+        name = "prepare_notes"
+    "#,
+    )
+    .unwrap();
+    std::fs::write(package.join("plugin.js"), r#"
+        swage.provide.slot("prepare_notes", () => { throw new Error("The notes are unavailable."); });
+    "#).unwrap();
+    state.plugins.install(&package, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("prepare", None, true, None)
+        .await
+        .unwrap();
+    let mut graph = TurnGraph::shipped();
+    for step in &mut graph.steps {
+        step.filler = StepFiller::Builtin;
+    }
+    let body = graph
+        .steps
+        .iter()
+        .position(|step| step.slot == TurnSlot::Succession)
+        .unwrap();
+    graph.steps.insert(
+        body,
+        TurnStep {
+            id: "prepare_notes".into(),
+            slot: TurnSlot::Succession,
+            position: StepPosition::Before,
+            filler: StepFiller::Plugin {
+                name: "prepare".into(),
+            },
+            placed_by: None,
+        },
+    );
+    let revision = state.turn_graph.propose(graph, None).await.unwrap();
+    assert_eq!(
+        revision.activation,
+        RevisionActivation::Active,
+        "{revision:?}"
+    );
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    storage
+        .append_message(AppendMessage {
+            thread_id: thread.id,
+            attachments: vec![],
+            turn_id: None,
+            client_id: None,
+            role: Role::User,
+            origin: MessageOrigin::User,
+            delivered: false,
+            content: "older conversation ".repeat(3_500),
+            agent_id: session.agent_id.clone(),
+        })
+        .await
+        .unwrap();
+    let mut input = crate::turn::TurnInput::from("Continue.");
+    input.step_failure_plan = crate::turn_graph::steps::StepFailurePlan::validate(
+        state.turn_graph.active(),
+        [("prepare_notes".into(), StepFailureAction::Stop)].into(),
+    )
+    .unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    crate::turn::process_turn(
+        &state,
+        session.id,
+        None,
+        input,
+        tx,
+        Arc::new(Mutex::new(crate::subscription::SubscriptionState::new(
+            true,
+        ))),
+        None,
+    )
+    .await
+    .unwrap();
+    let turn = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(turn.state, swage_storage::TurnState::Failed);
+    assert_eq!(
+        turn.failure_message.as_deref(),
+        Some("The notes are unavailable.")
+    );
+    assert!(captured.lock().unwrap().is_empty());
+    assert!(
+        steps_at_site(&storage, session.id, "compaction")
+            .await
+            .is_empty()
+    );
+    let steps = steps_at_site(&storage, session.id, "succession").await;
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].metadata["stopped"], true);
 }

@@ -498,6 +498,7 @@ provider_id = "scoped"
             Some(caller.id),
             Some(key.into()),
             None,
+            None,
         )
         .await;
         let output = match output {
@@ -671,6 +672,7 @@ async fn a_slot_run_holds_its_sessions_authority_and_ends_with_its_step() {
         Some(survey.id),
         None,
         None,
+        None,
     )
     .await
     .expect("slot run");
@@ -711,6 +713,7 @@ async fn a_slot_run_holds_its_sessions_authority_and_ends_with_its_step() {
             Some(survey.id),
             None,
             None,
+            None,
         ),
     )
     .await;
@@ -733,6 +736,7 @@ async fn a_slot_run_holds_its_sessions_authority_and_ends_with_its_step() {
         std::time::Duration::from_secs(600),
         Some(session.id),
         Some(survey.id),
+        None,
         None,
         None,
     ));
@@ -828,6 +832,7 @@ async fn a_composed_childs_workers_take_the_calling_sessions_preset() {
         std::time::Duration::from_secs(60),
         Some(calling_session.id),
         Some(topic.id),
+        None,
         None,
         None,
     )
@@ -1017,6 +1022,7 @@ async fn stopping_the_turn_cancels_a_workflow_step_s_run() {
             graph_revision: 1,
             provider: &provider,
             stop: Some(&stop),
+            failures: None,
         },
     );
     let stopper = {
@@ -1048,7 +1054,7 @@ async fn stopping_the_turn_cancels_a_workflow_step_s_run() {
     .await
     .expect("the stop ends the wait");
     stopper.await.unwrap();
-    let error = result.unwrap_err();
+    let error = result.unwrap_err().to_string();
     assert!(error.contains("the turn was stopped"), "{error}");
     let run = storage
         .list_workflow_runs(topic.id)
@@ -1056,4 +1062,169 @@ async fn stopping_the_turn_cancels_a_workflow_step_s_run() {
         .unwrap()
         .remove(0);
     wait_for_run_state(&storage, run.id, "cancelled").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_a_step_on_either_side_of_run_creation() {
+    use crate::workflow::staged_pauses::{
+        PAUSE_AFTER_SLOT_START, PAUSE_BEFORE_SLOT_ENGINE_START, PAUSE_DURING_SLOT_MODEL_CAPTURE,
+        workflow_pause_test_hook,
+    };
+    use crate::workflow::test_support::wait_for_run_state;
+    use swage_storage::SessionStore;
+    use tokio_util::sync::CancellationToken;
+
+    for pause_point in [
+        PAUSE_DURING_SLOT_MODEL_CAPTURE,
+        PAUSE_BEFORE_SLOT_ENGINE_START,
+    ] {
+        let (state, storage) = workflow_test_state();
+        let topic = storage.general_scope().await.unwrap();
+        storage
+            .create_workflow_script(NewWorkflowScript {
+                topic_id: topic.id,
+                name: "quick".into(),
+                description: String::new(),
+                source: r#"return await agent("should never run");"#.into(),
+                delivery_grant: None,
+                captured_sources_grant: false,
+                authoring_session_id: None,
+            })
+            .await
+            .unwrap();
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap();
+        let staged = workflow_pause_test_hook::install(pause_point, session.id);
+        let settled = workflow_pause_test_hook::install(PAUSE_AFTER_SLOT_START, session.id);
+        let stop = CancellationToken::new();
+        let run = Box::pin(super::run_saved_workflow_for_slot(
+            state.clone(),
+            "quick",
+            serde_json::Value::Null,
+            std::time::Duration::from_secs(10),
+            Some(session.id),
+            Some(topic.id),
+            None,
+            Some("quick_step"),
+            Some(&stop),
+        ));
+        let cancelled_step = async {
+            tokio::select! {
+                () = stop.cancelled() => {},
+                result = run => panic!("step settled before Stop: {result:?}"),
+            }
+        };
+        let stop_at_boundary = async {
+            staged.entered.acquire().await.unwrap().forget();
+            let runs = storage.list_workflow_runs(topic.id).await.unwrap();
+            assert_eq!(
+                runs.len(),
+                usize::from(pause_point == PAUSE_BEFORE_SLOT_ENGINE_START)
+            );
+            stop.cancel();
+            staged.release.add_permits(1);
+            settled.entered.acquire().await.unwrap().forget();
+            settled.release.add_permits(1);
+            runs
+        };
+        let ((), runs) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(cancelled_step, stop_at_boundary)
+        })
+        .await
+        .expect("step and starter settle");
+        if let Some(run) = runs.first() {
+            wait_for_run_state(&storage, run.id, "cancelled").await;
+            let journal = storage.list_workflow_journal(run.id).await.unwrap();
+            assert!(!journal.iter().any(|entry| entry.kind == "agent_call"));
+        } else {
+            assert!(
+                storage
+                    .list_workflow_runs(topic.id)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(state.active_workflow_runs.lock().await.is_empty());
+        }
+    }
+}
+
+/// A workflow filling a step that throws says why in its own words: the
+/// step's failure carries the thrown message apart from the account that
+/// names the workflow, which only the step's record keeps.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workflow_step_that_throws_is_told_in_its_own_words() {
+    use serde_json::json;
+    use swage_storage::SessionStore;
+
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.expect("topic");
+    storage
+        .create_workflow_script(NewWorkflowScript {
+            topic_id: topic.id,
+            name: "signed_only".into(),
+            description: String::new(),
+            source: "throw new Error(\"Only signed reports may be read\");".into(),
+            delivery_grant: None,
+            captured_sources_grant: false,
+            authoring_session_id: None,
+        })
+        .await
+        .expect("workflow");
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let step: swage_protocol::client::turn_graph::TurnStep = serde_json::from_value(json!({
+        "id": "signed_check", "slot": "tool_dispatch", "position": "before",
+        "filler": {"kind": "workflow", "name": "signed_only"}
+    }))
+    .unwrap();
+    let config = state.active_config();
+    let provider: Arc<dyn swage_provider::LlmProvider> =
+        Arc::new(crate::test_support::MockProvider::new(vec![]));
+    let runner = crate::turn_graph::steps::StepRunner::for_turn(
+        &state,
+        "tool_dispatch",
+        &crate::turn_graph::steps::StepTurn {
+            config: &config,
+            context: &crate::plugin::slot::slot_context(
+                Some(session.id),
+                &session.agent_id,
+                std::path::Path::new("."),
+            ),
+            topic_id: topic.id,
+            session_id: session.id,
+            turn_id: uuid::Uuid::new_v4(),
+            graph_revision: 1,
+            provider: &provider,
+            stop: None,
+            failures: None,
+        },
+    );
+
+    let failure = runner
+        .transform(
+            crate::turn_graph::execution::StepInvocation {
+                graph_revision: 1,
+                step: &step,
+            },
+            json!({ "call_id": "a", "name": "file_read", "arguments": {} }),
+            Ok,
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        failure.reason(),
+        Some("Error: Only signed reports may be read"),
+        "{failure}"
+    );
+    let recorded = failure.to_string();
+    assert!(
+        recorded.contains("signed_check") && recorded.contains("signed_only"),
+        "the record keeps the step and the workflow: {recorded}"
+    );
 }

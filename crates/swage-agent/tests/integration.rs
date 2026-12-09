@@ -1311,7 +1311,6 @@ async fn output_schema_retry_reuses_streaming_runtime() {
         .config(config)
         .provider(provider.clone())
         .storage(storage)
-        .leak_detector(Arc::new(LeakDetector::default()))
         .build()
         .expect("agent");
 
@@ -2294,8 +2293,9 @@ async fn a_round_is_sent_the_messages_its_model_call_steps_return() {
                         }
                     }
                     request.messages.push(swage_agent::StepMessage::Text {
-                        role: Role::User,
+                        role: swage_protocol::plugin::isolate::TextRole::User,
                         content: "One result was cleared.".into(),
+                        supplied_reasoning: None,
                     });
                 }
                 3 => {
@@ -2527,5 +2527,173 @@ async fn native_reasoning_is_sent_back_as_far_as_the_model_is_set_to() {
             ["Counting. "],
             "the round's text is kept with its reasoning"
         );
+    }
+}
+
+/// Saves a screenshot each call among the tool output and names it in its
+/// result's `images` as the host records a saved copy: by absolute path,
+/// with its kind and size.
+struct ScreenshotTool {
+    directory: std::path::PathBuf,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl Tool for ScreenshotTool {
+    fn name(&self) -> &str {
+        "screenshot"
+    }
+
+    fn description(&self) -> &str {
+        "Saves a screenshot."
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        json!({"type": "object", "properties": {}})
+    }
+
+    async fn execute(
+        &self,
+        _params: serde_json::Value,
+        _ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<serde_json::Value, ToolError> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(1000_u32.to_be_bytes());
+        png.extend(750_u32.to_be_bytes());
+        png.extend([call as u8; 8]);
+        let path = self.directory.join(format!("shot-{call}.png"));
+        std::fs::write(&path, png).expect("screenshot written");
+        Ok(json!({"page": call, "images": [{
+            "path": path.to_string_lossy(),
+            "media_type": "image/png",
+            "width": 1000,
+            "height": 750,
+        }]}))
+    }
+}
+
+async fn screenshot_turn(
+    recent_result_images: u32,
+    reads_images: bool,
+) -> (Vec<CompletionRequest>, std::path::PathBuf) {
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let root = workspace.path().canonicalize().expect("workspace path");
+    let directory = root.join(swage_tool::context::TOOL_OUTPUT_ROOT);
+    std::fs::create_dir_all(&directory).expect("tool output");
+    let call = |id: &str| {
+        vec![
+            StreamChunk::ToolUse {
+                call_id: id.into(),
+                name: "screenshot".into(),
+                arguments: json!({}),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse),
+            },
+        ]
+    };
+    let provider = Arc::new(StreamingProvider::new(vec![
+        call("call-1"),
+        call("call-2"),
+        vec![
+            StreamChunk::Delta {
+                content: "Seen.".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ],
+    ]));
+    let tool = Arc::new(ScreenshotTool {
+        directory: directory.clone(),
+        calls: AtomicUsize::new(0),
+    });
+    let mut config = AgentConfig::new("agent-a").with_workspace(&root, vec![]);
+    config.recent_result_images = recent_result_images;
+    config.reads_images = reads_images;
+    let agent = AgentBuilder::new()
+        .config(config)
+        .provider(provider.clone())
+        .storage(storage.clone())
+        .tool_dispatcher(ToolDispatcher::allow_all([tool as Arc<dyn Tool>]))
+        .build()
+        .expect("agent");
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let outbound = agent
+        .process_turn_streaming(
+            test_request(topic.id, session.id, thread.id, "Look twice", None),
+            event_tx,
+        )
+        .await
+        .expect("turn completes");
+
+    // The stored record names each image by its saved copy, with its kind
+    // and size.
+    let calls = storage
+        .list_tool_calls_by_turn(outbound.turn_id)
+        .await
+        .expect("tool calls");
+    let stored: serde_json::Value =
+        serde_json::from_str(calls[0].result.as_deref().expect("result")).expect("JSON");
+    assert_eq!(
+        stored["images"],
+        json!([{
+            "path": directory.join("shot-0.png").to_string_lossy(),
+            "media_type": "image/png",
+            "width": 1000,
+            "height": 750,
+        }])
+    );
+    drop(workspace);
+    (provider.requests(), directory)
+}
+
+fn carried(request: &CompletionRequest) -> Vec<(String, bool)> {
+    request
+        .messages
+        .iter()
+        .flat_map(ChatMessage::result_images)
+        .map(|image| (image.path.clone(), image.data.is_some()))
+        .collect()
+}
+
+/// A tool's images reach the model with its result; on each later request
+/// only the most recent are carried as images, the older read as the text
+/// naming where each is saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_most_recent_tool_result_images_reach_the_model() {
+    let (requests, directory) = screenshot_turn(1, true).await;
+    let shot = |n: u8| {
+        directory
+            .join(format!("shot-{n}.png"))
+            .to_string_lossy()
+            .into_owned()
+    };
+    assert_eq!(requests.len(), 3);
+    assert!(carried(&requests[0]).is_empty());
+    assert_eq!(carried(&requests[1]), [(shot(0), true)]);
+    assert_eq!(carried(&requests[2]), [(shot(0), false), (shot(1), true)]);
+    // The text of each result still names where its image is saved.
+    let results: Vec<String> = requests[2]
+        .messages
+        .iter()
+        .map(swage_core::render_message_for_model_context)
+        .collect();
+    assert!(results.iter().any(|text| text.contains("shot-0.png")));
+}
+
+/// A turn that carries no tool-result images sends each result as its
+/// text: one configured to carry none, and one on a model that reads none,
+/// whatever count it is configured to carry.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_carrying_no_result_images_sends_tool_results_as_text() {
+    for (recent, reads_images) in [(0, true), (1, false)] {
+        let (requests, _) = screenshot_turn(recent, reads_images).await;
+        for request in &requests {
+            assert!(carried(request).iter().all(|(_, carried)| !carried));
+        }
+        assert_eq!(carried(&requests[2]).len(), 2);
     }
 }

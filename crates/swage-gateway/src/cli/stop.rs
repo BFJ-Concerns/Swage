@@ -78,7 +78,7 @@ async fn graceful_stop(
     meta: &RuntimeMetadata,
     metadata_path: &std::path::Path,
 ) -> Result<(), ClientError> {
-    let client = GatewayClient::new(&meta.address);
+    let client = GatewayClient::from_local_address(&meta.address)?;
 
     if let Err(e) = client.shutdown().await {
         match &e {

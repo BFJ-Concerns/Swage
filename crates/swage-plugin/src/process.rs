@@ -274,22 +274,24 @@ impl<P: Held> ProcessKeeper<P> {
         }
         let entry = self.entry(scope);
         let mut slot = entry.lock().await;
+        // A caller that queued behind another start may have missed closure.
+        // Any start past this check has a slot that stop_all will wait on.
+        if self.is_closed() {
+            return Err(closed());
+        }
         if let Some(kept) = slot.as_mut() {
             kept.last_used = Instant::now();
             return Ok(Arc::clone(&kept.process));
         }
         let process = start().await?;
-        if self.is_closed() {
-            // Closed while this start ran: the process is not kept.
-            drop(slot);
-            process.stop(PluginProcessStopReason::GatewayStopping).await;
-            return Err(closed());
-        }
         *slot = Some(Kept {
             process: Arc::clone(&process),
             last_used: Instant::now(),
         });
         self.mark(scope, true);
+        if self.is_closed() {
+            return Err(closed());
+        }
         Ok(process)
     }
 
@@ -320,25 +322,29 @@ impl<P: Held> ProcessKeeper<P> {
     /// Stop `scope`'s process for `reason`; `false` if none was serving.
     pub async fn stop(&self, scope: &str, reason: PluginProcessStopReason) -> bool {
         let entry = self.entry(scope);
-        // The listing changes under the slot lock, as a start changes it,
-        // so a replacement started after this stop is never unlisted by it.
-        let kept = {
-            let mut slot = entry.lock().await;
-            let kept = slot.take();
-            if kept.is_some() {
-                self.mark(scope, false);
-            }
-            kept
-        };
+        let stopped = self
+            .stop_slot(scope, &mut *entry.lock().await, reason)
+            .await;
         drop(entry);
         self.prune(scope);
-        match kept {
-            Some(kept) => {
-                kept.process.stop(reason).await;
-                true
-            }
-            None => false,
-        }
+        stopped
+    }
+
+    // Keep the slot until the stop has finished. A concurrent close waits
+    // for it, and a dropped stop request leaves a process it can still reap.
+    async fn stop_slot(
+        &self,
+        scope: &str,
+        slot: &mut Option<Kept<P>>,
+        reason: PluginProcessStopReason,
+    ) -> bool {
+        let Some(kept) = slot.as_ref() else {
+            return false;
+        };
+        kept.process.stop(reason).await;
+        *slot = None;
+        self.mark(scope, false);
+        true
     }
 
     /// Stop every process that has sat idle for the keeper's period;
@@ -346,24 +352,19 @@ impl<P: Held> ProcessKeeper<P> {
     pub async fn sweep_idle(&self, now: Instant) -> Vec<String> {
         let mut stopped = Vec::new();
         for (scope, entry) in self.entries() {
-            let idle = {
+            {
                 let mut slot = entry.lock().await;
-                match slot.as_ref() {
-                    Some(kept)
-                        if now.duration_since(kept.last_used) >= self.idle
-                            && !kept.process.busy() =>
-                    {
-                        self.mark(&scope, false);
-                        slot.take()
-                    }
-                    _ => None,
+                if slot.as_ref().is_some_and(|kept| {
+                    now.saturating_duration_since(kept.last_used) >= self.idle
+                        && !kept.process.busy()
+                }) && self
+                    .stop_slot(&scope, &mut slot, PluginProcessStopReason::Idle)
+                    .await
+                {
+                    stopped.push(scope.clone());
                 }
-            };
-            drop(entry);
-            if let Some(kept) = idle {
-                kept.process.stop(PluginProcessStopReason::Idle).await;
-                stopped.push(scope.clone());
             }
+            drop(entry);
             self.prune(&scope);
         }
         stopped
@@ -375,19 +376,13 @@ impl<P: Held> ProcessKeeper<P> {
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
         let mut stopped = Vec::new();
         for (scope, entry) in self.entries() {
-            let kept = {
-                let mut slot = entry.lock().await;
-                let kept = slot.take();
-                if kept.is_some() {
-                    self.mark(&scope, false);
-                }
-                kept
-            };
-            drop(entry);
-            if let Some(kept) = kept {
-                kept.process.stop(reason).await;
+            if self
+                .stop_slot(&scope, &mut *entry.lock().await, reason)
+                .await
+            {
                 stopped.push(scope.clone());
             }
+            drop(entry);
             self.prune(&scope);
         }
         stopped
@@ -741,7 +736,7 @@ impl ServingProcess {
             id: id.clone(),
             tool: tool.to_owned(),
             params: params.clone(),
-            context: context.clone(),
+            context: context.into(),
         })
         .await?;
         let outcome = response

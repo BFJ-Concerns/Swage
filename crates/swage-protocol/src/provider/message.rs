@@ -109,6 +109,12 @@ pub struct ProviderMessage {
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     #[ts(optional, as = "Option<_>")]
     pub reasoning: Vec<NativeReasoning>,
+    /// Reasoning a step before the model call supplied for this assistant
+    /// message: text a plugin wrote, or that another model call produced.
+    /// An adapter sends it in its provider's own form where the model
+    /// accepts supplied reasoning, and leaves it out otherwise.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub supplied_reasoning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -129,7 +135,45 @@ pub enum ToolReplayPart {
         #[serde(default, skip_serializing_if = "is_false")]
         #[ts(optional, as = "Option<_>")]
         is_error: bool,
+        /// Images the tool returned with its result. `content` names where
+        /// each is saved, so a model that is not sent an image still reads
+        /// that reference.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(optional, as = "Option<_>")]
+        images: Vec<ToolResultImage>,
     },
+}
+
+/// An image a tool returned with its result, saved as a file.
+///
+/// The image travels to the model only while `data` holds its bytes: a model
+/// that reads images is sent the most recent ones in its provider's own form,
+/// and every other image is read as the text in the result naming `path`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+pub struct ToolResultImage {
+    /// Where the image is saved, as the tool's result names it.
+    pub path: String,
+    /// `image/png`, `image/jpeg`, `image/gif` or `image/webp`, read from the
+    /// file's own bytes.
+    pub media_type: String,
+    /// The image's size in pixels, where its header gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    /// The image's bytes, base64-encoded, while it is carried to the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+}
+
+impl ToolResultImage {
+    /// The image as an inline `data:` URL, where its bytes are carried.
+    pub fn data_url(&self) -> Option<String> {
+        self.data
+            .as_ref()
+            .map(|data| format!("data:{};base64,{data}", self.media_type))
+    }
 }
 
 /// A model's reasoning as its provider returned it, kept whole so that a

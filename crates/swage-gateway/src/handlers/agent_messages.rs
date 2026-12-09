@@ -194,6 +194,7 @@ async fn execute_external_delegate_message(
             &topic.location(),
             &delegate_msg.recipient_agent_id,
             topic_id,
+            None,
         )
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
@@ -275,6 +276,7 @@ async fn execute_external_delegate_message(
             session_id: None,
             turn_id: sender_turn_id,
             call_hook: None,
+            conversation_position: None,
         },
         "external delegated turn",
         // The child executes without a session; its build's audit belongs to
@@ -320,7 +322,7 @@ async fn execute_external_delegate_message(
             tool_root,
             silent_ws_tx,
             crate::turn::effective_tool_permissions_record(
-                &effective_target_resolved,
+                dispatcher_build.dispatcher.permissions(),
                 &dispatcher_build.dispatcher.enforced_approvals(),
             ),
             composition,

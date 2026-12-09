@@ -151,29 +151,112 @@ pub struct ModelEndpointConfig {
 pub use swage_protocol::client::settings::{ModelCapabilitiesConfig, ReasoningReplay};
 
 impl ModelEndpointConfig {
-    /// How far this model's earlier reasoning is sent back to it when
-    /// `protocol` serves it: the model's own setting, or, where it sets none,
-    /// the protocol's default.
-    pub fn reasoning_replay(&self, protocol: &Protocol) -> ReasoningReplay {
+    /// How far this model's earlier reasoning is sent back on this protocol.
+    /// A session can supply a default for a model with no override.
+    pub fn reasoning_replay(
+        &self,
+        protocol: &Protocol,
+        drawn: Option<ReasoningReplay>,
+    ) -> ReasoningReplay {
+        if !protocol.supports_reasoning_replay() {
+            return ReasoningReplay::Off;
+        }
         self.capabilities
             .reasoning_replay
+            .or(drawn)
             .unwrap_or_else(|| protocol.default_reasoning_replay())
     }
 }
 
+impl ProviderEndpointConfig {
+    /// The base a turn's adapter joins its request paths to: the configured
+    /// Base URL, else the protocol's own public endpoint. Empty for Codex and
+    /// plugin providers, which have no default.
+    pub fn request_base_url(&self) -> &str {
+        self.base_url.as_deref().unwrap_or(match self.protocol {
+            Protocol::OpenAi | Protocol::OpenAiResponses => "https://api.openai.com/v1",
+            Protocol::Anthropic => "https://api.anthropic.com",
+            Protocol::Google => "https://generativelanguage.googleapis.com",
+            Protocol::OpenRouter => "https://openrouter.ai/api/v1",
+            Protocol::Codex | Protocol::Plugin => "",
+        })
+    }
+}
+
 impl Protocol {
-    /// How far a model this protocol serves has its earlier reasoning sent
-    /// back when the model sets nothing: every request wherever Swage knows
-    /// the form the protocol takes reasoning in, and never where it does not,
-    /// as for Codex or a plugin's adapter.
-    pub fn default_reasoning_replay(&self) -> ReasoningReplay {
+    /// Whether this protocol's adapter can put an image on its provider's
+    /// wire at all: the ceiling on what any model it serves may be set to
+    /// read.
+    pub fn carries_images(&self) -> bool {
+        self.reads_images().0
+    }
+
+    /// Whether a model this protocol serves reads images when the model
+    /// sets nothing, and what that rests on: every adapter that can carry
+    /// an image assumes its model reads one, and a text-only model behind
+    /// such an adapter says so in its own setting.
+    pub fn reads_images(&self) -> (bool, &'static str) {
+        match self {
+            Self::OpenAi => (
+                true,
+                "the Chat Completions adapter carries images as image_url parts",
+            ),
+            Self::OpenAiResponses => (
+                true,
+                "the Responses adapter carries images as input_image parts",
+            ),
+            Self::Anthropic => (true, "the Messages adapter carries images as image blocks"),
+            Self::Google => (true, "the Gemini adapter carries images as inline data"),
+            Self::OpenRouter => (
+                true,
+                "the OpenRouter adapter carries images as image_url parts",
+            ),
+            Self::Codex => (false, "Swage's Codex integration sends text only"),
+            Self::Plugin => (
+                false,
+                "a plugin's adapter declares no way to carry an image",
+            ),
+        }
+    }
+
+    /// Whether Swage can send this protocol's earlier reasoning back.
+    pub fn supports_reasoning_replay(&self) -> bool {
         match self {
             Self::OpenAi
             | Self::OpenAiResponses
             | Self::Anthropic
             | Self::Google
-            | Self::OpenRouter => ReasoningReplay::EveryRequest,
-            Self::Codex | Self::Plugin => ReasoningReplay::Off,
+            | Self::OpenRouter => true,
+            Self::Codex | Self::Plugin => false,
+        }
+    }
+
+    /// Whether this protocol's adapter puts the effort control `capability`
+    /// describes into a request. The Anthropic and OpenAI-family adapters
+    /// send a named level, Gemini a thinking budget, and Codex a named level
+    /// with no off switch; a plugin's adapter is handed the resolved control
+    /// whatever its shape. A capability the adapter would drop is one the
+    /// product cannot honour.
+    pub fn carries_effort(&self, capability: &swage_core::EffortCapability) -> bool {
+        use swage_core::EffortCapability;
+
+        match (self, capability) {
+            (_, EffortCapability::None) | (Self::Plugin, _) => true,
+            (
+                Self::OpenAi | Self::OpenAiResponses | Self::Anthropic | Self::OpenRouter,
+                EffortCapability::Levels { .. },
+            ) => true,
+            (Self::Google, EffortCapability::Budget { .. }) => true,
+            (Self::Codex, EffortCapability::Levels { can_disable, .. }) => !can_disable,
+            _ => false,
+        }
+    }
+
+    pub fn default_reasoning_replay(&self) -> ReasoningReplay {
+        if self.supports_reasoning_replay() {
+            ReasoningReplay::EveryRequest
+        } else {
+            ReasoningReplay::Off
         }
     }
 }
@@ -256,6 +339,289 @@ pub fn resolve_provider_route<'a>(
         endpoint,
         model,
     })
+}
+
+use swage_protocol::plugin::isolate::{ModelAnswer, SessionModel};
+
+impl ProviderRoute<'_> {
+    /// The route's model as `swage.model()` answers it: its catalogue name,
+    /// what is known of how it takes reasoning, and whether it reads images.
+    pub fn session_model(&self) -> SessionModel {
+        SessionModel {
+            model: self.model_key.to_owned(),
+            accepts_supplied_reasoning: self
+                .model
+                .accepts_supplied_reasoning(&self.endpoint.protocol)
+                .into(),
+            drops_earlier_reasoning: self
+                .model
+                .drops_earlier_reasoning(&self.endpoint.protocol)
+                .into(),
+            reads_images: self.model.reads_images(&self.endpoint.protocol),
+        }
+    }
+}
+
+impl ModelEndpointConfig {
+    /// Whether this model takes reasoning a plugin's step supplies on an
+    /// assistant message when `protocol` serves it: the model's own
+    /// setting, or, where it sets none, the protocol's default.
+    pub fn accepts_supplied_reasoning(&self, protocol: &Protocol) -> SettledAnswer {
+        settled(
+            self.capabilities.accepts_supplied_reasoning,
+            protocol.accepts_supplied_reasoning(),
+        )
+    }
+
+    /// Whether this model's provider drops reasoning from replies before
+    /// the latest user message when `protocol` serves it: the model's own
+    /// setting, or, where it sets none, the protocol's default.
+    pub fn drops_earlier_reasoning(&self, protocol: &Protocol) -> SettledAnswer {
+        settled(
+            self.capabilities.drops_earlier_reasoning,
+            protocol.drops_earlier_reasoning(),
+        )
+    }
+
+    /// Whether this model reads images when `protocol` serves it: the
+    /// model's own setting, or, where it sets none, the protocol's default.
+    /// Over an adapter that cannot carry images the answer is no, whatever
+    /// the model's setting says.
+    pub fn reads_images(&self, protocol: &Protocol) -> ModelAnswer {
+        let default = protocol.reads_images();
+        if !protocol.carries_images() {
+            return ModelAnswer {
+                answer: false,
+                why: format!(
+                    "Its provider's protocol cannot carry images: {}.",
+                    default.1
+                ),
+            };
+        }
+        settled(self.capabilities.reads_images, default).into()
+    }
+}
+
+impl ModelEndpointConfig {
+    /// Whether requests ask this model for short replies when `provider`
+    /// serves it: the model's own setting, or, where it sets none, what is
+    /// known of the model on that provider's endpoint.
+    pub fn asks_for_short_replies(&self, provider: &ProviderEndpointConfig) -> SettledAnswer {
+        settled(
+            self.capabilities.short_replies,
+            short_replies_default(provider, &self.model_id),
+        )
+    }
+}
+
+/// Whether `model_id` on `provider` is asked for short replies when its
+/// settings say nothing, and what that rests on. Only OpenAI's own
+/// Responses endpoint is known to take the preference, and there every GPT
+/// model from GPT-5 on takes it except the chat-tuned ones.
+fn short_replies_default(
+    provider: &ProviderEndpointConfig,
+    model_id: &str,
+) -> (bool, &'static str) {
+    if provider.protocol != Protocol::OpenAiResponses {
+        return (
+            false,
+            "only the OpenAI Responses API is known to take a reply-length preference",
+        );
+    }
+    if endpoint_host(provider.request_base_url()) != Some("api.openai.com") {
+        return (
+            false,
+            "an endpoint other than OpenAI's own may refuse the Responses API's \
+             reply-length preference",
+        );
+    }
+    let model = model_id.trim().to_ascii_lowercase();
+    if gpt_generation(&model).is_some_and(|generation| generation >= 5) && !model.contains("-chat")
+    {
+        (
+            true,
+            "OpenAI's GPT models from GPT-5 on take a low-verbosity preference on its own \
+             endpoint",
+        )
+    } else {
+        (
+            false,
+            "OpenAI's chat-tuned models and those before GPT-5 refuse a verbosity other than \
+             medium",
+        )
+    }
+}
+
+/// The host `base_url` names, without scheme, credentials or port.
+fn endpoint_host(base_url: &str) -> Option<&str> {
+    let (_, rest) = base_url.trim().split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    host.split(':').next().filter(|host| !host.is_empty())
+}
+
+/// The generation a `gpt-<n>…` model id names (`5` for `gpt-5.6-luna`).
+fn gpt_generation(model: &str) -> Option<u32> {
+    let rest = model.strip_prefix("gpt-")?;
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..digits].parse().ok()
+}
+
+/// One of the answers a model gives about how it is served, and what
+/// decides it: the model's own setting, or the default where it sets none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettledAnswer {
+    pub answer: bool,
+    pub source: AnswerSource,
+    /// What the default rests on, kept whichever decides.
+    grounds: &'static str,
+}
+
+/// What decides a [`SettledAnswer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnswerSource {
+    /// The model's own setting.
+    Model,
+    /// The default for a model that sets nothing.
+    Default,
+}
+
+impl SettledAnswer {
+    /// Why the answer is what it is, in words a plugin's author reads.
+    pub fn why(&self) -> String {
+        match self.source {
+            AnswerSource::Model => "This model's settings say so.".to_owned(),
+            AnswerSource::Default => {
+                format!("The default for its provider's protocol: {}.", self.grounds)
+            }
+        }
+    }
+}
+
+impl From<SettledAnswer> for ModelAnswer {
+    fn from(settled: SettledAnswer) -> Self {
+        Self {
+            answer: settled.answer,
+            why: settled.why(),
+        }
+    }
+}
+
+fn settled(setting: Option<bool>, (default, grounds): (bool, &'static str)) -> SettledAnswer {
+    match setting {
+        Some(answer) => SettledAnswer {
+            answer,
+            source: AnswerSource::Model,
+            grounds,
+        },
+        None => SettledAnswer {
+            answer: default,
+            source: AnswerSource::Default,
+            grounds,
+        },
+    }
+}
+
+impl From<&swage_protocol::client::settings::ModelSettings> for ModelEndpointConfig {
+    fn from(model: &swage_protocol::client::settings::ModelSettings) -> Self {
+        Self {
+            provider_id: model.provider_id.clone(),
+            model_id: model.model_id.clone(),
+            aliases: model.aliases.clone(),
+            context_window: model.context_window,
+            generation_preset: model.generation_preset.clone(),
+            default_effort: model.default_effort,
+            capabilities: model.capabilities.clone(),
+        }
+    }
+}
+
+impl Protocol {
+    /// Whether a model this protocol serves takes supplied reasoning when
+    /// the model sets nothing, and what that rests on: only Chat Completions
+    /// takes reasoning written elsewhere, in the `reasoning_content` field
+    /// open reasoning models' servers read.
+    pub fn accepts_supplied_reasoning(&self) -> (bool, &'static str) {
+        match self {
+            Self::OpenAi => (
+                true,
+                "Chat Completions servers for reasoning models read an assistant \
+                 message's reasoning_content",
+            ),
+            Self::Anthropic => (
+                false,
+                "the Messages API takes a thinking block only with the signature of the \
+                 model that wrote it",
+            ),
+            Self::OpenAiResponses => (
+                false,
+                "the Responses API takes a reasoning item only as the encrypted content \
+                 its model returned",
+            ),
+            Self::Google => (
+                false,
+                "the Gemini API takes reasoning back only as the thought signatures its \
+                 model returned",
+            ),
+            Self::OpenRouter => (
+                false,
+                "OpenRouter passes reasoning on only in the form the routed model \
+                 returned it",
+            ),
+            Self::Codex => (
+                false,
+                "the Codex runtime keeps its own thread, which Swage does not write into",
+            ),
+            Self::Plugin => (
+                false,
+                "a plugin's adapter builds the request, and is not known to carry \
+                 supplied reasoning",
+            ),
+        }
+    }
+
+    /// Whether a provider this protocol speaks to drops reasoning from
+    /// replies before the latest user message when the model sets nothing,
+    /// and what that rests on. Where Swage cannot tell, it answers that the
+    /// reasoning is dropped.
+    pub fn drops_earlier_reasoning(&self) -> (bool, &'static str) {
+        match self {
+            Self::Anthropic => (
+                false,
+                "Claude models from Opus 4.5 on keep thinking from earlier turns in \
+                 context",
+            ),
+            Self::OpenAiResponses => (
+                true,
+                "OpenAI's reasoning models drop reasoning items from before the latest \
+                 user message",
+            ),
+            Self::OpenAi => (
+                true,
+                "the chat templates of open reasoning models drop reasoning from before \
+                 the latest user message",
+            ),
+            Self::Google => (
+                true,
+                "Gemini models do not carry their thoughts from earlier turns into \
+                 later ones",
+            ),
+            Self::OpenRouter => (
+                true,
+                "most routed reasoning models drop reasoning from before the latest \
+                 user message",
+            ),
+            Self::Codex | Self::Plugin => (
+                true,
+                "Swage cannot tell what this provider keeps, so it takes the reasoning \
+                 as dropped",
+            ),
+        }
+    }
 }
 
 /// Sandbox isolation settings.
@@ -622,6 +988,14 @@ pub struct ResolvedConfig {
 }
 
 impl ResolvedConfig {
+    /// The catalogue model a session under this configuration is served by,
+    /// as `swage.model()` answers it; `None` where it names no configured
+    /// model and provider.
+    pub fn session_model(&self) -> Option<SessionModel> {
+        resolve_provider_route(&self.models, &self.providers, None)
+            .map(|route| route.session_model())
+    }
+
     pub fn default_model_id(&self) -> &str {
         self.models
             .default_model()
@@ -673,7 +1047,7 @@ mod tests {
 
     /// Unset, a model's reasoning is sent back on every request wherever
     /// its protocol's form is known and never through a plugin's adapter; a
-    /// setting of its own stands on any protocol.
+    /// setting of its own takes precedence on supported protocols.
     #[test]
     fn reasoning_replay_defaults_by_protocol_and_a_setting_overrides_it() {
         let unset = ModelEndpointConfig::default();
@@ -685,14 +1059,14 @@ mod tests {
             Protocol::OpenRouter,
         ] {
             assert_eq!(
-                unset.reasoning_replay(&protocol),
+                unset.reasoning_replay(&protocol, None),
                 ReasoningReplay::EveryRequest,
                 "{protocol:?}"
             );
         }
         for protocol in [Protocol::Codex, Protocol::Plugin] {
             assert_eq!(
-                unset.reasoning_replay(&protocol),
+                unset.reasoning_replay(&protocol, None),
                 ReasoningReplay::Off,
                 "{protocol:?}"
             );
@@ -706,13 +1080,198 @@ mod tests {
             ..ModelEndpointConfig::default()
         };
         assert_eq!(
-            set(ReasoningReplay::Off).reasoning_replay(&Protocol::Anthropic),
+            set(ReasoningReplay::Off).reasoning_replay(&Protocol::Anthropic, None),
             ReasoningReplay::Off
         );
-        assert_eq!(
-            set(ReasoningReplay::ToolRounds).reasoning_replay(&Protocol::Plugin),
-            ReasoningReplay::ToolRounds
+        for protocol in [Protocol::Codex, Protocol::Plugin] {
+            assert_eq!(
+                set(ReasoningReplay::ToolRounds)
+                    .reasoning_replay(&protocol, Some(ReasoningReplay::EveryRequest)),
+                ReasoningReplay::Off,
+            );
+        }
+    }
+
+    /// Unset, only GPT models from GPT-5 on, other than the chat-tuned
+    /// ones, are asked for short replies, and only on OpenAI's own Responses
+    /// endpoint; a model's own setting stands anywhere.
+    #[test]
+    fn short_replies_default_by_model_and_endpoint_and_a_setting_overrides_them() {
+        let responses = |base_url: Option<&str>| ProviderEndpointConfig {
+            protocol: Protocol::OpenAiResponses,
+            base_url: base_url.map(str::to_owned),
+            ..ProviderEndpointConfig::default()
+        };
+        let model = |model_id: &str, short_replies| ModelEndpointConfig {
+            model_id: model_id.into(),
+            capabilities: ModelCapabilitiesConfig {
+                short_replies,
+                ..ModelCapabilitiesConfig::default()
+            },
+            ..ModelEndpointConfig::default()
+        };
+        let openai = responses(None);
+        for (model_id, asked) in [
+            ("gpt-5", true),
+            ("gpt-5-mini", true),
+            ("gpt-5-2025-08-07", true),
+            ("gpt-5.6-luna", true),
+            ("GPT-6.2-sol", true),
+            ("gpt-5-chat-latest", false),
+            ("gpt-4.1-mini", false),
+            ("o3", false),
+        ] {
+            let answer = model(model_id, None).asks_for_short_replies(&openai);
+            assert_eq!(answer.answer, asked, "{model_id}");
+            assert!(answer.why().starts_with("The default"), "{model_id}");
+        }
+        for elsewhere in [
+            responses(Some("https://gateway.example/v1")),
+            responses(Some("http://api.openai.com.example:8080/v1")),
+            ProviderEndpointConfig {
+                protocol: Protocol::OpenAi,
+                ..ProviderEndpointConfig::default()
+            },
+        ] {
+            assert!(
+                !model("gpt-5", None)
+                    .asks_for_short_replies(&elsewhere)
+                    .answer
+            );
+            let set = model("gpt-5", Some(true)).asks_for_short_replies(&elsewhere);
+            assert!(set.answer);
+            assert_eq!(set.why(), "This model's settings say so.");
+        }
+        let openai_with_port = responses(Some("https://user@api.openai.com:443/v1"));
+        assert!(
+            model("gpt-5", None)
+                .asks_for_short_replies(&openai_with_port)
+                .answer
         );
+        assert!(
+            !model("gpt-5", Some(false))
+                .asks_for_short_replies(&openai)
+                .answer
+        );
+    }
+
+    /// Unset, only a Chat Completions model takes supplied reasoning and
+    /// only an Anthropic model keeps earlier reasoning; a model's own
+    /// setting stands on any protocol, and each answer says which it is.
+    #[test]
+    fn reasoning_answers_default_by_protocol_and_a_setting_overrides_them() {
+        let unset = ModelEndpointConfig::default();
+        for (protocol, accepts, drops) in [
+            (Protocol::OpenAi, true, true),
+            (Protocol::OpenAiResponses, false, true),
+            (Protocol::Anthropic, false, false),
+            (Protocol::Google, false, true),
+            (Protocol::OpenRouter, false, true),
+            (Protocol::Codex, false, true),
+            (Protocol::Plugin, false, true),
+        ] {
+            let accepted = unset.accepts_supplied_reasoning(&protocol);
+            let dropped = unset.drops_earlier_reasoning(&protocol);
+            assert_eq!(accepted.answer, accepts, "{protocol:?}");
+            assert_eq!(dropped.answer, drops, "{protocol:?}");
+            assert!(
+                accepted
+                    .why()
+                    .starts_with("The default for its provider's protocol: "),
+                "{protocol:?}: {}",
+                accepted.why()
+            );
+        }
+
+        let set = ModelEndpointConfig {
+            capabilities: ModelCapabilitiesConfig {
+                accepts_supplied_reasoning: Some(true),
+                drops_earlier_reasoning: Some(false),
+                ..ModelCapabilitiesConfig::default()
+            },
+            ..ModelEndpointConfig::default()
+        };
+        for protocol in [Protocol::Anthropic, Protocol::Plugin] {
+            let accepted = set.accepts_supplied_reasoning(&protocol);
+            assert!(accepted.answer, "{protocol:?}");
+            assert_eq!(accepted.why(), "This model's settings say so.");
+            assert!(
+                !set.drops_earlier_reasoning(&protocol).answer,
+                "{protocol:?}"
+            );
+        }
+    }
+
+    /// Unset, a model reads images wherever its protocol's adapter can carry
+    /// them; its own setting stands there, and over an adapter that cannot
+    /// carry images the answer is no whatever the setting says.
+    #[test]
+    fn image_reading_defaults_to_the_adapter_and_cannot_exceed_it() {
+        let unset = ModelEndpointConfig::default();
+        for (protocol, reads) in [
+            (Protocol::OpenAi, true),
+            (Protocol::OpenAiResponses, true),
+            (Protocol::Anthropic, true),
+            (Protocol::Google, true),
+            (Protocol::OpenRouter, true),
+            (Protocol::Codex, false),
+            (Protocol::Plugin, false),
+        ] {
+            assert_eq!(protocol.carries_images(), reads, "{protocol:?}");
+            let answer = unset.reads_images(&protocol);
+            assert_eq!(answer.answer, reads, "{protocol:?}");
+        }
+        let unset_answer = unset.reads_images(&Protocol::OpenAi);
+        assert!(
+            unset_answer
+                .why
+                .starts_with("The default for its provider's protocol: "),
+            "{}",
+            unset_answer.why
+        );
+
+        let set = |reads| ModelEndpointConfig {
+            capabilities: ModelCapabilitiesConfig {
+                reads_images: Some(reads),
+                ..ModelCapabilitiesConfig::default()
+            },
+            ..ModelEndpointConfig::default()
+        };
+        let text_only = set(false).reads_images(&Protocol::OpenAi);
+        assert!(!text_only.answer);
+        assert_eq!(text_only.why, "This model's settings say so.");
+
+        let beyond_the_adapter = set(true).reads_images(&Protocol::Plugin);
+        assert!(!beyond_the_adapter.answer);
+        assert!(
+            beyond_the_adapter
+                .why
+                .starts_with("Its provider's protocol cannot carry images: "),
+            "{}",
+            beyond_the_adapter.why
+        );
+    }
+
+    /// A session's model is named by its catalogue key and answered from
+    /// its provider's protocol; a session whose model names no configured
+    /// provider has none to read.
+    #[test]
+    fn the_session_model_is_the_default_catalogue_entry_on_its_provider() {
+        let (models, providers) = route_catalogues();
+        let config = ResolvedConfig {
+            providers,
+            models,
+            ..ResolvedConfig::default()
+        };
+        let model = config.session_model().expect("a configured model");
+        assert_eq!(model.model, "house");
+        assert!(!model.accepts_supplied_reasoning.answer);
+        assert!(!model.drops_earlier_reasoning.answer);
+        assert!(model.reads_images.answer);
+
+        let mut unrouted = config.clone();
+        unrouted.providers.entries.clear();
+        assert_eq!(unrouted.session_model(), None);
     }
 
     fn route_catalogues() -> (ModelCatalogConfig, ProviderCatalogConfig) {
@@ -1269,6 +1828,7 @@ timeout_policy = "reject"
             shell_timeout_secs: 60,
             python_execute: PythonExecuteToolConfig::default(),
             max_output_bytes: 50_000,
+            recent_result_images: Some(1),
             search: None,
             browser: BrowserToolConfig::default(),
             permissions: ToolPermissionConfig {

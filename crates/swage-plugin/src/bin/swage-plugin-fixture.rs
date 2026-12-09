@@ -49,10 +49,19 @@ async fn main() {
     });
     out_tx
         .send(PluginProcessMessage::Ready {
-            tools: ["echo", "count", "call", "log", "hang", "exit", "disconnect"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
+            tools: [
+                "echo",
+                "count",
+                "call",
+                "log",
+                "hang",
+                "exit",
+                "disconnect",
+                "position",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
         })
         .expect("the writer is up");
 
@@ -80,12 +89,19 @@ async fn main() {
                 id,
                 tool,
                 params,
-                context: _,
+                context,
             } => {
                 let out_tx = out_tx.clone();
                 let state = std::sync::Arc::clone(&state);
                 tokio::spawn(async move {
-                    let message = serve(&id, &tool, params, &out_tx, &state).await;
+                    let message = if tool == "position" {
+                        Some(PluginProcessMessage::Result {
+                            id,
+                            value: serde_json::to_value(context).expect("context serialises"),
+                        })
+                    } else {
+                        serve(&id, &tool, params, &out_tx, &state).await
+                    };
                     if let Some(message) = message {
                         let _ = out_tx.send(message);
                     }

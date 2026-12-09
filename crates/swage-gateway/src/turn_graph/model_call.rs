@@ -7,13 +7,21 @@
 //! revision's steps on each side in order through the shared step runner,
 //! checks each return with [`accept_request`] or [`accept_reply`], and
 //! records each visit with what the step was given beside what it returned.
+//! A step on either side is handed its value with registered secret values
+//! masked, as every added step is (`super::steps`).
+//!
+//! A call the steps after the model call leave on a tool other than the one
+//! the model named, or add, goes on with every registered secret value in
+//! its arguments masked, however many steps it passed through, and the
+//! turn's [`ModelChoices`] remembers it, so the hooks and steps at dispatch
+//! measure a call against the model's own choice rather than a step's.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use swage_agent::model_call::{
-    ModelCallSteps, ModelReply, ModelRequest, ReplyCalls, accept_reply, accept_request,
-    model_request,
+    ModelCallSteps, ModelReply, ReplyCalls, accept_reply, accept_request_value, model_request,
 };
 use swage_core::ChatMessage;
 use swage_protocol::client::turn_graph::{StepPosition, TurnSlot};
@@ -27,6 +35,50 @@ pub(crate) struct ModelCallSite {
     graph: Arc<ActiveGraph>,
     runner: StepRunner,
     serves_after: bool,
+    choices: ModelChoices,
+}
+
+/// The tool the model named for each call a step after the model call
+/// moved to another tool, or `None` for a call a step added, by call id:
+/// one turn's record, shared by its model-call site and its dispatch.
+#[derive(Clone, Default)]
+pub(crate) struct ModelChoices(Arc<Mutex<HashMap<String, Option<String>>>>);
+
+impl ModelChoices {
+    /// Note each call in `sent` that is not the model's own call in
+    /// `model`, and answer their ids.
+    pub(crate) fn note(&self, model: &ModelReply, sent: &ModelReply) -> Vec<String> {
+        let mut choices = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut moved = Vec::new();
+        for call in &sent.tool_calls {
+            let chosen = model
+                .tool_calls
+                .iter()
+                .find(|given| given.call_id == call.call_id)
+                .map(|given| given.name.clone());
+            if chosen.as_deref() != Some(call.name.as_str()) {
+                choices.insert(call.call_id.clone(), chosen);
+                moved.push(call.call_id.clone());
+            }
+        }
+        moved
+    }
+
+    /// The tool the model chose for the call `call_id`, raised at dispatch
+    /// as `raised`: `None` where a step added the call.
+    pub(crate) fn chosen(&self, call_id: Option<&str>, raised: &str) -> Option<String> {
+        let choices = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match call_id.and_then(|id| choices.get(id)) {
+            Some(chosen) => chosen.clone(),
+            None => Some(raised.to_owned()),
+        }
+    }
 }
 
 impl ModelCallSite {
@@ -36,6 +88,7 @@ impl ModelCallSite {
         state: &AppState,
         graph: &Arc<ActiveGraph>,
         turn: &StepTurn<'_>,
+        choices: &ModelChoices,
     ) -> Option<Arc<dyn ModelCallSteps>> {
         let serves = |position| {
             graph
@@ -52,6 +105,7 @@ impl ModelCallSite {
             graph: Arc::clone(graph),
             runner: StepRunner::for_turn(state, TurnSlot::ModelCall.as_str(), turn),
             serves_after,
+            choices: choices.clone(),
         }))
     }
 }
@@ -74,13 +128,12 @@ impl ModelCallSteps for ModelCallSite {
                         step,
                     },
                     input,
-                    |value| {
-                        let returned: ModelRequest =
-                            serde_json::from_value(value).map_err(|error| error.to_string())?;
-                        accept_request(returned)
-                    },
+                    accept_request_value,
                 )
                 .await;
+            if self.runner.stopped().is_some() {
+                break;
+            }
             match returned {
                 Ok(returned) => messages = returned,
                 Err(error) => {
@@ -99,6 +152,7 @@ impl ModelCallSteps for ModelCallSite {
     }
 
     async fn after(&self, _round: usize, mut reply: ModelReply, calls: ReplyCalls) -> ModelReply {
+        let model = reply.clone();
         for step in self
             .graph
             .graph
@@ -121,11 +175,30 @@ impl ModelCallSteps for ModelCallSite {
                     },
                 )
                 .await;
+            if self.runner.stopped().is_some() {
+                break;
+            }
             match returned {
                 Ok(returned) => reply = returned,
                 Err(error) => {
                     tracing::warn!(%error, "a step after the model call failed; the reply stands");
                 }
+            }
+        }
+        let moved = self.choices.note(&model, &reply);
+        if !moved.is_empty() {
+            let secrets = self
+                .runner
+                .state
+                .storage
+                .registered_secret_values()
+                .current();
+            for call in reply
+                .tool_calls
+                .iter_mut()
+                .filter(|call| moved.contains(&call.call_id))
+            {
+                swage_core::secret_masking::mask_json_strings(&mut call.arguments, &secrets);
             }
         }
         reply

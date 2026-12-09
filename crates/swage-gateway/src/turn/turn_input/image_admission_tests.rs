@@ -196,6 +196,129 @@ async fn an_image_attachment_is_refused_before_persistence_when_the_provider_lac
     );
 }
 
+/// A text-only model behind an adapter that carries images refuses an image
+/// attachment at intake, naming the model, rather than failing the turn at
+/// the model call; a model that reads images behind the same adapter, chosen
+/// for the session, is not refused for the default's answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_image_attachment_is_refused_at_intake_for_a_model_that_reads_none() {
+    let storage = Arc::new(MockStorage::new());
+    let mut config = vision_capable_config();
+    let text_only = config.models.entries.get_mut("gpt").expect("model");
+    text_only.capabilities.reads_images = Some(false);
+    let mut vision = text_only.clone();
+    vision.capabilities.reads_images = None;
+    config.models.entries.insert("vision".into(), vision);
+    // The selected model's adapter is built for real; it reaches a loopback
+    // listener that keeps what the request carried.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    config.providers.entries.get_mut("openai").unwrap().base_url =
+        Some(format!("http://{}/v1", listener.local_addr().unwrap()));
+    let received = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt as _;
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0; 8192];
+        loop {
+            let text = String::from_utf8_lossy(&request);
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())?
+                    })
+                    .expect("the request states its length");
+                if body.len() >= length {
+                    return serde_json::from_str::<serde_json::Value>(body)
+                        .expect("the request body is JSON");
+                }
+            }
+            match stream.read(&mut buffer).await {
+                Ok(0) | Err(_) => panic!("the request ended early: {text}"),
+                Ok(read) => request.extend_from_slice(&buffer[..read]),
+            }
+        }
+    });
+    let (state, session_id) =
+        make_state_with_config_and_storage(vec![], config, Arc::clone(&storage)).await;
+    // The default model's answer does not narrow what uploads are kept.
+    assert!(state.workflow_capabilities.vision());
+
+    let image = || {
+        TurnInput::with_attachments(
+            "What is in this picture?",
+            vec![MessageAttachment::ImageUrl {
+                url: "data:image/png;base64,cG5nLWJ5dGVz".into(),
+            }],
+        )
+    };
+    let refused = |error: &GatewayError| matches!(error, GatewayError::ValidationError(message) if message == "the selected model does not read images");
+    let error = process_turn(
+        &state,
+        session_id,
+        None,
+        image(),
+        mpsc::unbounded_channel().0,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await
+    .expect_err("a model that reads no images refuses an image");
+    assert!(refused(&error), "{error}");
+    {
+        let db = storage.db.lock().await;
+        assert!(db.messages.is_empty() && db.turns.is_empty());
+    }
+
+    let selected = tokio::time::timeout(
+        Duration::from_secs(10),
+        process_turn_with_existing_turn_and_focus_and_model(
+            &state,
+            session_id,
+            None,
+            image(),
+            mpsc::unbounded_channel().0,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+            None,
+            None,
+            crate::turn::TurnAuthority::New(None),
+            TurnAttendance::Attended,
+            None,
+            Some("vision".into()),
+        ),
+    )
+    .await
+    .expect("the turn settles");
+    if let Err(error) = &selected {
+        assert!(!refused(error), "{error}");
+    }
+    assert!(!storage.db.lock().await.messages.is_empty());
+    let request = tokio::time::timeout(Duration::from_secs(10), received)
+        .await
+        .expect("the selected model is asked")
+        .unwrap();
+    assert!(
+        carries_image_part(&request, "data:image/png;base64,cG5nLWJ5dGVz"),
+        "the request carries the image as an image part: {request}"
+    );
+}
+
+/// Whether a Chat Completions request body sends `url` as an image part of
+/// one of its messages: a `content` entry of type `image_url` whose
+/// `image_url.url` is `url`.
+fn carries_image_part(request: &serde_json::Value, url: &str) -> bool {
+    request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .any(|part| part["type"] == "image_url" && part["image_url"]["url"] == url)
+}
+
 fn google_vision_config() -> swage_config::ResolvedConfig {
     let mut config = swage_config::ResolvedConfig::default();
     config.providers.entries.insert(

@@ -5,6 +5,7 @@ export function emptySettings(): SettingsResponse {
     providers: {},
     default_provider: "",
     models: {},
+    model_effort_levels: {},
     default_model: "",
     generation_presets: {},
     tools: {

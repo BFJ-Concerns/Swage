@@ -1,13 +1,14 @@
 use swage_protocol::client::question::LocationAccess;
+use swage_protocol::plugin::ConversationPosition;
 use swage_tool::filesystem_authority::{FilesystemAuthority, LocationDecision};
 
 use super::sandbox_policy::{PolicySource, TurnSandbox};
 use super::{
-    AgentConfig, AppState, Arc, GatewayExecutionStrategy, HostLlmHandler, LeakDetector, Mutex,
-    Path, PathBuf, RateLimitConfig, RateLimiter, Sandbox, SandboxedExecutor, ServerEvent, Tool,
-    ToolDispatcher, TrustedWorkspacePath, TrustedWorkspacePolicy, Uuid,
-    WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY, build_gateway_advertisement_filter,
-    build_permission_config, mpsc, worker_placement_metadata_present,
+    AgentConfig, AppState, Arc, GatewayExecutionStrategy, LeakDetector, Mutex, Path, PathBuf,
+    RateLimitConfig, RateLimiter, Sandbox, SandboxedExecutor, ServerEvent, Tool, ToolDispatcher,
+    TrustedWorkspacePath, TrustedWorkspacePolicy, Uuid, WORKER_PLACEMENT_CAN_WRITE_METADATA_KEY,
+    build_gateway_advertisement_filter, build_permission_config, mpsc,
+    worker_placement_metadata_present,
 };
 use swage_provider::attribution::CompletionAttribution;
 
@@ -128,6 +129,7 @@ pub(super) async fn session_tool_surface(
     session_metadata: Option<&serde_json::Value>,
     topic_id: Option<Uuid>,
     attribution: Option<CompletionAttribution>,
+    conversation_position: Option<ConversationPosition>,
     remembered_answers: &crate::question::SessionAnswers,
     browser: Option<Arc<crate::browser::BrowserTurn>>,
 ) -> SessionToolSurface {
@@ -154,6 +156,7 @@ pub(super) async fn session_tool_surface(
                 &config.experimentation,
                 topic_id,
                 attribution,
+                conversation_position,
                 |name| tool_permission_offers(&permissions, &protocol, name),
             )
             .await;
@@ -181,6 +184,10 @@ pub(crate) struct GatewayDispatcherRequest<'a> {
     /// `tool_call`, resolved by the turn from the revision it took at its
     /// start; none when the revision attaches nothing there.
     pub(crate) call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>,
+    /// Where the conversation stands for the plugin tools of a surface this
+    /// build assembles itself. A `tool_surface` passed in was bound with its
+    /// own position, so this applies only when that field is `None`.
+    pub(crate) conversation_position: Option<ConversationPosition>,
 }
 
 pub(super) struct TurnSandboxBuild {
@@ -1281,7 +1288,6 @@ pub(super) async fn build_turn_sandbox(
     }
 
     build_turn_sandbox_for_backend_selection(
-        state,
         config,
         policy.clone(),
         egress,
@@ -1351,22 +1357,12 @@ impl Sandbox for PolicyEnforcingTestSandbox {
 }
 
 async fn build_turn_sandbox_for_backend_selection(
-    state: &AppState,
     config: &swage_config::ResolvedConfig,
     sandbox_config: swage_sandbox::SandboxConfig,
     egress: Option<swage_sandbox::EgressSetup>,
     host_problem: Option<&str>,
     spawn_fallback: bool,
 ) -> Result<TurnSandboxBuild, swage_core::SandboxError> {
-    let provider = state.active_provider();
-    let make_llm_handler = || {
-        let provider = provider.clone();
-        HostLlmHandler::new(move |req: swage_core::CompletionRequest| {
-            let provider = provider.clone();
-            async move { complete_for_sandbox(provider.as_ref(), req).await }
-        })
-    };
-
     let degradation_reason;
     if let Some(host_problem) = host_problem {
         if let Err(error) = require_degraded_execution_opt_in(config, host_problem) {
@@ -1379,8 +1375,7 @@ async fn build_turn_sandbox_for_backend_selection(
         }
         degradation_reason = format!("bubblewrap_unavailable: {host_problem}");
     } else {
-        let mut sandbox =
-            swage_sandbox::BubblewrapSandbox::new(sandbox_config.clone(), make_llm_handler());
+        let mut sandbox = swage_sandbox::BubblewrapSandbox::new(sandbox_config.clone());
         if let Some(egress) = egress.clone() {
             sandbox = sandbox.with_egress(egress);
         }
@@ -1410,7 +1405,7 @@ async fn build_turn_sandbox_for_backend_selection(
     // paths the policy masks are readable to this turn, and the record
     // of its degraded isolation says which.
     let degradation_reason = degraded_reason(degradation_reason, &sandbox_config.masked_paths);
-    let mut fallback = swage_sandbox::FallbackSandbox::new(sandbox_config, make_llm_handler());
+    let mut fallback = swage_sandbox::FallbackSandbox::new(sandbox_config);
     if let Some(egress) = egress {
         fallback = fallback.with_egress(egress);
     }
@@ -1495,6 +1490,7 @@ pub(crate) async fn build_gateway_dispatcher(
         session_id,
         turn_id,
         call_hook,
+        conversation_position,
     } = request;
     #[cfg(test)]
     if state.take_dispatcher_build_failure() {
@@ -1525,6 +1521,7 @@ pub(crate) async fn build_gateway_dispatcher(
                     session_id,
                     turn_id,
                 }),
+                conversation_position,
                 &remembered_answers,
                 browser,
             )
@@ -1674,6 +1671,7 @@ impl DelegatedTools {
         &self,
         session: &swage_storage::Session,
         turn_id: Uuid,
+        conversation_position: Option<ConversationPosition>,
         call_hook: Option<Arc<dyn swage_tool::dispatch::ToolCallHook>>,
         admission: Option<Arc<crate::session_authority::Admission>>,
     ) -> Result<ToolDispatcher, swage_core::SandboxError> {
@@ -1696,6 +1694,7 @@ impl DelegatedTools {
                         session_id: session.id,
                         turn_id: Some(turn_id),
                     }),
+                    conversation_position,
                     |name| {
                         tool_permission_offers(&self.environment.permissions, &self.protocol, name)
                     },
@@ -1994,12 +1993,13 @@ pub(crate) async fn record_sandbox_setup_failure(
     Ok(())
 }
 
-/// The dispatcher's call hook over the `tool_call` attachments a turn
-/// resolved, in the revision's order, each rewrite recorded to the audit
-/// trail under `session_id`; none when nothing attached serves.
 /// The dispatcher's call hook for a turn: the plugin hooks attached at
-/// `tool_call`, each rewrite recorded, and the captured revision's steps
-/// around tool dispatch, bound to `turn` when the turn is known.
+/// `tool_call`, in the revision's order, each handed the call with
+/// registered secrets masked and each rewrite or refusal recorded to the
+/// audit trail under `session_id`, and the captured revision's steps around tool
+/// dispatch, bound to `turn` when the turn is known. A call they leave on a
+/// tool other than the one the model chose (`choices`, as the turn's steps
+/// after the model call left it) goes on with registered secrets masked.
 pub(crate) fn call_hook_for(
     state: &AppState,
     hooks: Vec<(
@@ -2009,17 +2009,19 @@ pub(crate) fn call_hook_for(
     session_id: Option<Uuid>,
     graph: &Arc<crate::turn_graph::ActiveGraph>,
     turn: Option<&crate::turn_graph::steps::StepTurn<'_>>,
+    choices: &crate::turn_graph::model_call::ModelChoices,
 ) -> Option<Arc<dyn swage_tool::dispatch::ToolCallHook>> {
     let hooks = (!hooks.is_empty()).then(|| {
         Arc::new(crate::plugin::slot::PluginCallHook::new(
             hooks,
-            Some(crate::plugin::slot::audit_rewrite_recorder(
+            Some(crate::plugin::slot::audit_call_hook_recorder(
                 state.clone(),
                 session_id,
             )),
+            state.storage.registered_secret_values(),
         )) as Arc<dyn swage_tool::dispatch::ToolCallHook>
     });
-    match turn {
+    let inner = match turn {
         Some(turn) => crate::turn_graph::tool_dispatch::ToolDispatchSite::for_turn(
             hooks,
             Arc::clone(graph),
@@ -2030,7 +2032,14 @@ pub(crate) fn call_hook_for(
             ),
         ),
         None => hooks,
-    }
+    }?;
+    Some(Arc::new(
+        crate::turn_graph::tool_dispatch::ModelChoiceGuard::new(
+            inner,
+            choices.clone(),
+            state.storage.registered_secret_values(),
+        ),
+    ))
 }
 
 /// The tools the model will be offered on this turn, by name, read before
@@ -2116,7 +2125,7 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
     // A delegated child resolves its hooks when its own session and turn
     // exist, using the same graph revision as its context program.
     let request = if request.call_hook.is_none() && session_id.is_some() {
-        let graph = state.turn_graph.active();
+        let graph = state.turn_graph.served(topic_id).await;
         let provider =
             crate::startup::conversation_completion_provider(state, request.config).await;
         let hooks = crate::plugin::slot::hooks_for_turn(
@@ -2153,16 +2162,20 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
                     graph_revision: graph.revision,
                     provider: &provider,
                     stop: None,
+                    failures: None,
                 })
             }
             _ => None,
         };
+        // No step after a model call precedes an unattended dispatch here,
+        // so the tool each call raises is the model's own.
         let call_hook = call_hook_for(
             state,
             hooks.attached,
             session_id,
             &graph,
             step_turn.as_ref(),
+            &crate::turn_graph::model_call::ModelChoices::default(),
         );
         GatewayDispatcherRequest {
             call_hook,
@@ -2195,34 +2208,6 @@ pub(crate) async fn build_gateway_dispatcher_for_unattended_execution(
     )
     .await?;
     Ok(build)
-}
-
-/// The host's answer to a completion a sandboxed agent asks for. A request
-/// that offers tools is answered by the tool completion, so the calls the
-/// model makes reach the agent; either answer names the model that served it.
-async fn complete_for_sandbox(
-    provider: &dyn swage_provider::LlmProvider,
-    req: swage_core::CompletionRequest,
-) -> Result<swage_sandbox::completion::HostCompletion, swage_core::SandboxError> {
-    let completion = if req.tool_definitions.is_empty() {
-        provider.complete(req).await.map(Into::into)
-    } else {
-        provider
-            .complete_with_tools(swage_core::ToolCompletionRequest {
-                messages: req.messages,
-                model: req.model,
-                max_tokens: req.max_tokens,
-                temperature: req.temperature,
-                stop_sequences: req.stop_sequences,
-                metadata: req.metadata,
-                tool_definitions: req.tool_definitions,
-            })
-            .await
-            .map(Into::into)
-    };
-    completion.map_err(|error| swage_core::SandboxError::IpcError {
-        message: error.to_string(),
-    })
 }
 
 #[cfg(test)]
@@ -2306,6 +2291,7 @@ mod tests {
                 session_id: Some(session_id),
                 turn_id: Some(Uuid::new_v4()),
                 call_hook: None,
+                conversation_position: None,
             },
         )
         .await
@@ -2358,94 +2344,6 @@ mod tests {
         );
     }
 
-    /// Answers a plain completion with text and a tool completion with a
-    /// call, each naming a different serving model.
-    struct ToolAwareProvider;
-
-    #[async_trait::async_trait]
-    impl swage_provider::LlmProvider for ToolAwareProvider {
-        fn model_id(&self) -> &str {
-            "configured"
-        }
-
-        async fn complete(
-            &self,
-            _request: swage_core::CompletionRequest,
-        ) -> Result<swage_core::CompletionResponse, swage_core::ProviderError> {
-            Ok(swage_core::CompletionResponse {
-                content: "text".into(),
-                input_tokens: 3,
-                output_tokens: 1,
-                usage_reported: true,
-                finish_reason: swage_core::FinishReason::Stop,
-                provider_stop_reason: None,
-                cost: None,
-                model: Some("plain-served".into()),
-            })
-        }
-
-        async fn complete_with_tools(
-            &self,
-            request: swage_core::ToolCompletionRequest,
-        ) -> Result<swage_core::ToolCompletionResponse, swage_core::ProviderError> {
-            assert_eq!(request.stop_sequences, Some(vec!["END".to_owned()]));
-            Ok(swage_core::ToolCompletionResponse {
-                content: String::new(),
-                input_tokens: 4,
-                output_tokens: 2,
-                usage_reported: true,
-                finish_reason: swage_core::FinishReason::ToolUse,
-                cost: None,
-                tool_calls: vec![swage_core::ToolCall {
-                    call_id: "call-1".into(),
-                    name: "read_file".into(),
-                    arguments: serde_json::json!({}),
-                }],
-                model: Some("tools-served".into()),
-            })
-        }
-
-        fn stream(
-            &self,
-            _request: swage_core::CompletionRequest,
-        ) -> std::pin::Pin<Box<dyn futures::Stream<Item = swage_core::StreamChunk> + Send>>
-        {
-            Box::pin(futures::stream::empty())
-        }
-    }
-
-    #[tokio::test]
-    async fn a_sandboxed_completion_that_offers_tools_gets_the_model_s_calls() {
-        use swage_sandbox::completion::{HostCompletion, response_payload};
-
-        let request = |tool_definitions| swage_core::CompletionRequest {
-            messages: vec![],
-            model: None,
-            effort: None,
-            max_tokens: None,
-            temperature: None,
-            stop_sequences: Some(vec!["END".into()]),
-            metadata: None,
-            tool_definitions,
-        };
-        let with_tools = complete_for_sandbox(
-            &ToolAwareProvider,
-            request(vec![serde_json::json!({"name": "read_file"})]),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(with_tools, HostCompletion::Tools(_)));
-        let reply = response_payload("r-1".into(), with_tools);
-        assert_eq!(reply.tool_calls.len(), 1);
-        assert_eq!(reply.model.as_deref(), Some("tools-served"));
-
-        let plain = complete_for_sandbox(&ToolAwareProvider, request(vec![]))
-            .await
-            .unwrap();
-        let reply = response_payload("r-2".into(), plain);
-        assert!(reply.tool_calls.is_empty());
-        assert_eq!(reply.model.as_deref(), Some("plain-served"));
-    }
     use crate::test_support::{MockStorage, make_state_with_session};
 
     #[test]
@@ -2502,6 +2400,7 @@ mod tests {
                 session_id: Some(session_id),
                 turn_id: Some(turn_id),
                 call_hook: None,
+                conversation_position: None,
             },
             "delegated turn",
             BuildAuditOwner::turn(Some(session_id), turn_id),
@@ -2588,6 +2487,7 @@ mod tests {
                 session_id: Some(session_id),
                 turn_id: Some(Uuid::new_v4()),
                 call_hook: None,
+                conversation_position: None,
             },
         )
         .await
@@ -2789,6 +2689,7 @@ mod tests {
                     session_id: Some(session_id),
                     turn_id: Some(turn_id),
                     call_hook: None,
+                    conversation_position: None,
                 },
             )
             .await
@@ -3041,7 +2942,6 @@ mod tests {
         )
         .unwrap();
         let build = build_turn_sandbox_for_backend_selection(
-            &state,
             &config,
             policy,
             test_egress(),
@@ -3104,6 +3004,7 @@ mod tests {
                 session_id: None,
                 turn_id: Some(sender_turn),
                 call_hook: None,
+                conversation_position: None,
             },
             "delegated turn",
             BuildAuditOwner::turn(Some(session_id), sender_turn),
@@ -3155,6 +3056,7 @@ mod tests {
                 session_id: Some(session_id),
                 turn_id: Some(Uuid::new_v4()),
                 call_hook: None,
+                conversation_position: None,
             },
             "delegated turn",
             BuildAuditOwner::turn(Some(session_id), Uuid::new_v4()),

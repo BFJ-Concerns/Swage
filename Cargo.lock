@@ -3520,11 +3520,13 @@ dependencies = [
  "clap",
  "clap_complete",
  "cron",
+ "encoding_rs",
  "futures",
  "glob",
  "html2text",
  "jsonschema",
  "libc",
+ "mime",
  "mime_guess",
  "percent-encoding",
  "rand 0.10.2",
@@ -3720,8 +3722,10 @@ name = "swage-tool"
 version = "0.0.1"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "glob",
  "jsonschema",
+ "libc",
  "serde",
  "serde_json",
  "swage-core",
@@ -4921,7 +4925,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "swage-config",
- "swage-workflow",
 ]
 
 [[package]]

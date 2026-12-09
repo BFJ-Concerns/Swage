@@ -16,6 +16,7 @@
 //! control did is reconstructable from the local record.
 
 mod action;
+mod fresh_reply;
 pub(crate) use action::{ActionPythonHost, ReplyAction};
 
 use std::sync::Arc;
@@ -26,9 +27,10 @@ use swage_core::Role;
 use swage_plugin::{HostCallFailure, InvocationContext, PluginError, PluginHost};
 use swage_protocol::client::plugin::{
     InvokeOfferedReplyControlRequest, InvokeReplyControlRequest, OfferedReplyControl,
-    ReplyControlOffers, ReplyControlResult,
+    ReplyControlOffers, ReplyControlOutcome,
 };
 use swage_protocol::device::{SerializableToolContext, ToolOutputLocation};
+use swage_protocol::plugin::ReplyControlRequest;
 use swage_protocol::plugin::isolate::ReplyControlInput;
 use swage_storage::model::NewAuditEvent;
 use swage_storage::store::ThreadStore;
@@ -67,7 +69,10 @@ impl From<PluginServiceError> for ReplyControlError {
             PluginServiceError::Refused(message) => Self::Refused(message),
             PluginServiceError::Stale(message) => Self::Stale(message),
             PluginServiceError::Storage(error) => Self::Internal(error.to_string()),
-            PluginServiceError::Unrecorded(message) => Self::Internal(message),
+            PluginServiceError::TopicNotFound(topic) => Self::NotFound("topic", topic.to_string()),
+            PluginServiceError::Unrecorded(message) | PluginServiceError::Incomplete(message) => {
+                Self::Internal(message)
+            }
         }
     }
 }
@@ -182,7 +187,7 @@ pub async fn list_offered(
 pub async fn invoke(
     state: &AppState,
     call: ReplyControlCall<'_>,
-) -> Result<ReplyControlResult, ReplyControlError> {
+) -> Result<ReplyControlOutcome, ReplyControlError> {
     invoke_control(
         state,
         call.session_id,
@@ -203,7 +208,7 @@ pub async fn invoke_offered(
     message_id: Uuid,
     function: &str,
     request: InvokeOfferedReplyControlRequest,
-) -> Result<ReplyControlResult, ReplyControlError> {
+) -> Result<ReplyControlOutcome, ReplyControlError> {
     invoke_control(
         state,
         session_id,
@@ -223,7 +228,7 @@ async fn invoke_control(
     message_id: Uuid,
     admission: ControlAdmission<'_>,
     text: Option<String>,
-) -> Result<ReplyControlResult, ReplyControlError> {
+) -> Result<ReplyControlOutcome, ReplyControlError> {
     let internal = |error: swage_core::StorageError| ReplyControlError::Internal(error.to_string());
     let authority_stop = tokio_util::sync::CancellationToken::new();
     let authority = state
@@ -304,6 +309,20 @@ async fn invoke_control(
         )));
     }
 
+    let conversation_position = if matches!(
+        session.origin,
+        swage_storage::SessionOrigin::MemoryCuration { .. }
+    ) {
+        None
+    } else {
+        Some(
+            state
+                .storage
+                .conversation_position(message.thread_id, message.turn_id, Some(message.position))
+                .await
+                .map_err(internal)?,
+        )
+    };
     let action = Arc::new(ReplyAction::new(
         state
             .plugin_invocations
@@ -320,6 +339,8 @@ async fn invoke_control(
         agent_id: session.agent_id.clone(),
         call_id: Some(invocation_id.to_string()),
         working_directory: scope.agent_config.working_directory.display().to_string(),
+        conversation_position,
+        reply_request: None,
     };
     let host = Arc::new(ReplyControlHost {
         calls_tools: target.calls_tools,
@@ -328,12 +349,12 @@ async fn invoke_control(
             name: target.declaration.name.clone(),
             turn_id: None,
             parent_call_id: None,
-            default_model: None,
         },
         state: state.clone(),
         session: session.clone(),
         scope,
         action: Arc::clone(&action),
+        conversation_position,
         session_tools: tokio::sync::Mutex::new(None),
     });
     let input = ReplyControlInput {
@@ -344,6 +365,7 @@ async fn invoke_control(
     let control = target.declaration.name.clone();
     let state = state.clone();
     let session_id = session.id;
+    let reply = message;
     // The action runs to its end and its account is written on a task of
     // its own: a person who leaves the page while the action waits on their
     // answer, or a dropped request, leaves the action and its record whole.
@@ -370,6 +392,7 @@ async fn invoke_control(
                     "message_id": action.reference.message_id,
                     "thread_id": action.thread_id,
                     "reply_turn_id": action.reply_turn_id,
+                    "conversation_position": conversation_position,
                     "text": text,
                 }),
             })
@@ -410,11 +433,51 @@ async fn invoke_control(
             .await;
         }
         let tool_calls = action.take_calls();
+        // A fresh reply starts only after a handler that finished whole.
+        let fresh_reply = match (&interruption, &outcome) {
+            (None, Ok(result)) => match &result.fresh_reply {
+                Some(asked) => {
+                    let request = ReplyControlRequest {
+                        plugin: plugin.clone(),
+                        control: control.clone(),
+                        reply: reply.id,
+                        text: text.clone(),
+                        data: asked.data.clone(),
+                    };
+                    Some(fresh_reply::start(&state, &session, &reply, request, asked).await)
+                }
+                None => None,
+            },
+            _ => None,
+        };
         let (outcome_name, detail) = match (&interruption, &outcome) {
             (Some(reason), _) => ("interrupted", serde_json::json!({ "error": reason })),
             (None, Ok(result)) => (
-                "succeeded",
-                serde_json::json!({ "message": result.message }),
+                // The person is shown a failure when the reply the handler
+                // asked for could not start, and the record says the same.
+                if matches!(fresh_reply, Some(Err(_))) {
+                    "fresh_reply_not_started"
+                } else {
+                    "succeeded"
+                },
+                serde_json::json!({
+                    "message": result.message,
+                    "fresh_reply": result.fresh_reply.as_ref().map(|asked| {
+                        match &fresh_reply {
+                            Some(Ok(started)) => serde_json::json!({
+                                "data": asked.data,
+                                "thread_id": started.branch.child_thread_id,
+                                "turn_id": started.turn_id,
+                            }),
+                            _ => serde_json::json!({
+                                "data": asked.data,
+                                "not_started": fresh_reply
+                                    .as_ref()
+                                    .and_then(|started| started.as_ref().err()),
+                            }),
+                        }
+                    }),
+                }),
             ),
             (None, Err(error)) => ("failed", serde_json::json!({ "error": error.to_string() })),
         };
@@ -432,6 +495,12 @@ async fn invoke_control(
         if let (Value::Object(metadata), Value::Object(detail)) = (&mut metadata, detail) {
             metadata.extend(detail);
         }
+        if let (None, Ok(result)) = (&interruption, &outcome)
+            && let Some(asked) = &result.fresh_reply
+            && !asked.on_step_failure.is_empty()
+        {
+            metadata["fresh_reply"]["on_step_failure"] = serde_json::json!(asked.on_step_failure);
+        }
         let recorded = state
             .storage
             .create_audit_event(NewAuditEvent {
@@ -441,24 +510,40 @@ async fn invoke_control(
                 entity_id: plugin.clone(),
                 event_kind: "plugin_reply_control_invoked".to_owned(),
                 summary: format!(
-                    "Reply control {} of plugin {} {outcome_name} on a reply",
-                    control, plugin
+                    "Reply control {} of plugin {} {} on a reply",
+                    control,
+                    plugin,
+                    outcome_account(outcome_name)
                 ),
                 metadata,
             })
             .await;
         if let Err(error) = recorded {
             return Err(ReplyControlError::Internal(format!(
-                "reply control '{}' {outcome_name} but recording it failed ({error}); \
+                "reply control '{}' {} but recording it failed ({error}); \
                  what it did stands without a record",
-                control
+                control,
+                outcome_account(outcome_name)
             )));
         }
         if let Some(reason) = interruption {
             return Err(ReplyControlError::Failed(reason.to_owned()));
         }
         match outcome {
-            Ok(result) => Ok(result),
+            Ok(result) => match fresh_reply {
+                None => Ok(ReplyControlOutcome {
+                    message: result.message,
+                    started_reply: None,
+                }),
+                Some(Ok(started)) => Ok(ReplyControlOutcome {
+                    message: result.message,
+                    started_reply: Some(started),
+                }),
+                Some(Err(reason)) => Err(ReplyControlError::Failed(format!(
+                    "{}\n\nThe fresh reply it asked for was not started: {reason}.",
+                    result.message
+                ))),
+            },
             Err(PluginError::Terminated(termination)) => Err(ReplyControlError::Failed(format!(
                 "{termination}; the plugin starts afresh on its next call"
             ))),
@@ -467,6 +552,15 @@ async fn invoke_control(
     })
     .await
     .map_err(|error| ReplyControlError::Internal(format!("the reply control stopped: {error}")))?
+}
+
+/// A control's recorded outcome as the audit summary and a failed record's
+/// error tell it.
+fn outcome_account(outcome_name: &str) -> &str {
+    match outcome_name {
+        "fresh_reply_not_started" => "finished without starting the fresh reply it asked for",
+        other => other,
+    }
 }
 
 /// Where the reply's session works: its topic, the configuration a turn of
@@ -492,9 +586,10 @@ async fn session_config(
     // layers, the session agent's stored definition, and every bound a
     // dispatching context placed on it, so a control's calls are held to
     // the grants and denials the session's own calls meet.
-    let (config, _) = crate::turn::resolve_turn_admission_config(state, &topic.location(), session)
-        .await
-        .map_err(|error| ReplyControlError::Internal(error.to_string()))?;
+    let (config, _) =
+        crate::turn::resolve_turn_admission_config(state, &topic.location(), session, None)
+            .await
+            .map_err(|error| ReplyControlError::Internal(error.to_string()))?;
     let config =
         crate::turn::effective_session_config(config, session.selected_model_id.as_deref());
     Ok((topic, config))
@@ -574,6 +669,10 @@ struct ReplyControlHost {
     session: swage_storage::model::Session,
     scope: SessionScope,
     action: Arc<ReplyAction>,
+    /// The target reply's position, which a plugin tool reached through a
+    /// tool the control calls (a `python_execute` program's nested call)
+    /// sees as well.
+    conversation_position: Option<swage_protocol::plugin::ConversationPosition>,
     session_tools: tokio::sync::Mutex<Option<SessionTools>>,
 }
 
@@ -610,6 +709,7 @@ impl ReplyControlHost {
                 // turn. Call ownership travels on the gateway tool context.
                 turn_id: None,
                 call_hook: None,
+                conversation_position: self.conversation_position,
             },
         )
         .await
@@ -671,9 +771,10 @@ impl ReplyControlHost {
     async fn dispatch_tool(
         &self,
         call_id: String,
+        admission: swage_tool::admission::Admission,
         name: &str,
         arguments: &Value,
-    ) -> Result<swage_tool::output::ToolOutput, HostCallFailure> {
+    ) -> Result<swage_tool::output::ToolOutput, action::DispatchFailure> {
         let refuse = |name: &str, message: String| HostCallFailure {
             name: name.to_owned(),
             message,
@@ -684,13 +785,14 @@ impl ReplyControlHost {
                 format!(
                     "'{name}' is a plugin's tool; a plugin's tools are the model's to call, not another plugin's"
                 ),
-            ));
+            ).into());
         }
         if !self.calls_tools {
             return Err(refuse(
                 "HostCapabilityError",
                 "this plugin was not granted 'tools'".to_owned(),
-            ));
+            )
+            .into());
         }
         let mut tools = self.session_tools.lock().await;
         if tools.is_none() {
@@ -706,7 +808,11 @@ impl ReplyControlHost {
             .dispatch_asking(
                 &self.state,
                 &tools.build.dispatcher,
-                tools.context.clone().with_call_id(call_id),
+                tools
+                    .context
+                    .clone()
+                    .with_call_id(call_id)
+                    .with_call_admission(admission),
                 name,
                 arguments.clone(),
                 None,
@@ -719,21 +825,38 @@ impl ReplyControlHost {
 impl PluginHost for ReplyControlHost {
     async fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, HostCallFailure> {
         self.action
-            .call(&self.state.storage, None, name, &arguments, |id| {
-                self.dispatch_tool(id, name, &arguments)
-            })
+            .call(
+                &self.state.storage,
+                None,
+                name,
+                &arguments,
+                |id, admission| self.dispatch_tool(id, admission, name, &arguments),
+            )
             .await
     }
 
     async fn complete(&self, request: Value) -> Result<Value, HostCallFailure> {
-        super::completion::complete_for_conversation(
+        super::completion::complete(
             &self.state,
-            &self.scope.config,
+            Arc::new(self.scope.config.clone()),
             &self.action.lifetime,
             &self.completion_caller,
+            None,
             request,
         )
         .await
+    }
+
+    async fn model(
+        &self,
+    ) -> Result<swage_protocol::plugin::isolate::SessionModel, HostCallFailure> {
+        self.scope
+            .config
+            .session_model()
+            .ok_or_else(|| HostCallFailure {
+                name: "HostUnavailableError".into(),
+                message: "the conversation's model is not a configured catalogue model".into(),
+            })
     }
 
     async fn read_secret(&self, name: &str) -> Result<String, HostCallFailure> {
@@ -752,6 +875,8 @@ impl PluginHost for ReplyControlHost {
 #[cfg(test)]
 mod completion_tests;
 #[cfg(test)]
+mod fresh_reply_tests;
+#[cfg(test)]
 mod secret_tests;
 #[cfg(test)]
 mod settings_tests;
@@ -763,7 +888,9 @@ mod tests {
     use crate::config_change::ConfigChangeCaller;
     use crate::tool::ToolDispatcher;
     use swage_protocol::client::conversation::MessageOrigin;
-    use swage_protocol::client::plugin::{PluginSettingValue, PluginSettingsSectionValues};
+    use swage_protocol::client::plugin::{
+        PluginSettingValue, PluginSettingsEdit::Set, SavePluginSettingsSection,
+    };
     use swage_protocol::client::question::QuestionSubject;
     use swage_storage::SqliteStorage;
     use swage_storage::model::{NewMessage, NewThread};
@@ -1218,12 +1345,13 @@ mod tests {
             .save_settings_section(
                 "reply-notes",
                 "notes",
-                PluginSettingsSectionValues {
+                None,
+                SavePluginSettingsSection {
                     revision: 1,
-                    values: BTreeMap::from([(
+                    values: Set(BTreeMap::from([(
                         "destination".to_owned(),
                         PluginSettingValue::Text(destination.to_owned()),
-                    )]),
+                    )])),
                 },
                 ConfigChangeCaller::OPERATOR_HTTP,
             )
@@ -1284,12 +1412,13 @@ mod tests {
             .save_settings_section(
                 "reply-notes",
                 "notes",
-                PluginSettingsSectionValues {
+                None,
+                SavePluginSettingsSection {
                     revision: 1,
-                    values: BTreeMap::from([(
+                    values: Set(BTreeMap::from([(
                         "destination".to_owned(),
                         PluginSettingValue::Text("kept.md".to_owned()),
-                    )]),
+                    )])),
                 },
                 ConfigChangeCaller::OPERATOR_HTTP,
             )
@@ -1492,7 +1621,7 @@ mod tests {
     async fn a_control_that_does_not_fit_is_refused_before_it_runs() {
         let fixture = fixture().await;
         let refused =
-            |result: Result<ReplyControlResult, ReplyControlError>| result.expect_err("refused");
+            |result: Result<ReplyControlOutcome, ReplyControlError>| result.expect_err("refused");
         assert!(matches!(
             refused(
                 invoke(

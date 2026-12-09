@@ -351,6 +351,10 @@ mod tests {
             self.inner.force_turn_failure(id).await
         }
 
+        async fn append_step_failure_notice(&self, _: Uuid, _: &str) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+
         async fn update_turn_state(&self, id: Uuid, state: TurnState) -> Result<(), StorageError> {
             match self.injected_failure {
                 InjectedFailure::UpdateTurnState => Err(self.injected_error()),

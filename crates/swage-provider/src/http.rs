@@ -3,7 +3,7 @@ use futures::{Stream, StreamExt};
 use reqwest::header::HeaderMap;
 use serde::{Serialize, de::DeserializeOwned};
 use std::time::Duration;
-use swage_core::{ProviderAttemptDestination, ProviderError};
+use swage_core::{ProviderAttemptDestination, ProviderError, StreamChunk};
 
 use crate::provider::spawn_stream_forwarder;
 
@@ -15,6 +15,65 @@ pub(crate) fn provider_client_builder(stream: bool) -> reqwest::ClientBuilder {
     } else {
         builder
     }
+}
+
+/// Make the client `builder` describes for `provider_id`'s requests to
+/// `address`, or the error a turn reports when this machine cannot make it —
+/// no certificate store to verify an HTTPS provider with, for instance.
+pub(crate) fn build_provider_client(
+    provider_id: &str,
+    address: &str,
+    builder: impl Fn() -> reqwest::ClientBuilder,
+) -> Result<reqwest::Client, ProviderError> {
+    build_client_for(address, builder).map_err(|message| ProviderError::ClientUnavailable {
+        provider: provider_id.to_owned(),
+        message,
+    })
+}
+
+/// Make the client `builder` describes for requests to `address`, or say in
+/// words why this machine cannot.
+///
+/// A client is verified against the system's certificate store. Where this
+/// machine cannot load one, a plain-HTTP address is still served, by a client
+/// that holds no certificates and so fails any HTTPS address a redirect
+/// leads it to; an HTTPS address is refused with the reason the store could
+/// not be loaded.
+pub fn build_client_for(
+    address: &str,
+    builder: impl Fn() -> reqwest::ClientBuilder,
+) -> Result<reqwest::Client, String> {
+    builder().build().or_else(|error| {
+        let plain_http =
+            reqwest::Url::parse(address.trim()).is_ok_and(|url| url.scheme() == "http");
+        if plain_http && let Ok(client) = builder().tls_certs_only([]).build() {
+            return Ok(client);
+        }
+        Err(error_chain(&error))
+    })
+}
+
+pub(crate) fn client_build_failure(error: ProviderError) -> StreamChunk {
+    let message = error.to_string();
+    match error {
+        ProviderError::ClientUnavailable { .. } => {
+            StreamChunk::ProviderClientUnavailable { message }
+        }
+        _ => StreamChunk::Error { message },
+    }
+}
+
+/// `error` with each cause behind it, which is where reqwest keeps the
+/// reason a client could not be made.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
 }
 
 // ---------------------------------------------------------------------------
@@ -63,23 +122,23 @@ pub struct HttpClient {
 }
 
 impl HttpClient {
-    /// Build a client for the provider with its base URL and default headers.
+    /// Build a client for the provider with its base URL and default headers,
+    /// or say why this machine cannot make one.
     pub fn new(
         provider_id: &str,
         base_url: String,
         default_headers: HeaderMap,
         stream: bool,
-    ) -> Self {
-        let client = provider_client_builder(stream)
-            .default_headers(default_headers)
-            .build()
-            .expect("failed to build reqwest client");
+    ) -> Result<Self, ProviderError> {
+        let client = build_provider_client(provider_id, &base_url, || {
+            provider_client_builder(stream).default_headers(default_headers.clone())
+        })?;
 
-        Self {
+        Ok(Self {
             client,
             base_url,
             provider_id: provider_id.to_owned(),
-        }
+        })
     }
 
     /// POST JSON body to `path` and deserialise the response.
@@ -317,6 +376,27 @@ mod tests {
 
     use super::*;
 
+    /// A client this machine cannot make is an error naming the provider and
+    /// the cause, which a turn reports, never a panic.
+    #[test]
+    fn a_client_that_cannot_be_made_is_an_error_naming_the_cause() {
+        let error = build_provider_client("example", "http://127.0.0.1:1", || {
+            reqwest::Client::builder().user_agent("not\na header")
+        })
+        .expect_err("an invalid header cannot make a client");
+        let ProviderError::ClientUnavailable { provider, message } = &error else {
+            panic!("unexpected error {error:?}");
+        };
+        assert_eq!(provider, "example");
+        assert!(!message.is_empty());
+        assert!(
+            error
+                .to_string()
+                .contains("could not make the HTTP client for provider example")
+        );
+        assert!(!error.is_retriable());
+    }
+
     #[test]
     fn a_request_destination_is_the_url_requested_without_its_credentials() {
         let url = |base_url, path| request_destination(base_url, path).map(|d| d.url);
@@ -498,7 +578,8 @@ mod tests {
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
             let _ = hold.recv();
         });
-        let client = HttpClient::new("test", format!("http://{address}"), HeaderMap::new(), true);
+        let client =
+            HttpClient::new("test", format!("http://{address}"), HeaderMap::new(), true).unwrap();
         let body = serde_json::json!({});
         let (_, stream) = client
             .post_stream("/", &body, HeaderMap::new())

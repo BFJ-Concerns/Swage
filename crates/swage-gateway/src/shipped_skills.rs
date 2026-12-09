@@ -245,6 +245,20 @@ mod tests {
     }
 
     #[test]
+    fn every_shipped_workflow_parses() {
+        let mut parsed = 0;
+        for skill in SHIPPED_SKILLS {
+            for file in workflow_files(skill.name) {
+                if let Err(error) = swage_workflow::parse_workflow(file.contents) {
+                    panic!("shipped workflow {} does not parse: {error}", file.path);
+                }
+                parsed += 1;
+            }
+        }
+        assert!(parsed > 0, "the catalogue ships no workflow to parse");
+    }
+
+    #[test]
     fn identifiers_are_stable_and_domain_separated() {
         let topic = Uuid::from_u128(1);
         assert_eq!(id(topic, "assembly"), id(topic, "assembly"));

@@ -56,12 +56,19 @@ impl GatewayClient {
     /// The `address` should include the scheme and host, e.g.
     /// `"http://127.0.0.1:3000"`. Trailing slashes are stripped so that
     /// path-joining in the individual methods is consistent.
+    ///
+    /// # Panics
+    ///
+    /// Where no client can be made for the address: an HTTPS address on a
+    /// machine with no certificate store. [`Self::from_local_address`] says
+    /// why instead.
     pub fn new(address: &str) -> Self {
-        Self {
-            client: reqwest::Client::new(),
-            base_url: address.trim_end_matches('/').to_string(),
-            token: None,
-        }
+        Self::from_local_address(address).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Constructs a client for the HTTP address published by the local gateway.
+    pub fn from_local_address(address: &str) -> Result<Self, ClientError> {
+        Self::with_token(address, None)
     }
 
     /// Construct a client using its remembered token for this gateway origin.
@@ -86,13 +93,22 @@ impl GatewayClient {
         if let Some(value) = &token {
             headers.insert("X-Swage-Token", value.clone());
         }
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .default_headers(headers)
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+        // The address's scheme decides the transport. A plain-HTTP gateway
+        // needs no certificates, so its client never loads the system's
+        // store and works on a machine that has none; with redirects off, no
+        // request from it can reach an HTTPS address. An HTTPS gateway is
+        // verified against the system's store.
+        if !is_https(address) {
+            builder = builder.tls_certs_only([]);
+        }
+        let client = builder
             .build()
-            .map_err(|source| ClientError::ConnectionFailed {
+            .map_err(|error| ClientError::ClientUnavailable {
                 address: address.to_owned(),
-                source,
+                reason: error_chain(&error),
             })?;
         Ok(Self {
             client,
@@ -186,7 +202,7 @@ impl GatewayClient {
             });
         }
 
-        Ok(Self::new(&meta.address))
+        Self::from_local_address(&meta.address)
     }
 
     /// Returns the base URL this client is configured against.
@@ -1122,6 +1138,28 @@ mod topic_type_tests {
         assert_eq!(json["label"], "Notes");
         assert_eq!(json["permissions"][0], "read");
     }
+}
+
+/// Whether `address` names an HTTPS origin, the one scheme whose client
+/// needs the system's certificate store.
+fn is_https(address: &str) -> bool {
+    address
+        .trim_start()
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+}
+
+/// `error` with each cause behind it, which is where reqwest keeps the
+/// reason a client could not be made.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
 }
 
 #[cfg(test)]

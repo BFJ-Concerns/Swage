@@ -195,7 +195,6 @@ impl TopicService {
                     "name must not be empty".into(),
                 ));
             }
-            validate_topic_slug(&slugify(name))?;
             if self
                 .topic_store
                 .get_by_name(name)

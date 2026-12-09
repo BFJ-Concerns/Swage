@@ -1,14 +1,24 @@
 <script lang="ts">
   import { settingsLabels } from "../../protocol/settings-labels";
   import type { ReasoningReplay } from "../../protocol/ReasoningReplay";
-  import type { DiscoveredModel, ModelSettings } from "../../types";
+  import type { Effort } from "../../protocol/Effort";
+  import type { ProtocolDefault } from "../../protocol/ProtocolDefault";
+  import type { DiscoveredModel, ModelSettings, SettingsResponse } from "../../types";
 
   interface Props {
     providerId: string;
     providerName: string;
     models: [string, ModelSettings][];
+    modelEffortLevels: SettingsResponse["model_effort_levels"];
     defaultModel: string;
     codexUsable: boolean;
+    supportsReasoningReplay: boolean;
+    /** The protocol's answers for a row that sets neither; null until the gateway has answered. */
+    acceptsSuppliedReasoning: ProtocolDefault | null;
+    dropsEarlierReasoning: ProtocolDefault | null;
+    /** Whether the provider's adapter can carry images at all; a row is offered the choice only where it can. */
+    carriesImages: boolean;
+    readsImages: ProtocolDefault | null;
     selected: boolean;
     query: string;
     discoveredModels: DiscoveredModel[];
@@ -24,14 +34,44 @@
     ondiscoveradd: (model: DiscoveredModel) => void;
   }
 
-  let { providerId, providerName, models, defaultModel, codexUsable, selected, query, discoveredModels, addedModelIds, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh, ondiscoveradd }: Props = $props();
+  let { providerId, providerName, models, modelEffortLevels, defaultModel, codexUsable, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, carriesImages, readsImages, selected, query, discoveredModels, addedModelIds, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh, ondiscoveradd }: Props = $props();
 
+  const effortLabel = settingsLabels["models.*.default_effort"];
+  const effortLabels: Record<Effort, string> = {
+    off: "Off", minimal: "Minimal", low: "Low", medium: "Medium",
+    high: "High", xhigh: "Extra high", max: "Maximum",
+  };
   const reasoningReplayLabel = settingsLabels["models.*.capabilities.reasoning_replay"];
 
   /** Set how far a model's earlier reasoning is sent back; "" leaves its provider's default. */
   function setReasoningReplay(model: ModelSettings, value: string): void {
     const replay = value === "" ? undefined : (value as ReasoningReplay);
     model.capabilities = { ...model.capabilities, reasoning_replay: replay };
+  }
+
+  const suppliedReasoningLabel = settingsLabels["models.*.capabilities.accepts_supplied_reasoning"];
+  const earlierReasoningLabel = settingsLabels["models.*.capabilities.drops_earlier_reasoning"];
+  const readsImagesLabel = settingsLabels["models.*.capabilities.reads_images"];
+  type ModelAnswer = "accepts_supplied_reasoning" | "drops_earlier_reasoning" | "reads_images";
+  const answerWords: Record<ModelAnswer, { yes: string; no: string }> = {
+    accepts_supplied_reasoning: { yes: "Accepted", no: "Not accepted" },
+    drops_earlier_reasoning: { yes: "Dropped", no: "Kept" },
+    reads_images: { yes: "Reads images", no: "Text only" },
+  };
+
+  /** The option that leaves a row to its protocol, naming the answer it then takes. */
+  function protocolDefaultLabel(field: ModelAnswer, answer: ProtocolDefault | null): string {
+    if (!answer) return "Protocol default";
+    return `Protocol default (${answer.answer ? answerWords[field].yes : answerWords[field].no})`;
+  }
+
+  /** Set one of a model's answers; "" leaves its protocol's default. */
+  function setModelAnswer(model: ModelSettings, field: ModelAnswer, value: string): void {
+    model.capabilities = { ...model.capabilities, [field]: value === "" ? undefined : value === "true" };
+  }
+
+  function answerValue(setting: boolean | null | undefined): string {
+    return setting === true ? "true" : setting === false ? "false" : "";
   }
 
   function addManual(): void {
@@ -45,13 +85,34 @@
   <div class="val val-stack">
     {#if !codexUsable}<p class="sign-in-guidance warning">These models cannot be used until the ChatGPT account is signed in.</p>{/if}
     {#each models as [modelKey, model] (modelKey)}
+      {@const efforts = modelEffortLevels[modelKey] ?? []}
       <div class="model-row provider-model-row">
         <div class="model-main"><span class="model-id">{model.model_id}</span><span class="model-sub">{modelKey}</span></div>
         <div class="model-facts">
           <span>{model.context_window ? `${model.context_window.toLocaleString()} ctx` : "context unknown"}</span>
           <span>{model.generation_preset ?? "provider generation defaults"}</span>
-          <label class="model-effort"><span aria-hidden="true">{settingsLabels["models.*.default_effort"]}</span><select aria-label={`${settingsLabels["models.*.default_effort"]} for ${modelKey}`} bind:value={model.default_effort}><option value={undefined}>No effort</option><option value="off">Off</option><option value="minimal">Minimal</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">Extra high</option><option value="max">Maximum</option></select></label>
-          <label class="model-effort" title="Whether the model's earlier reasoning is sent back to it on later requests. The provider default sends it back on every request wherever Swage knows the form the provider takes it in, which excludes Codex and a plugin's adapter."><span aria-hidden="true">{reasoningReplayLabel}</span><select aria-label={`${reasoningReplayLabel} for ${modelKey}`} value={model.capabilities?.reasoning_replay ?? ""} onchange={(event) => setReasoningReplay(model, event.currentTarget.value)}><option value="">Provider default</option><option value="every_request">Sent back</option><option value="tool_rounds">Within a turn only</option><option value="off">Not sent back</option></select></label>
+          {#if efforts.length || model.default_effort}
+            <label class="model-effort">
+              <span aria-hidden="true">{effortLabel}</span>
+              <select aria-label={`${effortLabel} for ${modelKey}`} bind:value={model.default_effort}>
+                <option value={undefined}>No effort</option>
+                {#if model.default_effort && !efforts.includes(model.default_effort)}
+                  <option value={model.default_effort} disabled>{effortLabels[model.default_effort]} (unavailable)</option>
+                {/if}
+                {#each efforts as effort (effort)}
+                  <option value={effort}>{effortLabels[effort]}</option>
+                {/each}
+              </select>
+            </label>
+          {/if}
+          {#if supportsReasoningReplay}
+            <label class="model-effort" title="Whether the model's earlier reasoning is sent back to it on later requests. The provider default sends it back on every request wherever Swage knows the form the provider takes it in, which excludes Codex and a plugin's adapter."><span aria-hidden="true">{reasoningReplayLabel}</span><select aria-label={`${reasoningReplayLabel} for ${modelKey}`} value={model.capabilities?.reasoning_replay ?? ""} onchange={(event) => setReasoningReplay(model, event.currentTarget.value)}><option value="">Provider default</option><option value="every_request">Sent back</option><option value="tool_rounds">Within a turn only</option><option value="off">Not sent back</option></select></label>
+          {/if}
+          <label class="model-effort" title={`Whether the model takes reasoning a plugin's step supplies on a reply, sent in its provider's own form.${acceptsSuppliedReasoning ? ` Protocol default: ${acceptsSuppliedReasoning.grounds}.` : ""}`}><span aria-hidden="true">{suppliedReasoningLabel}</span><select aria-label={`${suppliedReasoningLabel} for ${modelKey}`} value={answerValue(model.capabilities?.accepts_supplied_reasoning)} onchange={(event) => setModelAnswer(model, "accepts_supplied_reasoning", event.currentTarget.value)}><option value="">{protocolDefaultLabel("accepts_supplied_reasoning", acceptsSuppliedReasoning)}</option><option value="true">{answerWords.accepts_supplied_reasoning.yes}</option><option value="false">{answerWords.accepts_supplied_reasoning.no}</option></select></label>
+          <label class="model-effort" title={`Whether the provider drops reasoning from replies before the latest user message, so the model no longer sees it.${dropsEarlierReasoning ? ` Protocol default: ${dropsEarlierReasoning.grounds}.` : ""}`}><span aria-hidden="true">{earlierReasoningLabel}</span><select aria-label={`${earlierReasoningLabel} for ${modelKey}`} value={answerValue(model.capabilities?.drops_earlier_reasoning)} onchange={(event) => setModelAnswer(model, "drops_earlier_reasoning", event.currentTarget.value)}><option value="">{protocolDefaultLabel("drops_earlier_reasoning", dropsEarlierReasoning)}</option><option value="true">{answerWords.drops_earlier_reasoning.yes}</option><option value="false">{answerWords.drops_earlier_reasoning.no}</option></select></label>
+          {#if carriesImages}
+            <label class="model-effort" title={`Whether the model reads images: those a person attaches, and those a tool returns with its result. A model that reads none refuses an attached image before the turn starts, and is given a tool result's images as the text naming where each is saved.${readsImages ? ` Protocol default: ${readsImages.grounds}.` : ""}`}><span aria-hidden="true">{readsImagesLabel}</span><select aria-label={`${readsImagesLabel} for ${modelKey}`} value={answerValue(model.capabilities?.reads_images)} onchange={(event) => setModelAnswer(model, "reads_images", event.currentTarget.value)}><option value="">{protocolDefaultLabel("reads_images", readsImages)}</option><option value="true">{answerWords.reads_images.yes}</option><option value="false">{answerWords.reads_images.no}</option></select></label>
+          {/if}
           {#if defaultModel === modelKey}<span class="fact-strong">Default</span>{/if}
         </div>
         <div class="opt-row row-actions">

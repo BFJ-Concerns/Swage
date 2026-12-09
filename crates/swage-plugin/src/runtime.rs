@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use swage_core::secret_masking::{mask_json_strings, mask_record_text};
 use swage_isolate::{HostCalls, IsolateError, Program, Termination};
 use swage_protocol::client::turn_graph::HookPoint;
+use swage_protocol::plugin::isolate::{PluginTurnReply, PluginTurnRequest, SessionModel};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -32,7 +33,7 @@ pub mod reply_control;
 mod settings;
 
 use settings::InvocationSettings;
-pub use settings::PluginSettings;
+pub use settings::SavedPluginSettings;
 
 /// Where a tool call comes from, as the handler sees it (`sessionId`,
 /// `agentId`, `callId`, `workingDirectory`): the plugin-process contract's
@@ -66,6 +67,23 @@ pub trait PluginHost: Send + Sync {
             message: "this host answers no completions".into(),
         })
     }
+    /// Run one agent turn on the handler's behalf, under the `run_turn`
+    /// grant: in the session the invocation serves, as that session's
+    /// agent, recorded as any turn of the session is. The host owns
+    /// everything the request does not name — the session, the model, the
+    /// tools — and refuses a second turn in one invocation and a turn that
+    /// would call back into the plugin asking for it. A host whose
+    /// invocation has no session for a turn to run in refuses by name.
+    async fn run_turn(
+        &self,
+        request: PluginTurnRequest,
+    ) -> Result<PluginTurnReply, HostCallFailure> {
+        let _ = request;
+        Err(HostCallFailure {
+            name: "HostCapabilityError".into(),
+            message: "this host runs no turns".into(),
+        })
+    }
     /// Context composition operations, under the `context` grant. Hosts
     /// without a turn's assembly inputs refuse the operation.
     async fn context(&self, request: Value) -> Result<Value, HostCallFailure> {
@@ -73,6 +91,15 @@ pub trait PluginHost: Send + Sync {
         Err(HostCallFailure {
             name: "HostCapabilityError".into(),
             message: "this host answers no context operations".into(),
+        })
+    }
+    /// The model the session's turns are served by, and what is known of
+    /// how it takes reasoning, as `swage.model()` answers it. A host that
+    /// serves no session's model refuses by name.
+    async fn model(&self) -> Result<SessionModel, HostCallFailure> {
+        Err(HostCallFailure {
+            name: "HostCapabilityError".into(),
+            message: "this host serves no session's model".into(),
         })
     }
     /// Deliver a held secret as text to the calling isolate. The gateway
@@ -112,6 +139,10 @@ pub enum PluginError {
     Script(String),
     #[error("the plugin engine failed: {0}")]
     Engine(String),
+    /// The handler returned a value that is not the shape its call takes:
+    /// what was wrong with it, for the plugin's author.
+    #[error("{0}")]
+    UnreadableResult(String),
     /// The caller stopped before the isolate took the invocation.
     #[error("the plugin invocation stopped before its handler ran")]
     CancelledBeforeStart,
@@ -194,10 +225,11 @@ pub struct PluginRuntime {
     name: String,
     invocations: mpsc::UnboundedSender<QueuedInvocation>,
     state: Arc<Mutex<PluginRuntimeState>>,
-    /// Cancelled when the last owner drops: an invocation waiting on a host
+    /// Cancelled on removal or when the last owner drops. An invocation waiting on a host
     /// that has not answered ends, the isolate goes with it, and the host
     /// work it was waiting on is abandoned.
     cancellation: CancellationToken,
+    stopped: CancellationToken,
 }
 
 impl Drop for PluginRuntime {
@@ -226,11 +258,14 @@ impl PluginRuntime {
         let thread_state = Arc::clone(&state);
         let cancellation = CancellationToken::new();
         let thread_cancellation = cancellation.clone();
+        let stopped = CancellationToken::new();
+        let on_exit = stopped.clone().drop_guard();
         let name = manifest.name.clone();
         let settings = InvocationSettings::new(manifest.provides.settings_sections.clone());
         std::thread::Builder::new()
             .name(format!("plugin-{name}"))
             .spawn(move || {
+                let _on_exit = on_exit;
                 let runtime = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -254,12 +289,25 @@ impl PluginRuntime {
                                 return;
                             }
                         };
-                    while let Some(queued) = queue.recv().await {
+                    loop {
+                        let queued = tokio::select! {
+                            biased;
+                            () = thread_cancellation.cancelled() => break,
+                            queued = queue.recv() => match queued {
+                                Some(queued) => queued,
+                                None => break,
+                            },
+                        };
                         if queued.ready.send(()).is_err() {
                             continue;
                         }
-                        let Ok(invocation) = queued.invocation.await else {
-                            continue;
+                        let invocation = tokio::select! {
+                            biased;
+                            () = thread_cancellation.cancelled() => break,
+                            invocation = queued.invocation => match invocation {
+                                Ok(invocation) => invocation,
+                                Err(_) => continue,
+                            },
                         };
                         let stop = invocation.stop;
                         if stop.as_ref().is_some_and(CancellationToken::is_cancelled) {
@@ -310,6 +358,13 @@ impl PluginRuntime {
                         }
                         if let Some(live) = program.as_mut() {
                             live.set_entry_cancellation(None);
+                            // A stop that reached the entry as it finished
+                            // terminated the program after its result was
+                            // taken; the next entry gets a fresh isolate
+                            // rather than one that ends as it starts.
+                            if live.termination().is_some() {
+                                program = None;
+                            }
                         }
                         if let Err(error) = &result {
                             if let PluginError::Terminated(termination) = error {
@@ -334,11 +389,18 @@ impl PluginRuntime {
             invocations,
             state,
             cancellation,
+            stopped,
         }))
     }
 
+    /// Retire this isolate, including outstanding calls and references.
+    pub async fn stop(&self) {
+        self.cancellation.cancel();
+        self.stopped.cancelled().await;
+    }
+
     /// Publish the saved values to subsequent invocations of this revision.
-    pub fn set_saved_settings(&self, saved: &PluginSettings) {
+    pub fn set_saved_settings(&self, saved: &SavedPluginSettings) {
         self.settings.replace(saved);
     }
 
@@ -413,6 +475,9 @@ impl PluginRuntime {
         context: Option<&InvocationContext>,
         host: Option<Arc<dyn PluginHost>>,
     ) -> Result<T, PluginError> {
+        if self.cancellation.is_cancelled() {
+            return Err(PluginError::Stopped);
+        }
         let (reply, response) = oneshot::channel();
         let (ready, wait_for_isolate) = oneshot::channel();
         let (handoff, invocation) = oneshot::channel();
@@ -421,12 +486,20 @@ impl PluginRuntime {
             .and_then(|host| host.invocation_stop())
             .map(|stop| stop.child_token());
         let _stop_on_drop = stop.clone().map(CancellationToken::drop_guard);
+        let model = match &host {
+            Some(host) if context.is_some() && self.settings.varies_by_model() => {
+                host.model().await.ok()
+            }
+            _ => None,
+        };
         let request = Invocation {
             kind,
             name: name.to_owned(),
             params_json: serde_json::to_string(input)
                 .map_err(|error| PluginError::Engine(error.to_string()))?,
-            context_json: self.settings.context_json(context),
+            context_json: self
+                .settings
+                .context_json(context, model.as_ref().map(|model| model.model.as_str())),
             serving: host.map(|host| Serving {
                 host,
                 caller: tokio::runtime::Handle::current(),
@@ -448,8 +521,11 @@ impl PluginRuntime {
         ready.map_err(|_| PluginError::Stopped)?;
         handoff.send(request).map_err(|_| PluginError::Stopped)?;
         let result = response.await.map_err(|_| PluginError::Stopped)??;
-        serde_json::from_str(&result)
-            .map_err(|error| PluginError::Engine(format!("invalid result from '{name}': {error}")))
+        serde_json::from_str(&result).map_err(|error| {
+            PluginError::UnreadableResult(format!(
+                "the result of '{name}' is not the shape it returns: {error}"
+            ))
+        })
     }
 }
 
@@ -561,10 +637,11 @@ async fn invoke(
 }
 
 /// The host shim: evaluated after the cage and before the script. It takes
-/// the door the cage left, deletes it, and exposes `swage` — `provide.tool`
-/// to register handlers, `log`, and under the `tools` grant `callTool` —
-/// plus the kernel's own `__swagePlugin` entry points. A host function the
-/// manifest does not grant is absent, not stubbed.
+/// the door the cage left, deletes it, and exposes `swage` — `provide` to
+/// register handlers, `log`, and one host function per grant the manifest
+/// holds (`callTool`, `complete`, `context`, `runTurn`) — plus the kernel's
+/// own `__swagePlugin` entry points. A host function the manifest does not
+/// grant is absent, not stubbed.
 fn host_shim(manifest: &PluginManifest) -> String {
     const SHIM: &str = r#"
 (() => {
@@ -609,6 +686,9 @@ fn host_shim(manifest: &PluginManifest) -> String {
         log(message) {
             unwrap(door.callSync("log", JSON.stringify(String(message))));
         },
+        async model() {
+            return unwrap(await door.call("model", "null"));
+        },
     };
     if (__DECLARES_SECRETS__) {
         swage.readSecret = async (name) =>
@@ -625,6 +705,10 @@ fn host_shim(manifest: &PluginManifest) -> String {
     if (__GRANT_CONTEXT__) {
         swage.context = async (request) =>
             unwrap(await door.call("context", JSON.stringify(request)));
+    }
+    if (__GRANT_RUN_TURN__) {
+        swage.runTurn = async (request) =>
+            unwrap(await door.call("runTurn", JSON.stringify(request === undefined ? {} : request)));
     }
     Object.defineProperty(globalThis, "swage", {
         value: Object.freeze(swage), configurable: false, enumerable: false, writable: false,
@@ -694,6 +778,14 @@ fn host_shim(manifest: &PluginManifest) -> String {
     .replace(
         "__GRANT_MODEL__",
         if manifest.grants(HostGrant::Model) {
+            "true"
+        } else {
+            "false"
+        },
+    )
+    .replace(
+        "__GRANT_RUN_TURN__",
+        if manifest.grants(HostGrant::RunTurn) {
             "true"
         } else {
             "false"
@@ -797,6 +889,20 @@ fn settle_secret_result(
                     ));
                     return;
                 }
+                // A fresh reply's data reaches later invocations of the
+                // plugin that read no secret and may call a model; masking
+                // catches only the secret's literal value, so the request is
+                // refused rather than masked.
+                if kind == InvocationKind::ReplyControl
+                    && document
+                        .get("fresh_reply")
+                        .is_some_and(|fresh_reply| !fresh_reply.is_null())
+                {
+                    *result = Err(PluginError::Script(
+                        "A reply control that reads a secret cannot ask for a fresh reply.".into(),
+                    ));
+                    return;
+                }
                 if mask_json_strings(&mut document, values) {
                     *output = document.to_string();
                 }
@@ -838,8 +944,10 @@ fn ungranted(name: &str) -> String {
 }
 
 /// Answer one host call for a plugin under `grants`: `callTool` runs
-/// `host.call_tool` (only under the `tools` grant), `log` writes to the
-/// host's log, and any other name is refused. The reply is the envelope
+/// `host.call_tool` under the `tools` grant. `complete`, `context` and
+/// `runTurn` reach the host under their grants, `model` reads the session's
+/// model, and `log` writes to the host's log. Other names are refused.
+/// The reply is the envelope
 /// every door speaks — `{"ok": true, "value"}` or
 /// `{"ok": false, "error": {"name", "message"}}` — shared by the isolate's
 /// door and the brokered process's socket.
@@ -877,6 +985,20 @@ pub(crate) async fn answer_host_call(
             };
             match host.context(request).await {
                 Ok(value) => ok(value),
+                Err(refusal) => failure(&refusal.name, refusal.message),
+            }
+        }
+        "model" => match host.model().await {
+            Ok(model) => ok(serde_json::to_value(model).expect("a session model serialises")),
+            Err(refusal) => failure(&refusal.name, refusal.message),
+        },
+        "runTurn" if grants.contains(&HostGrant::RunTurn) => {
+            let request: PluginTurnRequest = match serde_json::from_str(payload) {
+                Ok(request) => request,
+                Err(error) => return failure("TypeError", error.to_string()),
+            };
+            match host.run_turn(request).await {
+                Ok(reply) => ok(serde_json::to_value(reply).expect("a turn reply serialises")),
                 Err(refusal) => failure(&refusal.name, refusal.message),
             }
         }
@@ -930,7 +1052,7 @@ impl HostCalls for PluginHostCalls {
         if !self.delivered().is_empty() {
             return failure(
                 "HostCapabilityError",
-                "This invocation has read a secret and cannot call host tools, models or context operations.",
+                "This invocation has read a secret and cannot call host tools, models, turns or context operations.",
             );
         }
         let grants = self.grants.clone();
@@ -964,8 +1086,10 @@ impl HostCalls for PluginHostCalls {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reply_control::ReplyControlInput;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
+    use swage_protocol::plugin::isolate::PluginTurnToolCall;
 
     fn manifest(grants: &str, limits: &str) -> PluginManifest {
         PluginManifest::parse(&format!(
@@ -992,6 +1116,8 @@ mod tests {
             agent_id: "agent-1".into(),
             call_id: Some("call-1".into()),
             working_directory: "/work".into(),
+            conversation_position: None,
+            reply_request: None,
         }
     }
 
@@ -1085,6 +1211,12 @@ mod tests {
                 models_path: "models".into(),
                 completion_path: "complete".into(),
             });
+        let control = swage_protocol::client::plugin::PluginReplyControl {
+            name: "probe".into(),
+            label: "Probe".into(),
+            text_label: Some("Mode".into()),
+        };
+        manifest.provides.reply_controls.push(control.clone());
         let runtime = PluginRuntime::start(
             manifest,
             r#"
@@ -1112,6 +1244,13 @@ mod tests {
             swage.provide.hook("tool_call", async ({ read, action }) => {
                 if (read) await swage.readSecret("held");
                 return { action, event: { name: "shell", arguments: { command: ":" } } };
+            });
+            swage.provide.replyControl("probe", async ({ text }) => {
+                const [read, fresh] = text.split(",");
+                if (read === "read") await swage.readSecret("held");
+                return fresh === "fresh"
+                    ? { message: "again", fresh_reply: { data: null } }
+                    : { message: "done" };
             });
             swage.provide.provider("probe", {
                 models: () => [],
@@ -1192,6 +1331,27 @@ mod tests {
                     if message.contains("cannot return a tool call or rewrite")));
             } else {
                 assert_eq!(reply.unwrap().output.len(), 1);
+            }
+        }
+
+        for (read, fresh) in [(false, true), (true, false), (true, true)] {
+            let input = ReplyControlInput {
+                message_id: uuid::Uuid::nil(),
+                content: "reply".into(),
+                text: Some(format!(
+                    "{},{}",
+                    if read { "read" } else { "skip" },
+                    if fresh { "fresh" } else { "stay" }
+                )),
+            };
+            let reply = runtime
+                .invoke_reply_control(&control, &input, &ctx, host.clone())
+                .await;
+            if read && fresh {
+                assert!(matches!(reply, Err(PluginError::Script(message))
+                    if message.contains("cannot ask for a fresh reply")));
+            } else {
+                assert_eq!(reply.unwrap().fresh_reply.is_some(), fresh);
             }
         }
     }
@@ -1281,6 +1441,7 @@ mod tests {
             [[provides.settings_sections]]
             name = "greeting"
             label = "Greeting"
+            varies_by = "model"
             [provides.settings_sections.fields.word]
             label = "Word"
             default = "hello"
@@ -1308,13 +1469,16 @@ mod tests {
             read(Arc::clone(&runtime), Arc::clone(&host)).await,
             json!({ "word": "hello", "loud": false })
         );
-        runtime.set_saved_settings(&PluginSettings::from([(
-            "greeting".to_owned(),
-            std::collections::BTreeMap::from([(
-                "word".to_owned(),
-                swage_protocol::client::plugin::PluginSettingValue::Text("hi".to_owned()),
+        runtime.set_saved_settings(&SavedPluginSettings {
+            defaults: std::collections::BTreeMap::from([(
+                "greeting".to_owned(),
+                std::collections::BTreeMap::from([(
+                    "word".to_owned(),
+                    swage_protocol::client::plugin::PluginSettingValue::Text("hi".to_owned()),
+                )]),
             )]),
-        )]));
+            ..Default::default()
+        });
         assert_eq!(
             read(runtime, host).await,
             json!({ "word": "hi", "loud": false })
@@ -1338,6 +1502,7 @@ mod tests {
             [[provides.settings_sections]]
             name = "catalogue"
             label = "Catalogue"
+            varies_by = "model"
             [provides.settings_sections.fields.suffix]
             label = "Suffix"
             default = "-default"
@@ -1357,13 +1522,30 @@ mod tests {
         )
         .await
         .expect("starts");
-        runtime.set_saved_settings(&PluginSettings::from([(
-            "catalogue".to_owned(),
-            std::collections::BTreeMap::from([(
-                "suffix".to_owned(),
-                swage_protocol::client::plugin::PluginSettingValue::Text("-saved".to_owned()),
+        runtime.set_saved_settings(&SavedPluginSettings {
+            defaults: std::collections::BTreeMap::from([(
+                "catalogue".to_owned(),
+                std::collections::BTreeMap::from([(
+                    "suffix".to_owned(),
+                    swage_protocol::client::plugin::PluginSettingValue::Text("-saved".to_owned()),
+                )]),
             )]),
-        )]));
+            overrides: std::collections::BTreeMap::from([(
+                swage_protocol::client::plugin::PluginSettingsDimension::Model,
+                std::collections::BTreeMap::from([(
+                    "m1".into(),
+                    std::collections::BTreeMap::from([(
+                        "catalogue".into(),
+                        std::collections::BTreeMap::from([(
+                            "suffix".into(),
+                            swage_protocol::client::plugin::PluginSettingValue::Text(
+                                "-override".into(),
+                            ),
+                        )]),
+                    )]),
+                )]),
+            )]),
+        });
         let models = runtime
             .provider_models("probe", &json!({ "ids": ["m1"] }), None)
             .await
@@ -1397,6 +1579,7 @@ mod tests {
                     call_id: "call-1".into(),
                     content: "readable".into(),
                     is_error: false,
+                    images: Vec::new(),
                 }],
             ),
         ];
@@ -1726,6 +1909,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stopping_a_runtime_ends_an_in_flight_call_and_refuses_later_calls() {
+        #[derive(Default)]
+        struct WaitingHost(tokio::sync::Notify);
+
+        #[async_trait]
+        impl PluginHost for WaitingHost {
+            async fn call_tool(&self, _: &str, _: Value) -> Result<Value, HostCallFailure> {
+                self.0.notify_one();
+                std::future::pending().await
+            }
+
+            fn log(&self, _: &str) {}
+        }
+
+        let (runtime, _) = probe(
+            "\"tools\"",
+            r#"swage.provide.tool("probe", () => swage.callTool("hold", {}));"#,
+        )
+        .await;
+        let host = Arc::new(WaitingHost::default());
+        let call = tokio::spawn({
+            let runtime = runtime.clone();
+            let host = host.clone();
+            async move {
+                runtime
+                    .invoke_tool("probe", &json!({}), &context(), host)
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), host.0.notified())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), runtime.stop())
+            .await
+            .unwrap();
+        assert!(matches!(
+            call.await.unwrap(),
+            Err(PluginError::Terminated(Termination::Cancelled))
+        ));
+        assert!(matches!(
+            runtime
+                .invoke_tool("probe", &json!({}), &context(), host)
+                .await,
+            Err(PluginError::Stopped)
+        ));
+    }
+
+    #[tokio::test]
     async fn a_failed_handler_cannot_resume_its_completion_chain_with_the_next_host() {
         #[derive(Default)]
         struct CompletionHost {
@@ -1939,6 +2170,80 @@ mod tests {
         .expect("manifest")
     }
 
+    /// Every plugin may read the session's model, ungranted: the host
+    /// answers it, and a host that serves no session's model refuses by
+    /// name, which the script can catch.
+    #[tokio::test]
+    async fn a_step_reads_the_session_model_from_its_host() {
+        use swage_protocol::plugin::isolate::{ModelAnswer, SessionModel};
+
+        struct ServingHost(SessionModel);
+
+        #[async_trait]
+        impl PluginHost for ServingHost {
+            async fn call_tool(&self, _: &str, _: Value) -> Result<Value, HostCallFailure> {
+                unreachable!("the step calls no tool")
+            }
+
+            async fn model(&self) -> Result<SessionModel, HostCallFailure> {
+                Ok(self.0.clone())
+            }
+
+            fn log(&self, _: &str) {}
+        }
+
+        let runtime = PluginRuntime::start(
+            manifest_providing("", "[[provides.slots]]\nname = \"model_call\""),
+            r#"swage.provide.slot("model_call", async (request) => {
+                try {
+                    const model = await swage.model();
+                    return { model: model.model, accepts: model.accepts_supplied_reasoning.answer };
+                } catch (error) {
+                    return { refused: error.name };
+                }
+            });"#
+                .to_owned(),
+        )
+        .await
+        .expect("starts");
+        let model = SessionModel {
+            model: "house".into(),
+            accepts_supplied_reasoning: ModelAnswer {
+                answer: true,
+                why: "This model's settings say so.".into(),
+            },
+            drops_earlier_reasoning: ModelAnswer {
+                answer: false,
+                why: "This model's settings say so.".into(),
+            },
+            reads_images: ModelAnswer {
+                answer: true,
+                why: "The default for its provider's protocol.".into(),
+            },
+        };
+        let read = runtime
+            .invoke_slot(
+                "model_call",
+                &json!({}),
+                &context(),
+                Arc::new(ServingHost(model)),
+            )
+            .await
+            .expect("serves");
+        assert_eq!(read, json!({ "model": "house", "accepts": true }));
+
+        let refused = runtime
+            .invoke_slot(
+                "model_call",
+                &json!({}),
+                &context(),
+                Arc::new(RecordingHost::default()),
+            )
+            .await
+            .expect("serves");
+        assert_eq!(refused, json!({ "refused": "HostCapabilityError" }));
+    }
+
     #[tokio::test]
     async fn a_slot_handler_runs_in_the_step_s_place_and_may_ask_the_model() {
         let runtime = PluginRuntime::start(
@@ -1970,6 +2275,145 @@ mod tests {
             .await
             .expect_err("a slot is not a tool");
         assert!(no_tool.to_string().contains("no tool named"), "{no_tool}");
+    }
+
+    /// A host that runs turns: it keeps each request and answers with a
+    /// turn that read one page and wrote one.
+    #[derive(Default)]
+    struct TurnHost(Mutex<Vec<PluginTurnRequest>>);
+
+    #[async_trait]
+    impl PluginHost for TurnHost {
+        async fn call_tool(&self, name: &str, _: Value) -> Result<Value, HostCallFailure> {
+            unreachable!("the handler calls no tool, and asked for '{name}'")
+        }
+
+        async fn run_turn(
+            &self,
+            request: PluginTurnRequest,
+        ) -> Result<PluginTurnReply, HostCallFailure> {
+            self.0.lock().unwrap().push(request);
+            let call = |name: &str, arguments: Value| PluginTurnToolCall {
+                name: name.to_owned(),
+                arguments,
+                succeeded: true,
+            };
+            Ok(PluginTurnReply {
+                session_id: uuid::Uuid::from_u128(1),
+                turn_id: uuid::Uuid::from_u128(2),
+                reply: "Recorded the operator's editor.".into(),
+                tool_calls: vec![
+                    call("memory_read", json!({ "reference": "general/profile" })),
+                    call(
+                        "memory_write",
+                        json!({ "reference": "general/profile", "summary": "s", "body": "b" }),
+                    ),
+                ],
+            })
+        }
+
+        fn log(&self, _: &str) {}
+    }
+
+    #[tokio::test]
+    async fn a_slot_handler_runs_one_turn_through_the_host_under_the_run_turn_grant() {
+        const SCRIPT: &str = r#"swage.provide.slot("curator", async (input) => {
+            if (typeof swage.runTurn !== "function") return { granted: false };
+            if (input.malformed) return await swage.runTurn({ brief: input.brief });
+            const request = { message: input.brief };
+            if (input.instructions) request.instructions = input.instructions;
+            const turn = await swage.runTurn(request);
+            return { granted: true, reply: turn.reply, wrote: turn.tool_calls
+                .filter((call) => call.name === "memory_write" && call.succeeded)
+                .map((call) => call.arguments.reference) };
+        });"#;
+        let provides = "[[provides.slots]]\nname = \"curator\"";
+        let host = Arc::new(TurnHost::default());
+
+        let ungranted = PluginRuntime::start(manifest_providing("", provides), SCRIPT.to_owned())
+            .await
+            .expect("starts");
+        let absent = ungranted
+            .invoke_slot(
+                "curator",
+                &json!({ "brief": "b" }),
+                &context(),
+                host.clone(),
+            )
+            .await
+            .expect("serves");
+        assert_eq!(absent, json!({ "granted": false }));
+
+        let granted = PluginRuntime::start(
+            manifest_providing(r#""run_turn""#, provides),
+            SCRIPT.to_owned(),
+        )
+        .await
+        .expect("starts");
+        for input in [
+            json!({ "brief": "A stretch of conversation." }),
+            json!({ "brief": "An instruction.", "instructions": "Keep the memory." }),
+        ] {
+            let output = granted
+                .invoke_slot("curator", &input, &context(), host.clone())
+                .await
+                .expect("serves");
+            assert_eq!(
+                output,
+                json!({
+                    "granted": true,
+                    "reply": "Recorded the operator's editor.",
+                    "wrote": ["general/profile"],
+                })
+            );
+        }
+        assert_eq!(
+            *host.0.lock().unwrap(),
+            vec![
+                PluginTurnRequest {
+                    message: "A stretch of conversation.".into(),
+                    instructions: None,
+                },
+                PluginTurnRequest {
+                    message: "An instruction.".into(),
+                    instructions: Some("Keep the memory.".into()),
+                },
+            ]
+        );
+
+        // A request of another shape is the handler's error to catch, and
+        // never reaches the host.
+        let malformed = granted
+            .invoke_slot(
+                "curator",
+                &json!({ "brief": "b", "malformed": true }),
+                &context(),
+                host.clone(),
+            )
+            .await
+            .expect_err("refused at the door");
+        assert!(malformed.to_string().contains("TypeError"), "{malformed}");
+        assert_eq!(host.0.lock().unwrap().len(), 2);
+
+        // The door refuses the name without the grant even if a script
+        // reaches it, and a host that runs no turns says so by name.
+        let request = r#"{"message":"m"}"#;
+        let door: Value =
+            serde_json::from_str(&answer_host_call(&[], host.as_ref(), "runTurn", request).await)
+                .unwrap();
+        assert_eq!(door["error"]["name"], "HostCapabilityError");
+        assert_eq!(host.0.lock().unwrap().len(), 2);
+        let no_turns: Value = serde_json::from_str(
+            &answer_host_call(
+                &[HostGrant::RunTurn],
+                &RecordingHost::default(),
+                "runTurn",
+                request,
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(no_turns["error"]["message"], "this host runs no turns");
     }
 
     #[tokio::test]

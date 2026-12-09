@@ -12,9 +12,7 @@ use swage_storage::store::{ContextSnapshotStore, ThreadStore, ToolCallStore, Tur
 use tokio::sync::{Mutex, mpsc};
 
 use crate::subscription::SubscriptionState;
-use crate::test_support::{
-    MultiRoundMockProvider, PendingFinalRoundProvider, make_state_with_tool_provider_and_storage,
-};
+use crate::test_support::{MultiRoundMockProvider, make_state_with_tool_provider_and_storage};
 use crate::turn::{TurnInput, cancel_turn, process_turn};
 use crate::websocket::ServerEvent;
 
@@ -300,10 +298,36 @@ async fn inspector_snapshot_keeps_attempts_across_provider_failover() {
 
 #[tokio::test]
 async fn inspector_snapshot_settles_an_attempt_when_the_turn_is_cancelled() {
+    use axum::{Router, body::Body, http::HeaderMap, routing::post};
+    use futures::StreamExt;
+
+    // The provider sends text after the unfinished reasoning and tool items,
+    // then leaves the response open. The token lets the test stop after the
+    // gateway has consumed those frames, without waiting on a timer.
+    let app = Router::new().route(
+        "/v1/responses",
+        post(|| async {
+            const SSE: &str = concat!(
+                "data: {\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"delta\":\"thinking\"}\n\n",
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"delta\":\"ab\"}\n\n",
+                "data: {\"type\":\"response.output_text.delta\",\"output_index\":2,\"delta\":\"partial\"}\n\n",
+            );
+            let body = futures::stream::iter([Ok::<_, std::io::Error>(SSE)])
+                .chain(futures::stream::pending());
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", "text/event-stream".parse().unwrap());
+            headers.insert("x-request-id", "req-stopped".parse().unwrap());
+            (headers, Body::from_stream(body))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let adapter = swage_provider::responses::ResponsesProvider::from_config(
+        swage_provider::ProviderConfig::keyless("gpt-4.1-mini", &endpoint),
+    );
     let provider = swage_provider::retry::RetryProvider::new(
-        PendingFinalRoundProvider::new(vec![vec![StreamChunk::Delta {
-            content: "partial".into(),
-        }]]),
+        adapter,
         swage_provider::retry::RetryConfig {
             max_retries: 1,
             initial_backoff: Duration::ZERO,
@@ -328,21 +352,39 @@ async fn inspector_snapshot_settles_an_attempt_when_the_turn_is_cancelled() {
         .await
     });
     let mut turn_id = None;
-    loop {
-        match rx.recv().await.unwrap() {
-            ServerEvent::ContextAssembled { turn_id: id, .. } => turn_id = Some(id),
-            ServerEvent::Token { .. } => break,
-            _ => {}
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await.unwrap() {
+                ServerEvent::ContextAssembled { turn_id: id, .. } => turn_id = Some(id),
+                ServerEvent::Token { content, .. } if content == "partial" => break,
+                _ => {}
+            }
         }
-    }
+    })
+    .await
+    .expect("the partial reply should stream");
     cancel_turn(&state, session_id).await.unwrap();
     running.await.unwrap().unwrap();
+    server.abort();
     let snapshot = storage
         .get_snapshot(turn_id.unwrap())
         .await
         .unwrap()
         .unwrap();
     let report: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+    let responses = report["provider_visible"]["responses"].as_array().unwrap();
+    assert_eq!(responses.len(), 1, "the account is stored once");
+    let witness = &responses[0]["witness"];
+    assert_eq!(responses[0]["round"], 1);
+    assert_eq!(witness["request_id"], "req-stopped");
+    assert_eq!(
+        witness["content_blocks"],
+        serde_json::json!([
+            {"block_type": "function_call", "count": 1, "bytes": 2},
+            {"block_type": "message", "count": 1, "bytes": 7},
+            {"block_type": "reasoning", "count": 1, "bytes": 8},
+        ])
+    );
     let attempts = report["provider_attempts"]
         .as_array()
         .cloned()

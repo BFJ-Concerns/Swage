@@ -30,7 +30,7 @@ use crate::config::AgentConfig;
 use crate::context::{AgentToolContext, TurnExecutionContext};
 use crate::error::AgentError;
 use crate::event::{AgentEvent, ProviderRoundOutcome, SchemaValidationError};
-use crate::extraction::extract_json_values;
+use crate::extraction::{extract_json_values, mask_reply_secrets};
 use crate::message::{OutboundMessage, TurnRequest};
 use crate::model_call::{ModelReply, ReplyCalls};
 
@@ -145,6 +145,41 @@ mod tests {
             formatted,
             "Tool error: `shell` is not permitted for this turn (explicitly denied). Choose an allowed tool or ask for access."
         );
+    }
+
+    #[test]
+    fn a_refused_call_reads_as_not_run_with_the_refuser_s_reason_whole() {
+        let refused = |reason: Option<&str>| ToolError::Refused {
+            name: "shell".to_string(),
+            reason: reason.map(str::to_string),
+        };
+
+        let formatted = format_tool_error_for_model(&refused(Some(
+            "Cannot proceed\n\nAccepted: commands under /srv/app\n",
+        )));
+        assert_eq!(
+            formatted,
+            "Tool error: `shell` did not run. A check configured on this installation refused the call before it started, so none of it took effect. The reason it gave:\nCannot proceed\n\nAccepted: commands under /srv/app"
+        );
+        // The executor's wrapping of whatever a dispatch returns changes
+        // neither the wording nor the record.
+        assert_eq!(
+            format_tool_error_for_model(
+                &refused(Some(
+                    "Cannot proceed\n\nAccepted: commands under /srv/app\n"
+                ))
+                .execution_uncertain()
+            ),
+            formatted
+        );
+        assert!(!formatted.contains("may have run"), "{formatted}");
+
+        for unexplained in [None, Some(" \n")] {
+            assert_eq!(
+                format_tool_error_for_model(&refused(unexplained)),
+                "Tool error: `shell` did not run. A check configured on this installation refused the call before it started, so none of it took effect. It gave no reason."
+            );
+        }
     }
 
     #[test]
@@ -612,6 +647,7 @@ mod approval_tests {
             approval_registrar: Some(registrar),
             request_judge: None,
             model_call_steps: None,
+            required_step_failure: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
@@ -1166,6 +1202,7 @@ mod approval_tests {
                 approval_registrar: None,
                 request_judge: None,
                 model_call_steps: None,
+                required_step_failure: None,
                 delegation_handler: Some(Arc::new(ErroredDelegation(child_error.to_owned()))),
                 context_transfer_config: swage_config::ContextTransferConfig::default(),
                 compaction_summariser: None,
@@ -1390,7 +1427,12 @@ mod compaction_caller_tests {
     use super::*;
     use crate::config::CompactionThreshold;
 
-    struct NoNativeCountingProvider;
+    /// A provider with no native token count, keeping each request it is
+    /// streamed.
+    #[derive(Default)]
+    struct NoNativeCountingProvider {
+        streamed: std::sync::Mutex<Vec<CompletionRequest>>,
+    }
 
     #[async_trait]
     impl LlmProvider for NoNativeCountingProvider {
@@ -1430,8 +1472,9 @@ mod compaction_caller_tests {
 
         fn stream(
             &self,
-            _request: CompletionRequest,
+            request: CompletionRequest,
         ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+            self.streamed.lock().unwrap().push(request);
             Box::pin(stream::iter([
                 StreamChunk::Delta {
                     content: "completed".into(),
@@ -1443,8 +1486,14 @@ mod compaction_caller_tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn provider_without_native_counting_can_still_compact() {
+    /// Whether a turn of an agent configured by `configure`, over
+    /// `messages`, compacts its context before the first request.
+    /// Whether a turn over `messages` compacts, and the requests it
+    /// streamed to its provider.
+    async fn turn_compacts(
+        configure: impl FnOnce(&mut AgentConfig),
+        messages: Vec<ChatMessage>,
+    ) -> (bool, Vec<CompletionRequest>) {
         let storage = Arc::new(SqliteStorage::in_memory().expect("in-memory storage"));
         let topic = storage.general_scope().await.expect("default topic");
         let session = storage
@@ -1464,10 +1513,11 @@ mod compaction_caller_tests {
         .await
         .expect("thread");
         let mut config = AgentConfig::new("agent").with_workspace("/work", vec!["/work".into()]);
-        config.compaction_threshold = CompactionThreshold::TokenCount(25);
+        configure(&mut config);
+        let provider = Arc::new(NoNativeCountingProvider::default());
         let agent = Agent {
             config,
-            provider: Arc::new(NoNativeCountingProvider),
+            provider: provider.clone(),
             storage: Arc::clone(&storage) as Arc<dyn Storage>,
             tool_dispatcher: None,
             hook_registry: None,
@@ -1475,15 +1525,12 @@ mod compaction_caller_tests {
             approval_registrar: None,
             request_judge: None,
             model_call_steps: None,
+            required_step_failure: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
             records_failure_explanation: false,
         };
-        let messages = ["a", "b", "c", "d"]
-            .into_iter()
-            .map(|prefix| ChatMessage::new(Role::User, format!("{prefix}{}", "x".repeat(39))))
-            .collect();
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
 
         let outbound = agent
@@ -1506,13 +1553,79 @@ mod compaction_caller_tests {
                 event_tx,
             )
             .await
-            .expect("estimate-only threshold breach must compact successfully");
+            .expect("the turn completes");
 
         assert_eq!(outbound.response, "completed");
+        let compacted = std::iter::from_fn(|| event_rx.try_recv().ok())
+            .any(|event| matches!(event, AgentEvent::CompactionApplied { .. }));
+        let streamed = std::mem::take(&mut *provider.streamed.lock().unwrap());
+        (compacted, streamed)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provider_without_native_counting_can_still_compact() {
+        let messages = ["a", "b", "c", "d"]
+            .into_iter()
+            .map(|prefix| ChatMessage::new(Role::User, format!("{prefix}{}", "x".repeat(39))))
+            .collect();
+
         assert!(
-            std::iter::from_fn(|| event_rx.try_recv().ok())
-                .any(|event| matches!(event, AgentEvent::CompactionApplied { .. })),
+            turn_compacts(
+                |config| config.compaction_threshold = CompactionThreshold::TokenCount(25),
+                messages,
+            )
+            .await
+            .0,
             "the production caller must take the compaction path"
+        );
+    }
+
+    /// A turn whose model reads no images measures and sends its context
+    /// with a note in place of each attachment, so an attachment it never
+    /// sends does not push it into compaction; a model that reads images
+    /// counts it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_text_only_turn_measures_attachments_as_their_notes() {
+        let messages = || {
+            let mut messages: Vec<ChatMessage> = ["a", "b", "c"]
+                .into_iter()
+                .map(|text| ChatMessage::new(Role::User, text))
+                .collect();
+            messages.insert(
+                0,
+                ChatMessage::new_parts(
+                    Role::User,
+                    vec![
+                        swage_core::ContentPart::Text {
+                            text: "look".into(),
+                        },
+                        swage_core::ContentPart::ImageUrl {
+                            url: "data:image/png;base64,AAAA".into(),
+                        },
+                    ],
+                ),
+            );
+            messages
+        };
+        let threshold = |reads_images| {
+            move |config: &mut AgentConfig| {
+                config.compaction_threshold = CompactionThreshold::TokenCount(200);
+                config.reads_images = reads_images;
+            }
+        };
+
+        assert!(turn_compacts(threshold(true), messages()).await.0);
+        let (compacted, streamed) = turn_compacts(threshold(false), messages()).await;
+        assert!(!compacted);
+        let sent = streamed[0].messages[0].content();
+        assert!(
+            sent.iter().any(|part| matches!(
+                part,
+                swage_core::ContentPart::Text { text } if text == swage_core::model_images::IMAGE_NOT_SENT
+            )) && !sent
+                .iter()
+                .any(|part| matches!(part, swage_core::ContentPart::ImageUrl { .. })),
+            "{sent:?}"
         );
     }
 }
@@ -1690,6 +1803,7 @@ pub struct Agent {
     /// the round's reply. While any is served after the call, a round's
     /// text is held until they have run.
     pub(crate) model_call_steps: Option<Arc<dyn crate::model_call::ModelCallSteps>>,
+    pub(crate) required_step_failure: Option<Arc<std::sync::OnceLock<String>>>,
 
     /// Handler for tool-as-delegation — called when the LLM invokes the
     /// "delegate" tool. When `None`, delegation tool calls return an error.
@@ -1747,7 +1861,7 @@ impl Agent {
 
     async fn run_turn_streaming(
         &self,
-        request: TurnRequest,
+        mut request: TurnRequest,
         event_tx: tokio::sync::mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<OutboundMessage, AgentError> {
         let execution = request.execution;
@@ -1833,11 +1947,25 @@ impl Agent {
             self.config.approval_prompts_enabled,
         );
 
+        // The images the first request will carry are loaded before the
+        // context is measured, so their size counts towards its budget; a
+        // model that reads none is measured with the notes it is sent.
+        if self.config.reads_images {
+            self.carry_recent_result_images(&mut request.assembled_context);
+        } else {
+            request.assembled_context = std::mem::take(&mut request.assembled_context)
+                .into_iter()
+                .map(ChatMessage::without_images)
+                .collect();
+        }
+        let supplied_reasoning =
+            crate::compaction::SuppliedReasoning::for_model(self.config.accepts_supplied_reasoning);
         let threshold_evaluation = crate::compaction::exceeds_threshold_with_model(
             &request.assembled_context,
             &self.config.compaction_threshold,
             self.provider.as_ref(),
             self.config.model_id.as_deref(),
+            supplied_reasoning,
             false,
         )
         .await;
@@ -1850,6 +1978,7 @@ impl Agent {
                 thread_id,
                 compaction_focus.as_deref(),
                 self.config.model_id.as_deref(),
+                supplied_reasoning,
                 threshold_evaluation.native_breach,
                 self.compaction_summariser.as_deref(),
             )
@@ -1918,10 +2047,10 @@ impl Agent {
         let secrets = self.storage.registered_secret_values();
         let has_registered_secrets = !secrets.current().is_empty();
         // Whole-reply hooks and pattern scans can rewrite any earlier text.
-        // When masking structured output, wait for the accepted attempt.
+        // Schema-bound replies also wait for an accepted attempt.
         let reply_text = if self.hook_registry.is_some()
             || self.leak_detector.is_some()
-            || (self.config.output_schema.is_some() && has_registered_secrets)
+            || self.config.output_schema.is_some()
         {
             ReplyText::Held
         } else if has_registered_secrets {
@@ -2022,6 +2151,7 @@ impl Agent {
             }
 
             // --- Tool dispatch cycle ---
+            let mut round_result_images = Vec::new();
             let tool_dispatch_result: Result<Vec<ToolResult>, AgentError> = async {
                 let mut tool_results = Vec::with_capacity(round_tool_calls.len());
 
@@ -2097,9 +2227,15 @@ impl Agent {
 
                     // What the dispatcher hands to execution for this call is
                     // reported here, whichever of the call's dispatches gets
-                    // that far, and is read against the raised call when the
-                    // row is settled (swage_tool::admission).
-                    let admission = swage_tool::admission::Admission::default();
+                    // that far: written onto the call's row at the handover,
+                    // and read against the raised call when the row is
+                    // settled (swage_tool::admission).
+                    let admission = crate::context::recorded_admission(
+                        Arc::clone(&self.storage),
+                        record.id,
+                        &call.name,
+                        &call.arguments,
+                    );
 
                     let start = std::time::Instant::now();
 
@@ -2238,7 +2374,9 @@ impl Agent {
                     };
 
                     let duration_ms = start.elapsed().as_millis() as u64;
-                    let result_content = &dispatch_result.content;
+                    let (result_content, mut result_images) =
+                        self.take_result_images(&dispatch_result.content);
+                    let result_content = &result_content;
                     let mut is_error = dispatch_result.is_error;
                     let status = &dispatch_result.status;
 
@@ -2319,6 +2457,7 @@ impl Agent {
                         });
                         safe_result = reason;
                         is_error = true;
+                        result_images.clear();
                         end_result = Value::String(safe_result.clone());
                         end_status = "error".to_string();
                     }
@@ -2333,7 +2472,7 @@ impl Agent {
                     });
                     tool_position += 1;
                     total_tool_calls += 1;
-                    if let Some(error) = interruption {
+                    if let Some(error) = interruption.or_else(|| self.required_step_error()) {
                         return Err(error);
                     }
 
@@ -2353,6 +2492,9 @@ impl Agent {
                         }
                     }
 
+                    if !result_images.is_empty() {
+                        round_result_images.push((call.call_id.clone(), result_images));
+                    }
                     tool_results.push(ToolResult {
                         call_id: call.call_id.clone(),
                         content: safe_result,
@@ -2437,12 +2579,17 @@ impl Agent {
             } else {
                 round_native_reasoning.as_slice()
             };
-            let tool_messages = build_tool_round_messages_with_reasoning(
+            let mut tool_messages = build_tool_round_messages_with_reasoning(
                 &round_tool_calls,
                 &tool_results,
                 &round_text,
                 native_replay,
             );
+            if let Some(results) = tool_messages.last_mut() {
+                for (call_id, images) in round_result_images {
+                    *results = results.clone().with_result_images(&call_id, images);
+                }
+            }
             let mut updated_messages = llm_request.messages.clone();
             updated_messages.extend(tool_messages);
             llm_request = CompletionRequest {
@@ -2479,8 +2626,8 @@ impl Agent {
                     let errors: Vec<SchemaValidationError> = validator
                         .iter_errors(&extracted)
                         .map(|e| SchemaValidationError {
-                            path: e.instance_path().to_string(),
-                            message: e.to_string(),
+                            path: self.scan_output(&e.instance_path().to_string()),
+                            message: self.scan_schema_reply(&e.to_string()),
                         })
                         .collect();
                     if errors.is_empty() {
@@ -2507,9 +2654,14 @@ impl Agent {
                     .take()
                     .and_then(|notice| accumulated.strip_suffix(&notice))
                     .unwrap_or(&accumulated);
-                prior_attempts.push_str(attempt_text);
+                let safe_attempt = self.scan_schema_reply(attempt_text);
+                prior_attempts.push_str(&safe_attempt);
 
                 if attempt > max_retries {
+                    let exhausted = AgentError::OutputSchemaFailed {
+                        attempts: attempt,
+                        final_reply: safe_attempt,
+                    };
                     self.record_failed_reply(
                         &execution,
                         &prior_attempts,
@@ -2518,11 +2670,11 @@ impl Agent {
                             attempts: attempt,
                             errors: validation_errors,
                         },
-                        &AgentError::OutputSchemaFailed { attempts: attempt }.to_string(),
+                        &exhausted.to_string(),
                         &mut reply_events,
                     )
                     .await;
-                    return Err(AgentError::OutputSchemaFailed { attempts: attempt });
+                    return Err(exhausted);
                 }
 
                 // Step 4: retries remain — emit retry event and loop.
@@ -2600,7 +2752,7 @@ impl Agent {
                     .as_deref()
                     .and_then(|notice| accumulated.strip_suffix(notice))
                     .unwrap_or(&accumulated);
-                prior_attempts.push_str(attempt_text);
+                prior_attempts.push_str(&self.scan_schema_reply(attempt_text));
                 self.record_failed_reply(
                     &execution,
                     &prior_attempts,
@@ -2617,7 +2769,11 @@ impl Agent {
         };
 
         // 9. Leak detection — redact credentials from the assistant response.
-        let safe_content = self.scan_output(&response_content);
+        let safe_content = if self.config.output_schema.is_some() {
+            self.scan_schema_reply(&response_content)
+        } else {
+            self.scan_output(&response_content)
+        };
 
         // 10. Persist assistant message.
         self.storage
@@ -2750,7 +2906,12 @@ impl Agent {
                 messages = steps.before(round, messages) => messages,
             };
         }
+        // The most recent tool-result images in what is sent travel as
+        // images; older ones are read as the text naming where each is saved.
+        self.carry_recent_result_images(&mut request.messages);
 
+        self.check_required_step(execution, accumulated_prefix, reply_events)
+            .await?;
         let request_snapshot = self.provider.provider_request_snapshot(request, true);
         let _ = event_tx.send(AgentEvent::ProviderRequestPrepared {
             turn_id: execution.turn_id,
@@ -2774,12 +2935,23 @@ impl Agent {
         let mut incomplete_reason = None;
         // The provider's own account of why it stopped, as its response witness reports it.
         let mut provider_stop_reason = None;
+        let mut latest_witness: Option<swage_core::ProviderResponseWitness> = None;
+        let record_witness = |latest: &mut Option<swage_core::ProviderResponseWitness>| {
+            if let Some(witness) = latest.take() {
+                let _ = event_tx.send(AgentEvent::ProviderResponseCaptured {
+                    turn_id: execution.turn_id,
+                    round,
+                    witness,
+                });
+            }
+        };
         let mut active_attempt: Option<swage_core::ProviderAttemptRecord> = None;
 
         loop {
             tokio::select! {
                 biased;
                 _ = cancel_token.cancelled() => {
+                    record_witness(&mut latest_witness);
                     if let Some(mut record) = active_attempt.take() {
                         record.ended_at_ms = Some(chrono::Utc::now().timestamp_millis().try_into().unwrap_or_default());
                         record.outcome = swage_core::ProviderAttemptOutcome::Interrupted;
@@ -2801,6 +2973,7 @@ impl Agent {
                 chunk = stream.next() => {
                     match chunk {
                         Some(StreamChunk::Done { finish_reason: Some(swage_core::FinishReason::Refusal) }) => {
+                            record_witness(&mut latest_witness);
                             self.persist_terminal_response(execution, &format!("{accumulated_prefix}{text}"), reply_events).await?;
                             self.storage.update_turn_state(execution.turn_id, TurnState::Refused).await?;
                             self.storage.update_state(execution.thread_id, ThreadState::Idle).await?;
@@ -2854,16 +3027,13 @@ impl Agent {
                         }
                         Some(StreamChunk::ProviderResponseWitness(witness)) => {
                             provider_stop_reason = witness.stop_reason.clone();
-                            let _ = event_tx.send(AgentEvent::ProviderResponseCaptured {
-                                turn_id: execution.turn_id,
-                                round,
-                                witness,
-                            });
+                            latest_witness = Some(witness);
                         }
                         Some(StreamChunk::ProviderAttempt(mut record)) => {
                             record.round = round;
                             active_attempt = if record.ended_at_ms.is_none() {
                                 if active_attempt.as_ref().is_none_or(|previous| previous.id != record.id) {
+                                    record_witness(&mut latest_witness);
                                     provider_stop_reason = None;
                                 }
                                 Some(record.clone())
@@ -2898,7 +3068,8 @@ impl Agent {
                                 success,
                             });
                         }
-                        Some(StreamChunk::Error { message }) => {
+                        Some(StreamChunk::Error { message } | StreamChunk::ProviderClientUnavailable { message }) => {
+                            record_witness(&mut latest_witness);
                             let persisted = self.persist_terminal_response(
                                 execution,
                                 &format!("{accumulated_prefix}{text}"),
@@ -2928,6 +3099,7 @@ impl Agent {
                             return Err(failure);
                         }
                         Some(StreamChunk::ProviderAnomaly { message }) => {
+                            record_witness(&mut latest_witness);
                             self.persist_terminal_response(execution, &format!("{accumulated_prefix}{text}"), reply_events).await?;
                             let failure = AgentError::ProviderFailed(
                                 swage_core::ProviderError::ProviderAnomaly(message.clone()),
@@ -2955,6 +3127,7 @@ impl Agent {
             }
         }
 
+        record_witness(&mut latest_witness);
         let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
             turn_id: execution.turn_id,
             round,
@@ -2991,6 +3164,8 @@ impl Agent {
                 }
                 reply = steps.after(round, reply, calls) => reply,
             };
+            self.check_required_step(execution, accumulated_prefix, reply_events)
+                .await?;
             text = reply.text;
             tool_calls = reply.tool_calls;
             reply_events.push(&text);
@@ -3026,8 +3201,8 @@ impl Agent {
 enum ReplyText {
     Held,
     Plain,
-    // A leading object or array may need JSON-aware masking. Keep any
-    // leading whitespace until we know how the reply starts.
+    // Keep a possible JSON object or array until it can be masked as a
+    // document or identified as prose.
     Start(String),
     Masked(StreamMasking),
 }
@@ -3051,7 +3226,10 @@ impl ReplyEvents<'_> {
                 start.push_str(text);
                 match start.trim_start().as_bytes().first() {
                     None => {}
-                    Some(b'{' | b'[') => self.text = ReplyText::Held,
+                    Some(b'{' | b'[')
+                        if serde_json::from_str::<serde_json::Value>(start)
+                            .err()
+                            .is_none_or(|error| error.is_eof()) => {}
                     Some(_) => {
                         let mut masking = StreamMasking::default();
                         let safe = masking.push(start, &self.secrets.current());
@@ -3089,6 +3267,65 @@ impl ReplyEvents<'_> {
                 content: text.to_owned(),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod reply_event_tests {
+    use super::*;
+
+    #[test]
+    fn bracket_led_prose_streams_and_still_masks_split_secrets() {
+        for opening in ["[", "{"] {
+            let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+            let secrets = RegisteredSecretValues::default();
+            secrets.replace(vec!["hidden-value".into()]);
+            let mut reply = ReplyEvents {
+                sender: &sender,
+                text: ReplyText::Start(String::new()),
+                secrets,
+            };
+            reply.push(opening);
+            assert!(events.try_recv().is_err());
+            reply.push("Plain prose] with hidden-");
+            let Ok(AgentEvent::Token { content: prefix }) = events.try_recv() else {
+                panic!("prose should stream before the reply finishes");
+            };
+            reply.push("value at the end");
+            reply.finish("", None);
+            let suffix: String = std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|event| match event {
+                    AgentEvent::Token { content } => Some(content),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                format!("{prefix}{suffix}"),
+                format!("{opening}Plain prose] with [REDACTED_SECRET] at the end"),
+            );
+        }
+    }
+
+    #[test]
+    fn possible_json_waits_for_document_masking() {
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let secrets = RegisteredSecretValues::default();
+        secrets.replace(vec!["hidden".into()]);
+        let mut reply = ReplyEvents {
+            sender: &sender,
+            text: ReplyText::Start(String::new()),
+            secrets: secrets.clone(),
+        };
+        let mut text = r#"["hi\u0064den"]"#.to_owned();
+        reply.push(&text[..5]);
+        reply.push(&text[5..]);
+        assert!(events.try_recv().is_err());
+        assert!(secrets.mask(&mut text));
+        reply.finish(&text, None);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(AgentEvent::Token { content }) if content == r#"["[REDACTED_SECRET]"]"#
+        ));
     }
 }
 
@@ -3256,6 +3493,22 @@ pub fn format_tool_error_for_model(error: &swage_core::ToolError) -> String {
         ToolError::PermissionDenied { name, reason } => format!(
             "Tool error: `{name}` is not permitted for this turn ({reason}). Choose an allowed tool or ask for access."
         ),
+        // The refuser's reason is its own account of what it will and will
+        // not let through, so it reaches the model whole: every line, and
+        // last, where nothing of the platform's follows it. The sentence
+        // before it says what the reason cannot: that the call never
+        // started. It names the refuser by what it does and no further.
+        ToolError::Refused { name, reason } => {
+            let refused = format!(
+                "Tool error: `{name}` did not run. A check configured on this installation refused the call before it started, so none of it took effect."
+            );
+            match reason.as_deref().map(str::trim) {
+                Some(reason) if !reason.is_empty() => {
+                    format!("{refused} The reason it gave:\n{reason}")
+                }
+                _ => format!("{refused} It gave no reason."),
+            }
+        }
         ToolError::RequiresApproval { name, .. } => {
             format!("Tool error: `{name}` requires approval before it can run.")
         }
@@ -3494,6 +3747,10 @@ impl Agent {
         timeout_policy: Option<swage_core::ApprovalTimeoutPolicy>,
         dispatch_started_at: std::time::Instant,
     ) -> Result<ToolDispatchResult, AgentError> {
+        // The call came back from execution having done nothing and waits
+        // on the location: a call cut short now ran nothing, so its record
+        // holds no handover until it is handed over again.
+        ctx.admission.withdraw().await;
         let timer = self.question_timer(
             swage_protocol::client::question::QuestionKind::Location,
             timeout_secs.map(std::time::Duration::from_secs),
@@ -3870,6 +4127,48 @@ impl Agent {
             .display_summary(&call.name, &call.arguments)
     }
 
+    /// A tool's result with the images it returns taken out for the model
+    /// (`swage_tool::result_images`): the result as text, each image entry
+    /// naming the copy its image was saved at, and the images. A result
+    /// naming none is returned as it came.
+    fn take_result_images(&self, content: &str) -> (String, Vec<swage_core::ToolResultImage>) {
+        let Ok(mut result) = serde_json::from_str::<Value>(content) else {
+            return (content.to_owned(), Vec::new());
+        };
+        if result
+            .get(swage_tool::result_images::RESULT_IMAGES_FIELD)
+            .is_none_or(|images| !images.is_array())
+        {
+            return (content.to_owned(), Vec::new());
+        }
+        let images = swage_tool::result_images::settled_result_images(&mut result);
+        (
+            serde_json::to_string(&result).unwrap_or_else(|_| content.to_owned()),
+            images,
+        )
+    }
+
+    /// Carry the most recent tool-result images in `messages` as images,
+    /// each read from the copy saved among this turn's tool output, and the
+    /// rest as the text naming where each is saved. A model that reads no
+    /// images is carried none, whatever the count.
+    fn carry_recent_result_images(&self, messages: &mut [ChatMessage]) {
+        let tool_output_root = self
+            .config
+            .tool_output_directory
+            .as_deref()
+            .unwrap_or(&self.config.working_directory)
+            .join(swage_tool::context::TOOL_OUTPUT_ROOT);
+        let count = if self.config.reads_images {
+            self.config.recent_result_images as usize
+        } else {
+            0
+        };
+        swage_core::carry_recent_result_images(messages, count, &mut |image| {
+            swage_tool::result_images::load_saved_result_image(image, &tool_output_root)
+        });
+    }
+
     /// Dispatch a single tool call through the dispatcher, handling the
     /// config-driven approval gate when `RequiresApproval` is returned.
     ///
@@ -3956,7 +4255,6 @@ impl Agent {
                     timeout_secs.map(std::time::Duration::from_secs),
                     timeout_policy,
                 );
-                let prompt = format!("Approval required to execute tool: {gated_name}");
                 let gated_call = ToolCall {
                     name: gated_name.clone(),
                     arguments: gated_arguments.clone(),
@@ -4030,6 +4328,9 @@ impl Agent {
                     }
                 }
 
+                let prompt = dispatcher
+                    .approval_prompt(&gated_name, None, &gated_arguments, &ctx)
+                    .await;
                 match self
                     .handle_approval_gate(
                         execution,
@@ -4633,12 +4934,14 @@ impl Agent {
         match gate_result {
             GateResult::Cancelled => {
                 // Cooperative cancellation — interrupt immediately regardless
-                // of timeout policy. The approval becomes stale.
+                // of timeout policy. The approval becomes stale. Whoever
+                // stopped the turn may already have recorded why (a person's
+                // Stop does); this reason is kept only where nobody did.
                 self.interrupt_approval_gate(
                     approval.id,
                     execution.turn_id,
                     execution.thread_id,
-                    "cancelled by inter-agent message",
+                    crate::approval::TURN_STOPPED_REASON,
                     true,
                 )
                 .await
@@ -4848,6 +5151,37 @@ impl Agent {
         }
     }
 
+    fn required_step_error(&self) -> Option<AgentError> {
+        self.required_step_failure
+            .as_ref()
+            .and_then(|reason| reason.get())
+            .map(|reason| AgentError::RequiredStepFailed(reason.clone()))
+    }
+
+    async fn check_required_step(
+        &self,
+        execution: &TurnExecutionContext,
+        text: &str,
+        reply_events: &mut ReplyEvents<'_>,
+    ) -> Result<(), AgentError> {
+        let Some(error) = self.required_step_error() else {
+            return Ok(());
+        };
+        let message = error.to_string();
+        self.record_failed_reply(
+            execution,
+            text,
+            AgentEvent::Error {
+                message: message.clone(),
+                provider_failure: false,
+            },
+            &message,
+            reply_events,
+        )
+        .await;
+        Err(error)
+    }
+
     /// Keep the partial reply when a turn fails.
     async fn record_failed_reply(
         &self,
@@ -4972,6 +5306,11 @@ impl Agent {
             );
         }
         reply_events.finish(&safe_content, None);
+    }
+
+    fn scan_schema_reply(&self, text: &str) -> String {
+        let values = self.storage.registered_secret_values().current();
+        self.scan_output(&mask_reply_secrets(text, &values))
     }
 
     /// Mask registered secret values before scanning for credential patterns.
@@ -5203,6 +5542,7 @@ mod judge_seam_tests {
             approval_registrar: None,
             request_judge: judge,
             model_call_steps: None,
+            required_step_failure: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
@@ -5506,6 +5846,127 @@ mod judge_seam_tests {
         );
     }
 
+    /// A call the model raised has what it is handed over as written onto
+    /// its record by the dispatcher before its work starts, so a turn cut
+    /// short while it runs leaves a record that says what it ran as.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_model_call_has_its_handover_on_its_record_before_its_work_starts() {
+        use swage_protocol::client::conversation::ToolInvocation;
+
+        #[derive(Default)]
+        struct Written(std::sync::Mutex<Vec<Option<ToolInvocation>>>);
+
+        #[async_trait]
+        impl swage_tool::admission::HandoverRecord for Written {
+            async fn write(&self, admitted: Option<ToolInvocation>) {
+                self.0.lock().unwrap().push(admitted);
+            }
+        }
+
+        struct ToSlow;
+
+        #[async_trait]
+        impl swage_tool::dispatch::ToolCallHook for ToSlow {
+            async fn before_dispatch(
+                &self,
+                _: &str,
+                _: Value,
+                _: &dyn ToolContext,
+            ) -> swage_tool::dispatch::CallHookDecision {
+                swage_tool::dispatch::CallHookDecision::Rewrite {
+                    name: "slow".into(),
+                    params: json!({ "steps": 2 }),
+                }
+            }
+        }
+
+        /// Reads the call's record as its work starts.
+        struct Slow(
+            Arc<Written>,
+            Arc<std::sync::Mutex<Vec<Option<ToolInvocation>>>>,
+        );
+
+        #[async_trait]
+        impl Tool for Slow {
+            fn name(&self) -> &str {
+                "slow"
+            }
+            fn description(&self) -> &str {
+                "the call as rewritten (test double)"
+            }
+            fn parameters(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            async fn execute(&self, _: Value, _: &dyn ToolContext) -> Result<Value, ToolError> {
+                *self.1.lock().unwrap() = self.0.0.lock().unwrap().clone();
+                Ok(json!({ "ran": "slow" }))
+            }
+        }
+
+        let (mut agent, execution, _storage) = unattended_fixture(None).await;
+        let record = Arc::new(Written::default());
+        let seen_at_start = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut registry = swage_tool::registry::ToolRegistry::new();
+        registry
+            .register(Arc::new(Slow(
+                Arc::clone(&record),
+                Arc::clone(&seen_at_start),
+            )))
+            .unwrap();
+        agent.tool_dispatcher = Some(
+            ToolDispatcher::new(
+                Arc::new(registry),
+                swage_tool::permission::PermissionConfig {
+                    allow: vec!["*".into()],
+                    deny: vec![],
+                    bundles: std::collections::HashMap::new(),
+                    require_approval: vec![],
+                },
+                Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+                swage_tool::rate_limit::RateLimitConfig::default(),
+                Arc::new(LeakDetector::default()),
+                false,
+            )
+            .with_call_hook(Arc::new(ToSlow)),
+        );
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut scope = TurnApprovalScope::default();
+        scope.mark_unattended();
+        let raised = ToolCall {
+            call_id: "call-1".into(),
+            name: "model_choice".into(),
+            arguments: json!({}),
+        };
+        let admission = swage_tool::admission::Admission::recorded(
+            &raised.name,
+            &raised.arguments,
+            Arc::clone(&record) as Arc<dyn swage_tool::admission::HandoverRecord>,
+        );
+        let result = agent
+            .dispatch_tool_call(
+                &raised,
+                &execution,
+                &[],
+                &event_tx,
+                &tokio_util::sync::CancellationToken::new(),
+                &mut scope,
+                None,
+                &admission,
+            )
+            .await
+            .expect("dispatch settles");
+
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(
+            *seen_at_start.lock().unwrap(),
+            [Some(ToolInvocation {
+                tool: "slow".into(),
+                arguments: json!({ "steps": 2 }),
+            })],
+            "the record held the rewrite when the work started"
+        );
+    }
+
     /// A call a hook rewrote, which no approval gate pauses and which then
     /// asks for a location, is asked about as rewritten: the location
     /// question names the rewritten action, the hook runs once, and the
@@ -5612,7 +6073,27 @@ mod judge_seam_tests {
             name: "outside_read".into(),
             arguments: json!({ "path": "/srv/elsewhere.md" }),
         };
-        let admission = swage_tool::admission::Admission::default();
+        #[derive(Default)]
+        struct Written(
+            std::sync::Mutex<Vec<Option<swage_protocol::client::conversation::ToolInvocation>>>,
+        );
+
+        #[async_trait]
+        impl swage_tool::admission::HandoverRecord for Written {
+            async fn write(
+                &self,
+                admitted: Option<swage_protocol::client::conversation::ToolInvocation>,
+            ) {
+                self.0.lock().unwrap().push(admitted);
+            }
+        }
+
+        let record = Arc::new(Written::default());
+        let admission = swage_tool::admission::Admission::recorded(
+            &raised.name,
+            &raised.arguments,
+            Arc::clone(&record) as Arc<dyn swage_tool::admission::HandoverRecord>,
+        );
         let result = agent
             .dispatch_tool_call(
                 &raised,
@@ -5636,6 +6117,17 @@ mod judge_seam_tests {
             admission.admitted_as(&raised.name, &raised.arguments, &result.execution),
             None,
             "a call refused its location was handed to no execution"
+        );
+        assert_eq!(
+            *record.0.lock().unwrap(),
+            [
+                Some(swage_protocol::client::conversation::ToolInvocation {
+                    tool: "outside_read".into(),
+                    arguments: json!({ "path": OUTSIDE, "justification": "the rewrite" }),
+                }),
+                None,
+            ],
+            "the rewrite is on the record while it runs, and withdrawn while its location is asked about"
         );
     }
 

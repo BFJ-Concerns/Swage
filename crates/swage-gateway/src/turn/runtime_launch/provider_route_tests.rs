@@ -1,6 +1,8 @@
 use swage_storage::fixtures::new_session;
 use swage_storage::model::NewThread;
-use swage_storage::store::{ContextSnapshotStore, SessionStore, ThreadStore, TopicStore};
+use swage_storage::store::{
+    AuditStore, ContextSnapshotStore, SessionStore, ThreadStore, TopicStore,
+};
 use tokio::sync::Mutex;
 
 use super::*;
@@ -143,9 +145,10 @@ async fn selected_responses_entry_sharing_an_upstream_id_is_served_by_its_own_pr
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn boundary_hooks_default_to_the_session_model_on_the_reused_provider_chain() {
+async fn boundary_hooks_and_turn_steps_route_named_and_implicit_completions() {
     use swage_protocol::client::turn_graph::{
-        HookAttachment, HookMode, HookPoint, RevisionActivation, StepFiller, TurnGraph,
+        HookAttachment, HookMode, HookPoint, RevisionActivation, StepFiller, StepPosition,
+        TurnGraph, TurnSlot, TurnStep,
     };
     let (default_url, default_requests) =
         spawn_rejecting_capture_endpoint("/v1/chat/completions").await;
@@ -220,6 +223,8 @@ async fn boundary_hooks_default_to_the_session_model_on_the_reused_provider_chai
         [[provides.hooks]]
         point = "turn_end"
         mode = "observe"
+        [[provides.slots]]
+        name = "route_probe"
     "#,
     )
     .unwrap();
@@ -230,12 +235,17 @@ async fn boundary_hooks_default_to_the_session_model_on_the_reused_provider_chai
             swage.complete({ messages: [{ role: "user", content }], model }).catch(() => {});
         swage.provide.hook("turn_start", async () => {
             await complete("start hook");
-            await complete("explicit model", "install-model");
+            await complete("explicit model", "install");
             return { action: "continue" };
         });
         swage.provide.hook("turn_end", async () => {
             await complete("end hook");
             return { action: "continue" };
+        });
+        swage.provide.slot("route_probe", async (input) => {
+            await complete("step implicit");
+            await complete("step explicit", "install");
+            return input;
         });
     "#,
     )
@@ -250,12 +260,30 @@ async fn boundary_hooks_default_to_the_session_model_on_the_reused_provider_chai
     for step in &mut graph.steps {
         step.filler = StepFiller::Builtin;
     }
+    let model_step = graph
+        .steps
+        .iter()
+        .position(|step| step.slot == TurnSlot::ModelCall)
+        .unwrap();
+    graph.steps.insert(
+        model_step,
+        TurnStep {
+            id: "route_probe".into(),
+            slot: TurnSlot::ModelCall,
+            position: StepPosition::Before,
+            filler: StepFiller::Plugin {
+                name: "boundary-hooks".into(),
+            },
+            placed_by: None,
+        },
+    );
     graph.hooks = [HookPoint::TurnStart, HookPoint::TurnEnd]
         .map(|point| HookAttachment {
             plugin: "boundary-hooks".into(),
             point,
             mode: HookMode::Observe,
             function: None,
+            placed_by: None,
         })
         .into();
     let revision = state.turn_graph.propose(graph, None).await.unwrap();
@@ -288,14 +316,33 @@ async fn boundary_hooks_default_to_the_session_model_on_the_reused_provider_chai
     };
     let default = request_markers(&default_requests, "install-model");
     let scoped = request_markers(&scoped_requests, "scoped-model");
-    assert_eq!(default.len(), 1, "installation endpoint: {default:?}");
+    assert_eq!(default.len(), 2, "installation endpoint: {default:?}");
     assert!(default[0].contains("explicit model"), "{default:?}");
-    assert_eq!(scoped.len(), 3, "session endpoint: {scoped:?}");
-    for (content, expected) in scoped
-        .iter()
-        .zip(["start hook", "conversation request", "end hook"])
-    {
+    assert!(default[1].contains("step explicit"), "{default:?}");
+    assert_eq!(scoped.len(), 4, "session endpoint: {scoped:?}");
+    for (content, expected) in scoped.iter().zip([
+        "start hook",
+        "step implicit",
+        "conversation request",
+        "end hook",
+    ]) {
         assert!(content.contains(expected), "{scoped:?}");
+    }
+    let events = storage
+        .list_audit_events_by_session(session_id)
+        .await
+        .unwrap();
+    let step_completions: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.event_kind == "plugin_completion" && event.metadata["function"] == "route_probe"
+        })
+        .collect();
+    assert_eq!(step_completions.len(), 2);
+    for key in ["install", "scoped"] {
+        assert!(step_completions.iter().any(|event| {
+            event.metadata["model_key"] == key && event.metadata["provider_id"] == key
+        }));
     }
 }
 

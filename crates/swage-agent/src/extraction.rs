@@ -11,37 +11,75 @@
 /// directly. Once a complete candidate is found, its interior is skipped so a
 /// nested value can never supersede the outer worker reply.
 pub fn extract_json_values(text: &str) -> Vec<serde_json::Value> {
-    let mut candidates = Vec::new();
+    json_candidates(text).map(|(_, value)| value).collect()
+}
+
+fn json_candidates(
+    text: &str,
+) -> impl Iterator<Item = (std::ops::Range<usize>, serde_json::Value)> + '_ {
     let mut offset = 0;
-    while offset < text.len() {
-        let Some(start) = text[offset..]
-            .char_indices()
-            .find_map(|(index, character)| {
-                matches!(
-                    character,
-                    '{' | '[' | '"' | '-' | '0'..='9' | 't' | 'f' | 'n'
-                )
-                .then_some(offset + index)
-            })
-        else {
-            break;
-        };
-        let mut stream =
-            serde_json::Deserializer::from_str(&text[start..]).into_iter::<serde_json::Value>();
-        if let Some(Ok(value)) = stream.next() {
-            let end = start + stream.byte_offset();
-            candidates.push(value);
-            offset = end;
-        } else {
+    std::iter::from_fn(move || {
+        while offset < text.len() {
+            let start = text[offset..]
+                .char_indices()
+                .find_map(|(index, character)| {
+                    matches!(
+                        character,
+                        '{' | '[' | '"' | '-' | '0'..='9' | 't' | 'f' | 'n'
+                    )
+                    .then_some(offset + index)
+                })?;
+            let mut stream =
+                serde_json::Deserializer::from_str(&text[start..]).into_iter::<serde_json::Value>();
+            if let Some(Ok(value)) = stream.next() {
+                offset = start + stream.byte_offset();
+                return Some((start..offset, value));
+            }
             offset = start + 1;
         }
+        None
+    })
+}
+
+/// Mask registered secrets in a reply, including decoded JSON inside prose.
+/// Preserve the original spelling of every span whose values remain intact.
+pub fn mask_reply_secrets(text: &str, values: &[String]) -> String {
+    use swage_core::secret_masking::{mask_json_strings, mask_record_text};
+
+    if values.is_empty() {
+        return text.to_owned();
     }
-    candidates
+    let mut safe = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (span, mut candidate) in json_candidates(text) {
+        if mask_json_strings(&mut candidate, values) {
+            safe.push_str(&text[copied..span.start]);
+            safe.push_str(&candidate.to_string());
+            copied = span.end;
+        }
+    }
+    safe.push_str(&text[copied..]);
+    mask_record_text(&mut safe, values);
+    safe
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redacts_decoded_secrets_within_fenced_json() {
+        let reply = r#"A draft:
+```json
+{"text":"private-\u0076alue-42","safe":"leave me"}
+```"#;
+        let safe = mask_reply_secrets(reply, &["private-value-42".into(), "private-value".into()]);
+        assert!(safe.contains("[REDACTED_SECRET]"));
+        assert!(safe.contains("A draft:"));
+        assert!(safe.contains("leave me"));
+        assert!(!safe.contains("-42"));
+        assert!(!safe.contains("private-"));
+    }
 
     // -----------------------------------------------------------------------
     // Bare JSON

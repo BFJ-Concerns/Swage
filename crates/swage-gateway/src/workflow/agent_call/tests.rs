@@ -37,7 +37,7 @@ use crate::workflow::start::{source_hash, start_inline_run};
 use crate::workflow::test_support::{
     ScriptedRecordingProvider, WorkflowTestApi, fallback_test_config, fallback_test_state,
     fallback_test_state_with_tools, grant_workspace, journalled_agent_call, only_agent_call,
-    scripted_text_output, scripted_text_output_with_usage, send_worker_call,
+    scripted_state, scripted_text_output, scripted_text_output_with_usage, send_worker_call,
     spawn_worker_call_host, stored_worker_liveness, wait_for_provider_requests, wait_for_run_state,
     wait_for_terminal, wait_for_worker_turn_cancelled, worker_call_record_fixture,
     worker_call_request, workflow_journey, workflow_test_state, workflow_worker_test_config,
@@ -56,6 +56,144 @@ fn schema_exhaustion_marker_is_decoded_only_for_replayed_failures() {
         replayed,
         WorkflowHostError::SchemaExhausted { .. }
     ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continued_worker_uses_the_dispatching_conversations_current_preset() {
+    use swage_protocol::client::permission::PermissionPreset;
+
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.unwrap();
+    let (state, _) = scripted_state(
+        &storage,
+        vec![
+            scripted_text_output("first"),
+            scripted_text_output("second"),
+        ],
+    );
+    let parent = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    storage
+        .set_session_permission_preset(parent.id, PermissionPreset::Unrestricted)
+        .await
+        .unwrap();
+    let run = storage
+        .create_workflow_run(NewWorkflowRun {
+            dispatching_session_id: Some(parent.id),
+            ..swage_storage::fixtures::new_workflow_run(topic.id)
+        })
+        .await
+        .unwrap();
+    let (tx, task) = spawn_worker_call_host(state, &run);
+
+    let first = send_worker_call(&tx, worker_call_request("first"), None)
+        .await
+        .unwrap();
+    let session_id = first.session_id.unwrap();
+    let thread_id = first.thread_id.unwrap();
+    assert_eq!(
+        storage
+            .get_session(session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .permission_preset,
+        Some(PermissionPreset::Unrestricted),
+    );
+
+    storage
+        .set_session_permission_preset(parent.id, PermissionPreset::ReadOnly)
+        .await
+        .unwrap();
+    let second = send_worker_call(
+        &tx,
+        AgentCallRequest {
+            session: Some(AgentSessionRef {
+                session_id,
+                thread_id,
+            }),
+            ..swage_workflow::fixtures::agent_call_request("second".into())
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.session_id, Some(session_id));
+    assert_eq!(
+        storage
+            .get_session(session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .permission_preset,
+        Some(PermissionPreset::ReadOnly),
+    );
+    drop(tx);
+    task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn schema_exhaustion_masks_the_whole_final_reply_before_taking_its_suffix() {
+    let secret = "final-credential-0123456789";
+    let tail = format!("{} end", "é".repeat(1018));
+    let reply = format!("beginning {}{secret}{tail}", ".".repeat(80));
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let (state, _provider) = scripted_state(&storage, vec![scripted_text_output(&reply)]);
+    let credentials = tempfile::tempdir().unwrap();
+    for (name, value) in [("short", "final-credential"), ("long", secret)] {
+        let path = credentials.path().join(name);
+        std::fs::write(&path, value).unwrap();
+        state
+            .secret_manager
+            .create_secret(crate::secret::CreateSecretRequest {
+                name: name.into(),
+                material_kind: "provider_key".into(),
+                owner_kind: "service".into(),
+                backend_kind: "file".into(),
+                scope_kind: "gateway".into(),
+                scope_id: None,
+                metadata: None,
+                value: None,
+                external_reference: Some(path.to_string_lossy().into_owned()),
+            })
+            .await
+            .unwrap();
+    }
+    let topic = storage.general_scope().await.unwrap();
+    let Json(started) = start_inline_run(
+        State(state.clone()),
+        Path(topic.id),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"return await agent("reply", {
+                schema: {type: "object"}, maxAttempts: 1, identity: true, label: "worker"
+            });"#
+                .into(),
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .unwrap();
+    wait_for_terminal(&state, started.id).await;
+    let result = storage
+        .get_workflow_run(started.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .final_output
+        .unwrap();
+    let diagnostic = result["failure"]["message"]
+        .as_str()
+        .unwrap()
+        .split_once("\nFinal reply:\n")
+        .unwrap()
+        .1;
+    assert!(diagnostic.starts_with("[…]"));
+    assert!(diagnostic.len() <= super::SCHEMA_REPLY_SUFFIX_BYTES + "[…]".len());
+    assert!(diagnostic.ends_with(&tail));
+    assert!(!diagnostic.contains("23456789"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1132,9 +1270,9 @@ async fn identified_schema_exhaustion_returns_its_failure_envelope_and_replays_w
     let topic = storage.general_scope().await.expect("topic");
     let provider = Arc::new(ScriptedRecordingProvider {
         outputs: std::sync::Mutex::new(std::collections::VecDeque::from([
-            scripted_text_output("not JSON"),
-            scripted_text_output("still not JSON"),
-            scripted_text_output(r#"{"answer":"fallback must not run"}"#),
+            scripted_text_output_with_usage("not JSON", 3, 1),
+            scripted_text_output_with_usage("still not JSON", 4, 2),
+            scripted_text_output_with_usage("next worker", 0, 0),
         ])),
         requests: std::sync::Mutex::new(Vec::new()),
     });
@@ -1146,18 +1284,25 @@ async fn identified_schema_exhaustion_returns_its_failure_envelope_and_replays_w
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
-    let source = r#"return await agent("return a JSON object", {
+    let source = r#"const failed = await agent("return a JSON object", {
         model: "pinned", fallbackModel: "fallback",
         schema: {type: "object", required: ["answer"]}, maxAttempts: 2,
         identity: true, label: "schema leg", phase: "fan-in"
-    });"#;
+    });
+    const spent = budget.spent();
+    const snapshot = await budgetSnapshot();
+    const next = await agent("continue below the token ceiling", {model: "pinned"});
+    return {...failed, spent, budget: snapshot, next};"#;
     let Json(started) = start_inline_run(
         State(state.clone()),
         Path(topic.id),
         Json(StartInlineWorkflowRunRequest {
             source: source.into(),
             args: Value::Null,
-            budget: None,
+            budget: Some(swage_protocol::client::workflow::WorkflowBudget {
+                max_total_tokens: Some(100),
+                ..Default::default()
+            }),
         }),
     )
     .await
@@ -1170,6 +1315,12 @@ async fn identified_schema_exhaustion_returns_its_failure_envelope_and_replays_w
         .expect("run")
         .expect("present");
     assert_eq!(completed.state, "completed");
+    let output = completed.final_output.as_ref().expect("workflow output");
+    assert_eq!(output["spent"], 10);
+    assert_eq!(output["budget"]["spent"], 10);
+    assert_eq!(output["budget"]["usage_unavailable_calls"], 0);
+    assert_eq!(output["budget"]["remaining"], 90);
+    assert_eq!(output["next"], "next worker");
     assert_eq!(
         completed
             .final_output
@@ -1198,11 +1349,19 @@ async fn identified_schema_exhaustion_returns_its_failure_envelope_and_replays_w
             .and_then(|value| value["failure"]["message"].as_str())
             .is_some_and(|message| message.starts_with("SchemaExhaustedError: agent turn "))
     );
+    let message = completed.final_output.as_ref().unwrap()["failure"]["message"]
+        .as_str()
+        .unwrap();
+    assert!(
+        message.ends_with("\nFinal reply:\nstill not JSON"),
+        "{message}"
+    );
+    assert!(!message.contains("[…]"), "{message}");
     let journal = storage
         .list_workflow_journal(started.id)
         .await
         .expect("journal");
-    assert_eq!(journal.len(), 2);
+    assert_eq!(journal.len(), 4);
     let agent_call = journal
         .iter()
         .find(|entry| entry.kind == "agent_call")
@@ -1214,19 +1373,28 @@ async fn identified_schema_exhaustion_returns_its_failure_envelope_and_replays_w
             .as_deref()
             .is_some_and(|error| error.starts_with("SchemaExhaustedError:"))
     );
-    assert_eq!(
-        journal
-            .iter()
-            .find(|entry| entry.kind == "terminal_budget")
-            .expect("terminal budget audit")
-            .status,
-        "completed"
+    let terminal = journal
+        .iter()
+        .find(|entry| entry.kind == "terminal_budget")
+        .and_then(|entry| entry.result.as_ref())
+        .expect("terminal budget reading");
+    assert_eq!(terminal["spent"], 10);
+    assert_eq!(terminal["usage_unavailable_calls"], 0);
+    let reconstructed = super::super::budget::terminal_budget_accounting_from_journal(
+        &journal,
+        &WorkflowBudget::default(),
     );
-    assert_eq!(
-        provider.requests.lock().expect("requests").len(),
-        2,
-        "schema exhaustion must not invoke the declared fallback"
-    );
+    assert_eq!(reconstructed.spent, 10);
+    assert_eq!(reconstructed.usage_unavailable_calls, 0);
+    {
+        let requests = provider.requests.lock().expect("requests");
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.model.as_deref() == Some("pinned-wire"))
+        );
+    }
 
     storage
         .update_workflow_run_state(started.id, "interrupted", None, None, None)
@@ -1248,13 +1416,13 @@ async fn identified_schema_exhaustion_returns_its_failure_envelope_and_replays_w
         .list_workflow_journal(started.id)
         .await
         .expect("journal");
-    assert_eq!(replayed_journal.len(), 2);
+    assert_eq!(replayed_journal.len(), 4);
     assert_eq!(
         replayed_journal
             .iter()
-            .filter(|entry| entry.kind == "agent_call")
+            .filter(|entry| entry.kind == "agent_call" && entry.dispatch_attempts.is_some())
             .count(),
-        1
+        2
     );
     assert_eq!(
         replayed_journal
@@ -1263,7 +1431,7 @@ async fn identified_schema_exhaustion_returns_its_failure_envelope_and_replays_w
             .count(),
         1
     );
-    assert_eq!(provider.requests.lock().expect("requests").len(), 2);
+    assert_eq!(provider.requests.lock().expect("requests").len(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1490,7 +1658,7 @@ async fn timed_out_agent_call_is_cancelled_journalled_and_replayed_without_reinv
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");
     let source = r#"return await agent("slow work", {
-        effort: "high", timeoutMs: 10000, maxAttempts: 1
+        effort: "high", timeoutMs: 1000, maxAttempts: 1
     });"#;
     let run = storage
         .create_workflow_run(NewWorkflowRun {
@@ -1534,7 +1702,7 @@ async fn timed_out_agent_call_is_cancelled_journalled_and_replayed_without_reinv
         .expect("timed-out agent call");
     assert_eq!(agent_call.status, "failed");
     assert_eq!(agent_call.request["effort"], "high");
-    assert_eq!(agent_call.request["timeout_ms"], 10000);
+    assert_eq!(agent_call.request["timeout_ms"], 1000);
     assert!(
         agent_call
             .error_message
@@ -2528,6 +2696,143 @@ async fn declared_fallback_retries_a_pre_output_failure_with_tools_configured() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn unbounded_workflow_allows_fallback_after_a_failed_dispatch() {
+    let (state, storage, provider, topic_id) = fallback_test_state(vec![
+        vec![swage_core::StreamChunk::Error {
+            message: "first worker failed without usage".into(),
+        }],
+        vec![swage_core::StreamChunk::Error {
+            message: "primary failed before output".into(),
+        }],
+        scripted_text_output("fallback answer"),
+    ])
+    .await;
+    let source = r#"
+        try {
+            await agent("return a JSON object", {
+                model: "pinned", schema: {type: "object"}, maxAttempts: 1
+            });
+        } catch (error) {
+            if (error.name !== "AgentCallError") throw error;
+        }
+        const snapshot = await budgetSnapshot();
+        const answer = await agent("answer", {model: "pinned", fallbackModel: "fallback"});
+        return {snapshot, answer};
+    "#;
+    let Json(started) = start_inline_run(
+        State(state.clone()),
+        Path(topic_id),
+        Json(StartInlineWorkflowRunRequest {
+            source: source.into(),
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("start workflow");
+    wait_for_terminal(&state, started.id).await;
+
+    let run = storage
+        .get_workflow_run(started.id)
+        .await
+        .expect("run")
+        .expect("present");
+    assert_eq!(run.state, "completed", "run error: {:?}", run.error_message);
+    let output = run.final_output.expect("workflow output");
+    assert_eq!(output["snapshot"]["usage_unavailable_calls"], 1);
+    assert_eq!(output["answer"], "fallback answer");
+    let requests = provider.requests.lock().expect("requests");
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[2].model.as_deref(), Some("fallback-wire"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn capped_workflow_distinguishes_failed_setup_from_failed_provider_usage() {
+    for failed_in_setup in [true, false] {
+        let replies = if failed_in_setup {
+            vec![scripted_text_output_with_usage("second worker", 3, 2)]
+        } else {
+            vec![vec![swage_core::StreamChunk::Error {
+                message: "provider error without usage".into(),
+            }]]
+        };
+        let (state, storage, provider, topic_id) = fallback_test_state(replies).await;
+        if failed_in_setup {
+            state.fail_next_dispatcher_builds(1);
+        }
+        let api = WorkflowTestApi::start(state.clone()).await;
+        let started = api
+            .start_inline(
+                topic_id,
+                StartInlineWorkflowRunRequest {
+                    source: r#"
+                    let first = null;
+                    try { await agent("first worker", {model: "pinned"}); }
+                    catch (error) { first = error.message; }
+                    const snapshot = await budgetSnapshot();
+                    let second = null;
+                    try { second = await agent("second worker", {model: "pinned"}); }
+                    catch (error) { second = error.message; }
+                    return {first, snapshot, second};
+                "#
+                    .into(),
+                    args: Value::Null,
+                    budget: Some(WorkflowBudget {
+                        max_total_tokens: Some(100),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await;
+        let run = wait_for_run_state(&storage, started.id, "completed").await;
+        let output = run.final_output.unwrap();
+        let snapshot = &output["snapshot"];
+        assert_eq!(snapshot["spent"], 0);
+        if failed_in_setup {
+            assert!(
+                output["first"]
+                    .as_str()
+                    .unwrap()
+                    .contains("injected dispatcher build failure"),
+                "{output}"
+            );
+            assert_eq!(snapshot["usage_unavailable_calls"], 0);
+            assert_eq!(snapshot["remaining"], 100);
+            assert_eq!(output["second"], "second worker");
+        } else {
+            assert!(
+                output["first"]
+                    .as_str()
+                    .unwrap()
+                    .contains("provider error without usage"),
+                "{output}"
+            );
+            assert_eq!(snapshot["usage_unavailable_calls"], 1);
+            assert_eq!(snapshot["remaining"], Value::Null);
+            assert!(
+                output["second"]
+                    .as_str()
+                    .unwrap()
+                    .contains("BudgetUsageUnavailableError: token usage unavailable for 1 call(s)"),
+                "{output}"
+            );
+        }
+        let detail = api.detail(started.id).await;
+        let first = detail
+            .journal
+            .iter()
+            .find_map(|entry| entry.agent_call.as_ref())
+            .unwrap();
+        assert_eq!(first.dispatch.as_ref().unwrap().attempts.len(), 1);
+        assert_eq!(
+            first.provider_rounds.as_ref().unwrap().is_empty(),
+            failed_in_setup
+        );
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn continuation_ignores_declared_fallback_and_keeps_its_creation_model() {
     let (state, storage, provider, topic_id) = fallback_test_state(vec![
         scripted_text_output("created by pinned"),
@@ -2652,7 +2957,7 @@ async fn failed_worker_persists_liveness_after_live_overlay_is_evicted() {
         !state
             .active_workflow_workers
             .lock()
-            .await
+            .expect("workflow worker liveness")
             .contains_key(&failed.id),
         "failed call evicts its live overlay"
     );
@@ -2775,7 +3080,7 @@ async fn cancelled_worker_persists_liveness_after_live_overlay_is_evicted() {
             !state
                 .active_workflow_workers
                 .lock()
-                .await
+                .expect("workflow worker liveness")
                 .contains_key(&cancelled.id),
             "cancelled call evicts its live overlay"
         );
@@ -2917,10 +3222,7 @@ async fn a_worker_call_records_what_it_was_dispatched_with_and_what_it_resolved(
     );
     let resolved = dispatch.attempts.last().expect("attempt record");
     assert!(resolved.model.is_some(), "the resolved model is recorded");
-    assert_eq!(
-        resolved.effort,
-        Some(swage_protocol::client::settings::Effort::Low)
-    );
+    assert_eq!(resolved.effort, None, "the model takes no effort control");
     assert_eq!(resolved.turn_id, call.turn_id);
     assert_eq!(
         call.usage,

@@ -24,6 +24,12 @@ python_execute: PythonExecuteToolConfig,
  */
 max_output_bytes: number,
 /**
+ * How many of the most recent images that tool results carry reach
+ * a model that reads images as images; older ones reach it as the
+ * text naming where each is saved. Zero sends none. Unset, three.
+ */
+recent_result_images?: number | null,
+/**
  * The web search backend. Unset, web search is off.
  */
 search?: SearchProviderConfig | null,

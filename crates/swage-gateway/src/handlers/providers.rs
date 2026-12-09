@@ -41,6 +41,14 @@ pub async fn discover_draft_provider_models(
     ))
 }
 
+pub async fn describe_provider_capabilities(
+    Json(request): Json<swage_protocol::client::settings::ProviderCapabilitiesRequest>,
+) -> Result<Json<swage_protocol::client::settings::ProviderCapabilitiesResponse>, ApiError> {
+    Ok(Json(crate::settings::describe_provider_capabilities(
+        request,
+    )?))
+}
+
 fn ensure_codex_provider(state: &AppState, provider_id: &str) -> Result<(), ApiError> {
     let config = state.active_config();
     let provider = config

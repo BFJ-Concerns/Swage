@@ -6,6 +6,74 @@ All notable changes to Swage are documented in this file.
 
 ### Added
 
+- Each model says whether it reads images: `reads_images` in a model's
+  `capabilities`, set in Settings (the model row's **Reads images**, shown
+  where its provider can carry images) or through the `model_provider` tool,
+  defaults to what the provider's protocol can carry and cannot exceed it.
+  An image attachment for a model that reads none is refused at intake, and
+  `swage.model()` answers it as `reads_images`.
+- Any tool, built-in or a plugin's, can return images through an `images`
+  array in its JSON result, naming a file or carrying inline data; when the
+  call returns, the gateway saves a copy of each among the call's tool
+  output, reading a named file once with the call's own file access. A model that reads images is
+  sent the most recent ones in its provider's own form (three by default;
+  `[tools] recent_result_images` sets the count, and an unset count is drawn
+  through the experimentation seam); older ones, and every one for a model
+  that reads none, reach it as the text naming where each is saved. The
+  context budget counts each image carried by its size. Browser action
+  tools return their after-action screenshot this way.
+- Conversation plugins can read `context.conversationPosition` in tools,
+  slots, graph steps, hooks and reply controls. It counts earlier assistant
+  replies and turns with recorded history compaction on the selected branch.
+
+- The local audit store keeps one copy of each large inline base64 payload
+  in the events Swage's services record, such as each step of a turn (events
+  the database records on a state change keep theirs whole, as does an event
+  whose text would spell a registered secret once a payload is taken out),
+  returns the full metadata in the audit API, and removes a payload when its
+  last event is deleted.
+
+- Plugins can declare settings that vary by catalogue model. Settings →
+  Plugins and the `plugin_settings` tool edit the section defaults and
+  individual model overrides, and isolate handlers receive the values for
+  the model serving their turn.
+
+- A plugin's `plugin.toml` can declare where it attaches in the turn graph: a
+  `[graph]` table lists added steps (`id`, `slot`, `position` before or after)
+  and hooks (`point`, `mode`). Wherever the plugin is enabled, each turn
+  serves the active revision with those placements composed in, so no
+  revision needs writing for it, and plugins compose in name order after the
+  revision's own steps. A revision keeps control: placing the step among its live steps or
+  attaching the hook itself takes the placement over, a step ID one of its
+  shadow branches holds refuses it, and
+  `declined_placements` declines a plugin's placements. A placement the graph
+  cannot take is refused with the reason. `GET /api/turn-graph` and Settings
+  → Turn graph list every placement with its outcome, placed steps and hooks
+  carry `placed_by`, and each change is a `turn_graph_placements_changed`
+  audit event. Installing a plugin enables it in the same act, so its
+  placements serve with no second step: `POST /api/plugins` takes `enable`
+  (the whole install by default, one topic, or `unchanged`), and Settings →
+  Plugins offers the same choice beside the install field. The install
+  response, `GET /api/plugins` and Settings → Plugins show each placement a
+  plugin declares with its outcome, refusals included with their reason.
+- Agents can install and enable plugins when asked: the `plugin_package`
+  tool lists the installed plugins with their enablement and placements,
+  installs a package from a path on the gateway host and enables it (by
+  default in the conversation's topic), and enables or disables a plugin for
+  the install or a topic. It shares the service the HTTP routes use, so each
+  change is the same audit event, attributed to the calling session. In a
+  session that reviews calls, an install or enablement waits for the
+  person's approval even inside the sandbox, since the plugin's code runs
+  outside it, and the question shows what the plugin would bring in: how it
+  runs, its grants, tools, hooks, placements and the secrets it asks for.
+  The tool installs only from a place the session may already read,
+  including one a remembered answer allows it to read, so the question
+  shows the package the install would read, or says why it will be refused.
+  Any tool can now put such a note beneath its approval question
+  (`Tool::approval_note`).
+- Plugins can choose a model by catalogue key or unique alias in
+  `swage.complete`. Swage uses that entry's provider, credential and upstream
+  model ID, and records the catalogue key and provider in the audit trail.
 - The turn pipeline is a versioned graph: a declaration of the turn's steps and
   what fills each — the kernel's own, an installed plugin's slot, or a saved
   workflow — with hooks a plugin attaches at the inbound message, a tool call,
@@ -21,6 +89,15 @@ All notable changes to Swage are documented in this file.
   runs inside the session's sandbox; the process speaks the plugin-process
   contract (`swage-protocol`'s `plugin-process` schema) over a Unix socket, with
   host calls answered under the plugin's grants as the isolate's are.
+- A plugin's reply control can start a fresh reply: a handler that returns
+  `fresh_reply` has the request the reply answered sent again on a new branch,
+  as "Ask again" does, and the conversation opens it. In that turn the
+  plugin's own hooks, slots and steps read `context.replyRequest` — the
+  control, the reply, what the person typed in the control's field and the
+  `data` the handler handed on — and no other plugin is given it.
+- A fresh reply or curator instruction can name turn-graph steps whose
+  failures should be shown or end the turn. The conversation keeps each
+  reported reason with the reply, and the step audit records the outcome.
 
 - Plugins: a package directory with a `plugin.toml` manifest and a script installs from Settings → Plugins (or `POST /api/plugins`) into the data root as a new revision, loads in a V8 isolate of its own with heap and execution-time limits, and provides tools the model calls like built-ins. The manifest declares the tools, the host grants (`tools`), the secrets and the function the plugin is a variant of; the settings surface lists all of it with every revision, and enables a plugin for the install or for one topic (`PUT /api/plugins/{name}/enablement`) — a session elsewhere does not see its tools. A script reaches the session only through the host API: `swage.callTool` runs the named tool through the session's own dispatcher, under its grants, approvals and record, as a nested call. Installs, enablement changes and isolate terminations are audit events (`plugin_installed`, `plugin_enabled`, `plugin_disabled`, `plugin_terminated`).
 - A sandboxed command reads broadly and writes narrowly: everything the host can see is readable except the private paths it masks (SSH and GnuPG keys, cloud and cluster credentials, plaintext token files, package-registry tokens, the gateway's data root), and writes go only to the workspace, its git metadata, temporary space, the shared build and package caches (Cargo's `registry` and `git` in its home, `CARGO_HOME` where the operator sets it; each created first where its tool is installed) and attachments granted write, so building, committing, pushing and fetching dependencies need no per-topic configuration.
@@ -211,14 +288,25 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
+- Plugin installs use saved revision history to choose the next number and
+  preserve existing packages if an install fails. Settings → Plugins and
+  `GET /api/plugins` show plugins with no active revision, including their
+  saved history.
+
+- Every GPT model from GPT-5 on, other than the chat-tuned ones, is asked for short replies on OpenAI's own Responses endpoint, dated snapshots and newer models included, where only four named models were. A model's `short_replies` capability sets it either way.
+- On a machine with no certificate store, `swage run` reaches a plain-HTTP gateway, and model discovery in Settings and a plugin provider's model listing reach a plain-HTTP address, as they do elsewhere; an HTTPS address fails with the cause in words where discovery used to panic and `swage run` said only "builder error". A turn to a plain-HTTP provider works on such a machine too.
+- Failed workflow workers count their reported tokens against the run's
+  budget, including when worktree completion fails. Workers that fail
+  before calling a provider leave the budget complete.
+- Stopping a turn during workflow preparation leaves no run behind. A
+  stop after the run is recorded cancels it.
+- `workflow_save` explains when the script header supplies the name or
+  description, which metadata an update keeps, and how to save a copy.
 - Workflow budget readings include settled usage on every provider route.
 - Wind-down journal entries identify the ledger whose working allowance ran out.
 - `run_event_post` accepts only runs in the calling session's topic.
 - Schedule gates read up to five open workflow runs, five unseen workflow
   endings and five pending events per open run.
-- `workflow_save` explains when the script's header supplies the name and
-  when an update keeps the existing name.
-
 - A turn that ended without a reply can be opened in the turn inspector from its last message, so a turn that failed before the model answered can still be looked into.
 - A turn that fails before its agent runs — refused at admission because a configuration file cannot be read, or stopped by a draw, delivery or assembly failure — keeps the message it was asked and the cause it was shown, so the conversation reads the same after a reload and `GET /api/turns/{id}` carries the cause in `failure_message`. A memory curation pass whose topic configuration cannot be read fails its turn instead of leaving it pending, so the next pass runs once the file is mended.
 - A branch taken from a failed reply says why the turn failed, as the conversation it was taken from does.

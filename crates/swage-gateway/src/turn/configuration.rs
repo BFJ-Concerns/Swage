@@ -179,6 +179,7 @@ pub(crate) fn build_agent_config_with_workspace(
     let mut agent_config =
         AgentConfig::new(agent_id).with_tool_root(&tool_root.path, allowed_paths, tool_root.source);
     agent_config.compaction_threshold = compaction_threshold(config);
+    agent_config.accepts_supplied_reasoning = super::accepts_supplied_reasoning(config);
     agent_config.skip_permissions = config.dangerously_skip_permissions;
     agent_config.max_identical_tool_failures = config.runtime.tools.max_identical_failures;
     agent_config.message_lifetime_secs = config.runtime.communication.message_ttl_secs;
@@ -190,6 +191,8 @@ pub(crate) fn build_agent_config_with_workspace(
     if let Some(schema) = output_schema_override.or_else(|| config.output.schema.clone()) {
         agent_config = agent_config.with_output_schema(schema, config.output.max_retries);
     }
+    agent_config.recent_result_images = turn_recent_result_images(config, None);
+    agent_config.reads_images = turn_reads_images(config);
     if let Some(model) = config.models.default_model() {
         agent_config.reasoning_replay = turn_reasoning_replay(config, model, None);
         if let Some(preset_id) = model.generation_preset.as_deref()
@@ -211,22 +214,75 @@ pub(crate) fn build_agent_config_with_workspace(
 /// How far `model`'s earlier reasoning is sent back on a turn `config` runs:
 /// its own setting; where it sets none, the reach a session's draw names in
 /// place of the default (`drawn`); otherwise its provider's default. A model
-/// whose provider is not configured is sent none.
+/// whose provider is missing or cannot replay reasoning is sent none.
 pub(crate) fn turn_reasoning_replay(
     config: &swage_config::ResolvedConfig,
     model: &swage_config::ModelEndpointConfig,
     drawn: Option<swage_core::ReasoningReplay>,
 ) -> swage_core::ReasoningReplay {
-    config.providers.entries.get(&model.provider_id).map_or(
-        swage_core::ReasoningReplay::Off,
-        |provider| {
-            model
-                .capabilities
-                .reasoning_replay
-                .or(drawn)
-                .unwrap_or_else(|| provider.protocol.default_reasoning_replay())
-        },
-    )
+    config
+        .providers
+        .entries
+        .get(&model.provider_id)
+        .map_or(swage_core::ReasoningReplay::Off, |provider| {
+            model.reasoning_replay(&provider.protocol, drawn)
+        })
+}
+
+/// Whether a session's draw can decide how many tool-result images a turn
+/// `config` runs sends: its model reads images and no count is configured.
+pub(crate) fn recent_result_images_drawn(config: &swage_config::ResolvedConfig) -> bool {
+    reads_images(config) && config.runtime.tools.recent_result_images.is_none()
+}
+
+fn reads_images(config: &swage_config::ResolvedConfig) -> bool {
+    config
+        .session_model()
+        .is_some_and(|model| model.reads_images.answer)
+}
+
+/// Whether a turn `config` runs sends its model images: false only where
+/// the routed model answers that it reads none. With no routed model the
+/// adapter alone decides what it sends.
+pub(crate) fn turn_reads_images(config: &swage_config::ResolvedConfig) -> bool {
+    config
+        .session_model()
+        .is_none_or(|model| model.reads_images.answer)
+}
+
+/// How many of the most recent tool-result images a turn `config` runs
+/// sends its model as images: none where the model reads no images; else the
+/// configured count; where none is configured, the count a session's draw
+/// names (`drawn`); otherwise the authored count.
+pub(crate) fn turn_recent_result_images(
+    config: &swage_config::ResolvedConfig,
+    drawn: Option<u32>,
+) -> u32 {
+    if !reads_images(config) {
+        return 0;
+    }
+    config
+        .runtime
+        .tools
+        .recent_result_images
+        .or(drawn)
+        .unwrap_or(swage_core::AUTHORED_RECENT_RESULT_IMAGES)
+}
+
+/// `config` with the short-replies answer a session drew given to every
+/// model that sets none of its own, so the turn's provider asks as the draw
+/// says. A model's own setting is the person's choice and wins over a draw;
+/// `None`, the authored default, leaves `config` as it is.
+pub(crate) fn with_drawn_short_replies(
+    mut config: swage_config::ResolvedConfig,
+    drawn: Option<bool>,
+) -> swage_config::ResolvedConfig {
+    if let Some(drawn) = drawn {
+        for model in config.models.entries.values_mut() {
+            model.capabilities.short_replies.get_or_insert(drawn);
+        }
+    }
+    config
 }
 
 pub(crate) async fn build_agent_config_for_topic_workspace(
@@ -417,20 +473,42 @@ pub(crate) fn load_session_config(
 /// A definition that fails to resolve falls open to the file configuration:
 /// a broken definition must not brick the agent. A present but invalid scope
 /// file still fails.
+///
+/// `instructions`, when given, stand in for the definition's own for this
+/// one run (a plugin's turn that names its own); with no definition to
+/// stand in for, the run is refused rather than left without them.
 pub(crate) async fn load_agent_config(
     state: &AppState,
     scope: &ScopeLocation,
     agent_id: &str,
     topic_id: Uuid,
+    instructions: Option<&str>,
 ) -> Result<swage_config::ResolvedConfig, GatewayError> {
     let config = load_session_config(state, scope, agent_id)?;
-    match crate::service::resolve_effective_agent_definition(
+    let resolved = crate::service::resolve_effective_agent_definition(
         state.storage.as_ref(),
         agent_id,
         topic_id,
     )
-    .await
-    {
+    .await;
+    if let Some(instructions) = instructions {
+        let mut definition = match resolved {
+            Ok(Some(definition)) => definition.definition,
+            Ok(None) => {
+                return Err(GatewayError::ConfigError(format!(
+                    "agent {agent_id} has no definition whose instructions this turn could replace"
+                )));
+            }
+            Err(error) => {
+                return Err(GatewayError::ConfigError(format!(
+                    "agent {agent_id}'s definition could not be read, so this turn's instructions cannot stand in for it: {error}"
+                )));
+            }
+        };
+        instructions.clone_into(&mut definition.instructions);
+        return Ok(apply_agent_definition(config, &definition));
+    }
+    match resolved {
         Ok(Some(definition)) => Ok(apply_agent_definition(config, &definition.definition)),
         Ok(None) => Ok(config),
         Err(error) => {
@@ -669,18 +747,24 @@ fn expanded_approval_entries(
         .collect()
 }
 
-/// What a turn's tools may do: the grants of `config`, bundles expanded,
-/// and the `approvals` its calls meet as its dispatcher enforces them
+/// What a turn's tools may do: the grants its dispatcher decides calls
+/// under (`ToolDispatcher::permissions`), bundles expanded, and the
+/// `approvals` its calls meet as that dispatcher enforces them
 /// (`ToolDispatcher::enforced_approvals`), written as approval entries are
-/// configured.
+/// configured. The dispatcher's grants, not the configuration's, so the
+/// install's denials that a topic's own list replaces still show.
 pub(crate) fn effective_tool_permissions_record(
-    config: &swage_config::ResolvedConfig,
+    permissions: &swage_tool::permission::PermissionConfig,
     approvals: &[swage_tool::permission::RequireApprovalEntry],
 ) -> swage_protocol::client::context::EffectiveToolPermissions {
-    let permissions = &config.runtime.tools.permissions;
-    let allow = expanded_allow(permissions)
-        .map(|tools| tools.into_iter().collect::<Vec<_>>())
-        .unwrap_or_else(|| vec!["*".to_string()]);
+    let allow = if permissions.allow.iter().any(|tool| tool == "*") {
+        vec!["*".to_string()]
+    } else {
+        let bundles = permissions.bundles.clone().into_iter().collect();
+        expanded_names(permissions.allow.clone(), &bundles)
+            .into_iter()
+            .collect()
+    };
     let approvals: Vec<_> = approvals
         .iter()
         .map(|entry| match (entry.timeout_secs, &entry.timeout_policy) {
@@ -867,10 +951,59 @@ mod tests {
     use super::*;
     use swage_config::RESERVED_WORKFLOW_AGENT_ID;
 
+    /// A model that reads no images is sent none; otherwise a configured
+    /// count wins over a draw, a draw over the authored count.
+    #[test]
+    fn recent_result_images_follow_the_model_then_the_setting_then_a_draw() {
+        let config = |reads_images, configured| {
+            let mut config = swage_config::ResolvedConfig::default();
+            config.providers.entries.insert(
+                "house".into(),
+                swage_config::ProviderEndpointConfig {
+                    protocol: swage_config::Protocol::Anthropic,
+                    ..Default::default()
+                },
+            );
+            config.models.default = "m".into();
+            config.models.entries.insert(
+                "m".into(),
+                swage_config::ModelEndpointConfig {
+                    provider_id: "house".into(),
+                    model_id: "m".into(),
+                    capabilities: swage_config::ModelCapabilitiesConfig {
+                        reads_images,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            config.runtime.tools.recent_result_images = configured;
+            config
+        };
+        assert_eq!(
+            turn_recent_result_images(&config(None, None), None),
+            swage_core::AUTHORED_RECENT_RESULT_IMAGES
+        );
+        assert_eq!(turn_recent_result_images(&config(None, None), Some(1)), 1);
+        assert_eq!(
+            turn_recent_result_images(&config(None, Some(5)), Some(1)),
+            5
+        );
+        assert_eq!(
+            turn_recent_result_images(&config(Some(false), Some(5)), Some(1)),
+            0
+        );
+        assert_eq!(
+            turn_recent_result_images(&swage_config::ResolvedConfig::default(), None),
+            0,
+            "a turn with no routed model is sent no images"
+        );
+    }
+
     /// A model's own setting decides how far its reasoning is sent back,
     /// whatever a session's draw names; a draw decides only for a model that
     /// sets none; with neither, the provider's default applies, and a model
-    /// whose provider is not configured is sent none.
+    /// whose provider is missing or cannot replay reasoning is sent none.
     #[test]
     fn a_draw_moves_only_the_default_reach_and_never_a_models_own_setting() {
         use swage_core::ReasoningReplay::{EveryRequest, Off, ToolRounds};
@@ -906,6 +1039,53 @@ mod tests {
         assert_eq!(
             turn_reasoning_replay(&config, &model("elsewhere", None), Some(EveryRequest)),
             Off
+        );
+        for protocol in [
+            swage_config::Protocol::Codex,
+            swage_config::Protocol::Plugin,
+        ] {
+            config.providers.entries.get_mut("house").unwrap().protocol = protocol;
+            for override_reach in [None, Some(EveryRequest)] {
+                assert_eq!(
+                    turn_reasoning_replay(
+                        &config,
+                        &model("house", override_reach),
+                        Some(ToolRounds)
+                    ),
+                    Off,
+                );
+            }
+        }
+    }
+
+    /// A session's short-replies draw answers for every model that sets
+    /// nothing of its own, never for one that does; the authored default
+    /// leaves the configuration as it is.
+    #[test]
+    fn a_short_replies_draw_answers_only_for_models_that_set_none() {
+        let mut config = swage_config::ResolvedConfig::default();
+        for (key, own) in [("unset", None), ("set", Some(false))] {
+            config.models.entries.insert(
+                key.into(),
+                swage_config::ModelEndpointConfig {
+                    capabilities: swage_config::ModelCapabilitiesConfig {
+                        short_replies: own,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+
+        assert_eq!(with_drawn_short_replies(config.clone(), None), config);
+        let drawn = with_drawn_short_replies(config, Some(true));
+        assert_eq!(
+            drawn.models.entries["unset"].capabilities.short_replies,
+            Some(true)
+        );
+        assert_eq!(
+            drawn.models.entries["set"].capabilities.short_replies,
+            Some(false)
         );
     }
 
@@ -1337,10 +1517,38 @@ mod tests {
             require_approval: crate::turn::expand_require_approval_entries(config),
         };
         serde_json::to_value(effective_tool_permissions_record(
-            config,
+            &grants,
             &swage_tool::dispatch::enforced_approvals(&grants, policy.as_ref(), tools),
         ))
         .unwrap()
+    }
+
+    /// A topic's own deny list replaces the install's in its resolved
+    /// configuration, but the dispatcher still refuses what the install
+    /// denies, so the record names both, and the allowed bundles it lists
+    /// are the tools they hold.
+    #[test]
+    fn effective_permission_record_names_the_install_denials_a_topic_list_replaced() {
+        let mut install = swage_config::ResolvedConfig::default();
+        install.runtime.tools.permissions.deny = vec!["shell".into()];
+        let mut topic = swage_config::ResolvedConfig::default();
+        topic.runtime.tools.permissions.deny = vec!["web_search".into()];
+        topic.runtime.tools.permissions.allow = vec!["files".into(), "url_fetch".into()];
+        topic.runtime.tools.permissions.bundles = [(
+            "files".into(),
+            vec!["file_write".into(), "file_read".into()],
+        )]
+        .into();
+
+        let permissions = super::super::build_permission_config(
+            &topic,
+            &install,
+            &crate::question::SessionAnswers::default(),
+        );
+        let record = effective_tool_permissions_record(&permissions, &[]);
+
+        assert_eq!(record.deny, vec!["web_search", "shell"]);
+        assert_eq!(record.allow, vec!["file_read", "file_write", "url_fetch"]);
     }
 
     /// The record's approvals are the ones the turn's call policy enforces:

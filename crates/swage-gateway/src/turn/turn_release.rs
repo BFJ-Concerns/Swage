@@ -94,22 +94,56 @@ pub(crate) async fn flush_turn_events(state: &AppState, turn_id: Uuid) -> bool {
     true
 }
 
-/// Record the turn's terminal state. While the turn holds its session, an
-/// acknowledged Stop makes the ending a cancellation (`ownership::conclude`).
+/// Record the turn's terminal state and return the state the turn's row now
+/// holds. While the turn holds its session, an acknowledged Stop makes the
+/// ending a cancellation (`ownership::conclude`); a terminal state another
+/// path recorded first, such as shutdown's interruption, stands.
 /// The session itself is handed on by the turn's owner (`hand_off`).
 pub(crate) async fn record_terminal_state(
     state: &AppState,
     session_id: Uuid,
     turn_id: Uuid,
     turn_state: TurnState,
-) -> Result<(), GatewayError> {
+) -> Result<TurnState, GatewayError> {
     let turn_state = state
         .turn_ownership
         .session(session_id)
         .conclude(turn_id, turn_state)
         .await;
-    state.storage.update_turn_state(turn_id, turn_state).await?;
-    Ok(())
+    state
+        .storage
+        .update_turn_state(turn_id, turn_state.clone())
+        .await?;
+    let recorded = state.storage.get_turn(turn_id).await?;
+    Ok(recorded.map_or(turn_state, |turn| turn.state))
+}
+
+/// Settle a reply whose graph dependency failed before the runtime started,
+/// tell its session how it ended, and return the state it settled in: failed,
+/// cancelled where a Stop was acknowledged first, or interrupted where a
+/// shutdown recorded its interruption first.
+pub(super) async fn end_on_required_step(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    reason: &str,
+    events: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
+) -> Result<TurnState, GatewayError> {
+    let settled = record_terminal_state(state, session_id, turn_id, TurnState::Failed).await?;
+    let event = match settled {
+        TurnState::Cancelled => ServerEvent::Cancelled { turn_id },
+        TurnState::Interrupted => ServerEvent::Error {
+            code: "gateway_shutdown".into(),
+            message: crate::shutdown::TURN_SHUTDOWN_REASON.into(),
+        },
+        _ => ServerEvent::TurnFailed {
+            turn_id,
+            code: "required_step_failed".into(),
+            message: reason.into(),
+        },
+    };
+    let _ = events.send(event);
+    Ok(settled)
 }
 
 /// What the conversation keeps of a message a plugin refused: the message
@@ -170,7 +204,8 @@ pub(super) async fn record_inbound_refusal(
         )
         .await;
     }
-    record_terminal_state(state, session_id, turn_id, ending).await
+    record_terminal_state(state, session_id, turn_id, ending).await?;
+    Ok(())
 }
 
 /// Settle one queued message refused at admission while the turn that
@@ -347,7 +382,7 @@ async fn settle_failed_turn_records(
 /// Flush the live events and publish the transcript rows needed to settle
 /// the view before another turn takes the session. A view that opened
 /// mid-turn may have missed the beginning of the reply or its tool calls.
-pub(super) async fn publish_recorded_ending(
+pub(crate) async fn publish_recorded_ending(
     state: &AppState,
     session_id: Uuid,
     turn_id: Uuid,
@@ -389,6 +424,16 @@ async fn announce_ending_rows(
         let event = match message.role.as_str() {
             "user" if announce_request && message.origin == swage_storage::MessageOrigin::User => {
                 ServerEvent::RequestRecorded {
+                    session_id,
+                    message,
+                }
+            }
+            "user"
+                if message.origin == swage_storage::MessageOrigin::Platform
+                    && (message.failure_message.is_some()
+                        || !message.step_failure_notices.is_empty()) =>
+            {
+                ServerEvent::MessageAppended {
                     session_id,
                     message,
                 }

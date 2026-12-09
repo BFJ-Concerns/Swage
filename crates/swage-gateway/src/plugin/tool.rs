@@ -18,6 +18,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use swage_core::ToolError;
 use swage_plugin::{HostCallFailure, InvocationContext, PluginError, PluginHost, ToolDeclaration};
+use swage_protocol::plugin::ConversationPosition;
 use swage_python::NestedToolHost;
 use swage_tool::context::{ToolContext, serialise_tool_context};
 use uuid::Uuid;
@@ -35,6 +36,7 @@ pub struct PluginTool {
     /// turn's dispatcher to answer it.
     calls_tools: bool,
     execution: super::Execution,
+    conversation_position: Option<ConversationPosition>,
 }
 
 impl PluginTool {
@@ -51,6 +53,7 @@ impl PluginTool {
             declaration,
             calls_tools,
             execution,
+            conversation_position: None,
         }
     }
 
@@ -63,13 +66,19 @@ impl PluginTool {
 pub(super) struct BoundTool {
     declaration: ToolDeclaration,
     binding: super::function::FunctionBinding,
+    conversation_position: Option<ConversationPosition>,
 }
 
 impl PluginTool {
-    pub(super) fn bound(self, binding: super::function::FunctionBinding) -> BoundTool {
+    pub(super) fn bound(
+        self,
+        binding: super::function::FunctionBinding,
+        conversation_position: Option<ConversationPosition>,
+    ) -> BoundTool {
         BoundTool {
             declaration: self.declaration,
             binding,
+            conversation_position,
         }
     }
 }
@@ -98,13 +107,14 @@ impl Tool for BoundTool {
             self.name(),
             "a plugin tool runs inside a gateway turn",
         )?;
-        let tool = gateway
+        let mut tool = gateway
             .app_state()
             .and_then(|state| self.binding.tool(&state.plugins))
             .ok_or_else(|| ToolError::ExecutionFailed {
                 name: self.name().to_owned(),
                 message: "The offered tool is unavailable. Try again on the next turn.".to_owned(),
             })?;
+        tool.conversation_position = self.conversation_position;
         tool.execute(params, ctx).await
     }
 }
@@ -191,7 +201,6 @@ impl Tool for PluginTool {
                 name: self.name().to_owned(),
                 turn_id: ctx.turn_id(),
                 parent_call_id: Some(call_id.clone()),
-                default_model: None,
             },
         });
         let context = InvocationContext {
@@ -199,6 +208,8 @@ impl Tool for PluginTool {
             agent_id: ctx.agent_id().to_owned(),
             call_id: Some(call_id.clone()),
             working_directory: ctx.working_directory().display().to_string(),
+            conversation_position: self.conversation_position,
+            reply_request: None,
         };
         let outcome = match &self.execution {
             super::Execution::Isolate(runtime) => {
@@ -282,19 +293,32 @@ impl PluginHost for GatewayPluginHost {
     async fn complete(&self, request: Value) -> Result<Value, HostCallFailure> {
         let config = self
             .completion_config
-            .as_deref()
+            .as_ref()
             .ok_or_else(|| HostCallFailure {
                 name: "HostUnavailableError".to_owned(),
                 message: "the conversation's model configuration is unavailable".to_owned(),
             })?;
-        completion::complete_for_conversation(
+        completion::complete(
             &self.state,
-            config,
+            Arc::clone(config),
             &self.lifetime,
             &self.caller,
+            None,
             request,
         )
         .await
+    }
+
+    async fn model(
+        &self,
+    ) -> Result<swage_protocol::plugin::isolate::SessionModel, HostCallFailure> {
+        self.completion_config
+            .as_deref()
+            .and_then(swage_config::ResolvedConfig::session_model)
+            .ok_or_else(|| HostCallFailure {
+                name: "HostUnavailableError".to_owned(),
+                message: "the conversation's model is not a configured catalogue model".to_owned(),
+            })
     }
 
     async fn read_secret(&self, name: &str) -> Result<String, HostCallFailure> {
@@ -703,6 +727,110 @@ mod tests {
         }).await.expect("dropping the tool call stops its completion while the endpoint still holds the connection");
         assert_eq!(interrupted.metadata["function"], "compose");
         assert_eq!(interrupted.metadata["parent_call_id"], "call-interrupted");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tool_reads_the_conversation_s_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let (session_id, _) = turn_in_a_session(&storage).await;
+        let mut config = swage_config::ResolvedConfig::default();
+        config.providers.default = "house".into();
+        config.providers.entries.insert(
+            "house".into(),
+            swage_config::ProviderEndpointConfig {
+                protocol: swage_config::Protocol::Anthropic,
+                ..Default::default()
+            },
+        );
+        config.models.default = "house-model".into();
+        let mut model = swage_config::ModelEndpointConfig {
+            provider_id: "house".into(),
+            model_id: "house-1".into(),
+            ..Default::default()
+        };
+        model.capabilities.accepts_supplied_reasoning = Some(true);
+        model.capabilities.reads_images = Some(false);
+        config.models.entries.insert("house-model".into(), model);
+        let state = AppState::new_with_config_root(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            Arc::new(crate::test_support::MockProvider::with_failing_completions(
+                Vec::new(),
+            )),
+            config.clone(),
+            ToolDispatcher::allow_all(Vec::new()),
+            None,
+            dir.path().to_path_buf(),
+        );
+        let manifest = PluginManifest::parse(
+            r#"
+            name = "probe"
+            version = "1"
+            description = "Reads the model."
+            script = "plugin.js"
+            [[provides.tools]]
+            name = "inspect"
+            description = "Inspect."
+            parameters = { type = "object" }
+            "#,
+        )
+        .unwrap();
+        let runtime = swage_plugin::PluginRuntime::start(
+            manifest.clone(),
+            r#"swage.provide.tool("inspect", async () =>
+                swage.model().catch((error) => error.name));"#
+                .to_owned(),
+        )
+        .await
+        .unwrap();
+        let tool = PluginTool::new(
+            "probe".into(),
+            1,
+            manifest.provides.tools[0].clone(),
+            false,
+            super::super::Execution::Isolate(runtime),
+        );
+        let strategy = |config: Option<swage_config::ResolvedConfig>| {
+            let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+            let strategy = GatewayExecutionStrategy::new(
+                None,
+                ws_tx,
+                None,
+                state.secret_manager.clone(),
+                storage.clone(),
+                Some(state.clone()),
+            );
+            match config {
+                Some(config) => strategy.with_plugin_completion_config(Arc::new(config)),
+                None => strategy,
+            }
+        };
+        let mut ctx = MockToolContext::new("agent-a", session_id.to_string());
+        ctx.call_id = Some("call-inspect".into());
+
+        let answer = strategy(Some(config))
+            .execute(&tool, "inspect", &serde_json::json!({}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(answer["model"], "house-model");
+        assert_eq!(answer["accepts_supplied_reasoning"]["answer"], true);
+        assert_eq!(
+            answer["accepts_supplied_reasoning"]["why"],
+            "This model's settings say so."
+        );
+        assert_eq!(answer["drops_earlier_reasoning"]["answer"], false);
+        assert_eq!(answer["reads_images"]["answer"], false);
+        assert_eq!(
+            answer["reads_images"]["why"],
+            "This model's settings say so."
+        );
+
+        let refused = strategy(None)
+            .execute(&tool, "inspect", &serde_json::json!({}), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(refused, "HostUnavailableError");
     }
 
     /// Without the session dispatcher nothing can gate the plugin's calls,

@@ -9,12 +9,12 @@
  * handlers, so these tests mount App itself and exercise the real controls,
  * with the HTTP and WebSocket boundaries mocked.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { flushSync, mount, tick, unmount } from "svelte";
 import * as workSurface from "../api/work-surface";
 import type { ServerEvent } from "../types";
 import App from "../../App.svelte";
-import { createConversation, getConversation, listConversations } from "../api/conversations";
+import { abandonThread, createConversation, getConversation, getThread, listBranches, listConversations } from "../api/conversations";
 import { listTopics } from "../api/topics";
 import { createMaterial } from "../api/materials";
 import { ApiError } from "../api/error";
@@ -268,13 +268,18 @@ describe("ambient channel control path", () => {
     expect(wsClient.connect).toHaveBeenLastCalledWith("conv-2");
   });
 
-  async function sendDraft(): Promise<void> {
-    await tick();
+  function fillDraft(text: string): HTMLTextAreaElement {
     const draft = document.querySelector<HTMLTextAreaElement>("textarea")!;
     flushSync(() => {
-      draft.value = "First message";
+      draft.value = text;
       draft.dispatchEvent(new Event("input", { bubbles: true }));
     });
+    return draft;
+  }
+
+  async function sendDraft(): Promise<void> {
+    await tick();
+    fillDraft("First message");
     flushSync(() => document.querySelector<HTMLButtonElement>(".action.send")!.click());
   }
 
@@ -365,6 +370,379 @@ describe("ambient channel control path", () => {
         expect(replies()[1].textContent).toContain("A reply to the next request.");
         expect(document.querySelector(".tool-calls-live")).not.toBeNull();
       }
+    },
+  );
+
+  it("settles a finished turn when the person retries a failed reconnect read", async () => {
+    const session = { ...detail("conv-1"), root_thread_id: "root-1" };
+    const read = vi.mocked(getConversation);
+    read.mockResolvedValueOnce(session);
+    await mountAppOnConversation();
+    const setStatus = wsClient.onStatusChange.mock.lastCall![0];
+    const receive = wsClient.onEvent.mock.lastCall![0];
+    setStatus("connected");
+    await sendDraft();
+    const clientId = wsClient.send.mock.lastCall![0].client_id;
+    receive({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: clientId });
+    receive({ type: "token", content: "Partial reply" });
+
+    read.mockRejectedValueOnce(new Error("gateway unavailable"));
+    setStatus("reconnecting");
+    setStatus("connected");
+    const retry = () => Array.from(document.querySelectorAll("button"))
+      .find((button) => button.textContent?.trim() === "Retry reading thread");
+    await vi.waitFor(() => expect(retry()).toBeDefined());
+    expect(document.querySelector(".action.stop")).not.toBeNull();
+
+    const turn = { thread_id: "root-1", turn_id: "turn-1", turn_state: "completed" as const };
+    read.mockResolvedValueOnce({
+      ...session,
+      messages: [
+        { ...turn, id: "request-1", client_id: clientId, role: "user", content: "First message", timestamp: "2026-08-29T10:00:02Z" },
+        { ...turn, id: "reply-1", role: "assistant", content: "Complete reply", timestamp: "2026-08-29T10:00:03Z" },
+      ],
+    });
+    retry()!.click();
+
+    await vi.waitFor(() => expect(document.querySelector(".action.stop")).toBeNull());
+    expect(retry()).toBeUndefined();
+    const replies = document.querySelectorAll('[aria-label="Assistant message"]');
+    expect(replies).toHaveLength(1);
+    expect(replies[0].textContent).toContain("Complete reply");
+    expect(document.querySelector(".action.send")).not.toBeNull();
+  });
+
+  it.each(["socket announcement", "queue read", "transcript read", "delivery failure"])(
+    "updates a waiting message from a %s while a reply is live",
+    async (source) => {
+      await mountAppOnConversation();
+      const setStatus = wsClient.onStatusChange.mock.lastCall![0];
+      const receive = wsClient.onEvent.mock.lastCall![0];
+      setStatus("connected");
+      await sendDraft();
+      const first = wsClient.send.mock.lastCall![0].client_id;
+      receive({ type: "turn_started", turn_id: "turn-1", thread_id: "root-1", client_id: first });
+      receive({ type: "token", content: "Working on it." });
+      await tick();
+
+      const draft = document.querySelector<HTMLTextAreaElement>("textarea")!;
+      flushSync(() => {
+        draft.value = "A follow-up";
+        draft.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      flushSync(() => draft.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+      await tick();
+      const followUp = wsClient.send.mock.lastCall![0];
+      expect(followUp).toMatchObject({ type: "send_message", content: "A follow-up" });
+      const waiting = () => document.querySelector('[aria-label="Waiting message"]');
+      expect(waiting()?.textContent).toContain("A follow-up");
+      expect(waiting()?.textContent).toContain("waiting");
+
+      if (source === "delivery failure") {
+        const message = "Not connected to the conversation — the message was not sent.";
+        receive({ type: "error", code: "not_connected", message, deliveryClientId: followUp.client_id });
+        receive({ type: "token", content: " Still answering." });
+        await tick();
+        expect(waiting()?.textContent).toContain(message);
+        expect(document.querySelector('[aria-label="Assistant message"]')?.textContent).toContain("Still answering.");
+        expect(document.body.textContent).not.toContain("Provider settings");
+        return;
+      }
+
+      const queued = {
+        id: "queued-1", client_id: followUp.client_id, thread_id: "root-1", origin: "user" as const,
+        content: "A follow-up", queued_at: "2026-12-08T00:00:00Z",
+      };
+      if (source === "socket announcement") {
+        receive({ type: "message_queued", session_id: "conv-1", queued });
+      } else {
+        const getDetail = vi.mocked(getConversation);
+        getDetail.mockImplementation(async (id: string) => {
+          const record = detail(id);
+          if (id !== "conv-1") return record;
+          return {
+            ...record,
+            root_thread_id: "root-1",
+            ...(source === "queue read" ? { queued: [queued] } : {
+              messages: [...record.messages, {
+                id: "request-2", client_id: followUp.client_id, thread_id: "root-1",
+                role: "user", origin: "user", content: "A follow-up", timestamp: "2026-12-08T00:00:00Z",
+                turn_id: "turn-2", turn_state: "completed",
+              }],
+            }),
+          };
+        });
+        onTestFinished(() => { getDetail.mockImplementation(async (id: string) => detail(id)); });
+        function select(id: string): void {
+          const selector = document.querySelector<HTMLSelectElement>('select[aria-label="Active conversation"]')!;
+          selector.value = id;
+          selector.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+        select("conv-2");
+        await vi.waitFor(() => expect(document.body.textContent).toContain("History of conv-2"));
+        select("conv-1");
+      }
+      await vi.waitFor(() => {
+        const confirmed = document.querySelectorAll(source === "transcript read"
+          ? '[aria-label="Your message"]' : '[aria-label="Queued message"]');
+        expect([...confirmed].map((row) => row.textContent)).toEqual(
+          expect.arrayContaining([expect.stringContaining("A follow-up")]),
+        );
+        expect(waiting()).toBeNull();
+      });
+    },
+  );
+
+  it.each(["abandoned", "idle"] as const)(
+    "opens and scrolls to a branch source when both threads have that message position (%s)",
+    async branchState => {
+      const main = detail("conv-1");
+      const message = { ...main.messages[0]!, position: 12 };
+      vi.mocked(getConversation).mockResolvedValue({
+        ...main, root_thread_id: "root-1", messages: [message],
+      });
+      vi.mocked(listBranches).mockResolvedValue([{
+        child_thread_id: "branch-1", parent_thread_id: "root-1",
+        branched_from_message_id: "m-0", branched_from_preview: null,
+        state: branchState, created_at: "2026-08-29T10:00:01Z",
+      }]);
+      const readBranch = vi.mocked(getThread);
+      const branchRecord = {
+        id: "branch-1", session_id: "conv-1", agent_id: "gateway", state: branchState,
+        messages: [{ ...message, content: "Cited statement", thread_id: "branch-1" }],
+      };
+      readBranch.mockResolvedValueOnce(branchRecord);
+      if (branchState === "abandoned") readBranch.mockResolvedValueOnce(branchRecord);
+      onTestFinished(() => {
+        vi.mocked(getConversation).mockImplementation(async id => detail(id));
+        vi.mocked(listBranches).mockResolvedValue([]);
+      });
+
+      const scrolledTo: string[] = [];
+      const restoreScroll = Object.getOwnPropertyDescriptor(Element.prototype, "scrollIntoView");
+      Object.defineProperty(Element.prototype, "scrollIntoView", {
+        configurable: true,
+        value(this: Element) { scrolledTo.push(this.id); },
+      });
+      onTestFinished(() => {
+        if (restoreScroll) Object.defineProperty(Element.prototype, "scrollIntoView", restoreScroll);
+        else Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+      });
+
+      window.history.replaceState({}, "", "/conversations/conv-1?branch=branch-1#branch-branch-1-message-12");
+      component = mount(App, { target: document.body });
+      await vi.waitFor(() => {
+        expect(readBranch).toHaveBeenCalledWith("branch-1");
+        expect(document.querySelector(".source-target")?.textContent).toContain("Cited statement");
+        expect(scrolledTo).toContain("branch-branch-1-message-12");
+      });
+      expect(document.getElementById("message-12")).toBeNull();
+
+      if (branchState === "idle") {
+        vi.mocked(abandonThread).mockResolvedValueOnce({ ...branchRecord, state: "abandoned" });
+        document.querySelector<HTMLButtonElement>('button[aria-label="Abandon branch"]')!.click();
+        await vi.waitFor(() => expect(document.getElementById("message-12")?.textContent)
+          .toContain("History of conv-1"));
+        expect(abandonThread).toHaveBeenCalledWith("branch-1");
+        expect(window.location.pathname + window.location.search + window.location.hash)
+          .toBe("/conversations/conv-1");
+        expect(document.querySelector(".source-target")).toBeNull();
+        return;
+      }
+
+      expect(document.body.textContent).toContain("This branch is abandoned");
+
+      const threads = document.querySelector<HTMLSelectElement>('select[aria-label="Active thread"]')!;
+      function selectThread(threadId: string) {
+        threads.value = threadId;
+        threads.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+
+      const historyLength = window.history.length;
+      selectThread("");
+      await vi.waitFor(() => expect(document.getElementById("message-12")?.textContent)
+        .toContain("History of conv-1"));
+      expect(window.location.pathname + window.location.search + window.location.hash)
+        .toBe("/conversations/conv-1");
+
+      selectThread("branch-1");
+      await vi.waitFor(() => expect(document.getElementById("branch-branch-1-message-12")?.textContent)
+        .toContain("Cited statement"));
+      expect(window.location.search).toBe("?branch=branch-1");
+      expect(window.location.hash).toBe("");
+      expect(document.querySelector(".source-target")).toBeNull();
+      expect(window.history.length).toBe(historyLength);
+
+      const currentSession = document.querySelector<HTMLButtonElement>(".conversation-item.active .conversation-select-btn");
+      expect(currentSession).not.toBeNull();
+      currentSession!.click();
+      await vi.waitFor(() => expect(document.getElementById("message-12")?.textContent)
+        .toContain("History of conv-1"));
+      expect(window.location.search).toBe("");
+      expect(threads.value).toBe("");
+      expect(document.getElementById("branch-branch-1-message-12")).toBeNull();
+    },
+  );
+
+  it("shows a branch's reply once when returning after its ending was missed off-screen", async () => {
+    const session = { ...detail("conv-1"), root_thread_id: "root-1" };
+    const getDetail = vi.mocked(getConversation);
+    const branchThread = vi.mocked(getThread);
+    vi.mocked(listBranches).mockResolvedValue([{
+      child_thread_id: "branch-1", parent_thread_id: "root-1", branched_from_message_id: "m-0",
+      branched_from_preview: "History of conv-1", state: "idle", created_at: "2026-08-29T10:00:01Z",
+    }]);
+    getDetail.mockImplementation(async (id: string) => id === "conv-1" ? session : detail(id));
+    onTestFinished(() => {
+      getDetail.mockImplementation(async (id: string) => detail(id));
+      vi.mocked(listBranches).mockResolvedValue([]);
+      branchThread.mockReset();
+    });
+    await mountAppOnConversation();
+    const setStatus = wsClient.onStatusChange.mock.lastCall![0];
+    const receive = wsClient.onEvent.mock.lastCall![0];
+    setStatus("connected");
+
+    const history = { ...session.messages[0], thread_id: "branch-1" };
+    branchThread.mockResolvedValue({ messages: [history] } as never);
+    const threads = () => document.querySelector<HTMLSelectElement>('select[aria-label="Active thread"]')!;
+    await vi.waitFor(() => expect(threads()).not.toBeNull());
+    threads().value = "branch-1";
+    threads().dispatchEvent(new Event("change", { bubbles: true }));
+    await vi.waitFor(() => expect(branchThread).toHaveBeenCalledWith("branch-1"));
+    await tick();
+
+    await sendDraft();
+    const clientId = wsClient.send.mock.lastCall![0].client_id;
+    expect(wsClient.send.mock.lastCall![0].thread_id).toBe("branch-1");
+    receive({ type: "turn_started", turn_id: "turn-1", thread_id: "branch-1", client_id: clientId });
+    const reply = "The branch reply finished off-screen.";
+    receive({ type: "token", content: reply });
+    await tick();
+
+    function select(id: string): void {
+      const selector = document.querySelector<HTMLSelectElement>('select[aria-label="Active conversation"]')!;
+      selector.value = id;
+      selector.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    select("conv-2");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("History of conv-2"));
+
+    const request = {
+      id: "request-1", role: "user" as const, content: "First message", thread_id: "branch-1",
+      turn_id: "turn-1", client_id: clientId, timestamp: "2026-08-29T10:00:02Z",
+    };
+    branchThread.mockResolvedValue({ messages: [history, { ...request, turn_state: "processing" }] } as never);
+    setStatus("reconnecting");
+    setStatus("connected");
+    await vi.waitFor(() => expect(branchThread).toHaveBeenCalledTimes(2));
+    await tick();
+
+    // The return reads the branch's record, which holds the ending the socket missed.
+    branchThread.mockResolvedValue({
+      messages: [
+        history,
+        { ...request, turn_state: "completed" },
+        {
+          id: "reply-1", role: "assistant" as const, content: reply, thread_id: "branch-1",
+          turn_id: "turn-1", turn_state: "completed", timestamp: "2026-08-29T10:00:03Z",
+        },
+      ],
+    } as never);
+    select("conv-1");
+    await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-1"));
+    await vi.waitFor(() => expect(document.querySelector(".action.send")).not.toBeNull());
+
+    receive({ type: "token", content: "A late token from the finished reply." });
+    await vi.waitFor(() => expect(threads()).not.toBeNull());
+    threads().value = "branch-1";
+    threads().dispatchEvent(new Event("change", { bubbles: true }));
+    const replies = () => document.querySelectorAll('[aria-label="Assistant message"]');
+    await vi.waitFor(() => expect(replies()).toHaveLength(1));
+    await tick();
+    expect(replies()).toHaveLength(1);
+    expect(replies()[0].textContent).toContain(reply);
+    expect(replies()[0].classList.contains("streaming")).toBe(false);
+    expect(document.querySelector(".action.send")).not.toBeNull();
+  });
+
+  it.each(["failed", "processing"] as const)(
+    "checks waiting sends again after an empty branch returns %s on reconnect",
+    async (firstRead) => {
+      const branch = {
+        child_thread_id: "empty-branch", parent_thread_id: "root-1", branched_from_message_id: "m-0",
+        state: "idle", created_at: "2026-08-29T10:00:01Z",
+      };
+      const held = {
+        id: "held", client_id: "other-send", content: "Already held by the gateway",
+        origin: "user" as const, attachments: [], thread_id: branch.child_thread_id,
+        queued_at: "2026-08-29T10:00:02Z",
+      };
+      const readBranch = vi.mocked(getThread);
+      const empty = { id: branch.child_thread_id, session_id: "conv-1", agent_id: "gateway", state: "idle", messages: [] };
+      readBranch.mockResolvedValue(empty);
+      vi.mocked(listBranches).mockResolvedValue([branch]);
+      vi.mocked(getConversation).mockImplementation(async (id: string) => ({
+        ...detail(id), root_thread_id: "root-1", queued: [held],
+      }));
+      onTestFinished(() => {
+        vi.mocked(getConversation).mockImplementation(async (id: string) => detail(id));
+        vi.mocked(listBranches).mockResolvedValue([]);
+        readBranch.mockReset();
+      });
+      await mountAppOnConversation();
+      const setStatus = wsClient.onStatusChange.mock.lastCall![0];
+      const receive = wsClient.onEvent.mock.lastCall![0];
+      setStatus("connected");
+
+      await sendDraft();
+      receive({ type: "turn_started", turn_id: "main-turn", thread_id: "root-1", client_id: wsClient.send.mock.lastCall![0].client_id });
+
+      function selectThread(threadId: string) {
+        const selector = document.querySelector<HTMLSelectElement>('select[aria-label="Active thread"]')!;
+        selector.value = threadId;
+        selector.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      const button = (label: string) => Array.from(document.querySelectorAll("button"))
+        .find((candidate) => candidate.textContent?.trim() === label);
+      const waiting = () => Array.from(document.querySelectorAll('[aria-label="Waiting message"]'));
+      function sendFollowUp(text: string) {
+        const draft = fillDraft(text);
+        flushSync(() => draft.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+      }
+      selectThread(branch.child_thread_id);
+      await vi.waitFor(() => expect(document.querySelector('[aria-label="Queued message"]')?.textContent).toContain(held.content));
+      sendFollowUp("Waiting on this branch");
+      expect(waiting()[0]?.textContent).toContain("Waiting on this branch");
+      expect(waiting()[0]?.textContent).toContain("You · waiting");
+
+      if (firstRead === "failed") readBranch.mockRejectedValue(new Error("gateway unavailable"));
+      else readBranch.mockResolvedValue({ ...empty, state: "processing" });
+      readBranch.mockClear();
+      setStatus("reconnecting");
+      setStatus("connected", undefined, false);
+      await vi.waitFor(() => expect(readBranch).toHaveBeenCalledOnce());
+      await tick();
+      expect(waiting()[0]?.textContent).toContain("You · waiting");
+      expect(button("Send again")).toBeUndefined();
+
+      sendFollowUp("Sent after reconnect");
+      readBranch.mockResolvedValue(empty);
+      if (firstRead === "failed") {
+        expect(document.body.textContent).toContain("Could not recover the complete conversation");
+        expect(button("Retry reading thread")).toBeDefined();
+        button("Retry reading thread")!.click();
+      } else {
+        selectThread("");
+        await vi.waitFor(() => expect(waiting()).toHaveLength(0));
+        selectThread(branch.child_thread_id);
+      }
+      await vi.waitFor(() => expect(waiting()[0]?.textContent).toContain("not confirmed"));
+      expect(button("Send again")).toBeDefined();
+      expect(button("Clear")).toBeDefined();
+      expect(waiting()[1]?.textContent).toContain("Sent after reconnect");
+      expect(waiting()[1]?.textContent).toContain("You · waiting");
+      expect(button("Retry reading thread")).toBeUndefined();
     },
   );
 

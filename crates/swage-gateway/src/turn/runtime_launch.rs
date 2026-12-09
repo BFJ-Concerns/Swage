@@ -29,21 +29,23 @@ pub(crate) fn effort_capability_for_model(
     catalogue_entry: &str,
     provider: Option<&dyn swage_provider::LlmProvider>,
 ) -> swage_core::EffortCapability {
-    use swage_config::Protocol;
-
     let entry = config.models.entries.get(catalogue_entry);
     let model = entry.map_or(catalogue_entry, |entry| &entry.model_id);
-    if let Some(declared) = entry.and_then(|entry| entry.capabilities.effort.clone()) {
-        return declared;
+    match entry.and_then(|entry| {
+        config
+            .providers
+            .entries
+            .get(&entry.provider_id)
+            .map(|endpoint| (endpoint, entry))
+    }) {
+        Some((endpoint, entry)) => endpoint
+            .protocol
+            .served_effort_capability(model, entry.capabilities.effort.clone()),
+        None => entry
+            .and_then(|entry| entry.capabilities.effort.clone())
+            .or_else(|| provider.and_then(|provider| provider.effort_capability(model)))
+            .unwrap_or(swage_core::EffortCapability::None),
     }
-    match entry.and_then(|entry| config.providers.entries.get(&entry.provider_id)) {
-        Some(endpoint) if endpoint.protocol == Protocol::Codex => {
-            crate::codex::effort_capability(model)
-        }
-        Some(endpoint) => swage_provider::documented_effort_capability(&endpoint.protocol, model),
-        None => provider.and_then(|provider| provider.effort_capability(model)),
-    }
-    .unwrap_or(swage_core::EffortCapability::None)
 }
 
 /// The effort a turn on `config`'s selected model would be served at when it
@@ -135,6 +137,7 @@ pub(super) struct RuntimeLaunch<'a> {
     /// The steps after each model call, when the turn's captured graph
     /// adds any.
     pub(super) model_call_steps: Option<Arc<dyn swage_agent::model_call::ModelCallSteps>>,
+    pub(super) step_failures: Option<Arc<crate::turn_graph::steps::StepFailurePolicy>>,
     pub(super) agent_config: AgentConfig,
     pub(super) dispatcher: ToolDispatcher,
     pub(super) compaction_focus: Option<String>,
@@ -169,6 +172,7 @@ pub(super) async fn launch_turn_runtime(
         assembled_messages,
         compaction_summariser,
         model_call_steps,
+        step_failures,
         agent_config,
         dispatcher,
         compaction_focus,
@@ -223,6 +227,7 @@ pub(super) async fn launch_turn_runtime(
             event_tx,
             cancellation: cancel_token,
             model_call_steps,
+            step_failures,
         };
         let codex_state = state.clone();
         tokio::spawn(async move {
@@ -264,6 +269,9 @@ pub(super) async fn launch_turn_runtime(
         }
         if let Some(steps) = model_call_steps.clone() {
             agent_builder = agent_builder.model_call_steps(steps);
+        }
+        if let Some(policy) = step_failures {
+            agent_builder = agent_builder.required_step_failure(policy.stop_reason());
         }
         let agent = match agent_builder.build() {
             Ok(agent) => agent,
@@ -321,6 +329,7 @@ pub(super) async fn launch_turn_runtime(
             model: Some(model_name.to_owned()),
             effort: effort
                 .as_ref()
+                .filter(|resolved| resolved.control != swage_core::EffortControl::Omitted)
                 .map(|resolved| resolved.clamped_to.unwrap_or(resolved.requested)),
             session_id: Some(session_id),
             thread_id: Some(thread_id),

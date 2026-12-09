@@ -40,8 +40,9 @@ use super::{
     permission::{PermissionPresetResponse, SwitchPermissionPresetRequest},
     plugin::{
         InstallPluginRequest, InvokeOfferedReplyControlRequest, InvokeReplyControlRequest,
-        PluginEnablementRequest, PluginListResponse, PluginSettingsSectionValues, PluginSummary,
-        ReplyControlOffers, ReplyControlResult, SetPluginSecretBinding,
+        PluginEnablementRequest, PluginListResponse, PluginSettingsQuery,
+        PluginSettingsSectionValues, PluginSummary, ReplyControlOffers, ReplyControlOutcome,
+        SavePluginSettingsSection, SetPluginSecretBinding,
     },
     provider_signin::{
         ProviderSignInState, StartProviderSignInRequest, StartProviderSignInResponse,
@@ -49,8 +50,8 @@ use super::{
     question::RememberedAnswerListResponse,
     security_settings::{SaveSecuritySettingsRequest, SecuritySettingsResponse},
     settings::{
-        ModelDiscoveryResponse, RestartStatusResponse, SaveProviderSettings, SaveSettingsRequest,
-        SettingsResponse,
+        ModelDiscoveryResponse, ProviderCapabilitiesRequest, ProviderCapabilitiesResponse,
+        RestartStatusResponse, SaveProviderSettings, SaveSettingsRequest, SettingsResponse,
     },
     surface::{
         CreateSurfaceAnnotationRequest, CreateSurfaceRequest, DeleteSurfaceAnnotationResponse,
@@ -868,7 +869,7 @@ pub fn routes() -> Vec<Route> {
             path: "/api/plugins",
             path_parameters: vec![],
             query_parameters: vec![],
-            summary: "Install a plugin package from a directory on the gateway's host; an installed name takes a new revision.",
+            summary: "Install a plugin package from a directory on the gateway's host and enable it where the request says (the whole install by default); an installed name takes a new revision.",
             request_optional: false,
 
             request: schema::<InstallPluginRequest>(),
@@ -968,6 +969,24 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "remove_plugin",
+            method: Method::Delete,
+            path: "/api/plugins/{name}",
+            path_parameters: vec![Parameter {
+                name: "name",
+                kind: ParameterType::String,
+            }],
+            query_parameters: vec![],
+            summary: "Remove an installed plugin, stop its execution and clear its enablement, secret bindings and settings.",
+            request_optional: false,
+
+            request: None,
+            response: Response {
+                status: 204,
+                body: None,
+            },
+        },
+        Route {
             operation_id: "set_plugin_enablement",
             method: Method::Put,
             path: "/api/plugins/{name}/enablement",
@@ -1016,8 +1035,8 @@ pub fn routes() -> Vec<Route> {
                     kind: ParameterType::String,
                 },
             ],
-            query_parameters: vec![],
-            summary: "A plugin settings section's values, with the plugin revision serving.",
+            query_parameters: query_parameters::<PluginSettingsQuery>(),
+            summary: "Read the section defaults or the effective values for a catalogue key.",
             request_optional: false,
 
             request: None,
@@ -1040,11 +1059,11 @@ pub fn routes() -> Vec<Route> {
                     kind: ParameterType::String,
                 },
             ],
-            query_parameters: vec![],
-            summary: "Replace a plugin settings section's values, edited against the named revision.",
+            query_parameters: query_parameters::<PluginSettingsQuery>(),
+            summary: "Save section defaults or change a catalogue override against the named plugin revision.",
             request_optional: false,
 
-            request: schema::<PluginSettingsSectionValues>(),
+            request: schema::<SavePluginSettingsSection>(),
             response: Response {
                 status: 200,
                 body: schema::<PluginSettingsSectionValues>(),
@@ -1091,7 +1110,7 @@ pub fn routes() -> Vec<Route> {
             request: schema::<InvokeOfferedReplyControlRequest>(),
             response: Response {
                 status: 200,
-                body: schema::<ReplyControlResult>(),
+                body: schema::<ReplyControlOutcome>(),
             },
         },
         Route {
@@ -1123,7 +1142,7 @@ pub fn routes() -> Vec<Route> {
             request: schema::<InvokeReplyControlRequest>(),
             response: Response {
                 status: 200,
-                body: schema::<ReplyControlResult>(),
+                body: schema::<ReplyControlOutcome>(),
             },
         },
         Route {
@@ -1900,6 +1919,21 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 200,
                 body: schema::<ModelDiscoveryResponse>(),
+            },
+        },
+        Route {
+            operation_id: "describe_provider_capabilities",
+            method: Method::Post,
+            path: "/api/settings/provider-capabilities",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Answer what a turn does with a provider's model rows, saved or draft.",
+            request_optional: false,
+
+            request: schema::<ProviderCapabilitiesRequest>(),
+            response: Response {
+                status: 200,
+                body: schema::<ProviderCapabilitiesResponse>(),
             },
         },
         Route {

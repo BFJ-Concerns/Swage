@@ -53,6 +53,20 @@ pub const LOCATION_CLOSING_ACCOUNT_REQUEST: &str = "turn.closing_account_request
 /// own setting is the person's choice and always wins over a draw.
 pub const LOCATION_REASONING_REPLAY_DEFAULT: &str = "turn.reasoning_replay_default";
 
+/// How many of the most recent tool-result images a model that reads images
+/// is sent as images, where the configuration sets no count of its own: the
+/// authored count (`swage_core::AUTHORED_RECENT_RESULT_IMAGES`) is the first
+/// variant, and an alternative names a count in its place. A configured
+/// count is the person's choice and always wins over a draw.
+pub const LOCATION_RECENT_RESULT_IMAGES: &str = "turn.recent_result_images";
+
+/// Whether a model is asked for short replies where the model sets nothing
+/// of its own: the authored default, what is known of the model on its
+/// endpoint, is the first variant, and an alternative names an answer in
+/// its place. A model's own setting is the person's choice and always wins
+/// over a draw.
+pub const LOCATION_SHORT_REPLIES_DEFAULT: &str = "turn.short_replies_default";
+
 /// The memory curator's prompt: the instructions every curation pass runs
 /// under. The authored default is the first variant.
 pub const LOCATION_MEMORY_CURATOR_PROMPT: &str = "prompts.memory_curator";

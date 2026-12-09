@@ -5,12 +5,15 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_core::ToolError;
+use swage_core::secret_masking::{mask_json_strings, mask_record_text};
 use swage_storage::NewAuditEvent;
 use swage_tool::context::ToolContext;
+use swage_tool::question::QuestionError;
 use tokio::io::AsyncWriteExt;
 
 use crate::browser::{
     BrowserActionAudit, BrowserActionKind, BrowserObservation, BrowserTurn, SiteDecisions,
+    TypedText,
 };
 use crate::tool::Tool;
 use crate::tool::workspace::{create_tool_output_artifact, tool_output_artifact_path};
@@ -67,9 +70,11 @@ impl Tool for BrowserNavigateTool {
          tools take. The result also gives the page's `url` and `title`. An outline too long \
          to return whole is cut, and `full_snapshot` then names a file holding all of it, \
          which `file_read` opens. The browser keeps its logins from one session to the next, \
-         so a site the operator has signed in to opens signed in. Only what an outline can \
-         say is seen: what an image shows, and anything drawn on a canvas, is not. For a \
-         page that needs no login, script or interaction, `url_fetch` is lighter."
+         so a site the operator has signed in to opens signed in. A snapshot says only what \
+         an outline can: what an image shows, and anything drawn on a canvas, is not in it. \
+         The tools that act on a page can also return a screenshot of it under `images`, \
+         naming the file it is saved in. For a page that needs no login, script or \
+         interaction, `url_fetch` is lighter."
     }
 
     fn parameters(&self) -> Value {
@@ -102,27 +107,27 @@ impl Tool for BrowserNavigateTool {
 /// keeps the answer at the scope the person gives it; an unrestricted
 /// session, or one that skips questions, opens it and records that; a
 /// read-only or unattended one refuses. Outside a turn there is no
-/// policy, and only the address's own checks apply: `None` says so;
-/// otherwise the decided host is returned.
-pub(crate) async fn decide_site(
+/// policy, and only the address's own checks apply. A refusal is an error;
+/// a question to ask is returned for the caller to put.
+async fn reach_site(
     browser: &BrowserTurn,
     tool_name: &str,
     url: &str,
     ctx: &dyn ToolContext,
-) -> Result<Option<String>, ToolError> {
+) -> Result<SiteReach, ToolError> {
     use swage_tool::session_policy::Reach;
     let parsed = crate::browser::parse_browser_url(url)?;
     let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
-        return Ok(None);
+        return Ok(SiteReach::Decided);
     };
     let Some(gateway) = ctx
         .as_any()
         .downcast_ref::<crate::tool_executor::GatewayToolContext>()
     else {
-        return Ok(None);
+        return Ok(SiteReach::Decided);
     };
     let Some(policy) = gateway.call_policy() else {
-        return Ok(None);
+        return Ok(SiteReach::Decided);
     };
     let session_id = uuid::Uuid::parse_str(ctx.session_id()).ok();
     let subject = swage_protocol::client::question::QuestionSubject::Site { host: host.clone() };
@@ -136,7 +141,7 @@ pub(crate) async fn decide_site(
             _ => false,
         };
     match policy.session.site(&host, policy.attendance, |_| answered) {
-        Reach::Granted(()) => Ok(Some(host)),
+        Reach::Granted(()) => Ok(SiteReach::Decided),
         Reach::AllowAndRecord((), subject) => {
             use crate::tool_executor::ToolInvocation;
             use swage_protocol::client::question::QuestionOwner;
@@ -165,7 +170,7 @@ pub(crate) async fn decide_site(
                 false
             };
             if recorded {
-                Ok(Some(host))
+                Ok(SiteReach::Decided)
             } else {
                 Err(ToolError::ExecutionFailed {
                     name: tool_name.into(),
@@ -173,8 +178,8 @@ pub(crate) async fn decide_site(
                 })
             }
         }
-        Reach::Ask(subject) => ctx
-            .ask(swage_tool::question::ToolQuestion {
+        Reach::Ask(subject) => Ok(SiteReach::Ask(Box::new(
+            swage_tool::question::ToolQuestion {
                 subject,
                 tool_name: tool_name.into(),
                 arguments: json!({ "url": url }),
@@ -182,13 +187,42 @@ pub(crate) async fn decide_site(
                 context: None,
                 timeout_secs: None,
                 timeout_policy: None,
-            })
-            .await
-            .map(|_| Some(host)),
+            },
+        ))),
         Reach::Refuse(reason) => Err(ToolError::ExecutionFailed {
             name: tool_name.into(),
             message: format!("{reason}: the browser may not open {host}"),
         }),
+    }
+}
+
+/// Decide a site as a browser action's held request is decided, asking in
+/// place where a question is called for.
+#[cfg(test)]
+pub(crate) async fn decide_site(
+    browser: &BrowserTurn,
+    tool_name: &str,
+    url: &str,
+    ctx: &dyn ToolContext,
+) -> Result<(), ToolError> {
+    match reach_site(browser, tool_name, url, ctx).await? {
+        SiteReach::Decided => Ok(()),
+        SiteReach::Ask(question) => ctx.ask(*question).await.map(drop),
+    }
+}
+
+/// A site that opens without asking, or the question to put to the person
+/// before it opens.
+enum SiteReach {
+    Decided,
+    Ask(Box<swage_tool::question::ToolQuestion>),
+}
+
+/// The words a refused site's page is failed with.
+fn refusal_reason(error: ToolError) -> String {
+    match error {
+        ToolError::ExecutionFailed { message, .. } => message,
+        error => error.to_string(),
     }
 }
 
@@ -214,14 +248,35 @@ async fn with_site_decisions<T>(
         tokio::sync::mpsc::unbounded_channel::<crate::browser::SiteRequest>();
     let decisions = async {
         while let Some(request) = requests.recv().await {
-            let outcome = decide_site(browser, tool_name, &request.url, ctx)
-                .await
-                .map(drop)
-                .map_err(|error| match error {
-                    ToolError::ExecutionFailed { message, .. } => message,
-                    error => error.to_string(),
-                });
-            request.answer(outcome);
+            let question = match reach_site(browser, tool_name, &request.url, ctx).await {
+                Ok(SiteReach::Decided) => {
+                    request.answer(Ok(()));
+                    continue;
+                }
+                Err(error) => {
+                    request.answer(Err(refusal_reason(error)));
+                    continue;
+                }
+                Ok(SiteReach::Ask(question)) => question,
+            };
+            let Some(person) = ctx.questions() else {
+                request.answer(Err(QuestionError::Unavailable.to_string()));
+                continue;
+            };
+            // The answer is awaited apart from this call: a question whose
+            // timer ends the turn, and with it this call, still tells the
+            // page that nobody answered, where a dropped request would read
+            // as cancelled.
+            let answering = tokio::spawn(async move {
+                match person.ask(*question).await {
+                    Ok(_) => request.answer(Ok(())),
+                    Err(QuestionError::Expired) => request.unanswered(),
+                    // Nothing is left to answer: the turn was stopped.
+                    Err(QuestionError::Unavailable) => drop(request),
+                    Err(error) => request.answer(Err(error.to_string())),
+                }
+            });
+            let _ = answering.await;
         }
         std::future::pending::<std::convert::Infallible>().await
     };
@@ -376,11 +431,20 @@ impl Tool for BrowserTypeTool {
             .get("replace")
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let typed = if ctx
+            .as_any()
+            .downcast_ref::<GatewayToolContext>()
+            .is_some_and(|gateway| gateway.is_resolved_secret(text))
+        {
+            TypedText::Secret(text)
+        } else {
+            TypedText::Plain(text)
+        };
         let browser = bound_browser(&self.browser)?.for_call(ctx.session_id(), ctx.turn_id());
         let (observation, audit) =
             with_site_decisions(&browser, self.name(), ctx, false, async |sites| {
                 browser
-                    .type_text_with_sites(reference, text, replace, submit, sites)
+                    .type_text_with_sites(reference, typed, replace, submit, sites)
                     .await
             })
             .await?;
@@ -509,10 +573,10 @@ impl Tool for BrowserScrollTool {
 async fn finish_read_call(
     tool_name: &str,
     ctx: &dyn ToolContext,
-    observation: BrowserObservation,
+    mut observation: BrowserObservation,
     kind: BrowserActionKind,
 ) -> Result<Value, ToolError> {
-    let full_snapshot = write_full_snapshot(ctx, &observation).await?;
+    let full_snapshot = write_full_snapshot(ctx, observation.full_snapshot.as_mut()).await?;
     write_audit_event(
         tool_name,
         ctx,
@@ -534,10 +598,10 @@ async fn finish_action_call(
     tool_name: &str,
     ctx: &dyn ToolContext,
     browser: &BrowserTurn,
-    observation: BrowserObservation,
+    mut observation: BrowserObservation,
     audit: BrowserActionAudit,
 ) -> Result<Value, ToolError> {
-    let full_snapshot = write_full_snapshot(ctx, &observation).await?;
+    let full_snapshot = write_full_snapshot(ctx, observation.full_snapshot.as_mut()).await?;
     let screenshot = write_screenshot(tool_name, ctx, browser, &audit).await?;
     write_audit_event(
         tool_name,
@@ -557,11 +621,14 @@ async fn finish_action_call(
 
 async fn write_full_snapshot(
     ctx: &dyn ToolContext,
-    observation: &BrowserObservation,
+    full: Option<&mut String>,
 ) -> Result<Option<String>, ToolError> {
-    let Some(full) = observation.full_snapshot.as_ref() else {
+    let Some(full) = full else {
         return Ok(None);
     };
+    if let Some(gateway) = ctx.as_any().downcast_ref::<GatewayToolContext>() {
+        gateway.storage().registered_secret_values().mask(full);
+    }
     let path = tool_output_artifact_path(ctx, "snapshot.txt");
     let mut file = create_tool_output_artifact(ctx, &path.absolute)
         .await
@@ -608,7 +675,7 @@ async fn write_audit_event(
     let Some(gateway_ctx) = ctx.as_any().downcast_ref::<GatewayToolContext>() else {
         return Ok(());
     };
-    let summary = match &audit.target {
+    let mut summary = match &audit.target {
         Some(target) => format!(
             "{} \"{}\" — {}",
             tool_name.trim_start_matches("browser_"),
@@ -618,7 +685,7 @@ async fn write_audit_event(
         None => format!("opened {}", audit.url_after),
     };
     let session_id = uuid::Uuid::parse_str(ctx.session_id()).ok();
-    let metadata = json!({
+    let mut metadata = json!({
         "call_id": ctx.call_id(),
         "turn_id": ctx.turn_id(),
         "url_before": audit.url_before,
@@ -633,6 +700,9 @@ async fn write_audit_event(
             "full_snapshot": full_snapshot,
         }
     });
+    let secrets = gateway_ctx.storage().registered_secret_values().current();
+    mask_record_text(&mut summary, &secrets);
+    mask_json_strings(&mut metadata, &secrets);
     gateway_ctx
         .storage()
         .create_audit_event(NewAuditEvent {
@@ -658,14 +728,19 @@ fn observation_json(
     screenshot: Option<String>,
     _kind: BrowserActionKind,
 ) -> Value {
-    json!({
+    let mut result = json!({
         "output": observation.output,
         "url": observation.url,
         "title": observation.title,
         "snapshot": observation.snapshot_seq,
         "full_snapshot": full_snapshot,
-        "screenshot": screenshot,
-    })
+    });
+    // The screenshot travels as the result's image, which a model that
+    // reads images is shown (`swage_tool::result_images`).
+    if let Some(path) = screenshot {
+        result[swage_tool::result_images::RESULT_IMAGES_FIELD] = json!([{ "path": path }]);
+    }
+    result
 }
 
 fn ref_schema() -> Value {
@@ -716,6 +791,37 @@ mod tests {
 
     use super::*;
     use crate::tool_executor::GatewayToolContext;
+
+    /// A screenshot taken after an action travels as the result's image,
+    /// named by the file it is saved in, so a model that reads images is
+    /// shown it; a result with none lists no images.
+    #[test]
+    fn a_screenshot_is_returned_as_the_results_image() {
+        let observation = || BrowserObservation {
+            output: "page".into(),
+            url: "https://example.test/".into(),
+            title: "Example".into(),
+            snapshot_seq: 1,
+            full_snapshot: None,
+            refs: Default::default(),
+        };
+        let shot = observation_json(
+            observation(),
+            None,
+            Some("/out/shot.png".into()),
+            BrowserActionKind::Action,
+        );
+        assert_eq!(
+            shot[swage_tool::result_images::RESULT_IMAGES_FIELD],
+            json!([{"path": "/out/shot.png"}])
+        );
+        assert!(shot.get("screenshot").is_none(), "{shot}");
+        let none = observation_json(observation(), None, None, BrowserActionKind::Action);
+        assert!(
+            none.get(swage_tool::result_images::RESULT_IMAGES_FIELD)
+                .is_none()
+        );
+    }
 
     #[tokio::test]
     async fn scroll_with_an_empty_ref_is_refused_before_browser_work() {
@@ -816,6 +922,32 @@ mod tests {
     }
 
     impl Fixture {
+        /// The context of a turn's call under `preset`, whose questions
+        /// `person` answers.
+        fn call_context(
+            &self,
+            person: Arc<dyn AskQuestion>,
+            preset: PermissionPreset,
+            attendance: TurnAttendance,
+        ) -> GatewayToolContext {
+            let mut base = MockToolContext::new("agent", self.session_id.to_string());
+            base.turn_id = Some(uuid::Uuid::new_v4());
+            let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+            GatewayToolContext::new(&base, ws_tx, Arc::clone(&self.storage) as Arc<dyn Storage>)
+                .with_app_state(Some(self.state.clone()))
+                .with_questions(Some(person))
+                .with_call_policy(Some(TurnCallPolicy {
+                    session: SessionPolicy {
+                        preset,
+                        sandbox_enabled: true,
+                        skip_questions: false,
+                        allow_unanswered_unattended: false,
+                    },
+                    attendance,
+                    sandboxed: true,
+                }))
+        }
+
         /// Decide `url` for a call of a turn under `preset`, answering any
         /// question with `answer`; what the person was asked comes back too.
         async fn decide(
@@ -829,34 +961,18 @@ mod tests {
                 answer,
                 asked: Mutex::new(Vec::new()),
             });
-            let mut base = MockToolContext::new("agent", self.session_id.to_string());
-            base.turn_id = Some(uuid::Uuid::new_v4());
-            let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
-            let ctx = GatewayToolContext::new(
-                &base,
-                ws_tx,
-                Arc::clone(&self.storage) as Arc<dyn Storage>,
-            )
-            .with_app_state(Some(self.state.clone()))
-            .with_questions(Some(Arc::clone(&person) as Arc<dyn AskQuestion>))
-            .with_call_policy(Some(TurnCallPolicy {
-                session: SessionPolicy {
-                    preset,
-                    sandbox_enabled: true,
-                    skip_questions: false,
-                    allow_unanswered_unattended: false,
-                },
+            let ctx = self.call_context(
+                Arc::clone(&person) as Arc<dyn AskQuestion>,
+                preset,
                 attendance,
-                sandboxed: true,
-            }));
+            );
             let result = decide_site(
                 self.tool.browser.as_deref().unwrap(),
                 "browser_navigate",
                 url,
                 &ctx,
             )
-            .await
-            .map(drop);
+            .await;
             let asked = person.asked.lock().unwrap().clone();
             (result, asked)
         }
@@ -864,6 +980,52 @@ mod tests {
 
     fn site(host: &str) -> QuestionSubject {
         QuestionSubject::Site { host: host.into() }
+    }
+
+    /// Lets a question's timer run out after `after`, as a turn's does.
+    struct NobodyAnswers {
+        after: std::time::Duration,
+    }
+
+    #[async_trait]
+    impl AskQuestion for NobodyAnswers {
+        async fn ask(&self, _: ToolQuestion) -> Result<AnswerScope, QuestionError> {
+            tokio::time::sleep(self.after).await;
+            Err(QuestionError::Expired)
+        }
+    }
+
+    /// A site question whose timer ends the turn, and with it the call that
+    /// asked, still tells the page that nobody answered: its held request
+    /// is not left to read as cancelled.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_site_question_that_outlives_its_call_is_told_as_unanswered() {
+        let fixture = fixture().await;
+        let ctx = fixture.call_context(
+            Arc::new(NobodyAnswers {
+                after: std::time::Duration::from_millis(200),
+            }),
+            PermissionPreset::Workspace,
+            TurnAttendance::Attended,
+        );
+        let browser = fixture.tool.browser.as_deref().unwrap();
+        let (request, answered) =
+            crate::browser::SiteRequest::for_tests("https://news.example/today", "news.example");
+        with_site_decisions(browser, "browser_navigate", &ctx, false, async |sites| {
+            let SiteDecisions::Ask { asker, .. } = sites else {
+                panic!("a turn's call asks about sites");
+            };
+            asker.send(request).unwrap();
+            // The call ends while its question is still open.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            answered.await.expect("the held request is answered"),
+            crate::browser::SiteAnswer::Unanswered
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
