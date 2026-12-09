@@ -488,6 +488,42 @@ mod tests {
         assert!(!row.missing_from_listing);
     }
 
+    /// What a listing declared is for the model it was read for: a row
+    /// saved naming another upstream model drops it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_row_renamed_to_another_upstream_model_drops_what_was_listed() {
+        let (state, _home) = configured("http://127.0.0.1:9/v1").await;
+        let queried = state.active_config().providers.entries["local"].clone();
+        let listing = vec![DiscoveredModel {
+            id: "vision".into(),
+            listed: listed("Vision"),
+        }];
+        assert!(
+            follow_listing(&state, "local", &queried, &listing)
+                .await
+                .unwrap()
+        );
+
+        change_settings(
+            &state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            SettingsEntity::ModelProvider("local"),
+            |document| {
+                document.models.get_mut("local:vision").unwrap().model_id = "other".into();
+                Ok(super::super::SettingsEdit {
+                    action: "update_model",
+                    summary: "renamed".into(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+
+        let row = &state.active_config().models.entries["local:vision"];
+        assert!(row.listed.is_empty(), "{:?}", row.listed);
+        assert!(!row.missing_from_listing);
+    }
+
     fn listed(name: &str) -> ListedCapabilities {
         ListedCapabilities {
             name: Some(name.into()),

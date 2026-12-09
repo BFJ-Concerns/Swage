@@ -602,10 +602,11 @@ pub async fn change_settings(
         );
     }
 
-    // What a listing declared describes the endpoint it was read from: a
-    // saved model whose provider now reaches another endpoint, or which
-    // moved to another provider, keeps none of it until that endpoint's
-    // listing is read.
+    // What a listing declared describes the model it was read for at the
+    // endpoint it was read from: a saved row that now names another
+    // upstream model, or whose provider now reaches another endpoint, or
+    // which moved to another provider, keeps none of it until that
+    // endpoint's listing is read.
     let mut requested_models = requested_models;
     for (model_id, model) in &mut requested_models {
         let Some(prior) = previous_config.models.entries.get(model_id) else {
@@ -613,9 +614,10 @@ pub async fn change_settings(
         };
         let listed_from = previous_config.providers.entries.get(&prior.provider_id);
         let reaches = providers.get(&model.provider_id);
-        if !listed_from
-            .zip(reaches)
-            .is_some_and(|(before, now)| same_endpoint(before, now))
+        if prior.model_id != model.model_id
+            || !listed_from
+                .zip(reaches)
+                .is_some_and(|(before, now)| same_endpoint(before, now))
         {
             model.listed = ListedCapabilities::default();
             model.missing_from_listing = false;
