@@ -121,6 +121,7 @@ function memoryPageAddress(query: URLSearchParams): MemoryPageAddress | null {
  *   /conversations/:id                  → load conversation with that ID
  *   /conversations/:id?branch=:thread   → read that conversation on the named branch
  *   /conversations/:id/surfaces/:sid    → that conversation with one of its surfaces open
+ *                                         (also accepts ?branch=:thread)
  *   /library                            → the shared surface library's catalogue
  *   /workflow-runs/:id                  → read back that run's record and terminal account
  *   /settings/memory?reference=:ref     → the memory settings tab with that page open
@@ -137,7 +138,7 @@ export function parseRoute(location: string): Route {
     return {
       ...rootRoute(pathname),
       conversationId: match[1],
-      branchId: match[2] === undefined ? query.get("branch") : null,
+      branchId: query.get("branch"),
       surfaceId: match[2] === undefined ? null : decodeURIComponent(match[2]),
     };
   }
@@ -190,9 +191,11 @@ export function messageAnchor(position: number, branchId?: string | null): strin
   return branchId ? `branch-${branchId}-message-${position}` : `message-${position}`;
 }
 
-/** The address of a conversation transcript on the main thread or a branch. */
-export function conversationThreadPath(conversationId: string, branchId: string | null): string {
-  const path = conversationPath(conversationId);
+/** The address of a conversation thread, optionally beside an open surface. */
+export function conversationThreadPath(
+  conversationId: string, branchId: string | null, surfaceId?: string | null,
+): string {
+  const path = conversationPath(conversationId, surfaceId);
   return branchId === null ? path : `${path}?branch=${encodeURIComponent(branchId)}`;
 }
 
@@ -234,7 +237,9 @@ export function createRouter(options?: RouterOptions): Router {
 
   function activeThreadPath(): string {
     const id = store?.activeConversationId;
-    return id ? conversationThreadPath(id, store.activeThreadId ?? null) : "/";
+    if (!id) return "/";
+    const surfaceId = currentRoute.conversationId === id ? currentRoute.surfaceId : null;
+    return conversationThreadPath(id, store.activeThreadId ?? null, surfaceId);
   }
 
   function restoreAddress(path: string): void {
@@ -244,7 +249,6 @@ export function createRouter(options?: RouterOptions): Router {
   }
 
   function addressesThread(route: Route, location: string): boolean {
-    if (route.surfaceId !== null) return false;
     const branchInView = store?.activeConversationId === route.conversationId
       ? store.activeThreadId ?? null
       : null;
@@ -326,8 +330,8 @@ export function createRouter(options?: RouterOptions): Router {
 
     replaceConversationThread(conversationId, branchId) {
       const { conversationId: addressedId, surfaceId, branchId: addressedBranch } = currentRoute;
-      if (addressedId !== conversationId || surfaceId !== null || addressedBranch === branchId) return;
-      const path = conversationThreadPath(conversationId, branchId);
+      if (addressedId !== conversationId || addressedBranch === branchId) return;
+      const path = conversationThreadPath(conversationId, branchId, surfaceId);
       navigationGeneration += 1;
       writeAddress(path, true);
       updateRoute(parseRoute(path));

@@ -267,8 +267,8 @@
       await conversationStore.selectThread!(sourceThread);
       if (!isCurrent()) return;
     }
-    if (sourceThread !== undefined) activeSurface = "conversation";
-    else if (currentRoute.surfaceId) activeSurface = "surfaces";
+    if (currentRoute.surfaceId) activeSurface = "surfaces";
+    else if (sourceThread !== undefined) activeSurface = "conversation";
     else keepSurfaceForConversation();
     pendingStart = null;
 

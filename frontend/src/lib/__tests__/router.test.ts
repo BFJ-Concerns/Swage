@@ -7,7 +7,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 import { ApiError } from "../api/error";
-import { createRouter, parseRoute } from "../router";
+import { conversationThreadPath, createRouter, parseRoute } from "../router";
 
 // ---------------------------------------------------------------------------
 // Setup
@@ -56,6 +56,14 @@ describe("parseRoute", () => {
       settingsMemoryPage: null,
       settingsProvider: null,
       notFound: false,
+    });
+  });
+
+  it("round-trips a branch and a surface in one address", () => {
+    const path = conversationThreadPath("conv", "branch+1", "surface/1");
+    expect(path).toBe("/conversations/conv/surfaces/surface%2F1?branch=branch%2B1");
+    expect(parseRoute(path)).toMatchObject({
+      conversationId: "conv", branchId: "branch+1", surfaceId: "surface/1",
     });
   });
 
@@ -554,22 +562,26 @@ describe("init with conversation store", () => {
     expect(router.currentRoute.branchId).toBe("second");
   });
 
-  it("uses the main address when a branch link opens the main transcript", async () => {
-    const store = {
-      activeConversationId: null as string | null,
-      activeThreadId: null,
-      checkConversationExists: vi.fn(),
-      clearActiveConversation: vi.fn(),
-      selectConversation: vi.fn(async () => { store.activeConversationId = "conv"; }),
-    };
-    const router = createRouter({ conversationStore: store });
+  it.each(["", "/surfaces/notes"])(
+    "uses the main thread address when a branch link opens the main transcript (%s)",
+    async (surfacePath) => {
+      const store = {
+        activeConversationId: null as string | null,
+        activeThreadId: null,
+        checkConversationExists: vi.fn(),
+        clearActiveConversation: vi.fn(),
+        selectConversation: vi.fn(async () => { store.activeConversationId = "conv"; }),
+      };
+      const router = createRouter({ conversationStore: store });
 
-    await router.navigate("/conversations/conv?branch=missing#branch-missing-message-1");
+      const mainAddress = `/conversations/conv${surfacePath}`;
+      await router.navigate(`${mainAddress}?branch=missing#branch-missing-message-1`);
 
-    expect(window.location.pathname).toBe("/conversations/conv");
-    expect(window.location.search + window.location.hash).toBe("");
-    expect(router.currentRoute.branchId).toBeNull();
-  });
+      expect(window.location.pathname).toBe(mainAddress);
+      expect(window.location.search + window.location.hash).toBe("");
+      expect(router.currentRoute.branchId).toBeNull();
+    },
+  );
 
   it("does not clear a newer selection when an existence check reports 404", async () => {
     window.history.replaceState(null, "", "/conversations/first-conv");
