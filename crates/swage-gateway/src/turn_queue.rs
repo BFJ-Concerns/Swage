@@ -391,6 +391,7 @@ async fn drain_claimed(
                 .unwrap_or(MessageOrigin::User),
             reply_request: None,
             step_failure_plan: None,
+            held_turn_end: None,
         };
         Box::pin(crate::turn::process_turn_with_composition_and_focus(
             state,

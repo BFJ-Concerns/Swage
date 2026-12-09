@@ -213,7 +213,8 @@ pub(super) async fn record_inbound_refusal(
 /// direct message refused the same way would have had, carrying `refusal` as
 /// its explanation: a refused message stays in the transcript and its view is
 /// told what it became; a vetoed one is removed from the views, with the
-/// account a vetoed direct message leaves in its place.
+/// account a vetoed direct message leaves in its place. Answers the turn the
+/// message took, where it took one.
 pub(super) async fn refuse_queued_message(
     state: &AppState,
     session_id: Uuid,
@@ -221,7 +222,7 @@ pub(super) async fn refuse_queued_message(
     agent_id: &str,
     message_id: Uuid,
     refusal: &super::InboundRefusal,
-) -> Result<(), GatewayError> {
+) -> Result<Option<Uuid>, GatewayError> {
     let (disposition, explanation) = match refusal {
         super::InboundRefusal::Refused(error) => (swage_storage::QueuedMessageRefusal::Kept, error),
         super::InboundRefusal::Vetoed(error) => {
@@ -233,7 +234,7 @@ pub(super) async fn refuse_queued_message(
         .refuse_queued_message(message_id, disposition)
         .await?
     else {
-        return Ok(());
+        return Ok(None);
     };
     if let Some(reason) = super::projection::record_failure_explanation(
         state,
@@ -275,7 +276,7 @@ pub(super) async fn refuse_queued_message(
             .await?;
         }
     }
-    Ok(())
+    Ok(Some(turn_id))
 }
 
 /// Settle a turn whose coordinator returned `error`, so that what the turn

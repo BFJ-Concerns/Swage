@@ -432,6 +432,10 @@ async fn curator_session_config(
 /// turn starts, gives way to the built-in with its reason; once the turn has
 /// started nothing runs it again. Either way the pages written are read off
 /// the turn's recorded tool calls.
+///
+/// The pass's turn ends with the pass: the hooks at `turn_end` are told of
+/// it once the steps around the body have settled it, as completed or as
+/// failed by a step before or after the body.
 async fn run_curator_turn(
     state: &AppState,
     curator_session_id: Uuid,
@@ -449,9 +453,6 @@ async fn run_curator_turn(
             state.turn_graph.served(Some(session.topic_id)).await
         }
     };
-    let failures = plan
-        .clone()
-        .map(crate::turn_graph::steps::StepFailurePlan::into_policy);
     let turn_id = crate::automated_turn::create_placeholder_turn(
         state,
         curator_session_id,
@@ -459,6 +460,41 @@ async fn run_curator_turn(
         &brief,
     )
     .await?;
+    let turn_end = crate::turn::HeldTurnEnd::default();
+    let pass = run_curator_pass(
+        state,
+        PassIds {
+            session_id: curator_session_id,
+            turn_id,
+        },
+        brief,
+        plan,
+        Arc::clone(&graph),
+        turn_end.clone(),
+    )
+    .await;
+    turn_end
+        .tell(state, curator_session_id, turn_id, graph)
+        .await;
+    pass
+}
+
+/// The pass [`run_curator_turn`] runs in its turn `ids.turn_id`.
+async fn run_curator_pass(
+    state: &AppState,
+    ids: PassIds,
+    brief: String,
+    plan: Option<crate::turn_graph::steps::StepFailurePlan>,
+    graph: Arc<crate::turn_graph::ActiveGraph>,
+    turn_end: crate::turn::HeldTurnEnd,
+) -> Result<CurationPass, GatewayError> {
+    let PassIds {
+        session_id: curator_session_id,
+        turn_id,
+    } = ids;
+    let failures = plan
+        .clone()
+        .map(crate::turn_graph::steps::StepFailurePlan::into_policy);
     // Setting the steps up reads the topic's configuration, which can fail
     // like a step can; either failure settles the turn, so it no longer
     // holds the curator session against the next pass.
@@ -531,6 +567,7 @@ async fn run_curator_turn(
         plugin: body.as_ref().map(|slot| slot.plugin.clone()),
         consumed: AtomicBool::new(false),
         step_failure_plan: plan,
+        turn_end,
     });
     let input = swage_protocol::plugin::isolate::CuratorInput {
         brief: brief.clone(),
@@ -830,6 +867,8 @@ struct CuratorPassTurn {
     plugin: Option<String>,
     consumed: AtomicBool,
     step_failure_plan: Option<crate::turn_graph::steps::StepFailurePlan>,
+    /// Where the turn keeps its hooks at `turn_end` for the pass to tell.
+    turn_end: crate::turn::HeldTurnEnd,
 }
 
 impl CuratorPassTurn {
@@ -876,7 +915,8 @@ impl CuratorPassTurn {
             asking.map(|plugin| state.plugin_invocations.awaiting_turn(plugin, self.turn_id));
         let mut input = crate::turn::TurnInput::text(message)
             .with_origin(MessageOrigin::Platform)
-            .with_instructions(instructions);
+            .with_instructions(instructions)
+            .with_turn_end_held(self.turn_end.clone());
         input.step_failure_plan = self.step_failure_plan.clone();
         if input.instructions.is_none() {
             // The draw follows the curator session's topic's experimentation
@@ -2228,10 +2268,39 @@ mod tests {
                 })
                 .await
                 .unwrap();
+            // A plugin observing the turn's end answers with an action no
+            // hook may give, so the audit trail keeps what it was told.
+            let observer = root.path().join("end-observer");
+            std::fs::create_dir_all(&observer).unwrap();
+            std::fs::write(
+                observer.join("plugin.toml"),
+                "name = \"end-observer\"\nversion = \"1\"\ndescription = \"Observes.\"\nscript = \"plugin.js\"\n[[provides.hooks]]\npoint = \"turn_end\"\nmode = \"observe\"\n",
+            )
+            .unwrap();
+            std::fs::write(
+                observer.join("plugin.js"),
+                r#"swage.provide.hook("turn_end", (event) => ({ action: `ended ${event.turnId} ${event.state}` }));"#,
+            )
+            .unwrap();
+            state.plugins.install(&observer, &[], None).await.unwrap();
+            state
+                .plugins
+                .set_enablement("end-observer", None, true, None)
+                .await
+                .unwrap();
             let mut graph = TurnGraph::shipped();
             for step in &mut graph.steps {
                 step.filler = StepFiller::Builtin;
             }
+            graph
+                .hooks
+                .push(swage_protocol::client::turn_graph::HookAttachment {
+                    plugin: "end-observer".into(),
+                    point: swage_protocol::client::turn_graph::HookPoint::TurnEnd,
+                    mode: swage_protocol::client::turn_graph::HookMode::Observe,
+                    function: None,
+                    placed_by: None,
+                });
             let body = graph
                 .steps
                 .iter()
@@ -2300,6 +2369,29 @@ mod tests {
                 .await
                 .unwrap()
                 .remove(0);
+            // The end hook is told of the pass's turn once, as it ended
+            // after every step around the body.
+            let told: Vec<String> = storage
+                .list_audit_events()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|event| {
+                    event.event_kind == "plugin_hook_answer_unused"
+                        && event.metadata["point"] == "turn_end"
+                })
+                .filter_map(|event| event.metadata["problem"].as_str().map(str::to_owned))
+                .collect();
+            let ended = format!(
+                "ended {} {}",
+                turn.id,
+                serde_json::to_value(&turn.state).unwrap().as_str().unwrap()
+            );
+            assert_eq!(told.len(), 1, "{position:?} {action:?} {fails}: {told:?}");
+            assert!(
+                told[0].contains(&ended),
+                "{position:?} {action:?} {fails}: {ended} in {told:?}"
+            );
             let reason = "Error: The requested memory check failed.";
             let visit = storage
                 .list_audit_events_by_session(session_id)

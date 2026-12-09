@@ -2107,7 +2107,28 @@ secret value masked, and each part of a rewritten event left as it was
 handed over goes on to the tool as the model wrote it. An answer of another
 shape, or an action beyond the attachment's mode, is not used: the event
 goes on as it was, and a `plugin_hook_answer_unused` audit event names the
-plugin, the point and what was wrong.
+plugin, the point and what was wrong. A hook whose handler cannot be
+reached, throws, is terminated at a limit or is stopped with its turn also
+leaves the event as it was, and a `plugin_hook_failed` audit event names
+the plugin, the point, the turn and why. A hook at a shared-function
+position is recorded as `plugin_hook_admitted` only once its handler has
+run; one not run is `plugin_hook_skipped`, with why: no package serves it
+in the topic, its plugin was switched off, its plugin could not be
+reached or reloaded, or the turn was stopped before the handler started,
+while it waited for the plugin to finish another call included.
+
+The hooks at `turn_end` are told of every turn that ended, with the state
+it ended in: one that ran to its end, one the person stopped, one an
+inbound hook vetoed (each refused message of a queued batch has a turn of
+its own, and each is told), and one that ended early on a failure before
+or after its agent ran. A delegated child's turn is told the same way:
+one stopped, one dropped with its stopped parent, and one that failed
+before its agent ran, an output schema that does not compile included.
+A memory curation pass's turn is told once the
+whole pass has settled, so a step before or after the curator that fails
+the pass is reflected in the state the hook sees. Stopping a turn does not
+stop its `turn_end` hooks. A turn whose session, topic, configuration or
+turn graph cannot be read when it ends tells no hook.
 
 - Hooks must use an installed, serving plugin that provides the hook at
   that point. Attach each plugin at most once per point and use its

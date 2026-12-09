@@ -302,6 +302,19 @@ All notable changes to Swage are documented in this file.
   where the provider gives no token count, so a conversation made mostly of
   tool output is compacted on a local OpenAI-compatible model as it is on
   one that counts tokens.
+- A plugin hook that fails — its handler throws, cannot be reached, is
+  terminated at a limit or is stopped with its turn — is in the audit trail
+  as `plugin_hook_failed` with why, where only a terminated one was recorded.
+  A hook at a shared-function position is recorded as admitted only once its
+  handler has run; one stopped before its handler started, while it waited
+  for the plugin to finish another call included, or whose plugin failed to
+  reload, is recorded as skipped, with why. The hooks at `turn_end` are told
+  of a turn the person stopped, one an inbound hook vetoed (each refused
+  message of a queued batch included), and one that ended early, as they
+  are of one that ran to its end, a delegated child's included; a memory
+  curation pass's turn is told once the steps around the curator have
+  settled it.
+
 - Plugin installs use saved revision history to choose the next number and
   preserve existing packages if an install fails. Settings → Plugins and
   `GET /api/plugins` show plugins with no active revision, including their

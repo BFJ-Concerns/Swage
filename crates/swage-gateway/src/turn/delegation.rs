@@ -249,6 +249,54 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
         delegated_history: Vec<swage_core::ChatMessage>,
         cancel_token: &CancellationToken,
         admission: Option<swage_agent::delegation::DelegationAdmission>,
+    ) -> Result<DelegatedAssembly, swage_agent::DelegatedAssemblyError> {
+        let mut observe_end = None;
+        match self
+            .assemble_child(
+                session,
+                turn_id,
+                delegated_history,
+                cancel_token,
+                admission,
+                &mut observe_end,
+            )
+            .await
+        {
+            Ok(assembled) => Ok(assembled),
+            // The child's ending reaches the hooks at `turn_end` it
+            // resolved, or, where it failed before resolving them, the hooks
+            // resolved for it once it has ended.
+            Err(error) => {
+                let observe_end = observe_end.unwrap_or_else(|| {
+                    let state = self.state.clone();
+                    let session_id = session.id;
+                    Box::new(move |_: swage_storage::TurnState| {
+                        Box::pin(async move {
+                            super::tell_turn_end(&state, session_id, turn_id, None, None).await;
+                        }) as futures::future::BoxFuture<'static, ()>
+                    })
+                });
+                Err(swage_agent::DelegatedAssemblyError {
+                    error,
+                    observe_end: Some(observe_end),
+                })
+            }
+        }
+    }
+}
+
+impl GatewayDelegatedContextAssembler {
+    /// The child's context, its tools and its hooks. `observe_end` is set as
+    /// soon as the hooks at `turn_end` are resolved, so a failure after that
+    /// still tells them.
+    async fn assemble_child(
+        &self,
+        session: &swage_storage::Session,
+        turn_id: Uuid,
+        delegated_history: Vec<swage_core::ChatMessage>,
+        cancel_token: &CancellationToken,
+        admission: Option<swage_agent::delegation::DelegationAdmission>,
+        observe_end: &mut Option<swage_agent::ObserveDelegatedEnd>,
     ) -> Result<DelegatedAssembly, AgentError> {
         let admission = admission
             .map(|admission| {
@@ -319,13 +367,24 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
             provider: &provider,
             stop: Some(cancel_token),
         };
+        // The hooks at `turn_end` are told of a child that was stopped as of
+        // any other, so its Stop does not end them.
+        let end_hook_turn = crate::plugin::slot::HookTurn {
+            stop: None,
+            ..hook_turn
+        };
         let hooks_at = |point| {
+            let hook_turn = if point == HookPoint::TurnEnd {
+                &end_hook_turn
+            } else {
+                &hook_turn
+            };
             crate::plugin::slot::hooks_for_turn(
                 &self.state,
                 &active_graph,
                 point,
                 &slot_context,
-                &hook_turn,
+                hook_turn,
             )
         };
         let mut hook_account = TurnHookAccount::default();
@@ -335,6 +394,18 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
             hooks.attached
         };
         let start_hooks = account(hooks_at(HookPoint::TurnStart).await);
+        let end_hooks = account(hooks_at(HookPoint::TurnEnd).await);
+        let session_id = session.id;
+        *observe_end = Some(Box::new(move |state| {
+            Box::pin(async move {
+                crate::plugin::slot::observe(
+                    &end_hooks,
+                    "turn_end",
+                    serde_json::json!({ "sessionId": session_id, "turnId": turn_id, "state": state }),
+                )
+                .await;
+            }) as futures::future::BoxFuture<'static, ()>
+        }));
         // What the steps after the child's model calls change of the calls,
         // read where the calls are dispatched.
         let model_choices = crate::turn_graph::model_call::ModelChoices::default();
@@ -374,7 +445,6 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
             }
             None => None,
         };
-        let end_hooks = account(hooks_at(HookPoint::TurnEnd).await);
         crate::plugin::slot::observe(
             &start_hooks,
             "turn_start",
@@ -585,25 +655,13 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
             },
             &model_choices,
         );
-        let session_id = session.id;
         Ok(DelegatedAssembly {
             tool_dispatcher: dispatcher,
             messages: output.messages,
             report,
             compaction_summariser,
             model_call_steps,
-            observe_end: (!end_hooks.is_empty()).then(|| {
-                Box::new(move |state| {
-                    Box::pin(async move {
-                        crate::plugin::slot::observe(
-                            &end_hooks,
-                            "turn_end",
-                            serde_json::json!({ "sessionId": session_id, "turnId": turn_id, "state": state }),
-                        )
-                        .await;
-                    }) as futures::future::BoxFuture<'static, ()>
-                }) as _
-            }),
+            observe_end: observe_end.take(),
         })
     }
 }
@@ -907,7 +965,7 @@ pub(crate) async fn track_delegated_session(
 /// inside its parent's tool call, which is dropped when the parent is stopped;
 /// the child's execution goes with it. Dropped before its owner hands the
 /// session on, the registration records the child's turn as cancelled, tells
-/// its open view so, and frees the session, so the child is not shown or
+/// its `turn_end` hooks and its open view so, and frees the session, so the child is not shown or
 /// treated as running afterwards. Its queue stays standing, as after any stop.
 struct RegisteredChild {
     state: AppState,
@@ -935,12 +993,19 @@ impl Drop for RegisteredChild {
                             | TurnState::AwaitingApproval
                     ) =>
                 {
-                    if let Err(error) = state
+                    match state
                         .storage
                         .update_turn_state(turn_id, TurnState::Cancelled)
                         .await
                     {
-                        tracing::warn!(%turn_id, %error, "could not record a dropped delegated turn as cancelled");
+                        // The child's executor went with it before it could
+                        // tell its end hooks; they are told here.
+                        Ok(()) => {
+                            super::tell_turn_end(&state, session_id, turn_id, None, None).await;
+                        }
+                        Err(error) => {
+                            tracing::warn!(%turn_id, %error, "could not record a dropped delegated turn as cancelled");
+                        }
                     }
                 }
                 Ok(_) => {}
