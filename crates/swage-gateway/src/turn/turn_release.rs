@@ -94,9 +94,10 @@ pub(crate) async fn flush_turn_events(state: &AppState, turn_id: Uuid) -> bool {
     true
 }
 
-/// Record the turn's terminal state and return the state recorded. While the
-/// turn holds its session, an acknowledged Stop makes the ending a
-/// cancellation (`ownership::conclude`).
+/// Record the turn's terminal state and return the state the turn's row now
+/// holds. While the turn holds its session, an acknowledged Stop makes the
+/// ending a cancellation (`ownership::conclude`); a terminal state another
+/// path recorded first, such as shutdown's interruption, stands.
 /// The session itself is handed on by the turn's owner (`hand_off`).
 pub(crate) async fn record_terminal_state(
     state: &AppState,
@@ -113,12 +114,14 @@ pub(crate) async fn record_terminal_state(
         .storage
         .update_turn_state(turn_id, turn_state.clone())
         .await?;
-    Ok(turn_state)
+    let recorded = state.storage.get_turn(turn_id).await?;
+    Ok(recorded.map_or(turn_state, |turn| turn.state))
 }
 
 /// Settle a reply whose graph dependency failed before the runtime started,
 /// tell its session how it ended, and return the state it settled in: failed,
-/// or cancelled where a Stop was acknowledged first.
+/// cancelled where a Stop was acknowledged first, or interrupted where a
+/// shutdown recorded its interruption first.
 pub(super) async fn end_on_required_step(
     state: &AppState,
     session_id: Uuid,
@@ -129,6 +132,10 @@ pub(super) async fn end_on_required_step(
     let settled = record_terminal_state(state, session_id, turn_id, TurnState::Failed).await?;
     let event = match settled {
         TurnState::Cancelled => ServerEvent::Cancelled { turn_id },
+        TurnState::Interrupted => ServerEvent::Error {
+            code: "gateway_shutdown".into(),
+            message: crate::shutdown::TURN_SHUTDOWN_REASON.into(),
+        },
         _ => ServerEvent::TurnFailed {
             turn_id,
             code: "required_step_failed".into(),
