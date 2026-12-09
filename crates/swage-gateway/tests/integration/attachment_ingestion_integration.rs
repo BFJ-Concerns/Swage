@@ -18,12 +18,7 @@ use swage_core::{
     CompletionRequest, CompletionResponse, ProviderError, StreamChunk, ToolCompletionRequest,
     ToolCompletionResponse,
 };
-use swage_gateway::{
-    attachment,
-    capabilities::{ImageReferences, WorkflowCapabilities},
-    server::build_router,
-    state::AppState,
-};
+use swage_gateway::{attachment, server::build_router, state::AppState};
 use swage_provider::LlmProvider;
 use swage_storage::{
     AttachmentStatus, BackgroundJobState, SqliteStorage,
@@ -62,20 +57,37 @@ impl LlmProvider for MockProvider {
     }
 }
 
-fn test_state(
-    db_path: &Path,
-    workflow_capabilities: WorkflowCapabilities,
-) -> (AppState, Arc<SqliteStorage>) {
+/// A gateway whose configured provider's adapter carries images, or one
+/// whose provider (Codex) carries none.
+fn test_state(db_path: &Path, carries_images: bool) -> (AppState, Arc<SqliteStorage>) {
     let storage = Arc::new(SqliteStorage::open(db_path).unwrap());
-    let mut state = AppState::for_test(
+    let mut config = swage_config::ResolvedConfig::default();
+    if !carries_images {
+        config.providers.entries.insert(
+            "codex".into(),
+            swage_config::ProviderEndpointConfig {
+                protocol: swage_config::Protocol::Codex,
+                ..Default::default()
+            },
+        );
+        config.models.default = "codex".into();
+        config.models.entries.insert(
+            "codex".into(),
+            swage_config::ModelEndpointConfig {
+                provider_id: "codex".into(),
+                model_id: "fake-codex".into(),
+                ..Default::default()
+            },
+        );
+    }
+    let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
         Arc::new(MockProvider),
-        swage_config::ResolvedConfig::default(),
+        config,
         swage_gateway::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
-    state.workflow_capabilities = workflow_capabilities;
     (state, storage)
 }
 
@@ -133,13 +145,7 @@ fn encode_bytes(bytes: &[u8]) -> String {
 async fn session_and_topic_attachments_survive_restart_with_queryable_records() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("attachments.db");
-    let capabilities = WorkflowCapabilities {
-        text: true,
-        images: Some(ImageReferences::AnyUrl),
-        embeddings: false,
-        image_generation: false,
-    };
-    let (state, storage) = test_state(&db_path, capabilities.clone());
+    let (state, storage) = test_state(&db_path, true);
     let router = build_router(state.clone());
 
     let session_id = create_conversation(&router).await;
@@ -223,7 +229,7 @@ async fn session_and_topic_attachments_survive_restart_with_queryable_records() 
     assert_eq!(topic_attachments[0]["status"], "ready");
     assert_eq!(topic_attachments[0]["ingested_markdown"], "Topic context");
 
-    let (restarted_state, _restarted_storage) = test_state(&db_path, capabilities);
+    let (restarted_state, _restarted_storage) = test_state(&db_path, true);
     let restarted_router = build_router(restarted_state.clone());
 
     let (restarted_session_status, restarted_session_body) = get_json(
@@ -262,15 +268,7 @@ async fn session_and_topic_attachments_survive_restart_with_queryable_records() 
 async fn background_jobs_cover_queued_running_completed_failed_and_retried_states() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("attachment-jobs.db");
-    let (state, storage) = test_state(
-        &db_path,
-        WorkflowCapabilities {
-            text: true,
-            images: Some(ImageReferences::AnyUrl),
-            embeddings: false,
-            image_generation: false,
-        },
-    );
+    let (state, storage) = test_state(&db_path, true);
     let router = build_router(state.clone());
     let session_id = create_conversation(&router).await;
 
@@ -379,15 +377,7 @@ async fn background_jobs_cover_queued_running_completed_failed_and_retried_state
 async fn capabilities_hide_and_reject_unsupported_attachment_workflows() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("attachment-capabilities.db");
-    let (state, _storage) = test_state(
-        &db_path,
-        WorkflowCapabilities {
-            text: true,
-            images: None,
-            embeddings: false,
-            image_generation: false,
-        },
-    );
+    let (state, _storage) = test_state(&db_path, false);
     let router = build_router(state.clone());
     let session_id = create_conversation(&router).await;
 

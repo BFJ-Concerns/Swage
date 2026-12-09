@@ -127,11 +127,12 @@ pub struct WorkflowCapabilitiesResponse {
 
 pub async fn workflow_capabilities(state: &AppState) -> WorkflowCapabilitiesResponse {
     let voice = state.active_voice_provider().capabilities();
+    let capabilities = state.default_workflow_capabilities();
     WorkflowCapabilitiesResponse {
-        text: state.workflow_capabilities.text,
-        vision: state.workflow_capabilities.vision(),
-        embeddings: state.workflow_capabilities.embeddings,
-        image_generation: state.workflow_capabilities.image_generation,
+        text: capabilities.text,
+        vision: capabilities.vision(),
+        embeddings: capabilities.embeddings,
+        image_generation: capabilities.image_generation,
         tts: voice.synthesis,
         transcription: voice.transcription,
     }

@@ -99,7 +99,7 @@ async fn an_image_attachment_is_recorded_and_reaches_the_provider_as_a_content_p
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
-    assert!(state.workflow_capabilities.vision());
+    assert!(state.default_workflow_capabilities().vision());
 
     let (tx, _rx) = mpsc::unbounded_channel();
     process_turn(
@@ -161,7 +161,7 @@ async fn an_image_attachment_is_refused_before_persistence_when_the_provider_lac
     let storage = Arc::new(MockStorage::new());
     let (state, session_id) =
         make_state_with_config_and_storage(vec![], text_only_config(), Arc::clone(&storage)).await;
-    assert!(!state.workflow_capabilities.vision());
+    assert!(!state.default_workflow_capabilities().vision());
 
     let (tx, _rx) = mpsc::unbounded_channel();
     let error = process_turn(
@@ -244,7 +244,7 @@ async fn an_image_attachment_is_refused_at_intake_for_a_model_that_reads_none() 
     let (state, session_id) =
         make_state_with_config_and_storage(vec![], config, Arc::clone(&storage)).await;
     // The default model's answer does not narrow what uploads are kept.
-    assert!(state.workflow_capabilities.vision());
+    assert!(state.default_workflow_capabilities().vision());
 
     let image = || {
         TurnInput::with_attachments(
@@ -486,7 +486,7 @@ async fn an_image_url_the_provider_cannot_resolve_is_refused_before_persistence(
         make_state_with_config_and_storage(vec![], google_vision_config(), Arc::clone(&storage))
             .await;
     assert!(
-        state.workflow_capabilities.vision(),
+        state.default_workflow_capabilities().vision(),
         "the Google adapter maps image parts"
     );
 
@@ -526,7 +526,7 @@ async fn an_image_url_the_provider_cannot_resolve_is_refused_before_persistence(
 
     // The reference the adapter can inline is admitted by the same gate.
     crate::turn::check_attachment_support(
-        &state.workflow_capabilities,
+        &state.default_workflow_capabilities(),
         &swage_config::AttachmentsConfig::default(),
         &[MessageAttachment::ImageUrl {
             url: "data:image/png;base64,cG5nLWJ5dGVz".into(),
@@ -683,4 +683,63 @@ async fn image_scheme_refusal_survives_an_audit_write_failure() {
         "{error}"
     );
     assert!(storage.db.lock().await.audit_events.is_empty());
+}
+
+/// A picture a person attaches is judged by what the model its next turn
+/// would use reads, as the running configuration serves it now: a default
+/// changed by a settings save from a text-only provider to one that reads
+/// images takes the upload at once, and a conversation that selected a
+/// model reading no images refuses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_uploaded_image_is_judged_by_the_turns_model_after_a_settings_save() {
+    use base64::Engine as _;
+    use swage_storage::store::SessionStore;
+
+    let storage = Arc::new(MockStorage::new());
+    let (state, session_id) =
+        make_state_with_config_and_storage(vec![], text_only_config(), Arc::clone(&storage)).await;
+    let upload = || crate::attachment::CreateAttachmentRequest {
+        scope_kind: "session".into(),
+        session_id: Some(session_id),
+        topic_id: None,
+        filename: "cat.png".into(),
+        mime_type: "image/png".into(),
+        content_base64: base64::engine::general_purpose::STANDARD.encode(b"png-bytes"),
+    };
+
+    let refused = crate::attachment::create_attachment(&state, upload())
+        .await
+        .expect_err("a text-only provider takes no image");
+    assert!(refused.to_string().contains("vision"), "{refused}");
+
+    let mut config = vision_capable_config();
+    config.models.entries.insert(
+        "text-only".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: "openai".into(),
+            model_id: "text-only".into(),
+            capabilities: swage_config::ModelCapabilitiesConfig {
+                reads_images: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    state.replace_runtime(
+        config,
+        state.active_provider(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+    );
+    crate::attachment::create_attachment(&state, upload())
+        .await
+        .expect("the saved default reads images");
+
+    storage
+        .set_session_selected_model(session_id, Some("text-only".into()))
+        .await
+        .expect("select a text-only model");
+    let refused = crate::attachment::create_attachment(&state, upload())
+        .await
+        .expect_err("the conversation's own model reads no images");
+    assert!(refused.to_string().contains("vision"), "{refused}");
 }
