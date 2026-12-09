@@ -4,4 +4,15 @@ import type { LocationAccess } from "./LocationAccess";
 /**
  * What the person is asked to allow.
  */
-export type QuestionSubject = { "kind": "tool_call", tool: string, } | { "kind": "location", path: string, access: LocationAccess, } | { "kind": "site", host: string, } | { "kind": "unsandboxed" } | { "kind": "unrestricted" };
+export type QuestionSubject = { "kind": "tool_call",
+/**
+ * The name the tool is registered under, whatever the action.
+ */
+tool: string,
+/**
+ * The action the call takes, for a tool whose actions are asked
+ * about one at a time: an answer then allows that action alone.
+ * Absent for a tool asked about as a whole, where an answer allows
+ * every call of it.
+ */
+action?: string | null, } | { "kind": "location", path: string, access: LocationAccess, } | { "kind": "site", host: string, } | { "kind": "unsandboxed" } | { "kind": "unrestricted" };

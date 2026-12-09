@@ -1313,6 +1313,7 @@ async fn an_abandoned_call_and_its_question_reach_an_end() {
                                 agent_id: swage_storage::fixtures::FIXTURE_AGENT_ID,
                                 subject: QuestionSubject::ToolCall {
                                     tool: "file_write".into(),
+                                    action: None,
                                 },
                                 tool_name: Some("file_write".into()),
                                 tool_arguments: None,

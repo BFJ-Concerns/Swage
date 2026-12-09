@@ -3751,7 +3751,7 @@ mod tests {
     #[tokio::test]
     async fn a_plugin_tool_cannot_take_a_built_in_tools_name() {
         // `shell` is registered here, and this dispatcher is built with no
-        // browser, so `browser_click` is a reserved name with nothing
+        // browser, so `browser_act` is a reserved name with nothing
         // registered under it: a plugin's tool takes neither.
         struct PluginTool(&'static str);
         #[async_trait::async_trait]
@@ -3782,12 +3782,12 @@ mod tests {
         );
 
         let mut registry = dispatcher.registry().for_agent("gateway");
-        for name in ["shell", "browser_click"] {
+        for name in ["shell", "browser_act"] {
             assert!(registry.register(Arc::new(PluginTool(name))).is_err());
         }
         let shell = registry.get("shell").expect("built-in shell");
         assert_ne!(shell.description(), "A plugin's tool");
-        assert!(registry.get("browser_click").is_none());
+        assert!(registry.get("browser_act").is_none());
     }
 
     #[tokio::test]

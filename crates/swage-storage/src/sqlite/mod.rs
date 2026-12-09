@@ -413,6 +413,7 @@ mod tests {
                 agent_id: crate::fixtures::FIXTURE_AGENT_ID.into(),
                 subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                     tool: "shell".into(),
+                    action: None,
                 },
                 offered: vec![swage_protocol::client::question::AnswerScope::Once],
                 tool_name: Some("shell".into()),

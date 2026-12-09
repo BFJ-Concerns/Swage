@@ -274,8 +274,12 @@ pub(super) async fn launch_turn_runtime(
         .await?;
         let remembered_answers =
             crate::question::SessionAnswers::load(state, Some(session_id), None).await;
-        let permissions =
-            build_permission_config(config, &state.active_config(), &remembered_answers);
+        let permissions = build_permission_config(
+            config,
+            &state.active_config(),
+            &remembered_answers,
+            dispatcher.registry(),
+        );
         let codex_request = crate::codex::CodexTurnRequest {
             session_id,
             thread_id,

@@ -403,12 +403,13 @@ impl NestedToolRuntime {
                 Err(swage_core::ToolError::RequiresApproval {
                     name: gated_name,
                     arguments: gated_arguments,
+                    subject,
                     timeout_secs,
                     timeout_policy,
                 }) if !reviewed => {
-                    let subject = QuestionSubject::ToolCall {
-                        tool: gated_name.clone(),
-                    };
+                    // The dispatcher's subject for the paused call: its
+                    // action too, where the tool is asked about by action.
+                    let subject = *subject;
                     if !self.answered(ctx, &subject).await {
                         let prompt = self
                             .dispatcher

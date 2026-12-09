@@ -550,6 +550,7 @@ async fn operator_overview_lists_sessions_jobs_approvals_channels_and_devices() 
             agent_id: "gateway".into(),
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: "shell".into(),
+                action: None,
             },
             offered: vec![swage_protocol::client::question::AnswerScope::Once],
             tool_name: Some("shell".into()),
@@ -689,6 +690,7 @@ async fn operator_controls_manage_approvals_and_schedules_without_full_restart()
             agent_id: "gateway".into(),
             subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                 tool: "shell".into(),
+                action: None,
             },
             offered: vec![swage_protocol::client::question::AnswerScope::Once],
             tool_name: Some("shell".into()),

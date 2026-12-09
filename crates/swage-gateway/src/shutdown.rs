@@ -2585,6 +2585,7 @@ mod tests {
                 agent_id: "gateway".to_string(),
                 subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                     tool: "write_file".to_string(),
+                    action: None,
                 },
                 offered: vec![swage_protocol::client::question::AnswerScope::Once],
                 tool_name: Some("write_file".to_string()),

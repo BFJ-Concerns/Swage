@@ -816,6 +816,7 @@ async fn settlement_failed_approval_write_is_retryable_on_both_routes() {
                 agent_id: "gateway".into(),
                 subject: swage_protocol::client::question::QuestionSubject::ToolCall {
                     tool: "echo".into(),
+                    action: None,
                 },
                 offered: vec![swage_protocol::client::question::AnswerScope::Once],
                 tool_name: Some("echo".into()),

@@ -147,6 +147,17 @@ pub trait Tool: Send + Sync {
         Ok(())
     }
 
+    /// The argument that names what a call does, for a tool whose actions a
+    /// person is asked about one at a time: an answer allowing one action
+    /// then allows a repeat of that action and no other. `None`, the
+    /// default, is a tool asked about as a whole, where one answer allows
+    /// every call. The declaration is all a tool writes;
+    /// `crate::approval_subject` has the contract and makes the subject of
+    /// each call's question from it.
+    fn approval_action_argument(&self) -> Option<&'static str> {
+        None
+    }
+
     /// What a person asked to allow this call needs to know beyond its
     /// arguments: what the call would act on, as the tool finds it now. The
     /// approval question shows it beneath its own line; `None`, the

@@ -269,6 +269,30 @@ impl SessionAnswers {
         self.allowed.iter().any(|allowed| allowed.covers(asked))
     }
 
+    /// Whether an answer the person gave allows every call of the tool
+    /// named `tool_name`, so that a review configured for that name has
+    /// nothing left to ask before any call is made. Only a tool asked about
+    /// as a whole can have such an answer. One asked about action by action
+    /// (`swage_tool::approval_subject`) keeps its review whatever is
+    /// remembered under its name: each call's own subject is weighed
+    /// against the answers where the call is held. A name `tools` does not
+    /// hold is a tool that declares no action, such as a plugin's tool not
+    /// yet registered for the turn, and is asked about as a whole.
+    pub(crate) fn cover_every_call_of(
+        &self,
+        tool_name: &str,
+        tools: &swage_tool::registry::ToolRegistry,
+    ) -> bool {
+        let by_action = tools
+            .get(tool_name)
+            .is_some_and(|tool| swage_tool::approval_subject::asked_about_by_action(tool.as_ref()));
+        !by_action
+            && self.cover(&QuestionSubject::ToolCall {
+                tool: tool_name.to_owned(),
+                action: None,
+            })
+    }
+
     /// What the person has allowed, for the turn's own gates to consult
     /// (`AgentConfig::remembered_answers`).
     pub(crate) fn subjects(&self) -> Vec<QuestionSubject> {
@@ -397,6 +421,7 @@ mod tests {
                 RememberedAnswer {
                     subject: QuestionSubject::ToolCall {
                         tool: "shell".into(),
+                        action: None,
                     },
                     remembered_for: RememberedFor::Everywhere,
                 },
@@ -450,7 +475,8 @@ mod tests {
             SessionAnswers::load(&state, Some(session.id), None)
                 .await
                 .cover(&QuestionSubject::ToolCall {
-                    tool: "shell".into()
+                    tool: "shell".into(),
+                    action: None,
                 })
         );
 
@@ -512,7 +538,8 @@ mod tests {
                 &place,
             )
             .cover(&QuestionSubject::ToolCall {
-                tool: "shell".into()
+                tool: "shell".into(),
+                action: None,
             }),
             "a forgotten answer is asked about again"
         );

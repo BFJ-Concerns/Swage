@@ -2156,12 +2156,7 @@ timeout_policy = "reject"
             cfg.bundles
                 .get("browser_actions")
                 .expect("browser action bundle"),
-            &vec![
-                "browser_click".to_string(),
-                "browser_type".to_string(),
-                "browser_select".to_string(),
-                "browser_scroll".to_string()
-            ]
+            &vec!["browser_act".to_string()]
         );
         // The schedule tools are grantable as one unit.
         assert_eq!(

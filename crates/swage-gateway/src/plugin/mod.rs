@@ -1935,7 +1935,7 @@ mod tests {
     }
 
     /// A built-in's name is reserved on a host that does not register the
-    /// built-in: `browser_click` is offered to no install here.
+    /// built-in: `browser_act` is offered to no install here.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_package_taking_a_built_in_name_this_host_does_not_register_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -1945,13 +1945,13 @@ mod tests {
             source.join("plugin.toml"),
             MANIFEST.replace(
                 "name = \"echo\"\n        description = \"Echo the",
-                "name = \"browser_click\"\n        description = \"Echo the",
+                "name = \"browser_act\"\n        description = \"Echo the",
             ),
         )
         .unwrap();
         std::fs::write(
             source.join("plugin.js"),
-            r#"swage.provide.tool("browser_click", (p) => p);"#,
+            r#"swage.provide.tool("browser_act", (p) => p);"#,
         )
         .unwrap();
         let (service, _storage) = service(dir.path());
@@ -1960,7 +1960,7 @@ mod tests {
             .await
             .expect_err("refused");
         assert!(
-            matches!(&error, PluginServiceError::Refused(message) if message.contains("'browser_click'") && message.contains("built-in")),
+            matches!(&error, PluginServiceError::Refused(message) if message.contains("'browser_act'") && message.contains("built-in")),
             "{error}"
         );
     }

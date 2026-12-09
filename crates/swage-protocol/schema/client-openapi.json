@@ -6301,13 +6301,21 @@
         "description": "What the person is asked to allow.",
         "oneOf": [
           {
-            "description": "A call of a tool the session is granted and is asked about before it\nruns. The call's arguments are shown with the question and are not\npart of its subject: an answer is about the tool.",
+            "description": "A call of a tool the session is granted and is asked about before it\nruns. The call's arguments are shown with the question and are not\npart of its subject: an answer is about the tool, or about one\naction of it.",
             "properties": {
+              "action": {
+                "description": "The action the call takes, for a tool whose actions are asked\nabout one at a time: an answer then allows that action alone.\nAbsent for a tool asked about as a whole, where an answer allows\nevery call of it.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "kind": {
                 "const": "tool_call",
                 "type": "string"
               },
               "tool": {
+                "description": "The name the tool is registered under, whatever the action.",
                 "type": "string"
               }
             },

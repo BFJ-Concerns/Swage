@@ -78,10 +78,11 @@ impl dyn ToolContext + '_ {
     /// # use swage_core::ToolError;
     /// # use swage_tool::{context::ToolContext, question::ToolQuestion};
     /// # use swage_protocol::client::question::QuestionSubject;
-    /// # async fn review(ctx: &dyn ToolContext, tool: &str, args: serde_json::Value) -> Result<(), ToolError> {
-    /// // The nested dispatcher has checked the grant and requested review.
+    /// # async fn review(ctx: &dyn ToolContext, tool: &str, args: serde_json::Value, subject: QuestionSubject) -> Result<(), ToolError> {
+    /// // The nested dispatcher has checked the grant and requested review:
+    /// // `subject` is the one its `ToolError::RequiresApproval` carried.
     /// ctx.ask(ToolQuestion {
-    ///     subject: QuestionSubject::ToolCall { tool: tool.into() },
+    ///     subject,
     ///     tool_name: tool.into(),
     ///     arguments: args,
     ///     prompt: format!("Allow {tool} to run?"),

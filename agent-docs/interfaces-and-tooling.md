@@ -1778,10 +1778,13 @@ turn's grants and installed capabilities.
 |---|---|
 | `browser_navigate` | Open a URL. |
 | `browser_snapshot` | Inspect the current page. |
-| `browser_click` | Click a page element. |
-| `browser_type` | Enter text into a page element. |
-| `browser_select` | Choose an option in a page control. |
-| `browser_scroll` | Scroll the current page. |
+| `browser_act` | Click, type, select or scroll on the current page. |
+
+Set `action` to `click`, `type`, `select` or `scroll`. Use the latest
+snapshot's `ref` to click an element, type `text` into a field or choose
+an `option` by exact label or value. To scroll, pass `direction` (`up` or
+`down`) or bring an element into view by passing its `ref`. The
+`browser_actions` permission bundle grants `browser_act`.
 
 Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
 (`[tools.browser]`, default `40000`) the snapshot is elided
@@ -1992,11 +1995,10 @@ independently of attached workspace write permission:
 
 `shell` retains stdout and stderr artefacts only when the stream was truncated;
 a non-truncated stream is reported inline and the artefact file is removed.
-`browser_click`, `browser_select`, and `browser_scroll` write a post-action
-screenshot when the browser screenshot policy is not `Off`; `browser_type`
-never captures. A registered secret `browser_type` entered (the executor
-reports the values it resolved, `GatewayToolContext::is_resolved_secret`)
-is kept for the page's lifetime (`PageSession::typed_secrets`), and a
+With screenshots enabled, `browser_act` can capture the page after a click,
+selection or scroll. It skips capture after typing. The executor identifies
+registered secrets it resolved (`GatewayToolContext::is_resolved_secret`).
+A secret the tool typed is kept for the page's lifetime (`PageSession::typed_secrets`), and a
 capture is discarded when the browser's own DOM snapshot
 (`DOMSnapshot.captureSnapshot`, which page scripts cannot change) holds it
 in any string, before or after the capture. The snapshot covers in-process

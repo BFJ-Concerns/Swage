@@ -1119,6 +1119,7 @@ mod tests {
                 RememberedAnswer {
                     subject: QuestionSubject::ToolCall {
                         tool: tool.to_owned(),
+                        action: None,
                     },
                     remembered_for: RememberedFor::Session {
                         session_id: fixture.session_id,
@@ -1634,7 +1635,7 @@ mod tests {
         let pressed = tokio::spawn(async move { invoke(&state, call).await });
         let (approval_id, _, subject, _) = next_question(&mut listened).await;
         assert!(
-            matches!(&subject, QuestionSubject::ToolCall { tool } if tool == "file_write"),
+            matches!(&subject, QuestionSubject::ToolCall { tool, .. } if tool == "file_write"),
             "{subject:?}"
         );
         answer_question(
