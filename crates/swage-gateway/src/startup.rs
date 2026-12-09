@@ -456,8 +456,9 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
         )
     };
 
-    // Each provider's model listing is followed in the background; a
-    // listing read in flight at shutdown is abandoned, not awaited.
+    // Each provider's model listing is followed in the background. Shutdown
+    // abandons a listing read in flight but waits for a catalogue write
+    // already under way, so every write it makes is recorded.
     let model_listing_handle = crate::settings::listing_refresh::spawn_periodic_refresh(
         state.clone(),
         background_shutdown.clone(),
@@ -539,7 +540,9 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
         }
     }
 
-    model_listing_handle.abort();
+    if let Err(error) = model_listing_handle.await {
+        warn!(%error, "background model listing loop did not shut down cleanly");
+    }
     if let Err(error) = plugin_idle_handle.await {
         warn!(%error, "background plugin idle loop did not shut down cleanly");
     }

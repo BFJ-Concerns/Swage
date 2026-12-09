@@ -26,6 +26,8 @@
 
 use std::time::Duration;
 
+use tokio_util::sync::CancellationToken;
+
 use swage_protocol::client::settings::{DiscoveredModel, ListedCapabilities};
 
 use super::{SettingsEdit, SettingsEntity, change_settings, provider_for_discovery};
@@ -162,8 +164,10 @@ pub(crate) async fn follow_listing(
 }
 
 /// Read the listing of every provider a catalogue row names, and follow
-/// each one that could be read.
-pub(crate) async fn refresh_every_listing(state: &AppState) {
+/// each one that could be read. `shutdown` abandons a listing still being
+/// read, and the providers not yet reached; a listing already being
+/// written to the catalogue is finished and recorded first.
+pub(crate) async fn refresh_every_listing(state: &AppState, shutdown: &CancellationToken) {
     let config = state.active_config();
     let mut provider_ids: Vec<&String> = config
         .providers
@@ -184,7 +188,16 @@ pub(crate) async fn refresh_every_listing(state: &AppState) {
         .collect();
     provider_ids.sort();
     for provider_id in provider_ids {
-        if let Err(error) = refresh_listing(state, provider_id).await {
+        let read = tokio::select! {
+            () = shutdown.cancelled() => return,
+            read = fetch_listing(state, provider_id) => read,
+        };
+        if let Err(error) = match read {
+            Ok((provider, listing)) => follow_listing(state, provider_id, &provider, &listing)
+                .await
+                .map(|_| ()),
+            Err(error) => Err(error),
+        } {
             tracing::warn!(
                 provider = %provider_id,
                 %error,
@@ -194,28 +207,32 @@ pub(crate) async fn refresh_every_listing(state: &AppState) {
     }
 }
 
-async fn refresh_listing(state: &AppState, provider_id: &str) -> Result<bool, ApiError> {
+async fn fetch_listing(
+    state: &AppState,
+    provider_id: &str,
+) -> Result<(swage_config::ProviderEndpointConfig, Vec<DiscoveredModel>), ApiError> {
     let config = state.active_config();
     let provider =
         provider_for_discovery(&state.config_root, &config.providers, provider_id).await?;
     let listing = super::list_models(state, provider_id, &provider, None).await?;
-    follow_listing(state, provider_id, &provider, &listing).await
+    Ok((provider, listing))
 }
 
 /// Follow every provider's listing as the gateway starts, then every
 /// [`REFRESH_INTERVAL`], until `shutdown`.
 pub(crate) fn spawn_periodic_refresh(
     state: AppState,
-    shutdown: tokio_util::sync::CancellationToken,
+    shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     crate::background_loop::spawn_periodic_loop(
         REFRESH_INTERVAL,
-        shutdown,
+        shutdown.clone(),
         "model listing refresh failed",
         move || {
             let state = state.clone();
+            let shutdown = shutdown.clone();
             async move {
-                refresh_every_listing(&state).await;
+                refresh_every_listing(&state, &shutdown).await;
                 Ok(())
             }
         },
@@ -375,7 +392,7 @@ mod tests {
 
         // A listing that cannot be read leaves a listed model as it stands.
         *listing.lock().unwrap() = None;
-        refresh_every_listing(&state).await;
+        refresh_every_listing(&state, &CancellationToken::new()).await;
         let row = &state.active_config().models.entries["local:vision"];
         assert!(!row.missing_from_listing);
         assert_eq!(row.listed.context_window, Some(65536));
@@ -383,7 +400,7 @@ mod tests {
 
         // A listing that no longer names the model marks it and keeps it.
         *listing.lock().unwrap() = Some(json!({"data": []}));
-        refresh_every_listing(&state).await;
+        refresh_every_listing(&state, &CancellationToken::new()).await;
         let row = &state.active_config().models.entries["local:vision"];
         assert!(row.missing_from_listing);
         assert_eq!(row.listed.context_window, Some(65536));
