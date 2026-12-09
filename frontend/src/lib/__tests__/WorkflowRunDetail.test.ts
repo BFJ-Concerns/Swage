@@ -133,7 +133,7 @@ describe("WorkflowRunDetail", () => {
     expect(document.body.textContent).toContain("Dispatch refusals");
     expect(document.body.textContent).toContain("Unavailable reviewer");
     expect(document.body.textContent).toContain("no agent definition named 'reviewer'");
-    expect(document.body.textContent).not.toContain("failed before usage was reported");
+    expect(document.body.textContent).not.toContain("Usage unknown after the worker failed");
   });
 
   it("renders liveness and provider times locally while retaining exact stamps", async () => {
@@ -261,7 +261,7 @@ describe("WorkflowRunDetail", () => {
     [{ termination: "outstanding" }, "the worker is still in progress"],
     [
       { termination: "failed", message: "AgentCallTimeoutError" },
-      "the worker failed before usage was reported",
+      "Usage unknown after the worker failed",
     ],
     [
       { termination: "cut_short", cause: "run_cancelled" },
@@ -297,6 +297,31 @@ describe("WorkflowRunDetail", () => {
     expect(termination).toContain("Cut short");
     expect(termination).toContain("the run was cancelled");
     expect(termination).not.toContain("Failed");
+  });
+
+  it.each([
+    [false, "10 tokens"],
+    [true, "10 tokens recorded (total unknown)"],
+  ])("shows the recorded spend of a failed worker (incomplete: %s)", async (incomplete, wording) => {
+    await render(
+      runWith({
+        ...baseCall,
+        usage: { availability: "recorded_spend", tokens: 10n, incomplete },
+        termination: { termination: "failed", message: "SchemaExhaustedError" },
+      }),
+    );
+    expect(document.querySelector(".usage")!.textContent).toBe(wording);
+  });
+
+  it("shows when a resolved attempt sent no effort", async () => {
+    const dispatch = baseCall.dispatch!;
+    await render(
+      runWith({
+        ...baseCall,
+        dispatch: { ...dispatch, attempts: [{ ...dispatch.attempts[0], effort: null }] },
+      }),
+    );
+    expect(document.querySelector(".attempts")!.textContent).toContain("test-model, no effort sent");
   });
 
   it("names an opened attempt no turn has resolved as such, never as defaults", async () => {

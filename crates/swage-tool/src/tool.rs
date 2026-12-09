@@ -147,6 +147,17 @@ pub trait Tool: Send + Sync {
         Ok(())
     }
 
+    /// What a person asked to allow this call needs to know beyond its
+    /// arguments: what the call would act on, as the tool finds it now. The
+    /// approval question shows it beneath its own line; `None`, the
+    /// default, leaves the arguments to speak for themselves. It is asked
+    /// for only when a call is held for approval, before the call runs, so
+    /// it must change nothing. A tool that cannot describe the call returns
+    /// `None` rather than an error: the call's own run reports the problem.
+    async fn approval_note(&self, _params: &Value, _ctx: &dyn ToolContext) -> Option<String> {
+        None
+    }
+
     /// Execute the tool with already-validated parameters.
     ///
     /// Returns the raw output `Value`; the framework wraps it into a

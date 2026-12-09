@@ -64,6 +64,7 @@
     (conversationId, threadId) => new Set(streamingStore.streamFor(conversationId).waitingSends
       .filter((send) => send.thread_id === threadId && waitingSendsBeforeReconnect.has(send))
       .map((send) => send.client_id)),
+    (conversationId, threadId) => router.replaceConversationThread(conversationId, threadId),
   );
 
   // A turn can outlive its socket and the view that sent it. Keep its
@@ -230,7 +231,9 @@
     if (activeSurface === "operator") activeSurface = "conversation";
   }
 
-  async function openConversation(id: string, isCurrent: () => boolean): Promise<void> {
+  async function openConversation(
+    id: string, isCurrent: () => boolean, sourceThread?: string | null,
+  ): Promise<void> {
     actionError = null;
     scopeGeneration += 1;
     await conversationStore.selectConversation(id, isCurrent, (record) => {
@@ -258,7 +261,14 @@
       });
     });
     if (!isCurrent()) return;
-    if (currentRoute.surfaceId) activeSurface = "surfaces";
+    if (sourceThread && !conversationStore.branches?.some(branch => branch.child_thread_id === sourceThread)) {
+      actionError = "Could not open conversation branch";
+    } else if (sourceThread) {
+      await conversationStore.selectThread!(sourceThread);
+      if (!isCurrent()) return;
+    }
+    if (sourceThread !== undefined) activeSurface = "conversation";
+    else if (currentRoute.surfaceId) activeSurface = "surfaces";
     else keepSurfaceForConversation();
     pendingStart = null;
 
@@ -412,7 +422,8 @@
       conversationStore.refreshActiveConversation(shouldInstall),
     async selectThread(threadId) {
       const id = conversationStore.activeConversation?.id;
-      if (id && threadId === (conversationStore.activeThreadId ?? null)) {
+      const previous = conversationStore.activeThreadId ?? null;
+      if (id && threadId === previous) {
         const recovery = recoveringTurn(id);
         if (recovery && conversationStore.branchIdFor(id, recovery.threadId) === threadId) {
           await refreshRecoveringTurn(id, recovery);

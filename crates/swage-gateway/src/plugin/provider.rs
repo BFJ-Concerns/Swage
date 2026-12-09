@@ -275,11 +275,11 @@ impl EndpointTranslator for PluginEndpointTranslator {
         // A shared adapter's route is known only once this round binds.
         let owner = self.adapter.function.private_to.as_ref()?;
         let installed = self.plugins.read();
-        let plugin = installed.get(owner)?;
-        Function::provided_by(&plugin.manifest)
+        let active = installed.get(owner)?.active.as_ref()?;
+        Function::provided_by(&active.manifest)
             .any(|function| function == self.adapter.function)
             .then_some(())?;
-        plugin
+        active
             .manifest
             .provides
             .providers
@@ -406,9 +406,13 @@ pub async fn discover_models(
         base_url.trim_end_matches('/'),
         serving.declaration.models_path
     );
-    let mut get = reqwest::Client::new()
-        .get(&url)
-        .timeout(std::time::Duration::from_secs(30));
+    let client = swage_provider::http::build_client_for(&url, reqwest::Client::builder).map_err(
+        |reason| ProviderError::ClientUnavailable {
+            provider: serving.declaration.name.clone(),
+            message: reason,
+        },
+    )?;
+    let mut get = client.get(&url).timeout(std::time::Duration::from_secs(30));
     if let Some(key) = api_key {
         get = get.bearer_auth(key);
     }

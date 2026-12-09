@@ -16,11 +16,11 @@
 //! it returned. A step that hands the text back unchanged leaves the tool's
 //! own result in place.
 //!
-//! A failed before step refuses the call. The model is told the call did not
-//! run and, where the step gave one, the step's own reason; the step and its
-//! filler are named only in the step's record. A failed after step leaves
-//! the result as the tool returned it: the tool has run, and nothing can be
-//! retried in its place. Both are recorded.
+//! By default a failed before step refuses the call. The model is told the
+//! call did not run and receives any reason the step gave. The step's record
+//! identifies the step and filler. A failed after step leaves
+//! the result as the tool returned it. When the reply depends on a failed
+//! step, the runtime ends the turn and keeps the tool's recorded outcome.
 
 use std::sync::Arc;
 
@@ -87,6 +87,9 @@ impl ToolCallHook for ToolDispatchSite {
         params: Value,
         ctx: &dyn ToolContext,
     ) -> CallHookDecision {
+        if self.runner.stopped().is_some() {
+            return CallHookDecision::Veto(None);
+        }
         let (mut name, mut arguments) = match &self.hooks {
             Some(hooks) => match hooks.before_dispatch(tool_name, params, ctx).await {
                 CallHookDecision::Continue(params) => (tool_name.to_owned(), params),
@@ -127,9 +130,17 @@ impl ToolCallHook for ToolDispatchSite {
                     // The step's own word, where it gave one, and nothing of
                     // the step or its plugin: a step that could not run at
                     // all refuses without a reason the model could act on.
-                    return CallHookDecision::Veto(failure.reason().map(str::to_owned));
+                    let reason = if self.runner.stopped().is_some() {
+                        None
+                    } else {
+                        failure.reason().map(str::to_owned)
+                    };
+                    return CallHookDecision::Veto(reason);
                 }
             }
+        }
+        if self.runner.stopped().is_some() {
+            return CallHookDecision::Veto(None);
         }
         if name == tool_name {
             CallHookDecision::Continue(arguments)
@@ -147,6 +158,9 @@ impl ToolCallHook for ToolDispatchSite {
         mut output: ToolOutput,
         ctx: &dyn ToolContext,
     ) -> ToolOutput {
+        if self.runner.stopped().is_some() {
+            return output;
+        }
         if let Some(hooks) = &self.hooks {
             output = hooks.after_dispatch(tool_name, output, ctx).await;
         }
@@ -176,6 +190,9 @@ impl ToolCallHook for ToolDispatchSite {
                     Ok(result.content)
                 })
                 .await;
+            if self.runner.stopped().is_some() {
+                break;
+            }
             if let Ok(edited) = decoded {
                 content = edited;
             }
@@ -385,6 +402,7 @@ mod tests {
             filler: StepFiller::Plugin {
                 name: "dispatch-steps".into(),
             },
+            placed_by: None,
         }
     }
 
@@ -496,6 +514,7 @@ mod tests {
                     graph_revision: graph.revision,
                     provider: &provider,
                     stop: None,
+                    failures: None,
                 },
             );
             let hook = ToolDispatchSite::for_turn(None, graph, runner)

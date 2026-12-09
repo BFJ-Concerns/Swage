@@ -205,28 +205,12 @@ impl SurfaceAnnotationStore for SqliteStorage {
                 return Ok(false);
             }
 
-            let now_str = Utc::now().to_rfc3339();
+            let now = Utc::now();
             tx.execute(
                 "UPDATE surfaces SET updated_at = ?1 WHERE id = ?2",
-                params![&now_str, annotation.surface_id.to_string()],
+                params![now.to_rfc3339(), annotation.surface_id.to_string()],
             )?;
-            let metadata_json = serde_json::to_string(&audit_event.metadata)
-                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-            tx.execute(
-                "INSERT INTO audit_events (
-                    id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    audit_event.id,
-                    audit_event.session_id.map(|id| id.to_string()),
-                    audit_event.entity_kind,
-                    audit_event.entity_id,
-                    audit_event.event_kind,
-                    audit_event.summary,
-                    metadata_json,
-                    now_str,
-                ],
-            )?;
+            super::audit::insert_audit_event_at(&tx, audit_event, now)?;
             tx.commit()?;
             Ok(true)
         })
@@ -360,6 +344,64 @@ mod tests {
         assert_eq!(read.body, "after");
         assert_eq!(read.tags, vec!["settled"], "tags are replaced, not merged");
         assert_eq!(read.created_at, annotation.created_at, "identity survives");
+    }
+
+    /// The deletion's audit event goes through the audit writer: a large
+    /// attachment in the prior body is kept once, and the event carries the
+    /// time the surface records for the change.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_an_annotation_records_its_body_through_the_audit_writer() {
+        use base64::Engine as _;
+
+        let (storage, surface_id, module_id) = seeded().await;
+        let body = format!(
+            "see data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(vec![5; 8192])
+        );
+        let annotation = storage
+            .create_surface_annotation(NewSurfaceAnnotation {
+                surface_id,
+                module_id,
+                body: body.clone(),
+                tags: Vec::new(),
+                author: "user".into(),
+            })
+            .await
+            .unwrap();
+        let event = NewAuditEvent {
+            id: "deleted".into(),
+            session_id: None,
+            entity_kind: "surface_annotation".into(),
+            entity_id: annotation.id.to_string(),
+            event_kind: "surface_annotation_deleted".into(),
+            summary: "deleted a note".into(),
+            metadata: serde_json::json!({ "prior_body": body }),
+        };
+        assert!(
+            storage
+                .delete_surface_annotation_with_audit(annotation, event)
+                .await
+                .unwrap()
+        );
+
+        let recorded = crate::AuditStore::list_audit_events(&storage)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|event| event.id == "deleted")
+            .unwrap();
+        assert_eq!(recorded.metadata["prior_body"], body);
+        let surface = storage.get_page(surface_id).await.unwrap().unwrap();
+        assert_eq!(recorded.created_at, surface.updated_at);
+        let references: i64 = storage
+            .with_conn(|conn| {
+                conn.query_row("SELECT count(*) FROM audit_payload_refs", [], |row| {
+                    row.get(0)
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(references, 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]

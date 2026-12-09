@@ -68,6 +68,10 @@ pub struct MemoryPageResponse {
 pub struct MemoryInstructionRequest {
     pub scope: MemoryScopeSelector,
     pub instruction: String,
+    /// How this pass handles failures of named added steps in its graph.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub on_step_failure: std::collections::BTreeMap<String, super::turn_graph::StepFailureAction>,
 }
 
 /// What the curator did with an instruction: its reply, and every page it
@@ -76,6 +80,9 @@ pub struct MemoryInstructionRequest {
 #[ts(optional_fields = nullable)]
 pub struct MemoryInstructionResponse {
     pub reply: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub step_failure_notices: Vec<String>,
     pub pages_changed: Vec<MemoryPageResponse>,
     /// The curator session the instruction ran in — its record of the pass.
     pub curator_session_id: Uuid,

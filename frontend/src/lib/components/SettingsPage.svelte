@@ -641,7 +641,7 @@
       {:else if tab === "memory"}
         <MemoryPanel {topics} page={memoryPage} />
       {:else if tab === "plugins"}
-        <PluginsPanel {topicId} />
+        <PluginsPanel {topicId} models={saved?.models} />
       {:else if tab === "turn-graph"}
         <TurnGraphPanel />
       {:else if tab === "channels"}

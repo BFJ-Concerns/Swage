@@ -9,6 +9,7 @@ use swage_core::Role;
 use swage_protocol::client::conversation::CreateConversationBranchRequest;
 use swage_protocol::client::plugin::StartedReply;
 use swage_protocol::plugin::ReplyControlRequest;
+use swage_protocol::plugin::isolate::FreshReply;
 use swage_storage::MessageOrigin;
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -82,8 +83,13 @@ pub(super) async fn start(
     session: &swage_storage::Session,
     reply: &swage_storage::Message,
     request: ReplyControlRequest,
+    asked: &FreshReply,
 ) -> Result<StartedReply, String> {
     let (anchor, input) = request_answered(state, reply).await?;
+    let plan = crate::turn_graph::steps::StepFailurePlan::validate(
+        state.turn_graph.served(Some(session.topic_id)).await,
+        asked.on_step_failure.clone(),
+    )?;
     let busy = || "the conversation is still answering; try again when it has finished".to_owned();
     if crate::turn_queue::has_queued_input(state, session.id)
         .await
@@ -123,7 +129,8 @@ pub(super) async fn start(
         thread_id,
         client_id: None,
     });
-    let input = input.with_reply_request(request);
+    let mut input = input.with_reply_request(request);
+    input.step_failure_plan = plan;
     let state = state.clone();
     let session_id = session.id;
     tokio::spawn(async move {

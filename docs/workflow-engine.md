@@ -583,10 +583,10 @@ has no dispatch record. The dispatch captures the prompt, agent definition,
 requested model and effort, working directory and write access, and
 the requested tool list after intersecting it with any inherited workflow
 tool list. The worker's turn applies its own permission checks later. It also
-shows each attempt that opened. The model, effort, session, thread and turn are filled
-in as the attempt resolves. A call interrupted by a crash and re-dispatched
-on replay records both attempts, so the record keeps the interrupted work
-rather than only the attempt that settled.
+shows each attempt that opened. The turn records its model, session, thread
+and turn ID. It records an effort only when it resolves a control the model
+accepts. If a crash interrupts a call and replay dispatches it again, the
+journal keeps both attempts.
 
 ### Provider rounds
 
@@ -604,12 +604,15 @@ settles) but always present in the run detail.
 
 ### Usage
 
-A call's token usage is either known (input and output token counts from the
-provider) or unavailable with a reason. The two cases are distinct: a call
-whose provider reported no usage is not a call that spent nothing. The
-reasons are `provider_reported_no_usage` (the turn completed but the provider
-sent no counts) and `call_did_not_settle` (the call never settled, so no
-usage was collected).
+A call can carry known input and output token counts, recorded spend on a
+failed call, or unavailable usage with a reason. Failed spend is a combined
+token count. If some attempts or rounds have unknown usage, the count is
+the amount recorded so far and the total is unknown. Both the live entry
+event and the run detail carry the recorded spend.
+
+The reason `provider_reported_no_usage` means the turn completed without
+token counts from the provider. The reason `call_did_not_settle` means the
+call did not complete and has no recorded usage.
 
 ### Termination
 

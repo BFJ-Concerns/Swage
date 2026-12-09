@@ -31,4 +31,11 @@ accepts_supplied_reasoning?: boolean | null,
  * user message, so that the model no longer sees it; absent, the
  * default for the provider's protocol applies.
  */
-drops_earlier_reasoning?: boolean | null, };
+drops_earlier_reasoning?: boolean | null,
+/**
+ * Whether requests ask the model for short replies, in the form its
+ * provider's API takes that preference (OpenAI's low verbosity);
+ * absent, what is known of the model on its provider's endpoint
+ * applies.
+ */
+short_replies?: boolean | null, };

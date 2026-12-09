@@ -615,18 +615,7 @@ pub async fn change_settings(
     let models = requested_models
         .iter()
         .map(|(id, model)| -> Result<_, ApiError> {
-            Ok((
-                id.clone(),
-                swage_config::ModelEndpointConfig {
-                    provider_id: model.provider_id.clone(),
-                    model_id: model.model_id.clone(),
-                    aliases: model.aliases.clone(),
-                    context_window: model.context_window,
-                    generation_preset: model.generation_preset.clone(),
-                    default_effort: model.default_effort,
-                    capabilities: model.capabilities.clone(),
-                },
-            ))
+            Ok((id.clone(), swage_config::ModelEndpointConfig::from(model)))
         })
         .collect::<Result<_, _>>()?;
 
@@ -701,25 +690,44 @@ pub async fn change_settings(
     runtime_config.models.entries = requested_models
         .into_iter()
         .map(|(id, model)| -> Result<_, ApiError> {
-            Ok((
-                id,
-                swage_config::ModelEndpointConfig {
-                    provider_id: model.provider_id,
-                    model_id: model.model_id,
-                    aliases: model.aliases,
-                    context_window: model.context_window,
-                    generation_preset: model.generation_preset,
-                    default_effort: model.default_effort,
-                    capabilities: model.capabilities,
-                },
-            ))
+            Ok((id, swage_config::ModelEndpointConfig::from(&model)))
         })
         .collect::<Result<_, _>>()?;
     runtime_config.generation.presets = generation_presets;
     runtime.apply(&mut runtime_config.runtime);
 
     let response = settings_from_config(runtime_config.clone(), false, state.managed_gateway)?;
+    // Settle any earlier cleanup failure before admitting a key again.
+    if runtime_config
+        .models
+        .entries
+        .keys()
+        .any(|key| !previous_config.models.entries.contains_key(key))
+    {
+        state
+            .plugins
+            .prune_model_settings(&previous_config.models)
+            .await
+            .map_err(|error| {
+                ApiError::internal(format!(
+                    "Could not discard settings for removed models: {error}"
+                ))
+            })?;
+    }
     write_config_atomically(&path, &body).await?;
+    let cleanup = if previous_config
+        .models
+        .entries
+        .keys()
+        .any(|key| !runtime_config.models.entries.contains_key(key))
+    {
+        state
+            .plugins
+            .prune_model_settings(&runtime_config.models)
+            .await
+    } else {
+        Ok(())
+    };
     // An existing credential is rotated only once the configuration naming
     // it is written; a failed write leaves it as it was.
     let mut failed_credentials = Vec::new();
@@ -803,6 +811,9 @@ pub async fn change_settings(
             .broadcast
             .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
     }
+    cleanup.map_err(|error| ApiError::internal(format!(
+        "Settings saved, but overrides for removed models could not be discarded from storage: {error}"
+    )))?;
     if !failed_credentials.is_empty() {
         return Err(ApiError::new(
             swage_protocol::client::error::ErrorCode::InternalError,
@@ -1368,7 +1379,11 @@ async fn discover_openai_compatible_models(
 ) -> Result<Vec<DiscoveredModel>, ApiError> {
     let url = listing_url(provider)?;
     let endpoint = endpoint_origin(&url);
-    let mut request = reqwest::Client::new().get(url);
+    let client = swage_provider::http::build_client_for(url.as_str(), reqwest::Client::builder)
+        .map_err(|reason| {
+            ApiError::validation(format!("model discovery at {endpoint} failed: {reason}"))
+        })?;
+    let mut request = client.get(url);
     if let Some(api_key) = api_key {
         request = request.bearer_auth(api_key);
     }
@@ -3334,6 +3349,7 @@ mod tests {
                     output_limit: None,
                     accepts_supplied_reasoning: None,
                     drops_earlier_reasoning: None,
+                    short_replies: None,
                 },
             },
         );
@@ -3388,6 +3404,7 @@ mod tests {
                         output_limit: None,
                         accepts_supplied_reasoning: None,
                         drops_earlier_reasoning: None,
+                        short_replies: None,
                     },
                 },
             )]
@@ -4326,6 +4343,7 @@ mod tests {
                 output_limit: None,
                 accepts_supplied_reasoning: None,
                 drops_earlier_reasoning: None,
+                short_replies: None,
             },
         };
         let empty = swage_protocol::client::settings::GenerationPresetConfig {

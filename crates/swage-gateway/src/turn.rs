@@ -249,13 +249,15 @@ pub(super) async fn process_turn_with_composition_and_focus(
     result
 }
 
-/// The graph revision a turn serves under: the active one, less the step a
-/// workflow worker's run serves when the turn is that worker's.
+/// The graph a turn in `topic_id` serves under: the active revision with
+/// the placements of the packages serving there, less the step a workflow
+/// worker's run serves when the turn is that worker's.
 async fn served_graph(
     state: &AppState,
+    topic_id: Uuid,
     workflow_run_id: Option<Uuid>,
 ) -> Result<Arc<crate::turn_graph::ActiveGraph>, GatewayError> {
-    let active = state.turn_graph.active();
+    let active = state.turn_graph.served(Some(topic_id)).await;
     let Some(run_id) = workflow_run_id else {
         return Ok(active);
     };
@@ -312,6 +314,7 @@ async fn coordinate_turn(
         client_id,
         instructions,
         reply_request,
+        step_failure_plan,
     } = input;
 
     let cancel_token = match &authority {
@@ -562,6 +565,25 @@ async fn coordinate_turn(
             return Err(GatewayError::ConfigError(error.to_string()));
         }
     };
+    // The authored default is what is known of each model on its endpoint;
+    // a registered alternative names an answer for a model that sets none.
+    let drawn_short_replies = match crate::experimentation::select_session_value(
+        state,
+        &config.experimentation,
+        crate::experimentation::LOCATION_SHORT_REPLIES_DEFAULT,
+        &[("model_default", None)],
+        session_id,
+        Some(prepared_turn_id),
+    )
+    .await
+    {
+        Ok(drawn) => drawn,
+        Err(error) => {
+            record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
+            return Err(GatewayError::ConfigError(error.to_string()));
+        }
+    };
+    let config = configuration::with_drawn_short_replies(config, drawn_short_replies);
     let delivered_material_frame = match crate::experimentation::select_delivered_material_frame(
         state,
         &config.experimentation,
@@ -627,8 +649,19 @@ async fn coordinate_turn(
     // resolved here against what serves this scope; an attachment skipped
     // — its plugin gone or switched off since the revision validated — is
     // reported beside the ones that ran.
-    let active_graph = served_graph(state, workflow_run_id).await?;
+    let (active_graph, step_failures) = match step_failure_plan {
+        Some(plan) => (Arc::clone(&plan.graph), Some(plan.into_policy())),
+        None => (served_graph(state, topic_id, workflow_run_id).await?, None),
+    };
+    let conversation_position = crate::plugin::conversation_position::for_turn(
+        state.storage.as_ref(),
+        &session,
+        thread_id,
+        prepared_turn_id,
+    )
+    .await?;
     let slot_context = swage_plugin::InvocationContext {
+        conversation_position,
         reply_request,
         ..crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path)
     };
@@ -671,6 +704,7 @@ async fn coordinate_turn(
             graph_revision: active_graph.revision,
             provider: &hook_provider,
             stop: Some(&cancel_token),
+            failures: step_failures.as_ref(),
         }),
         &model_choices,
     );
@@ -1062,6 +1096,7 @@ async fn coordinate_turn(
             session_id,
             turn_id: Some(prepared_turn_id),
         }),
+        conversation_position,
         &remembered_answers,
         Some(browser),
     )
@@ -1171,14 +1206,31 @@ async fn coordinate_turn(
             graph_revision: active_graph.revision,
             provider: &hook_provider,
             stop: Some(&cancel_token),
+            failures: step_failures.as_ref(),
         },
     );
-    let output = context_program.assemble(&elements).await;
+    let output = match context_program.assemble(&elements).await {
+        Ok(output) => output,
+        Err(reason) => {
+            return end_before_runtime(
+                state,
+                session_id,
+                prepared_turn_id,
+                &reason,
+                &ws_tx,
+                !reuse_persisted_input,
+                prepared_turn_slot,
+                held,
+                &turn_end_hooks,
+            )
+            .await;
+        }
+    };
     let succession::SuccessionOutcome {
         output,
         account: succession_record,
         compaction_summariser,
-    } = Box::pin(succession::apply_succession(
+    } = match Box::pin(succession::apply_succession(
         succession::SuccessionTurn {
             state,
             graph: &active_graph,
@@ -1192,12 +1244,30 @@ async fn coordinate_turn(
             variables: &session_variables,
             tokeniser: &tokeniser,
             stop: Some(&cancel_token),
+            failures: step_failures.as_ref(),
         },
         elements,
         output,
         &mut context_program,
     ))
-    .await;
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(reason) => {
+            return end_before_runtime(
+                state,
+                session_id,
+                prepared_turn_id,
+                &reason,
+                &ws_tx,
+                !reuse_persisted_input,
+                prepared_turn_slot,
+                held,
+                &turn_end_hooks,
+            )
+            .await;
+        }
+    };
     let (assembled_messages, mut assembly_report) = (output.messages, output.report);
     redact_report_texts(state, &mut assembly_report).await;
     assembly_report.tool_scope = Some(swage_protocol::client::context::ToolScope {
@@ -1310,6 +1380,7 @@ async fn coordinate_turn(
             graph_revision: active_graph.revision,
             provider: &hook_provider,
             stop: Some(&cancel_token),
+            failures: step_failures.as_ref(),
         },
         &model_choices,
     );
@@ -1333,6 +1404,7 @@ async fn coordinate_turn(
             assembled_messages,
             compaction_summariser,
             model_call_steps,
+            step_failures,
             agent_config,
             dispatcher,
             compaction_focus,
@@ -1596,12 +1668,76 @@ async fn coordinate_turn(
             TurnState::Completed
         }
     };
+    finish_ended_turn(
+        state,
+        session_id,
+        final_turn_id,
+        final_state,
+        !reuse_persisted_input,
+        prepared_turn_slot,
+        held,
+        &turn_end_hooks,
+    )
+    .await;
+    Ok(())
+}
+
+/// End a turn whose reply depends on a step that failed before the runtime
+/// started (around context assembly or succession), as a turn that ends on
+/// its own does.
+#[allow(clippy::too_many_arguments)]
+async fn end_before_runtime(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    reason: &str,
+    events: &mpsc::UnboundedSender<ServerEvent>,
+    announce_request_with_reply: bool,
+    prepared_turn_slot: &mut Option<Uuid>,
+    held: &mut Option<ownership::OwnedTurn>,
+    turn_end_hooks: &[(
+        swage_protocol::client::turn_graph::HookMode,
+        crate::plugin::slot::PluginSlot,
+    )],
+) -> Result<(), GatewayError> {
+    let final_state =
+        turn_release::end_on_required_step(state, session_id, turn_id, reason, events).await?;
+    finish_ended_turn(
+        state,
+        session_id,
+        turn_id,
+        final_state,
+        announce_request_with_reply,
+        prepared_turn_slot,
+        held,
+        turn_end_hooks,
+    )
+    .await;
+    Ok(())
+}
+
+/// Publish the ending of a turn that settled on its own, hand its session
+/// on, and run the hooks at `turn_end` with the state it settled in.
+#[allow(clippy::too_many_arguments)]
+async fn finish_ended_turn(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    final_state: TurnState,
+    announce_request_with_reply: bool,
+    prepared_turn_slot: &mut Option<Uuid>,
+    held: &mut Option<ownership::OwnedTurn>,
+    turn_end_hooks: &[(
+        swage_protocol::client::turn_graph::HookMode,
+        crate::plugin::slot::PluginSlot,
+    )],
+) {
     // The turn's own events told the session how it ended, so the session
     // is handed on as soon as they are delivered, before the hooks at
     // `turn_end` run: the next message need not wait on them. Whatever
     // queued behind the turn drains only if nothing has taken the session
     // in the meantime (`hand_off`).
-    turn_release::publish_recorded_ending(state, session_id, final_turn_id, !reuse_persisted_input)
+    turn_release::publish_recorded_ending(state, session_id, turn_id, announce_request_with_reply)
         .await;
     *prepared_turn_slot = None;
     let drain = match held.take() {
@@ -1612,11 +1748,11 @@ async fn coordinate_turn(
     // The turn's end, as recorded: the hooks at `turn_end` see the state
     // the turn settled in, after every terminal write.
     Box::pin(crate::plugin::slot::observe(
-        &turn_end_hooks,
+        turn_end_hooks,
         "turn_end",
         serde_json::json!({
             "sessionId": session_id,
-            "turnId": final_turn_id,
+            "turnId": turn_id,
             "state": final_state,
         }),
     ))
@@ -1624,8 +1760,6 @@ async fn coordinate_turn(
     if let Some(permission) = drain {
         crate::turn_queue::spawn_drain_after(state.clone(), permission);
     }
-
-    Ok(())
 }
 
 /// Cancel the active turn for a session.

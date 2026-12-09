@@ -141,14 +141,16 @@ Each configurable domain is one tool whose name is also its grant and the
 | `topic` | `list`; `update` with `topic_id` and at least one of `name`, `description`, `tags` | A topic's name, description and tags. `tags` and `description` replace the stored value. A rename keeps the topic's `slug` and directory. |
 | `security_settings` | `read`, `save` with `scope` (`install` or `topic`, `topic_id` defaulting to the session's topic) | `sandbox_enabled`, `sandbox_network`, `require_approval`, `access_gate` (install only), `permission_preset`; `null` clears a scope's setting |
 | `session_permission_preset` | `read`; `switch` with `preset` | The calling session's preset, with no confirmation question |
-| `plugin_settings` (not in the bundle) | `list`; `read` with `plugin`, `section`; `save` with `plugin`, `section`, `revision`, `values` | One installed plugin's settings section, replaced whole; see [Reply controls and plugin settings](interfaces-and-tooling.md#reply-controls-and-plugin-settings) |
+| `plugin_settings` (not in the bundle) | `list`; `read` with `plugin`, `section` and optional `key`; `save` additionally takes `revision` and `values` | A plugin section's defaults or one catalogue key's values. Save all fields or pass null to clear an override. See [Reply controls and plugin settings](interfaces-and-tooling.md#reply-controls-and-plugin-settings) |
+| `plugin_package` (not in the bundle) | `list`; `install` with `source_path`; `enable`, `disable` with `plugin`; each change with `scope` (`topic`, `install`, `none` for install only) and `topic_id`, defaulting to the session's topic or, in the general scope, the install | Installed plugins and their enablement, through `plugin::installation`; recorded as `plugin_installed`, `plugin_enabled` and `plugin_disabled` audit events against the session, not as `configuration_change`. See [Plugins](interfaces-and-tooling.md#plugins) |
 
 `list` and `read` are observations (`Tool::effect` returns `Observe`): with
 the tool granted they run in a `read_only` session, where every other action
 is refused. On `model_provider`, `topic`, `security_settings`,
 `session_permission_preset` and `plugin_settings`, arguments the call's
 `list` or `read` action never reads are discarded before any check
-(`Tool::normalise_call`, `swage-tool/src/normalisation.rs`); an argument
+(`Tool::normalise_call`, `swage-tool/src/normalisation.rs`), and on
+`plugin_package` the arguments any action never reads; an argument
 the action does read is validated as sent. The call record keeps the
 arguments as raised; a call that discarded arguments and was not refused
 also records the arguments it ran with under `admitted_as`
@@ -1086,6 +1088,9 @@ round after tool rounds returns none; sets
 `AgentConfig::closing_account_request`), `turn.reasoning_replay_default`
 (the earlier-reasoning reach for a model with no `reasoning_replay` of its
 own; see [Earlier reasoning](interfaces-and-tooling.md#earlier-reasoning)),
+`turn.short_replies_default` (the short-replies answer for a model with no
+`short_replies` of its own; see
+[Short replies](interfaces-and-tooling.md#short-replies)),
 `browser.snapshot_priority` (which subtrees an over-limit browser snapshot
 elides last) and `prompts.delivered_material_frame`
 (the frame around material another conversation wrote — a delegated agent's
@@ -1173,6 +1178,11 @@ Outside `context.assembly`, use the choices registered by the gateway.
 runs at turn admission, so it binds when the session starts its first turn
 and later turns reuse the record. A model's own `reasoning_replay`
 overrides it.
+`turn.short_replies_default` offers only `model_default` and binds the same
+way. A drawn answer is written into the turn's configuration for each model
+with no `short_replies` of its own
+(`turn::configuration::with_drawn_short_replies`), so the turn's provider is
+built with it; a model's own `short_replies` overrides it.
 `browser.snapshot_priority` offers `page-outline` (default: subtrees holding
 a heading or navigation are elided last) and `interactive` (no outline
 preference). `interactive` is registered only while the resolved

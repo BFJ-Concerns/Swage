@@ -1748,9 +1748,20 @@ mod tests {
         let binary = root.join("swage");
         let calls = root.join("calls");
         // Only this fake can be executed; it records whether restart was requested.
-        std::fs::write(&binary, format!(
+        // The script is written beside it and copied into place by `cp`, so no
+        // file descriptor open for writing the executable ever exists in this
+        // process: a test thread forking meanwhile would inherit one, and
+        // running the fake would then fail as a busy text file.
+        let script = root.join("swage.sh");
+        std::fs::write(&script, format!(
             "#!/bin/sh\ncase \"$*\" in\n'gateway status') printf '%s\\n' '{status_output}'; exit {status_code};;\n'gateway restart') printf restart > \"${{0%/*}}/calls\";;\n*) exit 99;;\nesac\n"
         )).unwrap();
+        let copied = std::process::Command::new("cp")
+            .arg(&script)
+            .arg(&binary)
+            .status()
+            .unwrap();
+        assert!(copied.success(), "the fake could not be put in place");
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
         let result = super::hot_swap_gateway_if_running(&binary);
         let restarted = calls.exists();

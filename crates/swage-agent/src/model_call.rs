@@ -35,11 +35,11 @@
 //!   recorded as the step's own, and the round's request is recorded after
 //!   it, so the messages a step was given and the request as it was sent can
 //!   both be read back.
-//! - **A step that fails leaves the messages as it received them**, as the
-//!   steps after assembly do. The failure is the step's record, never the
-//!   turn's ending. [`accept_request`] refuses what every provider refuses;
-//!   a request it accepted and one provider then refuses fails its round as
-//!   any refused request does.
+//! - **By default a failed step leaves the messages as it received them**,
+//!   as the steps after assembly do. A failed step required by the reply
+//!   ends the turn before the request is sent. [`accept_request`] refuses
+//!   what every provider refuses. If a provider refuses an accepted request,
+//!   the round fails on the provider's refusal.
 //! - **Stop ends the visit.** The runtime races the visit against the turn's
 //!   Stop, and a turn stopped there sends nothing.
 //!
@@ -86,9 +86,9 @@
 //!   step runs a second time over a reply already settled.
 //! - **Reasoning is not part of the reply.** It is captured and replayed as
 //!   the provider sent it.
-//! - **A step that fails leaves the reply as it received it**, as the steps
-//!   after assembly and after a tool call do. The failure is the step's
-//!   record, never the turn's ending.
+//! - **By default a failed step leaves the reply as it received it**, as
+//!   the steps after assembly and after a tool call do. A failed step
+//!   required by the reply ends the turn without publishing the held round.
 //! - **Stop ends the visit.** The runtime races the visit against the turn's
 //!   Stop and settles a stopped turn with nothing of the held round.
 //!

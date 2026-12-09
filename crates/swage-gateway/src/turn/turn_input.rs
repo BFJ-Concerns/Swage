@@ -38,7 +38,9 @@ pub struct TurnInput {
     pub origin: MessageOrigin,
     /// What a plugin's reply control asked of the reply it started, for
     /// that plugin's hooks, slots and steps in this turn.
-    pub reply_request: Option<Box<ReplyControlRequest>>,
+    pub(crate) reply_request: Option<Box<ReplyControlRequest>>,
+    /// Selected by the host caller for this reply alone.
+    pub(crate) step_failure_plan: Option<crate::turn_graph::steps::StepFailurePlan>,
 }
 
 impl Default for TurnInput {
@@ -56,6 +58,7 @@ impl TurnInput {
             attachments: Vec::new(),
             origin: MessageOrigin::User,
             reply_request: None,
+            step_failure_plan: None,
         }
     }
 
@@ -67,6 +70,7 @@ impl TurnInput {
             attachments,
             origin: MessageOrigin::User,
             reply_request: None,
+            step_failure_plan: None,
         }
     }
 
@@ -84,7 +88,7 @@ impl TurnInput {
 
     /// Hand a plugin's reply-control request to the plugin's own hooks,
     /// slots and steps in the turn.
-    pub fn with_reply_request(mut self, request: ReplyControlRequest) -> Self {
+    pub(crate) fn with_reply_request(mut self, request: ReplyControlRequest) -> Self {
         self.reply_request = Some(Box::new(request));
         self
     }

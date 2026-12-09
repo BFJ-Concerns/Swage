@@ -410,14 +410,21 @@ impl NestedToolRuntime {
                         tool: gated_name.clone(),
                     };
                     if !self.answered(ctx, &subject).await {
+                        let prompt = self
+                            .dispatcher
+                            .approval_prompt(
+                                &gated_name,
+                                Some("nested tool call"),
+                                &gated_arguments,
+                                &gateway_ctx,
+                            )
+                            .await;
                         (&gateway_ctx as &dyn ToolContext)
                             .ask(ToolQuestion {
                                 subject,
                                 tool_name: gated_name.clone(),
                                 arguments: gated_arguments.clone(),
-                                prompt: format!(
-                                    "Approval required to execute tool: {gated_name} (nested tool call)"
-                                ),
+                                prompt,
                                 context: None,
                                 timeout_secs,
                                 timeout_policy,

@@ -76,6 +76,10 @@ impl SuppliedReasoning {
 #[async_trait::async_trait]
 pub trait CompactionSummariser: Send + Sync {
     async fn summarise(&self, request: CompletionRequest) -> SummaryAnswer;
+
+    fn required_step_failure(&self) -> Option<&str> {
+        None
+    }
 }
 
 impl std::fmt::Debug for dyn CompactionSummariser {
@@ -197,6 +201,9 @@ pub async fn compact_with_model(
         failure_reason,
         calls,
     } = try_summarise(messages, provider, summariser, focus, model).await;
+    if let Some(reason) = summariser.and_then(CompactionSummariser::required_step_failure) {
+        return Err(AgentError::RequiredStepFailed(reason.to_owned()));
+    }
     let failure_reason = failure_reason.as_deref();
     let evaluation = exceeds_threshold_with_model(
         &messages,
@@ -1603,11 +1610,17 @@ mod tests {
     /// model call either way.
     struct StepSummariser {
         summary: Result<String, String>,
+        failure_stops_reply: bool,
         requests: Mutex<Vec<CompletionRequest>>,
     }
 
     #[async_trait]
     impl CompactionSummariser for StepSummariser {
+        fn required_step_failure(&self) -> Option<&str> {
+            self.failure_stops_reply.then_some(())?;
+            self.summary.as_ref().err().map(String::as_str)
+        }
+
         async fn summarise(&self, request: CompletionRequest) -> SummaryAnswer {
             self.requests.lock().expect("request lock").push(request);
             SummaryAnswer {
@@ -1629,6 +1642,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn required_step_failure_ends_compaction_before_truncation() {
+        let messages = vec![
+            text_msg(Role::User, "message one"),
+            text_msg(Role::Assistant, "message two"),
+            text_msg(Role::User, "message three"),
+            text_msg(Role::Assistant, "message four"),
+        ];
+        let provider = SummaryProvider::new("the provider's summary");
+        let refusal = StepSummariser {
+            summary: Err("The summary could not be prepared.".into()),
+            failure_stops_reply: true,
+            requests: Mutex::new(Vec::new()),
+        };
+        let result = compact_with_model(
+            messages,
+            &CompactionThreshold::MessageCount(3),
+            provider.as_ref(),
+            stub_storage().as_ref(),
+            Uuid::new_v4(),
+            None,
+            None,
+            false,
+            Some(&refusal),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(AgentError::RequiredStepFailed(reason)) if reason == "The summary could not be prepared.")
+        );
+        assert_eq!(refusal.requests.lock().unwrap().len(), 1);
+        assert!(provider.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn an_embedders_summariser_writes_the_summary_in_place_of_the_provider() {
         let messages = vec![
             text_msg(Role::User, "message one"),
@@ -1639,6 +1685,7 @@ mod tests {
         let provider = SummaryProvider::new("the provider's summary");
         let written = StepSummariser {
             summary: Ok("the step's summary".into()),
+            failure_stops_reply: false,
             requests: Mutex::new(Vec::new()),
         };
         let (result, record) = compact_with_model(
@@ -1672,6 +1719,7 @@ mod tests {
         // reduce the context, with its reason and calls on the record.
         let refused = StepSummariser {
             summary: Err("the step returned no summary".into()),
+            failure_stops_reply: false,
             requests: Mutex::new(Vec::new()),
         };
         let (result, record) = compact_with_model(

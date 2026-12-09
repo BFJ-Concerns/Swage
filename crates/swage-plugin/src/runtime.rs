@@ -33,7 +33,7 @@ pub mod reply_control;
 mod settings;
 
 use settings::InvocationSettings;
-pub use settings::PluginSettings;
+pub use settings::SavedPluginSettings;
 
 /// Where a tool call comes from, as the handler sees it (`sessionId`,
 /// `agentId`, `callId`, `workingDirectory`): the plugin-process contract's
@@ -341,6 +341,13 @@ impl PluginRuntime {
                         }
                         if let Some(live) = program.as_mut() {
                             live.set_entry_cancellation(None);
+                            // A stop that reached the entry as it finished
+                            // terminated the program after its result was
+                            // taken; the next entry gets a fresh isolate
+                            // rather than one that ends as it starts.
+                            if live.termination().is_some() {
+                                program = None;
+                            }
                         }
                         if let Err(error) = &result {
                             if let PluginError::Terminated(termination) = error {
@@ -369,7 +376,7 @@ impl PluginRuntime {
     }
 
     /// Publish the saved values to subsequent invocations of this revision.
-    pub fn set_saved_settings(&self, saved: &PluginSettings) {
+    pub fn set_saved_settings(&self, saved: &SavedPluginSettings) {
         self.settings.replace(saved);
     }
 
@@ -452,12 +459,20 @@ impl PluginRuntime {
             .and_then(|host| host.invocation_stop())
             .map(|stop| stop.child_token());
         let _stop_on_drop = stop.clone().map(CancellationToken::drop_guard);
+        let model = match &host {
+            Some(host) if context.is_some() && self.settings.varies_by_model() => {
+                host.model().await.ok()
+            }
+            _ => None,
+        };
         let request = Invocation {
             kind,
             name: name.to_owned(),
             params_json: serde_json::to_string(input)
                 .map_err(|error| PluginError::Engine(error.to_string()))?,
-            context_json: self.settings.context_json(context),
+            context_json: self
+                .settings
+                .context_json(context, model.as_ref().map(|model| model.model.as_str())),
             serving: host.map(|host| Serving {
                 host,
                 caller: tokio::runtime::Handle::current(),
@@ -1074,6 +1089,7 @@ mod tests {
             agent_id: "agent-1".into(),
             call_id: Some("call-1".into()),
             working_directory: "/work".into(),
+            conversation_position: None,
             reply_request: None,
         }
     }
@@ -1398,6 +1414,7 @@ mod tests {
             [[provides.settings_sections]]
             name = "greeting"
             label = "Greeting"
+            varies_by = "model"
             [provides.settings_sections.fields.word]
             label = "Word"
             default = "hello"
@@ -1425,13 +1442,16 @@ mod tests {
             read(Arc::clone(&runtime), Arc::clone(&host)).await,
             json!({ "word": "hello", "loud": false })
         );
-        runtime.set_saved_settings(&PluginSettings::from([(
-            "greeting".to_owned(),
-            std::collections::BTreeMap::from([(
-                "word".to_owned(),
-                swage_protocol::client::plugin::PluginSettingValue::Text("hi".to_owned()),
+        runtime.set_saved_settings(&SavedPluginSettings {
+            defaults: std::collections::BTreeMap::from([(
+                "greeting".to_owned(),
+                std::collections::BTreeMap::from([(
+                    "word".to_owned(),
+                    swage_protocol::client::plugin::PluginSettingValue::Text("hi".to_owned()),
+                )]),
             )]),
-        )]));
+            ..Default::default()
+        });
         assert_eq!(
             read(runtime, host).await,
             json!({ "word": "hi", "loud": false })
@@ -1455,6 +1475,7 @@ mod tests {
             [[provides.settings_sections]]
             name = "catalogue"
             label = "Catalogue"
+            varies_by = "model"
             [provides.settings_sections.fields.suffix]
             label = "Suffix"
             default = "-default"
@@ -1474,13 +1495,30 @@ mod tests {
         )
         .await
         .expect("starts");
-        runtime.set_saved_settings(&PluginSettings::from([(
-            "catalogue".to_owned(),
-            std::collections::BTreeMap::from([(
-                "suffix".to_owned(),
-                swage_protocol::client::plugin::PluginSettingValue::Text("-saved".to_owned()),
+        runtime.set_saved_settings(&SavedPluginSettings {
+            defaults: std::collections::BTreeMap::from([(
+                "catalogue".to_owned(),
+                std::collections::BTreeMap::from([(
+                    "suffix".to_owned(),
+                    swage_protocol::client::plugin::PluginSettingValue::Text("-saved".to_owned()),
+                )]),
             )]),
-        )]));
+            overrides: std::collections::BTreeMap::from([(
+                swage_protocol::client::plugin::PluginSettingsDimension::Model,
+                std::collections::BTreeMap::from([(
+                    "m1".into(),
+                    std::collections::BTreeMap::from([(
+                        "catalogue".into(),
+                        std::collections::BTreeMap::from([(
+                            "suffix".into(),
+                            swage_protocol::client::plugin::PluginSettingValue::Text(
+                                "-override".into(),
+                            ),
+                        )]),
+                    )]),
+                )]),
+            )]),
+        });
         let models = runtime
             .provider_models("probe", &json!({ "ids": ["m1"] }), None)
             .await

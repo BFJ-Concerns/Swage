@@ -257,12 +257,26 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                     .map_err(|_| AgentError::InvalidConfig("invalid gateway turn admission".into()))
             })
             .transpose()?;
-        let active_graph = self.state.turn_graph.active();
-        let slot_context = crate::plugin::slot::slot_context(
-            Some(session.id),
-            &self.agent_id,
-            &self.tool_root.path,
-        );
+        let active_graph = self.state.turn_graph.served(Some(session.topic_id)).await;
+        let turn = self.state.storage.get_turn(turn_id).await?.ok_or_else(|| {
+            AgentError::InvalidConfig(format!("delegated turn {turn_id} is missing"))
+        })?;
+        let conversation_position = crate::plugin::conversation_position::for_turn(
+            self.state.storage.as_ref(),
+            session,
+            turn.thread_id,
+            turn_id,
+        )
+        .await
+        .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+        let slot_context = swage_plugin::InvocationContext {
+            conversation_position,
+            ..crate::plugin::slot::slot_context(
+                Some(session.id),
+                &self.agent_id,
+                &self.tool_root.path,
+            )
+        };
         // This seam runs only after the executor has created a real child
         // turn. Selection records must never make its parent look active here.
         if let Some(prompt) = session
@@ -341,12 +355,19 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                         graph_revision: active_graph.revision,
                         provider: &provider,
                         stop: Some(cancel_token),
+                        failures: None,
                     }),
                     &model_choices,
                 );
                 Some(
                     tools
-                        .bind(session, turn_id, call_hook, admission)
+                        .bind(
+                            session,
+                            turn_id,
+                            conversation_position,
+                            call_hook,
+                            admission,
+                        )
                         .await
                         .map_err(|error| AgentError::InvalidConfig(error.to_string()))?,
                 )
@@ -488,9 +509,13 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                 graph_revision: active_graph.revision,
                 provider: &provider,
                 stop: Some(cancel_token),
+                failures: None,
             },
         );
-        let output = context_program.assemble(&elements).await;
+        let output = context_program
+            .assemble(&elements)
+            .await
+            .map_err(AgentError::RequiredStepFailed)?;
         let super::succession::SuccessionOutcome {
             output,
             account: succession,
@@ -509,12 +534,14 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                 variables: &session_variables,
                 tokeniser: &tokeniser,
                 stop: Some(cancel_token),
+                failures: None,
             },
             elements,
             output,
             &mut context_program,
         ))
-        .await;
+        .await
+        .map_err(AgentError::RequiredStepFailed)?;
         let mut assembly_report = output.report;
         assembly_report.turn_graph = Some(TurnGraphAccount {
             revision: active_graph.revision,
@@ -554,6 +581,7 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                 graph_revision: active_graph.revision,
                 provider: &provider,
                 stop: Some(cancel_token),
+                failures: None,
             },
             &model_choices,
         );
@@ -694,12 +722,13 @@ impl DelegationSnapshotRecorder for GatewayDelegationSnapshotRecorder {
             AgentEvent::ProviderRequestPrepared { turn_id, .. }
             | AgentEvent::ProviderResponseCaptured { turn_id, .. }
             | AgentEvent::ProviderReasoningCaptured { turn_id, .. }
-            | AgentEvent::ProviderAttempt { turn_id, .. } => *turn_id,
+            | AgentEvent::ProviderAttempt { turn_id, .. }
+            | AgentEvent::CompactionApplied { turn_id, .. } => *turn_id,
             _ => return Ok(()),
         };
         let Some(snapshot) = self.state.storage.get_snapshot(turn_id).await? else {
             return Err(AgentError::InvalidConfig(format!(
-                "delegated turn {turn_id} has no context snapshot for provider request"
+                "delegated turn {turn_id} has no context snapshot for its event"
             )));
         };
         let mut report: serde_json::Value = serde_json::from_str(&snapshot).map_err(|error| {
@@ -707,13 +736,20 @@ impl DelegationSnapshotRecorder for GatewayDelegationSnapshotRecorder {
                 "delegated context snapshot is invalid JSON: {error}"
             ))
         })?;
-        super::apply_provider_snapshot_event(
-            &self.state,
-            &mut report,
-            event,
-            super::ProviderSnapshotCapturePath::Delegated,
-        )
-        .await;
+        match event {
+            AgentEvent::CompactionApplied { record, .. } => {
+                super::projection::append_compaction_record(&mut report, &record);
+            }
+            event => {
+                super::apply_provider_snapshot_event(
+                    &self.state,
+                    &mut report,
+                    event,
+                    super::ProviderSnapshotCapturePath::Delegated,
+                )
+                .await;
+            }
+        }
         self.record(session_id, turn_id, &report).await
     }
 }
@@ -1465,6 +1501,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                 session_id: None,
                 turn_id: Some(sender_turn_id),
                 call_hook: None,
+                conversation_position: None,
             },
             "delegated turn",
             // The child executes without a session; its build's audit belongs
@@ -2098,7 +2135,9 @@ mod settlement_tests {
     #[tokio::test]
     async fn delegated_completion_drains_queued_message_without_another_send() {
         let (state, session_id, mut events) = tracked_child(TurnState::Completed, true).await;
-        let ended = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        // A bound on a hang, not on speed: the queued turn is a real turn,
+        // which a loaded machine can take seconds to run.
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while let Some(event) = events.recv().await {
                 if matches!(event, crate::websocket::ServerEvent::TurnComplete { .. }) {
                     let thread_id = state.storage.list_by_session(session_id).await.unwrap()[0].id;

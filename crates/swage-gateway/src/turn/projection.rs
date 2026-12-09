@@ -57,6 +57,21 @@ pub(super) struct ProjectedTurn {
     pub(super) record_integrity_lost: Option<String>,
 }
 
+pub(super) fn append_compaction_record(
+    report: &mut serde_json::Value,
+    record: &swage_protocol::client::context::CompactionRecord,
+) {
+    if let Some(records) = report
+        .get_mut("compaction_applied")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        records.push(
+            serde_json::to_value(record)
+                .unwrap_or_else(|error| serde_json::json!({ "error": error.to_string() })),
+        );
+    }
+}
+
 /// Drain the agent's events until its sender closes, projecting each one.
 pub(super) async fn project_agent_events(
     state: &AppState,
@@ -138,16 +153,7 @@ pub(super) async fn project_agent_events(
                 turn_id: snapshot_turn_id,
                 record,
             } => {
-                if let Some(records) = report_json
-                    .get_mut("compaction_applied")
-                    .and_then(serde_json::Value::as_array_mut)
-                {
-                    records.push(
-                        serde_json::to_value(record).unwrap_or_else(
-                            |error| serde_json::json!({ "error": error.to_string() }),
-                        ),
-                    );
-                }
+                append_compaction_record(report_json, &record);
                 if let Err(error) = state
                     .storage
                     .store_snapshot(snapshot_turn_id, &report_json.to_string())

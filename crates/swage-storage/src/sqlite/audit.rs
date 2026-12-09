@@ -27,36 +27,49 @@ fn parse_dt(s: &str) -> rusqlite::Result<DateTime<Utc>> {
         })
 }
 
-fn row_to_audit_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditEvent> {
+fn row_to_audit_event(
+    conn: &rusqlite::Connection,
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<AuditEvent> {
     let session_id: Option<String> = row.get(1)?;
     let metadata_json: String = row.get(6)?;
     let created_at: String = row.get(7)?;
 
+    let id: String = row.get(0)?;
+    let mut metadata = serde_json::from_str(&metadata_json).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    super::audit_payloads::restore(conn, &id, &mut metadata)?;
     Ok(AuditEvent {
-        id: row.get(0)?,
+        id,
         session_id: session_id.as_deref().map(parse_uuid).transpose()?,
         entity_kind: row.get(2)?,
         entity_id: row.get(3)?,
         event_kind: row.get(4)?,
         summary: row.get(5)?,
-        metadata: serde_json::from_str(&metadata_json).map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(
-                6,
-                rusqlite::types::Type::Text,
-                Box::new(error),
-            )
-        })?,
+        metadata,
         created_at: parse_dt(&created_at)?,
     })
 }
 
+/// Record an audit event: mask its metadata, keep each large inline payload
+/// once, and read the stored event back as every reader sees it. Call it
+/// inside a transaction, so the event and its payloads are written together.
 pub(super) fn insert_audit_event(
     conn: &rusqlite::Connection,
     event: NewAuditEvent,
 ) -> rusqlite::Result<AuditEvent> {
-    let created_at = Utc::now();
-    let metadata_json = serde_json::to_string(&event.metadata)
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    insert_audit_event_at(conn, event, Utc::now())
+}
+
+/// [`insert_audit_event`] stamped `created_at`, for an event recording a
+/// change whose own record carries that time.
+pub(super) fn insert_audit_event_at(
+    conn: &rusqlite::Connection,
+    event: NewAuditEvent,
+    created_at: DateTime<Utc>,
+) -> rusqlite::Result<AuditEvent> {
+    let packed = super::audit_payloads::pack(conn, &event.metadata)?;
     conn.execute(
         "INSERT INTO audit_events (
             id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
@@ -68,27 +81,29 @@ pub(super) fn insert_audit_event(
             event.entity_id,
             event.event_kind,
             event.summary,
-            metadata_json,
+            packed.metadata_json,
             created_at.to_rfc3339(),
         ],
     )?;
-    Ok(AuditEvent {
-        id: event.id,
-        session_id: event.session_id,
-        entity_kind: event.entity_kind,
-        entity_id: event.entity_id,
-        event_kind: event.event_kind,
-        summary: event.summary,
-        metadata: event.metadata,
-        created_at,
-    })
+    super::audit_payloads::store(conn, &event.id, &packed)?;
+    conn.query_row(
+        "SELECT id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
+         FROM audit_events WHERE id = ?1",
+        [&event.id],
+        |row| row_to_audit_event(conn, row),
+    )
 }
 
 #[async_trait]
 impl AuditStore for SqliteStorage {
     async fn create_audit_event(&self, event: NewAuditEvent) -> Result<AuditEvent, StorageError> {
-        self.with_conn(move |conn| insert_audit_event(conn, event))
-            .await
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let event = insert_audit_event(&tx, event)?;
+            tx.commit()?;
+            Ok(event)
+        })
+        .await
     }
 
     async fn list_audit_events(&self) -> Result<Vec<AuditEvent>, StorageError> {
@@ -98,7 +113,7 @@ impl AuditStore for SqliteStorage {
                  FROM audit_events
                  ORDER BY created_at DESC",
             )?;
-            let rows = stmt.query_map([], row_to_audit_event)?;
+            let rows = stmt.query_map([], |row| row_to_audit_event(conn, row))?;
             rows.collect()
         })
         .await
@@ -115,7 +130,7 @@ impl AuditStore for SqliteStorage {
                  WHERE session_id = ?1
                  ORDER BY created_at DESC",
             )?;
-            let rows = stmt.query_map(params![session_id.to_string()], row_to_audit_event)?;
+            let rows = stmt.query_map(params![session_id.to_string()], |row| row_to_audit_event(conn, row))?;
             rows.collect()
         })
         .await
@@ -176,7 +191,7 @@ impl AuditStore for SqliteStorage {
             ))?;
             let rows = stmt.query_map(
                 rusqlite::params_from_iter(values.iter().map(|value| value.as_ref())),
-                row_to_audit_event,
+                |row| row_to_audit_event(conn, row),
             )?;
             rows.collect()
         })
@@ -195,6 +210,43 @@ mod tests {
     use crate::{ApprovalState, AuditCursor, AuditEventFilter, NewAuditEvent};
     use crate::{NewApprovalRequest, NewSession, NewThread, NewTurn, TurnState};
     use swage_core::ApprovalTimeoutPolicy;
+
+    /// A registered value that also appears in the store's own typed columns
+    /// — the year in every timestamp, a word in an event kind — masks the
+    /// event's summary and metadata but leaves those columns readable.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn audit_events_keep_typed_columns_when_secrets_collide() {
+        use crate::store::SecretStore;
+
+        let storage = SqliteStorage::in_memory().unwrap();
+        let year = Utc::now().format("%Y").to_string();
+        storage.registered_secret_values().replace(vec![
+            year.clone(),
+            "completed".into(),
+            "turn".into(),
+        ]);
+
+        let created = storage
+            .create_audit_event(NewAuditEvent {
+                id: "typed-columns".into(),
+                session_id: None,
+                entity_kind: "turn".into(),
+                entity_id: "t".into(),
+                event_kind: "step_completed".into(),
+                summary: format!("completed in {year}"),
+                metadata: serde_json::json!({"outcome": "completed"}),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(created.entity_kind, "turn");
+        assert_eq!(created.event_kind, "step_completed");
+        assert_eq!(created.summary, "[REDACTED_SECRET] in [REDACTED_SECRET]");
+        assert_eq!(created.metadata["outcome"], "[REDACTED_SECRET]");
+        let listed = storage.list_audit_events().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].created_at, created.created_at);
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn audit_event_records_approval_state_transition() {
