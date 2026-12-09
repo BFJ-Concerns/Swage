@@ -157,7 +157,7 @@ impl TurnAccounts {
         let turn_id = message.turn_id;
         let turn_state = turn_id
             .and_then(|turn_id| self.state.get(&turn_id))
-            .map(turn_state_to_wire);
+            .and_then(turn_state_to_wire);
         let is_last =
             turn_id.is_some_and(|turn_id| self.last_message.get(&turn_id) == Some(&message.id));
         let carries_tool_calls = message.role == Role::Assistant
@@ -186,8 +186,8 @@ impl TurnAccounts {
     }
 }
 
-pub(crate) fn turn_state_to_wire(state: &TurnState) -> WireTurnState {
-    match state {
+pub(crate) fn turn_state_to_wire(state: &TurnState) -> Option<WireTurnState> {
+    Some(match state {
         TurnState::Pending => WireTurnState::Pending,
         TurnState::Processing => WireTurnState::Processing,
         TurnState::Completed => WireTurnState::Completed,
@@ -198,7 +198,8 @@ pub(crate) fn turn_state_to_wire(state: &TurnState) -> WireTurnState {
         TurnState::Cancelled => WireTurnState::Cancelled,
         TurnState::AwaitingApproval => WireTurnState::AwaitingApproval,
         TurnState::Delegating => WireTurnState::Delegating,
-    }
+        TurnState::RequestOnly => return None,
+    })
 }
 /// Mediates between HTTP handlers and storage.
 ///
@@ -939,7 +940,7 @@ fn conversation_summary(activity: SessionActivity) -> ConversationSummary {
         latest_turn_state: activity
             .latest_turn
             .as_ref()
-            .map(|turn| turn_state_to_wire(&turn.state)),
+            .and_then(|turn| turn_state_to_wire(&turn.state)),
     }
 }
 

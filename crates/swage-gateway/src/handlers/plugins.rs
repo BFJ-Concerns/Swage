@@ -173,6 +173,7 @@ pub async fn invoke_reply_control(
 fn reply_control_error(error: crate::plugin::reply_control::ReplyControlError) -> ApiError {
     use crate::plugin::reply_control::ReplyControlError;
     match error {
+        ReplyControlError::NotFound("plugin", name) => plugin_not_installed(&name),
         ReplyControlError::NotFound(entity, id) => ApiError::not_found_str(entity, &id),
         ReplyControlError::Refused(message) => ApiError::validation(message),
         ReplyControlError::Stale(message) => ApiError::new(ErrorCode::Conflict, message),
@@ -185,11 +186,18 @@ fn plugin_service_error(error: crate::plugin::PluginServiceError) -> ApiError {
     use crate::plugin::PluginServiceError;
     match error {
         PluginServiceError::Refused(message) => ApiError::validation(message),
-        PluginServiceError::NotFound(name) => ApiError::not_found_str("plugin", &name),
+        PluginServiceError::NotFound(name) => plugin_not_installed(&name),
         PluginServiceError::Storage(error) => ApiError::from(GatewayError::Storage(error)),
         PluginServiceError::Unrecorded(message) => ApiError::internal(message),
         PluginServiceError::Stale(message) => ApiError::new(ErrorCode::Conflict, message),
         PluginServiceError::TopicNotFound(id) => ApiError::from(GatewayError::TopicNotFound { id }),
         PluginServiceError::Incomplete(message) => ApiError::internal(message),
     }
+}
+
+fn plugin_not_installed(name: &str) -> ApiError {
+    ApiError::new(
+        ErrorCode::NotFound,
+        format!("Plugin '{name}' is not installed."),
+    )
 }

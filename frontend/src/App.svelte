@@ -267,8 +267,8 @@
       await conversationStore.selectThread!(sourceThread);
       if (!isCurrent()) return;
     }
-    if (sourceThread !== undefined) activeSurface = "conversation";
-    else if (currentRoute.surfaceId) activeSurface = "surfaces";
+    if (currentRoute.surfaceId) activeSurface = "surfaces";
+    else if (sourceThread !== undefined) activeSurface = "conversation";
     else keepSurfaceForConversation();
     pendingStart = null;
 
@@ -453,12 +453,15 @@
   // Links, session selectors and browser history share the same loading path.
 
   function handleRouteChange(route: Route): void {
+    const leavingSurface = currentRoute.surfaceId !== null &&
+      currentRoute.conversationId === route.conversationId;
     currentRoute = route;
     notFound = route.notFound;
     // A URL that names a surface means the work surface: the pane opens the
     // surface once the session is in view.
     if (route.conversationId && route.conversationId === conversationStore.activeConversation?.id) {
       if (route.surfaceId) activeSurface = "surfaces";
+      else if (leavingSurface) activeSurface = "conversation";
       else keepSurfaceForConversation();
     }
     // A conversation the URL named is gone. Someone who was working in a
@@ -473,6 +476,9 @@
     conversationStore: {
       get activeConversationId() {
         return conversationStore.activeConversation?.id ?? null;
+      },
+      get activeThreadId() {
+        return conversationStore.activeThreadId ?? null;
       },
       checkConversationExists: async (id) => {
         await getConversation(id);

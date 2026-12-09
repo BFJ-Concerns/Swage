@@ -227,6 +227,7 @@ export function createConversationStore(
     ]);
     if (!shouldInstall()) return;
     rememberRoot(detail);
+    threadSelection += 1;
     activeConversationStore.set(detail);
     activeThreadIdStore.set(null);
     branchesStore.set(branches);
@@ -238,7 +239,6 @@ export function createConversationStore(
   async function showThread(threadId: string | null): Promise<void> {
     const active = get(activeConversationStore);
     if (!active) return;
-    const conversation = selectionRequest;
     const selection = ++threadSelection;
     // Install the destination before reading it so live rows can arrive
     // while its snapshot is in flight. The refresh merges those rows.
@@ -248,7 +248,9 @@ export function createConversationStore(
       onThreadSwitch?.(active.id, threadId);
     }
     await refreshConversationRecord(active.id, threadId, {
-      isCurrent: () => selectionRequest === conversation && threadSelection === selection &&
+      // A pending conversation navigation can fail. Until a new view is
+      // installed, this thread still owns its transcript read.
+      isCurrent: () => threadSelection === selection &&
         get(activeConversationStore)?.id === active.id,
       reportFailure: true,
       refreshQueue: get(incompleteRecords).has(conversationViewKey(active.id, threadId)),

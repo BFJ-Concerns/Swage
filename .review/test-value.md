@@ -1,67 +1,61 @@
-# Test value and level
+---
+title: Test Value and Level
+relevance: Changes that add or alter automated tests
+---
+Whether each test is worth keeping and sits at the right level.
 
-## The concern
-
-Tests are an asset only when they earn their maintenance cost. This brief judges
-whether each test is worth keeping and sits at the right level — not whether the
-code it covers is correct (that is `/code-review`'s job), and not whether enough
-tests exist (a separate concern).
-
-A test earns its place when it would catch a real regression in observable
-behaviour, and when it is the cheapest honest way to do so. Tests that fail that
-bar are not free: they slow the suite, break on harmless refactors, and — worst —
-look like coverage while testing nothing. Flag them.
+A test earns its place when it would catch a real regression in behaviour
+someone can observe, and is the cheapest honest way to catch it. A test that
+does neither still costs something: it slows the suite, it breaks on
+harmless refactors, and it reads as coverage while protecting nothing. This
+project would rather have fewer tests that each mean something.
 
 ## What good looks like
 
 - The test asserts on observable behaviour or a contract, not on internal
-  representation. The co-located tests in `swage-agent/src/expiry.rs` are the
-  shape: stand up real `SqliteStorage::in_memory()`, exercise the function,
-  assert the count that callers would actually observe.
-- A regression in the thing under test would make the assertion fail, and a
-  harmless refactor would not.
-- Behaviour that only emerges across crate boundaries (turn loop, gateway →
-  agent → storage → provider) is exercised through the integration suites under
-  `crates/*/tests/` or through `Agent::process_turn_streaming`, not faked with a
-  pile of mocks in an isolated unit test.
+  representation. The shape to match stands up the real store with
+  `SqliteStorage::in_memory()`, calls the function, and asserts what a
+  caller would see.
+- A regression in the thing under test makes the assertion fail, and a
+  harmless refactor does not.
+- Behaviour that only exists across crate boundaries, such as a turn
+  passing from the gateway through the agent to storage and a provider, is
+  exercised through the real path in an integration suite under
+  `crates/*/tests/`, not imitated with mocks in an isolated unit test.
 
 ## What to flag
 
-**Deletion-only tests.** A test whose entire purpose is to assert that something
-no longer exists — `assert!(x.is_none())` on a field that was just removed, a
-test named for the *absence* of a removed variant, a guard that a deleted code
-path stays deleted. The compiler and the surviving behavioural tests already
-enforce this; the test adds upkeep and no signal. Flag it and say what positive
-behaviour, if any, ought to be tested instead.
-
-**Fragmented unit tests that want to be one integration test.** Several brittle,
-near-identical unit tests each rebuilding the same scaffolding to assert one
-slice of what is really a single end-to-end flow. When the behaviour only means
-anything as the pieces interact, one integration test through the real path is
-more honest and less brittle than five isolated ones. Point at the existing
-integration suite that is the natural home.
-
-**Over-mocked tests that exercise the mock.** So much is stubbed that the
-assertion can only confirm the test's own setup, not the code under test. This is
-the more serious failure: it reads as coverage but verifies nothing.
-
-**Tests that cannot meaningfully fail.** Tautological assertions, "it didn't
-panic" where a returned value should have been checked, or assertions on a
-constant the test itself defined.
-
-**Redundant tests.** A test that covers exactly what another already does,
-adding suite time without a distinct failure it would catch.
+- A deletion-only test. Its whole purpose is to assert that something no
+  longer exists: `is_none()` on a field that was removed, a test named for
+  the absence of a removed variant, a guard that a deleted code path stays
+  deleted. The compiler and the behavioural tests that remain already
+  enforce this. Say what positive behaviour, if any, should be tested in
+  its place.
+- Fragmented unit tests that should be one integration test. Several
+  near-identical tests each rebuild the same scaffolding to assert one
+  slice of what is a single end-to-end flow. Where the behaviour only means
+  something as the pieces interact, one test through the real path is more
+  honest and breaks less often. Name the integration suite that is its
+  natural home.
+- An over-mocked test. So much is stubbed that the assertion can only
+  confirm the test's own setup, and none of the code under test decides
+  whether it passes.
+- A test that cannot meaningfully fail: a tautological assertion, "it did
+  not panic" where a returned value should have been checked, or an
+  assertion on a constant the test itself defined.
+- A redundant test. It covers exactly what another test already covers and
+  would catch no failure the other would miss.
 
 ## Out of scope
 
-- Correctness of the code under test, or whether code is missing tests — not
-  this brief.
-- Test naming, formatting, or file placement conventions — mechanical.
-- Flakiness, timing, or test-infrastructure gaps.
+- Whether the code under test is correct.
+- Whether code that has no test should have one.
+- How tests are named, formatted or placed in files.
+- Flakiness, timing and gaps in the test infrastructure.
 
 ## Severity
 
-A tautological or over-mocked test that masquerades as coverage is the serious
-case — it actively misleads about what is verified. Deletion-only and merely
-redundant tests are usually minor maintenance drag; flag them, but don't treat
-them as blocking unless they obscure a genuine coverage gap.
+An over-mocked or tautological test is the serious case, because it
+misleads a reader about what is verified. A deletion-only or redundant test
+costs upkeep and suite time and nothing more: it sits at the bottom of the
+scale unless it hides a real gap in coverage.
