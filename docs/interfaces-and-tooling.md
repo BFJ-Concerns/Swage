@@ -645,8 +645,11 @@ row takes without a setting of its own, and names its source: **From
 listing** or **Protocol default**. Choosing it again clears the row's own
 setting, and the model takes the listing's answer once more. A context
 window from the listing shows as `(listed)`. The `model_provider` tool lists
-each value beside its source (`model`, `listing` or `protocol_default`),
-`swage.model()` gives a plugin each answer's `source`, and a turn's record
+each value beside its source (`model`, `listing` or `protocol_default`;
+an output limit the model's endpoint stated, lower than the protocol's
+figure, is listed as `provider` until the gateway restarts or the provider
+is rebuilt), `swage.model()` gives a plugin each answer's `source`, and a
+turn's record
 names an output limit taken from the listing with the source `listing`.
 
 What a listing declares is kept apart from `config.toml`, in

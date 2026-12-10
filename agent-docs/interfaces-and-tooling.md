@@ -416,7 +416,9 @@ Settings discovery and a plugin adapter's `models()` both return.
   `context_length`/`context_window`/`max_model_len` and a kind under
   `type` (`kind_answers_chat`); earlier readers win
   (`ListedCapabilities::fill_from`). `ListedCapabilities::validated` unsets
-  what cannot be honoured.
+  what cannot be honoured. `strings` drops blank names, so a list of only
+  blank names reads as `None`; `read_listing` returns `None` for a
+  non-empty `data` list with no string `id`.
 - Storage: `ModelListings` (`swage-config/src/model_listing.rs`), saved by
   the gateway alone in `model-listings.json` beside the global `config.toml`:
   per provider, the `ListingEndpoint` it was read from (protocol, base URL,
@@ -446,11 +448,27 @@ Settings discovery and a plugin adapter's `models()` both return.
   default or a diagnosis model is not written; every written row is the
   owner's. `ModelListings::retain_current` drops a listing whose provider
   is gone or reaches another endpoint.
+- Output limit: `turn::model_output_limit` is the one rule (caller or
+  preset → own → listed → adapter), used by `output_limit_for_model` for a
+  turn and by `model_provider`'s `InForce::of`, which takes the adapter's
+  answer from `startup::adapter_output_limit` (the running provider where
+  `runtime_serves_route` holds, else `documented_output_limit`) and reports
+  `provider` where that differs from the documented figure. The Anthropic
+  adapter keeps limits an endpoint stated (`StatedOutputLimits`, in memory
+  only) over its documented table.
+- Scope-file guard: `settings/scope_files.rs::files_refused_after` runs on a
+  protocol change or a provider's or model's removal, walks
+  `swage_config::discover`/`discover_agents`, and reports each
+  `ConfigProblem` once; `resolve_layers` names an overlay's catalogue
+  refusal against the layer file that brought it (`name_layer_files`).
 - Precedence: `ModelEndpointConfig` resolves each value as own setting →
   `listed` → protocol default and reports the source (`Sourced<T>`,
   `CapabilitySource` `model`/`listing`/`protocol_default`; `ModelAnswer`
   carries `source`): `context_window_in_force`, `output_limit_in_force`,
-  `default_effort_in_force`, `declared_effort`, `effort_parameters`,
+  `default_effort_in_force(protocol)` (a listing's on/off default only
+  where the switch is what `served_effort` serves; callers holding a
+  catalogue entry use `ResolvedConfig::model_default_effort`),
+  `declared_effort`, `effort_parameters`,
   `served_effort`, `reasoning_replay_in_force` (listing before the drawn
   session variant), `reads_images`, `supports_tools`. Load validation checks
   only owner-written contradictions (`owner_effort`,
