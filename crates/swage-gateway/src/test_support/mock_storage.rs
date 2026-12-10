@@ -640,6 +640,14 @@ pub(crate) struct InMemoryDb {
     pub(crate) channel_messages: Vec<swage_storage::ChannelInboundMessage>,
 }
 
+/// A parent turn's copy on a branch.
+struct BranchedTurn {
+    id: Uuid,
+    /// The copy keeps the parent's delivered account of how it ended, written
+    /// after the final reply the cut includes.
+    carries_ending: bool,
+}
+
 impl InMemoryDb {
     /// Copy the parent turn `turn_id` onto the branch thread as the SQLite
     /// store does, returning the copy's id, or `None` where the store leaves
@@ -647,8 +655,11 @@ impl InMemoryDb {
     ///
     /// The turn keeps its recorded outcome only when every message it wrote
     /// is in the prefix and it recorded nothing after the cut: no tool call
-    /// made or settled, no provider round text, no step-failure notice.
-    /// Otherwise it becomes a branch prefix carrying the reply the prefix
+    /// made or settled, no provider round text, no step-failure notice. A
+    /// cut that includes the turn's final reply also keeps the ending
+    /// recorded after it: an incomplete turn's delivered account of why it
+    /// ended, which the copy carries (`carries_ending`), and a stopped
+    /// turn's running calls settled as cancelled. Otherwise it becomes a branch prefix carrying the reply the prefix
     /// holds, the request text of the inputs the prefix holds, and the work
     /// recorded by the cut: tool calls made by then, with results settled by
     /// then, provider round text and reasoning, and step-failure notices.
@@ -658,7 +669,8 @@ impl InMemoryDb {
         child_thread_id: Uuid,
         last_position: i32,
         through: chrono::DateTime<chrono::Utc>,
-    ) -> Option<Uuid> {
+        inclusive: bool,
+    ) -> Option<BranchedTurn> {
         let parent = self.turns.get(&turn_id)?.clone();
         let mut written: Vec<&Message> = self
             .messages
@@ -678,6 +690,16 @@ impl InMemoryDb {
         if !parent.state.is_terminal() && retained_reply.is_none() {
             return None;
         }
+        let anchor_is_reply = inclusive
+            && retained.last().is_some_and(|message| {
+                message.position == last_position && message.role == Role::Assistant
+            });
+        let is_ending_account = |message: &Message| {
+            anchor_is_reply
+                && parent.state == TurnState::Incomplete
+                && message.origin == swage_storage::MessageOrigin::Platform
+                && message.delivered
+        };
         let is_request = |message: &Message| message.role == Role::User && !message.delivered;
         let omitted_input = beyond.iter().any(|message| is_request(message));
         let (user_input, inbound_audit) = if omitted_input {
@@ -700,13 +722,19 @@ impl InMemoryDb {
             .get(&turn_id)
             .cloned()
             .unwrap_or_default();
+        let settled_by_stop = |call: &ToolCallRecord| {
+            anchor_is_reply
+                && parent.state == TurnState::Cancelled
+                && call.status.as_deref() == Some(swage_storage::store::CANCELLED_TOOL_STATUS)
+        };
         let later_activity = self.tool_calls.iter().any(|call| {
             call.turn_id == turn_id
                 && (call.created_at > through
-                    || self
+                    || (self
                         .tool_call_settled_at
                         .get(&call.id)
-                        .is_some_and(|settled| *settled > through))
+                        .is_some_and(|settled| *settled > through)
+                        && !settled_by_stop(call)))
         }) || self
             .provider_round_text_recorded_at
             .iter()
@@ -721,7 +749,7 @@ impl InMemoryDb {
         });
         let keeps_turn_outcome = parent.state.is_terminal()
             && parent.state != TurnState::BranchPrefix
-            && beyond.is_empty()
+            && beyond.iter().all(|message| is_ending_account(message))
             && !later_activity
             && (parent.completed_at.is_some_and(|ended| ended <= through) || ends_on_reply);
         let keeps_activity = keeps_turn_outcome || retained_reply.is_some();
@@ -784,7 +812,12 @@ impl InMemoryDb {
             self.copy_tool_calls_for_branch(turn_id, child_turn_id, cut);
             self.copy_round_replies_for_branch(turn_id, child_turn_id, cut);
         }
-        Some(child_turn_id)
+        Some(BranchedTurn {
+            id: child_turn_id,
+            carries_ending: keeps_turn_outcome
+                && anchor_is_reply
+                && parent.state == TurnState::Incomplete,
+        })
     }
 
     /// The tool calls made by the cut, with the results settled by then and
@@ -2659,6 +2692,7 @@ impl ThreadStore for MockStorage {
             .collect();
         messages_to_copy.sort_by_key(|message| message.position);
         let mut turn_id_map = HashMap::new();
+        let mut ending_turn = None;
         for message in &messages_to_copy {
             let Some(turn_id) = message.turn_id else {
                 continue;
@@ -2666,11 +2700,34 @@ impl ThreadStore for MockStorage {
             if turn_id_map.contains_key(&turn_id) {
                 continue;
             }
-            if let Some(child_turn) =
-                db.branch_turn(turn_id, branch.child_thread_id, last_position, through)
-            {
-                turn_id_map.insert(turn_id, child_turn);
+            if let Some(child_turn) = db.branch_turn(
+                turn_id,
+                branch.child_thread_id,
+                last_position,
+                through,
+                !before,
+            ) {
+                if child_turn.carries_ending {
+                    ending_turn = Some(turn_id);
+                }
+                turn_id_map.insert(turn_id, child_turn.id);
             }
+        }
+        if let Some(ending_turn) = ending_turn {
+            let mut ending: Vec<_> = db
+                .messages
+                .iter()
+                .filter(|message| {
+                    message.thread_id == parent_thread_id
+                        && message.position > last_position
+                        && message.turn_id == Some(ending_turn)
+                        && message.origin == swage_storage::MessageOrigin::Platform
+                        && message.delivered
+                })
+                .cloned()
+                .collect();
+            ending.sort_by_key(|message| message.position);
+            messages_to_copy.extend(ending);
         }
         for message in messages_to_copy {
             db.messages.push(swage_storage::Message {

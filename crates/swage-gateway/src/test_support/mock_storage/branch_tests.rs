@@ -344,6 +344,103 @@ async fn batched_turn(storage: &dyn BranchStore, topic_id: Uuid) -> (Uuid, Vec<U
     (thread.id, messages)
 }
 
+/// One turn that ended without finishing after its only reply: either
+/// incomplete, with a delivered account of why written after the reply, or
+/// stopped, with the call it had running settled as cancelled after the
+/// reply. Returns the thread and the reply's id.
+async fn ended_turn(
+    storage: &dyn BranchStore,
+    topic_id: Uuid,
+    ending: Option<&str>,
+) -> (Uuid, Uuid) {
+    use swage_storage::store::{CANCELLED_TOOL_RESULT, CANCELLED_TOOL_STATUS};
+
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic_id))
+        .await
+        .unwrap();
+    let thread = ThreadStore::create(
+        storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: session.agent_id.clone(),
+            state: TurnState::Processing,
+            user_input: Some("ask".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    if ending.is_none() {
+        storage
+            .create_tool_call(NewToolCall {
+                execution: None,
+                turn_id: turn.id,
+                agent_id: session.agent_id.clone(),
+                call_id: "running".into(),
+                tool: "file_read".into(),
+                arguments: "{}".into(),
+                result: None,
+                model_result: None,
+                status: None,
+                duration_ms: None,
+                truncated: false,
+                total_bytes: None,
+                provider_round: 0,
+                position: 0,
+                parent_call_id: None,
+                display_summary: None,
+            })
+            .await
+            .unwrap();
+    }
+    let reply = storage
+        .create_message(NewMessage {
+            turn_id: Some(turn.id),
+            agent_id: session.agent_id.clone(),
+            ..swage_storage::fixtures::new_message(thread.id, Role::Assistant, "partial", 0)
+        })
+        .await
+        .unwrap();
+    if let Some(ending) = ending {
+        storage
+            .create_message(NewMessage {
+                turn_id: Some(turn.id),
+                agent_id: session.agent_id.clone(),
+                origin: swage_storage::MessageOrigin::Platform,
+                delivered: true,
+                ..swage_storage::fixtures::new_message(thread.id, Role::User, ending, 1)
+            })
+            .await
+            .unwrap();
+    } else {
+        storage
+            .settle_started_tool_calls(turn.id, CANCELLED_TOOL_RESULT, CANCELLED_TOOL_STATUS)
+            .await
+            .unwrap();
+    }
+    storage.update_response(turn.id, "partial").await.unwrap();
+    storage
+        .update_turn_state(
+            turn.id,
+            if ending.is_some() {
+                TurnState::Incomplete
+            } else {
+                TurnState::Cancelled
+            },
+        )
+        .await
+        .unwrap();
+    (thread.id, reply.id)
+}
+
 fn native_reasoning() -> swage_core::NativeReasoning {
     swage_core::NativeReasoning {
         format: swage_core::NativeReasoningFormat::AnthropicMessages,
@@ -364,6 +461,13 @@ async fn cuts(storage: &dyn BranchStore, topic_id: Uuid) -> Vec<BranchContents> 
     for message in 0..4 {
         let (thread_id, messages) = batched_turn(storage, topic_id).await;
         branches.push(branch_contents(storage, thread_id, messages[message], false).await);
+    }
+    for ending in [
+        Some("The reply stopped early: output token limit reached."),
+        None,
+    ] {
+        let (thread_id, reply) = ended_turn(storage, topic_id, ending).await;
+        branches.push(branch_contents(storage, thread_id, reply, false).await);
     }
     branches
 }
@@ -409,4 +513,13 @@ async fn the_mock_branches_a_thread_as_sqlite_does() {
     // A copied call's replay points at the branch's copy of the call.
     let replay = last.calls[0].2.as_deref().unwrap();
     assert!(replay.contains("<turn>"), "{replay}");
+    // A cut at the final reply keeps how the turn ended: an incomplete
+    // turn's account after the reply, and a stopped turn's cancelled call.
+    let incomplete = &expected[8];
+    assert_eq!(incomplete.turns[0].state, TurnState::Incomplete);
+    assert_eq!(incomplete.messages.len(), 2);
+    assert_eq!(incomplete.messages[1].3, Some(0));
+    let stopped = &expected[9].turns[0];
+    assert_eq!(stopped.state, TurnState::Cancelled);
+    assert_eq!(stopped.calls.len(), 1);
 }
