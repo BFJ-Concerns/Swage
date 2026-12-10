@@ -137,6 +137,10 @@ pub struct DelegationExecutor {
     /// The gateway supplies this because its audit durability contract and
     /// escalation machinery live above the agent runtime.
     pub snapshot_recorder: Option<Arc<dyn DelegationSnapshotRecorder>>,
+    /// Why the embedder is stopping every turn at once, set before it wakes
+    /// their tokens: a child the stop cuts off ends interrupted with this
+    /// reason, as its parent does (`AgentBuilder::interruption`).
+    pub interruption: Option<Arc<std::sync::OnceLock<String>>>,
 }
 
 /// Opaque admission held for the child turn and available to its tool dispatcher.
@@ -562,6 +566,9 @@ impl DelegationExecutor {
                 builder = builder.delegation_handler(delegation_handler.clone());
             }
 
+            if let Some(ref interruption) = self.interruption {
+                builder = builder.interruption(interruption.clone());
+            }
             builder = builder.context_transfer_config(target_context_transfer_config);
             Ok::<_, AgentError>((builder.build()?, assembled.messages))
         }
@@ -1039,6 +1046,7 @@ mod tests {
             active_delegations: ActiveDelegations::new(),
             context_assembler: Arc::new(PassthroughAssembler),
             snapshot_recorder: None,
+            interruption: None,
         };
         let config = AgentConfig::new("agent-b").with_workspace(std::env::temp_dir(), vec![]);
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
@@ -1168,6 +1176,7 @@ mod tests {
             active_delegations: ActiveDelegations::new(),
             context_assembler: Arc::new(PassthroughAssembler),
             snapshot_recorder: None,
+            interruption: None,
         };
         let config = AgentConfig::new("agent-b").with_workspace(std::env::temp_dir(), vec![]);
 
@@ -1259,6 +1268,7 @@ mod tests {
             active_delegations: ActiveDelegations::new(),
             context_assembler: Arc::new(PassthroughAssembler),
             snapshot_recorder: None,
+            interruption: None,
         };
         let result = Box::pin(executor.execute_delegation(
             &delegate_message,
