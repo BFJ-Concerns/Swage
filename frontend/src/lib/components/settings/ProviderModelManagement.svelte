@@ -9,7 +9,7 @@
     providerId: string;
     providerName: string;
     models: [string, ModelSettings][];
-    modelEffortLevels: SettingsResponse["model_effort_levels"];
+    modelEffortChoices: SettingsResponse["model_effort_choices"];
     defaultModel: string;
     codexUsable: boolean;
     /** Whether the gateway also reads the listing as it starts and every hour, as it does for every provider but Codex. */
@@ -36,7 +36,7 @@
     onrefresh: (id: string) => void;
   }
 
-  let { providerId, providerName, models, modelEffortLevels, defaultModel, codexUsable, listingReadOnItsOwn, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, carriesImages, readsImages, supportsTools, selected, query, listedCount, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh }: Props = $props();
+  let { providerId, providerName, models, modelEffortChoices, defaultModel, codexUsable, listingReadOnItsOwn, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, carriesImages, readsImages, supportsTools, selected, query, listedCount, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh }: Props = $props();
 
   /** The provider's rows a search names by model id, listed name or catalogue key. */
   const shownModels = $derived.by(() => {
@@ -107,7 +107,9 @@
     </div>
     {#if selected && listedCount !== null}<p class="listing-note" role="status">The provider's listing names {listedCount} {listedCount === 1 ? "model" : "models"}.</p>{/if}
     {#each shownModels as [modelKey, model] (modelKey)}
-      {@const efforts = modelEffortLevels[modelKey] ?? []}
+      {@const choices = modelEffortChoices[modelKey] ?? { levels: [] }}
+      {@const efforts = choices.levels}
+      {@const switchOn = choices.switch_on ? (model.default_effort && model.default_effort !== "off" ? model.default_effort : choices.switch_on) : null}
       {@const listedContext = model.context_window ? null : model.listed?.context_window}
       {@const offered = model.offered !== false}
       <div class="model-row provider-model-row" class:withheld={!offered}>
@@ -122,12 +124,14 @@
               <span aria-hidden="true">{effortLabel}</span>
               <select aria-label={`${effortLabel} for ${modelKey}`} bind:value={model.default_effort}>
                 <option value={undefined}>{model.listed?.default_effort ? `From listing (${effortLabels[model.listed.default_effort]})` : "No effort"}</option>
-                {#if model.default_effort && !efforts.includes(model.default_effort)}
+                {#if model.default_effort && !switchOn && !efforts.includes(model.default_effort)}
                   <option value={model.default_effort} disabled>{effortLabels[model.default_effort]} (unavailable)</option>
                 {/if}
                 {#each efforts as effort (effort)}
                   <option value={effort}>{effortLabels[effort]}</option>
                 {/each}
+                <!-- A switch takes no level: any level but off switches it on, so a saved level is kept as on. -->
+                {#if switchOn}<option value={switchOn}>On</option>{/if}
               </select>
             </label>
           {/if}

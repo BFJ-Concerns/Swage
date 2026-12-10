@@ -142,7 +142,7 @@ impl EffortCapability {
         match self {
             // `off` is the one level a switch serves as asked.
             Self::Switch => EffortChoices {
-                levels: vec![Effort::Off],
+                levels: self.levels_served_as_asked(),
                 switch_on: Some(Effort::SWITCH_ON),
             },
             Self::Levels { .. } | Self::Budget { .. } | Self::None => EffortChoices {
@@ -895,8 +895,9 @@ pub struct SettingsResponse {
     pub providers: BTreeMap<String, ProviderSettings>,
     pub default_provider: String,
     pub models: BTreeMap<String, ModelSettings>,
-    /// Effort levels the configured provider serves for each catalogue entry.
-    pub model_effort_levels: BTreeMap<String, Vec<Effort>>,
+    /// What each catalogue entry offers someone choosing its effort, as the
+    /// configured provider serves it.
+    pub model_effort_choices: BTreeMap<String, EffortChoices>,
     pub default_model: String,
     pub generation_presets: HashMap<String, GenerationPresetConfig>,
     pub sandbox: SandboxConfig,
@@ -998,9 +999,11 @@ pub struct ProviderCapabilitiesResponse {
     /// Whether the provider can be sent a model's earlier reasoning, and so
     /// whether a row's earlier-reasoning setting can be honoured.
     pub sends_earlier_reasoning: bool,
-    /// The effort levels each row's model is served at as asked, lowest
-    /// first; empty where the provider's requests carry no effort for it.
-    pub effort_levels: BTreeMap<String, Vec<Effort>>,
+    /// What each row's model offers someone choosing its effort: the
+    /// levels it is served at as asked, lowest first and empty where the
+    /// provider's requests carry no effort for it, and for a reasoning
+    /// switch the level that spells "on".
+    pub effort_choices: BTreeMap<String, EffortChoices>,
     /// Whether a model on the provider takes reasoning a plugin's step
     /// supplies, where its row sets nothing.
     pub accepts_supplied_reasoning: ProtocolDefault,
