@@ -1332,27 +1332,13 @@ request with no recognised names. Send the subscription again on reconnect.
 Keep reading the socket and send `POST /api/turns` with
 `Content-Type: application/json` and a body such as
 `{"conversation_id":"<id>","message":"Summarise this conversation."}`.
-The HTTP response is `202 Accepted`. On an idle conversation its
-`turn_id` identifies the new turn. If the response says `"status":"queued"`,
-`turn_id` identifies the running turn the request found on its thread, or is
-null when the gateway could not identify one. When the queue drains,
-`queue_drained` lists `queued.id` in `queued_ids` with the turn ID of the
-whole batch, and `queued_message_sent` maps each `queued_id` to the
-recorded message's `id`. A request in the batch that is refused does not
-run in that turn:
-
-- Refused at admission, or by an inbound hook that refuses: the message is
-  kept, its `turn_id` names a failed turn of its own, and
-  `request_recorded` carries it; read it in `GET /api/conversations/<id>`
-  (`ConversationDetail.messages`) and poll that turn.
-- Vetoed by a plugin's `message_inbound` hook: the message is deleted
-  (`messages_removed` names its `id`), and a platform-origin message saying
-  the request was refused and not kept carries the failed turn's
-  `turn_id`.
-
-When no request in the batch is admitted, the last refused one fails on
-the batch's own turn rather than a separate one. Poll the turn a request's
-message (or its refusal notice) names for its record.
+The HTTP response is `202 Accepted`. Its `turn_id` identifies the submitted
+turn, including when `status` is `queued`. Polling that ID returns
+`state: "queued"` while the request waits. When the queue drains, an API
+submission starts its own unattended turn with the same ID and the options
+supplied in the request. The `queue_drained` event names that turn, and
+`queued_message_sent` maps the original queued message ID to the recorded
+message ID.
 
 Each event is a JSON text frame with a `type` field. An immediate HTTP
 submission emits `turn_started` with the turn and thread IDs before the

@@ -114,19 +114,6 @@ async fn seed_session(storage: &Arc<SqliteStorage>) -> (Uuid, Uuid, Uuid) {
     (topic.id, session.id, thread.id)
 }
 
-async fn seed_thread(storage: &Arc<SqliteStorage>, session_id: Uuid) -> Uuid {
-    ThreadStore::create(
-        storage.as_ref(),
-        NewThread {
-            session_id,
-            agent_id: "gateway".into(),
-        },
-    )
-    .await
-    .unwrap()
-    .id
-}
-
 async fn age_turn(storage: &Arc<SqliteStorage>, turn_id: Uuid, age: Duration) {
     let stale_time = (Utc::now() - age).to_rfc3339();
     storage
@@ -164,12 +151,12 @@ async fn operator_runs_report_live_statuses_across_turn_states() {
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let state = test_state(Arc::clone(&storage));
     let router = build_router(state);
-    let (_topic_id, session_id, thread_id) = seed_session(&storage).await;
-    let awaiting_thread_id = seed_thread(&storage, session_id).await;
-    let delegating_thread_id = seed_thread(&storage, session_id).await;
-    let stuck_thread_id = seed_thread(&storage, session_id).await;
-    let failed_thread_id = seed_thread(&storage, session_id).await;
-    let completed_thread_id = seed_thread(&storage, session_id).await;
+    let (_, _, thread_id) = seed_session(&storage).await;
+    let (_, _, awaiting_thread_id) = seed_session(&storage).await;
+    let (_, _, delegating_thread_id) = seed_session(&storage).await;
+    let (_, _, stuck_thread_id) = seed_session(&storage).await;
+    let (_, _, failed_thread_id) = seed_session(&storage).await;
+    let (_, _, completed_thread_id) = seed_session(&storage).await;
 
     let running_turn = storage
         .create_turn(NewTurn {

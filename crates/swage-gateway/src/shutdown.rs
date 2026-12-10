@@ -1495,10 +1495,21 @@ mod tests {
             .update_turn_state(original.turn.id, TurnState::Delegating)
             .await
             .unwrap();
+        let parent_session = storage.get_session(session_id).await.unwrap().unwrap();
+        let child_session = storage
+            .create_session(NewSession {
+                agent_id: "worker".into(),
+                origin: swage_storage::SessionOrigin::Delegation {
+                    parent_session_id: session_id,
+                },
+                ..swage_storage::fixtures::new_session(parent_session.topic_id)
+            })
+            .await
+            .unwrap();
         let child_thread = ThreadStore::create(
             &*storage,
             NewThread {
-                session_id,
+                session_id: child_session.id,
                 agent_id: "worker".into(),
             },
         )
@@ -2046,10 +2057,20 @@ mod tests {
             )
             .await
             .unwrap();
+        let child_session = storage
+            .create_session(NewSession {
+                agent_id: "worker".into(),
+                origin: swage_storage::SessionOrigin::Delegation {
+                    parent_session_id: session.id,
+                },
+                ..swage_storage::fixtures::new_session(topic.id)
+            })
+            .await
+            .unwrap();
         let child_thread = ThreadStore::create(
             &*storage,
             NewThread {
-                session_id: session.id,
+                session_id: child_session.id,
                 agent_id: "worker".to_string(),
             },
         )
@@ -2267,10 +2288,20 @@ mod tests {
             })
             .await
             .unwrap();
+        let child_session = storage
+            .create_session(NewSession {
+                agent_id: "worker".into(),
+                origin: swage_storage::SessionOrigin::Delegation {
+                    parent_session_id: session.id,
+                },
+                ..swage_storage::fixtures::new_session(topic.id)
+            })
+            .await
+            .unwrap();
         let child_thread = ThreadStore::create(
             &*storage,
             NewThread {
-                session_id: session.id,
+                session_id: child_session.id,
                 agent_id: "worker".to_string(),
             },
         )

@@ -423,10 +423,17 @@ async fn turn_recovery_finds_pending_and_processing() {
     .await
     .unwrap();
 
+    let processing_session = storage
+        .create_session(NewSession {
+            agent_id: AGENT_A.to_string(),
+            ..swage_storage::fixtures::new_session(topic_id)
+        })
+        .await
+        .unwrap();
     let processing_thread = ThreadStore::create(
         &storage,
         NewThread {
-            session_id: session.id,
+            session_id: processing_session.id,
             agent_id: AGENT_A.to_string(),
         },
     )

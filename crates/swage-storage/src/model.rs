@@ -2576,7 +2576,7 @@ pub struct QueuedTurnInput {
     pub client_id: Option<Uuid>,
     /// Whether the source expects a person to review tool approvals.
     pub attended: bool,
-    /// This input requires a turn that will run unattended.
+    /// An API submission runs in its own unattended turn, with this row's ID.
     pub unattended_only: bool,
     pub id: Uuid,
     pub session_id: Uuid,
@@ -2598,12 +2598,19 @@ pub struct QueuedTurnInput {
 }
 
 impl QueuedTurnInput {
+    /// The ID reserved for an independently submitted API turn.
+    pub fn reserved_turn_id(&self) -> Option<Uuid> {
+        self.unattended_only.then_some(self.id)
+    }
+
     pub fn shares_turn_with(&self, other: &Self) -> bool {
         self.thread_id == other.thread_id
             && self.requested_model == other.requested_model
             && self.unattended_only == other.unattended_only
             && (self.id == other.id
-                || (self.turn_options.is_none() && other.turn_options.is_none()))
+                || (!self.unattended_only
+                    && self.turn_options.is_none()
+                    && other.turn_options.is_none()))
     }
 }
 

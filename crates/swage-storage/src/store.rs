@@ -367,6 +367,8 @@ pub trait TurnQueueStore: Send + Sync {
         parent_turn_id: Uuid,
         input: NewQueuedTurnInput,
     ) -> Result<QueuedTurnInput, StorageError>;
+    /// Whether an API turn with this reserved ID is still queued.
+    async fn is_queued_api_turn(&self, turn_id: Uuid) -> Result<bool, StorageError>;
     /// Everything queued for a session, in enqueue order.
     async fn list_queued_turn_inputs(
         &self,
@@ -376,9 +378,9 @@ pub trait TurnQueueStore: Send + Sync {
     /// (its input the queued texts joined by a blank line), one message row per
     /// input in that group in enqueue order with its origin — transcript-only
     /// until the turn admits it (`settle_queued_input`) — and those queue rows
-    /// removed — all or nothing. `None` when nothing was queued, or when the
-    /// thread already holds a live turn and the one-live-turn index refused the
-    /// claim; the queue is then untouched.
+    /// removed — all or nothing. An API submission drains on its own and
+    /// uses its reserved turn ID. Returns `None` and leaves the queue intact
+    /// when the queue is empty or the session already has a live turn.
     async fn drain_queued_turn_inputs(
         &self,
         session_id: Uuid,
@@ -2522,6 +2524,9 @@ mod tests {
             _: Uuid,
             _: NewQueuedTurnInput,
         ) -> Result<QueuedTurnInput, StorageError> {
+            unimplemented!()
+        }
+        async fn is_queued_api_turn(&self, _: Uuid) -> Result<bool, StorageError> {
             unimplemented!()
         }
         async fn list_queued_turn_inputs(

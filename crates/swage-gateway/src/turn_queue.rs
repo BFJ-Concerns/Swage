@@ -64,8 +64,8 @@ pub fn queued_message_view(queued: &QueuedTurnInput) -> Result<QueuedMessageView
 
 pub(crate) enum QueueAttendance {
     Attended,
-    /// The caller's input must run without waiting for human approval.
-    Unattended,
+    /// An API submission gets a pollable turn of its own and runs unattended.
+    Api,
     /// A background input can share a turn with an attended input.
     UnattendedUnlessBatched,
 }
@@ -140,7 +140,7 @@ pub(crate) async fn queue_input_with_attribution(
                 .collect::<Result<_, _>>()
                 .map_err(|error| GatewayError::ValidationError(error.to_string()))?,
             attended: matches!(attendance, QueueAttendance::Attended),
-            unattended_only: matches!(attendance, QueueAttendance::Unattended),
+            unattended_only: matches!(attendance, QueueAttendance::Api),
             client_id: input.client_id,
             session_id,
             thread_id,
