@@ -80,7 +80,17 @@ async fn rebuild_thread_history(
     // left in place of a vetoed message stands for a turn that never ran. A
     // brief the platform composed as a turn's input, as the memory curator's
     // is, was sent like any other input and carries its turn's time.
-    let turns = storage.list_turns_by_thread(thread_id).await?;
+    // Where a turn stands among the others is the order they were written
+    // in, which a clock that stepped back between two of them leaves true.
+    let written: HashMap<Uuid, usize> = storage
+        .list_turn_ids_in_written_order(thread_id)
+        .await?
+        .into_iter()
+        .enumerate()
+        .map(|(order, turn_id)| (turn_id, order))
+        .collect();
+    let mut turns = storage.list_turns_by_thread(thread_id).await?;
+    turns.sort_by_key(|turn| written.get(&turn.id).copied().unwrap_or(usize::MAX));
     let turn_began: HashMap<Uuid, chrono::DateTime<chrono::Utc>> = turns
         .iter()
         .map(|turn| (turn.id, turn.created_at))
@@ -102,9 +112,8 @@ async fn rebuild_thread_history(
         .collect();
     // A turn that left no row at all, as a retry stopped before it answered
     // does, still replays the rounds it ran, where it stands among the
-    // turns: before the rows of the first turn after it. One still running
-    // is the turn being sent, which stands after every row whatever its
-    // clock said when it began.
+    // turns: before the rows of the first turn written after it. One still
+    // running is the turn being sent, which stands after every row.
     let turns_with_rows: HashSet<Uuid> = stored_history
         .iter()
         .filter_map(|message| message.turn_id)

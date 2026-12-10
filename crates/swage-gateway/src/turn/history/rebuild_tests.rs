@@ -1071,3 +1071,107 @@ async fn a_running_retry_begun_on_a_clock_that_stepped_back_dates_the_input_it_r
         "{rebuilt:?}"
     );
 }
+
+/// A retry that ended with no row of its own, its clock stepped back
+/// before it began, still replays its rounds after the input it reused and
+/// dates that input, not the earlier exchange: turns stand in the order
+/// they were written.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ended_retry_begun_on_a_clock_that_stepped_back_replays_after_its_input() {
+    use swage_storage::MessageOrigin;
+    for ended in [
+        swage_storage::TurnState::Interrupted,
+        swage_storage::TurnState::Failed,
+    ] {
+        let storage = MockStorage::new();
+        let thread_id = Uuid::new_v4();
+        let earlier = turn_in(&storage, thread_id).await;
+        row(
+            &storage,
+            thread_id,
+            earlier.id,
+            Role::User,
+            MessageOrigin::User,
+            false,
+            "first",
+        )
+        .await;
+        row(
+            &storage,
+            thread_id,
+            earlier.id,
+            Role::Assistant,
+            MessageOrigin::Assistant,
+            false,
+            "first answer",
+        )
+        .await;
+        let attempt = turn_in_state(&storage, thread_id, swage_storage::TurnState::Failed).await;
+        let attempt = began_at(
+            &storage,
+            &attempt,
+            earlier.created_at + chrono::Duration::hours(1),
+        )
+        .await;
+        row(
+            &storage,
+            thread_id,
+            attempt.id,
+            Role::User,
+            MessageOrigin::Workflow,
+            false,
+            "read the file",
+        )
+        .await;
+        let retry = turn_in_state(&storage, thread_id, ended.clone()).await;
+        let retry = began_at(
+            &storage,
+            &retry,
+            attempt.created_at - chrono::Duration::minutes(30),
+        )
+        .await;
+        storage
+            .create_tool_call(NewToolCall {
+                execution: None,
+                turn_id: retry.id,
+                agent_id: "gateway".into(),
+                call_id: "call-read".into(),
+                tool: "file_read".into(),
+                arguments: "{}".into(),
+                result: None,
+                model_result: None,
+                status: None,
+                duration_ms: None,
+                truncated: false,
+                total_bytes: None,
+                provider_round: 1,
+                position: 0,
+                parent_call_id: None,
+                display_summary: None,
+            })
+            .await
+            .unwrap();
+
+        let rebuilt = rebuild_thread_history_messages(&storage, thread_id)
+            .await
+            .unwrap();
+        let texts: Vec<String> = rebuilt.iter().map(ChatMessage::text_content).collect();
+        assert_eq!(rebuilt.len(), 5, "{ended:?}: {rebuilt:?}");
+        assert!(texts[0].starts_with("first"), "{ended:?}: {texts:?}");
+        assert!(
+            texts[2].starts_with("read the file"),
+            "{ended:?}: {texts:?}"
+        );
+        assert_eq!(
+            rebuilt[3].raised_call_ids().collect::<Vec<_>>(),
+            ["call-read"],
+            "{ended:?}: {rebuilt:?}"
+        );
+        let times: Vec<Vec<String>> = rebuilt.iter().map(times_in).collect();
+        assert_eq!(
+            [&times[0], &times[2]],
+            [&time_of(&earlier), &time_of(&retry)],
+            "{ended:?}: {rebuilt:?}"
+        );
+    }
+}
