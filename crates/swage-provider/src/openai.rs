@@ -1281,6 +1281,16 @@ impl OpenAiProvider {
         if let Some(content) = delta.content.as_deref().filter(|c| !c.is_empty()) {
             chunks.extend(reply_pieces(inline.push(content)));
         }
+        // What the splitter holds back is said as it changes, so that a
+        // reader stopping here keeps it.
+        let gave_text = chunks
+            .iter()
+            .any(|chunk| matches!(chunk, StreamChunk::Delta { content } if !content.is_empty()));
+        chunks.extend(
+            inline
+                .held_change(gave_text)
+                .map(|content| StreamChunk::HeldReplyText { content }),
+        );
         chunks
     }
 
@@ -1822,6 +1832,47 @@ mod tests {
         ])
         .await;
         assert_eq!(reply_of(&chunks), " \n\tAnswer");
+    }
+
+    /// Text the splitter holds back while it settles what it is is said
+    /// as it changes: let go once it opens reasoning, ended by the reply
+    /// text that gives it.
+    #[tokio::test]
+    async fn held_reply_text_is_said_as_it_changes() {
+        let held = |chunks: &[StreamChunk]| -> Vec<String> {
+            chunks
+                .iter()
+                .filter_map(|chunk| match chunk {
+                    StreamChunk::HeldReplyText { content } => Some(content.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let chunks = streamed(&[
+            content_frame("<thi"),
+            content_frame("nk>Plan</think>\n"),
+            content_frame("Answer"),
+            STOP_FRAMES.into(),
+        ])
+        .await;
+        assert_eq!(held(&chunks), ["<thi", ""], "{chunks:?}");
+        assert_eq!(reply_of(&chunks), "Answer");
+
+        let chunks = streamed(&[
+            content_frame("<th"),
+            content_frame("<thi"),
+            content_frame("s is a tag"),
+            STOP_FRAMES.into(),
+        ])
+        .await;
+        assert_eq!(held(&chunks), ["<th"], "{chunks:?}");
+        assert_eq!(reply_of(&chunks), "<th<this is a tag");
+        // A reader of the whole stream is left holding nothing.
+        let mut reader = swage_core::ReportedHeldText::default();
+        for chunk in &chunks {
+            reader.follow(chunk);
+        }
+        assert!(reader.text().is_empty());
     }
 
     #[tokio::test]

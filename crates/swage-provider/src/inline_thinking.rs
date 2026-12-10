@@ -38,6 +38,8 @@ pub(crate) struct InlineThinking {
     /// Whether any of the block has gone out as reasoning, after which the
     /// reading stands.
     gave_reasoning: bool,
+    /// The reply text the stream last said this splitter holds back.
+    stated_held: String,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -148,6 +150,37 @@ impl InlineThinking {
         }
         self.state = State::Reply;
         pieces
+    }
+
+    /// The reply text held back now: what [`finish`](Self::finish) would
+    /// give as the reply's were the text to end here. Whitespace alone is
+    /// none, as `finish` leaves it out, and text held inside or after a
+    /// block is the block's.
+    fn held_reply(&self) -> &str {
+        match self.state {
+            State::Opening | State::LiteralOpening | State::Reply
+                if !self.pending.trim().is_empty() =>
+            {
+                &self.pending
+            }
+            _ => "",
+        }
+    }
+
+    /// The statement of what reply text is held back, where it differs
+    /// from the one the stream last made; `gave_text` says the pieces just
+    /// sent gave reply text, which ends what was held before them.
+    pub(crate) fn held_change(&mut self, gave_text: bool) -> Option<String> {
+        if gave_text {
+            self.stated_held.clear();
+        }
+        let held = self.held_reply();
+        if held == self.stated_held {
+            return None;
+        }
+        let held = held.to_owned();
+        self.stated_held.clone_from(&held);
+        Some(held)
     }
 
     /// The text read out ahead of the reply, where an opening block was:
