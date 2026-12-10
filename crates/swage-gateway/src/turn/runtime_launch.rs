@@ -192,12 +192,12 @@ pub(crate) fn requested_effort(
             .or_else(|| {
                 match selected_model_id.filter(|model_id| !model_id.trim().is_empty()) {
                     Some(model_id) => resolve_model_catalogue_entry(&config.models, model_id)
-                        .and_then(|(_, model)| model.default_effort_in_force()),
+                        .and_then(|(_, model)| config.model_default_effort(model)),
                     None => config
                         .models
                         .entries
                         .get(&config.models.default)
-                        .and_then(swage_config::ModelEndpointConfig::default_effort_in_force),
+                        .and_then(|model| config.model_default_effort(model)),
                 }
                 .map(|default| default.value)
             }),
