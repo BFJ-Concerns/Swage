@@ -307,6 +307,36 @@ describe("surfaces store", () => {
     );
   });
 
+  it("deletes the named annotation and shows the resulting surface from the gateway", async () => {
+    const remaining = { ...annotationBody("keep this note", "assistant"), id: "other-note" };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(listBody))
+      .mockResolvedValueOnce(jsonResponse(libraryBody))
+      .mockResolvedValueOnce(jsonResponse(surfaceBody("# Draft", [
+        annotationBody("remove this note", "user"), remaining,
+      ])))
+      .mockResolvedValueOnce(jsonResponse({ deleted: true }))
+      .mockResolvedValueOnce(jsonResponse(surfaceBody("# Refreshed draft", [remaining])));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const store = createSurfacesStore({ channelFactory: fakeChannel });
+    await store.loadSurfaces(SESSION_ID);
+    await store.openSurface(SURFACE_ID);
+    expect(store.activeSurface?.modules[0].annotations.map((note) => note.id))
+      .toEqual([ANNOTATION_ID, remaining.id]);
+
+    await store.removeAnnotation(SURFACE_ID, ANNOTATION_ID);
+
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      4, `/api/surface-annotations/${ANNOTATION_ID}`, expect.objectContaining({ method: "DELETE" }),
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      5, `/api/surfaces/${SURFACE_ID}`, expect.objectContaining({ method: "GET" }),
+    );
+    expect(store.activeSurface?.modules[0].source).toBe("# Refreshed draft");
+    expect(store.activeSurface?.modules[0].annotations).toEqual([remaining]);
+  });
+
   it("saves against the revision the editor opened at, and hands back the newer module when refused", async () => {
     const newer = { ...surfaceBody("# Someone else's").modules[0], revision: 1 };
     const fetchMock = vi
