@@ -1232,3 +1232,22 @@ async fn a_second_finish_event_does_not_undo_the_first() {
         );
     }
 }
+
+/// Gemini's refusal to follow a redirect to another origin holds for its
+/// calls, streamed or not: the other origin is never sent the request.
+#[tokio::test]
+async fn a_gemini_call_is_not_redirected_to_another_origin() {
+    for status in ["307 Temporary Redirect", "308 Permanent Redirect"] {
+        let (elsewhere, reached) = endpoint(|_| response("200 OK", "application/json", "{}"));
+        let (base_url, _paths) = endpoint(move |_| {
+            format!(
+                "HTTP/1.1 {status}\r\nLocation: {elsewhere}/taken\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+        });
+        let provider =
+            GoogleProvider::from_config(ProviderConfig::new("test-key", "test-model", &base_url));
+        let _ = provider.complete(request()).await;
+        let _: Vec<_> = provider.stream(request()).collect().await;
+        assert!(reached.lock().unwrap().is_empty(), "{status}");
+    }
+}

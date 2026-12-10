@@ -3838,8 +3838,12 @@ first to rewrite the refused reply part — after the rewrite records. An adapte
 `StreamChunk::ProviderRequestSent` where a wrapper replaced the body) once
 the transport has begun writing it to a connection to its endpoint
 (`call_wrapper::send_observed`, whose `transmit` sends the body as one that
-marks the request departed as it is first read, and so follows a 307 or 308
-itself, dropping sensitive headers across origins), with the body a wrapper
+marks the request departed as it is first read — an empty one framed as an
+empty chunked body, since the transport never reads a body it knows to be
+empty — and gives the request up as soon as its caller withdraws it; such a
+body cannot be replayed, so on a 307 or 308 the request is handed to the
+client again with a replayable body and the client's own redirect policy
+decides whether it goes on), with the body a wrapper
 replaced it with (`as_sent`). A vetoed or withdrawn request, or one whose
 address never resolved or whose endpoint refused the connection, is never
 recorded as sent: a streaming adapter that fails before its request left
