@@ -385,6 +385,45 @@ fn output_limit_falls_back_from_the_caller_to_the_catalogue_to_the_adapter() {
     );
 }
 
+/// A limit the adapter accounts for is left to the adapter, which sends it
+/// to a request naming none and learns a lower one the endpoint states; a
+/// limit from any other source is the request's own.
+#[test]
+fn an_adapters_output_limit_is_left_to_the_adapter() {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.models.default = "claude".into();
+    config.models.entries.insert(
+        "claude".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: "anthropic".into(),
+            model_id: "claude-opus-5-5".into(),
+            ..Default::default()
+        },
+    );
+    let anthropic = swage_provider::anthropic::AnthropicProvider::new("key", "claude-opus-5-5");
+    let mut agent_config = swage_agent::AgentConfig::new("agent");
+    let settled = settle_output_limit(&config, &anthropic, &mut agent_config);
+    assert_eq!(
+        settled.map(|limit| limit.source),
+        Some(swage_core::OutputLimitSource::Adapter)
+    );
+    assert_eq!(agent_config.max_tokens, None);
+
+    config
+        .models
+        .entries
+        .get_mut("claude")
+        .unwrap()
+        .capabilities
+        .output_limit = Some(50_000);
+    let settled = settle_output_limit(&config, &anthropic, &mut agent_config);
+    assert_eq!(
+        settled.map(|limit| limit.source),
+        Some(swage_core::OutputLimitSource::Catalogue)
+    );
+    assert_eq!(agent_config.max_tokens, Some(50_000));
+}
+
 /// An interactive turn with no preset limit carries the model's declared
 /// output limit to the provider, and the turn's snapshot names its source.
 #[tokio::test]

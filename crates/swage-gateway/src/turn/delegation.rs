@@ -1220,25 +1220,6 @@ pub(crate) fn default_delegated_effort(
     ))
 }
 
-/// The output limit a delegated child's requests carry, resolved as an
-/// ordinary turn's is: its generation preset's `max_tokens`, else its
-/// model's own limit, else its listing's, else the adapter's account of the
-/// model. Set on `agent_config`, which the child's requests are built from.
-pub(crate) fn delegated_output_limit(
-    resolved: &swage_config::ResolvedConfig,
-    provider: &dyn swage_provider::LlmProvider,
-    agent_config: &mut swage_agent::AgentConfig,
-) -> Option<swage_core::ResolvedOutputLimit> {
-    let limit = super::runtime_launch::output_limit_for_model(
-        agent_config.max_tokens,
-        resolved,
-        &resolved.models.default,
-        provider,
-    )?;
-    agent_config.max_tokens = Some(limit.tokens);
-    Some(limit)
-}
-
 pub(crate) fn admit_delegation(state: AppState) -> swage_agent::delegation::AdmitDelegation {
     Arc::new(move |session_id, preset, stop| {
         let state = state.clone();
@@ -1555,7 +1536,7 @@ impl DelegationHandler for GatewayDelegationHandler {
         )
         .await;
         target_agent_config.model_id = Some(selection.model_id.clone());
-        let output_limit = delegated_output_limit(
+        let output_limit = super::runtime_launch::settle_output_limit(
             &target_resolved,
             child_provider.as_ref(),
             &mut target_agent_config,

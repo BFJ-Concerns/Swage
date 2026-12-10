@@ -297,7 +297,7 @@ async fn execute_external_delegate_message(
     // model id on two providers.
     let provider = crate::startup::selected_model_provider(&state, &target_resolved).await;
     let effort = crate::turn::default_delegated_effort(&target_resolved, provider.as_ref());
-    let output_limit = crate::turn::delegated_output_limit(
+    let output_limit = crate::turn::settle_output_limit(
         &target_resolved,
         provider.as_ref(),
         &mut target_agent_config,

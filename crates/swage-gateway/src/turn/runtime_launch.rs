@@ -119,6 +119,29 @@ pub(crate) fn output_limit_for_model(
     )
 }
 
+/// Resolve the output limit a turn's requests carry
+/// ([`output_limit_for_model`], from `agent_config`'s own `max_tokens`)
+/// and set it as the request's own `max_tokens`, except where it is the
+/// adapter's account of the model: the adapter sends that itself to a
+/// request that names no limit, and keeps a lower limit the endpoint later
+/// states, which a request naming its own would stop it learning.
+pub(crate) fn settle_output_limit(
+    config: &swage_config::ResolvedConfig,
+    provider: &dyn swage_provider::LlmProvider,
+    agent_config: &mut swage_agent::AgentConfig,
+) -> Option<swage_core::ResolvedOutputLimit> {
+    let limit = output_limit_for_model(
+        agent_config.max_tokens,
+        config,
+        &config.models.default,
+        provider,
+    )?;
+    if limit.source != swage_core::OutputLimitSource::Adapter {
+        agent_config.max_tokens = Some(limit.tokens);
+    }
+    Some(limit)
+}
+
 /// Where the model a turn under `config` is served by takes no tools, the
 /// answer saying so and where it comes from; such a turn, delegated or not,
 /// is offered no tools, and its context names none.
@@ -308,17 +331,9 @@ pub(super) async fn launch_turn_runtime(
     } else {
         let provider = crate::startup::selected_model_provider(state, config).await;
         // The output limit is resolved once, here, against the effective
-        // model: the agent's request carries it as its own `max_tokens`, so
-        // the adapter sends it and the per-round request record shows it,
-        // and the source is written into the turn's audit snapshot.
+        // model, and its source is written into the turn's audit snapshot.
         let mut agent_config = agent_config;
-        if let Some(resolved) = output_limit_for_model(
-            agent_config.max_tokens,
-            config,
-            &config.models.default,
-            provider.as_ref(),
-        ) {
-            agent_config.max_tokens = Some(resolved.tokens);
+        if let Some(resolved) = settle_output_limit(config, provider.as_ref(), &mut agent_config) {
             record_output_limit_snapshot(report_json, resolved);
         }
         let mut agent_builder = AgentBuilder::new()
