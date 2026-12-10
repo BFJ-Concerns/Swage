@@ -185,6 +185,7 @@ pub fn serialise_tool_context(ctx: &dyn ToolContext) -> SerializableToolContext 
             }),
         user_info: ctx.user_info().cloned(),
         call_id: ctx.call_id().map(ToOwned::to_owned),
+        tool_call_record_id: ctx.tool_call_record_id(),
         turn_id: ctx.turn_id(),
     }
 }
@@ -222,6 +223,10 @@ impl ToolContext for SerializableToolContext {
 
     fn call_id(&self) -> Option<&str> {
         self.call_id.as_deref()
+    }
+
+    fn tool_call_record_id(&self) -> Option<uuid::Uuid> {
+        self.tool_call_record_id
     }
 
     fn turn_id(&self) -> Option<uuid::Uuid> {

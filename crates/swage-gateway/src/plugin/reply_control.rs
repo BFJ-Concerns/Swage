@@ -747,6 +747,7 @@ impl ReplyControlHost {
                 .map(|directory| ToolOutputLocation { directory }),
             user_info: None,
             call_id: None,
+            tool_call_record_id: None,
             turn_id: None,
         };
         let context = GatewayToolContext::new(&context, ws_tx, Arc::clone(&state.storage))

@@ -229,7 +229,7 @@ async fn a_saved_tool_image_reaches_the_first_request_of_a_later_turn() {
         .expect("the later turn replays the tool result");
     assert_eq!(images.len(), 1, "{images:?}");
     assert!(
-        images[0].path.ends_with("/c1/image-0.png"),
+        images[0].path.ends_with("/image-0.png") && images[0].path.contains("/c1/"),
         "{}",
         images[0].path
     );

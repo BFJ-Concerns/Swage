@@ -32,8 +32,10 @@ pub struct ToolOutputArtifactPath {
 
 /// Builds a runtime path for a full tool-output artefact.
 ///
-/// The path includes the turn id and tool-call id where available so repeated
-/// calls do not overwrite each other while remaining readable by `file_read`.
+/// The path includes the turn id, the tool-call id and, where the call has
+/// one, its record, so repeated calls do not overwrite each other — two calls
+/// of one turn that share a call id among them — while remaining readable by
+/// `file_read`.
 pub fn tool_output_artifact_path(ctx: &dyn ToolContext, filename: &str) -> ToolOutputArtifactPath {
     let turn_id = ctx
         .turn_id()
@@ -43,7 +45,10 @@ pub fn tool_output_artifact_path(ctx: &dyn ToolContext, filename: &str) -> ToolO
         .call_id()
         .map(sanitise_path_segment)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let artifact = format!("{turn_id}/{call_id}/{filename}");
+    let artifact = match ctx.tool_call_record_id() {
+        Some(record_id) => format!("{turn_id}/{call_id}/{record_id}/{filename}"),
+        None => format!("{turn_id}/{call_id}/{filename}"),
+    };
     let absolute = tool_output_root(ctx).join(&artifact);
     let reported = if ctx.tool_output_directory().is_some() {
         absolute.to_string_lossy().into_owned()
@@ -1238,6 +1243,27 @@ mod tests {
         file.flush().await.unwrap();
         pending.commit();
         assert_eq!(std::fs::read(&artifact.absolute).unwrap(), b"complete");
+    }
+
+    /// Two calls of one turn that share a call id keep their output apart.
+    #[test]
+    fn calls_sharing_an_id_keep_their_output_apart() {
+        let dir = tmp_workspace();
+        let call = || swage_tool::context::SerializableToolContext {
+            agent_id: "test-agent".into(),
+            session_id: "test-session".into(),
+            working_directory: dir.path().to_path_buf(),
+            allowed_paths: vec![],
+            tool_output_directory: None,
+            user_info: None,
+            call_id: Some("fetch-1".into()),
+            tool_call_record_id: Some(uuid::Uuid::new_v4()),
+            turn_id: Some(uuid::Uuid::from_u128(1)),
+        };
+        assert_ne!(
+            tool_output_artifact_path(&call(), "raw-body.html").absolute,
+            tool_output_artifact_path(&call(), "raw-body.html").absolute
+        );
     }
 
     #[tokio::test]

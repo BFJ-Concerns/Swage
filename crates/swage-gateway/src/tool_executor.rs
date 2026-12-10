@@ -752,6 +752,30 @@ mod tests {
     use swage_tool::dispatch::ToolExecutionStrategy;
     use tokio::sync::Mutex;
 
+    /// The host's context for a call keeps the call's record, so a
+    /// reference the tool gives to its own result names that call.
+    #[test]
+    fn a_host_context_keeps_the_record_of_its_call() {
+        let record_id = uuid::Uuid::new_v4();
+        let raised = swage_tool::context::SerializableToolContext {
+            tool_call_record_id: Some(record_id),
+            call_id: Some("fetch-1".into()),
+            turn_id: Some(uuid::Uuid::new_v4()),
+            ..swage_tool::context::serialise_tool_context(&MockToolContext::new("agent", "s"))
+        };
+        let (ws_tx, _ws_rx) = mpsc::unbounded_channel();
+        let host = GatewayToolContext::new(
+            &raised,
+            ws_tx,
+            Arc::new(SqliteStorage::in_memory().unwrap()),
+        );
+        assert_eq!(host.tool_call_record_id(), Some(record_id));
+        assert_eq!(
+            swage_tool::context::serialise_tool_context(&host).tool_call_record_id,
+            Some(record_id)
+        );
+    }
+
     // -- Mock sandbox ---------------------------------------------------------
 
     /// Canned responses for the mock sandbox.

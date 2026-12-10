@@ -2542,7 +2542,9 @@ mod output_scratch_regressions {
             output
                 .join(".swage/tool-output")
                 .join(turn.id.to_string())
-                .join("shell-overflow/stdout.txt"),
+                .join("shell-overflow")
+                .join(call.id.to_string())
+                .join("stdout.txt"),
         );
         assert_eq!(
             std::fs::read_to_string(path).unwrap(),
