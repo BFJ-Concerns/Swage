@@ -142,12 +142,7 @@ impl TranslatedProvider {
         )
         .await?;
         let http_status = response.status().as_u16();
-        let request_id = response
-            .headers()
-            .get("request-id")
-            .or_else(|| response.headers().get("x-request-id"))
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
+        let request_id = crate::http::reply_request_id(&response, &config.base_url);
         if !response.status().is_success() {
             let retry_after = response
                 .headers()

@@ -76,9 +76,19 @@ impl EndpointRound for CatalogueTranslator {
 /// Serve one HTTP exchange with `status` and `body`, returning what the
 /// gateway sent: the request line and headers, and the body.
 fn serve_once(status: &str, body: Value) -> (String, std::thread::JoinHandle<(String, Value)>) {
+    serve_once_with_id(status, body, "req-7")
+}
+
+/// [`serve_once`], answering with `request_id` as the reply's id.
+fn serve_once_with_id(
+    status: &str,
+    body: Value,
+    request_id: &str,
+) -> (String, std::thread::JoinHandle<(String, Value)>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let status = status.to_owned();
+    let request_id = request_id.to_owned();
     let server = std::thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
         socket
@@ -104,7 +114,7 @@ fn serve_once(status: &str, body: Value) -> (String, std::thread::JoinHandle<(St
         let answer = body.to_string();
         write!(
             socket,
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nx-request-id: req-7\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nx-request-id: {request_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
             answer.len()
         )
         .unwrap();
@@ -187,6 +197,32 @@ async fn a_turn_round_sends_the_prepared_body_and_streams_the_translated_reply()
         }
     ));
     assert_eq!(chunks.len(), 7);
+}
+
+/// A reply id repeating a key the adapter's address carries is recorded
+/// with the key masked.
+#[tokio::test]
+async fn a_reply_id_repeating_the_addresss_key_is_recorded_masked() {
+    let key = "notarealkeyatall";
+    let (base_url, server) = serve_once_with_id("200 OK", tool_reply(), &format!("req-{key}"));
+    let base_url = base_url.replacen("http://", &format!("http://user:{key}@"), 1);
+    let provider = TranslatedProvider::new(
+        ProviderConfig::keyless("engine-a", base_url),
+        CatalogueTranslator::serving(),
+    );
+
+    let chunks: Vec<_> = provider.stream(request()).collect().await;
+    server.join().unwrap();
+
+    let witness = chunks.iter().find_map(|chunk| match chunk {
+        StreamChunk::ProviderResponseWitness(witness) => Some(witness),
+        _ => None,
+    });
+    assert_eq!(
+        witness.and_then(|witness| witness.request_id.as_deref()),
+        Some("req-REDACTED"),
+        "{chunks:?}"
+    );
 }
 
 #[tokio::test]

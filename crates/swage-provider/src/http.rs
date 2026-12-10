@@ -348,12 +348,7 @@ impl HttpClient {
             ));
         }
 
-        let request_id = response
-            .headers()
-            .get("request-id")
-            .or_else(|| response.headers().get("x-request-id"))
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
+        let request_id = reply_request_id(&response, &self.base_url);
         let wrapped = reply_is_wrapped(&response);
         Ok((
             StreamResponseMetadata {
@@ -364,6 +359,18 @@ impl HttpClient {
             sse_stream_from_bytes(response.bytes_stream(), wrapped, &self.base_url),
         ))
     }
+}
+
+/// The id the endpoint gave `response` in its `request-id` or
+/// `x-request-id` header, with any key in `address` it repeats masked as the
+/// reply's body is.
+pub(crate) fn reply_request_id(response: &reqwest::Response, address: &str) -> Option<String> {
+    let headers = response.headers();
+    headers
+        .get("request-id")
+        .or_else(|| headers.get("x-request-id"))
+        .and_then(|value| value.to_str().ok())
+        .map(|id| crate::call_wrapper::mask_address_credentials(id, address))
 }
 
 // ---------------------------------------------------------------------------
@@ -432,6 +439,9 @@ pub(crate) fn sse_stream_from_bytes(
                 };
                 let event = parse_sse_block(block).map(|mut event| {
                     event.data = crate::call_wrapper::mask_text(&event.data, &credentials);
+                    event.event_type = event
+                        .event_type
+                        .map(|name| crate::call_wrapper::mask_text(&name, &credentials));
                     event
                 });
                 buffer.clear();

@@ -3825,8 +3825,9 @@ query value, and each path segment that is not one of the providers' route
 words (`ROUTE_WORDS`: `deployments`, `completions` and the like), of at
 least `SHORTEST_MASKED` (8) bytes —
 which `request_destination`, `failure_text`, a successful reply's JSON
-(`http::reply_json`) and each streamed event's data
-(`sse_stream_from_bytes`) mask too; a transport or body-read error names its URL
+(`http::reply_json`), each streamed event's name and data
+(`sse_stream_from_bytes`) and the reply id a response header gives
+(`http::reply_request_id`, the witness's `request_id`) mask too; a transport or body-read error names its URL
 masked the same way (`call_wrapper::address_masked`). A value shorter than `SHORTEST_MASKED` (8) bytes is
 withheld as its header only and not searched for. Continuing or returning the visible body bytes unchanged passes
 the original. A change to a masked body or reply part stops the call. Such a refusal

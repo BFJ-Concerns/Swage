@@ -1340,3 +1340,56 @@ async fn reply_content_repeating_the_address_hands_on_no_key() {
         }
     }
 }
+
+/// What a provider answers beside a streamed reply's body — the reply's id
+/// in its headers, the names of its events — hands on no key the address
+/// carries, wrapped or not.
+#[tokio::test]
+async fn a_reply_id_or_event_name_repeating_the_address_hands_on_no_key() {
+    for (name, build, _, stream) in content_replies("hello") {
+        let Some(last_name) = stream.rfind("event: ") else {
+            continue;
+        };
+        let name_end = last_name + stream[last_name..].find('\n').unwrap();
+        let stream = format!(
+            "{}event: {ADDRESS_KEY}{}",
+            &stream[..last_name],
+            &stream[name_end..]
+        );
+        let (base_url, _paths) = endpoint(move |_| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nx-request-id: req-{ADDRESS_KEY}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{stream}",
+                stream.len()
+            )
+        });
+        for wrapped in [false, true] {
+            let chunks: Vec<_> = build(keyed_config(&base_url, wrapped))
+                .stream(request())
+                .collect()
+                .await;
+            let witness = chunks
+                .iter()
+                .rev()
+                .find_map(|chunk| match chunk {
+                    StreamChunk::ProviderResponseWitness(witness) => Some(witness),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{name} wrapped {wrapped}: {chunks:?}"));
+            assert_eq!(
+                witness.request_id.as_deref(),
+                Some("req-REDACTED"),
+                "{name} wrapped {wrapped}"
+            );
+            assert_eq!(
+                witness.terminal_event.as_deref(),
+                Some("REDACTED"),
+                "{name} wrapped {wrapped}"
+            );
+            let chunks = format!("{chunks:?}");
+            assert!(
+                !chunks.contains(ADDRESS_KEY),
+                "{name} wrapped {wrapped}: {chunks}"
+            );
+        }
+    }
+}
