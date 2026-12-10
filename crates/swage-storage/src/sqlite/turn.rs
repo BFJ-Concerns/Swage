@@ -379,6 +379,27 @@ impl TurnStore for SqliteStorage {
         .await
     }
 
+    async fn fail_turn(&self, id: Uuid, reason: &str) -> Result<(), StorageError> {
+        self.get_turn(id)
+            .await?
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "turn".into(),
+                id: id.to_string(),
+            })?;
+        let mut reason = reason.to_owned();
+        self.mask(&mut reason);
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE turns SET state = 'failed', completed_at = ?1,
+                                  failure_message = COALESCE(failure_message, ?2)
+                 WHERE id = ?3 AND state NOT IN ('completed', 'refused', 'incomplete', 'failed', 'interrupted', 'cancelled', 'branch_prefix')",
+                params![Utc::now().to_rfc3339(), reason, id.to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     async fn force_turn_failure(&self, id: Uuid, reason: &str) -> Result<(), StorageError> {
         let _current = self
             .get_turn(id)
@@ -664,6 +685,59 @@ mod tests {
         .await
         .unwrap()
         .id
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_turn_carries_its_reason_and_an_ended_turn_keeps_its_ending() {
+        let (storage, thread_id) = make_thread().await;
+        let open = storage.create_turn(new_turn(thread_id)).await.unwrap();
+        storage
+            .fail_turn(open.id, "the provider refused")
+            .await
+            .unwrap();
+        let failed = storage.get_turn(open.id).await.unwrap().unwrap();
+        assert_eq!(failed.state, TurnState::Failed);
+        assert_eq!(
+            failed.failure_message.as_deref(),
+            Some("the provider refused")
+        );
+        assert!(failed.completed_at.is_some());
+
+        let ended = storage.create_turn(new_turn(thread_id)).await.unwrap();
+        storage
+            .update_turn_state(ended.id, TurnState::Cancelled)
+            .await
+            .unwrap();
+        storage.fail_turn(ended.id, "too late").await.unwrap();
+        let kept = storage.get_turn(ended.id).await.unwrap().unwrap();
+        assert_eq!(kept.state, TurnState::Cancelled);
+        assert_eq!(kept.failure_message, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_whose_reason_cannot_be_kept_is_not_failed() {
+        let (storage, thread_id) = make_thread().await;
+        let turn = storage.create_turn(new_turn(thread_id)).await.unwrap();
+        storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER reject_reason BEFORE UPDATE OF failure_message ON turns
+                     BEGIN SELECT RAISE(FAIL, 'injected explanation-write failure'); END;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        storage
+            .fail_turn(turn.id, "the provider refused")
+            .await
+            .expect_err("the reason cannot be written");
+        let open = storage.get_turn(turn.id).await.unwrap().unwrap();
+        assert_eq!(
+            open.state,
+            TurnState::Pending,
+            "the turn is not failed without why"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

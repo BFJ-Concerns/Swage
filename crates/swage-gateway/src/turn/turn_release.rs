@@ -130,10 +130,11 @@ pub(crate) async fn flush_turn_events(state: &AppState, turn_id: Uuid) -> bool {
     true
 }
 
-/// Fail the turn for `reason`, recording the reason before the failed state
-/// so that no reader finds the turn failed without why, and return the state
-/// the turn's row now holds. An acknowledged Stop still makes the ending a
-/// cancellation, which records no reason (`record_terminal_state`).
+/// Fail the turn for `reason`, written with the failed state in one write
+/// (`fail_turn`) so that no reader finds the turn failed without why, and
+/// return the state the turn's row now holds. An acknowledged Stop still
+/// makes the ending a cancellation, which records no reason
+/// (`record_terminal_state`).
 pub(crate) async fn record_failed_state(
     state: &AppState,
     session_id: Uuid,
@@ -145,18 +146,24 @@ pub(crate) async fn record_failed_state(
         .session(session_id)
         .conclude(turn_id, TurnState::Failed)
         .await;
-    if turn_state == TurnState::Failed
-        && let Some(integrity) =
-            super::projection::record_failure_explanation(state, session_id, turn_id, reason).await
-    {
-        tracing::error!(%integrity, %turn_id, "turn record integrity lost");
-    }
-    state
-        .storage
-        .update_turn_state(turn_id, turn_state.clone())
-        .await?;
+    write_ending(state, turn_id, turn_state.clone(), reason).await?;
     let recorded = state.storage.get_turn(turn_id).await?;
     Ok(recorded.map_or(turn_state, |turn| turn.state))
+}
+
+/// Write the ending a turn was concluded with: a failure together with
+/// `reason`, any other ending as it is.
+async fn write_ending(
+    state: &AppState,
+    turn_id: Uuid,
+    ending: TurnState,
+    reason: &str,
+) -> Result<(), swage_core::StorageError> {
+    if ending == TurnState::Failed {
+        state.storage.fail_turn(turn_id, reason).await
+    } else {
+        state.storage.update_turn_state(turn_id, ending).await
+    }
 }
 
 /// Record the turn's terminal state and return the state the turn's row now
@@ -228,22 +235,23 @@ pub(super) async fn record_inbound_refusal(
     agent_id: &str,
     explanation: &str,
 ) -> Result<(), GatewayError> {
-    if let Some(reason) =
-        super::projection::record_failure_explanation(state, session_id, turn_id, explanation).await
-    {
-        tracing::error!(%reason, %turn_id, "turn record integrity lost");
-    }
     // The account's view is read from the turn, so the turn is failed
-    // first — or cancelled, where a Stop was acknowledged before the refusal.
+    // first, with `explanation` — or cancelled, where a Stop was
+    // acknowledged before the refusal, still keeping why.
     // A write that fails here is retried, and reported, by the one below.
     let ending = state
         .turn_ownership
         .session(session_id)
         .conclude(turn_id, TurnState::Failed)
         .await;
-    if state
-        .storage
-        .update_turn_state(turn_id, ending.clone())
+    if ending != TurnState::Failed
+        && let Some(reason) =
+            super::projection::record_failure_explanation(state, session_id, turn_id, explanation)
+                .await
+    {
+        tracing::error!(%reason, %turn_id, "turn record integrity lost");
+    }
+    if write_ending(state, turn_id, ending.clone(), explanation)
         .await
         .is_ok()
         && let Err(error) = crate::service::append_platform_message(
@@ -269,7 +277,7 @@ pub(super) async fn record_inbound_refusal(
         )
         .await;
     }
-    record_terminal_state(state, session_id, turn_id, ending).await?;
+    write_ending(state, turn_id, ending, explanation).await?;
     Ok(())
 }
 

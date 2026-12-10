@@ -1857,17 +1857,7 @@ async fn coordinate_turn(
             let failed_turn_id = turn_id.unwrap_or(prepared_turn_id);
             // The agent never reached its own ending, so the turn is ended
             // here; a turn the agent had already ended keeps that ending.
-            if let Some(reason) =
-                projection::record_failure_explanation(state, session_id, failed_turn_id, &message)
-                    .await
-            {
-                tracing::error!(%reason, turn_id = %failed_turn_id, "turn record integrity lost");
-            }
-            if let Err(error) = state
-                .storage
-                .update_turn_state(failed_turn_id, TurnState::Failed)
-                .await
-            {
+            if let Err(error) = state.storage.fail_turn(failed_turn_id, &message).await {
                 tracing::error!(%error, turn_id = %failed_turn_id, "failed to mark a turn whose agent task panicked as failed");
                 record_integrity_lost
                     .get_or_insert(format!("the turn's failure could not be recorded: {error}"));

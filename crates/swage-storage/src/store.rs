@@ -698,6 +698,12 @@ pub trait TurnStore: Send + Sync {
     async fn list_child_turns(&self, parent_turn_id: Uuid) -> Result<Vec<Turn>, StorageError>;
     /// Update a turn's state, preserving a terminal state once recorded.
     async fn update_turn_state(&self, id: Uuid, state: TurnState) -> Result<(), StorageError>;
+    /// Fail a turn still open, with `reason` as its failure message unless an
+    /// earlier one stands, in one write: the turn never reads failed without
+    /// why, and a write that cannot keep the reason leaves the turn open.
+    /// A turn that has already ended keeps its ending, as with
+    /// `update_turn_state`.
+    async fn fail_turn(&self, id: Uuid, reason: &str) -> Result<(), StorageError>;
     /// Force a turn to `Failed`, overriding the first-terminal-wins guard.
     ///
     /// The one sanctioned terminal-to-terminal transition: the record
@@ -3133,6 +3139,9 @@ mod tests {
             unimplemented!()
         }
         async fn update_turn_state(&self, _: Uuid, _: TurnState) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn fail_turn(&self, _: Uuid, _: &str) -> Result<(), StorageError> {
             unimplemented!()
         }
         async fn force_turn_failure(&self, _: Uuid, _: &str) -> Result<(), StorageError> {

@@ -247,22 +247,14 @@ pub async fn run_turn(
             message: error.to_string(),
             provider_failure: matches!(error, AgentError::ProviderFailed(_)),
         };
-        if !matches!(error, AgentError::OutputSchemaFailed { .. })
-            && let Some(explanation) =
-                swage_agent::FailureExplanation::explain(&failure_wording, &failed)
-            && let Err(storage_error) = state
-                .storage
-                .record_turn_failure_message(turn_id, &explanation)
-                .await
-        {
-            tracing::warn!(%turn_id, error = %storage_error, "failed to record why the Codex turn failed");
-        }
-        if let Err(storage_error) = state
-            .storage
-            .update_turn_state(turn_id, TurnState::Failed)
-            .await
-        {
-            tracing::warn!(%turn_id, error = %storage_error, "failed to mark Codex turn failed");
+        // A schema exhaustion recorded its own explanation; the error is the
+        // reason only where nothing stands.
+        let explanation = (!matches!(error, AgentError::OutputSchemaFailed { .. }))
+            .then(|| swage_agent::FailureExplanation::explain(&failure_wording, &failed))
+            .flatten()
+            .unwrap_or_else(|| error.to_string());
+        if let Err(storage_error) = state.storage.fail_turn(turn_id, &explanation).await {
+            tracing::warn!(%turn_id, error = %storage_error, "failed to mark Codex turn failed with its reason");
         }
         if let Err(storage_error) = state
             .storage

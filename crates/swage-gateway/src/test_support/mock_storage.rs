@@ -33,6 +33,7 @@ pub(crate) struct MockStorage {
     pub(crate) db: Mutex<InMemoryDb>,
     remove_completed_turn_on_read: AtomicBool,
     fail_turn_state_writes: AtomicBool,
+    fail_failure_message_writes: AtomicBool,
     turn_state_write_calls: AtomicUsize,
     /// Each terminal state written, with what the turn's row held as it was.
     terminal_writes: std::sync::Mutex<Vec<TerminalWrite>>,
@@ -647,6 +648,7 @@ impl MockStorage {
             db: Mutex::new(InMemoryDb::default()),
             remove_completed_turn_on_read: AtomicBool::new(false),
             fail_turn_state_writes: AtomicBool::new(false),
+            fail_failure_message_writes: AtomicBool::new(false),
             turn_state_write_calls: AtomicUsize::new(0),
             terminal_writes: std::sync::Mutex::new(Vec::new()),
             idle_thread_state_write_calls: AtomicUsize::new(0),
@@ -695,6 +697,22 @@ impl MockStorage {
 
     pub(crate) fn fail_turn_state_writes(&self) {
         self.fail_turn_state_writes.store(true, Ordering::SeqCst);
+    }
+
+    /// Refuse every write of a turn's failure message, as a store that
+    /// cannot keep the reason would.
+    pub(crate) fn fail_failure_message_writes(&self) {
+        self.fail_failure_message_writes
+            .store(true, Ordering::SeqCst);
+    }
+
+    fn refuse_failure_message_write(&self) -> Result<(), StorageError> {
+        if self.fail_failure_message_writes.load(Ordering::SeqCst) {
+            return Err(StorageError::QueryFailed(
+                "injected failure message write failure".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn turn_state_write_calls(&self) -> usize {
@@ -2806,7 +2824,33 @@ impl TurnStore for MockStorage {
         Ok(())
     }
 
+    async fn fail_turn(&self, id: Uuid, reason: &str) -> Result<(), StorageError> {
+        self.turn_state_write_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_turn_state_writes.load(Ordering::SeqCst) {
+            return Err(StorageError::QueryFailed(
+                "injected turn state write failure".into(),
+            ));
+        }
+        self.refuse_failure_message_write()?;
+        let mut db = self.db.lock().await;
+        if let Some(turn) = db.turns.get_mut(&id)
+            && !turn.state.is_terminal()
+        {
+            turn.completed_at = Some(chrono::Utc::now());
+            turn.failure_message
+                .get_or_insert_with(|| reason.to_owned());
+            turn.state = TurnState::Failed;
+            self.terminal_writes.lock().unwrap().push(TerminalWrite {
+                state: TurnState::Failed,
+                failure_message: turn.failure_message.clone(),
+                structured_output: turn.structured_output.clone(),
+            });
+        }
+        Ok(())
+    }
+
     async fn force_turn_failure(&self, id: Uuid, reason: &str) -> Result<(), StorageError> {
+        self.refuse_failure_message_write()?;
         let mut db = self.db.lock().await;
         if let Some(turn) = db.turns.get_mut(&id) {
             turn.completed_at.get_or_insert_with(chrono::Utc::now);
@@ -2874,6 +2918,7 @@ impl TurnStore for MockStorage {
         id: Uuid,
         message: &str,
     ) -> Result<(), StorageError> {
+        self.refuse_failure_message_write()?;
         if let Some(t) = self.db.lock().await.turns.get_mut(&id) {
             t.failure_message.get_or_insert_with(|| message.to_owned());
         }

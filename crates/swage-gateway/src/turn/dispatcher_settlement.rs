@@ -165,7 +165,7 @@ pub(super) async fn settle_turn_dispatcher(
                     } else {
                         "running without the sandbox was declined"
                     };
-                    if let Some(reason) = super::projection::record_failure_explanation(
+                    record_failed_state(
                         state,
                         session_id,
                         prepared_turn_id,
@@ -173,12 +173,7 @@ pub(super) async fn settle_turn_dispatcher(
                             "Sandbox setup failed and {why}; the turn was not executed: {error}"
                         ),
                     )
-                    .await
-                    {
-                        tracing::error!(%reason, turn_id = %prepared_turn_id, "turn record integrity lost");
-                    }
-                    record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed)
-                        .await?;
+                    .await?;
                     return Err(GatewayError::WebSocketError(format!(
                         "sandbox setup failed and {why}: {error}"
                     )));
@@ -262,21 +257,11 @@ pub(super) async fn settle_turn_dispatcher(
                 }
                 None => format!("Sandbox setup failed; the turn was not executed: {error}"),
             };
-            if let Some(reason) = super::projection::record_failure_explanation(
-                state,
-                session_id,
-                prepared_turn_id,
-                &message,
-            )
-            .await
-            {
-                tracing::error!(%reason, turn_id = %prepared_turn_id, "turn record integrity lost");
-            }
             let _ = ws_tx.send(ServerEvent::Error {
                 code: "sandbox_unavailable".into(),
-                message,
+                message: message.clone(),
             });
-            record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
+            record_failed_state(state, session_id, prepared_turn_id, &message).await?;
             record_sandbox_setup_failure(
                 state,
                 &error,

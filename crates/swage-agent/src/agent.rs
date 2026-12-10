@@ -5105,17 +5105,9 @@ impl Agent {
             .as_ref()
             .and_then(|wording| wording.explain(failure))
             .unwrap_or_else(|| explanation.to_owned());
-        if let Err(error) = self
-            .storage
-            .record_turn_failure_message(turn_id, &explanation)
-            .await
-        {
-            tracing::warn!(%turn_id, %error, "failed to record the turn's failure");
+        if let Err(error) = self.storage.fail_turn(turn_id, &explanation).await {
+            tracing::warn!(%turn_id, %error, "failed to mark the turn failed with its reason");
         }
-        let _ = self
-            .storage
-            .update_turn_state(turn_id, TurnState::Failed)
-            .await;
         let _ = self
             .storage
             .update_state(thread_id, ThreadState::Idle)

@@ -614,36 +614,15 @@ impl DelegationExecutor {
                         self.storage.get_turn(turn_id).await,
                         Ok(Some(ref turn)) if !turn.state.is_terminal()
                     )
+                    && let Err(update_error) =
+                        self.storage.fail_turn(turn_id, &error.to_string()).await
                 {
-                    if let Err(record_error) = self
-                        .storage
-                        .record_turn_failure_message(turn_id, &error.to_string())
-                        .await
-                    {
-                        tracing::warn!(%turn_id, %record_error, "failed to record the delegated turn's failure");
-                    }
-                    if let Err(update_error) = self
-                        .storage
-                        .update_turn_state(turn_id, TurnState::Failed)
-                        .await
-                    {
-                        tracing::warn!(%turn_id, %update_error, "failed to mark the delegated turn failed");
-                    }
+                    tracing::warn!(%turn_id, %update_error, "failed to mark the delegated turn failed with its reason");
                 }
                 result
             }
             Err(error) => {
-                if let Err(record_error) = self
-                    .storage
-                    .record_turn_failure_message(turn_id, &error.to_string())
-                    .await
-                {
-                    tracing::warn!(%turn_id, %record_error, "failed to record the delegated turn's failure");
-                }
-                if let Err(update_error) = self
-                    .storage
-                    .update_turn_state(turn_id, TurnState::Failed)
-                    .await
+                if let Err(update_error) = self.storage.fail_turn(turn_id, &error.to_string()).await
                 {
                     return Err(AgentError::InvalidConfig(format!(
                         "delegated child failed before it ran ({error}) and turn {turn_id} could not be marked failed ({update_error})"

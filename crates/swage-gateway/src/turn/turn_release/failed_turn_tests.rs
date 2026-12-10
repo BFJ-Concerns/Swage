@@ -1173,3 +1173,78 @@ async fn a_turn_whose_record_is_lost_is_failed_with_why() {
 
     assert_failed_with_its_reason(&storage, session_id).await;
 }
+
+/// No reader of the store found a turn of the session failed without why:
+/// a failure whose reason could not be kept leaves the turn unfailed.
+async fn assert_never_failed_without_why(storage: &MockStorage, session_id: Uuid) {
+    for write in storage.terminal_writes() {
+        assert!(
+            write.state != TurnState::Failed || write.failure_message.is_some(),
+            "a turn was failed before its reason was recorded"
+        );
+    }
+    let thread = storage.list_by_session(session_id).await.unwrap().remove(0);
+    for turn in storage.list_turns_by_thread(thread.id).await.unwrap() {
+        assert!(
+            turn.state != TurnState::Failed || turn.failure_message.is_some(),
+            "a turn reads failed without why"
+        );
+    }
+}
+
+/// A provider failure whose reason the store refuses to keep does not
+/// leave the turn reading failed without why.
+#[tokio::test]
+async fn a_provider_failure_whose_reason_cannot_be_kept_is_not_read_as_failed() {
+    let storage = Arc::new(MockStorage::new());
+    storage.fail_failure_message_writes();
+    let (state, session_id) = make_state_with_storage(
+        vec![StreamChunk::Error {
+            message: "provider refused".to_string(),
+        }],
+        Arc::clone(&storage),
+    )
+    .await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let _ = process_turn(
+        &state,
+        session_id,
+        None,
+        "Hi".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await;
+
+    assert_never_failed_without_why(&storage, session_id).await;
+}
+
+/// A turn refused at admission whose reason the store refuses to keep does
+/// not leave the turn reading failed without why.
+#[tokio::test]
+async fn an_admission_refusal_whose_reason_cannot_be_kept_is_not_read_as_failed() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(MockStorage::new());
+    storage.fail_failure_message_writes();
+    let (state, session_id) = make_state_with_storage_and_root(
+        vec![],
+        Arc::clone(&storage),
+        Some(root.path().to_path_buf()),
+    )
+    .await;
+    let agent_dir = ScopeLocation::General.agent_dir(root.path(), "gateway");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(agent_dir.join("config.toml"), "not valid toml =").unwrap();
+
+    let _ = process_person_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::text("Hello"),
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+    )
+    .await;
+
+    assert_never_failed_without_why(&storage, session_id).await;
+}
