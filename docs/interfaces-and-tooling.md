@@ -2578,12 +2578,22 @@ before its agent ran, an output schema that does not compile included.
 A memory curation pass's turn is told once the
 whole pass has settled, so a step before or after the curator that fails
 the pass is reflected in the state the hook sees. Stopping a turn does not
-stop its `turn_end` hooks. A turn whose session, topic, configuration or
-turn graph cannot be read when it ends tells no hook.
+stop its `turn_end` hooks. The hooks at `turn_end` are not told in three cases:
+
+- A turn whose hooks were not yet resolved when it ended, and whose
+  session, topic, configuration or turn graph cannot be read then.
+- A turn in flight when the gateway shuts down is recorded interrupted.
+  An end hook that reaches its plugin after the gateway has closed plugin
+  calls is not run, and is recorded as failed with "the gateway is
+  shutting down".
+- A delegated child whose history could not be written before its context
+  was assembled is recorded failed and tells no hook.
 
 - Hooks must use an installed, serving plugin that provides the hook at
   that point. Attach each plugin at most once per point and use its
   declared mode or a narrower one (`observe`, then `rewrite`, then `veto`).
+  A hook at `turn_start` or `turn_end` attaches in `observe` mode alone,
+  whatever its plugin declares.
 - A hook can instead name a shared function with `function` (lower-case
   letters, digits and `_`, starting with a letter, unique at its point).
   The candidates for that one position in the chain are the packages

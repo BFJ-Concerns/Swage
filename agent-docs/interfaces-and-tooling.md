@@ -41,8 +41,10 @@ for the install only, `access_gate` (a topic request carrying it is
 refused). In `SaveSecuritySettingsRequest` an absent field keeps the stored
 override, `null` clears it so the scope beneath decides, and a supplied
 `require_approval` list replaces the stored one. A response
-(`SecuritySettingsResponse`) carries `available_tools` (the names an
-approval list accepts), `scope`, `effective` (`EffectiveSecurityChecks`:
+(`SecuritySettingsResponse`) carries `available_tools` (the registered and
+serving plugin tool names the approval picker offers; a save checks only
+that no entry is blank, and an entry may also name a bundle, which applies
+to its member tools), `scope`, `effective` (`EffectiveSecurityChecks`:
 the five settings in force plus the read-only `questions_skipped`, true when
 `dangerously_skip_permissions` is set for the scope or the gateway), the
 scope's own `overrides`, and `relaxed`: each check below the shipped default
@@ -277,7 +279,10 @@ message and submit the new text with `POST /api/turns`, `thread_id` set to
 the branch's thread. A person-authored
 `MessageView` whose recorded `content` was rewritten on admission carries
 the text as sent in `submitted_content`; resubmit that, not `content`, so an
-inbound hook rewrites it once.
+inbound hook rewrites it once. Send the request's `MessageView.attachments`
+as the submission's `attachments` too: a `SubmitTurnRequest` without
+`attachments` is text alone, and nothing is recovered from the request
+being repeated. The web client's repeat sends them.
 
 ### Branch listing
 
@@ -1428,8 +1433,11 @@ message ID. A request that turn refuses ends it `failed`, with
 `failure_message` saying why:
 
 - Refused at admission, or by an inbound hook that refuses: the message is
-  kept on the failed turn, and `request_recorded` carries it; read it in
-  `GET /api/conversations/<id>` (`ConversationDetail.messages`).
+  kept on the failed turn, and `request_recorded` carries it; read it from
+  the thread `queue_drained.thread_id` names: `GET /api/threads/{id}`
+  (`ConversationThreadDetail`). `GET /api/conversations/<id>`
+  (`ConversationDetail.messages`) reads the root thread alone, so it holds
+  a request refused on a branch only when that branch is the root.
 - Vetoed by a plugin's `message_inbound` hook: the message is deleted
   (`messages_removed` names its `id`), and a platform-origin message saying
   the request was refused and not kept stands for it on the failed turn.
@@ -1707,7 +1715,9 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   `tool_call`, `turn_start` and `turn_end`. Use an installed, serving
   plugin's declared hook at that point, at most once per plugin and point.
   Modes are `observe`, `rewrite` and `veto` in ascending order. The requested
-  mode must be at or below the declared mode. `function` (`[a-z][a-z0-9_]*`,
+  mode must be at or below the declared mode. At `turn_start` and
+  `turn_end` only `observe` is accepted, whatever the manifest declares
+  (`turn_graph.rs` refuses the graph otherwise). `function` (`[a-z][a-z0-9_]*`,
   unique at the point) makes the position a shared function: candidates
   are the serving packages whose `variant_of` lists
   `hooks.<point>.<function>` and whose declared mode the attachment's
@@ -1775,7 +1785,13 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   where they were not yet resolved), and `execute_delegation` calls it
   once it has settled the child, as it does after the agent runs. A child
   dropped with its parent is told by `RegisteredChild`'s cleanup when that
-  cleanup records it cancelled.
+  cleanup records it cancelled. Not told: a child whose
+  `append_message` of its delegated history fails before `assemble`
+  (`execute_delegation` returns with `observe_end` still `None` after
+  `fail_turn`); and, at shutdown (`shutdown_active_turns`: turns
+  interrupted, then `plugin_invocations.stop()`), an end hook admitted
+  after the stop is refused by `begin_with_stop` with "the gateway is
+  shutting down" and recorded `plugin_hook_failed`, its handler not run.
 - A branch is `{id, from, steps}`. `from` is the live succession step's ID.
   A branch has exactly one step, also in `succession`. Branch IDs must be
   unique, and step IDs must be unique across live and branch steps.

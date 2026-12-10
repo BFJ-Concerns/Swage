@@ -427,7 +427,8 @@ plugin and nested Python dispatchers:
 - Workspace asks per call for every `Act` and `Run` tool — anything that
   can change state outside the conversation — when the configuration enables
   the sandbox and the call runs outside it (the sandbox could not start).
-  With the sandbox switched off in configuration (`sandbox_enabled = false`)
+  With the sandbox switched off in configuration (`enabled = false` under
+  `[sandbox]`; `sandbox_enabled` in a Security settings request)
   no such question is added: commands run unconfined under the grants'
   ordinary review (`SessionPolicy::check_call`). Unattended turns and turns
   that skip questions are not reviewed.
