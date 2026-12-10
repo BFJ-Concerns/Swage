@@ -16,7 +16,7 @@ use crate::bubblewrap::command::build_bwrap_command;
 use crate::config::SandboxConfig;
 use crate::egress::{EgressProxy, EgressSetup};
 use crate::ipc::in_flight::InFlightToolCall;
-use crate::ipc::message::{ErrorCategory, IpcMessage};
+use crate::ipc::message::IpcMessage;
 use crate::ipc::transport::IpcTransport;
 use crate::process::{ChildProcessManager, cleanup_failed_startup_process};
 use crate::resolve_agent_binary;
@@ -310,9 +310,7 @@ impl Sandbox for BubblewrapSandbox {
     /// Dispatch a tool call to the sandboxed agent.
     ///
     /// Sends a `ToolCallRequest` and runs a dispatch loop until a
-    /// `ToolCallResult` arrives. Interleaved `LlmRequest` messages are
-    /// handled transparently: the host proxies each request to the provider
-    /// and returns the `LlmResponse` before resuming the wait.
+    /// `ToolCallResult` arrives.
     async fn execute_tool(
         &self,
         tool_name: &str,
@@ -368,16 +366,6 @@ impl Sandbox for BubblewrapSandbox {
                         duration_ms,
                         error,
                     });
-                }
-
-                IpcMessage::LlmRequest(request) => {
-                    call.transport()
-                        .send(&IpcMessage::ErrorMessage {
-                            request_id: Some(request.request_id),
-                            category: ErrorCategory::Provider,
-                            description: "The tool sandbox does not serve model requests".into(),
-                        })
-                        .await?;
                 }
 
                 IpcMessage::ErrorMessage { description, .. } => {
@@ -468,7 +456,6 @@ mod tests {
             .working_directory(std::env::temp_dir())
             .tool_call_timeout(Duration::from_secs(5))
             .shutdown_grace_period(Duration::from_secs(2))
-            .llm_request_timeout(Duration::from_secs(5))
             .build()
             .unwrap()
     }
@@ -478,7 +465,6 @@ mod tests {
             .working_directory(std::env::temp_dir())
             .tool_call_timeout(Duration::from_millis(50))
             .shutdown_grace_period(Duration::from_millis(250))
-            .llm_request_timeout(Duration::from_secs(5))
             .build()
             .unwrap()
     }
@@ -761,66 +747,6 @@ sys.exit(1)
     }
 
     #[tokio::test]
-    async fn execute_tool_rejects_model_requests_and_keeps_the_tool_call() {
-        let (sandbox, mut agent) = sandbox_with_mock_agent();
-
-        let sandbox_handle = tokio::spawn(async move {
-            sandbox
-                .execute_tool("think", json!({"query": "answer"}))
-                .await
-        });
-
-        // Agent: receive ToolCallRequest.
-        let msg = agent.receive().await.unwrap();
-        let req_id = match &msg {
-            IpcMessage::ToolCallRequest { request_id, .. } => request_id.clone(),
-            other => panic!("expected ToolCallRequest, got {other:?}"),
-        };
-
-        // The tool process attempts a model request.
-        agent
-            .send(&IpcMessage::LlmRequest(
-                swage_protocol::sandbox::LlmRequest {
-                    request_id: "llm-1".into(),
-                    messages: vec![],
-                    model: None,
-                    effort: None,
-                    max_tokens: Some(100),
-                    temperature: None,
-                    stop_sequences: None,
-                    metadata: None,
-                    tool_definitions: vec![],
-                },
-            ))
-            .await
-            .unwrap();
-
-        let response = agent.receive().await.unwrap();
-        assert!(matches!(
-            response,
-            IpcMessage::ErrorMessage {
-                request_id: Some(id),
-                category: crate::ipc::message::ErrorCategory::Provider,
-                ..
-            } if id == "llm-1"
-        ));
-
-        // Agent: now send the final ToolCallResult.
-        agent
-            .send(&IpcMessage::ToolCallResult {
-                request_id: req_id,
-                output: json!({"answer": "42"}),
-                duration_ms: 50,
-                error: None,
-            })
-            .await
-            .unwrap();
-
-        let result = sandbox_handle.await.unwrap().unwrap();
-        assert_eq!(result.output, json!({"answer": "42"}));
-    }
-
-    #[tokio::test]
     async fn execute_tool_returns_error_on_error_message() {
         let (sandbox, mut agent) = sandbox_with_mock_agent();
 
@@ -985,7 +911,6 @@ sys.exit(1)
             .working_directory(std::env::temp_dir())
             .shutdown_grace_period(Duration::from_millis(50))
             .tool_call_timeout(Duration::from_secs(5))
-            .llm_request_timeout(Duration::from_secs(5))
             .build()
             .unwrap();
 

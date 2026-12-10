@@ -16,7 +16,9 @@ use crate::{
     },
     server::build_router,
     state::AppState,
-    test_support::{CapturingMultiRoundProvider, MockProvider, MockStorage},
+    test_support::{
+        CapturingMultiRoundProvider, HANG_BOUND, MockProvider, MockStorage, observe_until,
+    },
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -30,7 +32,7 @@ async fn async_turn_focus_reaches_compaction_prompt_and_snapshot() {
         CompletionRequest, CompletionResponse, FinishReason, ProviderError, Role, StreamChunk,
         ToolCompletionRequest, ToolCompletionResponse,
     };
-    use swage_storage::model::AppendMessage;
+    use swage_storage::fixtures::append_message;
     use swage_storage::store::{MessageStore, ThreadStore};
 
     struct CompactionCapturingProvider {
@@ -105,26 +107,17 @@ async fn async_turn_focus_reaches_compaction_prompt_and_snapshot() {
         .expect("default thread exists");
 
     for index in 0..101 {
+        let role = if index % 2 == 0 {
+            Role::User
+        } else {
+            Role::Assistant
+        };
         storage
-            .append_message(AppendMessage {
-                client_id: None,
-                thread_id: thread.id,
-                attachments: Vec::new(),
-                turn_id: None,
-                role: if index % 2 == 0 {
-                    Role::User
-                } else {
-                    Role::Assistant
-                },
-                origin: if index % 2 == 0 {
-                    swage_storage::MessageOrigin::User
-                } else {
-                    swage_storage::MessageOrigin::Assistant
-                },
-                delivered: false,
-                content: format!("history message {index}"),
-                agent_id: "gateway".to_string(),
-            })
+            .append_message(append_message(
+                thread.id,
+                role,
+                format!("history message {index}"),
+            ))
             .await
             .expect("seed history message");
     }
@@ -140,8 +133,7 @@ async fn async_turn_focus_reaches_compaction_prompt_and_snapshot() {
         )
         .await
         .expect("submit focused async turn")
-        .turn_id
-        .expect("the turn opened");
+        .turn_id;
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
@@ -172,14 +164,31 @@ async fn async_turn_focus_reaches_compaction_prompt_and_snapshot() {
         );
     }
 
-    let context = reqwest::get(format!("{base_url}/api/turns/{turn_id}/context"))
-        .await
-        .expect("fetch focused turn context")
-        .error_for_status()
-        .expect("focused context response succeeds")
-        .json::<swage_protocol::client::context::TurnContextResponse>()
-        .await
-        .expect("focused context matches protocol");
+    let context_url = format!("{base_url}/api/turns/{turn_id}/context");
+    let http = reqwest::Client::builder()
+        .timeout(HANG_BOUND)
+        .build()
+        .expect("context HTTP client");
+    let context = observe_until(async || {
+        let response = http
+            .get(&context_url)
+            .send()
+            .await
+            .expect("fetch focused turn context");
+        if response.status() == StatusCode::NOT_FOUND {
+            return None;
+        }
+        let context = response
+            .error_for_status()
+            .expect("focused context response succeeds")
+            .json::<swage_protocol::client::context::TurnContextResponse>()
+            .await
+            .expect("focused context matches protocol");
+        (!context.report.compaction_applied.is_empty()).then_some(context)
+    })
+    .await
+    .expect("focused compaction reaches the context snapshot");
+    assert_eq!(context.turn_id, turn_id);
     assert_eq!(context.report.compaction_applied.len(), 1);
     assert_eq!(
         context.report.compaction_applied[0].focus.as_deref(),
@@ -189,12 +198,35 @@ async fn async_turn_focus_reaches_compaction_prompt_and_snapshot() {
     server.abort();
 }
 
-#[tokio::test]
-async fn post_turns_queues_a_message_behind_a_pending_turn() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_api_turn_can_be_polled_before_and_after_a_sibling_finishes() {
     use swage_storage::model::{NewTurn, TurnState};
     use swage_storage::store::{SessionStore, ThreadStore, TurnQueueStore, TurnStore};
 
-    let (router, storage) = make_router();
+    use swage_core::StreamChunk;
+    use swage_protocol::client::turn::{SubmitTurnResponse, TurnPollResponse};
+    use swage_storage::NewThread;
+
+    let root = tempfile::tempdir().unwrap();
+    let storage =
+        Arc::new(swage_storage::SqliteStorage::open(&root.path().join("turns.sqlite")).unwrap());
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(MockProvider::new(vec![
+            StreamChunk::Delta {
+                content: r#"{"answer":"queued"}"#.into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ])),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    let router = build_router(state.clone());
 
     let create_resp = router
         .clone()
@@ -227,9 +259,18 @@ async fn post_turns_queues_a_message_behind_a_pending_turn() {
         .next()
         .expect("root thread exists");
 
-    storage
+    let sibling = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let first = storage
         .create_turn(NewTurn {
-            thread_id: thread.id,
+            thread_id: sibling.id,
             agent_id: session.agent_id.clone(),
             state: TurnState::Pending,
             user_input: Some("first message".to_string()),
@@ -238,7 +279,17 @@ async fn post_turns_queues_a_message_behind_a_pending_turn() {
         .await
         .expect("seed pending placeholder turn");
 
+    state
+        .occupy_session(conversation_id, tokio_util::sync::CancellationToken::new())
+        .await;
+
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {"answer": {"type": "string"}},
+        "required": ["answer"]
+    });
     let resp = router
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -248,8 +299,9 @@ async fn post_turns_queues_a_message_behind_a_pending_turn() {
                     serde_json::json!({
                         "conversation_id": conversation_id,
                         "message": "second message",
-                        "thread_id": null,
-                        "output_schema": null
+                        "thread_id": thread.id,
+                        "output_schema": schema,
+                        "compaction_focus": "keep the question"
                     })
                     .to_string(),
                 ))
@@ -258,23 +310,66 @@ async fn post_turns_queues_a_message_behind_a_pending_turn() {
         .await
         .unwrap();
 
-    // Never refused: accepted, held for the next turn, and named as such.
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
-    let body = body_json(resp).await;
-    assert_eq!(body["status"], "queued");
-    assert_eq!(body["queued"]["content"], "second message");
-    assert_eq!(body["queued"]["origin"], "user");
+    let body: SubmitTurnResponse = serde_json::from_value(body_json(resp).await).unwrap();
+    assert_eq!(body.status, "queued");
+    let turn_id = body.turn_id;
+    assert_ne!(turn_id, first.id);
     let queued = storage
         .list_queued_turn_inputs(conversation_id)
         .await
-        .expect("list queue");
+        .unwrap();
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].content, "second message");
-    assert!(!queued[0].attended, "REST attendance must survive queuing");
-    assert!(
-        queued[0].unattended_only,
-        "REST inputs cannot join an attended turn"
+    assert!(!queued[0].attended);
+    assert!(queued[0].own_turn);
+    let options = queued[0].turn_options.as_ref().unwrap();
+    assert_eq!(options.output_schema.as_ref(), Some(&schema));
+    assert_eq!(
+        options.compaction_focus.as_deref(),
+        Some("keep the question")
     );
+
+    async fn poll(router: &Router, id: Uuid) -> TurnPollResponse {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/turns/{id}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_value(body_json(response).await).unwrap()
+    }
+
+    let waiting = poll(&router, turn_id).await;
+    assert_eq!(waiting.turn_id, turn_id);
+    assert_eq!(waiting.state, "queued");
+    storage
+        .update_turn_state(first.id, TurnState::Completed)
+        .await
+        .unwrap();
+    state.vacate_session(conversation_id).await;
+    assert_eq!(
+        crate::turn_queue::drain_queue(&state, conversation_id)
+            .await
+            .unwrap(),
+        Some(turn_id)
+    );
+
+    let completed = poll(&router, turn_id).await;
+    assert_eq!(completed.turn_id, turn_id);
+    assert_eq!(completed.state, "completed");
+    assert_eq!(
+        completed.structured_output,
+        Some(serde_json::json!({"answer":"queued"}))
+    );
+    let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
+    assert_eq!(turn.thread_id, thread.id);
+    assert!(!turn.attribution.attended);
 }
 
 #[tokio::test]

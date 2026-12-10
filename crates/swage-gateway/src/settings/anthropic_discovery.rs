@@ -24,24 +24,15 @@ struct Model {
 pub(super) async fn discover_models(
     provider: &swage_config::ProviderEndpointConfig,
     api_key: Option<&str>,
+    call: super::listing_call::ListingCall,
 ) -> Result<Vec<DiscoveredModel>, ApiError> {
     let url = super::listing_url(provider)?;
-    let endpoint = super::endpoint_origin(&url);
-    let discovery_error = |error: reqwest::Error| {
-        ApiError::validation(format!(
-            "model discovery at {endpoint} failed: {}",
-            error.without_url()
-        ))
-    };
 
     // A redirect can carry the custom credential header to another origin.
-    let client = swage_provider::http::build_client_for(url.as_str(), || {
+    let client = call.client(&url, || {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
-    })
-    .map_err(|reason| {
-        ApiError::validation(format!("model discovery at {endpoint} failed: {reason}"))
     })?;
     let mut models = Vec::new();
     let mut cursor = None;
@@ -51,19 +42,19 @@ pub(super) async fn discover_models(
             .get(url.clone())
             .header("anthropic-version", "2023-06-01");
         if let Some(key) = api_key {
-            request = request.header("x-api-key", key);
+            request = request.header("x-api-key", super::listing_call::credential_header(key)?);
         }
         if let Some(after_id) = cursor {
             request = request.query(&[("after_id", after_id)]);
         }
-        let response = request.send().await.map_err(discovery_error)?;
+        let response = call.send(request).await?;
         if !response.status().is_success() {
-            return Err(ApiError::validation(format!(
-                "model discovery at {endpoint} returned HTTP {}",
-                response.status()
-            )));
+            return Err(call.failed_status(response).await);
         }
-        let page: Page = response.json().await.map_err(discovery_error)?;
+        let page: Page = response
+            .json()
+            .await
+            .map_err(|error| call.unreadable(error))?;
         models.extend(page.data.into_iter().map(|model| DiscoveredModel {
             id: model.id,
             listed: ListedCapabilities {

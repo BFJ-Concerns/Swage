@@ -731,39 +731,13 @@ mod tests {
 
     use super::{CallHookDecision, ToolCallHook, ToolDispatcher};
     use crate::context::{MockToolContext, ToolContext};
+    use crate::fixtures::EchoTool;
     use crate::permission::{PermissionConfig, RequireApprovalEntry};
     use crate::rate_limit::{RateLimitConfig, RateLimiter};
     use crate::registry::ToolRegistry;
     use crate::tool::Tool;
 
     // -- Test doubles ---------------------------------------------------------
-
-    struct EchoTool;
-
-    #[async_trait]
-    impl Tool for EchoTool {
-        fn name(&self) -> &str {
-            "echo"
-        }
-
-        fn description(&self) -> &str {
-            "Echoes input."
-        }
-
-        fn parameters(&self) -> Value {
-            json!({
-                "type": "object",
-                "properties": {
-                    "text": { "type": "string" }
-                },
-                "required": ["text"]
-            })
-        }
-
-        async fn execute(&self, params: Value, _ctx: &dyn ToolContext) -> Result<Value, ToolError> {
-            Ok(params)
-        }
-    }
 
     struct HiddenTool;
 
@@ -796,7 +770,7 @@ mod tests {
     fn make_dispatcher(tool_name: &str, allow: bool, debug_mode: bool) -> ToolDispatcher {
         let mut registry = ToolRegistry::new();
         registry
-            .register(Arc::new(EchoTool))
+            .register(Arc::new(EchoTool::requiring_text()))
             .expect("registration should succeed");
 
         let permissions = PermissionConfig {
@@ -850,7 +824,7 @@ mod tests {
     fn tool_definitions_exclude_ungranted_require_approval_tools() {
         let mut registry = ToolRegistry::new();
         registry
-            .register(Arc::new(EchoTool))
+            .register(Arc::new(EchoTool::requiring_text()))
             .expect("registration should succeed");
 
         let permissions = PermissionConfig {
@@ -885,7 +859,7 @@ mod tests {
     fn tool_definitions_advertise_wildcard_grant_with_direct_approval() {
         let mut registry = ToolRegistry::new();
         registry
-            .register(Arc::new(EchoTool))
+            .register(Arc::new(EchoTool::requiring_text()))
             .expect("registration should succeed");
 
         let permissions = PermissionConfig {
@@ -918,7 +892,7 @@ mod tests {
     fn tool_definitions_advertise_wildcard_grant_with_bundle_approval() {
         let mut registry = ToolRegistry::new();
         registry
-            .register(Arc::new(EchoTool))
+            .register(Arc::new(EchoTool::requiring_text()))
             .expect("registration should succeed");
 
         let permissions = PermissionConfig {
@@ -951,7 +925,7 @@ mod tests {
     fn tool_definitions_do_not_expose_explicitly_denied_tools() {
         let mut registry = ToolRegistry::new();
         registry
-            .register(Arc::new(EchoTool))
+            .register(Arc::new(EchoTool::requiring_text()))
             .expect("echo registration should succeed");
         registry
             .register(Arc::new(HiddenTool))
@@ -1077,8 +1051,10 @@ mod tests {
             }
         }
 
-        let dispatcher =
-            ToolDispatcher::allow_all([Arc::new(NotingTool) as Arc<dyn Tool>, Arc::new(EchoTool)]);
+        let dispatcher = ToolDispatcher::allow_all([
+            Arc::new(NotingTool) as Arc<dyn Tool>,
+            Arc::new(EchoTool::requiring_text()),
+        ]);
         assert_eq!(
             dispatcher
                 .approval_prompt("noting", None, &json!({"thing": "the garden"}), &ctx())
@@ -1104,7 +1080,7 @@ mod tests {
     async fn dispatch_ungranted_require_approval_tool_returns_not_allowed() {
         let mut registry = ToolRegistry::new();
         registry
-            .register(Arc::new(EchoTool))
+            .register(Arc::new(EchoTool::requiring_text()))
             .expect("registration should succeed");
 
         let permissions = PermissionConfig {
@@ -1157,7 +1133,7 @@ mod tests {
 
         let mut registry = ToolRegistry::new();
         registry
-            .register(Arc::new(EchoTool))
+            .register(Arc::new(EchoTool::requiring_text()))
             .expect("registration should succeed");
 
         let permissions = PermissionConfig {
@@ -1367,7 +1343,9 @@ mod tests {
     #[tokio::test]
     async fn dispatch_rate_limit_refuses_before_execution() {
         let mut registry = ToolRegistry::new();
-        registry.register(Arc::new(EchoTool)).unwrap();
+        registry
+            .register(Arc::new(EchoTool::requiring_text()))
+            .unwrap();
 
         let permissions = PermissionConfig {
             allow: vec!["echo".into()],
@@ -1418,7 +1396,9 @@ mod tests {
         // Tool is in require_approval — dispatch() returns RequiresApproval,
         // but dispatch_approved() should execute it successfully.
         let mut registry = ToolRegistry::new();
-        registry.register(Arc::new(EchoTool)).expect("register");
+        registry
+            .register(Arc::new(EchoTool::requiring_text()))
+            .expect("register");
 
         let permissions = PermissionConfig {
             allow: vec!["echo".into()],
@@ -1459,7 +1439,9 @@ mod tests {
     async fn dispatch_approved_still_validates_schema() {
         // Even though permission is bypassed, schema validation still runs.
         let mut registry = ToolRegistry::new();
-        registry.register(Arc::new(EchoTool)).expect("register");
+        registry
+            .register(Arc::new(EchoTool::requiring_text()))
+            .expect("register");
 
         let permissions = PermissionConfig {
             allow: vec![],

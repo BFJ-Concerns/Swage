@@ -20,9 +20,7 @@ use uuid::Uuid;
 
 use crate::{state::AppState, websocket::ServerEvent};
 
-use super::budget::{
-    FailedCallSpend, journal_entry_uses_fallback_budget, recorded_failed_call_spend,
-};
+use super::budget::{RecordedCallSpend, recorded_failed_call_spend};
 
 impl AppState {
     pub(super) async fn create_workflow_journal_intent(
@@ -83,7 +81,7 @@ impl AppState {
         error: &str,
         request: Option<Value>,
         liveness: Option<swage_workflow::WorkerLiveness>,
-        spend: FailedCallSpend,
+        spend: RecordedCallSpend,
     ) -> Result<(), StorageError> {
         let mut metadata = serde_json::json!({ "failed_call_spend": spend });
         if let Some(liveness) = liveness {
@@ -97,7 +95,7 @@ impl AppState {
         Ok(())
     }
 
-    fn broadcast_terminal_workflow_entry(&self, entry: &WorkflowJournalRecord) {
+    pub(super) fn broadcast_terminal_workflow_entry(&self, entry: &WorkflowJournalRecord) {
         if let Ok(wire) = journal_wire(entry.clone(), None) {
             let _ = self.broadcast.send(ServerEvent::WorkflowEntryCompleted {
                 event: swage_protocol::client::workflow::WorkflowEntryEvent {
@@ -131,13 +129,12 @@ pub(super) async fn settle_agent_call_refusal(
     state: &AppState,
     entry: &WorkflowJournalRecord,
     error: &str,
-    budget: &swage_protocol::client::workflow::WorkflowBudget,
-) -> Result<FailedCallSpend, String> {
+) -> Result<RecordedCallSpend, String> {
     let turns = agent_call_attempt_turns(entry)?;
     interrupt_outstanding_rounds(state.storage.as_ref(), turns.into_iter().flatten())
         .await
         .map_err(|problem| problem.to_string())?;
-    let spend = failed_worker_spend(state.storage.as_ref(), entry, budget).await;
+    let spend = failed_worker_spend(state.storage.as_ref(), entry).await;
     state
         .fail_workflow_worker(
             entry.id,
@@ -156,12 +153,8 @@ pub(super) async fn settle_agent_call_refusal(
 pub(super) async fn failed_worker_spend(
     storage: &dyn Storage,
     entry: &WorkflowJournalRecord,
-    budget: &swage_protocol::client::workflow::WorkflowBudget,
-) -> FailedCallSpend {
-    if !journal_entry_uses_fallback_budget(entry, budget) {
-        return FailedCallSpend::default();
-    }
-    let mut spend = FailedCallSpend::default();
+) -> RecordedCallSpend {
+    let mut spend = RecordedCallSpend::default();
     let turns = match agent_call_attempt_turns(entry) {
         Ok(turns) => turns
             .into_iter()
@@ -169,15 +162,13 @@ pub(super) async fn failed_worker_spend(
             .collect::<std::collections::BTreeSet<_>>(),
         Err(error) => {
             tracing::warn!(journal_entry_id = %entry.id, %error, "could not read worker attempts for token accounting");
-            return FailedCallSpend::from_usage(None);
+            return RecordedCallSpend::from_usage(None);
         }
     };
     for turn_id in turns {
         match worker_turn_spend(storage, turn_id).await {
             Ok(usage) => {
-                spend.tokens = spend.tokens.saturating_add(usage.tokens);
-                spend.incomplete |= usage.incomplete;
-                spend.reported_usage |= usage.reported_usage;
+                spend = spend.with_attempt(usage);
             }
             Err(error) => {
                 tracing::warn!(%turn_id, %error, "could not read worker turn spend");
@@ -188,10 +179,10 @@ pub(super) async fn failed_worker_spend(
     spend
 }
 
-async fn worker_turn_spend(
+pub(super) async fn worker_turn_spend(
     storage: &dyn Storage,
     turn_id: Uuid,
-) -> Result<FailedCallSpend, StorageError> {
+) -> Result<RecordedCallSpend, StorageError> {
     use swage_protocol::client::context::{ProviderAttemptOutcome, ProviderAttemptRecord};
 
     let rounds = storage.list_provider_rounds_by_turn(turn_id).await?;
@@ -204,13 +195,13 @@ async fn worker_turn_spend(
             let attempts: Vec<ProviderAttemptRecord> = serde_json::from_value(attempts.take())
                 .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
             if !attempts.is_empty() {
-                let mut spend = FailedCallSpend {
+                let mut spend = RecordedCallSpend {
                     incomplete: rounds.iter().any(|round| {
                         !attempts
                             .iter()
                             .any(|attempt| Some(attempt.round) == usize::try_from(round.round).ok())
                     }),
-                    ..FailedCallSpend::default()
+                    ..RecordedCallSpend::default()
                 };
                 for attempt in attempts {
                     if attempt.outcome == ProviderAttemptOutcome::NotSent {
@@ -222,6 +213,8 @@ async fn worker_turn_spend(
                                 u64::from(usage.input_tokens) + u64::from(usage.output_tokens);
                             spend.tokens = spend.tokens.saturating_add(tokens);
                             spend.reported_usage = true;
+                            spend.incomplete |=
+                                attempt.outcome != ProviderAttemptOutcome::Succeeded;
                         }
                         None => spend.incomplete = true,
                     }
@@ -234,14 +227,19 @@ async fn worker_turn_spend(
     if let Some(turn) = turn
         && let (Some(input), Some(output)) = (turn.input_tokens, turn.output_tokens)
     {
-        return Ok(FailedCallSpend::from_usage(Some(
-            (input.max(0) as u64).saturating_add(output.max(0) as u64),
-        )));
+        return Ok(RecordedCallSpend {
+            incomplete: rounds
+                .iter()
+                .any(|round| round.outcome["outcome"] != "responded"),
+            ..RecordedCallSpend::from_usage(Some(
+                (input.max(0) as u64).saturating_add(output.max(0) as u64),
+            ))
+        });
     }
     Ok(if rounds.is_empty() {
-        FailedCallSpend::default()
+        RecordedCallSpend::default()
     } else {
-        FailedCallSpend::from_usage(None)
+        RecordedCallSpend::from_usage(None)
     })
 }
 
@@ -535,37 +533,37 @@ pub(super) fn journal_wire(
                 thread_id,
                 turn_id,
                 served_model,
-                usage,
                 ..
-            } => Some((session_id, thread_id, turn_id, served_model, usage)),
+            } => Some((session_id, thread_id, turn_id, served_model)),
             _ => None,
         });
-        let usage = match stored_result.and_then(|result| result.get("usage")) {
-            Some(usage) => serde_json::from_value(usage.clone()).map_err(|error| {
-                format!(
-                    "workflow journal entry {} carries a usage record outside WorkflowCallUsage: {error}",
-                    entry.id
-                )
-            })?,
-            None => {
-                let spend = recorded_failed_call_spend(&entry);
-                if status == WorkflowJournalEntryStatus::Failed
-                    && (spend.reported_usage || spend.tokens > 0)
-                {
-                    WorkflowCallUsage::RecordedSpend {
-                        tokens: spend.tokens,
-                        incomplete: spend.incomplete,
-                    }
-                } else {
-                    agent_result.map_or(
-                        WorkflowCallUsage::Unavailable {
-                            reason: WorkflowUsageUnavailableReason::CallDidNotSettle,
-                        },
-                        |(_, _, _, _, usage)| (*usage).clone(),
+        let usage = match status {
+            WorkflowJournalEntryStatus::Completed => stored_result
+                .and_then(|result| result.get("usage"))
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|error| {
+                    format!(
+                        "workflow journal entry {} carries a usage record outside WorkflowCallUsage: {error}",
+                        entry.id
                     )
-                }
+                })?,
+            WorkflowJournalEntryStatus::Failed | WorkflowJournalEntryStatus::CutShort => {
+                recorded_failed_call_spend(&entry).and_then(|spend| {
+                    (spend.reported_usage || !spend.incomplete).then_some(
+                        WorkflowCallUsage::RecordedSpend {
+                            tokens: spend.tokens,
+                            incomplete: spend.incomplete,
+                        },
+                    )
+                })
             }
-        };
+            WorkflowJournalEntryStatus::Started => None,
+        }
+        .unwrap_or(WorkflowCallUsage::Unavailable {
+            reason: WorkflowUsageUnavailableReason::CallDidNotSettle,
+        });
         let mut dispatch = entry
             .dispatch
             .as_ref()
@@ -599,26 +597,26 @@ pub(super) fn journal_wire(
                 .and_then(|result| result.get("session_id"))
                 .and_then(|value| serde_json::from_value(value.clone()).ok())
                 .or(agent_result
-                    .and_then(|(session_id, _, _, _, _)| *session_id)
+                    .and_then(|(session_id, _, _, _)| *session_id)
                     .or(resolved.and_then(|resolution| resolution.session_id))),
             thread_id: stored_result
                 .and_then(|result| result.get("thread_id"))
                 .and_then(|value| serde_json::from_value(value.clone()).ok())
                 .or(agent_result
-                    .and_then(|(_, thread_id, _, _, _)| *thread_id)
+                    .and_then(|(_, thread_id, _, _)| *thread_id)
                     .or(resolved.and_then(|resolution| resolution.thread_id))),
             turn_id: stored_result
                 .and_then(|result| result.get("turn_id"))
                 .and_then(|value| serde_json::from_value(value.clone()).ok())
                 .or(agent_result
-                    .and_then(|(_, _, turn_id, _, _)| *turn_id)
+                    .and_then(|(_, _, turn_id, _)| *turn_id)
                     .or(resolved.and_then(|resolution| resolution.turn_id))),
             liveness,
             served_model: stored_result
                 .and_then(|result| result.get("served_model"))
                 .and_then(Value::as_str)
                 .map(str::to_owned)
-                .or(agent_result.and_then(|(_, _, _, served_model, _)| (*served_model).clone())),
+                .or(agent_result.and_then(|(_, _, _, served_model)| (*served_model).clone())),
             worktree: result.as_ref().and_then(|result| match result {
                 WorkflowJournalResult::AgentCall { worktree, .. } => worktree.clone(),
                 _ => None,

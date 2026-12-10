@@ -15,9 +15,15 @@ a Svelte 5 web UI and an Electron desktop shell.
 > [!WARNING]
 > **Swage is very early alpha.**
 >
-> - **No compatibility promises.** Storage formats, configuration and APIs
->   change without migrations or deprecation periods; an upgrade may mean
->   starting from a fresh data directory.
+> - **Upgrades keep your data between releases, not between builds.**
+>   Releases that share a 0.x number form a line. Upgrading to a later
+>   release of the same line, or into the next line, keeps a data root's
+>   stored data and configuration; from further back, upgrade through a
+>   release of each line in between. A data root made by 0.0.1 is not
+>   carried. A build of main between releases may refuse a data root an
+>   earlier build made, and leaves it as it was. A release's notes name
+>   anything it could not carry and any setting it no longer accepts. APIs
+>   change without deprecation periods.
 > - **Single operator, Linux only.** One person's gateway on their own
 >   machine, by design. Sandboxing relies on Linux (bubblewrap, Landlock).
 > - **Private networks only.** When bound beyond loopback, the default
@@ -267,8 +273,16 @@ order. The data root contains:
   directories for sessions without a workspace.
 - `swage.db` — the SQLite store: conversations, turns, the audit trail, the
   knowledge base and workflow runs. A fresh store is built from the build's
-  one schema definition in a single transaction; a store whose definitions
-  do not match the build is refused on open, never upgraded in place.
+  one schema definition in a single transaction. A store whose schema is
+  that of a release this build carries forward from is opened as it is
+  where that schema is still this build's, and otherwise rebuilt in this
+  build's form with all its rows: the new store is built beside the
+  release's, which is only read, and then replaces its rows in one
+  transaction, so a rebuild that fails or is cut off leaves the release's
+  rows as they were. Any other store is refused before anything under the data root
+  is written, and the refusal says whose schema the store has, as far as
+  this build knows, and what to do. One gateway, or one start, holds a data
+  root at a time.
 
 Configuration cascades Global → Topic → Agent; the more specific level
 extends or shadows the more general one.

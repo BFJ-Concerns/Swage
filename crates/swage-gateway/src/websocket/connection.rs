@@ -610,9 +610,15 @@ mod tests {
                 })
                 .unwrap();
             state.occupy_session(session_id, Default::default()).await;
-            crate::turn_queue::queue_input(&state, session_id, thread.id, TurnInput::text("next"))
-                .await
-                .unwrap();
+            crate::turn_queue::queue_input(
+                &state,
+                session_id,
+                thread.id,
+                TurnInput::text("next"),
+                None,
+            )
+            .await
+            .unwrap();
             state.vacate_session(session_id).await;
             crate::turn_queue::drain_queue(&state, session_id)
                 .await

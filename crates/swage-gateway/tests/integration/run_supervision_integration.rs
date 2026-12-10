@@ -18,7 +18,7 @@ use swage_core::{
     ToolCompletionResponse,
 };
 use swage_gateway::{server::build_router, state::AppState};
-use swage_protocol::hosting::{RunDetailResponse, RunListResponse, RunStatus};
+use swage_protocol::hosting::{RunDetail, RunDetailResponse, RunKind, RunListResponse, RunStatus};
 use swage_provider::LlmProvider;
 use swage_storage::{
     InboundAudit, MessageOrigin, NewMessage, NewSchedule, NewScheduleRun, NewThread, NewTurn,
@@ -114,19 +114,6 @@ async fn seed_session(storage: &Arc<SqliteStorage>) -> (Uuid, Uuid, Uuid) {
     (topic.id, session.id, thread.id)
 }
 
-async fn seed_thread(storage: &Arc<SqliteStorage>, session_id: Uuid) -> Uuid {
-    ThreadStore::create(
-        storage.as_ref(),
-        NewThread {
-            session_id,
-            agent_id: "gateway".into(),
-        },
-    )
-    .await
-    .unwrap()
-    .id
-}
-
 async fn age_turn(storage: &Arc<SqliteStorage>, turn_id: Uuid, age: Duration) {
     let stale_time = (Utc::now() - age).to_rfc3339();
     storage
@@ -164,12 +151,12 @@ async fn operator_runs_report_live_statuses_across_turn_states() {
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let state = test_state(Arc::clone(&storage));
     let router = build_router(state);
-    let (_topic_id, session_id, thread_id) = seed_session(&storage).await;
-    let awaiting_thread_id = seed_thread(&storage, session_id).await;
-    let delegating_thread_id = seed_thread(&storage, session_id).await;
-    let stuck_thread_id = seed_thread(&storage, session_id).await;
-    let failed_thread_id = seed_thread(&storage, session_id).await;
-    let completed_thread_id = seed_thread(&storage, session_id).await;
+    let (_, _, thread_id) = seed_session(&storage).await;
+    let (_, _, awaiting_thread_id) = seed_session(&storage).await;
+    let (_, _, delegating_thread_id) = seed_session(&storage).await;
+    let (_, _, stuck_thread_id) = seed_session(&storage).await;
+    let (_, _, failed_thread_id) = seed_session(&storage).await;
+    let (_, _, completed_thread_id) = seed_session(&storage).await;
 
     let running_turn = storage
         .create_turn(NewTurn {
@@ -406,6 +393,93 @@ async fn operator_runs_survive_restart_with_durable_history() {
     assert_eq!(runs[&completed_run.id].0, "schedule_run");
     assert_eq!(runs[&completed_run.id].1, "completed");
     assert!(runs[&completed_run.id].2["completed_at"].is_string());
+    assert!(runs[&completed_run.id].2["topic_id"].is_null());
+
+    let (status, body) = get_json(
+        &restarted_router,
+        &format!("/api/operator/runs/schedule_run/{}", completed_run.id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["detail"].get("kind").is_none());
+    let detail: RunDetailResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(detail.run.kind, RunKind::ScheduleRun);
+    assert_eq!(detail.run.topic_id, None);
+    let RunDetail::ScheduleRun(detail) = detail.detail else {
+        panic!("expected schedule run detail");
+    };
+    assert_eq!(detail.schedule_id, schedule.id);
+    assert_eq!(
+        detail.session_policy,
+        SessionPolicy::Continuation { session_id }
+    );
+    assert_eq!(detail.trigger, ScheduleRunTrigger::Tick);
+    assert_eq!(detail.output_text.as_deref(), Some("beat ok"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn operator_turn_runs_hide_the_general_scope_and_reject_the_wrong_kind() {
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let router = build_router(test_state(Arc::clone(&storage)));
+    let (_, _, thread_id) = seed_session(&storage).await;
+    let user_turn = storage
+        .create_turn(NewTurn {
+            thread_id,
+            agent_id: "gateway".into(),
+            state: TurnState::Completed,
+            user_input: Some("user".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let delegated_turn = storage
+        .create_turn(NewTurn {
+            thread_id,
+            agent_id: "worker".into(),
+            state: TurnState::Processing,
+            user_input: Some("delegation".into()),
+            parent_turn_id: Some(user_turn.id),
+        })
+        .await
+        .unwrap();
+
+    for (id, kind) in [
+        (user_turn.id, "delegated_turn"),
+        (delegated_turn.id, "user_turn"),
+    ] {
+        let (status, _) = get_json(&router, &format!("/api/operator/runs/{kind}/{id}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    let (status, _) = get_json(
+        &router,
+        &format!("/api/operator/runs/unknown/{}", user_turn.id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (status, list) = get_json(&router, "/api/operator/runs").await;
+    assert_eq!(status, StatusCode::OK);
+    let runs = run_status_by_id(&list);
+    for (id, kind) in [
+        (user_turn.id, "user_turn"),
+        (delegated_turn.id, "delegated_turn"),
+    ] {
+        assert!(runs[&id].2["topic_id"].is_null());
+        let (status, detail) = get_json(&router, &format!("/api/operator/runs/{kind}/{id}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(detail["run"]["topic_id"].is_null());
+        assert_eq!(detail["run"]["kind"], kind);
+        assert!(detail["detail"].get("kind").is_none());
+        let detail: RunDetailResponse = serde_json::from_value(detail).unwrap();
+        let RunDetail::Turn(payload) = detail.detail else {
+            panic!("expected turn run detail");
+        };
+        assert_eq!(
+            payload.parent_turn_id,
+            (id == delegated_turn.id).then_some(user_turn.id)
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -494,15 +568,9 @@ async fn operator_runs_list_executions_and_keep_a_copied_requests_prefix_in_deta
     ] {
         let message = storage
             .create_message(NewMessage {
-                thread_id,
-                attachments: Vec::new(),
                 turn_id: Some(turn.id),
-                role,
                 origin,
-                delivered: false,
-                content: content.into(),
-                position,
-                agent_id: "gateway".into(),
+                ..swage_storage::fixtures::new_message(thread_id, role, content, position)
             })
             .await
             .unwrap();

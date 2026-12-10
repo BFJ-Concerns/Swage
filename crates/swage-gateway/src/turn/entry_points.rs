@@ -53,12 +53,9 @@ pub async fn process_turn(
     .await
 }
 
-/// Run the turn a person's message starts, delivered to the session rather
-/// than to the connection that sent it: a view that reconnects while the turn
-/// runs receives its approvals, calls and ending. The turn is recorded before
-/// it runs, as a drained one is, so its delivery can be settled when the
-/// session is released. How the turn ended, or why it never started, reaches
-/// the views on the session here, before the session is handed on.
+/// Claim and run a person's message as `run_person_turn` does, reporting a
+/// message that cannot start a turn of its own as an error.
+#[cfg(test)]
 pub(crate) async fn process_person_turn(
     state: &AppState,
     session_id: Uuid,
@@ -66,13 +63,27 @@ pub(crate) async fn process_person_turn(
     input: TurnInput,
     subscription: Arc<Mutex<SubscriptionState>>,
 ) -> Result<(), GatewayError> {
-    let (turn, owner) = match claim_person_turn(state, session_id, target_thread_id, &input).await {
-        Ok(claimed) => claimed,
-        Err(error) => {
-            crate::turn_queue::announce_turn_error(state, session_id, None, &error).await;
-            return Err(error);
-        }
-    };
+    let (turn, owner) = claim_person_turn(state, session_id, target_thread_id, &input)
+        .await
+        .map_err(|refusal| refusal.into_error(session_id))?;
+    run_person_turn(state, session_id, turn, owner, input, subscription).await
+}
+
+/// Run the turn a person's message starts, which `claim_person_turn`
+/// recorded and claimed, delivered to the session rather than to the
+/// connection that sent it: a view that reconnects while the turn runs
+/// receives its approvals, calls and ending. The turn is recorded before it
+/// runs, as a drained one is, so its delivery can be settled when the
+/// session is released. How the turn ended reaches the views on the session
+/// here, before the session is handed on.
+pub(crate) async fn run_person_turn(
+    state: &AppState,
+    session_id: Uuid,
+    turn: swage_storage::Turn,
+    owner: super::ownership::OwnedTurn,
+    input: TurnInput,
+    subscription: Arc<Mutex<SubscriptionState>>,
+) -> Result<(), GatewayError> {
     let events = crate::turn_queue::deliver_turn_to_session(state, session_id, turn.id).await;
     // Every view on the session learns of the turn before its output, so one
     // that settled an earlier turn from the record knows this output is new.
@@ -97,21 +108,50 @@ pub(crate) async fn process_person_turn(
     .await
 }
 
+/// Why a person's message could not start a turn of its own.
+#[derive(Debug)]
+pub(crate) enum PersonTurnRefusal {
+    /// A turn holds the session; the message queues behind it.
+    Held { turn_id: Uuid },
+    /// The session is free but messages wait in its queue, or a turn is
+    /// live there without holding it; the message queues behind them.
+    Queued,
+    /// The turn could not be recorded.
+    Failed(GatewayError),
+}
+
+impl PersonTurnRefusal {
+    /// The refusal as the error its caller reports.
+    #[cfg(test)]
+    pub(crate) fn into_error(self, session_id: Uuid) -> GatewayError {
+        match self {
+            Self::Held { .. } | Self::Queued => GatewayError::TurnInProgress { session_id },
+            Self::Failed(error) => error,
+        }
+    }
+}
+
 /// Reserve the session across creation of the pending row. The returned
 /// owner is already addressable by Stop before admission examines the input.
+/// The store records the turn only where nothing waits in the session's
+/// queue, so a message never runs ahead of one accepted before it.
 pub(crate) async fn claim_person_turn(
     state: &AppState,
     session_id: Uuid,
     target_thread_id: Option<Uuid>,
     input: &TurnInput,
-) -> Result<(swage_storage::Turn, super::ownership::OwnedTurn), GatewayError> {
+) -> Result<(swage_storage::Turn, super::ownership::OwnedTurn), PersonTurnRefusal> {
     let claim = state
         .turn_ownership
         .session(session_id)
-        .claim()
+        .claim_or_holder()
         .await
-        .ok_or(GatewayError::TurnInProgress { session_id })?;
-    let turn = create_person_turn(state, claim.session_id(), target_thread_id, input).await?;
+        .map_err(|turn_id| PersonTurnRefusal::Held { turn_id })?;
+    let turn = match create_person_turn(state, claim.session_id(), target_thread_id, input).await {
+        Ok(turn) => turn,
+        Err(GatewayError::TurnInProgress { .. }) => return Err(PersonTurnRefusal::Queued),
+        Err(error) => return Err(PersonTurnRefusal::Failed(error)),
+    };
     let owner = claim.start(turn.id, CancellationToken::new());
     Ok((turn, owner))
 }

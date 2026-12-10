@@ -82,38 +82,6 @@ impl LlmProvider for MockProvider {
 }
 
 // ---------------------------------------------------------------------------
-// Mock tool for integration tests
-// ---------------------------------------------------------------------------
-
-/// Echoes its "text" argument back — predictable output for tool execution tests.
-struct EchoTool;
-
-#[async_trait]
-impl swage_gateway::tool::Tool for EchoTool {
-    fn name(&self) -> &str {
-        "echo"
-    }
-    fn description(&self) -> &str {
-        "Echo the input back"
-    }
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": { "text": { "type": "string" } },
-            "required": ["text"]
-        })
-    }
-    async fn execute(
-        &self,
-        arguments: serde_json::Value,
-        _ctx: &dyn swage_tool::context::ToolContext,
-    ) -> Result<serde_json::Value, swage_core::ToolError> {
-        let text = arguments["text"].as_str().unwrap_or("").to_string();
-        Ok(serde_json::json!({"output": text}))
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Test helpers
 // ---------------------------------------------------------------------------
 
@@ -467,15 +435,12 @@ async fn http_turn_queue_keeps_schema_and_compaction_focus() {
             };
             storage
                 .append_message(AppendMessage {
-                    client_id: None,
-                    thread_id,
-                    attachments: Vec::new(),
-                    turn_id: None,
-                    role,
                     origin,
-                    delivered: false,
-                    content: format!("Earlier message {index}"),
-                    agent_id: "gateway".into(),
+                    ..swage_storage::fixtures::append_message(
+                        thread_id,
+                        role,
+                        format!("Earlier message {index}"),
+                    )
                 })
                 .await
                 .unwrap();
@@ -525,7 +490,14 @@ async fn http_turn_queue_keeps_schema_and_compaction_focus() {
         .await;
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(queued["status"], "queued");
-        assert_eq!(queued["turn_id"], first["turn_id"]);
+        let queued_id = queued["turn_id"].as_str().expect("queued turn ID");
+        assert_ne!(queued["turn_id"], first["turn_id"]);
+        let poll_path = format!("/api/turns/{queued_id}");
+        let poll = || live_http_json(addr, reqwest::Method::GET, &poll_path, None);
+        let (status, waiting) = poll().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(waiting["turn_id"], queued_id);
+        assert_eq!(waiting["state"], "queued");
 
         for (sender, content) in [(first_tx, None), (queued_tx, Some(r#"{"answer":42}"#))] {
             if let Some(content) = content {
@@ -545,10 +517,15 @@ async fn http_turn_queue_keeps_schema_and_compaction_focus() {
         }
         let drained = ws_recv_until(&mut reader, |event| event["type"] == "queue_drained").await;
         assert_eq!(drained["queued_ids"], json!([queued["queued"]["id"]]));
-        assert_ne!(drained["turn_id"], first["turn_id"]);
+        assert_eq!(drained["turn_id"], queued_id);
         let completed = ws_recv_until(&mut reader, |event| event["type"] == "turn_complete").await;
         assert_eq!(completed["turn_id"], drained["turn_id"]);
         assert_eq!(completed["structured_output"], json!({"answer":42}));
+        let (status, result) = poll().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["turn_id"], queued_id);
+        assert_eq!(result["state"], "completed");
+        assert_eq!(result["structured_output"], json!({"answer":42}));
         let summary = summary_requests
             .try_recv()
             .expect("queued turn requested compaction");
@@ -770,9 +747,10 @@ async fn conversation_creation_and_history_keep_typed_fields_when_secrets_collid
             ],
         ],
     );
-    let dispatcher = swage_gateway::tool::ToolDispatcher::allow_all(vec![
-        Arc::new(EchoTool) as Arc<dyn swage_gateway::tool::Tool>
-    ]);
+    let dispatcher = swage_gateway::tool::ToolDispatcher::allow_all(vec![Arc::new(
+        swage_tool::fixtures::EchoTool::requiring_text().returning_text_under("output"),
+    )
+        as Arc<dyn swage_gateway::tool::Tool>]);
     let (_, addr, _) = start_test_server_with_dispatcher(provider, dispatcher).await;
     let base = format!("http://{addr}");
     let client = swage_client::http::GatewayClient::new(&base);
@@ -828,8 +806,7 @@ async fn conversation_creation_and_history_keep_typed_fields_when_secrets_collid
         )
         .await
         .unwrap()
-        .turn_id
-        .unwrap();
+        .turn_id;
     // The reply and the turn's settled state are separate writes, and the
     // history below asserts both: wait for the turn to settle. The bound
     // catches a hang, not a slow host.
@@ -1000,7 +977,7 @@ async fn credential_matching_turn_status_preserves_poll_and_list_responses() {
         .submit_turn(conversation.id, None, "Run the fixture", None)
         .await
         .unwrap();
-    let turn_id = submission.turn_id.unwrap();
+    let turn_id = submission.turn_id;
 
     let poll = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -1217,15 +1194,8 @@ async fn an_interrupted_turn_keeps_its_tool_calls_after_restart() {
         .unwrap();
     storage
         .append_message(AppendMessage {
-            client_id: None,
-            thread_id: thread.id,
             turn_id: Some(turn.id),
-            role: Role::User,
-            origin: swage_storage::MessageOrigin::User,
-            delivered: false,
-            content: "write the file".into(),
-            attachments: Vec::new(),
-            agent_id: "gateway".into(),
+            ..swage_storage::fixtures::append_message(thread.id, Role::User, "write the file")
         })
         .await
         .unwrap();
@@ -1814,9 +1784,10 @@ async fn tool_execution_round_trip_with_persistence() {
     let provider = ChannelProvider::new("channel-model", vec![rx1, rx2]);
 
     // Build a dispatcher with the echo tool so the execution loop can find it.
-    let dispatcher = swage_gateway::tool::ToolDispatcher::allow_all(vec![
-        Arc::new(EchoTool) as Arc<dyn swage_gateway::tool::Tool>
-    ]);
+    let dispatcher = swage_gateway::tool::ToolDispatcher::allow_all(vec![Arc::new(
+        swage_tool::fixtures::EchoTool::requiring_text().returning_text_under("output"),
+    )
+        as Arc<dyn swage_gateway::tool::Tool>]);
     let (router, addr, _) = start_test_server_with_dispatcher(provider, dispatcher).await;
 
     let (_, body) = http(&router, "POST", "/api/conversations").await;

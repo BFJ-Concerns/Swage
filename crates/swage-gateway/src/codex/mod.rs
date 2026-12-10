@@ -161,6 +161,8 @@ pub struct CodexTurnRequest {
     /// text is held while any step is served there.
     pub model_call_steps: Option<Arc<dyn ModelCallSteps>>,
     pub(crate) step_failures: Option<Arc<crate::turn_graph::steps::StepFailurePolicy>>,
+    /// How the turn's failure is worded where it is recorded.
+    pub(crate) failure_wording: crate::turn::TurnFailureWording,
 }
 
 fn codex_effort(control: EffortControl) -> Option<String> {
@@ -235,16 +237,24 @@ pub async fn run_turn(
     let turn_id = request.turn_id;
     let thread_id = request.thread_id;
     let event_tx = request.event_tx.clone();
+    let failure_wording = request.failure_wording.clone();
     let result = run_turn_inner(state.clone(), request).await;
     if let Err(error) = &result
         && !matches!(error, AgentError::Cancelled)
     {
-        if let Err(storage_error) = state
-            .storage
-            .update_turn_state(turn_id, TurnState::Failed)
-            .await
-        {
-            tracing::warn!(%turn_id, error = %storage_error, "failed to mark Codex turn failed");
+        // Why the turn failed is kept before it reads as failed.
+        let failed = AgentEvent::Error {
+            message: error.to_string(),
+            provider_failure: matches!(error, AgentError::ProviderFailed(_)),
+        };
+        // A schema exhaustion recorded its own explanation; the error is the
+        // reason only where nothing stands.
+        let explanation = (!matches!(error, AgentError::OutputSchemaFailed { .. }))
+            .then(|| swage_agent::FailureExplanation::explain(&failure_wording, &failed))
+            .flatten()
+            .unwrap_or_else(|| error.to_string());
+        if let Err(storage_error) = state.storage.fail_turn(turn_id, &explanation).await {
+            tracing::warn!(%turn_id, error = %storage_error, "failed to mark Codex turn failed with its reason");
         }
         if let Err(storage_error) = state
             .storage
@@ -254,10 +264,7 @@ pub async fn run_turn(
             tracing::warn!(%thread_id, error = %storage_error, "failed to return Codex thread to idle");
         }
         if !matches!(error, AgentError::OutputSchemaFailed { .. }) {
-            let _ = event_tx.send(AgentEvent::Error {
-                message: error.to_string(),
-                provider_failure: matches!(error, AgentError::ProviderFailed(_)),
-            });
+            let _ = event_tx.send(failed);
         }
     }
     result
@@ -746,11 +753,22 @@ async fn run_turn_inner(
                 })
                 .await?;
             let attempts = attempt + 1;
-            let _ = request.event_tx.send(AgentEvent::OutputSchemaFailed {
+            let failed = AgentEvent::OutputSchemaFailed {
                 turn_id: request.turn_id,
                 attempts,
                 errors,
-            });
+            };
+            // Why the turn failed is kept before `run_turn` marks it failed.
+            if let Some(explanation) =
+                swage_agent::FailureExplanation::explain(&request.failure_wording, &failed)
+                && let Err(error) = state
+                    .storage
+                    .record_turn_failure_message(request.turn_id, &explanation)
+                    .await
+            {
+                tracing::warn!(turn_id = %request.turn_id, %error, "failed to record why the Codex turn failed");
+            }
+            let _ = request.event_tx.send(failed);
             return Err(AgentError::OutputSchemaFailed {
                 attempts,
                 final_reply: response_text,
@@ -775,6 +793,13 @@ async fn run_turn_inner(
                 i64::from(input_tokens),
                 i64::from(output_tokens),
             )
+            .await?;
+    }
+    // The structured result is kept before the turn reads as completed.
+    if let Some(structured) = structured_output.as_ref() {
+        state
+            .storage
+            .update_structured_output(request.turn_id, structured)
             .await?;
     }
     state
@@ -1395,6 +1420,7 @@ mod tests {
             cancellation,
             model_call_steps,
             step_failures,
+            failure_wording: crate::turn::TurnFailureWording::new("fake-codex", None),
         };
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(3),

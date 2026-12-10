@@ -64,7 +64,7 @@ async fn inherited_queued_input_settles_in_branches_without_erasing_lineage() {
                 content: content.into(),
                 origin: MessageOrigin::User,
                 attended: true,
-                unattended_only: false,
+                own_turn: false,
                 delivery_targets: Vec::new(),
                 requested_model: None,
                 turn_options: None,
@@ -98,7 +98,7 @@ async fn inherited_queued_input_settles_in_branches_without_erasing_lineage() {
     );
 
     storage
-        .refuse_queued_message(vetoed.id, QueuedMessageRefusal::Discarded)
+        .refuse_queued_message(vetoed.id, QueuedMessageRefusal::Discarded, "vetoed")
         .await
         .expect("veto")
         .expect("existing awaiting input");
@@ -152,15 +152,8 @@ async fn append_user(
 ) -> Message {
     storage
         .append_message(AppendMessage {
-            client_id: None,
-            thread_id: thread,
             turn_id: turn,
-            role: Role::User,
-            origin: MessageOrigin::User,
-            content: content.into(),
-            agent_id: "gateway".into(),
-            delivered: false,
-            attachments: Vec::new(),
+            ..swage_storage::fixtures::append_message(thread, Role::User, content)
         })
         .await
         .expect("user message")

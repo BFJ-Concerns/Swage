@@ -599,49 +599,9 @@ fn validate_catalog_references(table: &Table, file_path: &Path) -> Vec<ConfigPro
         ));
     }
 
-    let Some(models) = table.get("models").and_then(Value::as_table) else {
-        return problems;
-    };
-    let Some(default_model) = models.get("default").and_then(Value::as_str) else {
-        return problems;
-    };
-    if default_model.is_empty() {
-        return problems;
-    }
-    let Some(model_entries) = models.get("entries").and_then(Value::as_table) else {
-        return problems;
-    };
-
-    let Some(default_model_entry) = model_entries.get(default_model) else {
-        problems.push(make_problem(
-            file_path,
-            Some("models.default".to_string()),
-            ConfigProblemKind::SemanticError {
-                message: format!("models.default references missing model entry '{default_model}'"),
-            },
-        ));
-        return problems;
-    };
-
-    if let Some(provider_id) = default_model_entry
-        .as_table()
-        .and_then(|entry| entry.get("provider_id"))
-        .and_then(Value::as_str)
-        && let Some(providers) = table.get("providers").and_then(Value::as_table)
-        && let Some(provider_entries) = providers.get("entries").and_then(Value::as_table)
-        && !provider_entries.contains_key(provider_id)
-    {
-        problems.push(make_problem(
-            file_path,
-            Some(format!("models.entries.{default_model}.provider_id")),
-            ConfigProblemKind::SemanticError {
-                message: format!(
-                    "default model '{default_model}' references missing provider entry '{provider_id}'"
-                ),
-            },
-        ));
-    }
-
+    // The default model is checked once the layers and the saved listings
+    // are combined (`validate_resolved_catalog_references`): a listing may
+    // supply the row the default names, which this file does not hold.
     problems
 }
 
@@ -903,15 +863,24 @@ pub fn validate_resolved_catalog_references(
             &config.runtime.context.diagnosis_synthesis_model,
         ),
     ] {
-        if let Some(model) = model
-            && !model_catalogue_contains(&config.models, model)
-        {
+        // A model a listing no longer offers is left to the setting's own
+        // reader: a listing changes with nobody acting, and the
+        // configuration must still load and follow it. A model the owner
+        // switched off is refused, as the default's is.
+        let switched_off = model.as_ref().filter(|model| {
+            !model_catalogue_contains(&config.models, model)
+                && config.models.withheld.iter().any(|(id, entry)| {
+                    id == *model || entry.aliases.iter().any(|alias| alias == *model)
+                })
+        });
+        if let Some(model) = switched_off {
             problems.push(make_problem(
                 file_path,
                 Some(format!("context.{field}")),
                 ConfigProblemKind::SemanticError {
                     message: format!(
-                        "context.{field} references '{model}', which is neither a model entry nor an alias of one"
+                        "context.{field} names model '{model}', which is switched off; choose \
+                         another model for context.{field}, or clear it, before switching this one off"
                     ),
                 },
             ));
@@ -1537,7 +1506,10 @@ default = "missing"
 provider_id = "anthropic"
 model_id = "claude-sonnet-4-20250514"
 "#;
-        let problems = validate_toml_string(toml, &path("config.toml"));
+        let resolved = crate::merge::resolve(
+            parse_and_validate(toml, &path("config.toml")).expect("the file parses"),
+        );
+        let problems = validate_resolved_catalog_references(&resolved, &path("config.toml"));
 
         assert!(
             problems.iter().any(|problem| {
@@ -1545,6 +1517,25 @@ model_id = "claude-sonnet-4-20250514"
                     && matches!(&problem.kind, ConfigProblemKind::SemanticError { .. })
             }),
             "missing default model entry should produce SemanticError, got: {problems:?}"
+        );
+    }
+
+    /// A default naming a model only a listing supplies passes the file's
+    /// own checks; it is checked once the listings are combined.
+    #[test]
+    fn a_default_the_file_holds_no_row_for_passes_the_files_checks() {
+        let toml = r#"
+[models]
+default = "local/listed"
+
+[models.entries]
+"#;
+        let problems = validate_toml_string(toml, &path("config.toml"));
+        assert!(
+            problems
+                .iter()
+                .all(|problem| problem.field_path.as_deref() != Some("models.default")),
+            "got: {problems:?}"
         );
     }
 
@@ -1588,7 +1579,10 @@ default = "sonnet"
 provider_id = "missing-provider"
 model_id = "claude-sonnet-4-20250514"
 "#;
-        let problems = validate_toml_string(toml, &path("config.toml"));
+        let resolved = crate::merge::resolve(
+            parse_and_validate(toml, &path("config.toml")).expect("the file parses"),
+        );
+        let problems = validate_resolved_catalog_references(&resolved, &path("config.toml"));
 
         assert!(
             problems.iter().any(|problem| {
@@ -2537,7 +2531,9 @@ message_ttl_secs = 86400
     }
 
     #[test]
-    fn diagnosis_models_pass_the_loader_and_must_name_a_catalogue_entry() {
+    /// A diagnosis setting naming a model the catalogue no longer holds
+    /// still loads: a listing may drop the model with nobody acting.
+    fn diagnosis_models_pass_the_loader_though_the_catalogue_lacks_them() {
         let config = parse_and_validate(
             "[context]\ndiagnosis_reader_model = \"quick\"\ndiagnosis_synthesis_model = \"deep\"\n",
             &path("config.toml"),
@@ -2569,10 +2565,39 @@ message_ttl_secs = 86400
             .iter()
             .filter_map(|problem| problem.field_path.as_deref())
             .collect();
-        assert_eq!(
-            fields,
-            ["context.diagnosis_synthesis_model"],
-            "an alias resolves; an unknown name does not: {problems:?}"
+        assert!(
+            fields.is_empty(),
+            "an alias resolves and an unknown name is left to its reader: {problems:?}"
+        );
+    }
+
+    /// A diagnosis setting naming a switched-off model is refused in words
+    /// that name the setting and say the model is switched off.
+    #[test]
+    fn a_diagnosis_model_switched_off_is_refused_by_its_setting() {
+        let mut config = ResolvedConfig::default();
+        config.models.withheld.insert(
+            "deep".into(),
+            crate::ModelEndpointConfig {
+                provider_id: "p".into(),
+                model_id: "d".into(),
+                offered: false,
+                ..Default::default()
+            },
+        );
+        config.runtime.context.diagnosis_synthesis_model = Some("deep".into());
+        let problems = validate_resolved_catalog_references(&config, Path::new("config.toml"));
+        let message = problems
+            .iter()
+            .find(|problem| {
+                problem.field_path.as_deref() == Some("context.diagnosis_synthesis_model")
+            })
+            .map(ToString::to_string)
+            .expect("the setting is refused");
+        assert!(
+            message.contains("switched off")
+                && message.contains("context.diagnosis_synthesis_model"),
+            "{message}"
         );
     }
 

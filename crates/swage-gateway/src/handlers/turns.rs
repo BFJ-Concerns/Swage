@@ -93,9 +93,9 @@ pub async fn get_turn_context(
 
 /// `POST /api/turns` — submit a turn for async processing.
 ///
-/// Returns 202 Accepted with the turn_id. The client polls GET /api/turns/:id
-/// for the result. The turn is dispatched to the agent runtime in the background —
-/// no WebSocket connection required.
+/// Returns 202 Accepted with a turn ID, even when the request must wait in
+/// the queue. GET /api/turns/:id answers with its status and result without
+/// requiring a WebSocket connection.
 pub async fn submit_turn(
     State(state): State<AppState>,
     Json(req): Json<SubmitTurnRequest>,
@@ -136,60 +136,40 @@ pub async fn submit_turn(
         &state,
         config,
         req.model.as_deref(),
-        session.selected_model_id.as_deref(),
-        session.id,
+        &session,
         &req.attachments,
     )
     .await
     .map_err(ApiError::from)?;
     // A message that arrives while a turn is running is held for the next
-    // turn, never refused, and so is one behind a standing queue. A turn
-    // started here holds the session from before its pending row exists.
-    // A pending turn recorded on the thread counts as running, whoever
-    // recorded it.
-    let thread_busy = state
-        .storage
-        .list_turns_by_thread(thread.id)
+    // turn, as is one behind a standing queue: the store records no turn of
+    // its own while messages wait. A turn started here holds the session
+    // from before its pending row exists.
+    let (created, found_holding) = match state
+        .turn_ownership
+        .session(req.conversation_id)
+        .claim_or_holder()
         .await
-        .map_err(|error| ApiError::internal(error.to_string()))?
-        .iter()
-        .any(|turn| !turn.state.is_terminal());
-    let queue_standing = crate::turn_queue::has_queued_input(&state, req.conversation_id).await?;
-    let claim = if queue_standing || thread_busy {
-        None
-    } else {
-        state
-            .turn_ownership
-            .session(req.conversation_id)
-            .claim()
-            .await
-    };
-    let created = match claim {
-        Some(claim) => state
-            .storage
-            .create_turn(NewTurn {
-                thread_id: thread.id,
-                agent_id: session.agent_id.clone(),
-                state: swage_storage::TurnState::Pending,
-                user_input: Some(req.message.clone()),
-                parent_turn_id: None,
-            })
-            .await
-            .map(|turn| Some((turn, claim))),
-        None => Ok(None),
+    {
+        Ok(claim) => (
+            state
+                .storage
+                .create_turn(NewTurn {
+                    thread_id: thread.id,
+                    agent_id: session.agent_id.clone(),
+                    state: swage_storage::TurnState::Pending,
+                    user_input: Some(req.message.clone()),
+                    parent_turn_id: None,
+                })
+                .await
+                .map(|turn| Some((turn, claim))),
+            None,
+        ),
+        Err(holder) => (Ok(None), Some(holder)),
     };
     let (turn, claim) = match created {
         Ok(Some(created)) => created,
-        // The thread's table holds a turn this gateway did not claim.
         Ok(None) | Err(swage_core::StorageError::ConstraintViolation(_)) => {
-            let running_turn = state
-                .storage
-                .list_turns_by_thread(thread.id)
-                .await
-                .map_err(|error| ApiError::internal(error.to_string()))?
-                .into_iter()
-                .find(|turn| !turn.state.is_terminal())
-                .map(|turn| turn.id);
             let turn_options = (req.output_schema.is_some() || req.compaction_focus.is_some())
                 .then_some(swage_storage::QueuedTurnOptions {
                     output_schema: req.output_schema,
@@ -202,7 +182,8 @@ pub async fn submit_turn(
                 crate::turn::TurnInput::with_attachments(req.message, req.attachments),
                 req.model,
                 turn_options,
-                crate::turn_queue::QueueAttendance::Unattended,
+                crate::turn_queue::QueueAttendance::Api,
+                found_holding,
             )
             .await?;
             return Ok((
@@ -210,7 +191,7 @@ pub async fn submit_turn(
                 typed_response(
                     state.storage.as_ref(),
                     SubmitTurnResponse {
-                        turn_id: running_turn,
+                        turn_id: queued.id,
                         status: "queued".into(),
                         queued: Some(queued),
                     },
@@ -274,7 +255,7 @@ pub async fn submit_turn(
         typed_response(
             state.storage.as_ref(),
             SubmitTurnResponse {
-                turn_id: Some(turn_id),
+                turn_id,
                 status: "pending".into(),
                 queued: None,
             },
@@ -286,21 +267,47 @@ pub async fn submit_turn(
 /// `GET /api/turns/:id` — poll a turn for status and result.
 ///
 /// Returns the turn's current state. When completed, includes the assistant
-/// response, structured output, and token counts.
+/// response, structured output, and token counts. An API request that is
+/// still queued answers `queued`; one removed before it ran answers
+/// `discarded`, with why.
 pub async fn get_turn(
     State(state): State<AppState>,
     Path(turn_id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
+    // The drain replaces the queue row with a turn in one transaction.
+    // Check the queue before reading the turn so polling also works across
+    // that hand-off.
+    let queued = state
+        .storage
+        .queued_api_request(turn_id)
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?;
     let turn = state
         .storage
         .get_turn(turn_id)
         .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
-        .ok_or_else(|| ApiError::not_found("turn", turn_id))?;
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let response = match turn {
+        Some(turn) => turn_poll_response(turn),
+        None => match queued {
+            Some(swage_storage::QueuedApiRequest::Waiting) => TurnPollResponse {
+                turn_id,
+                state: "queued".into(),
+                ..Default::default()
+            },
+            Some(swage_storage::QueuedApiRequest::Discarded { reason }) => TurnPollResponse {
+                turn_id,
+                state: "discarded".into(),
+                failure_message: Some(reason),
+                ..Default::default()
+            },
+            None => return Err(ApiError::not_found("turn", turn_id)),
+        },
+    };
 
     Ok(typed_response(
         state.storage.as_ref(),
-        turn_poll_response(turn),
+        response,
         mask_turn_poll,
     ))
 }

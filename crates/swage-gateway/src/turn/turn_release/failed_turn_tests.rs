@@ -15,7 +15,7 @@ use super::*;
 
 use crate::subscription::SubscriptionState;
 use crate::test_support::{
-    CapturingMultiRoundProvider, EchoMockTool, MockStorage, SwageHomeGuard, codex_turn_config,
+    CapturingMultiRoundProvider, MockStorage, SwageHomeGuard, codex_turn_config, echo_tool,
     make_state_with_capturing_tools, make_state_with_config_and_storage,
     make_state_with_provider_and_root, make_state_with_session, make_state_with_storage,
     make_state_with_storage_and_root, make_state_with_tools,
@@ -238,7 +238,7 @@ async fn provider_failure_keeps_partial_response_with_its_tool_calls() {
     state.replace_runtime(
         crate::test_support::with_mock_provider_entries(config),
         state.active_provider(),
-        crate::tool::ToolDispatcher::allow_all(vec![Arc::new(EchoMockTool) as Arc<dyn Tool>]),
+        crate::tool::ToolDispatcher::allow_all(vec![Arc::new(echo_tool()) as Arc<dyn Tool>]),
     );
     let (tx, mut rx) = mpsc::unbounded_channel();
     process_turn(
@@ -1098,4 +1098,153 @@ async fn settlement_identical_failure_bound_ends_unattended_turn_with_cause() {
             assert_eq!(call.status.as_deref(), Some("error"));
         }
     }
+}
+
+/// Every failed state the store was given carried its reason as it was
+/// written, and the session's one turn ended failed.
+async fn assert_failed_with_its_reason(storage: &MockStorage, session_id: Uuid) {
+    let thread = storage.list_by_session(session_id).await.unwrap().remove(0);
+    let turns = storage.list_turns_by_thread(thread.id).await.unwrap();
+    assert_eq!(turns[0].state, TurnState::Failed);
+    assert!(
+        turns[0].failure_message.is_some(),
+        "the turn keeps its cause"
+    );
+    for write in storage.terminal_writes() {
+        assert!(
+            write.state != TurnState::Failed || write.failure_message.is_some(),
+            "a turn was failed before its reason was recorded"
+        );
+    }
+}
+
+fn streamed_reply() -> Vec<StreamChunk> {
+    vec![
+        StreamChunk::Delta {
+            content: "An answer".to_string(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ]
+}
+
+/// A storage write the agent cannot make ends its turn with that error as
+/// the cause.
+#[tokio::test]
+async fn a_reply_the_agent_cannot_record_fails_its_turn_with_the_cause() {
+    let storage = Arc::new(MockStorage::new());
+    storage.fail_append_message_at(2);
+    let (state, session_id) = make_state_with_storage(streamed_reply(), Arc::clone(&storage)).await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let _ = process_turn(
+        &state,
+        session_id,
+        None,
+        "message".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await;
+
+    assert_failed_with_its_reason(&storage, session_id).await;
+}
+
+/// A turn whose audit record is lost, and whose loss cannot be recorded
+/// either, is failed with that account as its reason.
+#[tokio::test]
+async fn a_turn_whose_record_is_lost_is_failed_with_why() {
+    let storage = Arc::new(MockStorage::new());
+    storage.fail_snapshot_writes();
+    storage.fail_audit_writes();
+    let (state, session_id) = make_state_with_storage(streamed_reply(), Arc::clone(&storage)).await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let _ = process_turn(
+        &state,
+        session_id,
+        None,
+        "message".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await;
+
+    assert_failed_with_its_reason(&storage, session_id).await;
+}
+
+/// No reader of the store found a turn of the session failed without why:
+/// a failure whose reason could not be kept leaves the turn unfailed.
+async fn assert_never_failed_without_why(storage: &MockStorage, session_id: Uuid) {
+    for write in storage.terminal_writes() {
+        assert!(
+            write.state != TurnState::Failed || write.failure_message.is_some(),
+            "a turn was failed before its reason was recorded"
+        );
+    }
+    let thread = storage.list_by_session(session_id).await.unwrap().remove(0);
+    for turn in storage.list_turns_by_thread(thread.id).await.unwrap() {
+        assert!(
+            turn.state != TurnState::Failed || turn.failure_message.is_some(),
+            "a turn reads failed without why"
+        );
+    }
+}
+
+/// A provider failure whose reason the store refuses to keep does not
+/// leave the turn reading failed without why.
+#[tokio::test]
+async fn a_provider_failure_whose_reason_cannot_be_kept_is_not_read_as_failed() {
+    let storage = Arc::new(MockStorage::new());
+    storage.fail_failure_message_writes();
+    let (state, session_id) = make_state_with_storage(
+        vec![StreamChunk::Error {
+            message: "provider refused".to_string(),
+        }],
+        Arc::clone(&storage),
+    )
+    .await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let _ = process_turn(
+        &state,
+        session_id,
+        None,
+        "Hi".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await;
+
+    assert_never_failed_without_why(&storage, session_id).await;
+}
+
+/// A turn refused at admission whose reason the store refuses to keep does
+/// not leave the turn reading failed without why.
+#[tokio::test]
+async fn an_admission_refusal_whose_reason_cannot_be_kept_is_not_read_as_failed() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(MockStorage::new());
+    storage.fail_failure_message_writes();
+    let (state, session_id) = make_state_with_storage_and_root(
+        vec![],
+        Arc::clone(&storage),
+        Some(root.path().to_path_buf()),
+    )
+    .await;
+    let agent_dir = ScopeLocation::General.agent_dir(root.path(), "gateway");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::write(agent_dir.join("config.toml"), "not valid toml =").unwrap();
+
+    let _ = process_person_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::text("Hello"),
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+    )
+    .await;
+
+    assert_never_failed_without_why(&storage, session_id).await;
 }

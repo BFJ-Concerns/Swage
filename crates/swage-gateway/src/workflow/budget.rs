@@ -7,6 +7,7 @@
 //! ledgers from the journal, and every run ends with a terminal budget
 //! entry.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,12 @@ pub(super) struct TokenBudgetState {
 }
 
 impl TokenBudgetState {
+    pub(super) fn remaining(&self, limit: Option<u64>, closing_limit: Option<u64>) -> Option<u64> {
+        limit
+            .filter(|_| self.usage_unavailable_calls == 0)
+            .map(|limit| closing_limit.unwrap_or(limit).saturating_sub(self.spent))
+    }
+
     pub(super) fn note_unavailable_usage(&mut self) {
         self.usage_unavailable_calls = self.usage_unavailable_calls.saturating_add(1);
     }
@@ -54,7 +61,7 @@ impl TokenBudgetState {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct RouteTokenBudgetState {
     pub(super) default: TokenBudgetState,
     pub(super) ledgers: std::collections::BTreeMap<String, TokenBudgetState>,
@@ -69,6 +76,13 @@ pub(super) struct LiveBudgetReading {
 impl RouteTokenBudgetState {
     pub(super) fn ledger_mut(&mut self, route: &str) -> &mut TokenBudgetState {
         self.ledgers.entry(route.to_string()).or_default()
+    }
+
+    pub(super) fn ledger_for(&mut self, route: Option<&str>) -> &mut TokenBudgetState {
+        match route {
+            Some(route) => self.ledger_mut(route),
+            None => &mut self.default,
+        }
     }
 
     /// What a script's synchronous `budget.spent()` and `budget.remaining()`
@@ -86,10 +100,9 @@ impl RouteTokenBudgetState {
             .fold(self.default.spent, |spent, ledger| {
                 spent.saturating_add(ledger.spent)
             });
-        let remaining = budget
-            .max_total_tokens
-            .filter(|_| self.default.usage_unavailable_calls == 0)
-            .map(|limit| limit.saturating_sub(self.default.spent));
+        let remaining = self
+            .default
+            .remaining(budget.max_total_tokens, self.default.closing_limit);
         LiveBudgetReading { spent, remaining }
     }
 }
@@ -127,10 +140,9 @@ impl std::ops::DerefMut for RouteTokenBudgetState {
     }
 }
 
-fn route_budget(budget: &WorkflowBudget, route: &str) -> WorkflowRouteBudget {
-    budget
-        .per_route
-        .get(route)
+fn route_budget(budget: &WorkflowBudget, route: Option<&str>) -> WorkflowRouteBudget {
+    route
+        .and_then(|route| budget.per_route.get(route))
         .cloned()
         .unwrap_or(WorkflowRouteBudget {
             max_total_tokens: budget.max_total_tokens,
@@ -160,16 +172,12 @@ pub(super) struct RouteAdmission {
 }
 
 impl RouteAdmission {
-    pub(super) async fn admit(&self, route: &str) -> Result<(), WorkflowHostError> {
-        let budget = route_budget(&self.budget, route);
+    pub(super) async fn admit(&self, route: Option<&str>) -> Result<(), WorkflowHostError> {
         let mut accounting = self.accounting.lock().await;
-        let explicit_route = self.budget.per_route.contains_key(route);
-        let ledger = if explicit_route {
-            accounting.ledger_mut(route)
-        } else {
-            &mut accounting.default
-        };
-        if (explicit_route || budget.max_total_tokens.is_some())
+        let route = route.filter(|route| self.budget.per_route.contains_key(*route));
+        let budget = route_budget(&self.budget, route);
+        let ledger = accounting.ledger_for(route);
+        if (route.is_some() || budget.max_total_tokens.is_some())
             && ledger.usage_unavailable_calls > 0
         {
             Err(WorkflowHostError::Message(format!(
@@ -247,7 +255,7 @@ pub(super) fn terminal_budget_reading(
         .map(|(route, ledger)| {
             (
                 route.clone(),
-                budget_reading(ledger, &route_budget(budget, route)),
+                budget_reading(ledger, &route_budget(budget, Some(route))),
             )
         })
         .collect::<serde_json::Map<_, _>>();
@@ -255,7 +263,7 @@ pub(super) fn terminal_budget_reading(
     let usage_complete = accounting.default.usage_unavailable_calls == 0;
     serde_json::json!({
         "spent": spent,
-        "remaining": usage_complete.then(|| budget.max_total_tokens.map(|limit| limit.saturating_sub(spent))).flatten(),
+        "remaining": accounting.default.remaining(budget.max_total_tokens, accounting.default.closing_limit),
         "closing_remaining": usage_complete.then(|| closing_partition_remaining(
                 budget.max_total_tokens,
                 budget.reserved_closing_tokens,
@@ -269,99 +277,74 @@ pub(super) fn terminal_budget_reading(
 
 pub(super) const TERMINAL_BUDGET_SEQUENCE: u64 = i64::MAX as u64;
 
-const TERMINAL_BUDGET_WRITE_ATTEMPTS: usize = 3;
-
-async fn complete_terminal_budget_entry(
-    state: &AppState,
-    entry_id: Uuid,
-    reading: Value,
-) -> Result<(), String> {
-    let mut last_error = None;
-    for _ in 0..TERMINAL_BUDGET_WRITE_ATTEMPTS {
-        match state
-            .complete_workflow_journal_entry(entry_id, reading.clone())
-            .await
-        {
-            Ok(_) => return Ok(()),
-            Err(error) => last_error = Some(error.to_string()),
-        }
+pub(super) fn terminal_budget_intent(run_id: Uuid) -> NewWorkflowJournalIntent {
+    let request = serde_json::json!({ "budget": "terminal" });
+    NewWorkflowJournalIntent {
+        run_id,
+        seq: TERMINAL_BUDGET_SEQUENCE,
+        kind: "terminal_budget".into(),
+        args_hash: journal_args_hash(&request),
+        request,
+        effect_kind: None,
+        idempotency_key: None,
+        target_kind: None,
     }
-    let error = last_error.expect("the bounded retry loop always attempts a write");
-    state
-        .fail_workflow_journal_entry(entry_id, &error)
-        .await
-        .map_err(|failure| {
-            format!("{error}; could not mark terminal budget entry failed: {failure}")
-        })?;
-    Err(error)
 }
 
-pub(super) async fn record_terminal_budget(
-    state: &AppState,
-    run_id: Uuid,
+pub(super) fn terminal_reading_with_settlements(
+    journal: &[WorkflowJournalRecord],
     budget: &WorkflowBudget,
-    accounting: &Mutex<RouteTokenBudgetState>,
-) -> Result<(), String> {
-    let request = serde_json::json!({ "budget": "terminal" });
-    let args_hash = journal_args_hash(&request);
-    let journal = state
-        .storage
-        .list_workflow_journal(run_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    if let Some(entry) = journal.iter().find(|entry| entry.kind == "terminal_budget") {
-        if entry.args_hash != args_hash {
-            return Err("NondeterministicReplayError".into());
-        }
-        return match entry.status.as_str() {
-            "completed" => entry
-                .result
-                .as_ref()
-                .map(|_| ())
-                .ok_or_else(|| "completed terminal budget entry has no result".into()),
-            "failed" => Err(entry
-                .error_message
-                .clone()
-                .unwrap_or_else(|| "recorded terminal budget failure".into())),
-            "started" => {
-                let reading = terminal_budget_reading(&*accounting.lock().await, budget);
-                complete_terminal_budget_entry(state, entry.id, reading).await
-            }
-            other => Err(format!("unknown terminal budget entry status: {other}")),
+    settlements: &HashMap<Uuid, Value>,
+) -> Value {
+    let mut accounting = terminal_budget_accounting_from_journal(journal, budget);
+    for entry in journal.iter().filter(|entry| entry.status == "started") {
+        let Some(spend) = settlements
+            .get(&entry.id)
+            .and_then(|metadata| metadata.get("failed_call_spend"))
+            .and_then(|value| RecordedCallSpend::deserialize(value).ok())
+        else {
+            continue;
         };
+        let route = journal_entry_budget_route(entry, budget);
+        let used_closing = entry_used_closing_partition(journal, budget, entry);
+        let ledger = accounting.ledger_for(route);
+        spend.record(ledger);
+        if !used_closing {
+            ledger.credit_working_spend(spend.tokens, false);
+        }
     }
+    terminal_budget_reading(&accounting, budget)
+}
 
-    // Reserve the largest SQLite-safe value for this out-of-band terminal
-    // audit record so a recovered incomplete run can continue its script
-    // sequence without colliding with the already-recorded balance.
-    let seq = TERMINAL_BUDGET_SEQUENCE;
-    let reading = terminal_budget_reading(&*accounting.lock().await, budget);
-    let intent = state
-        .create_workflow_journal_intent(NewWorkflowJournalIntent {
-            run_id,
-            seq,
-            kind: "terminal_budget".into(),
-            args_hash,
-            request,
-            effect_kind: None,
-            idempotency_key: None,
-            target_kind: None,
-        })
-        .await
-        .map_err(|error| error.to_string())?;
-    complete_terminal_budget_entry(state, intent.id, reading).await
+pub(super) fn entry_used_closing_partition(
+    journal: &[WorkflowJournalRecord],
+    budget: &WorkflowBudget,
+    entry: &WorkflowJournalRecord,
+) -> bool {
+    match journal_entry_budget_route(entry, budget) {
+        Some(route) => route_was_winding_down_before(journal, entry.seq, route),
+        None => fallback_wind_down_entry(journal, budget)
+            .is_some_and(|wind_down| wind_down.seq < entry.seq),
+    }
 }
 
 pub(super) fn journal_entry_uses_fallback_budget(
     entry: &WorkflowJournalRecord,
     budget: &WorkflowBudget,
 ) -> bool {
-    journal_entry_provider_route(entry).is_none_or(|route| !budget.per_route.contains_key(route))
+    journal_entry_budget_route(entry, budget).is_none()
+}
+
+pub(super) fn journal_entry_budget_route<'a>(
+    entry: &'a WorkflowJournalRecord,
+    budget: &WorkflowBudget,
+) -> Option<&'a str> {
+    journal_entry_provider_route(entry).filter(|route| budget.per_route.contains_key(*route))
 }
 
 /// Known spend can coexist with unknown usage when more than one attempt ran.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
-pub(super) struct FailedCallSpend {
+pub(super) struct RecordedCallSpend {
     pub(super) tokens: u64,
     pub(super) incomplete: bool,
     // A provider can report zero tokens. An empty record also sums to zero.
@@ -369,12 +352,31 @@ pub(super) struct FailedCallSpend {
     pub(super) reported_usage: bool,
 }
 
-impl FailedCallSpend {
+impl RecordedCallSpend {
     pub(super) fn from_usage(known: Option<u64>) -> Self {
         Self {
             tokens: known.unwrap_or(0),
             incomplete: known.is_none(),
             reported_usage: known.is_some(),
+        }
+    }
+
+    pub(super) fn from_call_usage(usage: &WorkflowCallUsage) -> Self {
+        match usage {
+            WorkflowCallUsage::RecordedSpend { tokens, incomplete } => Self {
+                tokens: *tokens,
+                incomplete: *incomplete,
+                reported_usage: true,
+            },
+            _ => Self::from_usage(usage.known_total()),
+        }
+    }
+
+    pub(super) fn with_attempt(self, attempt: Self) -> Self {
+        Self {
+            tokens: self.tokens.saturating_add(attempt.tokens),
+            incomplete: self.incomplete || attempt.incomplete,
+            reported_usage: self.reported_usage || attempt.reported_usage,
         }
     }
 
@@ -386,29 +388,50 @@ impl FailedCallSpend {
     }
 }
 
-pub(super) fn recorded_failed_call_spend(entry: &WorkflowJournalRecord) -> FailedCallSpend {
+pub(super) fn recorded_failed_call_spend(
+    entry: &WorkflowJournalRecord,
+) -> Option<RecordedCallSpend> {
     entry
         .terminal_metadata
         .as_ref()
         .and_then(|metadata| metadata.get("failed_call_spend"))
         .and_then(|spend| serde_json::from_value(spend.clone()).ok())
-        .unwrap_or_default()
 }
 
 fn journal_entry_provider_route(entry: &WorkflowJournalRecord) -> Option<&str> {
-    entry
-        .result
-        .as_ref()
+    let result = entry.result.as_ref();
+    let ledger = result
+        .and_then(|result| result.get("ledger"))
+        .and_then(|ledger| WorkflowBudgetLedger::deserialize(ledger).ok());
+    if matches!(ledger, Some(WorkflowBudgetLedger::Fallback)) {
+        return None;
+    }
+    result
         .and_then(|result| result.get("provider_route"))
         .and_then(Value::as_str)
         .or_else(|| entry.request.get("provider_route").and_then(Value::as_str))
 }
 
-fn journal_result_known_usage(result: &Value) -> Option<u64> {
-    result
-        .get("usage")
-        .and_then(|usage| serde_json::from_value::<WorkflowCallUsage>(usage.clone()).ok())
-        .and_then(|usage| usage.known_total())
+fn journal_call_spend(entry: &WorkflowJournalRecord) -> Option<RecordedCallSpend> {
+    match entry.status.as_str() {
+        "failed" => recorded_failed_call_spend(entry).or_else(|| {
+            (!super::journal::is_agent_call_admission_refusal(entry))
+                .then(|| RecordedCallSpend::from_usage(None))
+        }),
+        "completed" => Some(
+            entry
+                .result
+                .as_ref()
+                .and_then(|result| result.get("usage"))
+                .and_then(|usage| WorkflowCallUsage::deserialize(usage).ok())
+                .as_ref()
+                .map_or_else(
+                    || RecordedCallSpend::from_usage(None),
+                    RecordedCallSpend::from_call_usage,
+                ),
+        ),
+        _ => None,
+    }
 }
 
 /// Rebuild the top-level balance at a journal position, including spend from
@@ -418,23 +441,7 @@ pub(super) fn fallback_agent_usage_before(
     transition_seq: u64,
     budget: &WorkflowBudget,
 ) -> (u64, u32) {
-    let mut ledger = TokenBudgetState::default();
-    for entry in replay
-        .iter()
-        .filter(|entry| entry.seq < transition_seq && entry.kind == "agent_call")
-    {
-        match (entry.status.as_str(), entry.result.as_ref()) {
-            ("failed", _) => recorded_failed_call_spend(entry).record(&mut ledger),
-            ("completed", Some(result)) if journal_entry_uses_fallback_budget(entry, budget) => {
-                if let Some(spent) = journal_result_known_usage(result) {
-                    ledger.spent = ledger.spent.saturating_add(spent);
-                } else {
-                    ledger.note_unavailable_usage();
-                }
-            }
-            _ => {}
-        }
-    }
+    let ledger = agent_usage_before(replay, transition_seq, budget, None);
     (ledger.spent, ledger.usage_unavailable_calls)
 }
 
@@ -443,28 +450,23 @@ fn fallback_spent_from_journal(journal: &[WorkflowJournalRecord], budget: &Workf
     fallback_agent_usage_before(journal, u64::MAX, budget).0
 }
 
-fn routed_working_tokens_settled_after(
+fn agent_usage_before(
     journal: &[WorkflowJournalRecord],
-    transition: &WorkflowJournalRecord,
-    route: &str,
-) -> u64 {
-    let Some(transition_order) = transition.completed_order else {
-        return 0;
-    };
-    journal
-        .iter()
-        .filter(|entry| {
-            entry.kind == "agent_call"
-                && entry.status == "completed"
-                && entry.seq < transition.seq
-                && entry
-                    .completed_order
-                    .is_some_and(|order| order > transition_order)
-                && journal_entry_provider_route(entry) == Some(route)
-        })
-        .filter_map(|entry| entry.result.as_ref())
-        .filter_map(journal_result_known_usage)
-        .fold(0_u64, u64::saturating_add)
+    transition_seq: u64,
+    budget: &WorkflowBudget,
+    route: Option<&str>,
+) -> TokenBudgetState {
+    let mut ledger = TokenBudgetState::default();
+    for entry in journal.iter().filter(|entry| {
+        entry.kind == "agent_call"
+            && entry.seq < transition_seq
+            && journal_entry_budget_route(entry, budget) == route
+    }) {
+        if let Some(spend) = journal_call_spend(entry) {
+            spend.record(&mut ledger);
+        }
+    }
+    ledger
 }
 
 pub(super) fn terminal_budget_accounting_from_journal(
@@ -473,23 +475,8 @@ pub(super) fn terminal_budget_accounting_from_journal(
 ) -> RouteTokenBudgetState {
     let mut accounting = RouteTokenBudgetState::default();
     for entry in journal.iter().filter(|entry| entry.kind == "agent_call") {
-        if entry.status == "failed" {
-            recorded_failed_call_spend(entry).record(&mut accounting.default);
-        }
-        if entry.status != "completed" {
-            continue;
-        }
-        let route = journal_entry_provider_route(entry).unwrap_or("default");
-        let known_usage = entry.result.as_ref().and_then(journal_result_known_usage);
-        let ledger = if journal_entry_uses_fallback_budget(entry, budget) {
-            &mut accounting.default
-        } else {
-            accounting.ledger_mut(route)
-        };
-        if let Some(spent) = known_usage {
-            ledger.spent = ledger.spent.saturating_add(spent);
-        } else {
-            ledger.usage_unavailable_calls = ledger.usage_unavailable_calls.saturating_add(1);
+        if let Some(spend) = journal_call_spend(entry) {
+            spend.record(accounting.ledger_for(journal_entry_budget_route(entry, budget)));
         }
     }
     for route in budget.per_route.keys() {
@@ -507,23 +494,29 @@ pub(super) fn terminal_budget_accounting_from_journal(
         let route = entry.request["provider_route"]
             .as_str()
             .expect("filtered provider route");
-        let route_budget = route_budget(budget, route);
-        let closing_limit = entry
-            .result
-            .as_ref()
-            .and_then(|reading| reading["closing_limit"].as_u64())
-            .map(|limit| {
-                limit.saturating_add(routed_working_tokens_settled_after(journal, entry, route))
-            })
-            .unwrap_or_else(|| {
-                accounting
-                    .ledger_mut(route)
-                    .spent
-                    .saturating_add(route_budget.reserved_closing_tokens.unwrap_or(0))
-            });
+        let working_spend = agent_usage_before(journal, entry.seq, budget, Some(route)).spent;
+        let reserve = route_budget(budget, Some(route))
+            .reserved_closing_tokens
+            .unwrap_or(0);
+        // A worker can finish writing its journal result before the
+        // transition while its charge reaches the ledger afterwards.
+        // Admission order identifies all work the closing reserve excludes.
+        let closing_limit = working_spend.saturating_add(reserve);
         accounting.ledger_mut(route).closing_limit = Some(closing_limit);
     }
-    accounting.default.closing_limit = journal
+    accounting.default.closing_limit = fallback_wind_down_entry(journal, budget).map(|entry| {
+        fallback_agent_usage_before(journal, entry.seq, budget)
+            .0
+            .saturating_add(budget.reserved_closing_tokens.unwrap_or(0))
+    });
+    accounting
+}
+
+fn fallback_wind_down_entry<'a>(
+    journal: &'a [WorkflowJournalRecord],
+    budget: &WorkflowBudget,
+) -> Option<&'a WorkflowJournalRecord> {
+    journal
         .iter()
         .filter(|entry| {
             entry.status == "completed"
@@ -535,28 +528,7 @@ pub(super) fn terminal_budget_accounting_from_journal(
                             .as_ref()
                             .is_some_and(|reading| reading["winding_down"] == true)))
         })
-        .map(|entry| entry.seq)
-        .min()
-        .map(|transition_seq| {
-            fallback_agent_usage_before(journal, transition_seq, budget)
-                .0
-                .saturating_add(budget.reserved_closing_tokens.unwrap_or(0))
-        });
-    accounting
-}
-
-pub(super) async fn record_terminal_budget_from_journal(
-    state: &AppState,
-    run_id: Uuid,
-    budget: &WorkflowBudget,
-) -> Result<(), String> {
-    let journal = state
-        .storage
-        .list_workflow_journal(run_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    let accounting = Mutex::new(terminal_budget_accounting_from_journal(&journal, budget));
-    record_terminal_budget(state, run_id, budget, &accounting).await
+        .min_by_key(|entry| entry.seq)
 }
 
 pub(super) fn token_reservation_per_call(limit: u64, budget: &WorkflowBudget) -> u64 {

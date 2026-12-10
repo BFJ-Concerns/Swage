@@ -13,6 +13,7 @@ use crate::test_support::{
     make_storage_with_session, with_mock_provider_entries,
 };
 use crate::turn::{TurnInput, process_turn};
+use swage_storage::TurnState;
 
 #[tokio::test]
 async fn provider_retry_events_name_the_requested_turn_model() {
@@ -593,6 +594,48 @@ async fn turn_complete_carries_structured_output_when_schema_passes() {
     }
 }
 
+/// A turn that fails on a provider's error is never read as failed without
+/// why: its reason, in the words the person is shown, is kept before its
+/// state says failed.
+#[tokio::test]
+async fn a_turn_read_as_failed_already_carries_its_reason() {
+    let _guard = SwageHomeGuard::isolate();
+    let chunks = vec![StreamChunk::Error {
+        message: "403 Forbidden".into(),
+    }];
+    let storage = Arc::new(MockStorage::new());
+    let (state, session_id) = make_state_with_config_and_storage(
+        chunks,
+        with_mock_provider_entries(swage_config::ResolvedConfig::default()),
+        Arc::clone(&storage),
+    )
+    .await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    process_turn(
+        &state,
+        session_id,
+        None,
+        "hello".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(false))),
+        None,
+    )
+    .await
+    .unwrap();
+    let shown = std::iter::from_fn(|| rx.try_recv().ok())
+        .find_map(|event| match event {
+            ServerEvent::Error { code, message } if code == "agent_error" => Some(message),
+            _ => None,
+        })
+        .expect("the person is told why the turn failed");
+
+    let settled = storage.terminal_writes();
+    assert_eq!(settled.len(), 1, "{settled:?}");
+    assert_eq!(settled[0].state, TurnState::Failed);
+    assert_eq!(settled[0].failure_message.as_deref(), Some(shown.as_str()));
+    assert!(shown.contains("403 Forbidden"), "{shown}");
+}
+
 /// A consumer can read structured output from storage as soon as it receives
 /// TurnComplete; the event must not outrun the durable projection.
 #[tokio::test]
@@ -645,6 +688,10 @@ async fn structured_output_is_persisted_before_turn_complete() {
     });
 
     storage.wait_for_structured_output_write().await;
+    assert!(
+        storage.terminal_writes().is_empty(),
+        "the turn read as settled before its structured output was kept"
+    );
     while let Ok(event) = rx.try_recv() {
         assert!(
             !matches!(event, ServerEvent::TurnComplete { .. }),
@@ -671,6 +718,13 @@ async fn structured_output_is_persisted_before_turn_complete() {
         "turn record should have structured_output persisted"
     );
     assert_eq!(turns[0].structured_output.as_ref().unwrap()["x"], 42);
+    let completed = storage.terminal_writes();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].state, TurnState::Completed);
+    assert_eq!(
+        completed[0].structured_output, turns[0].structured_output,
+        "a turn read as completed carries its structured output"
+    );
     turn.await
         .expect("turn task should not panic")
         .expect("turn should complete");

@@ -1,8 +1,7 @@
-//! Fallback sandbox — child process with IPC but no isolation.
+//! Child-process tool dispatch when bubblewrap is unavailable.
 //!
-//! On platforms without bubblewrap (macOS, Windows, or Linux without bwrap),
-//! agents run as regular child processes. IPC proxying still provides
-//! credential isolation — credentials remain in the host process.
+//! The child receives a constructed environment. On Linux it applies Landlock
+//! where available. Without Landlock the fallback has no filesystem confinement.
 
 use std::sync::Arc;
 
@@ -15,7 +14,7 @@ use uuid::Uuid;
 use crate::config::SandboxConfig;
 use crate::egress::{EgressProxy, EgressSetup};
 use crate::ipc::in_flight::InFlightToolCall;
-use crate::ipc::message::{ErrorCategory, IpcMessage};
+use crate::ipc::message::IpcMessage;
 use crate::ipc::transport::IpcTransport;
 use crate::process::{ChildProcessManager, cleanup_failed_startup_process};
 use crate::resolve_agent_binary;
@@ -26,11 +25,7 @@ use crate::socket::SocketManager;
 // FallbackSandbox
 // ---------------------------------------------------------------------------
 
-/// Fallback sandbox with IPC proxying but no namespace isolation.
-///
-/// Agents spawn as regular child processes. Credential isolation via IPC
-/// proxying still applies — the agent never sees API keys. For development,
-/// testing, and unsupported platforms.
+/// Runs tools in a child process without bubblewrap's namespaces.
 ///
 /// `execute_tool` takes `&self` to satisfy the Sandbox trait, so the
 /// transport is protected by a `Mutex` for interior mutability.
@@ -90,7 +85,7 @@ impl FallbackSandbox {
 
 #[async_trait]
 impl Sandbox for FallbackSandbox {
-    /// Spawn a regular (non-isolated) child process connected over IPC.
+    /// Spawn a child process connected over IPC.
     ///
     /// Creates the Unix socket, spawns the agent binary with `--sandbox-mode`
     /// in the constructed environment, accepts the connection, and waits for the
@@ -120,7 +115,7 @@ impl Sandbox for FallbackSandbox {
                     "failed to serialise sandbox config for child workspace setup: {error}"
                 ),
             })?;
-        cmd.env("SWAGE_SANDBOX_CONFIG_JSON", config_json);
+        cmd.env(crate::SANDBOX_CONFIG_ENV, config_json);
         let egress_proxy = match &self.egress {
             Some(setup) => Some(EgressProxy::start(setup.clone())?),
             None => None,
@@ -218,7 +213,7 @@ impl Sandbox for FallbackSandbox {
     /// Dispatch a tool call to the sandboxed agent.
     ///
     /// Sends a `ToolCallRequest` and waits for the corresponding
-    /// `ToolCallResult`. Any model request receives a protocol error.
+    /// `ToolCallResult`.
     async fn execute_tool(
         &self,
         tool_name: &str,
@@ -274,16 +269,6 @@ impl Sandbox for FallbackSandbox {
                         duration_ms,
                         error,
                     });
-                }
-
-                IpcMessage::LlmRequest(request) => {
-                    call.transport()
-                        .send(&IpcMessage::ErrorMessage {
-                            request_id: Some(request.request_id),
-                            category: ErrorCategory::Provider,
-                            description: "The tool sandbox does not serve model requests".into(),
-                        })
-                        .await?;
                 }
 
                 IpcMessage::ErrorMessage { description, .. } => {
@@ -374,7 +359,6 @@ mod tests {
             .working_directory(std::env::temp_dir())
             .tool_call_timeout(Duration::from_secs(5))
             .shutdown_grace_period(Duration::from_secs(2))
-            .llm_request_timeout(Duration::from_secs(5))
             .build()
             .unwrap()
     }
@@ -384,7 +368,6 @@ mod tests {
             .working_directory(std::env::temp_dir())
             .tool_call_timeout(Duration::from_millis(50))
             .shutdown_grace_period(Duration::from_millis(250))
-            .llm_request_timeout(Duration::from_secs(5))
             .build()
             .unwrap()
     }
@@ -558,67 +541,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execute_tool_rejects_model_requests_and_keeps_the_tool_call() {
-        // Verify the dispatch loop routes an LlmRequest before the ToolCallResult.
-        let (sandbox, mut agent) = sandbox_with_mock_agent();
-
-        let sandbox_handle = tokio::spawn(async move {
-            sandbox
-                .execute_tool("think", json!({"query": "answer"}))
-                .await
-        });
-
-        // Agent: receive ToolCallRequest.
-        let msg = agent.receive().await.unwrap();
-        let req_id = match &msg {
-            IpcMessage::ToolCallRequest { request_id, .. } => request_id.clone(),
-            other => panic!("expected ToolCallRequest, got {other:?}"),
-        };
-
-        // The tool process attempts a model request.
-        agent
-            .send(&IpcMessage::LlmRequest(
-                swage_protocol::sandbox::LlmRequest {
-                    request_id: "llm-1".into(),
-                    messages: vec![],
-                    model: None,
-                    effort: None,
-                    max_tokens: Some(100),
-                    temperature: None,
-                    stop_sequences: None,
-                    metadata: None,
-                    tool_definitions: vec![],
-                },
-            ))
-            .await
-            .unwrap();
-
-        let response = agent.receive().await.unwrap();
-        assert!(matches!(
-            response,
-            IpcMessage::ErrorMessage {
-                request_id: Some(id),
-                category: crate::ipc::message::ErrorCategory::Provider,
-                ..
-            } if id == "llm-1"
-        ));
-
-        // Agent: now send the final ToolCallResult.
-        agent
-            .send(&IpcMessage::ToolCallResult {
-                request_id: req_id,
-                output: json!({"answer": "42"}),
-                duration_ms: 50,
-                error: None,
-            })
-            .await
-            .unwrap();
-
-        let result = sandbox_handle.await.unwrap().unwrap();
-        assert_eq!(result.output, json!({"answer": "42"}));
-    }
-
-    #[tokio::test]
     async fn execute_tool_returns_error_on_error_message() {
         let (sandbox, mut agent) = sandbox_with_mock_agent();
 
@@ -787,7 +709,6 @@ mod tests {
             .working_directory(std::env::temp_dir())
             .shutdown_grace_period(Duration::from_millis(50))
             .tool_call_timeout(Duration::from_secs(5))
-            .llm_request_timeout(Duration::from_secs(5))
             .build()
             .unwrap();
 

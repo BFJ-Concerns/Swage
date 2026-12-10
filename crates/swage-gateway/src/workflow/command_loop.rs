@@ -25,10 +25,11 @@ use super::agent_call::{
     resolve_agent_admission, validate_agent_call,
 };
 use super::budget::{
-    FailedCallSpend, LiveBudgetReading, RouteAdmission, RouteTokenBudgetState,
-    closing_partition_remaining, fallback_agent_usage_before, record_agent_budget_refusal,
-    route_is_exhausted, route_was_winding_down_before, terminal_budget_reading,
-    token_reservation_per_call, wind_down_reading,
+    LiveBudgetReading, RecordedCallSpend, RouteAdmission, RouteTokenBudgetState,
+    closing_partition_remaining, entry_used_closing_partition, fallback_agent_usage_before,
+    journal_entry_budget_route, record_agent_budget_refusal, route_is_exhausted,
+    route_was_winding_down_before, terminal_budget_reading, token_reservation_per_call,
+    wind_down_reading,
 };
 use super::captured_sources::complete_captured_sources;
 use super::child_run::{
@@ -171,13 +172,15 @@ async fn record_redispatch_refusal(
     budget: &WorkflowBudget,
     accounting: &Mutex<RouteTokenBudgetState>,
     live_budget: &StdMutex<LiveBudgetReading>,
-    winding_down: bool,
+    replay: &[WorkflowJournalRecord],
 ) -> Result<(), String> {
-    let spend = settle_agent_call_refusal(state, entry, reason, budget).await?;
+    let spend = settle_agent_call_refusal(state, entry, reason).await?;
+    let route = journal_entry_budget_route(entry, budget);
     let mut accounting = accounting.lock().await;
-    spend.record(&mut accounting.default);
-    if !winding_down {
-        accounting.credit_working_spend(spend.tokens, true);
+    let ledger = accounting.ledger_for(route);
+    spend.record(ledger);
+    if !entry_used_closing_partition(replay, budget, entry) {
+        ledger.credit_working_spend(spend.tokens, route.is_none());
     }
     *live_budget.lock().expect("live budget reading") = accounting.live_reading(budget);
     Ok(())
@@ -644,7 +647,7 @@ async fn run_host_commands_inner(
                                         &budget,
                                         &token_budget,
                                         &live_budget,
-                                        winding_down,
+                                        &replay,
                                     )
                                     .await
                                 }
@@ -680,15 +683,16 @@ async fn run_host_commands_inner(
                 let route_changed = recheck_admission
                     && !budget.per_route.is_empty()
                     && budget_route != recorded_route;
-                if let Some(entry) = existing_call.filter(|_| route_changed)
-                    && let Some(route) = budget_route.as_deref()
-                {
+                if let Some(entry) = existing_call.filter(|_| route_changed) {
                     let admission = RouteAdmission {
                         budget: Arc::clone(&budget),
                         accounting: Arc::clone(&token_budget),
                     };
-                    if let Err(error) = admission.admit(route).await {
-                        let reason = format!("{error} for provider '{route}'");
+                    if let Err(error) = admission.admit(budget_route.as_deref()).await {
+                        let reason = match &budget_route {
+                            Some(route) => format!("{error} for provider '{route}'"),
+                            None => error.to_string(),
+                        };
                         let result = record_redispatch_refusal(
                             &state,
                             entry,
@@ -696,7 +700,7 @@ async fn run_host_commands_inner(
                             &budget,
                             &token_budget,
                             &live_budget,
-                            winding_down,
+                            &replay,
                         )
                         .await;
                         let result = result.map_or_else(Err, |_| {
@@ -728,17 +732,6 @@ async fn run_host_commands_inner(
                         && let Some(route) = budget_route.as_deref()
                     {
                         let result = if entry.status == "completed" {
-                            let mut accounting = token_budget.lock().await;
-                            let ledger = accounting.ledger_mut(route);
-                            ledger.closing_limit = entry
-                                .result
-                                .as_ref()
-                                .and_then(|reading| reading["closing_limit"].as_u64())
-                                .or_else(|| {
-                                    Some(ledger.spent.saturating_add(
-                                        route_limit.reserved_closing_tokens.unwrap_or(0),
-                                    ))
-                                });
                             Err("BudgetWindDownError: working token allowance exhausted".into())
                         } else if entry.status == "failed" {
                             Err(entry
@@ -781,6 +774,8 @@ async fn run_host_commands_inner(
                             );
                             accounting.replayed_working_credit = 0;
                         }
+                        *live_budget.lock().expect("live budget reading") =
+                            accounting.live_reading(&budget);
                         Err("BudgetWindDownError: working token allowance exhausted".into())
                     } else if entry.status == "failed" {
                         Err(entry
@@ -807,6 +802,8 @@ async fn run_host_commands_inner(
                                 accounting.closing_limit =
                                     Some(transition_spent.saturating_add(reserve));
                                 accounting.replayed_working_credit = 0;
+                                *live_budget.lock().expect("live budget reading") =
+                                    accounting.live_reading(&budget);
                                 Err("BudgetWindDownError: working token allowance exhausted".into())
                             }
                             Err(error) => Err(error.to_string()),
@@ -864,7 +861,6 @@ async fn run_host_commands_inner(
                         let transition = ledger.closing_limit.is_none() && reserve > 0;
                         let transition_spent = ledger.spent;
                         let closing_limit = transition_spent.saturating_add(reserve);
-                        drop(accounting);
                         seq.fetch_add(1, Ordering::SeqCst);
                         let result = if transition {
                             let reading = wind_down_reading(Some(route), transition_spent, reserve);
@@ -888,13 +884,13 @@ async fn run_host_commands_inner(
                                 Err(error) => Err(error.to_string()),
                             };
                             if recorded.is_ok() {
-                                token_budget.lock().await.ledger_mut(route).closing_limit =
-                                    Some(closing_limit);
+                                ledger.closing_limit = Some(closing_limit);
                             }
                             recorded.and(Err(
                                 "BudgetWindDownError: working token allowance exhausted".into(),
                             ))
                         } else {
+                            drop(accounting);
                             let error = "BudgetExceededError: token limit reached";
                             record_agent_budget_refusal(
                                 &state,
@@ -912,7 +908,6 @@ async fn run_host_commands_inner(
                 }
                 if let Some(limit) = budget.max_total_tokens
                     && route_limit.is_none()
-                    && budget_route.is_some()
                     && existing_call.is_none_or(|entry| entry.status == "started")
                 {
                     let reservation = if winding_down {
@@ -995,6 +990,8 @@ async fn run_host_commands_inner(
                                     accounting.closing_limit =
                                         Some(transition_spent.saturating_add(reserve));
                                     accounting.replayed_working_credit = 0;
+                                    *live_budget.lock().expect("live budget reading") =
+                                        accounting.live_reading(&budget);
                                 }
                                 drop(accounting);
                                 let result = recorded.and(Err(
@@ -1112,7 +1109,7 @@ async fn run_host_commands_inner(
                                             "recorded agent failure".to_string()
                                         }),
                                     )),
-                                    FailedCallSpend::default(),
+                                    RecordedCallSpend::default(),
                                 ),
                             )
                         } else if entry.status == "completed" {
@@ -1132,7 +1129,10 @@ async fn run_host_commands_inner(
                                 )
                                 .await;
                             }
-                            (Some(journal_entry_id), (result, FailedCallSpend::default()))
+                            (
+                                Some(journal_entry_id),
+                                (result, RecordedCallSpend::default()),
+                            )
                         } else {
                             (
                                 Some(journal_entry_id),
@@ -1192,7 +1192,7 @@ async fn run_host_commands_inner(
                                 None,
                                 (
                                     Err(WorkflowHostError::Message(error.to_string())),
-                                    FailedCallSpend::default(),
+                                    RecordedCallSpend::default(),
                                 ),
                             ),
                         }
@@ -1248,20 +1248,13 @@ async fn run_host_commands_inner(
                             .lock()
                             .unwrap_or_else(|error| error.into_inner()) = completed_at;
                     }
-                    // A settled call whose usage is unavailable contributes
-                    // no tokens to the running total — there are none to
-                    // contribute — but it does make the total incomplete, and
-                    // the accounting records that rather than absorbing the
-                    // absence as a zero-spend call.
-                    let known = if !completed_replay {
-                        result
-                            .as_ref()
-                            .ok()
-                            .map(|result| result.usage.known_total())
+                    let spend = if completed_replay {
+                        RecordedCallSpend::default()
                     } else {
-                        None
+                        result.as_ref().map_or(failed_spend, |result| {
+                            RecordedCallSpend::from_call_usage(&result.usage)
+                        })
                     };
-                    let actual = known.flatten().unwrap_or(failed_spend.tokens);
                     let mut accounting = token_budget.lock().await;
                     if call_reservation > 0 {
                         if call_uses_closing_partition {
@@ -1272,38 +1265,25 @@ async fn run_host_commands_inner(
                                 accounting.working_reserved.saturating_sub(call_reservation);
                         }
                     }
-                    let settled_route = result
-                        .as_ref()
-                        .ok()
-                        .and_then(|result| result.provider_route.as_ref())
-                        .filter(|route| admission_budget.per_route.contains_key(*route))
-                        .cloned();
-                    if let Some(route) = settled_route {
-                        let ledger = accounting.ledger_mut(&route);
-                        if matches!(known, Some(None)) {
-                            ledger.usage_unavailable_calls =
-                                ledger.usage_unavailable_calls.saturating_add(1);
-                        }
-                        ledger.spent = ledger.spent.saturating_add(actual);
-                        // A call admitted while this route was still working
-                        // may settle after another call has wound the route
-                        // down. Its spend belongs to the working partition, so
-                        // it extends the closing limit rather than consuming
-                        // the allowance reserved for the closing turn.
-                        if !route_call_uses_closing_partition
-                            && actual > 0
-                            && let Some(limit) = ledger.closing_limit.as_mut()
-                        {
-                            *limit = limit.saturating_add(actual);
-                        }
+                    let settled_route = match &result {
+                        Ok(result) => result.provider_route.as_deref(),
+                        Err(_) => existing.map_or(budget_route.as_deref(), |entry| {
+                            journal_entry_budget_route(entry, &admission_budget)
+                        }),
+                    }
+                    .filter(|route| admission_budget.per_route.contains_key(*route));
+                    let ledger = accounting.ledger_for(settled_route);
+                    spend.record(ledger);
+                    let used_closing = if settled_route.is_some() {
+                        route_call_uses_closing_partition
                     } else {
-                        if matches!(known, Some(None)) || failed_spend.incomplete {
-                            accounting.note_unavailable_usage();
-                        }
-                        accounting.spent = accounting.spent.saturating_add(actual);
-                        if !call_uses_closing_partition {
-                            accounting.credit_working_spend(actual, started_replay);
-                        }
+                        call_uses_closing_partition
+                    };
+                    if !used_closing {
+                        ledger.credit_working_spend(
+                            spend.tokens,
+                            started_replay && settled_route.is_none(),
+                        );
                     }
                     *live_budget.lock().expect("live budget reading") =
                         accounting.live_reading(&admission_budget);
@@ -2327,6 +2307,8 @@ async fn run_host_commands_inner(
                                         .saturating_add(accounting.replayed_working_credit),
                                 );
                                 accounting.replayed_working_credit = 0;
+                                *live_budget.lock().expect("live budget reading") =
+                                    accounting.live_reading(&budget);
                             }
                         }
                         reading
@@ -2368,29 +2350,15 @@ async fn run_host_commands_inner(
                         let proposed_closing_limit = snapshot_starts_wind_down.then(|| {
                             spent.saturating_add(budget.reserved_closing_tokens.unwrap_or(0))
                         });
-                        let remaining = if !usage_complete {
-                            None
-                        } else if reading_winding_down {
-                            if snapshot_starts_wind_down {
-                                working_remaining
-                            } else {
-                                Some(accounting.closing_limit.unwrap_or(0).saturating_sub(spent))
-                            }
-                        } else {
-                            budget
-                                .max_total_tokens
-                                .map(|limit| limit.saturating_sub(spent))
-                        };
+                        let closing_limit = proposed_closing_limit.or(accounting.closing_limit);
+                        let remaining =
+                            accounting.remaining(budget.max_total_tokens, closing_limit);
                         let closing_remaining = usage_complete
                             .then(|| {
                                 closing_partition_remaining(
                                     budget.max_total_tokens,
                                     budget.reserved_closing_tokens,
-                                    reading_winding_down
-                                        .then(|| {
-                                            proposed_closing_limit.or(accounting.closing_limit)
-                                        })
-                                        .flatten(),
+                                    closing_limit,
                                     spent,
                                 )
                             })
@@ -2439,6 +2407,8 @@ async fn run_host_commands_inner(
                                         winding_down = true;
                                         accounting.closing_limit = proposed_closing_limit;
                                         accounting.replayed_working_credit = 0;
+                                        *live_budget.lock().expect("live budget reading") =
+                                            accounting.live_reading(&budget);
                                     }
                                     Ok(reading)
                                 }

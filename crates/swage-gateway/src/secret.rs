@@ -29,6 +29,8 @@ use swage_storage::{
     store::Storage,
 };
 
+use swage_protocol::hosting::MAX_GENERATED_SECRET_LENGTH;
+
 /// Backend identifiers as stored in `secrets.backend_kind`.
 pub const MANAGED_BACKEND: &str = "managed";
 pub const ENV_BACKEND: &str = "env";
@@ -565,6 +567,13 @@ impl SecretManager {
         }
     }
 
+    /// When the secret with `id` last changed: its value rotated, or it
+    /// was revoked or restored. Read from the secret's record alone, so the
+    /// value is not accessed and no access is audited.
+    pub(crate) async fn last_changed(&self, id: Uuid) -> Result<DateTime<Utc>, GatewayError> {
+        Ok(self.required_secret(id).await?.updated_at)
+    }
+
     async fn required_secret(&self, id: Uuid) -> Result<SecretRecord, GatewayError> {
         self.storage
             .get_secret(id)
@@ -837,73 +846,59 @@ fn generate_material(
     material_kind: &str,
     requested_length: Option<usize>,
 ) -> Result<String, GatewayError> {
-    let length = requested_length.unwrap_or(32).max(16);
-    match material_kind {
+    const HEX: &[u8] = b"0123456789abcdef";
+    const BASE32: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+    let (prefix, alphabet, min_random) = match material_kind {
         "token" | "provider_key" | "channel_token" | "device_credential" | "plugin_secret" => {
-            Ok(make_alphabetic_secret("swg", length))
+            ("swg-", HEX, 16)
         }
-        "password" => Ok(make_password(length)),
-        "totp_secret" => Ok(make_base32_secret(length.max(20))),
-        other => Err(GatewayError::ValidationError(format!(
-            "secret generation is not supported for '{other}'"
-        ))),
-    }
-}
-
-fn make_alphabetic_secret(prefix: &str, minimum_length: usize) -> String {
-    let mut value = format!("{prefix}-{}", Uuid::new_v4().simple());
-    while value.len() < minimum_length {
-        value.push_str(&Uuid::new_v4().simple().to_string());
-    }
-    value.truncate(minimum_length);
-    value
-}
-
-fn make_password(minimum_length: usize) -> String {
-    let mut value = format!("Pw!{}-{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    value.truncate(minimum_length);
-    value
-}
-
-fn make_base32_secret(minimum_length: usize) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-    let mut value = String::new();
-    while value.len() < minimum_length {
-        let bytes = *Uuid::new_v4().as_bytes();
-        for byte in bytes {
-            value.push(ALPHABET[(byte as usize) % ALPHABET.len()] as char);
-            if value.len() == minimum_length {
-                break;
-            }
+        "password" => ("Pw!", HEX, 16),
+        "totp_secret" => ("", BASE32, 20),
+        other => {
+            return Err(GatewayError::ValidationError(format!(
+                "secret generation is not supported for '{other}'"
+            )));
         }
+    };
+    let length = requested_length.unwrap_or(32);
+    if length > MAX_GENERATED_SECRET_LENGTH {
+        return Err(GatewayError::ValidationError(format!(
+            "generated secret length must be at most {MAX_GENERATED_SECRET_LENGTH} characters"
+        )));
     }
-    value
+
+    let length = length.max(prefix.len() + min_random);
+    let mut random = vec![0_u8; length - prefix.len()];
+    rand::fill(random.as_mut_slice());
+    let mut value = String::with_capacity(length);
+    value.push_str(prefix);
+    // Both alphabets have a power-of-two length, so the byte mapping is uniform.
+    value.extend(
+        random
+            .into_iter()
+            .map(|byte| alphabet[usize::from(byte) % alphabet.len()] as char),
+    );
+    Ok(value)
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
 
-    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-    use swage_storage::{AuditStore, MANAGED_SECRET_KEY_ENV, SqliteStorage, store::SecretStore};
-    use tokio::sync::{Mutex, MutexGuard};
+    use swage_storage::{AuditStore, SqliteStorage, store::SecretStore};
 
     use super::*;
+    use crate::test_support::ProcessEnvGuard;
 
-    // Secret resolution reads process-wide env vars. Hold this guard across
-    // awaits so concurrent secret tests cannot race the managed key value.
-    static SECRET_ENV_LOCK: Mutex<()> = Mutex::const_new(());
-
-    pub(crate) async fn with_secret_env() -> MutexGuard<'static, ()> {
-        let guard = SECRET_ENV_LOCK.lock().await;
-        unsafe {
-            env::set_var(MANAGED_SECRET_KEY_ENV, BASE64.encode([9_u8; 32]));
-        }
+    pub(crate) async fn with_secret_env() -> ProcessEnvGuard {
+        let mut guard = ProcessEnvGuard::lock().await;
+        guard.set_managed_secret_key(9);
         guard
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn managed_and_env_backends_resolve_through_same_model() {
-        let _guard = with_secret_env().await;
+        let mut guard = with_secret_env().await;
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         let manager = SecretManager::new(storage.clone());
         let managed = manager
@@ -921,9 +916,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        unsafe {
-            env::set_var("SWAGE_ENV_SECRET_TEST", "env-key");
-        }
+        guard.set_var("SWAGE_ENV_SECRET_TEST", "env-key");
         let env_secret = manager
             .create_secret(CreateSecretRequest {
                 name: "Env provider key".into(),
@@ -956,10 +949,6 @@ pub(crate) mod tests {
             }),
             "audit trail must not leak secret values: {audits:?}"
         );
-
-        unsafe {
-            env::remove_var("SWAGE_ENV_SECRET_TEST");
-        }
     }
 
     fn file_secret(name: &str, path: &Path, pointer: Option<&str>) -> CreateSecretRequest {

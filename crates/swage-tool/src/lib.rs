@@ -15,6 +15,8 @@ pub mod context;
 pub mod delegate;
 pub mod dispatch;
 pub mod filesystem_authority;
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod fixtures;
 pub mod normalisation;
 pub mod output;
 pub mod params;

@@ -35,14 +35,15 @@ use swage_storage::MessageOrigin;
 use swage_storage::model::{
     ApprovalState, NewAgentMessage, NewQueuedTurnInput, Session, ThreadState, Turn, TurnState,
 };
-use swage_storage::store::{
-    INTERRUPTED_TOOL_RESULT, INTERRUPTED_TOOL_STATUS, Storage, TOOL_RESULT_UNAVAILABLE,
-    TOOL_RESULT_UNAVAILABLE_STATUS, TopicStore,
-};
+use swage_storage::store::{Storage, TopicStore};
 
 use crate::state::AppState;
 
 pub(crate) const TURN_SHUTDOWN_REASON: &str = "The gateway shut down while the turn was running.";
+
+/// Why start-up recovery interrupted a turn: the gateway stopped under it
+/// without recording its ending.
+pub(crate) const TURN_RECOVERY_REASON: &str = "The gateway stopped while the turn was running, and the turn was interrupted when it started again.";
 
 pub(crate) const SCHEDULE_INTERRUPTION_REASON: &str =
     "gateway stopped while schedule run was running";
@@ -189,6 +190,11 @@ async fn recover_orphaned_turns_with_lifetime(
                     if !seen_turn_ids.insert(turn.id) {
                         continue;
                     }
+                    // Copied turns are snapshots. Any unfinished calls in them
+                    // describe the branch point and have no execution to recover.
+                    if turn.branch_source_turn_id.is_some() {
+                        continue;
+                    }
                     // A delegating turn that is itself a child — a middle tier
                     // of a nested delegation — is its own parent's to return
                     // to: that parent is told it was cut off, and resuming it
@@ -202,14 +208,29 @@ async fn recover_orphaned_turns_with_lifetime(
                     // A settlement may have failed after a turn completed;
                     // otherwise an outstanding call was cut off. Replay the
                     // explanation that matches the persisted turn state.
-                    let (result, status) = if turn.state == TurnState::Completed {
-                        (TOOL_RESULT_UNAVAILABLE, TOOL_RESULT_UNAVAILABLE_STATUS)
+                    let ending = if turn.state.is_terminal() {
+                        &turn.state
                     } else {
-                        (INTERRUPTED_TOOL_RESULT, INTERRUPTED_TOOL_STATUS)
+                        &TurnState::Interrupted
                     };
+                    let (result, status) = swage_storage::store::started_call_settlement(ending);
                     storage
                         .settle_started_tool_calls(turn.id, result, status)
                         .await?;
+                    // A drain cut off before its turn admitted the queued
+                    // messages leaves them unadmitted — whether the turn is
+                    // still open or shutdown already ended it — and their
+                    // accounts say so rather than wait on a turn that has
+                    // ended. A delegating turn admitted its input before it
+                    // delegated.
+                    if !delegating {
+                        storage
+                            .settle_queued_input(
+                                turn.id,
+                                swage_storage::QueuedInputAdmission::Unreached,
+                            )
+                            .await?;
+                    }
                     if turn.state.is_terminal() && !delegating {
                         continue;
                     }
@@ -225,6 +246,9 @@ async fn recover_orphaned_turns_with_lifetime(
                     // Enqueueing the continuation consumes the delegation
                     // recovery mark. Until then the turn remains recoverable.
                     if !delegating {
+                        storage
+                            .record_turn_failure_message(turn.id, TURN_RECOVERY_REASON)
+                            .await?;
                         storage
                             .update_turn_state(turn.id, TurnState::Interrupted)
                             .await?;
@@ -242,23 +266,30 @@ async fn recover_orphaned_turns_with_lifetime(
     Ok(recovered_turns)
 }
 
-/// Why an incomplete child stopped, as its own record says: the account
-/// the runtime left on its thread when the response was cut short, or the
-/// turn's failure message, or that it stopped short.
+/// Why an incomplete child stopped, as its own record says: the ending
+/// account the runtime left on its thread when the response was cut short,
+/// or the turn's failure message, or that it stopped short.
 async fn incomplete_account(storage: &dyn Storage, child: &Turn) -> Result<String, StorageError> {
-    let account = storage
+    let rows: Vec<_> = storage
         .list_messages_by_thread(child.thread_id)
         .await?
         .into_iter()
-        .rev()
-        .find(|message| {
-            message.turn_id == Some(child.id)
-                && message.origin == MessageOrigin::Platform
-                && message
-                    .content
-                    .starts_with(swage_agent::agent::STOPPED_EARLY_ACCOUNT_PREFIX)
-        })
-        .map(|message| message.content);
+        .filter(|message| message.turn_id == Some(child.id))
+        .collect();
+    let start = swage_storage::model::ending_account_start(&rows, |message| {
+        swage_storage::model::TurnRow {
+            reply: message.role == swage_core::Role::Assistant,
+            origin: message.origin,
+            delivered: message.delivered,
+        }
+    });
+    let account = (start < rows.len()).then(|| {
+        rows[start..]
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
     Ok(account
         .or_else(|| child.failure_message.clone())
         .unwrap_or_else(|| "the turn stopped short of completing".to_owned()))
@@ -399,7 +430,7 @@ async fn resume_delegating_parent(
         .enqueue_delegation_continuation(
             parent.id,
             NewQueuedTurnInput {
-                unattended_only: false,
+                own_turn: false,
                 requested_model: None,
                 turn_options: None,
                 delivery_targets,
@@ -711,6 +742,102 @@ mod tests {
         assert_eq!(n_processing, 0, "no turns should remain Processing");
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recovery_accounts_queued_input_a_cut_off_drain_never_admitted() {
+        recovery_accounts_a_cut_off_drain(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recovery_accounts_queued_input_of_a_turn_shutdown_interrupted() {
+        recovery_accounts_a_cut_off_drain(true).await;
+    }
+
+    /// A drain whose turn never admitted its queued input — still open, or
+    /// already interrupted by the shutdown that cut it off — leaves that
+    /// input accounted refused after recovery, with its message kept.
+    async fn recovery_accounts_a_cut_off_drain(interrupted_by_shutdown: bool) {
+        use swage_storage::store::{
+            MessageStore, SessionStore, ThreadStore, TopicStore, TurnQueueStore,
+        };
+        use swage_storage::turn_input_account::InputOutcome;
+
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let topic = TopicStore::general_scope(storage.as_ref()).await.unwrap();
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap();
+        let thread = ThreadStore::create(
+            storage.as_ref(),
+            swage_storage::model::NewThread {
+                session_id: session.id,
+                agent_id: "gateway".into(),
+            },
+        )
+        .await
+        .unwrap();
+        storage
+            .enqueue_turn_input(NewQueuedTurnInput {
+                own_turn: false,
+                requested_model: None,
+                turn_options: None,
+                delivery_targets: Vec::new(),
+                attended: true,
+                client_id: None,
+                session_id: session.id,
+                thread_id: thread.id,
+                origin: MessageOrigin::User,
+                content: "cut off".into(),
+                attachments: Vec::new(),
+                schedule_run_id: None,
+                channel_message_ids: Vec::new(),
+            })
+            .await
+            .unwrap();
+        // The drain's transaction committed; the gateway stopped before its
+        // turn admitted the input.
+        let drained = storage
+            .drain_queued_turn_inputs(session.id, "gateway")
+            .await
+            .unwrap()
+            .unwrap();
+        if interrupted_by_shutdown {
+            storage
+                .interrupt_turn_for_shutdown(drained.turn.id)
+                .await
+                .unwrap();
+        }
+
+        recover_orphaned_turns(
+            &*storage,
+            &*storage,
+            &MessageRouter::new(storage.clone(), None),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            storage
+                .get_turn(drained.turn.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            TurnState::Interrupted
+        );
+        let accounts = storage.turn_input_accounts(drained.turn.id).await.unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].outcome, InputOutcome::Refused);
+        let kept = storage
+            .list_messages_by_thread(thread.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|message| message.turn_id == Some(drained.turn.id))
+            .count();
+        assert_eq!(kept, 1, "the unadmitted message stays in the transcript");
+    }
+
     #[tokio::test]
     async fn recovery_with_no_orphans_returns_zero() {
         let storage = Arc::new(MockStorage::new());
@@ -731,7 +858,11 @@ mod tests {
         use swage_storage::model::NewToolCall;
         use swage_storage::store::ToolCallStore;
         let (storage, thread_id) = make_sqlite_with_thread().await;
-        for state in [TurnState::Completed, TurnState::Interrupted] {
+        for state in [
+            TurnState::Completed,
+            TurnState::Cancelled,
+            TurnState::Interrupted,
+        ] {
             let turn = storage
                 .create_turn(NewTurn {
                     thread_id,
@@ -782,10 +913,19 @@ mod tests {
                 .unwrap()
                 .pop()
                 .unwrap();
-            let (expected_result, expected_status) = if turn.state == TurnState::Completed {
-                (TOOL_RESULT_UNAVAILABLE, TOOL_RESULT_UNAVAILABLE_STATUS)
-            } else {
-                (INTERRUPTED_TOOL_RESULT, INTERRUPTED_TOOL_STATUS)
+            let (expected_result, expected_status) = match turn.state {
+                TurnState::Completed => (
+                    swage_storage::store::TOOL_RESULT_UNAVAILABLE,
+                    swage_storage::store::TOOL_RESULT_UNAVAILABLE_STATUS,
+                ),
+                TurnState::Cancelled => (
+                    swage_storage::store::CANCELLED_TOOL_RESULT,
+                    swage_storage::store::CANCELLED_TOOL_STATUS,
+                ),
+                _ => (
+                    swage_storage::store::INTERRUPTED_TOOL_RESULT,
+                    swage_storage::store::INTERRUPTED_TOOL_STATUS,
+                ),
             };
             assert_eq!(
                 call.status.as_deref(),
@@ -802,6 +942,109 @@ mod tests {
                 turn.state
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recovery_leaves_a_branchs_unfinished_call_at_the_cut() {
+        use swage_core::Role;
+        use swage_storage::model::{NewMessage, NewToolCall};
+        use swage_storage::store::{MessageStore, ToolCallStore};
+
+        let (storage, thread_id) = make_sqlite_with_thread().await;
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id,
+                agent_id: "gateway".into(),
+                state: TurnState::Processing,
+                user_input: None,
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let call = storage
+            .create_tool_call(NewToolCall {
+                turn_id: turn.id,
+                agent_id: "gateway".into(),
+                call_id: "unfinished".into(),
+                tool: "echo".into(),
+                arguments: "{}".into(),
+                result: None,
+                model_result: None,
+                execution: None,
+                status: None,
+                duration_ms: None,
+                truncated: false,
+                total_bytes: None,
+                provider_round: 0,
+                position: 0,
+                parent_call_id: None,
+                display_summary: None,
+            })
+            .await
+            .unwrap();
+        let reply = storage
+            .create_message(NewMessage {
+                thread_id,
+                attachments: vec![],
+                turn_id: Some(turn.id),
+                role: Role::Assistant,
+                origin: MessageOrigin::Assistant,
+                delivered: false,
+                content: "Still working".into(),
+                position: 0,
+                agent_id: "gateway".into(),
+            })
+            .await
+            .unwrap();
+        let branch = storage
+            .create_branch(thread_id, reply.id, false)
+            .await
+            .unwrap();
+
+        storage
+            .update_tool_call_result(
+                call.id,
+                "successfully finished",
+                "successfully finished",
+                "success",
+                1,
+                false,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        storage
+            .update_turn_state(turn.id, TurnState::Completed)
+            .await
+            .unwrap();
+        let copied = storage
+            .list_turns_by_thread(branch.child_thread_id)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(copied.state, TurnState::BranchPrefix);
+
+        recover_orphaned_turns(
+            storage.as_ref(),
+            storage.as_ref(),
+            &MessageRouter::new(storage.clone(), None),
+        )
+        .await
+        .unwrap();
+
+        let calls = storage.list_tool_calls_by_turn(copied.id).await.unwrap();
+        let [call] = calls.as_slice() else {
+            panic!("expected one copied call")
+        };
+        assert_eq!(call.call_id, "unfinished");
+        assert!(call.status.is_none());
+        assert!(call.result.is_none());
+        assert!(call.model_result.is_none());
+        let source = storage.list_tool_calls_by_turn(turn.id).await.unwrap();
+        assert_eq!(source[0].status.as_deref(), Some("success"));
     }
 
     #[tokio::test]
@@ -1122,7 +1365,7 @@ mod tests {
         for (origin, attended, delivery_targets) in inputs {
             storage
                 .enqueue_turn_input(NewQueuedTurnInput {
-                    unattended_only: false,
+                    own_turn: false,
                     requested_model: None,
                     turn_options: None,
                     delivery_targets: delivery_targets.clone(),
@@ -1372,7 +1615,7 @@ mod tests {
         ] {
             storage
                 .enqueue_turn_input(NewQueuedTurnInput {
-                    unattended_only: false,
+                    own_turn: false,
                     requested_model: None,
                     turn_options: None,
                     delivery_targets,
@@ -1470,7 +1713,7 @@ mod tests {
             .unwrap();
         let rows = storage.list_pending_channel_messages().await.unwrap();
         let input = NewQueuedTurnInput {
-            unattended_only: false,
+            own_turn: false,
             requested_model: None,
             turn_options: None,
             delivery_targets: Vec::new(),
@@ -1495,10 +1738,21 @@ mod tests {
             .update_turn_state(original.turn.id, TurnState::Delegating)
             .await
             .unwrap();
+        let parent_session = storage.get_session(session_id).await.unwrap().unwrap();
+        let child_session = storage
+            .create_session(NewSession {
+                agent_id: "worker".into(),
+                origin: swage_storage::SessionOrigin::Delegation {
+                    parent_session_id: session_id,
+                },
+                ..swage_storage::fixtures::new_session(parent_session.topic_id)
+            })
+            .await
+            .unwrap();
         let child_thread = ThreadStore::create(
             &*storage,
             NewThread {
-                session_id,
+                session_id: child_session.id,
                 agent_id: "worker".into(),
             },
         )
@@ -1679,15 +1933,14 @@ mod tests {
                     // a schedule's or workflow's turn into a person's turn.
                     storage
                         .append_message(swage_storage::model::AppendMessage {
-                            client_id: None,
-                            thread_id: thread.id,
                             turn_id: Some(parent.id),
-                            role: Role::User,
                             origin: MessageOrigin::Delegation,
-                            delivered: false,
-                            content: "A detached child's result.".into(),
-                            attachments: Vec::new(),
                             agent_id: "lead".into(),
+                            ..swage_storage::fixtures::append_message(
+                                thread.id,
+                                Role::User,
+                                "A detached child's result.",
+                            )
                         })
                         .await
                         .unwrap();
@@ -1830,16 +2083,15 @@ mod tests {
         .await;
         storage
             .append_message(AppendMessage {
-                client_id: None,
-                thread_id: child.thread_id,
                 turn_id: Some(child.id),
-                role: Role::User,
                 origin: MessageOrigin::Platform,
-                delivered: false,
-                content: "The reply stopped early: output token limit reached (max_tokens)."
-                    .to_string(),
-                attachments: Vec::new(),
+                delivered: true,
                 agent_id: "drafter".to_string(),
+                ..swage_storage::fixtures::append_message(
+                    child.thread_id,
+                    Role::User,
+                    "The reply stopped early: output token limit reached (max_tokens).".to_string(),
+                )
             })
             .await
             .unwrap();
@@ -1934,7 +2186,7 @@ mod tests {
         for (attended, target) in [(true, chat("person")), (false, chat("channel"))] {
             storage
                 .enqueue_turn_input(NewQueuedTurnInput {
-                    unattended_only: false,
+                    own_turn: false,
                     requested_model: None,
                     turn_options: None,
                     delivery_targets: vec![target],
@@ -1958,7 +2210,11 @@ mod tests {
             .expect("the queued inputs drain into a turn");
         let (person, channel) = (&drained.messages[0], &drained.messages[1]);
         storage
-            .refuse_queued_message(person.id, swage_storage::QueuedMessageRefusal::Kept)
+            .refuse_queued_message(
+                person.id,
+                swage_storage::QueuedMessageRefusal::Kept,
+                "refused",
+            )
             .await
             .unwrap()
             .expect("the person's input takes a failed turn of its own");
@@ -2046,10 +2302,20 @@ mod tests {
             )
             .await
             .unwrap();
+        let child_session = storage
+            .create_session(NewSession {
+                agent_id: "worker".into(),
+                origin: swage_storage::SessionOrigin::Delegation {
+                    parent_session_id: session.id,
+                },
+                ..swage_storage::fixtures::new_session(topic.id)
+            })
+            .await
+            .unwrap();
         let child_thread = ThreadStore::create(
             &*storage,
             NewThread {
-                session_id: session.id,
+                session_id: child_session.id,
                 agent_id: "worker".to_string(),
             },
         )
@@ -2267,10 +2533,20 @@ mod tests {
             })
             .await
             .unwrap();
+        let child_session = storage
+            .create_session(NewSession {
+                agent_id: "worker".into(),
+                origin: swage_storage::SessionOrigin::Delegation {
+                    parent_session_id: session.id,
+                },
+                ..swage_storage::fixtures::new_session(topic.id)
+            })
+            .await
+            .unwrap();
         let child_thread = ThreadStore::create(
             &*storage,
             NewThread {
-                session_id: session.id,
+                session_id: child_session.id,
                 agent_id: "worker".to_string(),
             },
         )
@@ -2355,6 +2631,11 @@ mod tests {
         assert_eq!(count, 1, "pending channel placeholder should be recovered");
         let recovered = storage.get_turn(pending_turn.id).await.unwrap().unwrap();
         assert_eq!(recovered.state, TurnState::Interrupted);
+        assert_eq!(
+            recovered.failure_message.as_deref(),
+            Some(TURN_RECOVERY_REASON),
+            "the record, not only the process log, says why the turn ended"
+        );
     }
 
     #[tokio::test]

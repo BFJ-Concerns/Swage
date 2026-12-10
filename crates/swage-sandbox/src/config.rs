@@ -1,8 +1,9 @@
 //! Sandbox policy projected from the shared wire contract.
 
 pub use swage_protocol::hosting::sandbox::{
-    SandboxPolicy as SandboxConfig, SandboxPolicyError as SandboxConfigError, SubstitutedFile,
+    SandboxPolicyError as SandboxConfigError, SubstitutedFile,
 };
+pub use swage_protocol::sandbox::SandboxPolicy as SandboxConfig;
 
 #[cfg(test)]
 mod tests {
@@ -51,7 +52,6 @@ mod tests {
 
         assert_eq!(config.shutdown_grace_period, Duration::from_secs(5));
         assert_eq!(config.tool_call_timeout, Duration::from_secs(30));
-        assert_eq!(config.llm_request_timeout, Duration::from_secs(60));
     }
 
     #[test]
@@ -60,13 +60,11 @@ mod tests {
             .working_directory("/tmp/agent")
             .shutdown_grace_period(Duration::from_secs(10))
             .tool_call_timeout(Duration::from_secs(15))
-            .llm_request_timeout(Duration::from_secs(120))
             .build()
             .unwrap();
 
         assert_eq!(config.shutdown_grace_period, Duration::from_secs(10));
         assert_eq!(config.tool_call_timeout, Duration::from_secs(15));
-        assert_eq!(config.llm_request_timeout, Duration::from_secs(120));
     }
 
     #[test]

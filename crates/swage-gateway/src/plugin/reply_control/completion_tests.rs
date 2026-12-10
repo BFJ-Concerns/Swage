@@ -176,7 +176,14 @@ async fn reply_controls_and_installed_tools_resolve_catalogue_models() {
     }
     let fixture = fixture(config.clone()).await;
     let state = &fixture.state;
-    state.replace_provider(crate::startup::create_state_provider(state, &config).await);
+    state.replace_provider(
+        crate::startup::create_state_provider(
+            state,
+            &config,
+            &crate::provider_keys::ProviderKeys::new(&state.secret_manager),
+        )
+        .await,
+    );
     fixture
         .storage
         .set_session_selected_model(fixture.session_id, Some("session".into()))

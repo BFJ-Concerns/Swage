@@ -50,7 +50,8 @@ pub(crate) fn openai_reasoning_effort(control: EffortControl) -> Option<String> 
     match control {
         EffortControl::Level { level } => Some(level.as_str().to_string()),
         EffortControl::Disabled => Some("none".to_string()),
-        // A switch is carried only in a field the model names
+        // A switch goes in a field the model names, else in an endpoint's
+        // own switch such as OpenRouter's `reasoning.enabled`
         // (`chat_effort_fields`); there is no level to send.
         EffortControl::Budget { .. } | EffortControl::Enabled | EffortControl::Omitted => None,
     }
@@ -446,9 +447,56 @@ struct Usage {
 /// A single SSE chunk from a streaming response.
 #[derive(Deserialize, Debug)]
 struct StreamingChunk {
+    /// Absent from an error frame, which carries `error` alone.
+    #[serde(default)]
     choices: Vec<StreamingChoice>,
     #[serde(default)]
     usage: Option<Usage>,
+    /// The provider's report of a stream that failed partway, as
+    /// OpenAI-compatible servers send it: `{"error": {"message": …}}`, with
+    /// or without choices beside it.
+    #[serde(default)]
+    error: Option<serde_json::Value>,
+}
+
+/// An error frame read for its reason alone, whatever the rest of it holds.
+#[derive(Deserialize)]
+struct ErrorFrame {
+    #[serde(default)]
+    error: Option<serde_json::Value>,
+    #[serde(default)]
+    usage: Option<serde_json::Value>,
+}
+
+fn stream_usage(usage: &Usage) -> StreamChunk {
+    StreamChunk::Usage(swage_core::TokenUsage {
+        input_tokens: usage.prompt_tokens,
+        output_tokens: usage.completion_tokens,
+    })
+}
+
+/// What an error frame ends the stream with: its usage where the frame
+/// carries a whole one, then the provider's reason.
+fn error_frame_chunks(error: &serde_json::Value, usage: Option<&Usage>) -> Vec<StreamChunk> {
+    usage
+        .map(stream_usage)
+        .into_iter()
+        .chain([StreamChunk::Error {
+            message: stream_error_message(error),
+        }])
+        .collect()
+}
+
+/// The reason an error frame gives: its `message`, or the error itself where
+/// it is a bare string or carries no message.
+fn stream_error_message(error: &serde_json::Value) -> String {
+    match error {
+        serde_json::Value::String(message) => message.clone(),
+        error => error
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(|| format!("provider stream error: {error}"), str::to_owned),
+    }
 }
 
 /// A streaming choice delta.
@@ -569,6 +617,7 @@ impl OpenAiProvider {
             self.config.base_url.clone(),
             self.build_headers(),
             stream,
+            self.config.call_wrapper().cloned(),
         )
     }
 
@@ -687,32 +736,25 @@ impl OpenAiProvider {
     /// an image part switches the message to the typed-parts array, every
     /// part in its original order. Empty content is omitted.
     fn convert_content(parts: &[ContentPart]) -> Option<OpenAiContent> {
-        let has_image = parts
-            .iter()
-            .any(|part| matches!(part, ContentPart::ImageUrl { .. }));
-        if has_image {
-            return Some(OpenAiContent::Parts(
-                parts
-                    .iter()
-                    .map(|part| match part {
-                        ContentPart::Text { text } => {
-                            OpenAiContentPart::Text { text: text.clone() }
-                        }
-                        ContentPart::ImageUrl { url } => OpenAiContentPart::ImageUrl {
-                            image_url: OpenAiImageUrl { url: url.clone() },
-                        },
-                    })
-                    .collect(),
-            ));
+        let mut text = String::new();
+        for part in parts {
+            let ContentPart::Text { text: part } = part else {
+                return Some(OpenAiContent::Parts(
+                    parts
+                        .iter()
+                        .map(|part| match part {
+                            ContentPart::Text { text } => {
+                                OpenAiContentPart::Text { text: text.clone() }
+                            }
+                            ContentPart::ImageUrl { url } => OpenAiContentPart::ImageUrl {
+                                image_url: OpenAiImageUrl { url: url.clone() },
+                            },
+                        })
+                        .collect(),
+                ));
+            };
+            text.push_str(part);
         }
-        let text: String = parts
-            .iter()
-            .filter_map(|part| match part {
-                ContentPart::Text { text } => Some(text.as_str()),
-                ContentPart::ImageUrl { .. } => None,
-            })
-            .collect::<Vec<_>>()
-            .join("");
         (!text.is_empty()).then_some(OpenAiContent::Text(text))
     }
 
@@ -1032,21 +1074,34 @@ impl OpenAiProvider {
         let chunk: StreamingChunk = match serde_json::from_str(&event.data) {
             Ok(chunk) => chunk,
             Err(error) => {
+                // An error frame is read for its reason even where what
+                // else it carries is not a chunk this parser takes, such as
+                // a choice without a `delta` or a `usage` with one count.
+                if let Ok(ErrorFrame {
+                    error: Some(reason),
+                    usage,
+                }) = serde_json::from_str(&event.data)
+                    && !reason.is_null()
+                {
+                    let usage = usage.and_then(|usage| serde_json::from_value(usage).ok());
+                    return error_frame_chunks(&reason, usage.as_ref());
+                }
                 return vec![StreamChunk::Error {
                     message: format!("failed to parse OpenAI SSE payload: {error}"),
                 }];
             }
         };
 
+        // An error frame ends the stream with the provider's reason, whatever
+        // else it carries: a choice beside it finishes as an error, not a reply.
+        if let Some(error) = chunk.error.as_ref().filter(|error| !error.is_null()) {
+            return error_frame_chunks(error, chunk.usage.as_ref());
+        }
+
         // Usage information may arrive in a chunk with empty choices (e.g. the
         // final chunk from OpenAI when stream_options.include_usage is set), or
         // alongside the terminal choice.
-        let usage = chunk.usage.as_ref().map(|usage| {
-            StreamChunk::Usage(swage_core::TokenUsage {
-                input_tokens: usage.prompt_tokens,
-                output_tokens: usage.completion_tokens,
-            })
-        });
+        let usage = chunk.usage.as_ref().map(stream_usage);
 
         if let Some(choice) = chunk.choices.first() {
             reasoning.observe(&choice.delta);
@@ -1416,7 +1471,7 @@ impl LlmProvider for OpenAiProvider {
             let client = match client {
                 Ok(client) => client,
                 Err(error) => {
-                    let _ = tx.send(crate::http::client_build_failure(error));
+                    let _ = tx.send(crate::http::failure_chunk(error));
                     return;
                 }
             };
@@ -1426,9 +1481,7 @@ impl LlmProvider for OpenAiProvider {
             {
                 Ok(s) => s,
                 Err(e) => {
-                    let _ = tx.send(StreamChunk::Error {
-                        message: e.to_string(),
-                    });
+                    let _ = tx.send(crate::http::failure_chunk(e));
                     return;
                 }
             };
@@ -1446,11 +1499,7 @@ impl LlmProvider for OpenAiProvider {
             let terminal = 'events: loop {
                 let event = match sse_stream.next().await {
                     Some(Ok(event)) => event,
-                    Some(Err(error)) => {
-                        break StreamChunk::Error {
-                            message: error.to_string(),
-                        };
-                    }
+                    Some(Err(error)) => break crate::http::failure_chunk(error),
                     None => {
                         break finish
                             .and_then(|chunk| output.observe(chunk))
@@ -1500,7 +1549,7 @@ impl LlmProvider for OpenAiProvider {
             {
                 return;
             }
-            let _ = tx.send(terminal);
+            crate::http::end_reply(&tx, sse_stream.as_mut(), terminal).await;
         })
     }
 }
@@ -1593,6 +1642,37 @@ mod tests {
         assert_eq!(reply, "Take the second.");
         assert_eq!(shown, "Weigh the options.");
         assert_eq!(kept["reasoning_content"], "Weigh the options.");
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_fails_partway_ends_with_the_providers_reason() {
+        let server = crate::test_support::serve_sse_once(
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Half a\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"error\":{\"message\":\"the serving machine went away\"}}\n\n",
+            )
+            .to_owned(),
+        );
+        let provider = OpenAiProvider::from_config(ProviderConfig::new(
+            "test-key",
+            "local-model",
+            server.base_url(),
+        ));
+        let chunks: Vec<_> = provider.stream(empty_completion_request()).collect().await;
+        drop(server);
+        assert!(
+            chunks.iter().any(
+                |chunk| matches!(chunk, StreamChunk::Delta { content } if content == "Half a")
+            ),
+            "{chunks:?}"
+        );
+        assert!(
+            matches!(
+                chunks.last(),
+                Some(StreamChunk::Error { message }) if message == "the serving machine went away"
+            ),
+            "{chunks:?}"
+        );
     }
 
     // --- Message conversion ---
@@ -2982,6 +3062,113 @@ mod tests {
             chunk,
             Some(StreamChunk::Error { message }) if message.contains("failed to parse OpenAI SSE payload")
         ));
+    }
+
+    #[test]
+    fn parse_stream_event_reports_a_provider_error_frame_as_its_reason() {
+        let event = SseEvent {
+            event_type: None,
+            data: r#"{"error":{"message":"the serving machine went away","type":"server_error","code":500}}"#.into(),
+        };
+        let mut acc = ToolCallAccumulator::new();
+        let chunks = OpenAiProvider::parse_stream_event_chunks(
+            &event,
+            &mut acc,
+            &mut false,
+            &mut ChatReasoning::default(),
+        );
+        assert!(
+            matches!(
+                chunks.as_slice(),
+                [StreamChunk::Error { message }] if message == "the serving machine went away"
+            ),
+            "{chunks:?}"
+        );
+    }
+
+    #[test]
+    fn parse_stream_event_ends_an_error_frame_with_choices_as_an_error() {
+        // OpenRouter's form: the error beside a choice finishing as `error`.
+        let event = SseEvent {
+            event_type: None,
+            data: r#"{"id":"gen-1","object":"chat.completion.chunk","error":{"code":502,"message":"upstream overloaded"},"choices":[{"index":0,"delta":{"content":""},"finish_reason":"error"}]}"#.into(),
+        };
+        let mut acc = ToolCallAccumulator::new();
+        let chunks = OpenAiProvider::parse_stream_event_chunks(
+            &event,
+            &mut acc,
+            &mut false,
+            &mut ChatReasoning::default(),
+        );
+        assert!(
+            matches!(
+                chunks.as_slice(),
+                [StreamChunk::Error { message }] if message == "upstream overloaded"
+            ),
+            "{chunks:?}"
+        );
+    }
+
+    #[test]
+    fn parse_stream_event_reads_an_error_frame_whose_other_fields_are_not_a_chunk() {
+        for data in [
+            // A choice with no `delta` beside the error.
+            r#"{"error":{"message":"upstream overloaded"},"choices":[{"index":0,"finish_reason":"error"}]}"#,
+            // A usage with one count.
+            r#"{"error":{"message":"upstream overloaded"},"usage":{"prompt_tokens":12}}"#,
+        ] {
+            let chunks = OpenAiProvider::parse_stream_event_chunks(
+                &SseEvent {
+                    event_type: None,
+                    data: data.into(),
+                },
+                &mut ToolCallAccumulator::new(),
+                &mut false,
+                &mut ChatReasoning::default(),
+            );
+            assert!(
+                matches!(
+                    chunks.as_slice(),
+                    [StreamChunk::Error { message }] if message == "upstream overloaded"
+                ),
+                "{data}: {chunks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_stream_event_keeps_a_whole_usage_beside_an_error_that_is_not_a_chunk() {
+        let chunks = OpenAiProvider::parse_stream_event_chunks(
+            &SseEvent {
+                event_type: None,
+                data: r#"{"error":"model crashed","choices":[{}],"usage":{"prompt_tokens":12,"completion_tokens":3}}"#.into(),
+            },
+            &mut ToolCallAccumulator::new(),
+            &mut false,
+            &mut ChatReasoning::default(),
+        );
+        assert!(
+            matches!(
+                chunks.as_slice(),
+                [
+                    StreamChunk::Usage(swage_core::TokenUsage { input_tokens: 12, output_tokens: 3 }),
+                    StreamChunk::Error { message },
+                ] if message == "model crashed"
+            ),
+            "{chunks:?}"
+        );
+    }
+
+    #[test]
+    fn stream_error_message_reads_a_bare_string_and_keeps_an_error_without_one() {
+        assert_eq!(
+            stream_error_message(&serde_json::json!("model crashed")),
+            "model crashed"
+        );
+        assert_eq!(
+            stream_error_message(&serde_json::json!({"code": 500})),
+            r#"provider stream error: {"code":500}"#
+        );
     }
 
     // --- Response parsing (via serde) ---

@@ -166,6 +166,34 @@ fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
     })
 }
 
+/// The states in which a turn is live: running, or recorded and about to.
+pub(crate) const LIVE_TURN_STATES: &str =
+    "('pending', 'processing', 'awaiting_approval', 'delegating')";
+
+/// The session of the thread a new turn names, as an SQL expression over its
+/// `?2` parameter.
+const TARGET_SESSION: &str = "(SELECT session_id FROM threads WHERE id = ?2)";
+
+/// The conversation-wide live-turn rule, as an SQL condition: `session` (an
+/// SQL expression) has a live turn on any of its threads. A session runs one
+/// turn at a time; the per-thread unique index only backs this for a single
+/// thread.
+pub(crate) fn session_has_live_turn(session: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM turns JOIN threads ON threads.id = turns.thread_id
+                 WHERE threads.session_id = {session} AND turns.state IN {LIVE_TURN_STATES})"
+    )
+}
+
+/// Whether `session` cannot take a turn registered directly: a turn is live
+/// there, or messages wait in its queue for the turn the queue's drain starts.
+fn session_is_taken(session: &str) -> String {
+    format!(
+        "({} OR EXISTS (SELECT 1 FROM turn_queue WHERE session_id = {session}))",
+        session_has_live_turn(session)
+    )
+}
+
 // ---------------------------------------------------------------------------
 // TurnStore
 // ---------------------------------------------------------------------------
@@ -188,10 +216,14 @@ impl TurnStore for SqliteStorage {
 
             let targets = serde_json::to_string(&attribution.delivery_targets)
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-            conn.execute(
-                "INSERT INTO turns (id, thread_id, agent_id, user_input, state, created_at,
+            // A live turn is registered only where the session is free: no
+            // turn live on any of its threads and no message waiting in its
+            // queue, which the session's next turn takes first.
+            let inserted = conn.execute(
+                &format!("INSERT INTO turns (id, thread_id, agent_id, user_input, state, created_at,
                                     parent_turn_id, attended, delivery_targets, automation_owned, client_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+                 WHERE ?12 OR NOT {}", session_is_taken(TARGET_SESSION)),
                 params![
                     id.to_string(),
                     turn.thread_id.to_string(),
@@ -204,10 +236,15 @@ impl TurnStore for SqliteStorage {
                     targets,
                     attribution.automation_owned,
                     attribution.client_id.map(|id| id.to_string()),
+                    turn.state.is_terminal(),
                 ],
             )?;
 
-            Ok(Turn {
+            if inserted == 0 {
+                return Ok(None);
+            }
+
+            Ok(Some(Turn {
                 id,
                 thread_id: turn.thread_id,
                 agent_id: turn.agent_id,
@@ -230,9 +267,12 @@ impl TurnStore for SqliteStorage {
                 branch_source_turn_id: None,
                 attribution,
                 resume_delegation: false,
-            })
+            }))
         })
-        .await
+        .await?
+        .ok_or_else(|| StorageError::ConstraintViolation(
+                "conversation already has a live turn or messages waiting for its next".into(),
+            ))
     }
 
     async fn get_turn(&self, id: Uuid) -> Result<Option<Turn>, StorageError> {
@@ -339,7 +379,28 @@ impl TurnStore for SqliteStorage {
         .await
     }
 
-    async fn force_turn_failure(&self, id: Uuid) -> Result<(), StorageError> {
+    async fn fail_turn(&self, id: Uuid, reason: &str) -> Result<(), StorageError> {
+        self.get_turn(id)
+            .await?
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "turn".into(),
+                id: id.to_string(),
+            })?;
+        let mut reason = reason.to_owned();
+        self.mask(&mut reason);
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE turns SET state = 'failed', completed_at = ?1,
+                                  failure_message = COALESCE(failure_message, ?2)
+                 WHERE id = ?3 AND state NOT IN ('completed', 'refused', 'incomplete', 'failed', 'interrupted', 'cancelled', 'branch_prefix')",
+                params![Utc::now().to_rfc3339(), reason, id.to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn force_turn_failure(&self, id: Uuid, reason: &str) -> Result<(), StorageError> {
         let _current = self
             .get_turn(id)
             .await?
@@ -351,12 +412,15 @@ impl TurnStore for SqliteStorage {
         // Deliberately no terminal guard: the record durability escalation
         // must be able to fail a turn the agent already marked Completed —
         // a known-incomplete record must not stand as a completed turn.
+        let mut reason = reason.to_owned();
+        self.mask(&mut reason);
         self.with_conn(move |conn| {
             let now_str = Utc::now().to_rfc3339();
             conn.execute(
-                "UPDATE turns SET state = 'failed', completed_at = COALESCE(completed_at, ?1)
+                "UPDATE turns SET state = 'failed', completed_at = COALESCE(completed_at, ?1),
+                                  failure_message = COALESCE(failure_message, ?3)
                  WHERE id = ?2",
-                params![&now_str, id.to_string()],
+                params![&now_str, id.to_string(), reason],
             )?;
             Ok(())
         })
@@ -599,23 +663,81 @@ mod tests {
         (storage, session.id, thread_id)
     }
 
-    async fn insert_thread(storage: &SqliteStorage, session_id: Uuid, agent_id: &str) -> Uuid {
-        let thread_id = Uuid::new_v4();
-        let now = Utc::now().to_rfc3339();
-        let agent_id = agent_id.to_string();
+    async fn thread_in_new_session(
+        storage: &SqliteStorage,
+        topic_id: Uuid,
+        agent_id: &str,
+    ) -> Uuid {
+        let session = storage
+            .create_session(NewSession {
+                agent_id: agent_id.to_owned(),
+                ..crate::fixtures::new_session(topic_id)
+            })
+            .await
+            .unwrap();
+        crate::store::ThreadStore::create(
+            storage,
+            crate::model::NewThread {
+                session_id: session.id,
+                agent_id: agent_id.to_owned(),
+            },
+        )
+        .await
+        .unwrap()
+        .id
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_turn_carries_its_reason_and_an_ended_turn_keeps_its_ending() {
+        let (storage, thread_id) = make_thread().await;
+        let open = storage.create_turn(new_turn(thread_id)).await.unwrap();
         storage
-            .with_conn(move |conn| {
-                conn.execute(
-                    "INSERT INTO threads (id, session_id, agent_id, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?4)",
-                    params![thread_id.to_string(), session_id.to_string(), agent_id, now],
+            .fail_turn(open.id, "the provider refused")
+            .await
+            .unwrap();
+        let failed = storage.get_turn(open.id).await.unwrap().unwrap();
+        assert_eq!(failed.state, TurnState::Failed);
+        assert_eq!(
+            failed.failure_message.as_deref(),
+            Some("the provider refused")
+        );
+        assert!(failed.completed_at.is_some());
+
+        let ended = storage.create_turn(new_turn(thread_id)).await.unwrap();
+        storage
+            .update_turn_state(ended.id, TurnState::Cancelled)
+            .await
+            .unwrap();
+        storage.fail_turn(ended.id, "too late").await.unwrap();
+        let kept = storage.get_turn(ended.id).await.unwrap().unwrap();
+        assert_eq!(kept.state, TurnState::Cancelled);
+        assert_eq!(kept.failure_message, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_whose_reason_cannot_be_kept_is_not_failed() {
+        let (storage, thread_id) = make_thread().await;
+        let turn = storage.create_turn(new_turn(thread_id)).await.unwrap();
+        storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER reject_reason BEFORE UPDATE OF failure_message ON turns
+                     BEGIN SELECT RAISE(FAIL, 'injected explanation-write failure'); END;",
                 )?;
                 Ok(())
             })
             .await
             .unwrap();
-
-        thread_id
+        storage
+            .fail_turn(turn.id, "the provider refused")
+            .await
+            .expect_err("the reason cannot be written");
+        let open = storage.get_turn(turn.id).await.unwrap().unwrap();
+        assert_eq!(
+            open.state,
+            TurnState::Pending,
+            "the turn is not failed without why"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -636,9 +758,16 @@ mod tests {
         assert_eq!(unchanged.state, TurnState::Completed);
 
         // …which is exactly why the durability escalation has its own write.
-        storage.force_turn_failure(turn.id).await.unwrap();
+        storage
+            .force_turn_failure(turn.id, "the record is incomplete")
+            .await
+            .unwrap();
         let forced = storage.get_turn(turn.id).await.unwrap().unwrap();
         assert_eq!(forced.state, TurnState::Failed);
+        assert_eq!(
+            forced.failure_message.as_deref(),
+            Some("the record is incomplete")
+        );
         assert!(forced.completed_at.is_some());
     }
 
@@ -807,9 +936,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn find_in_progress_by_agent_filters_by_agent_id() {
         let (storage, session_id, thread_id) = make_session_thread().await;
-        let agent_b_thread_id = insert_thread(&storage, session_id, "agent-b").await;
-        let completed_agent_a_thread_id = insert_thread(&storage, session_id, "agent-a").await;
-        let approval_agent_a_thread_id = insert_thread(&storage, session_id, "agent-a").await;
+        let topic_id = storage
+            .get_session(session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .topic_id;
+        let agent_b_thread_id = thread_in_new_session(&storage, topic_id, "agent-b").await;
+        let completed_agent_a_thread_id =
+            thread_in_new_session(&storage, topic_id, "agent-a").await;
+        let approval_agent_a_thread_id = thread_in_new_session(&storage, topic_id, "agent-a").await;
 
         // Create turns for two different agents.
         let t1 = storage
@@ -917,6 +1053,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn child_turns_list_by_parent_in_creation_order() {
         let (storage, session_id, parent_thread) = make_session_thread().await;
+        let topic_id = storage
+            .get_session(session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .topic_id;
         let parent = storage
             .create_turn(NewTurn {
                 thread_id: parent_thread,
@@ -929,7 +1071,7 @@ mod tests {
             .unwrap();
         let mut children = Vec::new();
         for name in ["child-a", "child-b"] {
-            let thread = insert_thread(&storage, session_id, name).await;
+            let thread = thread_in_new_session(&storage, topic_id, name).await;
             children.push(
                 storage
                     .create_turn(NewTurn {

@@ -8,8 +8,9 @@ use swage_core::StorageError;
 use crate::model::{
     GatewayInterruptionCounts, NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowRunEvent,
     NewWorkflowRunHold, NewWorkflowRunHoldRejection, NewWorkflowScript, WorkflowHoldSettlement,
-    WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunHoldAnswer, WorkflowRunHoldRecord,
-    WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord, WorkflowScriptVersion,
+    WorkflowJournalRecord, WorkflowRunEventRecord, WorkflowRunFinalisation, WorkflowRunHoldAnswer,
+    WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord, WorkflowRunRecord, WorkflowScriptRecord,
+    WorkflowScriptVersion,
 };
 use crate::sqlite::SqliteStorage;
 use crate::store::WorkflowStore;
@@ -767,67 +768,142 @@ impl WorkflowStore for SqliteStorage {
         })
         .await
     }
-    async fn try_cancel_parked_workflow_run(
+    async fn try_finalise_workflow_run(
         &self,
         id: Uuid,
-        account: serde_json::Value,
-        journal_error: Option<&str>,
-        journal_termination: Option<serde_json::Value>,
-    ) -> Result<bool, StorageError> {
-        let account = serde_json::to_string(&account)
-            .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
-        let journal_error = journal_error.map(str::to_string);
-        let journal_termination = journal_termination
-            .map(|value| serde_json::to_string(&value))
-            .transpose()
-            .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
-        let now = Utc::now().to_rfc3339();
+        finalisation: WorkflowRunFinalisation,
+    ) -> Result<Option<Vec<WorkflowJournalRecord>>, StorageError> {
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
             let run_id = id.to_string();
+            let now = Utc::now().to_rfc3339();
             let claimed = tx.execute(
-                "UPDATE workflow_runs \
-                 SET state='cancelled', terminal_account_json=?2, final_output_json=NULL, \
-                     handover_json=NULL, error_message=NULL, wake_at=NULL, timer_wake_at=NULL, completed_at=?3 \
-                 WHERE id=?1 AND state='parked'",
-                params![run_id, account, now],
-            )? > 0;
+                "UPDATE workflow_runs
+                 SET state=?2, terminal_account_json=?3, final_output_json=?4,
+                     handover_json=?5, error_message=?6, wake_at=NULL, timer_wake_at=NULL,
+                     completed_at=?7
+                 WHERE id=?1 AND state=?8",
+                params![
+                    run_id,
+                    finalisation.state,
+                    finalisation.account.to_string(),
+                    finalisation.output.map(|value| value.to_string()),
+                    finalisation.handover.map(|value| value.to_string()),
+                    finalisation.error,
+                    now,
+                    finalisation.expected_state,
+                ],
+            )? == 1;
             if !claimed {
-                tx.commit()?;
-                return Ok(false);
+                return Ok(Ok(None));
             }
             tx.execute("UPDATE workflow_run_holds SET state='closed' WHERE run_id=?1 AND state='open'", [&run_id])?;
-            if let Some(error) = journal_error {
-                let entry_ids = {
+            let (count, mut order): (i64, i64) = tx.query_row(
+                "SELECT COUNT(*), COALESCE(MAX(completed_order), 0) FROM workflow_journal WHERE run_id=?1",
+                [&run_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if count as usize != finalisation.journal_len || order as u64 != finalisation.journal_last_completion {
+                return Ok(Err(StorageError::QueryFailed(
+                    "workflow journal changed before finalisation".into(),
+                )));
+            }
+            let mut entries = Vec::new();
+            if let Some(mut settlement) = finalisation.cut_short {
+                let started = {
                     let mut statement = tx.prepare(
-                        "SELECT id FROM workflow_journal \
-                         WHERE run_id=?1 AND status='started' ORDER BY seq ASC",
+                        "SELECT id FROM workflow_journal
+                         WHERE run_id=?1 AND status='started' AND kind!='terminal_budget' ORDER BY seq",
                     )?;
                     statement
-                        .query_map([&run_id], |row| row.get::<_, String>(0))?
+                        .query_map([&run_id], |row| uuid(row.get(0)?))?
                         .collect::<Result<Vec<_>, _>>()?
                 };
-                let mut completed_order: i64 = tx.query_row(
-                    "SELECT COALESCE(MAX(completed_order), 0) FROM workflow_journal WHERE run_id=?1",
-                    [&run_id],
-                    |row| row.get(0),
-                )?;
-                for entry_id in entry_ids {
-                    completed_order += 1;
+                let termination = settlement.termination.to_string();
+                for entry_id in started {
+                    order += 1;
+                    let metadata = settlement.metadata.remove(&entry_id).map(|value| value.to_string());
                     tx.execute(
-                        "UPDATE workflow_journal \
-                         SET status='failed', error_message=?2, completed_order=?3, completed_at=?4, \
-                             termination_json=?5 \
+                        "UPDATE workflow_journal
+                         SET status='failed', error_message=?2, completed_order=?3, completed_at=?4,
+                             termination_json=?5, terminal_metadata_json=COALESCE(?6, terminal_metadata_json)
                          WHERE id=?1",
-                        params![entry_id, error, completed_order, now, journal_termination],
+                        params![entry_id.to_string(), settlement.error, order, now, termination, metadata],
                     )?;
+                    entries.push(entry_id);
                 }
             }
+            for (closure, result) in finalisation.held_worker_closures {
+                let id = Uuid::new_v4();
+                order += 1;
+                tx.execute(
+                    "INSERT INTO workflow_journal (id, run_id, seq, completed_order, kind, status,
+                        args_hash, request_json, result_json, started_at, completed_at)
+                     VALUES (?1, ?2, ?3, ?4, 'worker', 'completed', ?5, ?6, ?7, ?8, ?8)",
+                    params![id.to_string(), run_id, closure.seq as i64, order, closure.args_hash,
+                        closure.request.to_string(), result.to_string(), now],
+                )?;
+                entries.push(id);
+            }
+            let intent = finalisation.budget_intent;
+            // A terminal reading from an earlier gateway can survive
+            // interrupted finalisation. Reuse it unless more workers have
+            // settled since it was taken.
+            let previous = tx.query_row(
+                "SELECT audit.id, audit.status, audit.args_hash, EXISTS(
+                    SELECT 1 FROM workflow_journal AS worker
+                    WHERE worker.run_id=audit.run_id AND worker.kind='agent_call'
+                        AND worker.completed_order > audit.completed_order
+                 )
+                 FROM workflow_journal AS audit
+                 WHERE audit.run_id=?1 AND audit.kind='terminal_budget'",
+                [&run_id],
+                |row| Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, bool>(3)?,
+                )),
+            ).optional()?;
+            let budget_id = match previous {
+                Some((_, _, hash, _)) if hash != intent.args_hash => {
+                    return Ok(Err(StorageError::QueryFailed(
+                        "terminal budget intent does not match".into(),
+                    )));
+                }
+                Some((_, status, _, false)) if status == "completed" => None,
+                Some((id, _, _, _)) => Some(uuid(id)?),
+                None => {
+                    let id = Uuid::new_v4();
+                    tx.execute(
+                        "INSERT INTO workflow_journal (id, run_id, seq, kind, status, args_hash, request_json, started_at)
+                         VALUES (?1, ?2, ?3, 'terminal_budget', 'started', ?4, ?5, ?6)",
+                        params![id.to_string(), run_id, intent.seq as i64, intent.args_hash, intent.request.to_string(), now],
+                    )?;
+                    Some(id)
+                }
+            };
+            if let Some(id) = budget_id {
+                tx.execute(
+                    "UPDATE workflow_journal
+                     SET status='completed', result_json=?2, completed_order=?3, completed_at=?4,
+                         error_message=NULL, termination_json=NULL
+                     WHERE id=?1",
+                    params![id.to_string(), finalisation.budget_reading.to_string(), order + 1, now],
+                )?;
+                entries.push(id);
+            }
+            let entries = entries.into_iter().map(|id| tx.query_row(
+                &format!("SELECT {JOURNAL_COLUMNS} FROM workflow_journal WHERE id=?1"),
+                [id.to_string()],
+                journal_row,
+            )).collect::<Result<Vec<_>, _>>()?;
             tx.commit()?;
-            Ok(true)
+            Ok(Ok(Some(entries)))
         })
-        .await
+        .await?
     }
+
     async fn record_gateway_interruption(
         &self,
         detected_at: DateTime<Utc>,
@@ -1394,50 +1470,6 @@ impl WorkflowStore for SqliteStorage {
             entity: "workflow journal entry".to_string(),
             id: id.to_string(),
         })?
-    }
-
-    async fn cut_short_workflow_journal_entry(
-        &self,
-        id: Uuid,
-        termination: serde_json::Value,
-        error_message: &str,
-    ) -> Result<WorkflowJournalRecord, StorageError> {
-        let termination = serde_json::to_string(&termination)
-            .map_err(|e| StorageError::QueryFailed(e.to_string()))?;
-        let error_message = error_message.to_string();
-        let now = Utc::now();
-        self.with_conn(move |conn| {
-            let tx = conn.unchecked_transaction()?;
-            let run_id: String = tx.query_row(
-                "SELECT run_id FROM workflow_journal WHERE id=?1",
-                [id.to_string()],
-                |row| row.get(0),
-            )?;
-            let order: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(completed_order),0)+1 FROM workflow_journal WHERE run_id=?1",
-                [run_id],
-                |row| row.get(0),
-            )?;
-            tx.execute(
-                "UPDATE workflow_journal SET status='failed', error_message=?2, \
-                 termination_json=?3, completed_order=?4, completed_at=?5 \
-                 WHERE id=?1 AND status='started'",
-                params![
-                    id.to_string(),
-                    error_message,
-                    termination,
-                    order,
-                    now.to_rfc3339()
-                ],
-            )?;
-            tx.commit()?;
-            conn.query_row(
-                &format!("SELECT {JOURNAL_COLUMNS} FROM workflow_journal WHERE id=?1"),
-                [id.to_string()],
-                journal_row,
-            )
-        })
-        .await
     }
 
     async fn list_workflow_journal(
