@@ -892,14 +892,24 @@ pub fn validate_resolved_catalog_references(
         if let Some(model) = model
             && !model_catalogue_contains(&config.models, model)
         {
+            let switched_off =
+                config.models.withheld.iter().any(|(id, entry)| {
+                    id == model || entry.aliases.iter().any(|alias| alias == model)
+                });
+            let message = if switched_off {
+                format!(
+                    "context.{field} names model '{model}', which is switched off; choose another \
+                     model for context.{field}, or clear it, before switching this one off"
+                )
+            } else {
+                format!(
+                    "context.{field} references '{model}', which is neither a model entry nor an alias of one"
+                )
+            };
             problems.push(make_problem(
                 file_path,
                 Some(format!("context.{field}")),
-                ConfigProblemKind::SemanticError {
-                    message: format!(
-                        "context.{field} references '{model}', which is neither a model entry nor an alias of one"
-                    ),
-                },
+                ConfigProblemKind::SemanticError { message },
             ));
         }
     }
@@ -2528,6 +2538,36 @@ message_ttl_secs = 86400
             fields,
             ["context.diagnosis_synthesis_model"],
             "an alias resolves; an unknown name does not: {problems:?}"
+        );
+    }
+
+    /// A diagnosis setting naming a switched-off model is refused in words
+    /// that name the setting and say the model is switched off.
+    #[test]
+    fn a_diagnosis_model_switched_off_is_refused_by_its_setting() {
+        let mut config = ResolvedConfig::default();
+        config.models.withheld.insert(
+            "deep".into(),
+            crate::ModelEndpointConfig {
+                provider_id: "p".into(),
+                model_id: "d".into(),
+                offered: false,
+                ..Default::default()
+            },
+        );
+        config.runtime.context.diagnosis_synthesis_model = Some("deep".into());
+        let problems = validate_resolved_catalog_references(&config, Path::new("config.toml"));
+        let message = problems
+            .iter()
+            .find(|problem| {
+                problem.field_path.as_deref() == Some("context.diagnosis_synthesis_model")
+            })
+            .map(ToString::to_string)
+            .expect("the setting is refused");
+        assert!(
+            message.contains("switched off")
+                && message.contains("context.diagnosis_synthesis_model"),
+            "{message}"
         );
     }
 
