@@ -394,9 +394,28 @@ struct Usage {
 /// A single SSE chunk from a streaming response.
 #[derive(Deserialize, Debug)]
 struct StreamingChunk {
+    /// Absent from an error frame, which carries `error` alone.
+    #[serde(default)]
     choices: Vec<StreamingChoice>,
     #[serde(default)]
     usage: Option<Usage>,
+    /// The provider's report of a stream that failed partway, as
+    /// OpenAI-compatible servers send it: `{"error": {"message": …}}`, with
+    /// or without choices beside it.
+    #[serde(default)]
+    error: Option<serde_json::Value>,
+}
+
+/// The reason an error frame gives: its `message`, or the error itself where
+/// it is a bare string or carries no message.
+fn stream_error_message(error: &serde_json::Value) -> String {
+    match error {
+        serde_json::Value::String(message) => message.clone(),
+        error => error
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(|| format!("provider stream error: {error}"), str::to_owned),
+    }
 }
 
 /// A streaming choice delta.
@@ -924,6 +943,17 @@ impl OpenAiProvider {
             })
         });
 
+        // An error frame ends the stream with the provider's reason, whatever
+        // else it carries: a choice beside it finishes as an error, not a reply.
+        if let Some(error) = chunk.error.as_ref().filter(|error| !error.is_null()) {
+            return usage
+                .into_iter()
+                .chain([StreamChunk::Error {
+                    message: stream_error_message(error),
+                }])
+                .collect();
+        }
+
         if let Some(choice) = chunk.choices.first() {
             reasoning.observe(&choice.delta);
             // Accumulate streaming tool calls.
@@ -1377,6 +1407,37 @@ mod tests {
         assert!(
             usage_position < done_position,
             "usage must reach the caller before completion"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_fails_partway_ends_with_the_providers_reason() {
+        let server = crate::test_support::serve_sse_once(
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Half a\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"error\":{\"message\":\"the serving machine went away\"}}\n\n",
+            )
+            .to_owned(),
+        );
+        let provider = OpenAiProvider::from_config(ProviderConfig::new(
+            "test-key",
+            "local-model",
+            server.base_url(),
+        ));
+        let chunks: Vec<_> = provider.stream(empty_completion_request()).collect().await;
+        drop(server);
+        assert!(
+            chunks.iter().any(
+                |chunk| matches!(chunk, StreamChunk::Delta { content } if content == "Half a")
+            ),
+            "{chunks:?}"
+        );
+        assert!(
+            matches!(
+                chunks.last(),
+                Some(StreamChunk::Error { message }) if message == "the serving machine went away"
+            ),
+            "{chunks:?}"
         );
     }
 
@@ -2716,6 +2777,63 @@ mod tests {
             chunk,
             Some(StreamChunk::Error { message }) if message.contains("failed to parse OpenAI SSE payload")
         ));
+    }
+
+    #[test]
+    fn parse_stream_event_reports_a_provider_error_frame_as_its_reason() {
+        let event = SseEvent {
+            event_type: None,
+            data: r#"{"error":{"message":"the serving machine went away","type":"server_error","code":500}}"#.into(),
+        };
+        let mut acc = ToolCallAccumulator::new();
+        let chunks = OpenAiProvider::parse_stream_event_chunks(
+            &event,
+            &mut acc,
+            &mut false,
+            &mut ChatReasoning::default(),
+        );
+        assert!(
+            matches!(
+                chunks.as_slice(),
+                [StreamChunk::Error { message }] if message == "the serving machine went away"
+            ),
+            "{chunks:?}"
+        );
+    }
+
+    #[test]
+    fn parse_stream_event_ends_an_error_frame_with_choices_as_an_error() {
+        // OpenRouter's form: the error beside a choice finishing as `error`.
+        let event = SseEvent {
+            event_type: None,
+            data: r#"{"id":"gen-1","object":"chat.completion.chunk","error":{"code":502,"message":"upstream overloaded"},"choices":[{"index":0,"delta":{"content":""},"finish_reason":"error"}]}"#.into(),
+        };
+        let mut acc = ToolCallAccumulator::new();
+        let chunks = OpenAiProvider::parse_stream_event_chunks(
+            &event,
+            &mut acc,
+            &mut false,
+            &mut ChatReasoning::default(),
+        );
+        assert!(
+            matches!(
+                chunks.as_slice(),
+                [StreamChunk::Error { message }] if message == "upstream overloaded"
+            ),
+            "{chunks:?}"
+        );
+    }
+
+    #[test]
+    fn stream_error_message_reads_a_bare_string_and_keeps_an_error_without_one() {
+        assert_eq!(
+            stream_error_message(&serde_json::json!("model crashed")),
+            "model crashed"
+        );
+        assert_eq!(
+            stream_error_message(&serde_json::json!({"code": 500})),
+            r#"provider stream error: {"code":500}"#
+        );
     }
 
     // --- Response parsing (via serde) ---
