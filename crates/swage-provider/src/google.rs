@@ -28,6 +28,10 @@ use crate::provider::{
 };
 use swage_config::effort_control::google_effort_capability;
 
+/// Where the Google File API serves an uploaded resource: the only address
+/// Gemini reads as an image's `fileData.fileUri`.
+pub const FILE_SERVICE_PREFIX: &str = "https://generativelanguage.googleapis.com/";
+
 /// The name this adapter's reasoning is kept under when its configuration
 /// names no provider.
 const ADAPTER: &str = "google";
@@ -814,11 +818,16 @@ impl GoogleProvider {
     }
 
     /// An image reference in Gemini's own terms: a base64 `data:` URL is
-    /// carried inline as bytes, and any other reference becomes a
-    /// `fileData.fileUri`, which addresses a resource already held by the
-    /// Google File API. Gemini fetches nothing, so the intake gate admits
-    /// only references of those two forms.
+    /// carried inline as bytes, and a Google File API address becomes a
+    /// `fileData.fileUri`. Gemini fetches nothing, so the intake gate admits
+    /// only references of those two forms to a turn on it; any other, which
+    /// a turn on another provider admitted earlier in the conversation, is
+    /// sent as a note that it was attached, since Gemini refuses a request
+    /// whose `fileUri` is not its own.
     fn image_part(url: &str) -> GeminiPart {
+        if !url.starts_with("data:") && !url.starts_with(FILE_SERVICE_PREFIX) {
+            return text_part(swage_core::model_images::IMAGE_ADDRESS_NOT_SENT, None);
+        }
         if let Some((mime_type, data)) = url.strip_prefix("data:").and_then(|data_url| {
             let (metadata, data) = data_url.split_once(',')?;
             let mime_type = metadata.strip_suffix(";base64")?;
@@ -1459,6 +1468,32 @@ mod tests {
                 {"fileData": {
                     "fileUri": "https://generativelanguage.googleapis.com/v1beta/files/abc123"
                 }}
+            ])
+        );
+    }
+
+    /// An image attached by web address on a turn served elsewhere reaches
+    /// Gemini as a note, never as a `fileUri` it would refuse.
+    #[test]
+    fn an_image_at_a_web_address_is_sent_as_a_note() {
+        let message = ChatMessage::new_parts(
+            Role::User,
+            vec![
+                ContentPart::Text {
+                    text: "What is this?".into(),
+                },
+                ContentPart::ImageUrl {
+                    url: "https://example.test/cat.png".into(),
+                },
+            ],
+        );
+        let json =
+            serde_json::to_value(GoogleProvider::convert_messages(&[&message], &|_| true)).unwrap();
+        assert_eq!(
+            json[0]["parts"],
+            serde_json::json!([
+                {"text": "What is this?"},
+                {"text": swage_core::model_images::IMAGE_ADDRESS_NOT_SENT},
             ])
         );
     }
