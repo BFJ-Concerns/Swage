@@ -81,29 +81,69 @@ fn create_private_file(_path: &Path) -> std::io::Result<()> {
 
 impl SqliteStorage {
     /// Open a file-backed database: build the schema into a new one, carry
-    /// forward one a carried release made, and refuse any other that this
-    /// build's schema did not build, before a byte of it is written.
+    /// forward one with the schema of a release this build carries from, and
+    /// refuse any other whose schema is not this build's, before a byte of it
+    /// is written.
     /// A database this creates is readable by the account alone; SQLite
     /// gives its journal files the database's permissions.
+    ///
+    /// The caller holds the store's data root: no other process opens or
+    /// carries the store while this runs.
     pub fn open(path: &Path) -> Result<Self, StorageError> {
-        match standing::read(path)? {
-            Standing::Empty => create_private_file(path)
-                .map_err(|e| StorageError::ConnectionFailed(e.to_string()))?,
-            Standing::Current => {}
-            Standing::MadeBy(release) => carry::forward(path, release)?,
-        }
+        Self::open_among(path, release_steps::CARRIED)
+    }
+
+    /// [`Self::open`], carrying forward from the releases `carried`.
+    fn open_among(path: &Path, carried: &[release_steps::Release]) -> Result<Self, StorageError> {
+        Self::carry_among(path, carried)?;
         let conn =
             Connection::open(path).map_err(|e| StorageError::ConnectionFailed(e.to_string()))?;
         Self::configure_and_open(conn)
     }
 
+    /// Bring the store at `path` to this build's form without opening it for
+    /// use: carry it forward where its schema is a carried release's, and
+    /// return that release. A new store is created empty, and a store whose
+    /// schema is neither this build's nor a carried release's is refused
+    /// with no byte written, as [`Self::open`] refuses it. The caller holds
+    /// the store's data root, as for [`Self::open`].
+    pub fn carry_forward(path: &Path) -> Result<Option<&'static str>, StorageError> {
+        Self::carry_among(path, release_steps::CARRIED)
+    }
+
+    fn carry_among<'a>(
+        path: &Path,
+        carried: &'a [release_steps::Release],
+    ) -> Result<Option<&'a str>, StorageError> {
+        match standing::read(path, carried)? {
+            Standing::Empty => {
+                create_private_file(path)
+                    .map_err(|e| StorageError::ConnectionFailed(e.to_string()))?;
+                Ok(None)
+            }
+            Standing::Current => Ok(None),
+            Standing::CarriedBeside => {
+                carry::finish(path)?;
+                Ok(None)
+            }
+            Standing::ReleaseSchema(release) => {
+                carry::forward(path, carried, release)?;
+                Ok(Some(carried[release].version))
+            }
+        }
+    }
+
     /// Whether [`Self::open`] would take the store at `path`, read without
-    /// writing to it: the refusal `open` would give for a store that neither
-    /// this build nor a release it carries from made. A caller that writes
-    /// beside the store before opening it asks this first, so a refused data
-    /// root is left as it was.
-    pub fn check_known(path: &Path) -> Result<(), StorageError> {
-        standing::read(path).map(|_| ())
+    /// writing to it: the refusal `open` would give for a store whose schema
+    /// is neither this build's nor that of a release it carries from, and
+    /// otherwise the release whose schema the store has where opening it
+    /// carries it forward. A caller that writes beside the store before
+    /// opening it asks this first, so a refused data root is left as it was.
+    pub fn check_known(path: &Path) -> Result<Option<&'static str>, StorageError> {
+        Ok(match standing::read(path, release_steps::CARRIED)? {
+            Standing::ReleaseSchema(release) => Some(release_steps::CARRIED[release].version),
+            Standing::Empty | Standing::Current | Standing::CarriedBeside => None,
+        })
     }
 
     /// The releases whose stores [`Self::open`] carries forward, oldest

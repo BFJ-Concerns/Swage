@@ -56,6 +56,7 @@ pub mod codex;
 pub mod completion_record;
 pub mod config_change;
 pub mod context;
+pub mod data_root_lock;
 pub mod device;
 pub mod egress;
 pub mod error;

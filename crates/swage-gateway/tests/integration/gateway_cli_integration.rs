@@ -600,9 +600,9 @@ fn files_below(directory: &std::path::Path) -> std::collections::BTreeMap<String
 }
 
 /// A data root whose store another build made is refused by `gateway start`,
-/// detached or in the foreground, before anything under it is written: no
-/// log, no stale metadata cleared, no regenerated files, and the store in its
-/// one file as that build left it.
+/// detached or in the foreground, and by `gateway restart`, before anything
+/// under it is written: no log, no stale metadata cleared, no regenerated
+/// files, and the store in its one file as that build left it.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn gateway_start_refuses_another_builds_data_root_leaving_its_bytes() {
@@ -627,6 +627,50 @@ async fn gateway_start_refuses_another_builds_data_root_leaving_its_bytes() {
         .unwrap();
     let before = files_below(&root);
 
+    for command in [
+        &["gateway", "start"][..],
+        &["gateway", "start", "--foreground"],
+        &["gateway", "restart"],
+    ] {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_swage"))
+            .env("SWAGE_HOME", &root)
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .args(command)
+            .args(["--host", "127.0.0.1", "--port", "0"])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(!output.status.success(), "refused: {command:?}");
+        assert!(stderr.contains("will not open the store"), "{stderr}");
+        assert!(stderr.contains("left as it was"), "{stderr}");
+        assert!(
+            files_below(&root) == before,
+            "the refused root keeps every file and byte: {command:?}"
+        );
+    }
+}
+
+/// A start on a data root another start or gateway holds is refused before
+/// it reads or writes anything there.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn gateway_start_refuses_a_data_root_another_start_holds() {
+    let scratch = crate::support::scratch_tempdir();
+    let root = scratch.path().join("root");
+    let runtime = scratch.path().join("runtime");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&runtime).unwrap();
+    // Metadata a killed gateway left: a start that took the root would clear it.
+    swage_client::runtime::RuntimeMetadata::new(999_999_999, "http://127.0.0.1:9".into())
+        .save_to(&root.join("run/metadata.json"))
+        .unwrap();
+    let before = files_below(&root);
+    let held = std::fs::File::open(&root).unwrap();
+    held.lock().unwrap();
+
     for foreground in [false, true] {
         let mut start = tokio::process::Command::new(env!("CARGO_BIN_EXE_swage"));
         start
@@ -644,11 +688,13 @@ async fn gateway_start_refuses_another_builds_data_root_leaving_its_bytes() {
             !output.status.success(),
             "refused (foreground: {foreground})"
         );
-        assert!(stderr.contains("will not open the store"), "{stderr}");
-        assert!(stderr.contains("left as it was"), "{stderr}");
+        assert!(
+            stderr.contains("Another gateway is running or starting"),
+            "{stderr}"
+        );
         assert!(
             files_below(&root) == before,
-            "the refused root keeps every file and byte (foreground: {foreground})"
+            "the held root keeps every file and byte (foreground: {foreground})"
         );
     }
 }

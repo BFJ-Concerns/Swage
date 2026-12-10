@@ -24,10 +24,12 @@ pub async fn run(args: &RestartArgs) -> Result<(), ClientError> {
                     },
                 )?;
             explicit_bind = super::recovery::recover_explicit_bind(metadata.pid);
+            refuse_unknown_store(environment.swage_home())?;
             super::stop::run_with_metadata(&stop_args, &metadata, &metadata_path).await?;
             Some(environment)
         }
         None => {
+            refuse_unknown_store(&swage_config::discovery::effective_root_path())?;
             if let Err(error) = super::stop::run(&stop_args).await
                 && !matches!(error, ClientError::GatewayNotRunning { .. })
             {
@@ -44,6 +46,15 @@ pub async fn run(args: &RestartArgs) -> Result<(), ClientError> {
         log_file: args.log_file.clone(),
     };
     super::start::run_with_environment(&start_args, environment.as_ref()).await
+}
+
+/// Refuse the restart where the start would refuse the data root at
+/// `root`, before the stop: the running gateway keeps running, and stale
+/// runtime metadata stays where it is, in a root this build will not open.
+fn refuse_unknown_store(root: &std::path::Path) -> Result<(), ClientError> {
+    crate::startup::check_data_root_store(root)
+        .map(|_| ())
+        .map_err(|reason| ClientError::GatewayRestartRefused { reason })
 }
 
 async fn running_gateway_metadata(
