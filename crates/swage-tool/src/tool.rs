@@ -153,8 +153,10 @@ pub trait Tool: Send + Sync {
     /// default, is a tool asked about as a whole, where one answer allows
     /// every call. The declaration is all a tool writes;
     /// `crate::approval_subject` has the contract and makes the subject of
-    /// each call's question from it.
-    fn approval_action_argument(&self) -> Option<&'static str> {
+    /// each call's question from it. The name is borrowed from the tool, so
+    /// a tool built from a declaration read at run time returns the name
+    /// that declaration holds.
+    fn approval_action_argument(&self) -> Option<&str> {
         None
     }
 

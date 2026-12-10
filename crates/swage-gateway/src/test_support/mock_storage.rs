@@ -3347,6 +3347,8 @@ impl PluginStore for MockStorage {
     async fn record_plugin_revision(
         &self,
         _revision: NewPluginRevision,
+        _: swage_protocol::client::plugin::PluginInstallEnablement,
+        _: Option<Uuid>,
     ) -> Result<PluginRevisionRecord, StorageError> {
         Err(StorageError::QueryFailed(
             "plugin installs are not exercised in turn tests".to_owned(),
@@ -3365,6 +3367,7 @@ impl PluginStore for MockStorage {
         _plugin_name: &str,
         _topic_id: Option<Uuid>,
         _enabled: bool,
+        _: Option<Uuid>,
     ) -> Result<PluginEnablementRecord, StorageError> {
         Err(StorageError::QueryFailed(
             "plugin enablement is not exercised in turn tests".to_owned(),
