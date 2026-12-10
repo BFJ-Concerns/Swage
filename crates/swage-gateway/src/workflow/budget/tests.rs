@@ -6,7 +6,7 @@ use serde_json::Value;
 use swage_protocol::client::workflow::{
     StartInlineWorkflowRunRequest, StartWorkflowRunRequest, WorkflowBudget, WorkflowBudgetLedger,
     WorkflowCallUsage, WorkflowJournalEntryKind, WorkflowJournalEntryStatus, WorkflowJournalResult,
-    WorkflowRunEnding, WorkflowRunState, WorkflowUsageUnavailableReason,
+    WorkflowRouteBudget, WorkflowRunEnding, WorkflowRunState, WorkflowUsageUnavailableReason,
 };
 use swage_storage::{
     NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowScript, SessionStore, SqliteStorage,
@@ -52,9 +52,9 @@ async fn declared_model_fallback_keeps_explicit_route_unknown_usage_gate() {
         accounting: Arc::new(Mutex::new(accounting)),
     };
 
-    let explicit = admission.admit("explicit").await.unwrap_err();
+    let explicit = admission.admit(Some("explicit")).await.unwrap_err();
     assert!(explicit.to_string().contains("BudgetUsageUnavailableError"));
-    admission.admit("unconfigured").await.unwrap();
+    admission.admit(Some("unconfigured")).await.unwrap();
 }
 
 #[test]
@@ -4253,6 +4253,81 @@ async fn a_resumed_fallback_call_spends_the_route_that_served_it() {
         2,
         "the refused call must not reach the provider"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unresolved_default_model_uses_the_fallback_ledger() {
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let mut config = route_test_config("plain", "default");
+    config.models = Default::default();
+    let provider = Arc::new(ScriptedRecordingProvider {
+        outputs: StdMutex::new([scripted_text_output_with_usage("served", 3, 2)].into()),
+        requests: StdMutex::default(),
+    });
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        provider.clone(),
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let Json(run) = start_inline_run(
+        State(state.clone()),
+        Path(topic.id),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"
+                await agent("spend fallback");
+                let refusal = null;
+                try { await agent("over the fallback limit"); }
+                catch (error) { refusal = error.name; }
+                return { refusal, snapshot: await budgetSnapshot() };
+            "#
+            .into(),
+            args: Value::Null,
+            budget: Some(WorkflowBudget {
+                max_total_tokens: Some(5),
+                max_agent_calls: Some(2),
+                per_route: [(
+                    "default".into(),
+                    WorkflowRouteBudget {
+                        max_total_tokens: Some(0),
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+                ..Default::default()
+            }),
+        }),
+    )
+    .await
+    .unwrap();
+    wait_for_terminal(&state, run.id).await;
+
+    let stored = storage.get_workflow_run(run.id).await.unwrap().unwrap();
+    let output = stored.final_output.expect("fallback call completed");
+    assert_eq!(output["refusal"], "BudgetExceededError");
+    assert_eq!(output["snapshot"]["spent"], 5);
+    assert_eq!(output["snapshot"]["per_route"]["default"]["spent"], 0);
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    let journal = storage.list_workflow_journal(run.id).await.unwrap();
+    let call = journal
+        .iter()
+        .find(|row| row.kind == "agent_call" && row.status == "completed")
+        .unwrap();
+    assert!(call.request.get("provider_route").is_none());
+    let replay = terminal_budget_accounting_from_journal(&journal, &run.budget);
+    assert_eq!(replay.default.spent, 5);
+    assert_eq!(replay.ledgers["default"].spent, 0);
+
+    // A resumed call can retain the original provider on its request
+    // and settle on the fallback ledger after the route disappears.
+    let mut redispatched = call.clone();
+    redispatched.request["provider_route"] = Value::String("default".into());
+    let replay = terminal_budget_accounting_from_journal(&[redispatched], &run.budget);
+    assert_eq!(replay.default.spent, 5);
+    assert_eq!(replay.ledgers["default"].spent, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -683,15 +683,16 @@ async fn run_host_commands_inner(
                 let route_changed = recheck_admission
                     && !budget.per_route.is_empty()
                     && budget_route != recorded_route;
-                if let Some(entry) = existing_call.filter(|_| route_changed)
-                    && let Some(route) = budget_route.as_deref()
-                {
+                if let Some(entry) = existing_call.filter(|_| route_changed) {
                     let admission = RouteAdmission {
                         budget: Arc::clone(&budget),
                         accounting: Arc::clone(&token_budget),
                     };
-                    if let Err(error) = admission.admit(route).await {
-                        let reason = format!("{error} for provider '{route}'");
+                    if let Err(error) = admission.admit(budget_route.as_deref()).await {
+                        let reason = match &budget_route {
+                            Some(route) => format!("{error} for provider '{route}'"),
+                            None => error.to_string(),
+                        };
                         let result = record_redispatch_refusal(
                             &state,
                             entry,
@@ -919,7 +920,6 @@ async fn run_host_commands_inner(
                 }
                 if let Some(limit) = budget.max_total_tokens
                     && route_limit.is_none()
-                    && budget_route.is_some()
                     && existing_call.is_none_or(|entry| entry.status == "started")
                 {
                     let reservation = if winding_down {

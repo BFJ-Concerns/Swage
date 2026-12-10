@@ -165,23 +165,30 @@ pub(super) struct RouteAdmission {
 }
 
 impl RouteAdmission {
-    pub(super) async fn admit(&self, route: &str) -> Result<(), WorkflowHostError> {
-        let budget = route_budget(&self.budget, route);
+    pub(super) async fn admit(&self, route: Option<&str>) -> Result<(), WorkflowHostError> {
         let mut accounting = self.accounting.lock().await;
-        let explicit_route = self.budget.per_route.contains_key(route);
-        let ledger = if explicit_route {
-            accounting.ledger_mut(route)
-        } else {
-            &mut accounting.default
+        let explicit = route.and_then(|route| {
+            self.budget
+                .per_route
+                .get(route)
+                .map(|budget| (route, budget))
+        });
+        let fallback = WorkflowRouteBudget {
+            max_total_tokens: self.budget.max_total_tokens,
+            reserved_closing_tokens: self.budget.reserved_closing_tokens,
         };
-        if (explicit_route || budget.max_total_tokens.is_some())
+        let (ledger, budget) = match explicit {
+            Some((route, budget)) => (accounting.ledger_mut(route), budget),
+            None => (&mut accounting.default, &fallback),
+        };
+        if (explicit.is_some() || budget.max_total_tokens.is_some())
             && ledger.usage_unavailable_calls > 0
         {
             Err(WorkflowHostError::Message(format!(
                 "BudgetUsageUnavailableError: token usage unavailable for {} call(s)",
                 ledger.usage_unavailable_calls
             )))
-        } else if route_is_exhausted(ledger, &budget) {
+        } else if route_is_exhausted(ledger, budget) {
             Err(WorkflowHostError::Message(
                 "BudgetExceededError: token limit reached".into(),
             ))
@@ -426,9 +433,11 @@ pub(super) fn recorded_failed_call_spend(entry: &WorkflowJournalRecord) -> Optio
 }
 
 fn journal_entry_provider_route(entry: &WorkflowJournalRecord) -> Option<&str> {
-    entry
-        .result
-        .as_ref()
+    let result = entry.result.as_ref();
+    if result.is_some_and(|result| result["ledger"]["kind"] == "fallback") {
+        return None;
+    }
+    result
         .and_then(|result| result.get("provider_route"))
         .and_then(Value::as_str)
         .or_else(|| entry.request.get("provider_route").and_then(Value::as_str))
