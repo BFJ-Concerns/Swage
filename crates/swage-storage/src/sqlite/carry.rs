@@ -145,7 +145,7 @@ fn build_all(
 /// rows are in the copy, where a killed gateway left rows in the log.
 fn readable_source(path: &Path) -> Result<PathBuf, Failure> {
     let log = suffixed(path, "-wal");
-    if !std::fs::metadata(&log).is_ok_and(|log| log.len() > 0) {
+    if !standing::log_waiting(path)? {
         return Ok(path.to_path_buf());
     }
     let copy = transient(path, "source");
