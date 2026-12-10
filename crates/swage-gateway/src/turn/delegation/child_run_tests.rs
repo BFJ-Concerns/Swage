@@ -1812,7 +1812,11 @@ impl Tool for ScreenshotTool {
 /// at a path outside it, is never loaded.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delegated_childs_saved_image_reaches_a_later_turn_in_its_conversation() {
-    let _swage_home = SwageHomeGuard::isolate();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("sibling")).unwrap();
+    let root_with_parent = root.path().join("sibling/../swage-data");
+    std::fs::create_dir(&root_with_parent).unwrap();
+    let _swage_home = SwageHomeGuard::set_to(&root_with_parent);
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("default topic");
     let session = storage
@@ -1903,7 +1907,7 @@ async fn a_delegated_childs_saved_image_reaches_a_later_turn_in_its_conversation
             ..Default::default()
         },
     );
-    let state = AppState::for_test(
+    let state = AppState::new_with_config_root(
         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
         Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
         Arc::new(provider) as Arc<dyn LlmProvider>,
@@ -1913,6 +1917,7 @@ async fn a_delegated_childs_saved_image_reaches_a_later_turn_in_its_conversation
             Arc::new(ScreenshotTool) as Arc<dyn Tool>,
         ]),
         None,
+        swage_config::effective_root_path(),
     );
 
     let outcome = GatewayDelegationHandler::new(state.clone())
@@ -1970,6 +1975,11 @@ async fn a_delegated_childs_saved_image_reaches_a_later_turn_in_its_conversation
 
     carry_on(state.clone(), child_session.id).await;
     let image = replayed_image(&captured_requests.lock().unwrap()[2]);
+    assert!(
+        image.path.starts_with(root_with_parent.to_str().unwrap()),
+        "{}",
+        image.path
+    );
     assert!(image.path.ends_with("/c1/image-0.png"), "{}", image.path);
     assert!(
         image.data.is_some(),

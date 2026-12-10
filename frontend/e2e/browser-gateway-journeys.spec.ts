@@ -802,6 +802,13 @@ test("keeps the selected thread in surface addresses", async ({ page, context })
   await expect(surfaces).toBeHidden();
   await expect(page).toHaveURL(second);
   await expect(threads).toHaveValue(branchId);
+  await threads.selectOption({ label: "Main thread" });
+  await expect(page).toHaveURL(second.replace(branchQuery, ""));
+  await expect(surfaces).toBeHidden();
+  await expect(page.getByLabel("Assistant message")).toBeVisible();
+  await threads.selectOption(branchId);
+  await expect(page).toHaveURL(second);
+  await expect(surfaces).toBeHidden();
   await navigation.getByRole("button", { name: "Surfaces", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Branch draft", exact: true })).toBeVisible();
   await expect(page).toHaveURL(second);

@@ -408,16 +408,13 @@ per_route, usage_unavailable_calls}` — and is the only budget function safe
 for branching, because replay returns the recorded reading. The `per_route`
 map is empty when there are no explicit route budgets. The synchronous
 `budget.spent()` adds the reported spend of the fallback and all configured
-route ledgers. `budget.remaining()` is the fallback ledger's
-`max_total_tokens` less its spend: route ceilings are separate allowances
-and are never added into it, so a route's headroom is read from its entry in
-`per_route`. Until a wind-down begins this is the same figure as the
-snapshot's top-level `remaining`. Once one has begun they part: the
-snapshot's `remaining` counts down to the closing limit, while
-`budget.remaining()` still counts down to `max_total_tokens`. It is undefined when the run
-has no top-level `max_total_tokens` or the fallback ledger has unavailable
-usage. These reads reflect end-state values during replay, so
-branching on them can produce non-deterministic results.
+route ledgers. `budget.remaining()` and the snapshot's top-level `remaining`
+give the fallback ledger's unused allowance. They count down to
+`max_total_tokens` until wind-down, then to the closing limit, including on
+the snapshot that starts wind-down. Route allowances appear in `per_route`.
+The live read returns `undefined` when there is no fallback ceiling or
+fallback usage is unavailable. Branch on the snapshot during replay because
+live reads reflect end-state values.
 
 A completed wind-down journal entry identifies its ledger as
 `{"kind":"fallback"}` or `{"kind":"provider_route","provider_route":"…"}`.

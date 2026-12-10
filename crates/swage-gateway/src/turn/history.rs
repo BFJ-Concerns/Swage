@@ -656,10 +656,6 @@ fn verified_full_result(
     replay: &swage_core::CompactToolReplay,
 ) -> Option<String> {
     use sha2::{Digest, Sha256};
-    use std::sync::LazyLock;
-    use swage_safety::LeakDetector;
-
-    static DETECTOR: LazyLock<LeakDetector> = LazyLock::new(LeakDetector::default);
 
     let original = record.result.as_deref()?;
     let matches_replay = |text: &str| {
@@ -675,7 +671,7 @@ fn verified_full_result(
         return Some(original.to_owned());
     }
     // The stored digest is of the model-facing result after pattern scanning.
-    let scanned = DETECTOR.scan(original);
+    let scanned = crate::tool::redact_credential_patterns(original);
     matches_replay(&scanned).then_some(scanned)
 }
 

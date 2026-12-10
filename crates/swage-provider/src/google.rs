@@ -682,7 +682,7 @@ impl GoogleProvider {
                                 parts.push(text_part(text, None));
                             }
                             ContentPart::ImageUrl { url } => {
-                                parts.push(Self::image_part(url));
+                                parts.extend(Self::image_part(url));
                             }
                             ContentPart::Text { .. } => {}
                         }
@@ -823,41 +823,45 @@ impl GoogleProvider {
     /// only references of those two forms to a turn on it; any other, which
     /// a turn on another provider admitted earlier in the conversation, is
     /// sent as a note that it was attached, since Gemini refuses a request
-    /// whose `fileUri` is not its own.
-    fn image_part(url: &str) -> GeminiPart {
+    /// whose `fileUri` is not its own. An inline reference without a media
+    /// type or bytes is not sent at all.
+    fn image_part(url: &str) -> Option<GeminiPart> {
         if !url.starts_with("data:") && !url.starts_with(FILE_SERVICE_PREFIX) {
-            return text_part(swage_core::model_images::IMAGE_ADDRESS_NOT_SENT, None);
+            return Some(text_part(
+                swage_core::model_images::IMAGE_ADDRESS_NOT_SENT,
+                None,
+            ));
         }
-        if let Some((mime_type, data)) = url.strip_prefix("data:").and_then(|data_url| {
+        let (inline_data, file_data) = if let Some(data_url) = url.strip_prefix("data:") {
             let (metadata, data) = data_url.split_once(',')?;
             let mime_type = metadata.strip_suffix(";base64")?;
-            (!mime_type.is_empty()).then_some((mime_type, data))
-        }) {
-            GeminiPart {
-                text: None,
-                inline_data: Some(GeminiBlob {
+            if mime_type.is_empty() || data.is_empty() {
+                return None;
+            }
+            (
+                Some(GeminiBlob {
                     mime_type: mime_type.to_string(),
                     data: data.to_string(),
                 }),
-                file_data: None,
-                function_call: None,
-                function_response: None,
-                thought_signature: None,
-                thought: None,
-            }
+                None,
+            )
         } else {
-            GeminiPart {
-                text: None,
-                inline_data: None,
-                file_data: Some(GeminiFileData {
+            (
+                None,
+                Some(GeminiFileData {
                     file_uri: url.to_string(),
                 }),
-                function_call: None,
-                function_response: None,
-                thought_signature: None,
-                thought: None,
-            }
-        }
+            )
+        };
+        Some(GeminiPart {
+            text: None,
+            inline_data,
+            file_data,
+            function_call: None,
+            function_response: None,
+            thought_signature: None,
+            thought: None,
+        })
     }
 
     /// Build the request body for a text-only completion.
@@ -1496,6 +1500,11 @@ mod tests {
                 {"text": swage_core::model_images::IMAGE_ADDRESS_NOT_SENT},
             ])
         );
+    }
+
+    #[test]
+    fn image_part_rejects_an_empty_inline_payload() {
+        assert!(GoogleProvider::image_part("data:image/png;base64,").is_none());
     }
 
     #[test]

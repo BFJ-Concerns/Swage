@@ -35,6 +35,18 @@ pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
     }
 }
 
+/// The route id an attempt is recorded under when it was opened by the
+/// provider in `slot` of a chain: the slot alone for a provider that routes
+/// nothing itself (`direct`), else the slot ahead of its own route. The slot
+/// is the provider's configured position, not its place in any try order.
+pub(crate) fn chain_route_id(slot: usize, inner: &str) -> String {
+    if inner == "direct" {
+        slot.to_string()
+    } else {
+        format!("{slot}/{inner}")
+    }
+}
+
 /// Whether a stream chunk may reach the caller before the current provider
 /// attempt commits.
 ///
@@ -722,7 +734,7 @@ impl UnsupportedLlmProvider {
 
     /// Stand in for a configured model that sends nothing: a request that
     /// names the model is routed here and answered with the reason, rather
-    /// than passed to another entry of the failover chain.
+    /// than by another model.
     pub fn for_model(reason: impl Into<String>, model_id: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),

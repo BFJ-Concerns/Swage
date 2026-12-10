@@ -367,6 +367,8 @@ pub trait TurnQueueStore: Send + Sync {
         parent_turn_id: Uuid,
         input: NewQueuedTurnInput,
     ) -> Result<QueuedTurnInput, StorageError>;
+    /// Whether an API turn with this reserved ID is still queued.
+    async fn is_queued_api_turn(&self, turn_id: Uuid) -> Result<bool, StorageError>;
     /// Everything queued for a session, in enqueue order.
     async fn list_queued_turn_inputs(
         &self,
@@ -376,9 +378,9 @@ pub trait TurnQueueStore: Send + Sync {
     /// (its input the queued texts joined by a blank line), one message row per
     /// input in that group in enqueue order with its origin — transcript-only
     /// until the turn admits it (`settle_queued_input`) — and those queue rows
-    /// removed — all or nothing. `None` when nothing was queued, or when the
-    /// thread already holds a live turn and the one-live-turn index refused the
-    /// claim; the queue is then untouched.
+    /// removed — all or nothing. An API submission drains on its own and
+    /// uses its reserved turn ID. Returns `None` and leaves the queue intact
+    /// when the queue is empty or the session already has a live turn.
     async fn drain_queued_turn_inputs(
         &self,
         session_id: Uuid,
@@ -1110,10 +1112,13 @@ pub trait SkillActivationStore: Send + Sync {
 pub trait PluginStore: Send + Sync {
     /// Record an installed revision as the plugin's active one; the plugin's
     /// earlier revisions become inactive in the same write. A revision number
-    /// already recorded for the plugin is refused.
+    /// already recorded for the plugin is refused. Commit any requested
+    /// enablement and both audit records with the revision.
     async fn record_plugin_revision(
         &self,
         revision: NewPluginRevision,
+        enable: swage_protocol::client::plugin::PluginInstallEnablement,
+        session_id: Option<Uuid>,
     ) -> Result<PluginRevisionRecord, StorageError>;
 
     /// Every recorded revision of every plugin, by name then revision.
@@ -1124,12 +1129,13 @@ pub trait PluginStore: Send + Sync {
     async fn remove_plugin(&self, name: &str, revision: u32) -> Result<(), StorageError>;
 
     /// Set whether `plugin_name` is enabled for the install (`topic_id`
-    /// absent) or for one topic, replacing that scope's earlier answer.
+    /// absent) or for one topic. Record the prior and new decisions with the write.
     async fn set_plugin_enablement(
         &self,
         plugin_name: &str,
         topic_id: Option<Uuid>,
         enabled: bool,
+        session_id: Option<Uuid>,
     ) -> Result<PluginEnablementRecord, StorageError>;
 
     /// Every enablement row, by plugin name.
@@ -1593,6 +1599,7 @@ pub trait WorkflowStore: Send + Sync {
         account: serde_json::Value,
         journal_error: Option<&str>,
         journal_termination: Option<serde_json::Value>,
+        journal_metadata: std::collections::HashMap<Uuid, serde_json::Value>,
     ) -> Result<bool, StorageError>;
     /// A boot's interruption pass, in one transaction: every run still
     /// `running` is marked `interrupted` (the process that ran it is gone;
@@ -1808,6 +1815,7 @@ pub trait WorkflowStore: Send + Sync {
         id: Uuid,
         termination: serde_json::Value,
         error_message: &str,
+        terminal_metadata: Option<serde_json::Value>,
     ) -> Result<WorkflowJournalRecord, StorageError>;
     async fn list_workflow_journal(
         &self,
@@ -2522,6 +2530,9 @@ mod tests {
             _: Uuid,
             _: NewQueuedTurnInput,
         ) -> Result<QueuedTurnInput, StorageError> {
+            unimplemented!()
+        }
+        async fn is_queued_api_turn(&self, _: Uuid) -> Result<bool, StorageError> {
             unimplemented!()
         }
         async fn list_queued_turn_inputs(
@@ -3354,6 +3365,8 @@ mod tests {
         async fn record_plugin_revision(
             &self,
             _: NewPluginRevision,
+            _: swage_protocol::client::plugin::PluginInstallEnablement,
+            _: Option<Uuid>,
         ) -> Result<PluginRevisionRecord, StorageError> {
             unimplemented!()
         }
@@ -3368,6 +3381,7 @@ mod tests {
             _: &str,
             _: Option<Uuid>,
             _: bool,
+            _: Option<Uuid>,
         ) -> Result<PluginEnablementRecord, StorageError> {
             unimplemented!()
         }
@@ -3740,6 +3754,7 @@ mod tests {
             _: serde_json::Value,
             _: Option<&str>,
             _: Option<serde_json::Value>,
+            _: std::collections::HashMap<Uuid, serde_json::Value>,
         ) -> Result<bool, StorageError> {
             unimplemented!()
         }
@@ -3946,6 +3961,7 @@ mod tests {
             _: Uuid,
             _: serde_json::Value,
             _: &str,
+            _: Option<serde_json::Value>,
         ) -> Result<WorkflowJournalRecord, StorageError> {
             unimplemented!()
         }

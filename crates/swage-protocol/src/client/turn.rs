@@ -43,9 +43,8 @@ pub struct SubmitTurnRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 pub struct SubmitTurnResponse {
-    /// The turn the submission opened. When queued, this identifies the
-    /// running turn found on the requested thread, if any. To find the
-    /// eventual turn, match the queued message ID in `queue_drained`.
+    /// The turn for this submission. Poll this ID even while the request
+    /// is queued.
     pub turn_id: Option<Uuid>,
     /// `pending` for a turn that opened; `queued` for a message held for the
     /// next turn.
@@ -56,11 +55,12 @@ pub struct SubmitTurnResponse {
     pub queued: Option<super::conversation::QueuedMessageView>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 pub struct TurnPollResponse {
     pub failure_message: Option<String>,
     pub turn_id: Uuid,
+    /// The turn's recorded state, or `queued` while it awaits its start.
     pub state: String,
     pub assistant_response: Option<String>,
     #[ts(optional, type = "unknown")]

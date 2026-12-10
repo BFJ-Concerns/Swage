@@ -3,6 +3,7 @@ use std::sync::Arc;
 use swage_context::element::ContextElement;
 use swage_core::{DispatchContextComposition, StreamChunk};
 use swage_protocol::client::question::{QuestionPlace, RememberedAnswer, RememberedFor};
+use swage_protocol::client::websocket::ServerEvent;
 use swage_storage::fixtures::new_session;
 use swage_storage::model::{NewSession, NewWorkspaceAttachment, TurnState};
 use swage_storage::store::{
@@ -116,12 +117,13 @@ async fn unattended_turn_accepts_an_active_workspace_when_scratch_root_is_relati
         .await
         .expect("select workspace attachment");
 
+    let (events, mut received) = mpsc::unbounded_channel();
     process_turn_with_composition(
         &state,
         session_id,
         None,
         "message".to_string(),
-        mpsc::unbounded_channel().0,
+        events,
         Arc::new(Mutex::new(SubscriptionState::new(true))),
         None,
         None,
@@ -133,6 +135,15 @@ async fn unattended_turn_accepts_an_active_workspace_when_scratch_root_is_relati
     )
     .await
     .expect("an active workspace is a deliberate unattended tool root");
+    let effective_root = std::iter::from_fn(|| received.try_recv().ok())
+        .find_map(|event| match event {
+            ServerEvent::ContextAssembled { report, .. } => {
+                report.tool_scope.map(|scope| scope.effective_root)
+            }
+            _ => None,
+        })
+        .expect("the unattended turn reports a tool root");
+    assert_eq!(effective_root, workspace.path().canonicalize().unwrap());
 }
 
 #[test]
@@ -296,7 +307,7 @@ fn general_session_fallback_uses_general_scratch_without_a_topics_segment() {
 /// session's own.
 #[test]
 fn a_recorded_tool_output_directory_is_taken_only_among_the_managed_ones() {
-    let root = std::path::Path::new("/data/swage");
+    let root = std::path::Path::new("/data/install/../swage");
     let scope = swage_core::ScopeLocation::topic("notes");
     let session_id = Uuid::new_v4();
     let own = managed_scratch_workspace(root, &scope, session_id);

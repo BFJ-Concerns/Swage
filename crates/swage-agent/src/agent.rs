@@ -1270,35 +1270,12 @@ mod approval_tests {
         }
     }
 
-    struct EchoTool;
-
-    #[async_trait::async_trait]
-    impl swage_tool::tool::Tool for EchoTool {
-        fn name(&self) -> &str {
-            "echo"
-        }
-
-        fn description(&self) -> &str {
-            "Echoes input."
-        }
-
-        fn parameters(&self) -> Value {
-            serde_json::json!({ "type": "object", "properties": { "text": { "type": "string" } } })
-        }
-
-        async fn execute(
-            &self,
-            params: Value,
-            _ctx: &dyn swage_tool::context::ToolContext,
-        ) -> Result<Value, swage_core::ToolError> {
-            Ok(params)
-        }
-    }
-
     fn approval_required_echo_dispatcher() -> ToolDispatcher {
         let mut registry = swage_tool::registry::ToolRegistry::new();
         registry
-            .register(Arc::new(EchoTool))
+            .register(Arc::new(
+                swage_tool::fixtures::EchoTool::with_optional_text(),
+            ))
             .expect("registration should succeed");
         ToolDispatcher::new(
             Arc::new(registry),
@@ -4829,12 +4806,12 @@ impl Agent {
                 owner: swage_protocol::client::question::QuestionOwner::Turn(execution.turn_id),
                 agent_id: self.config.agent_id.clone(),
                 subject: subject.clone(),
-                offered: offered.clone(),
-                tool_name: tool_name.clone(),
-                tool_arguments: tool_arguments.clone(),
-                hook_name: hook_name.clone(),
-                prompt: prompt.clone(),
-                context: context.clone(),
+                offered,
+                tool_name,
+                tool_arguments,
+                hook_name,
+                prompt,
+                context,
                 timeout_at,
                 timeout_policy: timeout_policy.clone(),
             })
@@ -4874,13 +4851,13 @@ impl Agent {
             approval_id: approval.id,
             turn_id: execution.turn_id,
             agent_id: self.config.agent_id.clone(),
-            subject: subject.clone(),
-            offered,
-            tool_name: tool_name.clone(),
-            tool_arguments: tool_arguments.clone(),
-            hook_name: hook_name.clone(),
-            prompt: prompt.clone(),
-            context: context.clone(),
+            subject: approval.subject.clone(),
+            offered: approval.offered.clone(),
+            tool_name: approval.tool_name.clone(),
+            tool_arguments: approval.tool_arguments.clone(),
+            hook_name: approval.hook_name.clone(),
+            prompt: approval.prompt.clone(),
+            context: approval.context.clone(),
             timeout_at: timeout_at.map(|at| at.to_rfc3339()),
             timeout_policy: timeout_policy.clone(),
         });
@@ -4976,7 +4953,7 @@ impl Agent {
                 {
                     return Ok(ApprovalGateOutcome::Interrupted);
                 }
-                if !d.scope.is_once() {
+                if !d.scope.is_once() && approval.subject == subject {
                     approval_scope.remember(subject);
                 }
                 let _ = event_tx.send(AgentEvent::ApprovalConfirmed {
