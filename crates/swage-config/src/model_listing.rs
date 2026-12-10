@@ -575,19 +575,54 @@ mod tests {
             "{message}"
         );
 
-        // A listing that names the model settles which provider it is.
-        let mut listings = ModelListings::default();
-        listings.follow(
-            "local/sub",
-            &provider("http://b/v1"),
-            [("alpha".to_owned(), named("ALPHA"))],
-        );
-        config.models.listings = listings;
+        // Whichever provider's listing names the key, the listing does not
+        // decide the model: the default is refused all the same.
+        let refused = |config: &crate::ResolvedConfig| {
+            crate::validation::validate_resolved_catalog_references(
+                config,
+                std::path::Path::new("config.toml"),
+            )
+            .iter()
+            .any(|problem| problem.field_path.as_deref() == Some("models.default"))
+        };
+        for (lister, model_id) in [("local/sub", "alpha"), ("local", "sub/alpha")] {
+            let mut listings = ModelListings::default();
+            let endpoint = both.entries[lister].clone();
+            listings.follow(lister, &endpoint, [(model_id.to_owned(), named("A"))]);
+            config.models.listings = listings;
+            config.models.serve(&both);
+            assert!(config.models.entries.contains_key("local/sub/alpha"));
+            assert!(refused(&config), "listed by {lister}");
+        }
+
+        // A row of the owner's says which model it is, whatever is listed.
+        config.models.entries.insert("local/sub/alpha".into(), {
+            let mut row = row("alpha");
+            row.provider_id = "local/sub".into();
+            row
+        });
         config.models.serve(&both);
         let served = &config.models.entries["local/sub/alpha"];
         assert_eq!(
             (served.provider_id.as_str(), served.model_id.as_str()),
             ("local/sub", "alpha")
+        );
+        assert!(!refused(&config));
+
+        // A diagnosis setting naming such a key is refused the same way.
+        config.models.entries.remove("local/sub/alpha");
+        config.models.default.clear();
+        config.runtime.context.diagnosis_reader_model = Some("local/sub/alpha".into());
+        config.models.serve(&both);
+        let problems = crate::validation::validate_resolved_catalog_references(
+            &config,
+            std::path::Path::new("config.toml"),
+        );
+        assert!(
+            problems.iter().any(|problem| {
+                problem.field_path.as_deref() == Some("context.diagnosis_reader_model")
+            }),
+            "{problems:?}"
         );
     }
 

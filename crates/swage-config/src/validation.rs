@@ -134,6 +134,28 @@ fn validate_declared_section(
 }
 
 /// A diagnosis model may name either a catalogue entry or one of its aliases.
+/// Where `name` is not the key or an alias of a row of the owner's, the
+/// readings of it as a listing key, when more than one configured provider
+/// could have written it: `local/sub/alpha` is `local`'s `sub/alpha` or
+/// `local/sub`'s `alpha`. Which provider's listing names it then decides
+/// the model, so such a name is refused whatever the listings hold.
+pub fn ambiguous_listing_name(name: &str, config: &ResolvedConfig) -> Option<String> {
+    let owners_row = config.models.every_row().any(|(key, row)| {
+        !row.from_listing && (key == name || row.aliases.iter().any(|alias| alias == name))
+    });
+    if name.is_empty() || owners_row {
+        return None;
+    }
+    let readings = crate::model_listing::listing_key_readings(name, &config.providers);
+    (readings.len() > 1).then(|| {
+        readings
+            .iter()
+            .map(|(provider_id, model_id)| format!("provider '{provider_id}''s model '{model_id}'"))
+            .collect::<Vec<_>>()
+            .join(" or ")
+    })
+}
+
 pub fn model_catalogue_contains(catalogue: &crate::model::ModelCatalogConfig, name: &str) -> bool {
     catalogue
         .entries
@@ -873,6 +895,21 @@ pub fn validate_resolved_catalog_references(
                     id == *model || entry.aliases.iter().any(|alias| alias == *model)
                 })
         });
+        if let Some(name) = model
+            && let Some(readings) = ambiguous_listing_name(name, config)
+        {
+            problems.push(make_problem(
+                file_path,
+                Some(format!("context.{field}")),
+                ConfigProblemKind::SemanticError {
+                    message: format!(
+                        "context.{field} '{name}' could name {readings}; add a \
+                         [models.entries.\"{name}\"] row naming its provider_id and model_id, \
+                         or name the model by its row's key or alias"
+                    ),
+                },
+            ));
+        }
         if let Some(model) = switched_off {
             problems.push(make_problem(
                 file_path,
@@ -887,6 +924,27 @@ pub fn validate_resolved_catalog_references(
         }
     }
 
+    // The owner's default with no row of the owner's names its model by a
+    // listing key alone; where two providers could have written that key,
+    // whichever listing names it would decide the model, so it is refused
+    // whatever the listings hold.
+    if !config.models.default_is_automatic()
+        && let Some(readings) = ambiguous_listing_name(&config.models.default, config)
+    {
+        problems.push(make_problem(
+            file_path,
+            Some("models.default".to_string()),
+            ConfigProblemKind::SemanticError {
+                message: format!(
+                    "models.default '{default}' could name {readings}; add a \
+                     [models.entries.\"{default}\"] row naming its provider_id and model_id",
+                    default = config.models.default,
+                ),
+            },
+        ));
+        return problems;
+    }
+
     if config.models.default.is_empty() && config.models.entries.is_empty() {
         return problems;
     }
@@ -898,30 +956,10 @@ pub fn validate_resolved_catalog_references(
                 config.models.default
             )
         } else {
-            let readings = crate::model_listing::listing_key_readings(
-                &config.models.default,
-                &config.providers,
-            );
-            if readings.len() > 1 {
-                let readings: Vec<String> = readings
-                    .iter()
-                    .map(|(provider_id, model_id)| {
-                        format!("provider '{provider_id}''s model '{model_id}'")
-                    })
-                    .collect();
-                format!(
-                    "models.default '{default}' could name {readings}, and no saved listing says \
-                     which; add a [models.entries.\"{default}\"] row naming its provider_id and \
-                     model_id",
-                    default = config.models.default,
-                    readings = readings.join(" or "),
-                )
-            } else {
-                format!(
-                    "models.default references missing model entry '{}'",
-                    config.models.default
-                )
-            }
+            format!(
+                "models.default references missing model entry '{}'",
+                config.models.default
+            )
         };
         problems.push(make_problem(
             file_path,

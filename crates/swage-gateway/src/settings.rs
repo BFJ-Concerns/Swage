@@ -562,7 +562,7 @@ fn newly_named<'a>(next: Option<&'a String>, previous: Option<&String>) -> Optio
 /// edited by hand since it was loaded, refuses no save that leaves it be;
 /// its reader reports it when diagnosis runs.
 fn diagnosis_models_the_save_breaks(
-    models: &swage_config::ModelCatalogConfig,
+    resolved: &swage_config::ResolvedConfig,
     next: &swage_config::ContextConfig,
     previous_config: &swage_config::ResolvedConfig,
     path: &std::path::Path,
@@ -583,10 +583,31 @@ fn diagnosis_models_the_save_breaks(
     .into_iter()
     .filter_map(|(field, next, previous)| {
         let name = next.as_ref()?;
+        let newly_named = newly_named(Some(name), previous.as_ref()).is_some();
+        // A name two providers could have written as a listing key, with no
+        // row of the owner's, is refused where the save names it or makes
+        // it so, such as by adding the second provider.
+        if let Some(readings) = swage_config::validation::ambiguous_listing_name(name, resolved)
+            && (newly_named
+                || swage_config::validation::ambiguous_listing_name(name, previous_config)
+                    .is_none())
+        {
+            return Some(swage_config::ConfigProblem {
+                file_path: path.to_path_buf(),
+                field_path: Some(format!("context.{field}")),
+                kind: swage_config::ConfigProblemKind::SemanticError {
+                    message: format!(
+                        "context.{field} '{name}' could name {readings}; add a \
+                         [models.entries.\"{name}\"] row naming its provider_id and model_id, \
+                         or name the model by its row's key or alias"
+                    ),
+                },
+            });
+        }
+        let models = &resolved.models;
         if swage_config::validation::model_catalogue_contains(models, name) {
             return None;
         }
-        let newly_named = newly_named(Some(name), previous.as_ref()).is_some();
         let switched_off = models
             .withheld
             .iter()
@@ -1055,7 +1076,7 @@ pub(crate) async fn change_catalogue_with_keys(
         &path,
     ));
     problems.extend(diagnosis_models_the_save_breaks(
-        &resolved.models,
+        &resolved,
         &next_runtime.context,
         &previous_config,
         &path,

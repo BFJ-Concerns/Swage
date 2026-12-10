@@ -1904,6 +1904,63 @@ mod tests {
         server.abort();
     }
 
+    /// With providers `local` and `local/sub`, the key `local/sub/alpha`
+    /// could be either one's model. A default written by hand under that
+    /// key with no row is refused at start whichever listing names it; one
+    /// picked in Settings is written with its row, and stays the model
+    /// picked when the other provider's listing comes to name the key too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_default_key_two_providers_could_write_is_settled_by_its_row() {
+        let outer = Arc::new(Mutex::new(Some(json!({"data": [{"id": "beta"}]}))));
+        let inner = Arc::new(Mutex::new(Some(json!({"data": [{"id": "alpha"}]}))));
+        let (outer_url, outer_server) = listing_endpoint(Arc::clone(&outer)).await;
+        let (inner_url, inner_server) = listing_endpoint(Arc::clone(&inner)).await;
+        let home = SwageHomeGuard::new();
+        let providers = format!(
+            "[providers.entries.local]\nprotocol = \"openai\"\nbase_url = \"{outer_url}\"\n\n\
+             [providers.entries.\"local/sub\"]\nprotocol = \"openai\"\nbase_url = \"{inner_url}\"\n"
+        );
+        std::fs::write(home.path().join("config.toml"), &providers).unwrap();
+        let state = started_from_file(&home);
+        read_listing_again(&state).await;
+
+        std::fs::write(
+            home.path().join("config.toml"),
+            format!("[models]\ndefault = \"local/sub/alpha\"\n\n{providers}"),
+        )
+        .unwrap();
+        let refused = swage_config::load_resolved_config_from(
+            home.path(),
+            &ScopeLocation::General,
+            "default",
+        )
+        .expect_err("a default the listing alone would decide is refused");
+        assert!(refused.to_string().contains("local/sub"), "{refused}");
+
+        // Picked in Settings instead, the default is written with its row.
+        std::fs::write(home.path().join("config.toml"), &providers).unwrap();
+        save_edit(&state, |document| {
+            document.default_model = "local/sub/alpha".into();
+        })
+        .await
+        .unwrap();
+        let state = started_from_file(&home);
+        *outer.lock().unwrap() = Some(json!({"data": [{"id": "beta"}, {"id": "sub/alpha"}]}));
+        read_listing_again(&state).await;
+        let config = state.active_config();
+        let default = &config.models.entries[&config.models.default];
+        assert_eq!(
+            (
+                config.models.default.as_str(),
+                default.provider_id.as_str(),
+                default.model_id.as_str()
+            ),
+            ("local/sub/alpha", "local/sub", "alpha")
+        );
+        outer_server.abort();
+        inner_server.abort();
+    }
+
     /// A diagnosis setting naming a model the listing has since dropped
     /// refuses no save that leaves the setting be.
     #[tokio::test(flavor = "multi_thread")]

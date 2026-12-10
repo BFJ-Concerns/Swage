@@ -497,8 +497,11 @@ Settings discovery and a plugin adapter's `models()` both return.
   `SettingsResponse.listed_model_counts` counts each provider's saved
   listing (models not `missing`, non-chat included) for the provider
   panel. A default key no listing names is served by
-  `listing_key_readings` only where one provider could have written it;
-  with two, load validation names both readings. Triggers: `discover_models` for
+  `listing_key_readings` only where one provider could have written it.
+  `validation::ambiguous_listing_name` refuses an owner's default or a
+  diagnosis name that no owner row or alias holds and that two providers
+  could have written, whatever the listings hold; a save refuses one it
+  names or makes so (`diagnosis_models_the_save_breaks`). Triggers: `discover_models` for
   a saved endpoint (no draft, or a draft naming the saved endpoint and
   credential), and `spawn_periodic_refresh` (at start, then hourly, every
   non-Codex provider; started in `startup.rs`, aborted at shutdown). A
