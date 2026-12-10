@@ -1734,12 +1734,22 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   `PluginSlot::hook` records each hook's outcome: `plugin_hook_failed`
   (entity the plugin; `point`, `location`, `revision`, `turn_id`,
   `reason`) when the handler cannot be reached, throws, is terminated or
-  is stopped mid-run, and `plugin_hook_answer_unused` (`problem`) for an
-  unusable answer; at a `function` position, `plugin_hook_admitted` only
-  once the handler has run, otherwise `plugin_hook_skipped` with `reason`
-  (no serving package, plugin switched off, host not begun, a failed
-  reload, or the turn stopped before the isolate took the call; on Stop
-  the invocation is interrupted and still awaited). Every outcome but a
+  is stopped, and `plugin_hook_answer_unused` (`problem`) for an
+  unusable answer. The Stop reasons of `plugin_hook_failed`: "the turn
+  was stopped before the handler started" (a directly attached hook, the
+  stop token already cancelled or `PluginError::CancelledBeforeStart`);
+  "the turn was stopped while the handler ran: {error}"; and "the turn
+  was stopped as the handler answered, so its answer was not applied"
+  (an `Ok` answer discarded, its rewrite or veto unused). A hook future
+  dropped before its outcome (`UnsettledHook`, as when a `tool_call`
+  hook's dispatch is dropped on cancellation) records `plugin_hook_failed`
+  with "the call it served was stopped before the hook came to an
+  outcome". At a `function` position, `plugin_hook_admitted` only once
+  the handler has run, otherwise `plugin_hook_skipped` with `reason` (no
+  serving package, "the session's variant could not be chosen: {error}"
+  when `select_hook` fails, plugin switched off, host not begun, a failed
+  reload, or "the turn was stopped" before the isolate took the call; on
+  Stop the invocation is interrupted and still awaited). Every outcome but a
   used answer continues the event. `turn_end` hooks are resolved without
   the turn's stop token; `coordinate_turn` holds them in `TurnEnd` for its
   caller (`process_turn_with_composition_and_focus`), which tells them of
@@ -2233,7 +2243,7 @@ registers as built in) is refused at install, the refusal naming the tool.
 and `[graph]` (the steps and hooks it places in the turn graph; see the
 turn graph's placement rules). `[limits]`: `heap_mib` (default 64, at least 4) and
 `continuous_execution_secs` (default 5); an isolate crossing one is
-terminated, recorded as `plugin_terminated`, and restarts on its next call.
+terminated, recorded as `plugin_terminated` (metadata `serving`, `reason`; a reply control's also `control` and `invocation_id`, with `serving` = `reply control {control}`), and restarts on its next call.
 `[process]`: `command` (relative to the package), `args`, `idle_secs`
 (default 300); a process plugin provides tools only. The gateway tells a
 process why it stops (`PluginProcessStopReason`): `session_closed`,
@@ -2482,7 +2492,7 @@ A host without a single catalogue model uses the section defaults.
 Provider adapter calls also use those defaults.
 
 `plugin::reply_control::invoke` runs the handler on a spawned task, so a
-dropped request does not end it. The handler receives `{ content, text }`
+dropped request does not end it. The handler receives `{ message_id, content, text }` (the stored reply's id and content, and the submitted text)
 and the context. `swage.callTool` runs on the reply's session with its
 registry, grants, deny list, sandbox and location checks; a call needing
 approval or reaching an ungranted location asks in the conversation as the

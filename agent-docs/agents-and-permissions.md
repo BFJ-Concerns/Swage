@@ -972,11 +972,18 @@ is stored and sent with no `timeout_at`, and its gate waits until it is
 answered or the turn is cancelled.
 
 A question its turn was stopped before it was answered is settled
-`Expired` with a reason saying who stopped it: the person's Stop
-(`turn::cancel_turn`) writes "stopped by the person" before it cancels the
-turn, and the gate keeps a reason already written, recording
-`TURN_STOPPED_REASON` only where nothing else did (a delegation's cancel,
-shutdown).
+`Expired` with a reason saying who stopped it. The person's Stop
+(`turn::cancel_turn`) cancels the turn's token and then, still holding the
+session's turn slot, writes "stopped by the person" to each question the
+turn is waiting on (`record_questions_stopped`). A reason already written
+is kept: `update_approval_state` changes only a pending row. Where nothing
+else wrote one (a delegation's cancel, shutdown), the agent's approval gate
+writes `TURN_STOPPED_REASON` ("its turn was stopped before it was
+answered"). The question about running without the sandbox
+(`turn/sandbox_approval.rs`) is settled by its own gate, which reads
+`cancellation_reason` under the same slot lock: "stopped by the person"
+when the person's Stop is on that running turn, otherwise "turn
+cancelled".
 
 Per-tool overrides use an object entry in `require_approval` instead of a
 plain string:

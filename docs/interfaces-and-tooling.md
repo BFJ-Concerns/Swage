@@ -1662,10 +1662,13 @@ stream is reported whole beside a long one, and two long streams take half
 the limit each. With screenshots enabled, `browser_act` can capture the page
 after a click, selection or scroll. It skips capture after typing.
 Once the tool has entered a registered secret on a page, no
-screenshot of that page is written while the secret is anywhere in it — in
-a field, in its text, in a frame, or on a form the page restores when you
-go back to it. A page with a frame from another site counts as holding the
-secret, since that frame's contents cannot be searched.
+screenshot of that page is written while the browser's copy of the page's
+document holds the secret — in a field, in its text, in a frame or shadow
+root, or on a form the page restores when you go back to it. Each piece of
+text is searched on its own, so a value the page draws itself, as an image
+or on a canvas, or splits across separate elements is not found. A page
+with a frame from another site counts as holding the secret, since that
+frame's contents cannot be searched.
 Every browser tool writes the full
 accessibility snapshot as `snapshot.txt` only when the snapshot it returns
 was cut down; otherwise the result is inline with no artefact file. `url_fetch` keeps
@@ -1800,8 +1803,9 @@ A call ends when the isolate is idle, not when the handler's promise
 settles: work a handler starts and does not await still completes inside
 that call, and a failure in it is that call's failure. An isolate that
 crosses a limit is terminated, the termination recorded as
-`plugin_terminated` with what it was serving — a tool, a slot or a hook
-point — and the plugin starts afresh on its next call. If removal interrupts
+`plugin_terminated` with what it was serving — a tool, a slot, a hook
+point or a reply control, the last with the control's name and the
+invocation's id — and the plugin starts afresh on its next call. If removal interrupts
 a running isolate tool or reply control, its caller is told that the plugin
 was removed. The limits are the manifest's `[limits]`:
 `heap_mib` (64 by default, and at least 4, the least the engine starts in)
@@ -2390,7 +2394,7 @@ sending the revision it displayed and the optional text. The gateway finds
 the stored assistant reply in that conversation, and checks that the plugin
 is enabled in the conversation's topic and still serving that revision. A
 revision that no longer serves is refused with 409. The gateway then calls
-the handler with the reply's `content` and the `text`; the plugin's
+the handler with the reply's `message_id`, its `content` and the `text`; the plugin's
 settings arrive in its context, as for every handler.
 
 | Endpoint | Request → Response | Errors |
@@ -2541,12 +2545,17 @@ goes on as it was, and a `plugin_hook_answer_unused` audit event names the
 plugin, the point and what was wrong. A hook whose handler cannot be
 reached, throws, is terminated at a limit or is stopped with its turn also
 leaves the event as it was, and a `plugin_hook_failed` audit event names
-the plugin, the point, the turn and why. A hook at a shared-function
-position is recorded as `plugin_hook_admitted` only once its handler has
-run; one not run is `plugin_hook_skipped`, with why: no package serves it
-in the topic, its plugin was switched off, its plugin could not be
-reached or reloaded, or the turn was stopped before the handler started,
-while it waited for the plugin to finish another call included.
+the plugin, the point, the turn and why. A Stop is recorded with when it
+came: before a directly attached hook's handler started, while the handler
+ran, or as it answered, in which case its answer, a rewrite or veto
+included, is not applied. A hook whose tool call was stopped before the
+hook came to an outcome is recorded as failed for that reason. A hook at
+a shared-function position is recorded as `plugin_hook_admitted` only
+once its handler has run; one not run is `plugin_hook_skipped`, with why:
+no package serves it in the topic, the session's variant for it could not
+be chosen, its plugin was switched off, its plugin could not be reached
+or reloaded, or the turn was stopped before the handler started, while it
+waited for the plugin to finish another call included.
 
 The hooks at `turn_end` are told of every turn that ended, with the state
 it ended in: one that ran to its end, one the person stopped, one an
