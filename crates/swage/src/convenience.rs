@@ -47,6 +47,11 @@ pub fn provider_with_reliability(provider: impl LlmProvider + 'static) -> Box<dy
 /// Pass `":memory:"` for a transient in-memory database (useful for tests
 /// and one-shot scripts).
 ///
+/// A file whose schema is a release's that this build carries forward is
+/// rebuilt in this build's form and replaced as it opens, and nothing here
+/// holds the directory it is in: open a gateway's store only while no
+/// gateway or other opener has it, as [`SqliteStorage::open`] requires.
+///
 /// # Errors
 ///
 /// Returns [`StorageError`] if the database file cannot be opened, the

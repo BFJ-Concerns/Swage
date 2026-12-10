@@ -150,16 +150,25 @@ impl SqliteStorage {
         })
     }
 
-    /// Whether a carry of the store at `path` is under way, read from the
-    /// files it builds beside the store.
+    /// Whether a carry of the store at `path` may be under way: a file is
+    /// beside it under a name a carry gives the files it builds. One a carry
+    /// cut off left reads the same until the store is next opened.
     pub fn carry_in_progress(path: &Path) -> bool {
         carry::in_progress(path)
     }
 
     /// The releases whose stores [`Self::open`] carries forward, oldest
-    /// first.
+    /// first: each carried release, followed by those that shipped its
+    /// schema unchanged.
     pub fn carried_releases() -> impl Iterator<Item = &'static str> {
-        release_steps::CARRIED.iter().map(|release| release.version)
+        release_steps::CARRIED.iter().flat_map(|release| {
+            std::iter::once(release.version).chain(
+                release_steps::SCHEMA_UNCHANGED
+                    .iter()
+                    .filter(move |unchanged| unchanged.schema_of == release.version)
+                    .map(|unchanged| unchanged.version),
+            )
+        })
     }
 
     /// Open an in-memory database. Primarily used in tests.
