@@ -143,6 +143,9 @@ pub struct AppState {
     /// signals reach that cleanup without signalling the HTTP shutdown token.
     pub(crate) turn_shutdown_started: Arc<AtomicBool>,
 
+    /// Workspace operations that finish after a dropped HTTP request.
+    pub(crate) workspace_changes: tokio_util::task::TaskTracker,
+
     /// Waiting gates retain their slot while a decision is being recorded.
     /// The sender is claimed under the map lock; an empty slot means another
     /// request owns the decision, rather than that the gate was abandoned.
@@ -228,6 +231,12 @@ pub struct PairingCodeRecord {
 }
 
 impl AppState {
+    /// Drain admitted workspace changes after HTTP handlers have exited.
+    pub(crate) async fn drain_workspace_changes(&self) {
+        self.workspace_changes.close();
+        self.workspace_changes.wait().await;
+    }
+
     /// Worktrees that must survive startup recovery for replay or integration.
     pub(crate) async fn worktree_recovery_claims(
         &self,
@@ -391,6 +400,7 @@ impl AppState {
             broadcast,
             shutdown_signal: CancellationToken::new(),
             turn_shutdown_started: Arc::new(AtomicBool::new(false)),
+            workspace_changes: tokio_util::task::TaskTracker::new(),
             approval_channels: Arc::new(Mutex::new(HashMap::new())),
             hook_registry,
             plugin_invocations: Default::default(),

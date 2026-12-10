@@ -600,6 +600,7 @@ pub async fn run_gateway_holding(
     .await
     .expect("server error");
     state.plugin_invocations.drained().await;
+    state.drain_workspace_changes().await;
 
     {
         state.stop_agent_message_expiry();
