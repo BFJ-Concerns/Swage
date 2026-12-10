@@ -8,7 +8,7 @@ use swage_core::{CompactToolReplay, StorageError, tool_result_reference};
 
 use crate::model::{InboundAudit, NewThread, Thread, ThreadBranch, ThreadState, TurnState};
 use crate::sqlite::SqliteStorage;
-use crate::store::{ThreadStore, ToolCallStore};
+use crate::store::ThreadStore;
 
 // ---------------------------------------------------------------------------
 // Row mapping
@@ -314,6 +314,59 @@ fn copy_tool_calls_for_branch(
         )?;
     }
 
+    Ok(())
+}
+
+/// Settle the calls a copied ending left unsettled as that ending settles
+/// them, stamped `settled_at`: the time the source's ending stood, so a later
+/// cut through the copy reads the settlement as part of the ending and not
+/// as work done after it.
+fn settle_copied_calls(
+    conn: &rusqlite::Connection,
+    child_turn_id: &str,
+    state: &TurnState,
+    settled_at: &str,
+) -> rusqlite::Result<()> {
+    let (result, status) = crate::store::started_call_settlement(state);
+    let turn_id = parse_uuid(child_turn_id)?;
+    let mut stmt = conn.prepare(
+        "SELECT id, call_id, execution FROM tool_calls WHERE turn_id = ?1 AND status IS NULL",
+    )?;
+    let started = stmt
+        .query_map(params![child_turn_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    for (id, call_id, execution) in started {
+        let execution = execution
+            .map(|encoded| serde_json::from_str(&encoded))
+            .transpose()
+            .map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+        let (model_result, execution) =
+            crate::store::started_call_settled_record(turn_id, &call_id, execution, result, status);
+        let execution = execution
+            .map(|value| serde_json::to_string(&value))
+            .transpose()
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        conn.execute(
+            "UPDATE tool_calls
+             SET result = ?1, model_result = ?2, status = ?3, duration_ms = 0, truncated = 0,
+                 total_bytes = NULL, execution = ?4, settled_at = ?5
+             WHERE id = ?6",
+            params![result, model_result, status, execution, settled_at, id],
+        )?;
+    }
     Ok(())
 }
 
@@ -632,7 +685,6 @@ impl ThreadStore for SqliteStorage {
             };
             let mut turn_id_map: HashMap<String, String> = HashMap::new();
             let mut ending_notice_turn = None;
-            let mut ended_copies = Vec::new();
             for original_turn_id in messages.iter().filter_map(|message| message.turn_id.as_deref()) {
                 let Some(retained) = retained_messages.remove(original_turn_id) else {
                     continue;
@@ -812,7 +864,13 @@ impl ThreadStore for SqliteStorage {
                         copy_round_reasoning_for_branch(&tx, original_turn_id, &child_turn_id, activity_cut)?;
                     }
                     if keeps_turn_outcome {
-                        ended_copies.push((parse_uuid(&child_turn_id)?, child_state));
+                        // A copy keeps its turn's ending, so a call the
+                        // source had yet to settle at the cut is settled
+                        // here as that ending settles it, in the same
+                        // write as the branch: start-up recovery leaves
+                        // copies as they are.
+                        let settled_at = ended_at.map_or(through, |ended| ended.min(through));
+                        settle_copied_calls(&tx, &child_turn_id, &child_state, &settled_at.to_rfc3339())?;
                     }
                     turn_id_map.insert(original_turn_id.to_owned(), child_turn_id);
                 }
@@ -878,30 +936,18 @@ impl ThreadStore for SqliteStorage {
             )?;
 
             tx.commit()?;
-            Ok(Some((
-                ThreadBranch {
-                    child_thread_id,
-                    parent_thread_id,
-                    branched_from_message_id,
-                    created_at: now,
-                },
-                ended_copies,
-            )))
+            Ok(Some(ThreadBranch {
+                child_thread_id,
+                parent_thread_id,
+                branched_from_message_id,
+                created_at: now,
+            }))
         })
         .await?
         .ok_or_else(|| StorageError::NotFound {
             entity: "Message".into(),
             id: branched_from_message_id.to_string(),
         })?;
-        // A copy keeps its turn's ending, so a call the source had yet to
-        // settle when the cut was made is settled as that ending settles it;
-        // start-up recovery leaves copies as they are.
-        let (branch, ended_copies) = branch;
-        for (turn_id, state) in ended_copies {
-            let (result, status) = crate::store::started_call_settlement(&state);
-            self.settle_started_tool_calls(turn_id, result, status)
-                .await?;
-        }
         Ok(branch)
     }
 
@@ -1707,6 +1753,69 @@ mod tests {
         // The source's own settling is still the stop's to write.
         let source = storage.list_tool_calls_by_turn(turn.id).await.unwrap();
         assert!(source[0].status.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_branch_of_a_branch_keeps_the_ending_the_first_branch_copied() {
+        use crate::store::{CANCELLED_TOOL_RESULT, CANCELLED_TOOL_STATUS};
+
+        let (storage, _, session_id) = make_session().await;
+        let parent = ThreadStore::create(&storage, new_thread(session_id))
+            .await
+            .unwrap();
+        let (_, stopped_reply, _) = ended_turn(
+            &storage,
+            &parent,
+            TurnState::Cancelled,
+            None,
+            CallAtEnd::Unsettled,
+        )
+        .await;
+        let (_, later_reply, _) = ended_turn(
+            &storage,
+            &parent,
+            TurnState::Completed,
+            None,
+            CallAtEnd::None,
+        )
+        .await;
+
+        let first = storage
+            .create_branch(parent.id, later_reply.id, false)
+            .await
+            .unwrap();
+        let first_messages = storage
+            .list_messages_by_thread(first.child_thread_id)
+            .await
+            .unwrap();
+        // Cut the first branch again at the stopped turn's reply and at
+        // the later turn's: nothing has run on it between the two cuts.
+        for anchor in [&stopped_reply, &later_reply] {
+            let copied_anchor = first_messages
+                .iter()
+                .find(|message| message.position == anchor.position)
+                .unwrap();
+            let second = storage
+                .create_branch(first.child_thread_id, copied_anchor.id, false)
+                .await
+                .unwrap();
+            let stopped = storage
+                .list_turns_by_thread(second.child_thread_id)
+                .await
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap();
+            assert_eq!(
+                stopped.state,
+                TurnState::Cancelled,
+                "cut at {}",
+                anchor.position
+            );
+            let calls = storage.list_tool_calls_by_turn(stopped.id).await.unwrap();
+            assert_eq!(calls[0].status.as_deref(), Some(CANCELLED_TOOL_STATUS));
+            assert_eq!(calls[0].result.as_deref(), Some(CANCELLED_TOOL_RESULT));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -919,20 +919,13 @@ pub trait ToolCallStore: Send + Sync {
             if record.status.is_some() {
                 continue;
             }
-            let model_result = swage_core::compact_tool_result_for_model_with_reference(
+            let (model_result, execution) = started_call_settled_record(
+                turn_id,
+                &record.call_id,
+                record.execution,
                 result,
-                true,
-                swage_core::tool_result_reference(&turn_id.to_string(), &record.call_id),
+                status,
             );
-            let execution = (status == CANCELLED_TOOL_STATUS).then(|| {
-                record
-                    .execution
-                    .unwrap_or(swage_protocol::client::conversation::ToolExecution {
-                        outcome: swage_protocol::client::conversation::ToolOutcome::Cancelled,
-                        stage: swage_protocol::client::conversation::ToolExecutionStage::Unknown,
-                        completion: swage_protocol::client::conversation::ToolCompletion::Unknown,
-                    })
-            });
             self.update_tool_call_result(
                 record.id,
                 result,
@@ -949,6 +942,35 @@ pub trait ToolCallStore: Send + Sync {
         }
         Ok(settled)
     }
+}
+
+/// The model-facing result and the execution a started call records when it
+/// is settled with `result` and `status`: a cancelled call keeps any
+/// execution it had already reported, and otherwise records an unknown stage
+/// and completion; every other settlement records no execution.
+pub fn started_call_settled_record(
+    turn_id: Uuid,
+    call_id: &str,
+    execution: Option<swage_protocol::client::conversation::ToolExecution>,
+    result: &str,
+    status: &str,
+) -> (
+    String,
+    Option<swage_protocol::client::conversation::ToolExecution>,
+) {
+    let model_result = swage_core::compact_tool_result_for_model_with_reference(
+        result,
+        true,
+        swage_core::tool_result_reference(&turn_id.to_string(), call_id),
+    );
+    let execution = (status == CANCELLED_TOOL_STATUS).then(|| {
+        execution.unwrap_or(swage_protocol::client::conversation::ToolExecution {
+            outcome: swage_protocol::client::conversation::ToolOutcome::Cancelled,
+            stage: swage_protocol::client::conversation::ToolExecutionStage::Unknown,
+            completion: swage_protocol::client::conversation::ToolCompletion::Unknown,
+        })
+    });
+    (model_result, execution)
 }
 
 /// Status for a started call with no recorded result when its turn is interrupted.
