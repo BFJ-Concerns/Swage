@@ -1018,8 +1018,9 @@ async fn a_body_held_open_after_the_final_event_settles_within_its_bound() {
     }
 }
 
-/// A key carried in a provider's address.
-const ADDRESS_KEY: &str = "not-a-real-key-at-all";
+/// A key carried in a provider's address: lower-case letters alone, as
+/// some keys are.
+const ADDRESS_KEY: &str = "notarealkeyatall";
 
 /// Every adapter's configuration for `base_url` with [`ADDRESS_KEY`] in
 /// its path, wrapped or not.

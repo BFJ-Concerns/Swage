@@ -457,29 +457,48 @@ fn protected_header(name: &HeaderName) -> bool {
 /// whole of a credential header.
 const SHORTEST_MASKED: usize = 8;
 
-/// Whether a path segment of a provider's configured address reads as an
-/// ordinary part of an address and not a key: a plain lower-case word
-/// (`openai`, `deployments`). A key mixes in digits, capitals or marks.
-fn plain_word(segment: &str) -> bool {
-    segment.bytes().all(|byte| byte.is_ascii_lowercase())
-}
+/// The path segments of [`SHORTEST_MASKED`] bytes or more that providers'
+/// own APIs route by, and so are never a key. Nothing else in a path can be
+/// told from a key — a key may be any word — so every other segment of that
+/// length is treated as one.
+const ROUTE_WORDS: &[&str] = &[
+    "completions",
+    "deployments",
+    "embeddings",
+    "endpoints",
+    "inference",
+    "locations",
+    "messages",
+    "projects",
+    "publishers",
+    "responses",
+];
 
 /// What in a provider's configured `address` may be a key: its user and
-/// password, each query value, and each path segment that is not a plain
-/// lower-case word, as written and decoded — each of at least
+/// password, each query value, and each path segment that is not one of
+/// [`ROUTE_WORDS`], as written and decoded — each of at least
 /// [`SHORTEST_MASKED`] bytes, as every credential masked is. Whoever
 /// records the address masks these as a wrapper's view does.
 pub fn address_credentials(address: &str) -> Vec<String> {
     let Ok(url) = url::Url::parse(address.trim()) else {
         return Vec::new();
     };
-    let mut parts = vec![url.username().to_owned()];
-    parts.extend(url.password().map(str::to_owned));
+    let mut parts = Vec::new();
+    for raw in std::iter::once(url.username()).chain(url.password()) {
+        parts.push(raw.to_owned());
+        parts.extend(
+            percent_encoding::percent_decode_str(raw)
+                .decode_utf8()
+                .ok()
+                .map(|decoded| decoded.into_owned())
+                .filter(|decoded| decoded != raw),
+        );
+    }
     let segments = url
         .path_segments()
         .into_iter()
         .flatten()
-        .filter(|segment| !plain_word(segment));
+        .filter(|segment| !ROUTE_WORDS.contains(&segment.to_ascii_lowercase().as_str()));
     let values = url
         .query()
         .into_iter()
@@ -1213,6 +1232,7 @@ mod tests {
         for (path_key, query_key) in [
             ("path-key-0123456789abcdef", "query-key-0123456789"),
             ("sk-123456789", "0123456789abcde"),
+            ("abcdefghijklmnop", "query-key-0123456789"),
         ] {
             let path = format!("/proxy/{path_key}/deployments/v1?key={query_key}");
             let reply: &'static str = Box::leak(format!("not found: {path}").into_boxed_str());
@@ -1248,6 +1268,25 @@ mod tests {
                 !echoed.contains(path_key) && !echoed.contains(query_key),
                 "{echoed}"
             );
+        }
+    }
+
+    /// A key in an address's user or password is masked as written and as
+    /// decoded, since a reply may echo either.
+    #[test]
+    fn a_key_in_the_addresss_user_information_is_masked_decoded_too() {
+        for (address, key) in [
+            (
+                "http://alice:sk-pass%40abcdefgh@models.example.com/v1",
+                "sk-pass@abcdefgh",
+            ),
+            (
+                "http://sk-user%40abcdefgh:password@models.example.com/v1",
+                "sk-user@abcdefgh",
+            ),
+        ] {
+            let masked = mask_address_credentials(&format!("bad key {key}"), address);
+            assert_eq!(masked, "bad key REDACTED", "{address}");
         }
     }
 

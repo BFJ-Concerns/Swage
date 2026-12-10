@@ -2369,9 +2369,11 @@ header's values are joined with `, `. The URL carries the endpoint origin
 alone. Credential headers and sensitive values are withheld. Other
 headers and body bytes are shown with known transport credential values
 masked (`call_wrapper::credential_values`): credential headers, the
-address's user and password, and `address_credentials` of the configured
-address `send` is given — each query value, and each path segment that is
-not a plain lower-case word, of at least `SHORTEST_MASKED` (8) bytes —
+address's user and password as written and decoded, and
+`address_credentials` of the configured address `send` is given — each
+query value, and each path segment that is not one of the providers' route
+words (`ROUTE_WORDS`: `deployments`, `completions` and the like), of at
+least `SHORTEST_MASKED` (8) bytes —
 which `request_destination`, `failure_text`, a successful reply's JSON
 (`http::reply_json`) and each streamed event's data
 (`sse_stream_from_bytes`) mask too; a transport or body-read error names its URL

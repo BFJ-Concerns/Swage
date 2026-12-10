@@ -24,9 +24,7 @@ use swage_core::{
 use swage_protocol::client::provider_account::TranslatedRequestEnvelope;
 use swage_protocol::plugin::provider::{ProviderOutput, ProviderReply};
 
-use crate::http::{
-    build_provider_client, map_http_error, provider_client_builder, request_destination,
-};
+use crate::http::{build_provider_client, map_http_error, provider_client_builder};
 use crate::provider::{
     CallObservation, CallReport, LlmProvider, ModelOutputWitness, ProviderConfig,
     spawn_stream_forwarder,
@@ -362,7 +360,7 @@ impl LlmProvider for TranslatedProvider {
     ) -> Option<ProviderAttemptDestination> {
         let path = self.translator.completion_path_hint()?;
         let url = join_route(&self.config.base_url, &path);
-        request_destination(&url, "")
+        crate::http::destination_at(&url, &self.config.base_url)
     }
 
     async fn complete(
@@ -476,10 +474,11 @@ impl LlmProvider for TranslatedProvider {
             let document = request_document(&label, &model, body);
             let left = {
                 let tx = tx.clone();
+                let address = config.base_url.clone();
                 move |rewritten: Option<bytes::Bytes>| {
                     let _ = tx.send(StreamChunk::ProviderRequestSent {
                         request: crate::call_wrapper::as_sent(document, rewritten.as_ref()),
-                        destination: request_destination(&url, ""),
+                        destination: crate::http::destination_at(&url, &address),
                     });
                 }
             };

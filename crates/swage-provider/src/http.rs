@@ -206,12 +206,18 @@ pub(crate) fn request_destination(
     base_url: &str,
     path: &str,
 ) -> Option<ProviderAttemptDestination> {
-    let mut url = url::Url::parse(&format!("{base_url}{path}")).ok()?;
+    destination_at(&format!("{base_url}{path}"), base_url)
+}
+
+/// [`request_destination`] for a request sent to `url`, built from the
+/// configured `address` by the adapter's own rule.
+pub(crate) fn destination_at(url: &str, address: &str) -> Option<ProviderAttemptDestination> {
+    let mut url = url::Url::parse(url).ok()?;
     let _ = url.set_username("");
     let _ = url.set_password(None);
     url.set_fragment(None);
     Some(ProviderAttemptDestination {
-        url: crate::call_wrapper::mask_address_credentials(url.as_str(), base_url),
+        url: crate::call_wrapper::mask_address_credentials(url.as_str(), address),
     })
 }
 
