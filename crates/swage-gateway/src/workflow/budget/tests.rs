@@ -3484,6 +3484,97 @@ async fn resumed_route_keeps_its_recorded_closing_limit() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_budget_charges_cut_short_calls_to_their_admission_partition() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let run_id = empty_journal_run(&storage, topic.id).await;
+    let budget = WorkflowBudget {
+        max_total_tokens: Some(20),
+        reserved_closing_tokens: Some(10),
+        ..Default::default()
+    };
+    let worker_request = route_test_request("work until stopped", Some("alpha"));
+    journal_routed_agent_call(&storage, run_id, 0, &worker_request, "alpha-route", Some(9)).await;
+    journal_routed_agent_call(&storage, run_id, 1, &worker_request, "alpha-route", None).await;
+
+    let snapshot_request = serde_json::json!({ "budget": "snapshot" });
+    let transition = storage
+        .create_workflow_journal_intent(NewWorkflowJournalIntent {
+            run_id,
+            seq: 2,
+            kind: "budget".into(),
+            args_hash: journal_args_hash(&snapshot_request),
+            request: snapshot_request,
+            effect_kind: None,
+            idempotency_key: None,
+            target_kind: None,
+        })
+        .await
+        .expect("snapshot intent");
+    let transition = storage
+        .complete_workflow_journal_entry(
+            transition.id,
+            serde_json::json!({ "spent": 9, "closing_remaining": 10, "winding_down": true }),
+        )
+        .await
+        .expect("snapshot starts wind-down");
+    journal_routed_agent_call(&storage, run_id, 3, &worker_request, "alpha-route", None).await;
+
+    let journal = storage
+        .list_workflow_journal(run_id)
+        .await
+        .expect("journal");
+    let accounting = Mutex::new(terminal_budget_accounting_from_journal(&journal, &budget));
+    let termination =
+        crate::workflow::ending::cut_short_termination(&WorkflowRunEnding::Cancelled).unwrap();
+    for (seq, tokens) in [(1, 3), (3, 2)] {
+        let call = journal.iter().find(|entry| entry.seq == seq).unwrap();
+        storage
+            .cut_short_workflow_journal_entry(
+                call.id,
+                serde_json::json!(termination),
+                "run cancelled",
+                Some(serde_json::json!({
+                    "failed_call_spend": super::FailedCallSpend::from_usage(Some(tokens)),
+                })),
+            )
+            .await
+            .expect("settle cut-short call");
+    }
+
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
+        Default::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    super::record_terminal_budget(
+        &state,
+        run_id,
+        &budget,
+        &accounting,
+        transition
+            .completed_order
+            .expect("snapshot completion order"),
+    )
+    .await
+    .expect("record terminal budget");
+    let journal = storage
+        .list_workflow_journal(run_id)
+        .await
+        .expect("terminal journal");
+    let reading = journal
+        .iter()
+        .find(|entry| entry.kind == "terminal_budget")
+        .and_then(|entry| entry.result.as_ref())
+        .expect("terminal budget");
+    assert_eq!(reading["spent"], 14);
+    assert_eq!(reading["closing_remaining"], 8);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn resumed_route_restores_credit_for_work_settled_after_wind_down() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));

@@ -324,6 +324,7 @@ pub(super) async fn record_terminal_budget(
         .map_err(|error| error.to_string())?;
     let reading = async {
         let mut accounting = accounting.lock().await.clone();
+        let wind_down_seq = fallback_wind_down_seq(&journal, budget);
         // A cut-short worker is settled by the run, outside the live
         // command loop. Replay has already charged earlier settlements.
         for entry in &journal {
@@ -335,6 +336,9 @@ pub(super) async fn record_terminal_budget(
                 && let Some(spend) = recorded_failed_call_spend(entry)
             {
                 spend.record(&mut accounting.default);
+                if wind_down_seq.is_some_and(|seq| entry.seq < seq) {
+                    accounting.default.credit_working_spend(spend.tokens, false);
+                }
             }
         }
         terminal_budget_reading(&accounting, budget)
@@ -569,7 +573,19 @@ pub(super) fn terminal_budget_accounting_from_journal(
             });
         accounting.ledger_mut(route).closing_limit = Some(closing_limit);
     }
-    accounting.default.closing_limit = journal
+    accounting.default.closing_limit = fallback_wind_down_seq(journal, budget).map(|seq| {
+        fallback_agent_usage_before(journal, seq, budget)
+            .0
+            .saturating_add(budget.reserved_closing_tokens.unwrap_or(0))
+    });
+    accounting
+}
+
+fn fallback_wind_down_seq(
+    journal: &[WorkflowJournalRecord],
+    budget: &WorkflowBudget,
+) -> Option<u64> {
+    journal
         .iter()
         .filter(|entry| {
             entry.status == "completed"
@@ -583,12 +599,6 @@ pub(super) fn terminal_budget_accounting_from_journal(
         })
         .map(|entry| entry.seq)
         .min()
-        .map(|transition_seq| {
-            fallback_agent_usage_before(journal, transition_seq, budget)
-                .0
-                .saturating_add(budget.reserved_closing_tokens.unwrap_or(0))
-        });
-    accounting
 }
 
 pub(super) async fn record_terminal_budget_from_journal(
