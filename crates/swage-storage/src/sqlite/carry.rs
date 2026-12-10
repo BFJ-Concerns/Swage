@@ -15,12 +15,12 @@
 //! transaction: it is copied into the store page by page through SQLite's
 //! backup, which commits whole or not at all, through the store's own
 //! write-ahead log or journal. Until that commit the store's own file is
-//! not written and its rows are the release's; a switch that fails puts the
-//! release's `-wal` and `-shm` files back as they were, so the store keeps
-//! every byte, and one cut off leaves only frames the commit never sealed,
-//! which SQLite ignores, so the release still reads its store as it left it.
-//! Once the commit is made the store is this build's, and its log is folded
-//! into its file.
+//! not written and its rows are the release's. A switch that fails or is
+//! cut off leaves the log as it lies, holding every commit made to the
+//! store and, beyond them, only frames this switch never sealed, which
+//! SQLite ignores; the log's index is SQLite's to rebuild. So the release
+//! still reads every row it committed. Once the commit is made the store is
+//! this build's, and its log is folded into its file.
 //!
 //! Nothing here holds the data root: whoever opens the store holds it, so
 //! that no two carries run on one store and no gateway is writing to a store
@@ -75,7 +75,7 @@ fn forward_to(
     let _ = discard_transient(path);
     switched.map_err(|Failure(reason)| {
         StorageError::SchemaFailed(format!(
-            "the store carried forward from release {release} could not replace it, and is as that release left it: {reason}"
+            "the store carried forward from release {release} could not replace it, and keeps every row it held: {reason}"
         ))
     })?;
     for release in &carried[from..] {
@@ -198,31 +198,38 @@ fn build(source: &Path, target: &Path, definitions: &str, step: &Step) -> Result
 }
 
 /// Replace the rows of the store at `path` with those of the store `built`,
-/// in one transaction of the store's own. Where it fails, the store's `-wal`
-/// and `-shm` files are put back as they were, so the store keeps every byte.
+/// in one transaction of the store's own.
+///
+/// Nothing beside the store is put back where this fails: the store's log
+/// is left as it lies, holding every commit made to it, this attempt's
+/// unsealed frames aside, which SQLite ignores. Putting back a copy of the
+/// log taken before the store's write lock was held would lose a commit
+/// another connection made in between.
 fn switch(path: &Path, built: &Path) -> Result<(), Failure> {
-    let sidecars = Sidecars::keep(path)?;
-    let conn = open_uri(path, "mode=rw")?;
+    switch_watched(path, built, &mut |_| {})
+}
+
+/// How far [`switch_watched`] has gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Switching {
+    /// The store is open and nothing of it is written yet.
+    Opened,
+    /// Some of the built store's pages are written and none committed.
+    Writing,
+}
+
+/// [`switch`], telling `watch` how far it has gone.
+fn switch_watched(
+    path: &Path,
+    built: &Path,
+    watch: &mut dyn FnMut(Switching),
+) -> Result<(), Failure> {
+    let mut conn = open_uri(path, "mode=rw")?;
     // No checkpoint writes the store's file before the commit, nor on the
     // close that follows a failure.
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     conn.execute_batch("PRAGMA wal_autocheckpoint=0;")?;
-    match replace_rows(conn, built) {
-        Ok(()) => {
-            sidecars.discard();
-            Ok(())
-        }
-        Err(failure) => {
-            sidecars.restore()?;
-            Err(failure)
-        }
-    }
-}
-
-/// Copy `built` into the store `conn` has open, then fold its log in. The
-/// copy is the commit; a failure in folding the log leaves this build's
-/// store, and is not one.
-fn replace_rows(mut conn: Connection, built: &Path) -> Result<(), Failure> {
+    watch(Switching::Opened);
     let source = Connection::open_with_flags(
         standing::uri(built, "mode=ro&immutable=1"),
         OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -231,16 +238,22 @@ fn replace_rows(mut conn: Connection, built: &Path) -> Result<(), Failure> {
     )?;
     {
         let backup = Backup::new(&source, &mut conn)?;
-        match backup.step(-1)? {
-            StepResult::Done => {}
-            other => {
-                return Err(Failure(format!(
-                    "the store was in use while it was being replaced ({other:?})"
-                )));
+        // The write transaction the copy holds lasts until the last page is
+        // written, and commits then.
+        loop {
+            match backup.step(PAGES_A_STEP)? {
+                StepResult::Done => break,
+                StepResult::More => watch(Switching::Writing),
+                other => {
+                    return Err(Failure(format!(
+                        "the store was in use while it was being replaced ({other:?})"
+                    )));
+                }
             }
         }
     }
-    // The store is this build's from here on.
+    // The store is this build's from here on, and a failure in folding its
+    // log into its file is not a failed switch.
     let folded = conn
         .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
         .and_then(|_| conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);"))
@@ -251,47 +264,8 @@ fn replace_rows(mut conn: Connection, built: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Copies of a store's `-wal` and `-shm` files, kept while its rows are
-/// replaced so a failed replacement can put them back.
-struct Sidecars {
-    kept: Vec<(PathBuf, Option<PathBuf>)>,
-}
-
-impl Sidecars {
-    fn keep(path: &Path) -> Result<Self, Failure> {
-        let mut kept = Vec::new();
-        for suffix in ["-wal", "-shm"] {
-            let file = suffixed(path, suffix);
-            let copy = transient(path, &format!("release{suffix}"));
-            let copied = match std::fs::copy(&file, &copy) {
-                Ok(_) => Some(copy),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error.into()),
-            };
-            kept.push((file, copied));
-        }
-        Ok(Self { kept })
-    }
-
-    /// Put each file back as it was, or remove it where there was none.
-    fn restore(self) -> Result<(), Failure> {
-        for (file, copy) in self.kept {
-            match copy {
-                Some(copy) => std::fs::rename(copy, &file)?,
-                None => remove_if_present(&file)?,
-            }
-        }
-        Ok(())
-    }
-
-    fn discard(self) {
-        for (_, copy) in self.kept {
-            if let Some(copy) = copy {
-                let _ = std::fs::remove_file(copy);
-            }
-        }
-    }
-}
+/// The pages a switch copies between looks at how far it has gone.
+const PAGES_A_STEP: std::ffi::c_int = 256;
 
 /// Open the store file at `path` through a URI, so a path that is not UTF-8
 /// or that reads as URI syntax names the file it is.
@@ -657,7 +631,7 @@ mod tests {
     use super::super::release_steps::{
         ColumnValue, LeftBehind, Release, RenamedColumn, RenamedTable, Step,
     };
-    use super::{build_all, forward_to, switch};
+    use super::{Switching, build_all, forward_to, switch, switch_watched};
 
     // A small store in two forms, differing in each way a step decides.
     const PREVIOUS: &str = "
@@ -1124,10 +1098,10 @@ mod tests {
     }
 
     /// A switch that fails, here because another connection holds the
-    /// store's write lock, leaves the release's store, its log and its
-    /// `-shm` file with their bytes, and its rows as the release wrote them.
+    /// store's write lock, leaves the store's file and its log with their
+    /// bytes, and its rows as the release wrote them.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_switch_that_fails_leaves_every_byte_the_release_wrote() {
+    async fn a_switch_that_fails_leaves_the_store_and_its_log_as_they_lie() {
         let directory = tempfile::tempdir().unwrap();
         let path = store_in(directory.path(), RELEASE_FORM, RELEASE_ROWS, true);
         let built = build_all(&path, RELEASE, 0, super::schema::SCHEMA)
@@ -1135,19 +1109,21 @@ mod tests {
             .unwrap();
         let writer = Connection::open(&path).unwrap();
         writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
-        let before: BTreeMap<_, _> = files(directory.path())
-            .into_iter()
-            .filter(|(name, _)| !name.contains(".carrying."))
-            .collect();
+        let store_and_log = || -> BTreeMap<_, _> {
+            files(directory.path())
+                .into_iter()
+                .filter(|(name, _)| name == "swage.db" || name == "swage.db-wal")
+                .collect()
+        };
+        let before = store_and_log();
 
         let super::Failure(reason) = switch(&path, &built).expect_err("the store is locked");
 
         assert!(reason.contains("in use"), "{reason}");
-        let after: BTreeMap<_, _> = files(directory.path())
-            .into_iter()
-            .filter(|(name, _)| !name.contains(".carrying."))
-            .collect();
-        assert!(after == before, "the release's files keep their bytes");
+        assert!(
+            store_and_log() == before,
+            "the store and its log keep their bytes"
+        );
         writer.execute_batch("ROLLBACK;").unwrap();
         drop(writer);
         let release = Connection::open(&path).unwrap();
@@ -1155,6 +1131,92 @@ mod tests {
             column::<String>(&release, "SELECT id FROM retired_notes"),
             ["old"],
             "the release's rows, the log's included"
+        );
+    }
+
+    /// A commit another connection makes once the switch has the store
+    /// open, as a release's gateway that holds nothing on its data root
+    /// may, is in the store when the switch is then refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_switch_keeps_a_commit_made_while_it_ran() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = store_in(directory.path(), RELEASE_FORM, RELEASE_ROWS, true);
+        let built = build_all(&path, RELEASE, 0, super::schema::SCHEMA)
+            .map_err(|super::Failure(reason)| reason)
+            .unwrap();
+        let writer = Connection::open(&path).unwrap();
+
+        let refused = switch_watched(&path, &built, &mut |stage| {
+            if stage == Switching::Opened {
+                writer
+                    .execute_batch(
+                        "INSERT INTO retired_notes (id) VALUES ('during');
+                         BEGIN IMMEDIATE;",
+                    )
+                    .unwrap();
+            }
+        });
+
+        assert!(refused.is_err(), "the store is locked");
+        writer.execute_batch("ROLLBACK;").unwrap();
+        drop(writer);
+        let release = Connection::open(&path).unwrap();
+        assert_eq!(
+            column::<String>(&release, "SELECT id FROM retired_notes ORDER BY id"),
+            ["during", "old"],
+            "the commit made during the attempt is kept"
+        );
+    }
+
+    /// A switch cut off once it has begun to write into the store's log
+    /// leaves files the release reads as it left them: the frames the switch
+    /// wrote are never sealed, and a read of the store and its log, index
+    /// included, finds the release's schema and rows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_switch_cut_off_while_it_writes_leaves_the_release_its_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        // More pages than a connection's cache holds, so the switch's pages
+        // reach the log before it commits.
+        let rows = format!(
+            "{RELEASE_ROWS}
+             WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 20000)
+             INSERT INTO topics (id, name, is_general, slug, created_at, updated_at)
+             SELECT 'filler-' || x, 'filler ' || x || hex(zeroblob(200)), 0, 'filler-' || x,
+                    '2026-12-01T09:00:00Z', '2026-12-01T09:00:00Z'
+             FROM n;"
+        );
+        let path = store_in(directory.path(), RELEASE_FORM, &rows, true);
+        let built = build_all(&path, RELEASE, 0, super::schema::SCHEMA)
+            .map_err(|super::Failure(reason)| reason)
+            .unwrap();
+        let log = directory.path().join("swage.db-wal");
+        let log_before = std::fs::metadata(&log).unwrap().len();
+        let cut_off = tempfile::tempdir().unwrap();
+        let mut taken = false;
+
+        switch_watched(&path, &built, &mut |stage| {
+            let written = std::fs::metadata(&log).unwrap().len() > log_before;
+            if stage == Switching::Writing && written && !taken {
+                // The files as a kill at this moment leaves them.
+                for name in ["swage.db", "swage.db-wal", "swage.db-shm"] {
+                    std::fs::copy(directory.path().join(name), cut_off.path().join(name)).unwrap();
+                }
+                taken = true;
+            }
+        })
+        .map_err(|super::Failure(reason)| reason)
+        .unwrap();
+
+        assert!(taken, "the switch wrote into the log before it committed");
+        let cut_off = cut_off.path().join("swage.db");
+        assert_eq!(
+            super::standing::read(&cut_off, RELEASE).unwrap(),
+            super::standing::Standing::ReleaseSchema(0)
+        );
+        let release = Connection::open(&cut_off).unwrap();
+        assert_eq!(
+            column::<i64>(&release, "SELECT count(*) FROM topics"),
+            [20001]
         );
     }
 
