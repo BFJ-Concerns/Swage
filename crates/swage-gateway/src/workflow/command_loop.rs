@@ -21,15 +21,14 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::agent_call::{
-    AgentCallRouteError, classify_agent_call_failure, complete_agent_entry,
+    AgentCallRouteError, WorkerBudget, classify_agent_call_failure, complete_agent_entry,
     resolve_agent_admission, validate_agent_call,
 };
 use super::budget::{
-    LiveBudgetReading, RecordedCallSpend, RouteAdmission, RouteTokenBudgetState,
-    closing_partition_remaining, entry_used_closing_partition, fallback_agent_usage_before,
-    journal_entry_budget_route, record_agent_budget_refusal, route_is_exhausted,
-    route_was_winding_down_before, terminal_budget_reading, token_reservation_per_call,
-    wind_down_reading,
+    AttemptAdmission, CallReservations, CallSpend, LiveBudgetReading, RouteAdmission,
+    RouteTokenBudgetState, closing_partition_remaining, fallback_agent_usage_before,
+    record_agent_budget_refusal, route_is_exhausted, route_was_winding_down_before,
+    terminal_budget_reading, token_reservation_per_call, wind_down_reading,
 };
 use super::captured_sources::complete_captured_sources;
 use super::child_run::{
@@ -173,15 +172,12 @@ async fn record_redispatch_refusal(
     accounting: &Mutex<RouteTokenBudgetState>,
     live_budget: &StdMutex<LiveBudgetReading>,
     replay: &[WorkflowJournalRecord],
+    already_charged: Option<&CallSpend>,
 ) -> Result<(), String> {
-    let spend = settle_agent_call_refusal(state, entry, reason).await?;
-    let route = journal_entry_budget_route(entry, budget);
+    let legacy_admission = AttemptAdmission::legacy(entry, replay, budget);
+    let spend = settle_agent_call_refusal(state, entry, reason, legacy_admission).await?;
     let mut accounting = accounting.lock().await;
-    let ledger = accounting.ledger_for(route);
-    spend.record(ledger);
-    if !entry_used_closing_partition(replay, budget, entry) {
-        ledger.credit_working_spend(spend.tokens, route.is_none());
-    }
+    spend.charge(&mut accounting, budget, true, already_charged);
     *live_budget.lock().expect("live budget reading") = accounting.live_reading(budget);
     Ok(())
 }
@@ -239,6 +235,26 @@ async fn run_host_commands_inner(
     ));
     let budget = Arc::new(budget);
     let replay = Arc::new(replay);
+    // An interrupted dispatch may already have spent tokens. Expose that
+    // spend before replay admits any new work, then replace its charge when
+    // the call settles with all attempts.
+    let mut recovered_spend = std::collections::HashMap::new();
+    for entry in replay
+        .iter()
+        .filter(|entry| entry.kind == "agent_call" && entry.status == "started")
+    {
+        let legacy = AttemptAdmission::legacy(entry, &replay, &budget);
+        let spend = super::journal::worker_call_spend(state.storage.as_ref(), entry, &legacy).await;
+        recovered_spend.insert(entry.id, spend);
+    }
+    if !recovered_spend.is_empty() {
+        let mut accounting = token_budget.lock().await;
+        for spend in recovered_spend.values() {
+            spend.record(&mut accounting, &budget, true);
+        }
+        *live_budget.lock().expect("live budget reading") = accounting.live_reading(&budget);
+    }
+    let recovered_spend = Arc::new(recovered_spend);
     // Every spawned-reply kind — agent calls, child workflows, gate
     // evaluations — can be outstanding together, and the script observes
     // their completion order. Map their persisted completion order to a
@@ -544,7 +560,9 @@ async fn run_host_commands_inner(
                 });
                 let current_seq = seq.load(Ordering::SeqCst);
                 let existing_call = journal_entry_at(&replay, current_seq);
-                let mut call_reservation = 0;
+                let already_charged =
+                    existing_call.and_then(|entry| recovered_spend.get(&entry.id));
+                let mut reservations = CallReservations::default();
                 let mut route_call_uses_closing_partition = false;
                 let request_json =
                     serde_json::to_value(&request).expect("agent request serialises");
@@ -570,7 +588,12 @@ async fn run_host_commands_inner(
                 }
                 let recorded_route = existing_call
                     .filter(|entry| matches!(entry.kind.as_str(), "agent_call" | "wind_down"))
-                    .and_then(|entry| entry.request.get("provider_route"))
+                    .and_then(|entry| {
+                        entry
+                            .request
+                            .pointer("/budget_admission/provider_route")
+                            .or_else(|| entry.request.get("provider_route"))
+                    })
                     .and_then(Value::as_str)
                     .map(str::to_owned);
                 let recorded_model = existing_call
@@ -582,11 +605,10 @@ async fn run_host_commands_inner(
                         && matches!(entry.status.as_str(), "completed" | "failed")
                 });
                 // A settled call replays without consulting the live catalogue.
-                // An unfinished ordinary call needs a usable target even when
+                // An unfinished call needs a usable target even when
                 // the journal already names the route used by its budget.
                 let recheck_admission = existing_call
-                    .is_some_and(|entry| entry.kind == "agent_call" && entry.status == "started")
-                    && request.worker.is_none();
+                    .is_some_and(|entry| entry.kind == "agent_call" && entry.status == "started");
                 // A recorded wind-down belongs to the ledger its intent names:
                 // the route it carries, or the fallback where it carries none.
                 // Resolving the call again could name a route the catalogue
@@ -648,6 +670,7 @@ async fn run_host_commands_inner(
                                         &token_budget,
                                         &live_budget,
                                         &replay,
+                                        already_charged,
                                     )
                                     .await
                                 }
@@ -680,36 +703,54 @@ async fn run_host_commands_inner(
                         }
                     }
                 };
+                let prior_admission = existing_call
+                    .and_then(|entry| AttemptAdmission::recorded(entry, budget_route.as_deref()));
                 let route_changed = recheck_admission
-                    && !budget.per_route.is_empty()
-                    && budget_route != recorded_route;
-                if let Some(entry) = existing_call.filter(|_| route_changed) {
+                    && prior_admission.is_none()
+                    && (budget_route != recorded_route)
+                    && (!budget.per_route.is_empty()
+                        || existing_call
+                            .is_some_and(|entry| entry.request.get("budget_admission").is_some()));
+                let mut redispatch_admission = None;
+                if route_changed {
                     let admission = RouteAdmission {
                         budget: Arc::clone(&budget),
                         accounting: Arc::clone(&token_budget),
                     };
-                    if let Err(error) = admission.admit(budget_route.as_deref()).await {
-                        let reason = match &budget_route {
-                            Some(route) => format!("{error} for provider '{route}'"),
-                            None => error.to_string(),
-                        };
-                        let result = record_redispatch_refusal(
-                            &state,
-                            entry,
-                            &reason,
-                            &budget,
-                            &token_budget,
-                            &live_budget,
-                            &replay,
+                    match admission
+                        .admit(
+                            budget_route.as_deref(),
+                            &CallSpend::default(),
+                            None,
+                            Some(&mut reservations),
                         )
-                        .await;
-                        let result = result.map_or_else(Err, |_| {
-                            agent_calls.fetch_sub(1, Ordering::SeqCst);
-                            seq.fetch_add(1, Ordering::SeqCst);
-                            Err(reason)
-                        });
-                        let _ = reply.send(result.map_err(WorkflowHostError::Message));
-                        continue;
+                        .await
+                    {
+                        Ok(admission) => redispatch_admission = Some(admission),
+                        Err(error) => {
+                            let reason = match &budget_route {
+                                Some(route) => format!("{error} for provider '{route}'"),
+                                None => error.to_string(),
+                            };
+                            let result = record_redispatch_refusal(
+                                &state,
+                                existing_call.expect("a route change is a re-dispatch"),
+                                &reason,
+                                &budget,
+                                &token_budget,
+                                &live_budget,
+                                &replay,
+                                already_charged,
+                            )
+                            .await;
+                            let result = result.map_or_else(Err, |_| {
+                                agent_calls.fetch_sub(1, Ordering::SeqCst);
+                                seq.fetch_add(1, Ordering::SeqCst);
+                                Err(reason)
+                            });
+                            let _ = reply.send(result.map_err(WorkflowHostError::Message));
+                            continue;
+                        }
                     }
                 }
                 let route_limit = budget_route
@@ -906,11 +947,24 @@ async fn run_host_commands_inner(
                         continue;
                     }
                 }
+                let primary_admission =
+                    redispatch_admission
+                        .or(prior_admission)
+                        .unwrap_or_else(|| AttemptAdmission {
+                            provider_route: budget_route.clone(),
+                            closing: if route_limit.is_some() {
+                                route_call_uses_closing_partition
+                            } else {
+                                winding_down
+                            },
+                        });
+                journal_request["budget_admission"] = serde_json::json!(primary_admission);
                 if let Some(limit) = budget.max_total_tokens
                     && route_limit.is_none()
+                    && !route_changed
                     && existing_call.is_none_or(|entry| entry.status == "started")
                 {
-                    let reservation = if winding_down {
+                    let reservation = if primary_admission.closing {
                         closing_token_reservation
                     } else {
                         working_token_reservation
@@ -1040,21 +1094,12 @@ async fn run_host_commands_inner(
                     // original admission is already included in agent_calls, but
                     // its token estimate must be held again until this attempt
                     // settles so new calls cannot spend the same capacity.
-                    if winding_down {
-                        accounting.closing_reserved =
-                            accounting.closing_reserved.saturating_add(reservation);
-                    } else {
-                        accounting.working_reserved =
-                            accounting.working_reserved.saturating_add(reservation);
-                    }
-                    call_reservation = reservation;
+                    reservations.reserve(&mut accounting, primary_admission.closing, reservation);
                 }
                 if existing_call.is_none() {
                     agent_calls.fetch_add(1, Ordering::SeqCst);
                 }
                 seq.fetch_add(1, Ordering::SeqCst);
-                let completed_replay =
-                    existing_call.is_some_and(|entry| entry.status == "completed");
                 let started_replay = existing_call.is_some_and(|entry| entry.status == "started");
                 let state = state.clone();
                 let dispatch_bound_agent_ids = dispatch_bound_agent_ids.clone();
@@ -1063,13 +1108,13 @@ async fn run_host_commands_inner(
                 let live_budget = Arc::clone(&live_budget);
                 let admission_budget = Arc::clone(&budget);
                 let token_budget = Arc::clone(&token_budget);
-                let call_uses_closing_partition = winding_down;
                 let semaphore = Arc::clone(&semaphore);
                 let replay_agent_ranks = Arc::clone(&replay_agent_ranks);
                 let replay_release_rank = Arc::clone(&replay_release_rank);
                 let replay_release_notify = Arc::clone(&replay_release_notify);
                 let failed_agent_calls = Arc::clone(&failed_agent_calls);
                 let work = parking.begin_work();
+                let recovered_spend = Arc::clone(&recovered_spend);
                 // The channel is the deterministic boundary. Assigning sequence
                 // numbers inside spawned tasks would make scheduler timing part of
                 // the journal, which is an especially unhelpful kind of experiment.
@@ -1077,6 +1122,7 @@ async fn run_host_commands_inner(
                     let _permit = match semaphore.acquire().await {
                         Ok(permit) => permit,
                         Err(_) => {
+                            reservations.release(&mut token_budget.lock().await.default);
                             // A refusal is a reply like any other: the
                             // ticket settles before it, or the run could
                             // never park again.
@@ -1095,7 +1141,19 @@ async fn run_host_commands_inner(
                         budget: Arc::clone(&admission_budget),
                         accounting: Arc::clone(&token_budget),
                     };
-                    let (journal_entry_id, (result, failed_spend)) = if let Some(entry) = existing {
+                    let legacy_admission = existing.map_or_else(
+                        || primary_admission.clone(),
+                        |entry| AttemptAdmission::legacy(entry, &replay, &admission_budget),
+                    );
+                    let already_charged = existing.and_then(|entry| recovered_spend.get(&entry.id));
+                    let worker_budget = WorkerBudget {
+                        routes: &route_admission,
+                        primary: &primary_admission,
+                        legacy: &legacy_admission,
+                        reservations: &mut reservations,
+                        already_charged,
+                    };
+                    let (journal_entry_id, (result, spend)) = if let Some(entry) = existing {
                         let journal_entry_id = entry.id;
                         if entry.status == "failed" {
                             // The original run observed this failure (and may
@@ -1109,7 +1167,7 @@ async fn run_host_commands_inner(
                                             "recorded agent failure".to_string()
                                         }),
                                     )),
-                                    RecordedCallSpend::default(),
+                                    CallSpend::default(),
                                 ),
                             )
                         } else if entry.status == "completed" {
@@ -1129,10 +1187,7 @@ async fn run_host_commands_inner(
                                 )
                                 .await;
                             }
-                            (
-                                Some(journal_entry_id),
-                                (result, RecordedCallSpend::default()),
-                            )
+                            (Some(journal_entry_id), (result, CallSpend::default()))
                         } else {
                             (
                                 Some(journal_entry_id),
@@ -1146,7 +1201,7 @@ async fn run_host_commands_inner(
                                     request,
                                     resolved_working_directory,
                                     cancellation,
-                                    &route_admission,
+                                    worker_budget,
                                     call_admission,
                                     captured_model.as_deref(),
                                 ))
@@ -1181,7 +1236,7 @@ async fn run_host_commands_inner(
                                         request,
                                         resolved_working_directory,
                                         cancellation,
-                                        &route_admission,
+                                        worker_budget,
                                         call_admission,
                                         captured_model.as_deref(),
                                     ))
@@ -1192,7 +1247,7 @@ async fn run_host_commands_inner(
                                 None,
                                 (
                                     Err(WorkflowHostError::Message(error.to_string())),
-                                    RecordedCallSpend::default(),
+                                    CallSpend::default(),
                                 ),
                             ),
                         }
@@ -1248,43 +1303,14 @@ async fn run_host_commands_inner(
                             .lock()
                             .unwrap_or_else(|error| error.into_inner()) = completed_at;
                     }
-                    let spend = if completed_replay {
-                        RecordedCallSpend::default()
-                    } else {
-                        result.as_ref().map_or(failed_spend, |result| {
-                            RecordedCallSpend::from_call_usage(&result.usage)
-                        })
-                    };
                     let mut accounting = token_budget.lock().await;
-                    if call_reservation > 0 {
-                        if call_uses_closing_partition {
-                            accounting.closing_reserved =
-                                accounting.closing_reserved.saturating_sub(call_reservation);
-                        } else {
-                            accounting.working_reserved =
-                                accounting.working_reserved.saturating_sub(call_reservation);
-                        }
-                    }
-                    let settled_route = match &result {
-                        Ok(result) => result.provider_route.as_deref(),
-                        Err(_) => existing.map_or(budget_route.as_deref(), |entry| {
-                            journal_entry_budget_route(entry, &admission_budget)
-                        }),
-                    }
-                    .filter(|route| admission_budget.per_route.contains_key(*route));
-                    let ledger = accounting.ledger_for(settled_route);
-                    spend.record(ledger);
-                    let used_closing = if settled_route.is_some() {
-                        route_call_uses_closing_partition
-                    } else {
-                        call_uses_closing_partition
-                    };
-                    if !used_closing {
-                        ledger.credit_working_spend(
-                            spend.tokens,
-                            started_replay && settled_route.is_none(),
-                        );
-                    }
+                    reservations.release(&mut accounting);
+                    spend.charge(
+                        &mut accounting,
+                        &admission_budget,
+                        started_replay,
+                        already_charged,
+                    );
                     *live_budget.lock().expect("live budget reading") =
                         accounting.live_reading(&admission_budget);
                     let settled = work.settle();

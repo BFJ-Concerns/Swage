@@ -4312,6 +4312,10 @@ fallback, when present. An ordinary `agentStart()` worker with neither
 can follow a changed configured default. Held workers resolve their model
 when opened.
 
+A fallback attempt is admitted against the ledger for the fallback model's
+own route before it runs. A refusal there fails the call with the requested
+model's failure and not with a budget error (*Attempt attribution*).
+
 ### Effort floor
 
 `agent()` and `agentStart()` accept `minEffort`, the least effort the call
@@ -4486,15 +4490,15 @@ them. The route's balance is read from its entry in `per_route`
 (*Per-route budgets*).
 
 `budget.remaining()` is `undefined` in two cases: the run has no top-level
-`max_total_tokens`, or the fallback ledger's usage is unavailable, because a
-call it admitted settled with spend the record cannot vouch for in full. That
-call may have completed without full usage from its provider or from its
-declared fallback attempts, failed, or been cut short (*Usage*). The ledger's
-spend is then missing tokens, and the read gives no figure in place of one
-that is too high. The snapshot gives `remaining: null` in the same two cases
-and counts the second in `usage_unavailable_calls`. Unavailable usage on a
-route's ledger leaves `budget.remaining()` as it was and makes that route's
-`per_route` balances `null`.
+`max_total_tokens`, or the fallback ledger's usage is unavailable, because an
+attempt it admitted sent a provider request that reported no usage (*Attempt
+attribution*). The ledger's spend is then missing tokens, and the read gives
+no figure in place of one that is too high. A call that failed, fell back,
+was cut short or was dispatched again does not make usage unavailable where
+its providers reported what they spent. The snapshot gives `remaining: null`
+in the same two cases and counts the second in `usage_unavailable_calls`.
+Unavailable usage on a route's ledger leaves `budget.remaining()` as it was
+and makes that route's `per_route` balances `null`.
 
 The live reads exist for informational display. Branching on them is unsafe
 because replay sees end-state values: a resumed run starts them from all
@@ -4601,9 +4605,11 @@ Each entry in `per_route` names a provider entry and carries its own
 | `max_total_tokens` | `Option<u64>` | Token ceiling for calls resolved to this provider entry. |
 | `reserved_closing_tokens` | `Option<u64>` | Closing reserve for this route. Requires `max_total_tokens` on the same entry and cannot exceed it. |
 
-Every agent call is admitted against the ledger governing its resolved
-provider route. Routes without a `per_route` entry share the top-level
-ledger. Declared fallbacks are checked against the ledger for their route.
+Every attempt of an agent call is admitted against the ledger governing the
+provider route its model resolves to. Routes without a `per_route` entry
+share the top-level ledger. A declared fallback and a re-dispatch are
+attempts of their own, admitted and charged as *Attempt attribution*
+describes.
 
 An explicit route ledger checks settled spend without reserving tokens per
 call. If admission finds `spent >= max_total_tokens - reserved_closing_tokens`
@@ -4622,16 +4628,19 @@ say which ledger raised it. A `budgetSnapshot()` taken after the refusal that
 reads `winding_down: false` shows it was a route's, and the completed
 `wind_down` journal entry names the ledger.
 
-A ledger is charged what each call it admitted is recorded as spending,
-whether the call completed, failed or was cut short (*Usage*). When the
-record cannot vouch for a call's whole spend, the ledger adds the tokens
-that are known, increments `usage_unavailable_calls` and reports unknown
-balances. This applies to completed, failed and cut-short calls, including
-a successful declared fallback whose first attempt has incomplete usage. Explicit route
-ledgers and a capped top-level ledger refuse later new calls. An uncapped
-top-level ledger can still admit them. The refusal throws `AgentCallError`
-with a message starting `BudgetUsageUnavailableError:`. Exhausting a ledger
-with no closing allowance left refuses new calls with `BudgetExceededError`.
+A ledger is charged the usage that providers reported for the attempts it
+admitted, whether the call completed, failed or was cut short (*Attempt
+attribution*). When a provider request of one of those attempts reported no
+usage, the ledger adds the tokens that are known, counts the call in
+`usage_unavailable_calls` and reports unknown balances. Explicit route
+ledgers and a capped top-level ledger then refuse later new calls. An
+uncapped top-level ledger can still admit them. The refusal throws
+`AgentCallError` with a message starting `BudgetUsageUnavailableError:`.
+
+An exhausted ledger refuses new calls with `BudgetExceededError`: once its
+closing allowance is spent where it has a closing reserve, and as soon as
+its ceiling is reached where it has none, since such a ledger never winds
+down (*Wind-down trigger*).
 
 `budgetSnapshot()` reports balances for explicit routes in its `per_route`
 map. Each entry reports `{spent, remaining,
@@ -4680,6 +4689,18 @@ Once `winding_down` is true, new agent calls are admitted against
 `closing_limit`. If `closing_limit - (spent + closing_reserved) <
 reservation`, the call is refused with `BudgetExceededError`.
 
+A ledger with no `reserved_closing_tokens`, or with a reserve of zero, has
+no closing partition and never winds down. No `wind_down` entry is written
+for it, `BudgetWindDownError` is never thrown for it, and a reading of it
+never shows `winding_down: true`. Once it is exhausted, each new call on it
+is refused with `BudgetExceededError` and recorded as a failed `agent_call`
+entry: on the top-level ledger when a per-call reservation no longer fits
+under `max_total_tokens`, and on a route's ledger when settled spend has
+reached that route's `max_total_tokens`. The rule is applied to each ledger
+separately. A route with no reserve of its own does not wind down on the
+top-level reserve, and a route with one winds down whether or not the
+top-level ledger has any.
+
 ### In-flight working calls after wind-down
 
 Working-partition calls admitted before wind-down that settle after it
@@ -4697,6 +4718,63 @@ Replay constructs `closing_limit` from
 reserved_closing_tokens + replayed_working_credit`, scanning the journal
 for completed agent-call token counts before the transition — not from
 the live `accounting.spent` counter.
+
+### Attempt attribution
+
+A call is dispatched as one or more attempts, each listed in the dispatch
+record's `attempts` with its cause (*Dispatch record*): `first`,
+`provider_fallback`, `after_interruption` or `after_provider_failure`. A
+budget admits and charges the attempt, not the call.
+
+- **Ledger.** An attempt belongs to the ledger for the route its own model
+  resolves to: that route's `per_route` ledger, or the fallback ledger where
+  the route has none. A declared fallback on another route belongs to that
+  route's ledger, and so does a re-dispatch made after the catalogue has
+  moved the call's model to another route.
+- **Admission.** An attempt on a ledger that has not yet admitted the call
+  is admitted afresh and can be refused. A re-dispatch on the route the
+  journal records for the call stands on the admission already recorded: it
+  is not refused, and it does not count again towards `max_agent_calls`.
+- **Partition.** An attempt is a working attempt or a closing attempt
+  according to whether its ledger was winding down when the ledger admitted
+  it, and it keeps that standing until it settles. A re-dispatch that stands
+  on a recorded admission has that admission's partition. A working attempt
+  that settles after the wind-down raises `closing_limit` by what it spent
+  (*In-flight working calls after wind-down*). A closing attempt's spend
+  counts against `closing_limit`. Spend is never credited to a working
+  allowance the attempt did not draw on.
+- **Charge.** The usage a provider reported for an attempt is charged once,
+  to the ledger and partition that admitted that attempt. A later attempt
+  adds to what earlier attempts were charged and replaces none of it, so a
+  call served by its fallback, or by a second dispatch, still carries what
+  its earlier attempts spent, each share on its own ledger.
+
+The charge does not depend on which attempt served the call or on how the
+call ended. A call that completed, failed, was cut short by the run's end,
+or whose completion could not be written to the journal charges the same
+tokens to the same ledgers, and a resumed run that rebuilds its ledgers from
+the journal arrives at the same charges.
+
+Usage a provider reported is known spend, whatever became of the attempt
+afterwards: an attempt that reported usage and then failed, was interrupted
+or gave way to a fallback is charged those tokens and leaves the ledger's
+count whole. A ledger loses count only where a provider request went out
+and reported no usage. It then counts that call in
+`usage_unavailable_calls`, once however many of the call's requests on that
+ledger went unreported, and a call with unreported requests on two ledgers
+is counted on each. A request that was never sent spent nothing and is a
+known zero.
+
+A declared fallback that its ledger refuses does not turn the call's failure
+into a budget error. The refusal can be an exhausted ledger or one whose
+usage is unavailable. The call fails with `AgentCallError`, and the message
+gives the requested model's provider failure first and the refusal after it,
+as it does when the fallback model is unavailable or itself fails. No
+`BudgetExceededError` or `BudgetWindDownError` reaches the script from a
+fallback's admission. The refusal latches no wind-down and writes no
+`wind_down` entry, and the first attempt's spend stays charged to the ledger
+that admitted it. A provider's failure is the worker's own and is never
+rewritten as budget exhaustion.
 
 ### Token accounting
 
@@ -5036,7 +5114,7 @@ never read as a call that made no provider request.
 | Variant | Fields | Meaning |
 |---|---|---|
 | `known` | `input_tokens`, `output_tokens` | The provider reported token counts. |
-| `recorded_spend` | `tokens`, `incomplete` | Recorded input and output tokens combined, including spend from the first attempt when a declared fallback succeeds. |
+| `recorded_spend` | `tokens`, `incomplete` | Recorded input and output tokens combined, summed over every attempt of the call. |
 | `unavailable` | `reason` | Usage is not known. |
 
 A failed or cut-short call reads one of three ways, and each is a different
@@ -5047,14 +5125,17 @@ fact:
   request or whose provider reported none spent, and is not an absent
   record.
 - `recorded_spend` with `incomplete: true`: part of the spend is known and
-  part went unreported, as when one of several attempts or rounds returned no
-  usage. `tokens` is a lower bound.
+  part went unreported, because a provider request in one of the call's
+  attempts or rounds reported no usage. `tokens` is a lower bound.
 - `unavailable` with reason `call_did_not_settle`: nothing of the spend was
   recorded. It is never read as zero.
 
-The ledger that admitted the call is charged `tokens` in the first two
-cases and counts the call in `usage_unavailable_calls` in the last two,
-where its whole spend is not known (*Per-route budgets*).
+`usage` is the call's own figure, over all its attempts. The ledgers are
+charged by attempt (*Attempt attribution*): each ledger is charged the part
+of `tokens` that the attempts it admitted reported, and counts the call in
+`usage_unavailable_calls` where one of those attempts sent a request that
+reported none. On a call whose attempts were admitted by different ledgers,
+no one ledger is charged the whole of `tokens`.
 
 `WorkflowUsageUnavailableReason` values: `provider_reported_no_usage` (the
 turn completed without token counts from the provider) and
