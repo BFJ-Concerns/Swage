@@ -40,6 +40,7 @@
       effort_parameters: model.capabilities?.effort_parameters ?? null,
       listed_effort: model.listed?.effort ?? null,
       listed_effort_parameters: model.listed?.effort_parameters ?? null,
+      listed_default_effort: model.listed?.default_effort ?? null,
     }])),
   } satisfies ProviderCapabilitiesRequest));
   let capabilities = $state<{ request: string; answer: ProviderCapabilitiesResponse } | null>(null);

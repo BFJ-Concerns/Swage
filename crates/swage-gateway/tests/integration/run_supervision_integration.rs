@@ -18,7 +18,7 @@ use swage_core::{
     ToolCompletionResponse,
 };
 use swage_gateway::{server::build_router, state::AppState};
-use swage_protocol::hosting::{RunDetail, RunDetailResponse, RunKind, RunListResponse, RunStatus};
+use swage_protocol::hosting::{RunDetailResponse, RunListResponse, RunStatus};
 use swage_provider::LlmProvider;
 use swage_storage::{
     InboundAudit, MessageOrigin, NewMessage, NewSchedule, NewScheduleRun, NewThread, NewTurn,
@@ -251,7 +251,7 @@ async fn operator_runs_report_live_statuses_across_turn_states() {
     let statuses: std::collections::HashMap<_, _> = active
         .runs
         .into_iter()
-        .map(|run| (run.id, run.status))
+        .map(|run| (run.record.id, run.record.status))
         .collect();
     assert_eq!(
         statuses,
@@ -401,12 +401,35 @@ async fn operator_runs_survive_restart_with_durable_history() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let detail: RunDetailResponse = serde_json::from_value(body).unwrap();
-    assert_eq!(detail.run.kind, RunKind::ScheduleRun);
-    assert_eq!(detail.run.topic_id, None);
-    let RunDetail::ScheduleRun(detail) = detail.detail else {
+    assert_eq!(body["kind"], "schedule_run");
+    assert!(body["run"].get("kind").is_none());
+    assert!(body["detail"].get("kind").is_none());
+    let hosting_schema: Value =
+        serde_json::from_str(include_str!("../../../swage-protocol/schema/hosting.json")).unwrap();
+    let validator = swage_core::json_schema_validator(&json!({
+        "$schema": hosting_schema["$schema"],
+        "$defs": hosting_schema["$defs"],
+        "$ref": "#/$defs/RunDetailResponse"
+    }))
+    .unwrap();
+    assert!(validator.is_valid(&body));
+
+    let mut second_kind = body.clone();
+    second_kind["run"]["kind"] = json!("user_turn");
+    let mut mismatched = body.clone();
+    mismatched["kind"] = json!("user_turn");
+    let mut mixed = body.clone();
+    mixed["detail"]["thread_id"] = json!(thread_id);
+    for invalid in [second_kind, mismatched, mixed] {
+        assert!(!validator.is_valid(&invalid), "{invalid}");
+        assert!(serde_json::from_value::<RunDetailResponse>(invalid).is_err());
+    }
+
+    let RunDetailResponse::ScheduleRun { run, detail } = serde_json::from_value(body).unwrap()
+    else {
         panic!("expected schedule run detail");
     };
+    assert_eq!(run.topic_id, None);
     assert_eq!(detail.schedule_id, schedule.id);
     assert_eq!(
         detail.session_policy,
@@ -450,6 +473,14 @@ async fn operator_turn_runs_hide_the_general_scope_and_reject_the_wrong_kind() {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
+    let (status, body) = get_json(
+        &router,
+        &format!("/api/operator/runs/unknown/{}", user_turn.id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["code"], "validation_error");
+
     let (status, list) = get_json(&router, "/api/operator/runs").await;
     assert_eq!(status, StatusCode::OK);
     let runs = run_status_by_id(&list);
@@ -461,19 +492,18 @@ async fn operator_turn_runs_hide_the_general_scope_and_reject_the_wrong_kind() {
         let (status, detail) = get_json(&router, &format!("/api/operator/runs/{kind}/{id}")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(detail["run"]["topic_id"].is_null());
-        assert_eq!(detail["detail"]["kind"], kind);
-        let detail: RunDetailResponse = serde_json::from_value(detail).unwrap();
-        match detail.detail {
-            RunDetail::UserTurn(payload) => {
-                assert_eq!(detail.run.kind, RunKind::UserTurn);
-                assert_eq!(payload.parent_turn_id, None);
-            }
-            RunDetail::DelegatedTurn(payload) => {
-                assert_eq!(detail.run.kind, RunKind::DelegatedTurn);
-                assert_eq!(payload.parent_turn_id, Some(user_turn.id));
-            }
-            RunDetail::ScheduleRun(_) => panic!("expected turn run detail"),
-        }
+        assert_eq!(detail["kind"], kind);
+        assert!(detail["run"].get("kind").is_none());
+        assert!(detail["detail"].get("kind").is_none());
+        let payload = match (kind, serde_json::from_value(detail).unwrap()) {
+            ("user_turn", RunDetailResponse::UserTurn { detail, .. })
+            | ("delegated_turn", RunDetailResponse::DelegatedTurn { detail, .. }) => detail,
+            _ => panic!("expected {kind} detail"),
+        };
+        assert_eq!(
+            payload.parent_turn_id,
+            (id == delegated_turn.id).then_some(user_turn.id)
+        );
     }
 }
 
@@ -520,8 +550,132 @@ async fn operator_run_detail_tracks_live_execution_into_history() {
     assert_eq!(completed_body["run"]["status"], "completed");
     assert_eq!(completed_body["detail"]["assistant_response"], "finished");
     assert!(completed_body["run"]["completed_at"].is_string());
-    let detail: RunDetailResponse = serde_json::from_value(completed_body).unwrap();
-    assert_eq!(detail.run.status, RunStatus::Completed);
+    let RunDetailResponse::UserTurn { run, .. } = serde_json::from_value(completed_body).unwrap()
+    else {
+        panic!("expected user turn detail");
+    };
+    assert_eq!(run.status, RunStatus::Completed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loaded_schedule_run_survives_a_missing_topic_lookup() {
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let router = build_router(test_state(Arc::clone(&storage)));
+    let (_, _, thread_id) = seed_session(&storage).await;
+    let unrelated_turn = storage
+        .create_turn(NewTurn {
+            thread_id,
+            agent_id: "gateway".into(),
+            state: TurnState::Processing,
+            user_input: Some("unrelated".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let topic = TopicStore::create(
+        storage.as_ref(),
+        swage_storage::NewTopic {
+            name: "Temporary topic".into(),
+            slug: "temporary-topic".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let schedule = storage
+        .create_schedule(NewSchedule {
+            id: Uuid::new_v4(),
+            message: "nightly".into(),
+            status: ScheduleStatus::Active,
+            kind: ScheduleKind::Cron,
+            expression: "0 * * * * *".into(),
+            session_policy: SessionPolicy::Fresh {
+                topic_id: Some(topic.id),
+                agent_id: "gateway".into(),
+            },
+            creator: ScheduleCreator::User,
+            delivery_routing: json!({"store_local_output": true}),
+            gate: None,
+            next_run_at: None,
+            last_run_at: None,
+        })
+        .await
+        .unwrap();
+    let run = storage
+        .create_schedule_run(NewScheduleRun::pending(
+            schedule.id,
+            ScheduleRunTrigger::Tick,
+            None,
+        ))
+        .await
+        .unwrap();
+    // Topic deletion cascades through schedules and runs. Keep these rows
+    // available to the handler to model a read that already captured them
+    // before the topic disappeared.
+    storage
+        .with_conn(|conn| {
+            conn.pragma_update(None, "foreign_keys", false)?;
+            let removed = conn.execute("DELETE FROM topics WHERE id = ?1", [topic.id.to_string()]);
+            conn.pragma_update(None, "foreign_keys", true)?;
+            assert_eq!(removed?, 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    for uri in ["/api/operator/runs", "/api/operator/runs?active_only=true"] {
+        let (status, body) = get_json(&router, uri).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let runs = run_status_by_id(&body);
+        assert!(runs[&run.id].2["topic_id"].is_null());
+        assert!(runs.contains_key(&unrelated_turn.id));
+    }
+
+    let (status, body) = get_json(
+        &router,
+        &format!("/api/operator/runs/schedule_run/{}", run.id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["run"]["topic_id"].is_null());
+    assert!(body["detail"]["session_policy"]["topic_id"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn operator_turn_detail_carries_the_reason_the_turn_endpoint_records() {
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let router = build_router(test_state(Arc::clone(&storage)));
+    for (state, reason) in [
+        (TurnState::Failed, "provider disconnected"),
+        (TurnState::Interrupted, "gateway shut down"),
+    ] {
+        let (_, _, thread_id) = seed_session(&storage).await;
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id,
+                agent_id: "gateway".into(),
+                state: TurnState::Processing,
+                user_input: None,
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        storage
+            .record_turn_failure_message(turn.id, reason)
+            .await
+            .unwrap();
+        storage.update_turn_state(turn.id, state).await.unwrap();
+
+        let (status, body) = get_json(&router, &format!("/api/turns/{}", turn.id)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, detail) = get_json(
+            &router,
+            &format!("/api/operator/runs/user_turn/{}", turn.id),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(body["failure_message"], reason);
+        assert_eq!(detail["detail"]["failure_message"], body["failure_message"]);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

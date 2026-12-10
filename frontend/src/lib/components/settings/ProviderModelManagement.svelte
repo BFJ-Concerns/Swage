@@ -123,7 +123,7 @@
             <label class="model-effort">
               <span aria-hidden="true">{effortLabel}</span>
               <select aria-label={`${effortLabel} for ${modelKey}`} bind:value={model.default_effort}>
-                <option value={undefined}>{model.listed?.default_effort ? `From listing (${effortLabels[model.listed.default_effort]})` : "No effort"}</option>
+                <option value={undefined}>{choices.listed_default ? `From listing (${choices.switch_on ? (choices.listed_default === "off" ? "Off" : "On") : effortLabels[choices.listed_default]})` : "No effort"}</option>
                 {#if model.default_effort && !switchOn && !efforts.includes(model.default_effort)}
                   <option value={model.default_effort} disabled>{effortLabels[model.default_effort]} (unavailable)</option>
                 {/if}

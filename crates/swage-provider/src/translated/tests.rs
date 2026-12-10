@@ -563,3 +563,30 @@ fn the_adapter_is_handed_supplied_reasoning_only_where_the_model_accepts_it() {
     assert_eq!(handed(true).as_deref(), Some(SUPPLIED));
     assert_eq!(handed(false), None);
 }
+
+/// A plugin's adapter is handed no mark of which user messages are
+/// delivered material: the mark says how a conversation is cut down, and
+/// is nothing a provider is sent.
+#[test]
+fn the_adapter_is_handed_no_mark_of_delivered_material() {
+    use crate::test_support::{empty_completion_request, local_provider_config};
+    let request = CompletionRequest {
+        messages: vec![
+            ChatMessage::new(Role::User, "Summarise the report."),
+            ChatMessage::new(Role::User, "The report runs to nine pages.").with_delivered(true),
+        ],
+        ..empty_completion_request()
+    };
+    let handed = TranslatedProvider::for_model(&local_provider_config(), request);
+    assert_eq!(handed.messages.len(), 2);
+    assert!(
+        handed
+            .messages
+            .iter()
+            .all(|message| !message.is_delivered())
+    );
+    assert_eq!(
+        handed.messages[1].text_content(),
+        "The report runs to nine pages."
+    );
+}

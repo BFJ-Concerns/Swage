@@ -144,10 +144,12 @@ impl EffortCapability {
             Self::Switch => EffortChoices {
                 levels: self.levels_served_as_asked(),
                 switch_on: Some(Effort::SWITCH_ON),
+                listed_default: None,
             },
             Self::Levels { .. } | Self::Budget { .. } | Self::None => EffortChoices {
                 levels: self.levels_served_as_asked(),
                 switch_on: None,
+                listed_default: None,
             },
         }
     }
@@ -213,6 +215,14 @@ pub struct EffortChoices {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub switch_on: Option<Effort>,
+    /// The default effort the model's listing gives, where a turn on the
+    /// model takes it when nothing else names one. Unset where the listing
+    /// gives none, or gives a reasoning switch's on or off that the control
+    /// serving the model does not take; a reader of the listing's own value
+    /// would otherwise show a level the listing never named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub listed_default: Option<Effort>,
 }
 
 impl EffortChoices {
@@ -238,7 +248,8 @@ pub struct EffortParameters {
     #[ts(optional, as = "Option<_>")]
     pub level: Option<RequestParameter>,
     /// The field sent `true` when reasoning is on and `false` when it is
-    /// off; absent, nothing switches reasoning and `off` is sent as a level.
+    /// off; absent, `off` is sent as a level, and reasoning is switched on
+    /// only by an endpoint's own switch (OpenRouter's `reasoning.enabled`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub switch: Option<RequestParameter>,
@@ -1028,6 +1039,9 @@ pub struct ModelCapabilitiesDraft {
     /// row's effort, which apply where the row names none.
     #[serde(default)]
     pub listed_effort_parameters: Option<EffortParameters>,
+    /// The default effort the provider's model listing gives the row.
+    #[serde(default)]
+    pub listed_default_effort: Option<Effort>,
 }
 
 /// What a turn on the provider does with each model row.

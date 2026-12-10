@@ -49,6 +49,15 @@ fn typescript_bindings_are_regenerated() {
     plugin::isolate::ModelRequest::export_all(&cfg).expect("export model request");
     plugin::provider::ProviderInput::export_all(&cfg).expect("export provider input");
     plugin::provider::ProviderReply::export_all(&cfg).expect("export provider reply");
+    {
+        use plugin::provider_call::{
+            ProviderCallReply, ProviderCallRequest, ReplyDecision, RequestDecision,
+        };
+        ProviderCallRequest::export_all(&cfg).expect("export provider call request");
+        RequestDecision::export_all(&cfg).expect("export provider call request decision");
+        ProviderCallReply::export_all(&cfg).expect("export provider call reply");
+        ReplyDecision::export_all(&cfg).expect("export provider call reply decision");
+    }
     client::runtime_settings::RuntimeSettings::export_all(&cfg).expect("export runtime settings");
     write_settings_controls();
     write_settings_labels();
@@ -267,6 +276,8 @@ fn typescript_bindings_are_regenerated() {
     hosting::RunListQuery::export_all(&cfg).expect("export supervised run query");
     hosting::RunListResponse::export_all(&cfg).expect("export supervised run list");
     hosting::RunDetailResponse::export_all(&cfg).expect("export supervised run detail");
+    hosting::OperatorUsageQuery::export_all(&cfg).expect("export operator usage query");
+    hosting::OperatorUsageResponse::export_all(&cfg).expect("export operator usage");
     hosting::AuditEventListResponse::export_all(&cfg).expect("export audit events");
     hosting::AgentDefinitionScopeQuery::export_all(&cfg).expect("export agent definition query");
     hosting::CreateAgentDefinitionRequest::export_all(&cfg)
@@ -344,6 +355,7 @@ fn surface_schemas() -> Vec<serde_json::Value> {
         schema::<plugin::PluginProcessSurface>(),
         schema::<plugin::isolate::PluginIsolateSurface>(),
         schema::<plugin::provider::PluginProviderSurface>(),
+        schema::<plugin::provider_call::PluginProviderCallSurface>(),
     ]
 }
 
@@ -622,6 +634,11 @@ fn plugin_isolate_schema_is_regenerated() {
 #[test]
 fn plugin_provider_schema_is_regenerated() {
     write_schema::<plugin::provider::PluginProviderSurface>("plugin-provider.json");
+}
+
+#[test]
+fn plugin_provider_call_schema_is_regenerated() {
+    write_schema::<plugin::provider_call::PluginProviderCallSurface>("plugin-provider-call.json");
 }
 
 #[test]

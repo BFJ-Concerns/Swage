@@ -296,6 +296,7 @@ mod tests {
             role,
             content: content.into(),
             supplied_reasoning: None,
+            delivered: false,
         }
     }
 

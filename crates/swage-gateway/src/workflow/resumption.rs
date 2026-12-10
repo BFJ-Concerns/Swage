@@ -6,12 +6,12 @@
 
 use axum::extract::State;
 use swage_protocol::client::error::ErrorCode;
-use swage_protocol::client::workflow::{WorkflowRun, WorkflowRunEnding};
+use swage_protocol::client::workflow::WorkflowRun;
 use swage_storage::WorkflowRunRecord;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::ending::{account_for_run_end, record_terminal_account};
+use super::ending::{account_for_interrupted_run, record_terminal_account};
 use super::engine_supervision::launch_existing_run;
 use super::internal;
 
@@ -137,19 +137,25 @@ pub(super) async fn resume_owed_workflow_runs(state: &AppState) -> usize {
                 // account for it. Resume policy is untouched either way: the
                 // run's own state is left exactly as it was found.
                 if error.code() != ErrorCode::Conflict {
-                    let ending = WorkflowRunEnding::InterruptedWithoutResume {
-                        reason: error.message().to_string(),
-                    };
-                    if let Some(account) =
-                        account_for_run_end(state.storage.as_ref(), run_id, ending).await
-                        && let Err(error) = record_terminal_account(
-                            state.storage.as_ref(),
-                            &state.worktree_host,
-                            run_id,
-                            account,
-                        )
-                        .await
+                    let result = match account_for_interrupted_run(
+                        state.storage.as_ref(),
+                        run_id,
+                        error.message().to_string(),
+                    )
+                    .await
                     {
+                        Ok(account) => {
+                            record_terminal_account(
+                                state.storage.as_ref(),
+                                &state.worktree_host,
+                                run_id,
+                                account,
+                            )
+                            .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = result {
                         tracing::warn!(%run_id, %error, "could not record the interrupted run's terminal account");
                     }
                 }

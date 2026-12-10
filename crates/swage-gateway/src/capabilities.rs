@@ -56,7 +56,7 @@ impl WorkflowCapabilities {
             // addresses a resource already uploaded to the Google File API —
             // it is not a fetch instruction for an arbitrary web image.
             swage_config::Protocol::Google => ImageReferences::InlineOrHostedFile {
-                file_service_prefix: GOOGLE_FILE_SERVICE_PREFIX.to_string(),
+                file_service_prefix: swage_provider::google::FILE_SERVICE_PREFIX.to_string(),
             },
             // The other adapters' providers fetch an ordinary image URL
             // themselves.
@@ -100,10 +100,6 @@ impl WorkflowCapabilities {
         }
     }
 }
-
-/// Where the Google File API serves an uploaded resource. A `fileData.fileUri`
-/// outside this prefix is a reference Gemini cannot resolve.
-const GOOGLE_FILE_SERVICE_PREFIX: &str = "https://generativelanguage.googleapis.com/";
 
 /// A `data:` URL carrying base64 image bytes inline, which every adapter that
 /// maps image parts can embed without the provider fetching anything.

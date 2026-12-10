@@ -2685,7 +2685,6 @@ dependencies = [
  "js-sys",
  "log",
  "mime",
- "mime_guess",
  "percent-encoding",
  "pin-project-lite",
  "quinn",
@@ -3439,6 +3438,7 @@ dependencies = [
 name = "swage-config"
 version = "0.0.2"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "swage-core",
@@ -3515,6 +3515,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
+ "bytes",
  "chromiumoxide",
  "chrono",
  "clap",
@@ -3634,6 +3635,8 @@ dependencies = [
  "async-trait",
  "bytes",
  "futures",
+ "http",
+ "mime_guess",
  "rand 0.10.2",
  "reqwest",
  "serde",
@@ -3686,6 +3689,7 @@ dependencies = [
  "serde_json",
  "swage-core",
  "swage-protocol",
+ "swage-sandbox",
  "swage-tool",
  "tempfile",
  "thiserror",

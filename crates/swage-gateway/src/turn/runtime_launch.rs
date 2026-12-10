@@ -15,9 +15,9 @@ use tokio::task::JoinHandle;
 use super::{
     AgentBuilder, AgentConfig, AgentError, AgentEvent, AppState, Arc, CancellationToken,
     ChatMessage, GatewayDelegationHandler, GatewayError, SandboxGuard, ServerEvent, ToolDispatcher,
-    TurnRequest, TurnState, Uuid, WorkflowAttemptResolution, build_approval_registrar,
+    TurnRequest, Uuid, WorkflowAttemptResolution, build_approval_registrar,
     build_permission_config, mpsc, record_agent_call_attempt_before_execution,
-    record_effort_snapshot, record_output_limit_snapshot, record_terminal_state,
+    record_effort_snapshot, record_failed_state, record_output_limit_snapshot,
     resolve_model_catalogue_entry, shutdown_sandbox_guard,
 };
 use swage_agent::OutboundMessage;
@@ -40,10 +40,13 @@ pub(crate) fn effort_capability_for_model(
             .map(|endpoint| (endpoint, entry))
     }) {
         Some((endpoint, entry)) => entry.served_effort(&endpoint.protocol),
-        None => entry
-            .and_then(swage_config::ModelEndpointConfig::declared_effort)
-            .or_else(|| provider.and_then(|provider| provider.effort_capability(model)))
-            .unwrap_or(swage_core::EffortCapability::None),
+        None => {
+            let documented = provider.and_then(|provider| provider.effort_capability(model));
+            entry
+                .and_then(|entry| entry.declared_effort(documented.as_ref()))
+                .or(documented)
+                .unwrap_or(swage_core::EffortCapability::None)
+        }
     }
 }
 
@@ -100,6 +103,22 @@ pub(crate) fn output_limit_for_model(
     provider: &dyn swage_provider::LlmProvider,
 ) -> Option<swage_core::ResolvedOutputLimit> {
     let model = config.models.entries.get(catalogue_entry);
+    model_output_limit(
+        caller,
+        model,
+        provider.output_limit(model.map_or(catalogue_entry, |model| &model.model_id)),
+    )
+}
+
+/// The rule [`output_limit_for_model`] applies, given the provider
+/// adapter's answer for the model (`adapter`): the caller's own value,
+/// else `model`'s declaration, else its listing's, else the adapter's.
+/// Whatever reports the limit a model is served with reads it here.
+pub(crate) fn model_output_limit(
+    caller: Option<u32>,
+    model: Option<&swage_config::ModelEndpointConfig>,
+    adapter: Option<u32>,
+) -> Option<swage_core::ResolvedOutputLimit> {
     let declared = model
         .and_then(swage_config::ModelEndpointConfig::output_limit_in_force)
         .map(|limit| swage_core::ResolvedOutputLimit {
@@ -109,11 +128,30 @@ pub(crate) fn output_limit_for_model(
                 _ => swage_core::OutputLimitSource::Catalogue,
             },
         });
-    swage_core::resolve_output_limit(
-        caller,
-        declared,
-        provider.output_limit(model.map_or(catalogue_entry, |model| &model.model_id)),
-    )
+    swage_core::resolve_output_limit(caller, declared, adapter)
+}
+
+/// Resolve the output limit a turn's requests carry
+/// ([`output_limit_for_model`], from `agent_config`'s own `max_tokens`)
+/// and set it as the request's own `max_tokens`, except where it is the
+/// adapter's account of the model: the adapter sends that itself to a
+/// request that names no limit, and keeps a lower limit the endpoint later
+/// states, which a request naming its own would stop it learning.
+pub(crate) fn settle_output_limit(
+    config: &swage_config::ResolvedConfig,
+    provider: &dyn swage_provider::LlmProvider,
+    agent_config: &mut swage_agent::AgentConfig,
+) -> Option<swage_core::ResolvedOutputLimit> {
+    let limit = output_limit_for_model(
+        agent_config.max_tokens,
+        config,
+        &config.models.default,
+        provider,
+    )?;
+    if limit.source != swage_core::OutputLimitSource::Adapter {
+        agent_config.max_tokens = Some(limit.tokens);
+    }
+    Some(limit)
 }
 
 /// Where the model a turn under `config` is served by takes no tools, the
@@ -166,12 +204,12 @@ pub(crate) fn requested_effort(
             .or_else(|| {
                 match selected_model_id.filter(|model_id| !model_id.trim().is_empty()) {
                     Some(model_id) => resolve_model_catalogue_entry(&config.models, model_id)
-                        .and_then(|(_, model)| model.default_effort_in_force()),
+                        .and_then(|(_, model)| config.model_default_effort(model)),
                     None => config
                         .models
                         .entries
                         .get(&config.models.default)
-                        .and_then(swage_config::ModelEndpointConfig::default_effort_in_force),
+                        .and_then(|model| config.model_default_effort(model)),
                 }
                 .map(|default| default.value)
             }),
@@ -190,6 +228,7 @@ pub(super) struct RuntimeLaunch<'a> {
     pub(super) topic_id: Uuid,
     pub(super) agent_id: &'a str,
     pub(super) model_name: &'a str,
+    pub(super) failure_wording: &'a super::projection::TurnFailureWording,
     pub(super) requested_effort: Option<swage_core::Effort>,
     pub(super) agent_call_scope: Option<Uuid>,
     pub(super) sandbox_guard: &'a Option<SandboxGuard>,
@@ -230,6 +269,7 @@ pub(super) async fn launch_turn_runtime(
         topic_id,
         agent_id,
         model_name,
+        failure_wording,
         requested_effort,
         agent_call_scope,
         sandbox_guard,
@@ -296,6 +336,7 @@ pub(super) async fn launch_turn_runtime(
             cancellation: cancel_token,
             model_call_steps,
             step_failures,
+            failure_wording: failure_wording.clone(),
         };
         let codex_state = state.clone();
         tokio::spawn(async move {
@@ -305,17 +346,9 @@ pub(super) async fn launch_turn_runtime(
     } else {
         let provider = crate::startup::selected_model_provider(state, config).await;
         // The output limit is resolved once, here, against the effective
-        // model: the agent's request carries it as its own `max_tokens`, so
-        // the adapter sends it and the per-round request record shows it,
-        // and the source is written into the turn's audit snapshot.
+        // model, and its source is written into the turn's audit snapshot.
         let mut agent_config = agent_config;
-        if let Some(resolved) = output_limit_for_model(
-            agent_config.max_tokens,
-            config,
-            &config.models.default,
-            provider.as_ref(),
-        ) {
-            agent_config.max_tokens = Some(resolved.tokens);
+        if let Some(resolved) = settle_output_limit(config, provider.as_ref(), &mut agent_config) {
             record_output_limit_snapshot(report_json, resolved);
         }
         let mut agent_builder = AgentBuilder::new()
@@ -328,6 +361,7 @@ pub(super) async fn launch_turn_runtime(
                 state.clone(),
             )))
             .delegation_handler(Arc::new(GatewayDelegationHandler::new(state.clone())))
+            .failure_explanation(Arc::new(failure_wording.clone()))
             .context_transfer_config(config.runtime.communication.context_transfer.clone());
         if let Some(hook_registry) = state.hook_registry.clone() {
             agent_builder = agent_builder.hook_registry(hook_registry);
@@ -346,27 +380,16 @@ pub(super) async fn launch_turn_runtime(
             Err(error) => {
                 tracing::error!(%error, "failed to build agent for turn");
                 let message = error.to_string();
-                if let Some(reason) = super::projection::record_failure_explanation(
-                    state,
-                    session_id,
-                    prepared_turn_id,
-                    &message,
-                )
-                .await
-                {
-                    tracing::error!(%reason, turn_id = %prepared_turn_id, "turn record integrity lost");
-                }
                 let _ = ws_tx.send(ServerEvent::Error {
                     code: "agent_construction_error".to_string(),
-                    message,
+                    message: message.clone(),
                 });
                 shutdown_sandbox_guard(
                     sandbox_guard,
                     "failed to shut down turn sandbox after agent construction error",
                 )
                 .await;
-                record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed)
-                    .await?;
+                record_failed_state(state, session_id, prepared_turn_id, &message).await?;
                 return Err(GatewayError::WebSocketError(format!(
                     "agent construction failed: {error}"
                 )));

@@ -21,6 +21,12 @@ pub const AUTHORED_RECENT_RESULT_IMAGES: u32 = 3;
 /// to a message.
 pub const IMAGE_NOT_SENT: &str = "[An image was attached here; this model is not sent images.]";
 
+/// What a model is given in place of an image attached by a web address its
+/// provider does not open, as an earlier turn on another provider may have
+/// attached one.
+pub const IMAGE_ADDRESS_NOT_SENT: &str =
+    "[An image was attached here by a web address this model cannot open, so it is not sent.]";
+
 /// The kind and size of an image, read from its own bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageKind {

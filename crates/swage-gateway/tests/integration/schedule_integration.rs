@@ -325,6 +325,29 @@ async fn fresh_schedule_without_a_topic_stores_general_scope_and_projects_no_top
         );
 
         let run = schedule::trigger_schedule(&state, id).await.unwrap().run;
+        let (status, detail) = request_json(
+            &router,
+            "GET",
+            &format!("/api/operator/runs/schedule_run/{}", run.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["detail"]["session_policy"], created["session"]);
+        assert_eq!(detail["run"]["topic_id"], json!(expected_topic));
+
+        let (status, list) = request_json(&router, "GET", "/api/operator/runs", None).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let summary = list["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == json!(run.id))
+            .unwrap();
+        let mut detail_summary = detail["run"].clone();
+        detail_summary["kind"] = detail["kind"].clone();
+        assert_eq!(summary, &detail_summary);
+
         let session_id = run.session_id.expect("run records a session");
         let stored_session = state
             .storage

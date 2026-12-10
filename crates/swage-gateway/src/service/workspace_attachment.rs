@@ -16,6 +16,7 @@ pub use swage_protocol::client::topic::{
     UpdateWorkspaceTrustRequest, WorkspaceAttachmentListResponse, WorkspaceAttachmentResponse,
 };
 
+#[derive(Clone)]
 pub struct WorkspaceAttachmentService {
     pub(crate) storage: Arc<dyn Storage>,
     pub(crate) topic_store: Arc<dyn TopicStore>,
@@ -51,7 +52,71 @@ impl WorkspaceAttachmentService {
         })
     }
 
+    /// Attach a folder to a topic and record it. Like every change below,
+    /// it runs with its record on a task of its own, so a request dropped
+    /// part-way leaves neither the change without its record nor half a
+    /// change.
     pub async fn attach_workspace(
+        &self,
+        topic_id: Uuid,
+        req: CreateWorkspaceAttachmentRequest,
+    ) -> Result<WorkspaceAttachmentResponse, GatewayError> {
+        self.run_whole(
+            move |service| async move { service.attach_workspace_now(topic_id, req).await },
+        )
+        .await
+    }
+
+    pub async fn set_trust(
+        &self,
+        topic_id: Uuid,
+        workspace_id: Uuid,
+        req: UpdateWorkspaceTrustRequest,
+    ) -> Result<WorkspaceAttachmentResponse, GatewayError> {
+        self.run_whole(move |service| async move {
+            service.set_trust_now(topic_id, workspace_id, req).await
+        })
+        .await
+    }
+
+    pub async fn relink_workspace(
+        &self,
+        topic_id: Uuid,
+        workspace_id: Uuid,
+        req: RelinkWorkspaceAttachmentRequest,
+    ) -> Result<WorkspaceAttachmentResponse, GatewayError> {
+        self.run_whole(move |service| async move {
+            service
+                .relink_workspace_now(topic_id, workspace_id, req)
+                .await
+        })
+        .await
+    }
+
+    pub async fn detach_workspace(
+        &self,
+        topic_id: Uuid,
+        workspace_id: Uuid,
+    ) -> Result<(), GatewayError> {
+        self.run_whole(move |service| async move {
+            service.detach_workspace_now(topic_id, workspace_id).await
+        })
+        .await
+    }
+
+    /// Run `change` to its end on a task of its own: the caller may stop
+    /// waiting, but the change and its record are written together.
+    async fn run_whole<T, F>(&self, change: impl FnOnce(Self) -> F) -> Result<T, GatewayError>
+    where
+        F: std::future::Future<Output = Result<T, GatewayError>> + Send + 'static,
+        T: Send + 'static,
+    {
+        tokio::spawn(change(self.clone())).await.map_err(|error| {
+            GatewayError::RuntimeError(format!("a workspace change did not finish: {error}"))
+        })?
+    }
+
+    async fn attach_workspace_now(
         &self,
         topic_id: Uuid,
         req: CreateWorkspaceAttachmentRequest,
@@ -116,7 +181,7 @@ impl WorkspaceAttachmentService {
         Ok(workspace_to_response(workspace))
     }
 
-    pub async fn set_trust(
+    async fn set_trust_now(
         &self,
         topic_id: Uuid,
         workspace_id: Uuid,
@@ -144,7 +209,7 @@ impl WorkspaceAttachmentService {
         Ok(workspace_to_response(workspace))
     }
 
-    pub async fn relink_workspace(
+    async fn relink_workspace_now(
         &self,
         topic_id: Uuid,
         workspace_id: Uuid,
@@ -170,7 +235,7 @@ impl WorkspaceAttachmentService {
         Ok(workspace_to_response(workspace))
     }
 
-    pub async fn detach_workspace(
+    async fn detach_workspace_now(
         &self,
         topic_id: Uuid,
         workspace_id: Uuid,

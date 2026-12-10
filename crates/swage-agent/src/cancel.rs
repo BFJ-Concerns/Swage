@@ -347,8 +347,12 @@ mod tests {
             self.inner.list_child_turns(parent_turn_id).await
         }
 
-        async fn force_turn_failure(&self, id: Uuid) -> Result<(), StorageError> {
-            self.inner.force_turn_failure(id).await
+        async fn fail_turn(&self, id: Uuid, reason: &str) -> Result<(), StorageError> {
+            self.inner.fail_turn(id, reason).await
+        }
+
+        async fn force_turn_failure(&self, id: Uuid, reason: &str) -> Result<(), StorageError> {
+            self.inner.force_turn_failure(id, reason).await
         }
 
         async fn append_step_failure_notice(&self, _: Uuid, _: &str) -> Result<(), StorageError> {
@@ -469,11 +473,12 @@ mod tests {
             unimplemented!()
         }
 
-        async fn create_branch(
+        async fn create_branch_beside(
             &self,
             _parent_thread_id: Uuid,
             _branched_from_message_id: Uuid,
             _before: bool,
+            _unsettled_turn: Option<Uuid>,
         ) -> Result<swage_storage::ThreadBranch, StorageError> {
             unimplemented!()
         }

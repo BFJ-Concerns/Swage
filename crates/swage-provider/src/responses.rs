@@ -276,6 +276,7 @@ impl ResponsesProvider {
             self.config.base_url.clone(),
             self.build_headers(),
             stream,
+            self.config.call_wrapper().cloned(),
         )
     }
 
@@ -352,16 +353,10 @@ impl ResponsesProvider {
             Role::System => "developer",
             Role::User => "user",
             Role::Assistant => "assistant",
-            // A bare tool message becomes a function-call output item below.
-            Role::Tool => {
-                if let Some(call_id) = message.tool_call_id() {
-                    return vec![ResponseItem::FunctionCallOutput {
-                        call_id: call_id.to_string(),
-                        output: FunctionOutput::Text(Self::text_content(message)),
-                    }];
-                }
-                return Vec::new();
-            }
+            // Tool rounds arrive in the replay shape, which
+            // `ProviderConfig::messages_for_model` gives every one: only a
+            // round's replay answers a call.
+            Role::Tool => return Vec::new(),
         };
 
         let content = message
@@ -382,34 +377,10 @@ impl ResponsesProvider {
             })
             .collect::<Vec<_>>();
 
-        let mut items = Vec::new();
-        if !content.is_empty() {
-            items.push(ResponseItem::Message { role, content });
+        if content.is_empty() {
+            return Vec::new();
         }
-
-        if let Some(calls) = message.tool_calls() {
-            for call in calls {
-                items.push(ResponseItem::FunctionCall {
-                    call_id: call.call_id.clone(),
-                    name: call.name.clone(),
-                    arguments: serde_json::to_string(&call.arguments).unwrap_or_default(),
-                });
-            }
-        }
-
-        items
-    }
-
-    fn text_content(message: &ChatMessage) -> String {
-        message
-            .content()
-            .iter()
-            .filter_map(|part| match part {
-                ContentPart::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("")
+        vec![ResponseItem::Message { role, content }]
     }
 
     fn convert_tool_replay_message(
@@ -1022,7 +993,7 @@ impl LlmProvider for ResponsesProvider {
             let client = match client {
                 Ok(client) => client,
                 Err(error) => {
-                    let _ = tx.send(crate::http::client_build_failure(error));
+                    let _ = tx.send(crate::http::failure_chunk(error));
                     return;
                 }
             };
@@ -1031,10 +1002,8 @@ impl LlmProvider for ResponsesProvider {
                 .await
             {
                 Ok(s) => s,
-                Err(e) => {
-                    let _ = tx.send(StreamChunk::Error {
-                        message: e.to_string(),
-                    });
+                Err(error) => {
+                    let _ = tx.send(crate::http::failure_chunk(error));
                     return;
                 }
             };
@@ -1056,6 +1025,7 @@ async fn forward_responses_stream(
     tokio::pin!(sse_stream);
     let mut saw_tool_call = false;
     let mut output = ModelOutputWitness::default();
+    let wrapped = metadata.wrapped;
     let mut witness = ResponsesStreamWitness::new(metadata);
     // Give the consumer the current account before the frame's content, so
     // it can settle the round even when Stop drops this stream.
@@ -1068,14 +1038,23 @@ async fn forward_responses_stream(
     }
     while let Some(result) = sse_stream.next().await {
         let event = match result {
+            Err(error @ ProviderError::CallStopped { .. }) => {
+                let _ = tx.send(crate::http::failure_chunk(error));
+                return;
+            }
             Err(error) => {
                 let message = if witness.has_content() {
                     format!("the Responses reply was cut off: {error}")
                 } else {
                     error.to_string()
                 };
-                let _ = tx.send(StreamChunk::Error { message });
-                return;
+                return crate::http::end_reply(
+                    &tx,
+                    sse_stream.as_mut(),
+                    StreamChunk::Error { message },
+                    wrapped,
+                )
+                .await;
             }
             Ok(mut event) => {
                 if event
@@ -1109,10 +1088,18 @@ async fn forward_responses_stream(
         for chunk in ResponsesProvider::parse_stream_event_chunks(&event, &mut saw_tool_call) {
             let settles = matches!(chunk, StreamChunk::Done { .. } | StreamChunk::Error { .. });
             let Some(chunk) = output.observe(chunk) else {
-                let _ = tx.send(output.anomaly("Responses"));
-                return;
+                return crate::http::end_reply(
+                    &tx,
+                    sse_stream.as_mut(),
+                    output.anomaly("Responses"),
+                    wrapped,
+                )
+                .await;
             };
-            if tx.send(chunk).is_err() || settles {
+            if settles {
+                return crate::http::end_reply(&tx, sse_stream.as_mut(), chunk, wrapped).await;
+            }
+            if tx.send(chunk).is_err() {
                 return;
             }
         }
@@ -1379,8 +1366,11 @@ mod tests {
     #[test]
     fn convert_tool_result_becomes_function_call_output() {
         let msg = ChatMessage::tool_result("call_abc", "result text");
-        let json =
-            serde_json::to_value(ResponsesProvider::convert_messages(&[msg], &|_| true)).unwrap();
+        let json = serde_json::to_value(ResponsesProvider::convert_messages(
+            &crate::transcript::tool_rounds_replayed(&[msg]),
+            &|_| true,
+        ))
+        .unwrap();
         assert_eq!(json[0]["type"], "function_call_output");
         assert_eq!(json[0]["call_id"], "call_abc");
         assert_eq!(json[0]["output"], "result text");
@@ -1396,8 +1386,11 @@ mod tests {
                 arguments: serde_json::json!({"query": "rust"}),
             }],
         );
-        let json =
-            serde_json::to_value(ResponsesProvider::convert_messages(&[msg], &|_| true)).unwrap();
+        let json = serde_json::to_value(ResponsesProvider::convert_messages(
+            &crate::transcript::tool_rounds_replayed(&[msg]),
+            &|_| true,
+        ))
+        .unwrap();
         assert_eq!(json[0]["type"], "function_call");
         assert_eq!(json[0]["call_id"], "call_1");
         assert_eq!(json[0]["name"], "search");
@@ -2214,6 +2207,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         forward_responses_stream(
             StreamResponseMetadata {
+                wrapped: false,
                 status: 200,
                 request_id: Some("req_fixture".to_owned()),
             },

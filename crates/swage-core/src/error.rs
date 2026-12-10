@@ -117,6 +117,22 @@ pub enum ProviderError {
     #[error("could not make the HTTP client for provider {provider}: {message}")]
     ClientUnavailable { provider: String, message: String },
 
+    /// What the install stands around its provider calls stopped this one,
+    /// before the request was sent or while its reply was being read
+    /// (permanent: the same call is stopped again). `reason` is the
+    /// wrapper's own, and is what the caller shows.
+    #[error("the call to provider {provider} was stopped {stage}: {reason}",
+        stage = if *.sent { "while reading the reply" } else { "before sending the request" })]
+    CallStopped {
+        provider: String,
+        reason: String,
+        sent: bool,
+    },
+
+    /// A wrapped call received a redirect, which it cannot follow.
+    #[error("provider {provider} returned a redirect (HTTP {status})")]
+    Redirect { provider: String, status: u16 },
+
     /// Invalid provider configuration (permanent).
     #[error("invalid provider configuration: {message}")]
     InvalidConfig { message: String },
@@ -207,18 +223,17 @@ pub enum StorageError {
     #[error("schema failed: {0}")]
     SchemaFailed(String),
 
-    /// The store was built neither from this build's schema definition nor
-    /// by a release this build carries forward from (permanent for this
-    /// binary). The store belongs to another build and is refused before
-    /// anything is written to it. `made_by` names the release whose schema
-    /// the store has, where it is a past release's this build recognises;
-    /// without one the store came from a build of main between releases or
-    /// from a build later than this one.
+    /// The store's schema is neither this build's nor that of a release this
+    /// build carries forward from (permanent for this binary). The store
+    /// belongs to another build and is refused before anything is written to
+    /// it. `release_schema` names the past release whose schema the store
+    /// has, where this build recognises one; the schema says which form the
+    /// store has, not which build wrote it.
     #[error(
         "store schema is not one this build knows{}",
-        .made_by.as_ref().map(|release| format!(" (made by release {release})")).unwrap_or_default()
+        .release_schema.as_ref().map(|release| format!(" (it is release {release}'s)")).unwrap_or_default()
     )]
-    UnknownSchema { made_by: Option<String> },
+    UnknownSchema { release_schema: Option<String> },
 
     /// Unique constraint or foreign key violation (permanent).
     #[error("constraint violation: {0}")]

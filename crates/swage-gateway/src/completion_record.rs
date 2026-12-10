@@ -238,7 +238,10 @@ impl CompletionAccount {
             StreamChunk::Done { finish_reason } => {
                 self.finish_reason = Some(finish_reason.clone().unwrap_or(FinishReason::Unknown));
             }
-            StreamChunk::Error { message } | StreamChunk::ProviderClientUnavailable { message } => {
+            StreamChunk::Error { message }
+            | StreamChunk::ProviderClientUnavailable { message }
+            | StreamChunk::ProviderRedirected { message }
+            | StreamChunk::ProviderCallStopped { message, .. } => {
                 self.error = Some(message.clone());
             }
             StreamChunk::ProviderAnomaly { message } => {
@@ -278,6 +281,7 @@ impl CompletionAccount {
                 self.input_tokens = Some(usage.input_tokens);
                 self.output_tokens = Some(usage.output_tokens);
             }
+            CallObservation::Reasoning(reasoning) => self.reasoning.push_str(reasoning),
         }
     }
 

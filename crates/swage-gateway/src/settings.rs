@@ -15,8 +15,10 @@ use crate::state::AppState;
 
 mod anthropic_discovery;
 mod google_discovery;
+mod listing_call;
 pub(crate) mod listing_refresh;
 mod model_listing;
+mod scope_files;
 
 pub use swage_protocol::client::settings::{
     DiscoveredModel, ListedCapabilities, ModelCapabilitiesConfig, ModelDiscoveryResponse,
@@ -122,10 +124,10 @@ fn settings_from_config(
                 .providers
                 .entries
                 .get(&model.provider_id)
-                .map_or(swage_core::EffortCapability::None, |provider| {
-                    model.served_effort(&provider.protocol)
-                })
-                .choices();
+                .map_or_else(
+                    || swage_core::EffortCapability::None.choices(),
+                    |provider| model.effort_choices(&provider.protocol),
+                );
             (id.clone(), choices)
         })
         .collect();
@@ -846,8 +848,8 @@ pub(crate) async fn change_catalogue(
 
 /// [`change_catalogue`] within an operation that has already read provider
 /// keys, such as a listing read, so applying the change reads none of them
-/// again. A change that writes a provider credential, or that finds a
-/// credential the keys read rotated since, reads afresh.
+/// again. A credential the change writes, or that the keys read and has
+/// changed since, is read afresh.
 pub(crate) async fn change_catalogue_with_keys(
     state: &AppState,
     keys: &crate::provider_keys::ProviderKeys,
@@ -1109,10 +1111,28 @@ pub(crate) async fn change_catalogue_with_keys(
         &path,
     ));
     if !problems.is_empty() {
-        let problems: Vec<String> = problems.iter().map(ToString::to_string).collect();
+        // Everything the change would break is named at once: the
+        // install's own file, and each topic's or agent's beside it.
+        let next = next_runtime_config(
+            &previous_config,
+            NextCatalogue {
+                default_provider: default_provider.clone(),
+                providers: providers.clone(),
+                default_model: default_model.clone(),
+                models: models.clone(),
+                listings: listings.clone(),
+                generation_presets: generation_presets.clone(),
+                runtime: next_runtime.clone(),
+            },
+        );
+        let mut reasons: Vec<String> = problems.iter().map(ToString::to_string).collect();
+        let refused = scope_files::refusals(&state.config_root, &previous_config, &next);
+        if !refused.is_empty() {
+            reasons.push(scope_files::describe(&refused));
+        }
         return Err(ApiError::validation(format!(
             "invalid settings: {}",
-            problems.join("; ")
+            reasons.join("; ")
         )));
     }
     if let Some(parent) = path.parent() {
@@ -1145,19 +1165,27 @@ pub(crate) async fn change_catalogue_with_keys(
         .as_ref()
         .and_then(|providers| providers.entries.as_ref())
         .expect("settings save always writes provider entries");
-    let mut runtime_config = previous_config.clone();
-    runtime_config.providers.default = default_provider;
-    runtime_config.providers.entries = saved_providers.clone();
     let listings_changed = listings != previous_config.models.listings;
-    runtime_config.models = swage_config::ModelCatalogConfig {
-        default: default_model,
-        entries: models,
-        withheld: HashMap::new(),
-        listings,
-    };
-    runtime_config.models.serve(&runtime_config.providers);
-    runtime_config.generation.presets = generation_presets;
-    runtime_config.runtime = next_runtime;
+    let runtime_config = next_runtime_config(
+        &previous_config,
+        NextCatalogue {
+            default_provider,
+            providers: saved_providers.clone(),
+            default_model,
+            models,
+            listings,
+            generation_presets,
+            runtime: next_runtime,
+        },
+    );
+
+    let refused = scope_files::refusals(&state.config_root, &previous_config, &runtime_config);
+    if !refused.is_empty() {
+        return Err(ApiError::validation(format!(
+            "invalid settings: {}",
+            scope_files::describe(&refused)
+        )));
+    }
 
     let response = settings_from_config(runtime_config.clone(), false, state.managed_gateway)?;
     // Settle any earlier cleanup failure before admitting a key again.
@@ -1205,13 +1233,6 @@ pub(crate) async fn change_catalogue_with_keys(
     };
     // An existing credential is rotated only once the configuration naming
     // it is written; a failed write leaves it as it was.
-    // Keys read before this change waited for the lock are reused only if
-    // no credential they read has changed since, here or anywhere else.
-    let keys = if credentials.is_empty() && keys.still_current().await {
-        keys.clone()
-    } else {
-        crate::provider_keys::ProviderKeys::new(&state.secret_manager)
-    };
     let mut failed_credentials = Vec::new();
     let mut rotations = HashMap::new();
     for (provider_id, write) in credentials {
@@ -1226,20 +1247,34 @@ pub(crate) async fn change_catalogue_with_keys(
             )),
         }
     }
-    let provider = crate::startup::create_state_provider(state, &runtime_config, &keys).await;
+    // Keys read before this change waited for the lock, or before the
+    // credentials above were written, are read again where their secret has
+    // changed since, here or anywhere else; the rest are reused, by this
+    // change and by the operation that holds them.
+    keys.forget_changed().await;
+    let provider = crate::startup::create_state_provider(state, &runtime_config, keys).await;
     let tool_dispatcher =
         crate::startup::build_tool_dispatcher(&runtime_config, state.storage.clone());
     // Keep observed speech failures until the voice configuration changes or a
     // speech retry succeeds; an unrelated settings save is not a voice check.
-    let voice_provider = if crate::startup::voice_route(&runtime_config)
-        == crate::startup::voice_route(&previous_config)
+    // A voice provider built while a key could not be read is built again,
+    // since installing this change clears the mark that would rebuild it.
+    let voice_provider = if !state.provider_keys_unread()
+        && crate::startup::voice_route(&runtime_config)
+            == crate::startup::voice_route(&previous_config)
         && requested_providers
             .values()
             .all(|provider| provider.api_key.as_deref().is_none_or(str::is_empty))
     {
         state.active_voice_provider()
     } else {
-        crate::startup::create_voice_provider(&runtime_config, &keys, state.storage.as_ref()).await
+        crate::startup::create_voice_provider(
+            &runtime_config,
+            keys,
+            state.storage.as_ref(),
+            state.provider_call_wrapper(),
+        )
+        .await
     };
     state
         .browser_runtime
@@ -1250,6 +1285,7 @@ pub(crate) async fn change_catalogue_with_keys(
         .await;
     state.replace_runtime(runtime_config, provider, tool_dispatcher);
     state.replace_voice_provider(voice_provider);
+    state.note_provider_keys_unread(keys.any_failed().await);
 
     let audit = SettingsAudit {
         before: &prior_settings,
@@ -1408,7 +1444,12 @@ pub(crate) async fn list_models(
                 draft_api_key,
             )
             .await?;
-            discover_openai_compatible_models(&provider, api_key.as_deref()).await?
+            discover_openai_compatible_models(
+                &provider,
+                api_key.as_deref(),
+                listing_call(state, &provider_id, &provider)?,
+            )
+            .await?
         }
         swage_config::Protocol::Plugin => {
             let adapter = provider
@@ -1441,6 +1482,7 @@ pub(crate) async fn list_models(
             .await?;
             crate::plugin::provider::discover_models(
                 state,
+                &provider_id,
                 &adapter,
                 &state.active_config().experimentation,
                 base_url,
@@ -1460,7 +1502,12 @@ pub(crate) async fn list_models(
                 draft_api_key,
             )
             .await?;
-            anthropic_discovery::discover_models(&provider, api_key.as_deref()).await?
+            anthropic_discovery::discover_models(
+                &provider,
+                api_key.as_deref(),
+                listing_call(state, &provider_id, &provider)?,
+            )
+            .await?
         }
         swage_config::Protocol::Google => {
             let base_url = provider.request_base_url();
@@ -1473,7 +1520,12 @@ pub(crate) async fn list_models(
                 draft_api_key,
             )
             .await?;
-            google_discovery::discover_models(&provider, api_key.as_deref()).await?
+            google_discovery::discover_models(
+                &provider,
+                api_key.as_deref(),
+                listing_call(state, &provider_id, &provider)?,
+            )
+            .await?
         }
         swage_config::Protocol::Codex => {
             let response = state
@@ -1514,7 +1566,56 @@ pub(crate) async fn list_models(
                 .collect()
         }
     };
-    Ok(models)
+    named_models(models)
+}
+
+/// What a settings save makes of the catalogue and runtime settings.
+struct NextCatalogue {
+    default_provider: String,
+    providers: HashMap<String, swage_config::ProviderEndpointConfig>,
+    default_model: String,
+    models: HashMap<String, swage_config::ModelEndpointConfig>,
+    listings: swage_config::ModelListings,
+    generation_presets: HashMap<String, swage_config::GenerationPresetConfig>,
+    runtime: swage_protocol::client::runtime_settings::RuntimeSettings,
+}
+
+/// The running configuration a save of `next` over `previous` produces.
+fn next_runtime_config(
+    previous: &swage_config::ResolvedConfig,
+    next: NextCatalogue,
+) -> swage_config::ResolvedConfig {
+    let mut config = previous.clone();
+    config.providers.default = next.default_provider;
+    config.providers.entries = next.providers;
+    config.models = swage_config::ModelCatalogConfig {
+        default: next.default_model,
+        entries: next.models,
+        withheld: HashMap::new(),
+        listings: next.listings,
+    };
+    config.models.serve(&config.providers);
+    config.generation.presets = next.generation_presets;
+    config.runtime = next.runtime;
+    config
+}
+
+/// The models a listing names by an id that is not blank. A listing that
+/// gave models and named none of them says nothing of which models are
+/// present, so it is refused rather than taken as a listing of none, which
+/// would mark every model found before as missing.
+fn named_models(models: Vec<DiscoveredModel>) -> Result<Vec<DiscoveredModel>, ApiError> {
+    let given = models.len();
+    let named: Vec<DiscoveredModel> = models
+        .into_iter()
+        .filter(|model| !model.id.trim().is_empty())
+        .collect();
+    if given > 0 && named.is_empty() {
+        return Err(ApiError::validation(
+            "model discovery answered with models none of which is named by an id".to_owned(),
+        ));
+    }
+    Ok(named)
 }
 
 /// What a turn on a provider of `request.protocol` does with each model
@@ -1540,12 +1641,12 @@ pub fn describe_provider_capabilities(
                 listed: ListedCapabilities {
                     effort: model.listed_effort,
                     effort_parameters: model.listed_effort_parameters,
+                    default_effort: model.listed_default_effort,
                     ..ListedCapabilities::default()
                 },
                 ..swage_config::ModelEndpointConfig::default()
             }
-            .served_effort(&protocol)
-            .choices();
+            .effort_choices(&protocol);
             (key, choices)
         })
         .collect();
@@ -1878,38 +1979,39 @@ async fn discovery_credential_for_endpoint(
     Ok(api_key)
 }
 
+/// The listing of `provider`'s models as `state` sends it.
+fn listing_call(
+    state: &AppState,
+    provider_id: &str,
+    provider: &swage_config::ProviderEndpointConfig,
+) -> Result<listing_call::ListingCall, ApiError> {
+    Ok(listing_call::ListingCall::new(
+        provider_id,
+        &listing_url(provider)?,
+        state.provider_call_wrapper(),
+    ))
+}
+
 async fn discover_openai_compatible_models(
     provider: &swage_config::ProviderEndpointConfig,
     api_key: Option<&str>,
+    call: listing_call::ListingCall,
 ) -> Result<Vec<DiscoveredModel>, ApiError> {
     let url = listing_url(provider)?;
-    let endpoint = endpoint_origin(&url);
-    let client = swage_provider::http::build_client_for(url.as_str(), reqwest::Client::builder)
-        .map_err(|reason| {
-            ApiError::validation(format!("model discovery at {endpoint} failed: {reason}"))
-        })?;
+    let endpoint = call.endpoint();
+    let client = call.client(&url, reqwest::Client::builder)?;
     let mut request = client.get(url).timeout(std::time::Duration::from_secs(30));
     if let Some(api_key) = api_key {
         request = request.bearer_auth(api_key);
     }
-    let response = request.send().await.map_err(|error| {
-        ApiError::validation(format!(
-            "model discovery at {endpoint} failed: {}",
-            error.without_url()
-        ))
-    })?;
+    let response = call.send(request).await?;
     if !response.status().is_success() {
-        return Err(ApiError::validation(format!(
-            "model discovery at {endpoint} returned HTTP {}",
-            response.status()
-        )));
+        return Err(call.failed_status(response).await);
     }
-    let body: serde_json::Value = response.json().await.map_err(|error| {
-        ApiError::validation(format!(
-            "model discovery at {endpoint} answered with an unreadable listing: {}",
-            error.without_url()
-        ))
-    })?;
+    let body: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|error| call.unreadable(error))?;
     model_listing::read_listing(&body).ok_or_else(|| {
         ApiError::validation(format!(
             "model discovery at {endpoint} answered without a list of models"
@@ -1943,6 +2045,27 @@ mod tests {
     use crate::secret::CreateSecretRequest;
     use crate::test_support::SwageHomeGuard;
     use swage_storage::store::SecretStore;
+
+    /// Whatever protocol's reader gave them, models with a blank id name
+    /// nothing: they are left out, and a listing of nothing but such models
+    /// is refused rather than read as a listing of none.
+    #[test]
+    fn a_listing_whose_models_have_blank_ids_names_none() {
+        let model = |id: &str| super::DiscoveredModel {
+            id: id.to_owned(),
+            listed: super::ListedCapabilities::default(),
+        };
+        let named = super::named_models(vec![model(""), model("kept"), model("  ")]).unwrap();
+        assert_eq!(
+            named
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            ["kept"]
+        );
+        assert!(super::named_models(vec![model(""), model(" ")]).is_err());
+        assert!(super::named_models(Vec::new()).unwrap().is_empty());
+    }
 
     #[test]
     fn settings_project_effort_levels_from_the_serving_protocol_and_catalogue() {
@@ -2016,6 +2139,7 @@ mod tests {
             effort_parameters: None,
             listed_effort: None,
             listed_effort_parameters: None,
+            listed_default_effort: None,
         };
         let budget = EffortCapability::Budget {
             min_tokens: 128,
@@ -2130,6 +2254,29 @@ mod tests {
             served(ProviderProtocol::OpenAiResponses),
             swage_core::EffortChoices::default()
         );
+
+        // A listing that says only that reasoning starts on gives that as
+        // the switch's position: it is the row's listed default where the
+        // switch serves the model, and none where documented levels do.
+        let starts_on = |model_id: &str| ModelCapabilitiesDraft {
+            listed_effort: Some(EffortCapability::Switch),
+            listed_default_effort: Some(swage_core::Effort::SWITCH_ON),
+            ..row(model_id, None)
+        };
+        let listed_default = |model_id: &str| {
+            describe_provider_capabilities(ProviderCapabilitiesRequest {
+                protocol: ProviderProtocol::OpenRouter,
+                models: [("row".to_string(), starts_on(model_id))].into(),
+            })
+            .unwrap()
+            .effort_choices["row"]
+                .listed_default
+        };
+        assert_eq!(
+            listed_default("glm-4.6"),
+            Some(swage_core::Effort::SWITCH_ON)
+        );
+        assert_eq!(listed_default("gpt-5"), None);
     }
 
     #[tokio::test]

@@ -317,9 +317,11 @@ impl GatewayDelegatedContextAssembler {
             AgentError::InvalidConfig(format!("delegated turn {turn_id} is missing"))
         })?;
         // The brief closes the delegated history and is already stored
-        // against this turn. Its first stored message takes the time the
-        // turn began, as the history rebuild stamps it when the child is
-        // continued later; earlier turns carry theirs from that rebuild.
+        // against this turn. Each person's message stored with it, the
+        // task and any context handed down ahead of it, takes the time the
+        // turn began, as the history rebuild stamps them when the child is
+        // continued later, so that the task carries it wherever the budget
+        // cuts; earlier turns carry theirs from that rebuild.
         let brief_len = self
             .state
             .storage
@@ -330,7 +332,7 @@ impl GatewayDelegatedContextAssembler {
             .count();
         let opening = delegated_history.len().saturating_sub(brief_len);
         let delegated_history =
-            swage_context::turn_time::opening_stamped(delegated_history, opening, turn.created_at);
+            swage_context::turn_time::turn_stamped(delegated_history, opening, turn.created_at);
         let conversation_position = crate::plugin::conversation_position::for_turn(
             self.state.storage.as_ref(),
             session,
@@ -758,12 +760,13 @@ async fn persist_delegated_snapshot(
         )
         .await
         {
-            if let Err(force_error) = storage.force_turn_failure(turn_id).await {
+            let reason = format!(
+                "delegated context snapshot lost and the loss could not be recorded: {audit_error}"
+            );
+            if let Err(force_error) = storage.force_turn_failure(turn_id, &reason).await {
                 tracing::error!(%turn_id, %force_error, "failed to mark delegated turn failed after record loss");
             }
-            return Err(AgentError::InvalidConfig(format!(
-                "delegated context snapshot lost and the loss could not be recorded: {audit_error}"
-            )));
+            return Err(AgentError::InvalidConfig(reason));
         }
     }
     Ok(())
@@ -810,7 +813,13 @@ impl DelegationSnapshotRecorder for GatewayDelegationSnapshotRecorder {
             // Constitutive record loss (record_durability.rs): the child has
             // settled, so its gateway coordinator must mark the turn Failed.
             tracing::error!(%turn_id, %reason, "delegated turn record integrity lost");
-            if let Err(error) = self.state.storage.force_turn_failure(*turn_id).await {
+            let message = format!("The turn's audit record is incomplete: {reason}");
+            if let Err(error) = self
+                .state
+                .storage
+                .force_turn_failure(*turn_id, &message)
+                .await
+            {
                 tracing::error!(%turn_id, %error, "failed to mark delegated turn failed after record loss");
             }
             return Ok(());
@@ -1223,9 +1232,7 @@ pub(crate) fn default_delegated_effort(
     provider: &dyn swage_provider::LlmProvider,
 ) -> Option<swage_core::ResolvedEffort> {
     let requested = resolved
-        .models
-        .default_model()?
-        .default_effort_in_force()?
+        .model_default_effort(resolved.models.default_model()?)?
         .value;
     Some(super::runtime_launch::resolve_turn_effort(
         resolved,
@@ -1233,25 +1240,6 @@ pub(crate) fn default_delegated_effort(
         Some(provider),
         requested,
     ))
-}
-
-/// The output limit a delegated child's requests carry, resolved as an
-/// ordinary turn's is: its generation preset's `max_tokens`, else its
-/// model's own limit, else its listing's, else the adapter's account of the
-/// model. Set on `agent_config`, which the child's requests are built from.
-pub(crate) fn delegated_output_limit(
-    resolved: &swage_config::ResolvedConfig,
-    provider: &dyn swage_provider::LlmProvider,
-    agent_config: &mut swage_agent::AgentConfig,
-) -> Option<swage_core::ResolvedOutputLimit> {
-    let limit = super::runtime_launch::output_limit_for_model(
-        agent_config.max_tokens,
-        resolved,
-        &resolved.models.default,
-        provider,
-    )?;
-    agent_config.max_tokens = Some(limit.tokens);
-    Some(limit)
 }
 
 pub(crate) fn admit_delegation(state: AppState) -> swage_agent::delegation::AdmitDelegation {
@@ -1589,7 +1577,7 @@ impl DelegationHandler for GatewayDelegationHandler {
         )
         .await;
         target_agent_config.model_id = Some(selection.model_id.clone());
-        let output_limit = delegated_output_limit(
+        let output_limit = super::runtime_launch::settle_output_limit(
             &target_resolved,
             child_provider.as_ref(),
             &mut target_agent_config,
@@ -2246,6 +2234,7 @@ mod settlement_tests {
                     session_id,
                     thread_id,
                     "Next request".into(),
+                    None,
                 )
                 .await
                 .unwrap();

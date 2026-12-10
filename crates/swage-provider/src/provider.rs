@@ -31,8 +31,22 @@ pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
         | StreamChunk::ProviderRequestSent { .. }
         | StreamChunk::Error { .. }
         | StreamChunk::ProviderAnomaly { .. }
-        | StreamChunk::ProviderClientUnavailable { .. } => false,
+        | StreamChunk::ProviderClientUnavailable { .. }
+        | StreamChunk::ProviderRedirected { .. }
+        | StreamChunk::ProviderCallStopped { .. } => false,
     }
+}
+
+/// The position of the provider that serves a request naming `model`: the
+/// first one configured for it. A request naming a model is answered by
+/// that provider alone, never by one configured for another model.
+pub(crate) fn provider_for_model(
+    providers: &[std::sync::Arc<dyn LlmProvider>],
+    model: &str,
+) -> Option<usize> {
+    providers
+        .iter()
+        .position(|provider| provider.model_id() == model)
 }
 
 /// The route id an attempt is recorded under when it was opened by the
@@ -72,7 +86,9 @@ pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
         | StreamChunk::Done { .. }
         | StreamChunk::Error { .. }
         | StreamChunk::ProviderAnomaly { .. }
-        | StreamChunk::ProviderClientUnavailable { .. } => false,
+        | StreamChunk::ProviderClientUnavailable { .. }
+        | StreamChunk::ProviderRedirected { .. }
+        | StreamChunk::ProviderCallStopped { .. } => false,
     }
 }
 
@@ -280,6 +296,9 @@ pub struct ProviderConfig {
     pub model: String,
     pub base_url: String,
     provider_id: Option<String>,
+    /// What stands around this provider's calls, where the install has
+    /// placed something there.
+    call_wrapper: Option<Arc<dyn crate::call_wrapper::CallWrapper>>,
     /// How far the model's earlier reasoning is sent back, as its
     /// configuration sets it; `None` leaves each adapter's default.
     reasoning_replay: Option<ReasoningReplay>,
@@ -310,6 +329,7 @@ impl ProviderConfig {
             model: model.into(),
             base_url: base_url.into(),
             provider_id: None,
+            call_wrapper: None,
             reasoning_replay: None,
             accepts_supplied_reasoning: false,
             reads_images: false,
@@ -325,6 +345,7 @@ impl ProviderConfig {
             model: model.into(),
             base_url: base_url.into(),
             provider_id: None,
+            call_wrapper: None,
             reasoning_replay: None,
             accepts_supplied_reasoning: false,
             reads_images: false,
@@ -337,6 +358,24 @@ impl ProviderConfig {
     pub fn with_provider_id(mut self, provider_id: impl Into<String>) -> Self {
         self.provider_id = Some(provider_id.into());
         self
+    }
+
+    /// Stand `wrapper` around every request this configuration's adapter
+    /// sends. Whoever builds adapters for an install sets it on each one,
+    /// so that no provider of the install is reached round it.
+    #[must_use]
+    pub fn with_call_wrapper(
+        mut self,
+        wrapper: Option<Arc<dyn crate::call_wrapper::CallWrapper>>,
+    ) -> Self {
+        self.call_wrapper = wrapper;
+        self
+    }
+
+    /// What stands around this provider's calls: what an adapter passes to
+    /// [`crate::call_wrapper::send`] with each request.
+    pub fn call_wrapper(&self) -> Option<&Arc<dyn crate::call_wrapper::CallWrapper>> {
+        self.call_wrapper.as_ref()
     }
 
     pub(crate) fn provider_id_or<'a>(&'a self, adapter: &'a str) -> &'a str {
@@ -386,8 +425,10 @@ impl ProviderConfig {
     /// `messages` as a request to this model may carry them: every tool
     /// round in the replay shape, reasoning a step supplied only where the
     /// model accepts supplied reasoning, images, attached or carried by tool
-    /// results, only where the model reads images, and each adapter sends
-    /// what stays in its provider's own form.
+    /// results, only where the model reads images, and no mark of which
+    /// user messages are delivered material, which says how a conversation
+    /// is cut down and is nothing a provider takes. Each adapter sends what
+    /// stays in its provider's own form.
     pub(crate) fn messages_for_model<'m>(
         &self,
         messages: &'m [ChatMessage],
@@ -404,17 +445,19 @@ impl ProviderConfig {
                 .iter()
                 .any(|message| message.supplied_reasoning().is_some());
         let drops_images = !self.reads_images && messages.iter().any(ChatMessage::carries_images);
-        if !drops_reasoning && !drops_images {
+        let drops_delivery = messages.iter().any(ChatMessage::is_delivered);
+        if !drops_reasoning && !drops_images && !drops_delivery {
             return Cow::Borrowed(messages);
         }
         Cow::Owned(
             messages
                 .iter()
                 .map(|message| {
+                    let message = message.clone().with_delivered(false);
                     let message = if drops_reasoning {
-                        message.clone().with_supplied_reasoning(None)
+                        message.with_supplied_reasoning(None)
                     } else {
-                        message.clone()
+                        message
                     };
                     if drops_images {
                         message.without_images()
@@ -522,6 +565,7 @@ impl
             model: model.model_id.clone(),
             base_url: provider.request_base_url().to_owned(),
             provider_id: Some(model.provider_id.clone()),
+            call_wrapper: None,
             reasoning_replay: model.declared_reasoning_replay(),
             accepts_supplied_reasoning: model.accepts_supplied_reasoning(&provider.protocol).answer,
             reads_images: model.reads_images(&provider.protocol).answer,
@@ -544,6 +588,9 @@ pub enum CallObservation {
     },
     ResponseModel(String),
     Usage(TokenUsage),
+    /// Reasoning a whole reply carried apart from its text, where the
+    /// adapter reads it; a streamed reply sends its reasoning as chunks.
+    Reasoning(String),
 }
 
 /// Receives observations in order, including each send if a call retries.

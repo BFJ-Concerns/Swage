@@ -138,7 +138,7 @@ Each configurable domain is one tool whose name is also its grant and the
 | Tool | Actions | Changes |
 |---|---|---|
 | `agent_definition` | see [Creating and editing definitions](#creating-and-editing-definitions) | Authored definitions, global or the conversation's topic |
-| `model_provider` | `list`; `update` with `provider`, `model` and at least one of `default_effort` (a level or `null` to clear), `reasoning_replay` (`off`, `tool_rounds`, `every_request`, or `null` to clear the model's own value so its listing's value, else the provider's default, applies; refused for a `codex` or `plugin` provider), `accepts_supplied_reasoning` and `drops_earlier_reasoning` (`true`, `false`, or `null` to clear the model's own answer so the protocol's default applies; refused for no protocol), `reads_images` and `supports_tools` (`true`, `false`, or `null` to clear the model's own answer so its listing's value, else the protocol's default, applies; `reads_images = true` refused for a provider whose protocol cannot carry images) and `make_default: true` | The install's providers and models. `list` and `update` give each model's `context_window`, `output_limit`, `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `reads_images` and `supports_tools` in force, each with a `<name>_source` (`model`, `listing` or `protocol_default`; null where no source gives a value), its own `capabilities`, and `missing_from_listing` when the provider's listing no longer names it. A `default_effort` level for a model served no effort control is refused by configuration validation, naming the model, with none of the call's settings applied. A model on a provider whose protocol is `codex` or `plugin` is given as `off` from `protocol_default`, and an `update` carrying `reasoning_replay` for it, `null` included, is refused as a validation error with none of the call's settings applied and no change recorded. An `update` naming several settings is recorded as `update_model_settings`, one naming a single setting under that setting's action. Adding providers or models, endpoints and credentials stay in Settings; no credential is returned or accepted. |
+| `model_provider` | `list`; `update` with `provider`, `model` and at least one of `default_effort` (a level or `null` to clear), `reasoning_replay` (`off`, `tool_rounds`, `every_request`, or `null` to clear the model's own value so its listing's value, else the provider's default, applies; refused for a `codex` or `plugin` provider), `accepts_supplied_reasoning` and `drops_earlier_reasoning` (`true`, `false`, or `null` to clear the model's own answer, so that for `accepts_supplied_reasoning` false applies where the listing says the model does not reason, and otherwise the protocol's default; refused for no protocol), `reads_images` and `supports_tools` (`true`, `false`, or `null` to clear the model's own answer so its listing's value, else the protocol's default, applies; `reads_images = true` refused for a provider whose protocol cannot carry images) and `make_default: true` | The install's providers and models. `list` and `update` give each model's `context_window`, `output_limit`, `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `reads_images` and `supports_tools` in force, each with a `<name>_source` (`model`, `listing` or `protocol_default`; null where no source gives a value), its own `capabilities`, and `missing_from_listing` when the provider's listing no longer names it. A `default_effort` level for a model served no effort control is refused by configuration validation, naming the model, with none of the call's settings applied. A model on a provider whose protocol is `codex` or `plugin` is given as `off` from `protocol_default`, and an `update` carrying `reasoning_replay` for it, `null` included, is refused as a validation error with none of the call's settings applied and no change recorded. An `update` naming several settings is recorded as `update_model_settings`, one naming a single setting under that setting's action. Adding providers or models, endpoints and credentials stay in Settings; no credential is returned or accepted. |
 | `topic` | `list`; `update` with `topic_id` and at least one of `name`, `description`, `tags` | A topic's name, description and tags. `tags` and `description` replace the stored value. A rename keeps the topic's `slug` and directory. |
 | `security_settings` | `read`, `save` with `scope` (`install` or `topic`, `topic_id` defaulting to the session's topic) | `sandbox_enabled`, `sandbox_network`, `require_approval`, `access_gate` (install only), `permission_preset`; `null` clears a scope's setting |
 | `session_permission_preset` | `read`; `switch` with `preset` | The calling session's preset, with no confirmation question |
@@ -210,13 +210,20 @@ there is one. The saved value takes
 precedence over later changes to the model default.
 
 Settings → Providers shows **Default effort** on a model row only where
-`SettingsResponse.model_effort_levels[<key>]` is non-empty or the row has
-its own `default_effort`. The options are those levels
-(`served_effort(protocol).levels_served_as_asked()`), a first option that
-clears the row's value (labelled `From listing (<level>)` where the
-listing declares a default, else `No effort`), and the row's own value as a
-disabled `(unavailable)` option when it is not among the levels. It sets
-the row's `default_effort`.
+`SettingsResponse.model_effort_choices[<key>].levels` is non-empty or the
+row has its own `default_effort`. The options are those levels
+(`served_effort(protocol).choices()`), with **On** beside `off` where
+`switch_on` is set (a switch, saved as `switch_on` or kept as the level
+already saved), a first option that clears the row's value (labelled
+`From listing (<level>)` where the listing declares a default, the level
+read as Off or On on a switch, else `No effort`), and the row's own value
+as a disabled `(unavailable)` option when it is not among the levels. It
+sets the row's `default_effort`.
+
+A listing's switch that names no field for it (one that says only that
+the model reasons) is the model's control only where the protocol
+documents no levels for the model's id (`declared_effort`); a listing's
+levels, mandatory reasoning, or a named switch field still decide.
 
 A default effort is sent only where the model is served a control; over
 `None` it is sent as none and the turn's record says so. Load validation
@@ -1858,7 +1865,9 @@ Settings discovery and a plugin adapter's `models()` both return.
   `context_length`/`context_window`/`max_model_len` and a kind under
   `type` (`kind_answers_chat`); earlier readers win
   (`ListedCapabilities::fill_from`). `ListedCapabilities::validated` unsets
-  what cannot be honoured.
+  what cannot be honoured. `strings` drops blank names, so a list of only
+  blank names reads as `None`; `read_listing` returns `None` for a
+  non-empty `data` list with no string `id`.
 - Storage: `ModelListings` (`swage-config/src/model_listing.rs`), saved by
   the gateway alone in `model-listings.json` beside the global `config.toml`:
   per provider, the `ListingEndpoint` it was read from (protocol, base URL,
@@ -1911,11 +1920,27 @@ Settings discovery and a plugin adapter's `models()` both return.
   switched off); load validation's `context.diagnosis_*` problems are not
   applied to a save. `ModelListings::retain_current` drops a listing whose provider
   is gone or reaches another endpoint.
+- Output limit: `turn::model_output_limit` is the one rule (caller or
+  preset → own → listed → adapter), used by `output_limit_for_model` for a
+  turn and by `model_provider`'s `InForce::of`, which takes the adapter's
+  answer from `startup::adapter_output_limit` (the running provider where
+  `runtime_serves_route` holds, else `documented_output_limit`) and reports
+  `provider` where that differs from the documented figure. The Anthropic
+  adapter keeps limits an endpoint stated (`StatedOutputLimits`, in memory
+  only) over its documented table.
+- Scope-file guard: `settings/scope_files.rs::files_refused_after` runs on a
+  protocol change or a provider's or model's removal, walks
+  `swage_config::discover`/`discover_agents`, and reports each
+  `ConfigProblem` once; `resolve_layers` names an overlay's catalogue
+  refusal against the layer file that brought it (`name_layer_files`).
 - Precedence: `ModelEndpointConfig` resolves each value as own setting →
   `listed` → protocol default and reports the source (`Sourced<T>`,
   `CapabilitySource` `model`/`listing`/`protocol_default`; `ModelAnswer`
   carries `source`): `context_window_in_force`, `output_limit_in_force`,
-  `default_effort_in_force`, `declared_effort`, `effort_parameters`,
+  `default_effort_in_force(protocol)` (a listing's on/off default only
+  where the switch is what `served_effort` serves; callers holding a
+  catalogue entry use `ResolvedConfig::model_default_effort`),
+  `declared_effort`, `effort_parameters`,
   `served_effort`, `reasoning_replay_in_force` (listing before the drawn
   session variant), `reads_images`, `supports_tools`. Load validation checks
   only owner-written contradictions (`owner_effort`,
@@ -1967,7 +1992,11 @@ Settings discovery and a plugin adapter's `models()` both return.
   is what Settings (`model_effort_choices`, `effort_choices`), `model_list`
   and `model_provider` (`effort_switches_reasoning`) and
   `ListedCapabilities::validated` (`EffortChoices::serves`) read, with
-  `switch_on` the level written for On (`Effort::SWITCH_ON`); and `ResolvedEffort::served_level` is `None` for `Enabled` as for
+  `switch_on` the level written for On (`Effort::SWITCH_ON`); Settings'
+  choices come from `ModelEndpointConfig::effort_choices`, which adds
+  `listed_default` (`listed_default_effort`: the listing's default a turn
+  takes, unset where a listing switch's on/off gives way to named levels),
+  and the page labels "From listing" from it; and `ResolvedEffort::served_level` is `None` for `Enabled` as for
   `Omitted`: the workflow attempt record and the `minEffort` check
   (`workflow/agent_call.rs`) read it, so a switched-on request counts as
   no named level. `runtime_launch::resolve_turn_effort` puts the
@@ -2042,7 +2071,8 @@ Anthropic and Google base URLs precede the protocol paths the adapter adds
 not select Responses. Native OpenAI kinds default to `https://api.openai.com/v1`.
 
 After the provider is saved, every model its listing names is offered
-without being added (key `<provider>/<model>`); **Read listing** reads it
+without being added (key `<provider>/<model>`), less any the listing says
+cannot answer chat; **Read listing** reads it
 again now, and a model the listing does not name can be entered by its
 upstream ID beside **Add model**. Each row's **Offered** switch withholds a
 model everywhere a model is chosen while keeping what is set on it. Use
@@ -2203,7 +2233,7 @@ A provider entry in `config.toml` has two credential fields
 | `api_key_secret_ref` | Resolved through `SecretManager` using `secret://{backend}/{id}` | Secret-access audit; active values redact captured provider requests and provider-attempt errors |
 | `api_key_env` | Direct `std::env::var` read when the provider runtime is built; legacy path with a warning | No secret-access audit or value-based redaction; pattern-based safety filtering still applies |
 
-`provider_api_key` in `swage-gateway/src/startup.rs` checks
+`read_provider_api_key` in `swage-gateway/src/startup.rs` checks
 `api_key_secret_ref` first; if absent, it falls back to `api_key_env`. The
 resolved secret must have `material_kind` `"provider_key"`. OAuth-token
 records are not provider-key secrets. The gateway's start, a settings save
@@ -2212,12 +2242,23 @@ the gateway starts belongs to the start) each read a provider's key once,
 through a `ProviderKeys` (`swage-gateway/src/provider_keys.rs`) the
 operation holds: every model's adapter, the voice provider and the listing
 request share that read, so a listing of hundreds of models makes one secret
-access per operation. A save that writes a provider credential reads afresh
-after the write. A listing read whose catalogue change waited behind another
-change reuses its keys for the rebuild only if no governed secret they read
-has been rotated, revoked or restored since (`ProviderKeys::still_current`,
-which reads the secret's record and not its value). Each operation's keys
-are dropped with it.
+access per operation. Two providers naming one governed secret share its
+read however they spell the reference, and a read that failed is not kept:
+the next part of the operation that asks reads it again. Before a catalogue
+change builds the providers, any governed secret the operation read that has
+been rotated, revoked or restored since — by the change's own credential
+writes or anywhere else — is read again, alone
+(`ProviderKeys::forget_changed`, which reads the secret's record and not its
+value); the operation's other keys are kept. Each operation's keys are
+dropped with it.
+
+Rotating, revoking or restoring a governed secret through
+`/api/secrets/{id}/rotate`, `revoke` or `restore` builds the running
+providers again before the route answers wherever a configured provider
+sends that secret, holding the lock every configuration change holds, so
+the providers never keep the old value. Providers built while a key could
+not be read are built again by the next hourly listing sweep, once the key
+reads.
 
 For credentials sent over `http://` to a non-loopback address,
 `plaintext_credentials` applies to provider requests and model discovery.
@@ -2819,12 +2860,25 @@ Keep reading the socket and send `POST /api/turns` with
 `Content-Type: application/json` and a body such as
 `{"conversation_id":"<id>","message":"Summarise this conversation."}`.
 The HTTP response is `202 Accepted`. Its `turn_id` identifies the submitted
-turn, including when `status` is `queued`. Polling that ID returns
-`state: "queued"` while the request waits. When the queue drains, an API
+turn, including when `status` is `queued`, and polling it always says what
+became of the request. Polling returns `state: "queued"` while the request
+waits behind a running turn or earlier messages; requests from every route
+reach turns in the order they were accepted. When the queue drains, an API
 submission starts its own unattended turn with the same ID and the options
 supplied in the request. The `queue_drained` event names that turn, and
 `queued_message_sent` maps the original queued message ID to the recorded
-message ID.
+message ID. A request that turn refuses ends it `failed`, with
+`failure_message` saying why:
+
+- Refused at admission, or by an inbound hook that refuses: the message is
+  kept on the failed turn, and `request_recorded` carries it; read it in
+  `GET /api/conversations/<id>` (`ConversationDetail.messages`).
+- Vetoed by a plugin's `message_inbound` hook: the message is deleted
+  (`messages_removed` names its `id`), and a platform-origin message saying
+  the request was refused and not kept stands for it on the failed turn.
+
+A request removed before it ran, because its conversation or topic was
+deleted, polls as `state: "discarded"` with `failure_message` saying how.
 
 Each event is a JSON text frame with a `type` field. An immediate HTTP
 submission emits `turn_started` with the turn and thread IDs before the
@@ -3005,7 +3059,13 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     text); `swage_core::step_message` refuses it on another role or beside
     non-empty `reasoning`, and treats blank as none. Where the model does
     not accept it the adapter omits it and the messages keep it; see
-    [Supplied reasoning](#supplied-reasoning) for the record. A returned request is
+    [Supplied reasoning](#supplied-reasoning) for the record. A user
+    message may carry `delivered` (`ProviderMessage` field, or on
+    `{role, content}` text): it is material delivered to the agent, not
+    someone's message to it, so `ChatMessage::is_from_person` is false
+    for it. `step_message` takes the mark as the step gives it and
+    refuses it on another role; `ProviderConfig::messages_for_model`
+    drops it before any adapter builds its body. A returned request is
     read message by message (`accept_request_value`), so a refusal names
     its position, then as `ModelRequest` for the envelope.
     `step_message_value` names a tool result without its `id`, a
@@ -3661,7 +3721,10 @@ provider configured for the model it names, or to the selected model's
 when it names none, and no other provider answers it
 (`ModelRouterProvider`, `crates/swage-provider/src/model_router.rs`), so
 another model's answer never stands under it; each `completion` event names
-the model that served. Like every
+the model that served. A request naming a model no provider is configured
+for is refused rather than sent to any provider under that name, and a
+completion asking for a Codex entry is refused, since Codex serves no
+completions. Like every
 host call, it is refused once the invocation has read a secret. It answers
 in a slot, step or hook using the turn's captured configuration,
 including a context-program body (`CompositionHost` forwards to its slot
@@ -3684,6 +3747,7 @@ declared item needs its handler, or loading fails naming it:
 |---|---|
 | `tools` (`name`, `description`, `parameters`) | `swage.provide.tool(name, handler)` |
 | `providers` (`name`, `models_path`, `completion_path`) | `swage.provide.provider(name, { models, request, reply })` |
+| `provider_wrappers` (`name`) | `swage.provide.providerWrapper(name, { request, reply })`, `reply` optional |
 | `slots` (`name`) | `swage.provide.slot(name, handler)` |
 | `hooks` (`point`, `mode`: `observe`, `rewrite` or `veto`) | `swage.provide.hook(point, handler)` |
 | `reply_controls` (`name`, `label`, optional `text_label`) | `swage.provide.replyControl(name, handler)` |
@@ -3719,6 +3783,89 @@ installed, serving and enabled there fails the round with `InvalidConfig`
 and sends nothing. A translation that throws is a `ProviderAnomaly`. A
 completion a plugin requests through `swage.complete` cannot be served by
 that plugin's own adapter and is refused.
+
+### Plugin provider call wrappers
+
+A wrapper stands around every HTTP request the gateway sends to a provider
+(`swage_provider::call_wrapper::send`, the one place adapters send from):
+turn rounds, summaries, `swage.complete`, pinned routes, voice, and every
+model listing (`settings/listing_call.rs`, `plugin::provider::discover_models`).
+Codex App Server turns pass none. `provider-calls.toml` in the data root
+(`swage_config::ProviderCallPlacement`: `[[wrappers]]` of `plugin`,
+`wrapper`, `revision`) places them, read once at start, after the store
+has accepted the root (`ProviderCallPlacement::settle`). One rule, kept in
+`provider_calls.rs`, says what the file may be: a regular file with no
+other name, opened without following a link or waiting on a pipe
+(`load`, `holdable`); an unreadable file, a wrapper placed twice, or
+anything else at the path stops the start. An absent file is written whole
+as an empty placement (a temporary file beside it, linked into place only
+if the path is still free). A start whose placement differs from the last
+recorded one records a `configuration_change` under
+`provider_call_placement` with the prior and new state
+(`record_placement_read_at_start`).
+Startup builds one `plugin::provider_wrapper::InstallCallWrapper` from it,
+sets it on every `ProviderConfig` (`with_call_wrapper`) and on
+`AppState::provider_calls`, and serves it from the plugins once the state
+exists; a call before that is stopped.
+
+A request passes the wrappers in file order and its reply in reverse
+(`WrappedCallState`). Handlers get the `plugin-provider-call` schema's
+`ProviderCallRequest` and `ProviderCallReply` (head, body parts, then
+`end`, or `unfinished` for a call that ended any other way, under one
+`call_id`) and answer `continue`, `rewrite` or `veto`; bytes are
+`{ text }` or `{ base64 }`; `provider` is the configured id; a repeated
+header's values are joined with `, `. The URL carries the endpoint origin
+alone. Credential headers and sensitive values are withheld. Other
+headers and body bytes are shown with known transport credential values
+masked. Continuing or returning the visible body bytes unchanged passes
+the original. A change to a masked body or reply part stops the call.
+Request rewrites that set a protected credential, routing, connection,
+framing or masked header stop before the request is sent. A package with
+a wrapper holds no grants, provides nothing else an isolate serves, and
+declares no settings section that varies by model. Every handler
+invocation gets a `SecretOnlyHost` with its own invocation lifetime, so a
+dropped caller or a shutdown stops it.
+
+A reply part runs only in the program that decided the call's request
+(`PluginRuntime::wrapper_request` returns its `ProgramId`, `wrapper_reply`
+takes it); an isolate that has since started afresh answers
+`PluginError::ProgramEnded` and the call is stopped. A wrapper whose script
+registered no `reply` reads no reply (`wrapper_reads_replies`).
+
+Any failure stops the call (`ProviderError::CallStopped`, stream chunk
+`ProviderCallStopped`: not retried, not failed over, not counted by the
+circuit breaker): a placement that cannot be met (`placement_problem`:
+not installed, another revision serving, wrapper not declared, did not
+load; enablement is ignored), a handler that throws or answers no decision
+(script error to the log only), or a `veto`. A turn fails with the reason
+as its failure message; at shutdown the turns are recorded interrupted
+before plugin invocations stop. Each stop records `provider_call_stopped`
+(`stopped_at` `request` or `reply`, `reason`), each request let go
+unchanged `provider_call_admitted`, each request rewrite
+`provider_call_rewritten` (`body` as passed on, `headers` set) and each
+wrapper's reply rewrites one `provider_call_reply_rewritten` (`parts`:
+`part`, `handed`, `passed`); a call that ended with none of these saying
+how — its caller went away, the request could not be sent, the reply
+failed — records `provider_call_abandoned` (`stopped_at`) for each wrapper
+it reached. All are against the plugin, with `call_id`, `wrapper`,
+`revision`, `provider`, `url`, `turn_id` and the session, and a call's
+records are written in order on a task holding the gateway's drain open
+(`CallRecord::spawn_write`). Recorded bytes are masked as one run after
+decoding (`masked_run`), so a secret in base64 or cut across two reply
+parts is masked. A client built under a
+wrapper follows no redirect (`http::under_wrapper`, applied by
+`build_provider_client` and `ListingCall::client`). A failure reply's body
+is read through the wrappers within a two-second deadline
+(`http::failure_text`). An adapter gives a wrapper the same time to finish
+a stream whose failure is already known. A successful wrapped stream waits
+for EOF, including after `[DONE]`, and a stop while draining replaces the
+outcome. `GET /api/plugins` carries `provider_calls` (file path, each
+placed wrapper with `problem`) for Settings → Providers, read-only.
+`require_runtime_read_only` refuses file-tool writes to the file's path
+under any grant, whether or not it exists, and to the same file under
+another name. The sandbox binds it read-only where a write grant reaches
+it, and refuses to start a command so granted while the path holds nothing
+it can bind (`ProviderCallPlacement::holdable`).
 
 ### Plugin conversation position
 
@@ -3906,11 +4053,11 @@ override, but `undefined` at the call site falls back to the default.
 | `deliverEvents(upToSeq)` | `Promise<Value>` | Stamps pending events as delivered up to a sequence number. |
 | `parallel(thunks)` | `Promise<Array>` | `Promise.all` with per-thunk worker-failure swallowing (a failed worker collapses its slot to `null`). A pre-spawn author error propagates and fails the run. |
 | `pipeline(items, ...stages)` | `Promise<Array>` | Per-item stage chain; a failed worker collapses that item to `null` at the failing stage. A pre-spawn author error propagates and fails the run. |
-| `budgetSnapshot()` | `Promise<Value>` | Journalled budget reading. Returns `{spent, remaining, working_remaining, closing_remaining, winding_down, per_route, usage_unavailable_calls}`. The `per_route` map is empty without explicit route budgets. |
+| `budgetSnapshot()` | `Promise<Value>` | Journalled budget reading, the one safe to branch on. Returns `{spent, remaining, working_remaining, closing_remaining, winding_down, per_route, usage_unavailable_calls}`. The top-level fields are the fallback ledger's; each configured route's balance is its entry in `per_route`, which is empty without explicit route budgets. |
 | `workerPlacements()` | `Promise<{paths: string[]}>` | Journalled list of isolated worktree paths from completed placement entries for this run. |
 | `capturedSources()` | `Promise<{sources: Array<{url, observation_id}>}>` | Journalled list of captured URLs and their observation ids for this run's agent calls. Only present when `capabilities.captured_sources` is true. |
 | `budget.spent()` | `number` | Synchronous, not journalled — NOT safe for branching (replay sees end-state values). |
-| `budget.remaining()` | `number \| undefined` | The fallback ledger's unused allowance, the same figure as `budgetSnapshot().remaining`: counted to the closing limit once a wind-down begins, and `undefined` without a fallback ceiling or with fallback usage unavailable. A route's is in `budgetSnapshot().per_route`. Synchronous, not journalled — NOT safe for branching. |
+| `budget.remaining()` | `number \| undefined` | The fallback ledger's unused allowance, the same figure as `budgetSnapshot().remaining`: counted to that ledger's closing limit once it winds down, and `undefined` without a fallback ceiling or with fallback usage unavailable. A configured route's wind-down does not move it; a route's balance is in `budgetSnapshot().per_route`. Synchronous, not journalled — NOT safe for branching. |
 | `log(message)` | — | Records via `host.record("log", ...)`. `console.log/warn/error` alias this. |
 | `phase(title)` | — | Records via `host.record("phase", ...)`. |
 
@@ -4109,36 +4256,51 @@ their respective workflow grants.
 Every host call that could produce a different result on replay is
 journalled as a write-ahead intent — with one deliberate exception:
 `budget.spent()` and `budget.remaining()` are live synchronous reads of
-a reading the command loop refreshes as each agent call settles and as a
-wind-down begins, not journalled commands. `budget.spent()` adds the settled
-spend of the fallback ledger and every configured route ledger.
+a reading the command loop refreshes as each agent call settles and as the
+fallback ledger's wind-down begins, not journalled commands.
+`budget.spent()` adds the settled spend of the fallback ledger and every
+configured route ledger.
 `budget.remaining()` is the fallback ledger's unused allowance, the figure
 `budgetSnapshot()` gives as its top-level `remaining`. A route's unused
 allowance is never added into it and is read from that route's entry in
 `per_route`.
 
-Both readings count down to `max_total_tokens` until a wind-down begins and
-to the closing limit from then on. The reading that begins the wind-down is
-already on the closing side: a `budgetSnapshot()` that begins one returns the
-closing allowance in `remaining` and in `closing_remaining`, with
+Both readings follow the fallback ledger's wind-down and no other. They
+count down to the top-level `max_total_tokens` until that ledger winds down
+and to its closing limit from then on. The reading that begins the wind-down
+is already on the closing side: a `budgetSnapshot()` that begins one returns
+the closing allowance in `remaining` and in `closing_remaining`, with
 `working_remaining: 0`, and `budget.remaining()` gives that figure from then
-on, as it does after an agent call refused with `BudgetWindDownError`. A
-working call that settles after the wind-down raises the closing limit by
-what it spent, so it leaves `remaining` where it was.
+on, as it does after an agent call on the fallback ledger is refused with
+`BudgetWindDownError`. A working call that settles after the wind-down raises
+the closing limit by what it spent, so it leaves `remaining` where it was.
+
+A configured route's wind-down refuses its call with the same
+`BudgetWindDownError` and moves neither reading: `budget.remaining()`, and
+the snapshot's top-level `remaining`, `working_remaining`,
+`closing_remaining` and `winding_down`, stay where the fallback ledger has
+them. The route's balance is read from its entry in `per_route`
+(*Per-route budgets*).
 
 `budget.remaining()` is `undefined` in two cases: the run has no top-level
-`max_total_tokens`, or a call on the fallback ledger settled with its usage
-unavailable. In the second the ledger's spend is missing that call's tokens,
-and the read gives no figure in place of one that is too high. The snapshot
-gives `remaining: null` in the same two cases and counts the second in
-`usage_unavailable_calls`.
+`max_total_tokens`, or the fallback ledger's usage is unavailable, because a
+call it admitted settled with spend the record cannot vouch for in full. That
+call may have completed without full usage from its provider or from its
+declared fallback attempts, failed, or been cut short (*Usage*). The ledger's
+spend is then missing tokens, and the read gives no figure in place of one
+that is too high. The snapshot gives `remaining: null` in the same two cases
+and counts the second in `usage_unavailable_calls`. Unavailable usage on a
+route's ledger leaves `budget.remaining()` as it was and makes that route's
+`per_route` balances `null`.
 
 The live reads exist for informational display. Branching on them is unsafe
 because replay sees end-state values: a resumed run starts them from all
-the spend its journal holds, and from any wind-down recorded there, before
-the script has replayed a single call. The journalled route for budget reads is
-`budgetSnapshot()`, which records the reading so replay returns the same
-values the original run saw.
+the spend its journal holds, and from any fallback wind-down recorded there,
+before the script has replayed a single call. A script branches on
+`budgetSnapshot()`, the journalled read: its `budget` entry records the
+whole reading, `per_route` included, and replay returns that recorded
+reading in place of a fresh one, so the branch goes the way it went in the
+original run.
 
 1. **Intent** — `create_workflow_journal_intent` creates a row in status
    `started`.
@@ -4201,7 +4363,7 @@ rank, preserving the original interleaving for deterministic scripts.
 | `worker_placement` | Worker placement and `workerPlacements()` | Records placement operations and the run's worktree listing. |
 | `captured_sources` | `capturedSources()` | Records the source-list reading. |
 | `budget` | `budgetSnapshot()` | Recorded reading replayed, not re-read, to preserve branch determinism. |
-| `wind_down` | Agent admission | Written when an agent call finds the working allowance exhausted; that call is refused with `BudgetWindDownError`. A transition triggered by `budgetSnapshot()` writes no `wind_down` entry: the snapshot's own `budget` entry records `winding_down: true`. |
+| `wind_down` | Agent admission | Written when an agent call finds the working allowance exhausted; that call is refused with `BudgetWindDownError`. The completed entry names the ledger that wound down, `{"kind":"fallback"}` or `{"kind":"provider_route","provider_route":"…"}`, which the error does not. A transition triggered by `budgetSnapshot()` writes no `wind_down` entry: the snapshot's own `budget` entry records `winding_down: true`. |
 
 ### Effect recovery
 
@@ -4248,18 +4410,35 @@ and a closing reserve is configured, it records `wind_down`, latches
 `closing_limit`. `budgetSnapshot()` reports explicit route balances without
 latching their wind-down.
 
-When a provider reports no usage, the ledger adds no tokens,
-increments `usage_unavailable_calls` and reports unknown balances.
-Explicit route ledgers and a capped top-level ledger refuse later new
-calls. An uncapped top-level ledger can still admit them. The refusal
-throws `AgentCallError` with a message starting
-`BudgetUsageUnavailableError:`. Exhausting a ledger with no closing allowance left
-refuses new calls with `BudgetExceededError`.
+A route's wind-down is that route's alone. Calls on other routes and on the
+fallback ledger are admitted as before, and the fallback readings do not
+move: `budget.remaining()` and the snapshot's top-level `remaining`,
+`working_remaining`, `closing_remaining` and `winding_down` describe the
+fallback ledger whichever route has wound down. The refusal's error does not
+say which ledger raised it. A `budgetSnapshot()` taken after the refusal that
+reads `winding_down: false` shows it was a route's, and the completed
+`wind_down` journal entry names the ledger.
+
+A ledger is charged what each call it admitted is recorded as spending,
+whether the call completed, failed or was cut short (*Usage*). When the
+record cannot vouch for a call's whole spend, the ledger adds the tokens
+that are known, increments `usage_unavailable_calls` and reports unknown
+balances. This applies to completed, failed and cut-short calls, including
+a successful declared fallback whose first attempt has incomplete usage. Explicit route
+ledgers and a capped top-level ledger refuse later new calls. An uncapped
+top-level ledger can still admit them. The refusal throws `AgentCallError`
+with a message starting `BudgetUsageUnavailableError:`. Exhausting a ledger
+with no closing allowance left refuses new calls with `BudgetExceededError`.
 
 `budgetSnapshot()` reports balances for explicit routes in its `per_route`
 map. Each entry reports `{spent, remaining,
-closing_remaining, usage_unavailable_calls}`. The terminal budget record
-written at run completion carries the same per-route shape.
+closing_remaining, usage_unavailable_calls}` for that route's ledger alone:
+the top-level `spent` leaves route spend out, and `budget.spent()` is the
+one figure that adds every ledger's. `closing_remaining` is what the route's
+closing calls may still spend, before its wind-down and after. `remaining`
+and `closing_remaining` are `null` while the route's usage is unavailable.
+The terminal budget record written at run completion carries the same
+per-route shape.
 
 Validation at `start_run` (`validate_budget`): a `per_route` key must not be
 blank, and `reserved_closing_tokens` on a route requires `max_total_tokens`
@@ -4654,8 +4833,25 @@ never read as a call that made no provider request.
 | Variant | Fields | Meaning |
 |---|---|---|
 | `known` | `input_tokens`, `output_tokens` | The provider reported token counts. |
-| `recorded_spend` | `tokens`, `incomplete` | Combined tokens recorded for a failed call. When `incomplete` is true, the recorded count is a lower bound. |
+| `recorded_spend` | `tokens`, `incomplete` | Recorded input and output tokens combined, including spend from the first attempt when a declared fallback succeeds. |
 | `unavailable` | `reason` | Usage is not known. |
+
+A failed or cut-short call reads one of three ways, and each is a different
+fact:
+
+- `recorded_spend` with `incomplete: false`: `tokens` is the call's whole
+  spend. `tokens: 0` here is a known zero, a call that made no provider
+  request or whose provider reported none spent, and is not an absent
+  record.
+- `recorded_spend` with `incomplete: true`: part of the spend is known and
+  part went unreported, as when one of several attempts or rounds returned no
+  usage. `tokens` is a lower bound.
+- `unavailable` with reason `call_did_not_settle`: nothing of the spend was
+  recorded. It is never read as zero.
+
+The ledger that admitted the call is charged `tokens` in the first two
+cases and counts the call in `usage_unavailable_calls` in the last two,
+where its whole spend is not known (*Per-route budgets*).
 
 `WorkflowUsageUnavailableReason` values: `provider_reported_no_usage` (the
 turn completed without token counts from the provider) and
