@@ -382,6 +382,12 @@ impl LlmProvider for RetryProvider {
                         StreamChunk::ProviderClientUnavailable { message } => {
                             settle_attempt(&tx, &mut attempt_record, false, Some(message.clone()));
                         }
+                        // Stopped before the send or while the reply was
+                        // read: the chunk does not say which, so the attempt
+                        // keeps what its adapter said of sending.
+                        StreamChunk::ProviderCallStopped { message } => {
+                            settle_attempt(&tx, &mut attempt_record, sends, Some(message.clone()));
+                        }
                         StreamChunk::Error { message }
                         | StreamChunk::ProviderAnomaly { message } => {
                             settle_attempt(&tx, &mut attempt_record, sends, Some(message.clone()));
@@ -416,7 +422,8 @@ impl LlmProvider for RetryProvider {
                             failure = Some(chunk);
                             break;
                         }
-                        StreamChunk::ProviderClientUnavailable { .. } => {
+                        StreamChunk::ProviderClientUnavailable { .. }
+                        | StreamChunk::ProviderCallStopped { .. } => {
                             failure = Some(chunk);
                             break;
                         }
@@ -504,7 +511,8 @@ impl LlmProvider for RetryProvider {
 
                 let permanent = match &terminal {
                     StreamChunk::Error { message } => is_permanent_stream_error(message),
-                    StreamChunk::ProviderClientUnavailable { .. } => true,
+                    StreamChunk::ProviderClientUnavailable { .. }
+                    | StreamChunk::ProviderCallStopped { .. } => true,
                     _ => false,
                 };
                 if attempt >= config.max_retries || !sends || permanent {
