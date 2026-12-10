@@ -1854,7 +1854,7 @@ Settings discovery and a plugin adapter's `models()` both return.
   `supported_parameters`/`reasoning`, `read_reasoning_without_levels`
   (Chutes `supported_features`, OpenRouter `supported_parameters` naming
   `reasoning`, Phala `reasoning.default_enabled`: `reasons` and
-  `EffortCapability::Switch` unless mandatory), then plain `name`,
+  `EffortCapability::Switch`, or `None` where `reasoning.mandatory`), then plain `name`,
   `context_length`/`context_window`/`max_model_len` and a kind under
   `type` (`kind_answers_chat`); earlier readers win
   (`ListedCapabilities::fill_from`). `ListedCapabilities::validated` unsets

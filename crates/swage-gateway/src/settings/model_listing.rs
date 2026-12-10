@@ -92,8 +92,8 @@ fn modalities_answer_chat(modalities: Option<Vec<String>>) -> Option<bool> {
 /// A listing that says a model reasons and names no levels: Chutes's
 /// `supported_features` naming `reasoning`, OpenRouter's
 /// `supported_parameters` naming it, or Phala's `reasoning.default_enabled`.
-/// Such a model reasons, and its reasoning switches on or off unless the
-/// listing says it is mandatory. A reader earlier in [`READERS`] that names
+/// Such a model reasons, and its reasoning switches on or off; where the
+/// listing says reasoning is mandatory there is nothing to set. A reader earlier in [`READERS`] that names
 /// levels takes precedence.
 fn read_reasoning_without_levels(entry: &Value) -> ListedCapabilities {
     let names_reasoning = |key: &str| {
@@ -102,19 +102,27 @@ fn read_reasoning_without_levels(entry: &Value) -> ListedCapabilities {
     let reasoning = entry
         .get("reasoning")
         .filter(|reasoning| reasoning.is_object());
-    let reasons = names_reasoning("supported_features")
+    let mandatory = reasoning
+        .and_then(|reasoning| reasoning.get("mandatory"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let reasons = mandatory
+        || names_reasoning("supported_features")
         || names_reasoning("supported_parameters")
         || reasoning.is_some_and(|reasoning| reasoning.get("default_enabled").is_some());
     if !reasons {
         return ListedCapabilities::default();
     }
-    let mandatory = reasoning
-        .and_then(|reasoning| reasoning.get("mandatory"))
-        .and_then(Value::as_bool)
-        == Some(true);
+    // Reasoning that is always on with no levels named leaves nothing to
+    // set; stating that as no control keeps an adapter's documented levels,
+    // `off` among them, from standing in for what the listing says.
     ListedCapabilities {
         reasons: Some(true),
-        effort: (!mandatory).then_some(EffortCapability::Switch),
+        effort: Some(if mandatory {
+            EffortCapability::None
+        } else {
+            EffortCapability::Switch
+        }),
         ..ListedCapabilities::default()
     }
 }
@@ -528,11 +536,32 @@ mod tests {
             );
             assert_eq!(model.listed.reasons, Some(true), "{model:?}");
         }
-        let mandatory = only(json!({"data": [{
-            "id": "m", "supported_parameters": ["reasoning"], "reasoning": {"mandatory": true}
-        }]}));
-        assert_eq!(mandatory.listed.effort, None);
-        assert_eq!(mandatory.listed.reasons, Some(true));
+        // Mandatory reasoning with no levels is no control at all, so an
+        // adapter's documented levels, `off` among them, do not stand in.
+        for id in ["o3", "openai/gpt-5", "m"] {
+            for entry in [
+                json!({"id": id, "supported_parameters": ["reasoning"], "reasoning": {"mandatory": true}}),
+                json!({"id": id, "reasoning": {"mandatory": true}}),
+            ] {
+                let mandatory = only(json!({"data": [entry]}));
+                assert_eq!(mandatory.listed.effort, Some(EffortCapability::None));
+                assert_eq!(mandatory.listed.reasons, Some(true));
+                for protocol in [
+                    swage_config::Protocol::OpenRouter,
+                    swage_config::Protocol::OpenAi,
+                ] {
+                    assert_eq!(
+                        protocol.served_effort_capability(
+                            id,
+                            mandatory.listed.effort.clone(),
+                            None
+                        ),
+                        EffortCapability::None,
+                        "{protocol:?} {id}"
+                    );
+                }
+            }
+        }
         // Named levels stand over the switch.
         let named = only(json!({"data": [{
             "id": "n", "supported_parameters": ["reasoning"],

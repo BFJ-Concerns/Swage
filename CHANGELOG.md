@@ -346,7 +346,8 @@ All notable changes to Swage are documented in this file.
   such as an embedding or speech-recognition model, is no longer offered
   in the composer or as a default on the listing's word alone. A listing
   that says a model reasons without naming levels (Chutes, Phala,
-  OpenRouter) gives it a reasoning switch, and a llama-swap listing's
+  OpenRouter) gives it a reasoning switch, one that says its reasoning
+  is mandatory gives no request a way to switch it off, and a llama-swap listing's
   `reasoning: false` makes `swage.model()` answer that the model takes no
   supplied reasoning unless its own row says otherwise.
 - On a busy machine, a plugin's hook or added step is no longer cancelled
