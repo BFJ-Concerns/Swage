@@ -603,6 +603,9 @@ pub(crate) struct InMemoryDb {
     pub(crate) turns: HashMap<Uuid, Turn>,
     pub(crate) messages: Vec<Message>,
     pub(crate) tool_calls: Vec<ToolCallRecord>,
+    /// When each tool call was settled, which the SQLite store keeps in a
+    /// column the record does not carry; a branch cut reads it.
+    pub(crate) tool_call_settled_at: HashMap<Uuid, chrono::DateTime<chrono::Utc>>,
     pub(crate) snapshots: HashMap<Uuid, (String, chrono::DateTime<chrono::Utc>)>,
     pub(crate) approvals: HashMap<Uuid, ApprovalRequest>,
     pub(crate) audit_events: Vec<swage_storage::AuditEvent>,
@@ -625,6 +628,137 @@ pub(crate) struct InMemoryDb {
     pub(crate) turn_input_accounts:
         Vec<(Uuid, swage_storage::turn_input_account::TurnInputAccount)>,
     pub(crate) channel_messages: Vec<swage_storage::ChannelInboundMessage>,
+}
+
+impl InMemoryDb {
+    /// Copy the parent turn `turn_id` onto the branch thread as the SQLite
+    /// store does, returning the copy's id, or `None` where the store leaves
+    /// the turn behind (a live request whose reply is not in the prefix).
+    /// The turn keeps its recorded outcome only when every message it wrote
+    /// is in the prefix and it recorded nothing after the cut; otherwise it
+    /// becomes a branch prefix carrying the reply the prefix holds and the
+    /// tool calls made by the cut, with results settled by then.
+    fn branch_turn(
+        &mut self,
+        turn_id: Uuid,
+        child_thread_id: Uuid,
+        last_position: i32,
+        through: chrono::DateTime<chrono::Utc>,
+    ) -> Option<Uuid> {
+        let parent = self.turns.get(&turn_id)?.clone();
+        let mut written: Vec<&Message> = self
+            .messages
+            .iter()
+            .filter(|message| message.turn_id == Some(turn_id))
+            .collect();
+        written.sort_by_key(|message| message.position);
+        let retained: Vec<&Message> = written
+            .iter()
+            .copied()
+            .filter(|message| {
+                message.thread_id == parent.thread_id && message.position <= last_position
+            })
+            .collect();
+        let retained_reply = retained
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+            .map(|message| message.content.clone());
+        if !parent.state.is_terminal() && retained_reply.is_none() {
+            return None;
+        }
+        let all_messages_retained = retained.len() == written.len();
+        let later_activity = self.tool_calls.iter().any(|call| {
+            call.turn_id == turn_id
+                && (call.created_at > through
+                    || self
+                        .tool_call_settled_at
+                        .get(&call.id)
+                        .is_some_and(|settled| *settled > through))
+        });
+        let ends_on_reply = retained.last().is_some_and(|message| {
+            message.role == Role::Assistant
+                && parent
+                    .assistant_response
+                    .as_ref()
+                    .is_none_or(|text| text == &message.content)
+        });
+        let keeps_turn_outcome = parent.state.is_terminal()
+            && parent.state != TurnState::BranchPrefix
+            && all_messages_retained
+            && !later_activity
+            && (parent.completed_at.is_some_and(|ended| ended <= through) || ends_on_reply);
+        let child_turn_id = Uuid::new_v4();
+        let child = if keeps_turn_outcome {
+            Turn {
+                id: child_turn_id,
+                thread_id: child_thread_id,
+                branch_source_turn_id: parent.branch_source_turn_id.or(Some(turn_id)),
+                ..parent.clone()
+            }
+        } else {
+            Turn {
+                id: child_turn_id,
+                thread_id: child_thread_id,
+                state: TurnState::BranchPrefix,
+                assistant_response: retained_reply.clone(),
+                input_tokens: None,
+                output_tokens: None,
+                cost_microcents: None,
+                structured_output: None,
+                parent_turn_id: None,
+                failure_message: None,
+                completed_at: None,
+                step_failure_notices: Vec::new(),
+                branch_source_turn_id: parent.branch_source_turn_id.or(Some(turn_id)),
+                ..parent.clone()
+            }
+        };
+        self.turns.insert(child_turn_id, child);
+        if keeps_turn_outcome || retained_reply.is_some() {
+            let cut = (!keeps_turn_outcome).then_some(through);
+            let calls: Vec<ToolCallRecord> = self
+                .tool_calls
+                .iter()
+                .filter(|call| {
+                    call.turn_id == turn_id && cut.is_none_or(|cut| call.created_at <= cut)
+                })
+                .cloned()
+                .collect();
+            for call in calls {
+                let settled_at = self.tool_call_settled_at.get(&call.id).copied();
+                let keeps_result =
+                    cut.is_none_or(|cut| settled_at.is_some_and(|settled| settled <= cut));
+                let id = Uuid::new_v4();
+                let copy = if keeps_result {
+                    ToolCallRecord {
+                        id,
+                        turn_id: child_turn_id,
+                        ..call
+                    }
+                } else {
+                    ToolCallRecord {
+                        id,
+                        turn_id: child_turn_id,
+                        result: None,
+                        model_result: None,
+                        status: None,
+                        duration_ms: None,
+                        truncated: false,
+                        total_bytes: None,
+                        execution: None,
+                        admitted_as: None,
+                        ..call
+                    }
+                };
+                if keeps_result && let Some(settled_at) = settled_at {
+                    self.tool_call_settled_at.insert(id, settled_at);
+                }
+                self.tool_calls.push(copy);
+            }
+        }
+        Some(child_turn_id)
+    }
 }
 
 impl MockStorage {
@@ -2359,17 +2493,27 @@ impl ThreadStore for MockStorage {
                     entity: "Thread".into(),
                     id: parent_thread_id.to_string(),
                 })?;
-        let source_position = db
+        let (source_position, anchor_time) = db
             .messages
             .iter()
             .find(|message| {
                 message.id == branched_from_message_id && message.thread_id == parent_thread_id
             })
-            .map(|message| message.position)
+            .map(|message| (message.position, message.created_at))
             .ok_or_else(|| StorageError::NotFound {
                 entity: "Message".into(),
                 id: branched_from_message_id.to_string(),
             })?;
+        // The branch keeps what the SQLite store keeps: the messages up to
+        // the cut with their attachments, and for each turn they belong to a
+        // copy of that turn on the branch holding only the work recorded up
+        // to the cut, so the parent's later tool calls stay the parent's.
+        let through = if before {
+            anchor_time - chrono::TimeDelta::nanoseconds(1)
+        } else {
+            anchor_time
+        };
+        let last_position = source_position - i32::from(before);
         let branch = swage_storage::ThreadBranch {
             child_thread_id: Uuid::new_v4(),
             parent_thread_id,
@@ -2387,22 +2531,36 @@ impl ThreadStore for MockStorage {
                 updated_at: branch.created_at,
             },
         );
-        let messages_to_copy: Vec<_> = db
+        let mut messages_to_copy: Vec<_> = db
             .messages
             .iter()
             .filter(|message| {
-                message.thread_id == parent_thread_id
-                    && (message.position < source_position
-                        || (!before && message.position == source_position))
+                message.thread_id == parent_thread_id && message.position <= last_position
             })
             .cloned()
             .collect();
+        messages_to_copy.sort_by_key(|message| message.position);
+        let mut turn_id_map = HashMap::new();
+        for message in &messages_to_copy {
+            let Some(turn_id) = message.turn_id else {
+                continue;
+            };
+            if turn_id_map.contains_key(&turn_id) {
+                continue;
+            }
+            if let Some(child_turn) =
+                db.branch_turn(turn_id, branch.child_thread_id, last_position, through)
+            {
+                turn_id_map.insert(turn_id, child_turn);
+            }
+        }
         for message in messages_to_copy {
-            let message_id = Uuid::new_v4();
             db.messages.push(swage_storage::Message {
-                id: message_id,
+                id: Uuid::new_v4(),
                 thread_id: branch.child_thread_id,
-                attachments: Vec::new(),
+                turn_id: message
+                    .turn_id
+                    .and_then(|turn_id| turn_id_map.get(&turn_id).copied()),
                 ..message
             });
         }
@@ -3289,6 +3447,7 @@ impl ToolCallStore for MockStorage {
         tc.total_bytes = total_bytes;
         tc.execution = execution;
         tc.admitted_as = admitted_as;
+        db.tool_call_settled_at.insert(id, chrono::Utc::now());
         Ok(())
     }
 
@@ -4687,3 +4846,7 @@ impl swage_storage::store::AgentMessageStore for MockStorage {
         Ok(expired)
     }
 }
+
+#[cfg(test)]
+#[path = "mock_storage/branch_tests.rs"]
+mod branch_tests;
