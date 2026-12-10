@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, path::Path, time::Duration};
 use swage_client::error::ClientError;
 use tokio::process::Command;
 
-use crate::launch::{LaunchRecord, directory_in};
+use crate::launch::{LaunchRecord, Observed, directory_in};
 
 use super::{RestartArgs, recovery::GatewayLifecycleEnvironment};
 
@@ -121,37 +121,15 @@ impl GatewayService {
             }) else {
                 return Ok(None);
             };
-            let identity = self
-                .read(
-                    manager,
-                    &["show", "--property=MainPID,InvocationID", "--", &self.unit],
-                )
-                .await;
+            let pid = entry.record.process.pid;
             let in_unit = || {
-                std::fs::read_to_string(format!("/proc/{}/cgroup", entry.record.process.pid))
+                std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
                     .ok()
                     .and_then(|cgroup| service_from_cgroup(&cgroup))
                     .as_ref()
                     == Some(self)
             };
-            let belongs = match identity {
-                Ok(identity) => {
-                    let fields: BTreeMap<_, _> = identity
-                        .lines()
-                        .filter_map(|line| line.split_once('='))
-                        .collect();
-                    let pid = fields
-                        .get("MainPID")
-                        .and_then(|pid| pid.parse::<u32>().ok());
-                    let invocation = fields.get("InvocationID").copied();
-                    if entry.running {
-                        pid == Some(entry.record.process.pid) || (pid == Some(0) && in_unit())
-                    } else {
-                        invocation.is_some() && invocation == entry.record.invocation.as_deref()
-                    }
-                }
-                Err(_) => entry.running && in_unit(),
-            };
+            let belongs = self.owns_replacement(manager, &entry, in_unit).await;
             Ok(belongs.then_some(entry))
         };
         let address =
@@ -165,6 +143,37 @@ impl GatewayService {
             self.unit
         );
         Ok(())
+    }
+
+    async fn owns_replacement(
+        &self,
+        manager: &impl ServiceManager,
+        entry: &Observed,
+        in_unit: impl FnOnce() -> bool,
+    ) -> bool {
+        let identity = self
+            .read(
+                manager,
+                &["show", "--property=MainPID,InvocationID", "--", &self.unit],
+            )
+            .await
+            .unwrap_or_default();
+        let fields: BTreeMap<_, _> = identity
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .collect();
+        if entry.running {
+            match fields
+                .get("MainPID")
+                .and_then(|pid| pid.parse::<u32>().ok())
+            {
+                None | Some(0) => in_unit(),
+                Some(pid) => pid == entry.record.process.pid,
+            }
+        } else {
+            let invocation = fields.get("InvocationID").copied();
+            invocation.is_some() && invocation == entry.record.invocation.as_deref()
+        }
     }
 
     async fn read(&self, manager: &impl ServiceManager, args: &[&str]) -> Result<String, String> {
@@ -246,12 +255,7 @@ impl GatewayService {
                 values.remove(&unset);
             }
         }
-        let directory = match get("WorkingDirectory") {
-            "" | "~" if self.user => account.as_str(),
-            "" => "/",
-            "~" => account.as_str(),
-            path => path,
-        };
+        let directory = working_directory(get("WorkingDirectory"), &account, self.user)?;
         lifecycle_environment(values, directory)
     }
 }
@@ -307,6 +311,25 @@ async fn account_home(user: &str, user_service: bool) -> Result<String, String> 
         return Err("Cannot inspect a service running under another or an unknown account".into());
     }
     Ok(fields[5].into())
+}
+
+fn working_directory<'a>(
+    property: &'a str,
+    account_home: &'a str,
+    user_service: bool,
+) -> Result<&'a str, String> {
+    // systemctl renders an optional working directory with a leading '!'.
+    let optional = property.strip_prefix('!');
+    let directory = match optional.unwrap_or(property) {
+        "" if user_service => account_home,
+        "" => "/",
+        "~" => account_home,
+        path => path,
+    };
+    if optional.is_some() && !Path::new(directory).is_dir() {
+        return Err("The optional service working directory does not exist".into());
+    }
+    Ok(directory)
 }
 
 fn lifecycle_environment(
@@ -522,7 +545,7 @@ mod tests {
 
     struct FakeManager {
         success: bool,
-        main_pid: u32,
+        stdout: String,
         calls: std::cell::RefCell<Vec<Vec<String>>>,
     }
 
@@ -541,7 +564,7 @@ mod tests {
                 .push(args.iter().map(|arg| (*arg).to_owned()).collect());
             std::future::ready(Ok(std::process::Output {
                 status: std::process::ExitStatus::from_raw(if self.success { 0 } else { 256 }),
-                stdout: self.main_pid.to_string().into_bytes(),
+                stdout: self.stdout.as_bytes().to_vec(),
                 stderr: b"service start refused".to_vec(),
             }))
         }
@@ -550,7 +573,7 @@ mod tests {
     fn manager(success: bool, main_pid: u32) -> FakeManager {
         FakeManager {
             success,
-            main_pid,
+            stdout: main_pid.to_string(),
             calls: Default::default(),
         }
     }
@@ -602,6 +625,61 @@ mod tests {
         let calls = manager.calls.borrow();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0][0], "show");
+    }
+
+    #[tokio::test]
+    async fn a_replacement_with_no_usable_main_pid_is_followed_only_in_its_service() {
+        use crate::launch::{Boundary, Phase, ProcessIdentity};
+
+        let service = GatewayService {
+            unit: "swage.service".into(),
+            user: true,
+        };
+        let mut entry = Observed {
+            running: true,
+            record: LaunchRecord {
+                process: ProcessIdentity::current().unwrap(),
+                root: "/unused".into(),
+                began_at: chrono::Utc::now(),
+                invocation: Some("replacement".into()),
+                boundary: Boundary::Before,
+                phase: Phase::Carrying {
+                    from: "0.0.2".into(),
+                },
+            },
+        };
+        for (success, stdout) in [
+            (false, ""),
+            (true, ""),
+            (true, "MainPID=unreadable"),
+            (true, "MainPID=0"),
+        ] {
+            let mut manager = manager(success, 0);
+            manager.stdout = stdout.into();
+            assert!(service.owns_replacement(&manager, &entry, || true).await);
+            assert!(!service.owns_replacement(&manager, &entry, || false).await);
+        }
+        let mut manager = manager(true, 0);
+        manager.stdout = format!("MainPID={}", entry.record.process.pid + 1);
+        assert!(!service.owns_replacement(&manager, &entry, || true).await);
+        entry.running = false;
+        assert!(!service.owns_replacement(&manager, &entry, || true).await);
+        manager.stdout = "MainPID=0\nInvocationID=replacement".into();
+        assert!(service.owns_replacement(&manager, &entry, || false).await);
+    }
+
+    #[test]
+    fn a_user_units_optional_working_directory_can_resolve_relative_paths() {
+        assert_eq!(working_directory("!/usr", "/unused", true).unwrap(), "/usr");
+        assert!(working_directory("!/dev/null", "/unused", true).is_err());
+        assert_eq!(
+            working_directory("~", "/home/operator", false).unwrap(),
+            "/home/operator"
+        );
+        assert_eq!(
+            working_directory("", "/home/operator", true).unwrap(),
+            "/home/operator"
+        );
     }
 
     #[test]
