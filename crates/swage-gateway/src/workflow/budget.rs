@@ -434,7 +434,10 @@ pub(super) fn recorded_failed_call_spend(entry: &WorkflowJournalRecord) -> Optio
 
 fn journal_entry_provider_route(entry: &WorkflowJournalRecord) -> Option<&str> {
     let result = entry.result.as_ref();
-    if result.is_some_and(|result| result["ledger"]["kind"] == "fallback") {
+    let ledger = result
+        .and_then(|result| result.get("ledger"))
+        .and_then(|ledger| WorkflowBudgetLedger::deserialize(ledger).ok());
+    if matches!(ledger, Some(WorkflowBudgetLedger::Fallback)) {
         return None;
     }
     result
