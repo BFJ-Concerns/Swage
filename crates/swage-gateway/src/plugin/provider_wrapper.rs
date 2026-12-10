@@ -63,7 +63,7 @@
 //! the one to mend it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -78,6 +78,7 @@ use swage_protocol::plugin::provider_call::{
 use swage_provider::{Admitted, CallStopped, CallWrapper, OutgoingCall, ReplyReader};
 use swage_storage::Storage;
 use swage_storage::model::NewAuditEvent;
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use super::{Execution, PluginService, invocation::PluginInvocations, secrets::SecretOnlyHost};
@@ -295,6 +296,11 @@ struct CallRecord {
     /// Set once a record of the call's end — a stop or an abandonment —
     /// is written, or the reply was read to its end.
     settled: AtomicBool,
+    /// Closes when the latest write begun for the call has finished; the
+    /// next write waits for it, so the call's records keep the order they
+    /// were made in even when a caller that went away leaves one write
+    /// running beside another.
+    last_write: Mutex<Option<oneshot::Receiver<()>>>,
 }
 
 impl CallRecord {
@@ -309,10 +315,11 @@ impl CallRecord {
         }
     }
 
-    /// Write `events`, in order, on a task of their own that holds the
-    /// gateway's drain at shutdown open, so that a caller going away — a
-    /// Stop, a dropped reply, a shutdown — cannot cut them short. The task
-    /// is returned for a caller that waits for it.
+    /// Write `events`, in order and after every write begun for the call
+    /// before them, on a task of their own that holds the gateway's drain at
+    /// shutdown open, so that a caller going away — a Stop, a dropped reply,
+    /// a shutdown — cannot cut them short. The task is returned for a caller
+    /// that waits for it.
     fn spawn_write(&self, events: Vec<NewAuditEvent>) -> Option<tokio::task::JoinHandle<()>> {
         if events.is_empty() {
             return None;
@@ -326,8 +333,19 @@ impl CallRecord {
         };
         let ticket = self.invocations.account_ticket();
         let storage = Arc::clone(&self.storage);
+        let (written, next) = oneshot::channel::<()>();
+        let earlier = self
+            .last_write
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(next);
         Some(runtime.spawn(async move {
             let _ticket = ticket;
+            // Dropped when this write ends, however it ends, freeing the next.
+            let _written = written;
+            if let Some(earlier) = earlier {
+                let _ = earlier.await;
+            }
             for event in events {
                 record(storage.as_ref(), event).await;
             }
@@ -398,6 +416,7 @@ impl CallWrapper for InstallCallWrapper {
                 storage: Arc::clone(&serving.storage),
                 invocations: serving.invocations.clone(),
                 settled: AtomicBool::new(false),
+                last_write: Mutex::new(None),
             }),
             decided: Vec::new(),
             deciding: None,
@@ -834,7 +853,7 @@ fn tell_unfinished(record: Arc<CallRecord>, readers: Vec<PluginReplyReader>) {
                 let (_, termination) =
                     handler_failed(&record.scope, &reader.wrapper, "close the call", error);
                 if let Some(termination) = termination {
-                    self::record(record.storage.as_ref(), termination).await;
+                    record.write(vec![termination]).await;
                 }
             }
         }

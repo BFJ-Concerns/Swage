@@ -985,3 +985,42 @@ async fn a_turn_a_shutdown_ends_while_a_wrapper_decides_is_recorded_interrupted(
     assert_eq!(turn.state, TurnState::Interrupted, "{turn:?}");
     assert!(seen.lock().unwrap().requests.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_calls_records_are_written_in_the_order_they_were_made() {
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let invocations = crate::plugin::invocation::PluginInvocations::default();
+    let record = super::CallRecord {
+        scope: super::CallScope {
+            call_id: uuid::Uuid::new_v4(),
+            provider: "openai".to_owned(),
+            url: "http://127.0.0.1:1/v1/chat/completions".to_owned(),
+            session_id: None,
+            turn_id: None,
+        },
+        storage: Arc::clone(&storage) as Arc<dyn Storage>,
+        invocations: invocations.clone(),
+        settled: std::sync::atomic::AtomicBool::new(false),
+        last_write: Mutex::new(None),
+    };
+    let placed = placed("attested-calls", "attested", 1);
+    let decided: Vec<_> = (0..40).map(|_| record.of(&placed).admitted(&[])).collect();
+    // The first batch's waiter goes away, as a dropped caller's does, and
+    // the abandonment is begun beside it.
+    drop(record.spawn_write(decided));
+    record.spawn_write(vec![
+        record.of(&placed).abandoned(super::StoppedAt::Request, &[]),
+    ]);
+    invocations.stop();
+    invocations.drained().await;
+
+    let admitted = events(&storage, ADMITTED_EVENT).await;
+    let abandoned = events(&storage, super::ABANDONED_EVENT).await;
+    assert_eq!(admitted.len(), 40);
+    assert_eq!(abandoned.len(), 1);
+    let last_admitted = admitted.iter().map(|event| event.created_at).max().unwrap();
+    assert!(
+        last_admitted <= abandoned[0].created_at,
+        "the abandonment was recorded before the call's admissions"
+    );
+}
