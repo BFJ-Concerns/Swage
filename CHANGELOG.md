@@ -249,32 +249,26 @@ All notable changes to Swage are documented in this file.
 
 ### Changed
 
-- A data root made by release 0.0.2 opens under this release with its
-  stored data and configuration. While this release's schema is 0.0.2's,
-  the store is opened as it is; once it differs, the store is rebuilt in
-  this release's form with every row, rows a killed gateway left only in
-  its write-ahead log included. The new store is built beside the 0.0.2 one,
-  which is only read, and then replaces its rows in one transaction, so a
-  rebuild that fails leaves every byte of the 0.0.2 store, and a
-  replacement that fails or is cut off leaves every row 0.0.2 committed,
-  its log included. A release that ships 0.0.2's schema unchanged has its
-  stores carried the same way. A store whose schema is 0.0.1's, or one
-  no release shipped, as a build of main between releases or a later build
-  may write, is still refused, now before anything under the data root is
-  written: `swage gateway start` and `swage gateway restart` write no log
-  there, clear no runtime metadata and leave a running gateway running, and
-  the store and its files keep their bytes. The refusal names the release
-  whose schema the store has where it is a past release's, and says what to
-  do.
-- One start holds a data root at a time: `swage gateway start` holds it from
-  its first read of the store until the gateway it starts stops, and a
-  second start on the same root is refused as another gateway's. A store
-  owed a rebuild is rebuilt by the start command before the gateway starts,
-  which says so, and a detached gateway that does not become ready within
-  the start's wait is stopped rather than left running behind a reported
-  failure. A restart through a systemd service waits for a gateway still
-  rebuilding its store, however long that takes, rather than report a
-  failure while it goes on.
+- A data root made by release 0.0.2 or 0.0.3, which shipped the same
+  schema, opens under this release with its stored data and configuration.
+  Its store is rebuilt in this release's form with every row, rows a
+  killed gateway left only in its write-ahead log included. The new store
+  is built beside the release's, which is only read, and then replaces its
+  rows in one transaction, so a rebuild that fails leaves every byte of
+  the release's store, and a replacement that fails or is cut off leaves
+  every row the release committed, its log included. A store whose schema
+  is 0.0.1's, or one no release shipped, as a build of main between
+  releases or a later build may write, is still refused, now before
+  anything under the data root is written: `swage gateway start` and
+  `swage gateway restart` write no log there, clear no runtime metadata
+  and leave a running gateway running, and the store and its files keep
+  their bytes. The refusal names the release whose schema the store has
+  where it is a past release's, and says what to do.
+- On upgrade from 0.0.2 or 0.0.3, a conversation's saved model alias is
+  kept as the catalogue key it names in its own scope, read from the
+  configuration the release left. If the alias cannot be matched to one
+  model, the conversation asks for an explicit choice before sending
+  another turn.
 - A conversation whose model has left the catalogue, because its
   provider's listing dropped it or it was switched off, is no longer sent
   on to the default model. The composer says the model is no longer
@@ -295,6 +289,15 @@ All notable changes to Swage are documented in this file.
   provider unless the owner picked the default.
 - The composer's model menu shows each model by the name its listing
   gives it, as Settings does, and still chooses it by its catalogue key.
+- One start holds a data root at a time: `swage gateway start` holds it from
+  its first read of the store until the gateway it starts stops, and a
+  second start on the same root is refused as another gateway's. A store
+  owed a rebuild is rebuilt by the start command before the gateway starts,
+  which says so, and a detached gateway that does not become ready within
+  the start's wait is stopped rather than left running behind a reported
+  failure. A restart through a systemd service waits for a gateway still
+  rebuilding its store, however long that takes, rather than report a
+  failure while it goes on.
 - The built-in browser offers three tools. `browser_act` handles clicks,
   typing, selections and scrolling alongside `browser_navigate` and
   `browser_snapshot`. Explicit grants and approval settings use

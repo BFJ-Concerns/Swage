@@ -3018,6 +3018,97 @@ async fn continuation_ignores_declared_fallback_and_keeps_its_creation_model() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_workflow_with_a_withdrawn_agent_model_uses_only_a_declared_fallback() {
+    let (state, storage, provider, topic_id) =
+        fallback_test_state(vec![scripted_text_output("fallback answer")]).await;
+    storage
+        .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            id: "reviewer".into(),
+            topic_id: Some(topic_id),
+            display_name: "Reviewer".into(),
+            description: String::new(),
+            instructions: String::new(),
+            model_id: Some("withdrawn".into()),
+            tool_permissions: None,
+            skills: Vec::new(),
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .unwrap();
+
+    for source in [
+        r#"return await agent("answer", {agent: "reviewer"});"#,
+        r#"const worker = await session({agent: "reviewer"}); return await send(worker, "answer");"#,
+    ] {
+        let Json(started) = start_inline_run(
+            State(state.clone()),
+            Path(topic_id),
+            Json(StartInlineWorkflowRunRequest {
+                source: source.into(),
+                args: Value::Null,
+                budget: None,
+            }),
+        )
+        .await
+        .unwrap();
+        wait_for_terminal(&state, started.id).await;
+
+        let run = storage.get_workflow_run(started.id).await.unwrap().unwrap();
+        assert_eq!(run.state, "failed");
+        assert!(
+            run.error_message.as_deref().is_some_and(|message| {
+                message.contains("'withdrawn'") && message.contains("no longer offered")
+            }),
+            "{:?}",
+            run.error_message
+        );
+    }
+    assert!(
+        storage
+            .list_sessions_by_agent_id("reviewer")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(provider.requests.lock().unwrap().is_empty());
+
+    let Json(started) = start_inline_run(
+        State(state.clone()),
+        Path(topic_id),
+        Json(StartInlineWorkflowRunRequest {
+            source:
+                r#"return await agent("answer", {agent: "reviewer", fallbackModel: "fallback"});"#
+                    .into(),
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .unwrap();
+    wait_for_terminal(&state, started.id).await;
+    let run = storage.get_workflow_run(started.id).await.unwrap().unwrap();
+    assert_eq!(run.state, "completed", "{:?}", run.error_message);
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].model.as_deref(), Some("fallback-wire"));
+}
+
+#[test]
+fn a_held_workers_model_key_cannot_become_an_alias() {
+    let mut config = fallback_test_config();
+    config.models.entries.remove("pinned");
+    config.models.entries.get_mut("fallback").unwrap().aliases = vec!["pinned".into()];
+
+    let error = super::resolve_call_model(&config, "pinned", true).unwrap_err();
+    assert!(error.to_string().contains("'pinned'"));
+    assert_eq!(
+        super::resolve_call_model(&config, "pinned", false).unwrap(),
+        "fallback"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn failed_worker_persists_liveness_after_live_overlay_is_evicted() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");

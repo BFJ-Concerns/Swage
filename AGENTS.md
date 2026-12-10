@@ -17,7 +17,12 @@ one place for each kind of data:
   `crates/swage-storage/src/sqlite/release_steps/`, whose module
   documentation says how. Copying rows by table and column name carries most
   changes with nothing added; the step's test fails, naming each difference,
-  until the step decides the rest.
+  until the step decides the rest. A change to what a stored value means is
+  owed the same way, and `schema.sql` says it too, in the column's name, a
+  constraint on it, or a column that holds what the new meaning cannot: a
+  store reaches the step by its schema alone, so a conversion under an
+  unchanged schema never runs. A step may read the configuration the release
+  kept beside its store; it writes nothing there.
 - **Configuration.** The files the latest release writes beside the store
   are kept as it wrote them under
   `crates/swage-config/tests/release_data_roots/`, and keep loading. A change

@@ -430,6 +430,7 @@ async fn run_ephemeral_agent_call_with_admission(
     let AgentCallAdmission {
         config: call_config,
         primary_model,
+        refusal,
         continuation_selected_model,
         ..
     } = match admission {
@@ -743,6 +744,7 @@ async fn run_ephemeral_agent_call_with_admission(
     let admitted_model = crate::turn::WorkflowTurnModel {
         catalogue: crate::turn::WorkflowModelCatalogue::capture(&call_config),
         key: primary_model,
+        refusal,
         source,
     };
     let primary = execute_workflow_agent_turn(
@@ -831,7 +833,7 @@ async fn run_ephemeral_agent_call_with_admission(
             else {
                 return Err(error.into());
             };
-            let fallback_key = crate::turn::resolve_requested_turn_model(&call_config, &fallback_model)
+            let fallback_key = resolve_call_model(&call_config, &fallback_model, request.worker.is_some())
                 .map_err(|fallback_error| {
                     format!(
                         "AgentCallError: selected model failed before output ({error}); declared fallback {fallback_model:?} is unavailable: {fallback_error}"
@@ -879,6 +881,7 @@ async fn run_ephemeral_agent_call_with_admission(
                 crate::turn::WorkflowTurnModel {
                     catalogue: crate::turn::WorkflowModelCatalogue::capture(&call_config),
                     key: Some(fallback_key.clone()),
+                    refusal: None,
                     source: "request",
                 },
                 reuse_persisted_input,
@@ -1030,8 +1033,27 @@ impl From<String> for AgentCallRouteError {
 pub(super) struct AgentCallAdmission {
     config: Box<swage_config::ResolvedConfig>,
     pub(super) primary_model: Option<String>,
+    refusal: Option<GatewayError>,
     pub(super) route: Option<String>,
     continuation_selected_model: bool,
+}
+
+/// Held workers resolve their primary and fallback names when opened.
+fn resolve_call_model(
+    config: &swage_config::ResolvedConfig,
+    model: &str,
+    held_worker: bool,
+) -> Result<String, GatewayError> {
+    if !held_worker {
+        return crate::turn::resolve_requested_turn_model(config, model);
+    }
+    if config.models.entries.contains_key(model) {
+        return Ok(model.to_owned());
+    }
+    Err(GatewayError::ValidationError(format!(
+        "unknown model '{model}': it is {}. Start a new worker with an offered model.",
+        crate::turn::model_unavailable_reason(&config.models, model)
+    )))
 }
 
 pub(super) async fn resolve_agent_admission(
@@ -1043,20 +1065,37 @@ pub(super) async fn resolve_agent_admission(
 ) -> Result<AgentCallAdmission, AgentCallRouteError> {
     let (mut config, selected_model) =
         resolve_agent_call_config(state, topic_id, catalogue_scope, request).await?;
-    let explicit = pinned_model.or(request.model.as_deref());
-    let primary = if let Some(key) = pinned_model {
-        if !config.models.entries.contains_key(key) {
-            return Err(AgentCallRouteError::Refused(format!(
-                "AgentCallError: captured workflow model '{key}' is no longer configured"
-            )));
-        }
+    let selected_model = selected_model
+        .as_deref()
+        .filter(|key| !key.trim().is_empty());
+    if let (Some(captured), Some(selected)) = (pinned_model, selected_model)
+        && captured != selected
+    {
+        return Err(AgentCallRouteError::Refused(format!(
+            "AgentCallError: the captured model '{captured}' differs from the worker's model '{selected}'. Start a new worker with an offered model."
+        )));
+    }
+    let stored_key = selected_model.or(pinned_model);
+    let primary = if let Some(key) = stored_key {
+        crate::turn::ensure_model_offered(
+            &config.models,
+            key,
+            "The workflow worker's pinned model",
+            "Start a new worker with an offered model.",
+        )?;
         Ok(Some(key.to_owned()))
+    } else if let Some(model) = request.model.as_deref() {
+        resolve_call_model(&config, model, request.worker.is_some()).map(Some)
+    } else if !config.models.default.is_empty() && config.models.default_model().is_none() {
+        let model = &config.models.default;
+        let reason = crate::turn::model_unavailable_reason(&config.models, model);
+        Err(GatewayError::ValidationError(format!(
+            "unknown model '{model}': the workflow call's configured model is {reason}. Name an offered model on the call or update the agent's model."
+        )))
     } else {
-        explicit
-            .map(|model| crate::turn::resolve_requested_turn_model(&config, model))
-            .transpose()
+        Ok(None)
     };
-    let (choice, primary_model) = match primary {
+    let (choice, primary_model, refusal) = match primary {
         Ok(key) => {
             config = crate::turn::effective_session_config(config, key.as_deref());
             if request.worker.is_none() {
@@ -1068,28 +1107,28 @@ pub(super) async fn resolve_agent_admission(
                     .default_model()
                     .map(|_| config.models.default.clone())
             });
-            (key.clone(), key)
+            (key.clone(), key, None)
         }
         Err(error) => {
             let Some(fallback) = declared_fallback_model(request)
-                .filter(|_| pinned_model.is_none())
-                .and_then(|model| crate::turn::resolve_requested_turn_model(&config, model).ok())
+                .filter(|_| pinned_model.is_none() && fallback_failure(&error).is_some())
+                .and_then(|model| {
+                    resolve_call_model(&config, model, request.worker.is_some()).ok()
+                })
             else {
                 return Err(AgentCallRouteError::from(error));
             };
-            (Some(fallback), None)
+            (Some(fallback), None, Some(error))
         }
     };
     let route =
         swage_config::resolve_provider_route(&config.models, &config.providers, choice.as_deref())
             .map(|route| route.provider_id.to_owned());
-    let continuation_selected_model = request.session.is_some()
-        && selected_model.as_deref().is_some_and(|model| {
-            crate::turn::resolve_model_catalogue_entry(&config.models, model).is_some()
-        });
+    let continuation_selected_model = request.session.is_some() && selected_model.is_some();
     Ok(AgentCallAdmission {
         config: Box::new(config),
         primary_model,
+        refusal,
         route,
         continuation_selected_model,
     })
@@ -1128,6 +1167,11 @@ async fn resolve_agent_call_config(
                 .await
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| format!("session {} no longer exists", session_ref.session_id))?;
+            if let Some(refusal) = crate::turn::unmatched_model_refusal(&session) {
+                return Err(AgentCallRouteError::Refused(format!(
+                    "AgentCallError: {refusal}"
+                )));
+            }
             (
                 session.agent_id,
                 session.selected_model_id,
@@ -1146,23 +1190,22 @@ async fn resolve_agent_call_config(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("topic {topic_id} no longer exists"))?;
-    let mut config =
-        crate::turn::load_agent_config(state, &topic.location(), &agent_id, topic_id, None)
-            .await
-            .map_err(|error| error.to_string())?;
+    let mut config = crate::turn::load_session_config(state, &topic.location(), &agent_id)
+        .map_err(|error| error.to_string())?;
     if let Some(scope) = catalogue_scope {
         let scoped = super::staffing::scoped_catalogue_config(state, scope)
             .await
             .map_err(|error| error.message().to_owned())?;
         crate::turn::WorkflowModelCatalogue::capture(&scoped).apply(&mut config);
     }
+    config = crate::turn::apply_stored_agent_definition(state, config, &agent_id, topic_id, None)
+        .await?;
     if let Some(task_id) = task_id {
         let definition =
             crate::service::resolve_task_definition(state.storage.as_ref(), &task_id).await?;
         config = crate::turn::apply_task_definition(config, &definition)
             .map_err(|error| error.to_string())?;
     }
-    let config = crate::turn::effective_session_config(config, selected_model.as_deref());
     Ok((config, selected_model))
 }
 

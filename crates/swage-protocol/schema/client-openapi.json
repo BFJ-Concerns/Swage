@@ -1316,6 +1316,13 @@
               "string",
               "null"
             ]
+          },
+          "unmatched_model_choice": {
+            "description": "A previous release's model choice that could not be matched.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -1440,6 +1447,13 @@
             ]
           },
           "selected_model_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unmatched_model_choice": {
+            "description": "A previous release's model choice that could not be matched.",
             "type": [
               "string",
               "null"

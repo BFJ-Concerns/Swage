@@ -198,6 +198,18 @@ async fn execute_external_delegate_message(
         )
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
+        if !target_resolved.models.default.is_empty() {
+            crate::turn::ensure_model_offered(
+                &target_resolved.models,
+                &target_resolved.models.default,
+                &format!(
+                    "The model configured for delegated agent '{}'",
+                    delegate_msg.recipient_agent_id
+                ),
+                "Update the delegated agent's model and resend the delegation.",
+            )
+            .map_err(ApiError::from)?;
+        }
         let browser = state
             .browser_runtime
             .for_turn(String::new(), &target_resolved)
