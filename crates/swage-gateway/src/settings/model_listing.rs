@@ -147,7 +147,7 @@ fn read_reasoning_without_levels(entry: &Value) -> ListedCapabilities {
 /// for some models, a `reasoning` object naming `supported_efforts`,
 /// `default_effort` and whether reasoning is `mandatory`.
 fn read_openrouter(entry: &Value) -> ListedCapabilities {
-    let modalities = strings(entry.pointer("/architecture/input_modalities"));
+    let modalities = modality_names(entry.pointer("/architecture/input_modalities"));
     let parameters = strings(entry.get("supported_parameters"));
     let reasoning = entry.get("reasoning");
     let efforts = reasoning
@@ -169,8 +169,8 @@ fn read_openrouter(entry: &Value) -> ListedCapabilities {
         })
     };
     let input_modalities = modalities.or_else(|| modality_side(0));
-    let output_modalities =
-        strings(entry.pointer("/architecture/output_modalities")).or_else(|| modality_side(1));
+    let output_modalities = modality_names(entry.pointer("/architecture/output_modalities"))
+        .or_else(|| modality_side(1));
     ListedCapabilities {
         context_window: tokens(entry.pointer("/top_provider/context_length")),
         output_limit: tokens(entry.pointer("/top_provider/max_completion_tokens")),
@@ -241,7 +241,7 @@ fn read_llama_swap_meta(entry: &Value) -> ListedCapabilities {
         });
         (effort, parameters)
     };
-    let input = strings(meta.get("input"));
+    let input = modality_names(meta.get("input"));
     ListedCapabilities {
         name: string(meta.get("name")),
         context_window: tokens(meta.get("context")),
@@ -324,15 +324,24 @@ fn string(value: Option<&Value>) -> Option<String> {
 }
 
 /// The strings a listing's list holds, lower-cased; `None` where the field
-/// is not a list or names nothing (`[]`, `[null]`), which says nothing.
+/// is not a list, or is a list holding items none of which is a string
+/// (`[null]`), which is malformed and says nothing. An empty list is kept:
+/// `supported_parameters: []` says the model takes none, tools among them.
 fn strings(value: Option<&Value>) -> Option<Vec<String>> {
-    let names: Vec<String> = value
-        .and_then(Value::as_array)?
+    let items = value.and_then(Value::as_array)?;
+    let names: Vec<String> = items
         .iter()
         .filter_map(Value::as_str)
         .map(|item| item.trim().to_ascii_lowercase())
         .collect();
-    (!names.is_empty()).then_some(names)
+    (items.is_empty() || !names.is_empty()).then_some(names)
+}
+
+/// The modalities a listing's list names; `None` where [`strings`] reads
+/// nothing or the list is empty, since every model takes something in and
+/// gives something back, so an empty list cannot be its account.
+fn modality_names(value: Option<&Value>) -> Option<Vec<String>> {
+    strings(value).filter(|names| !names.is_empty())
 }
 
 fn tokens(value: Option<&Value>) -> Option<u32> {
@@ -660,6 +669,12 @@ mod tests {
             answers(json!({"id": "l", "meta": {"llamaswap": {"input": [null]}}})),
             None
         );
+        // A list of parameters that is empty says the model takes none,
+        // tools among them; one holding no string says nothing.
+        let none = only(json!({"data": [{"id": "n", "supported_parameters": []}]}));
+        assert_eq!(none.listed.supports_tools, Some(false));
+        let malformed = only(json!({"data": [{"id": "m", "supported_parameters": [null]}]}));
+        assert_eq!(malformed.listed.supports_tools, None);
         // A server naming each model's kind under `type`.
         assert_eq!(answers(json!({"id": "r", "type": "rerank"})), Some(false));
         assert_eq!(answers(json!({"id": "c", "type": "chat"})), Some(true));
