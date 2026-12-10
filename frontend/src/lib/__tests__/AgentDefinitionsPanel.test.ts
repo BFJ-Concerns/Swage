@@ -46,6 +46,7 @@ describe("AgentDefinitionsPanel", () => {
       makeAgentDefinition("gateway", "built_in", { display_name: "Standard assistant" }),
       topicWinner,
       makeAgentDefinition("global-only", "global", { display_name: "Shared helper" }),
+      makeAgentDefinition("deleted", "topic", { selectable: false, display_name: "Deleted agent" }),
     ];
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(JSON.stringify({ definitions }), { status: 200 }),
@@ -56,6 +57,7 @@ describe("AgentDefinitionsPanel", () => {
     const sourceLabels = Array.from(document.querySelectorAll(".definition-list .source"), (label) => label.textContent);
     expect(sourceLabels).toEqual(["Built-in default", "This topic", "Global"]);
     expect(document.body.textContent).toContain(topicWinner.display_name);
+    expect(document.body.textContent).not.toContain("Deleted agent");
 
     const topicResearcher = Array.from(document.querySelectorAll("button")).find(
       (button) => button.textContent?.includes("Primary researcher"),

@@ -73,10 +73,12 @@
     modelOptions?: string[];
     /** The name each model's listing gives it, by catalogue key. */
     modelNames?: Record<string, string>;
-    /** The catalogue key an offered model's alias names. */
+    /** Catalogue keys switched off in Settings. */
     switchedOffModels?: string[];
     modelCatalogueReady?: boolean;
     topicConfigurationError?: string | null;
+    scopedCatalogueError?: string | null;
+    onRefreshModels?: () => Promise<void>;
     defaultModelId?: string | null;
     route?: Route;
     onNavigate?: (path: string) => void;
@@ -110,6 +112,8 @@
     switchedOffModels = [],
     modelCatalogueReady = false,
     topicConfigurationError = null,
+    scopedCatalogueError = null,
+    onRefreshModels,
     defaultModelId = null,
     route,
     onNavigate,
@@ -449,12 +453,12 @@
         <p class="no-session">Surfaces belong to a session: send the first message to start one, then its surfaces open here.</p>
       {/if}
     </div>
-    <ConversationChannel {conversationStore} {connectionStore} {streamingStore} {onRetry} {displayPreferences} {modelOptions} {modelNames} {switchedOffModels} {modelCatalogueReady} {topicConfigurationError} {defaultModelId} {agentDefinitions} bind:selectedAgentId {onNavigate} {onNewConversation} />
+    <ConversationChannel {conversationStore} {connectionStore} {streamingStore} {onRetry} {displayPreferences} {modelOptions} {modelNames} {switchedOffModels} {modelCatalogueReady} {topicConfigurationError} {scopedCatalogueError} {onRefreshModels} {defaultModelId} {agentDefinitions} bind:selectedAgentId {onNavigate} {onNewConversation} />
   </main>
 {:else}
   <main class="conversation">
     <aside><ConversationList store={conversationStore} {onNewConversation} /></aside>
-    <ConversationChannel {conversationStore} {connectionStore} {streamingStore} {onRetry} {displayPreferences} {modelOptions} {modelNames} {switchedOffModels} {modelCatalogueReady} {topicConfigurationError} {defaultModelId} {agentDefinitions} bind:selectedAgentId {onNavigate} {onNewConversation} />
+    <ConversationChannel {conversationStore} {connectionStore} {streamingStore} {onRetry} {displayPreferences} {modelOptions} {modelNames} {switchedOffModels} {modelCatalogueReady} {topicConfigurationError} {scopedCatalogueError} {onRefreshModels} {defaultModelId} {agentDefinitions} bind:selectedAgentId {onNavigate} {onNewConversation} />
   </main>
 {/if}
 {/if}

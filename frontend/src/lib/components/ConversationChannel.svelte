@@ -35,6 +35,8 @@
     switchedOffModels?: string[];
     modelCatalogueReady?: boolean;
     topicConfigurationError?: string | null;
+    scopedCatalogueError?: string | null;
+    onRefreshModels?: () => Promise<void>;
     defaultModelId?: string | null;
     agentDefinitions?: EffectiveAgentDefinitionResponse[];
     selectedAgentId: string;
@@ -53,6 +55,8 @@
     switchedOffModels = [],
     modelCatalogueReady = false,
     topicConfigurationError = null,
+    scopedCatalogueError = null,
+    onRefreshModels,
     defaultModelId = null,
     agentDefinitions = [],
     selectedAgentId = $bindable(),
@@ -134,7 +138,7 @@
     (definition) => definition.id === (activeConversation?.agent_id ?? (selectedAgentId || "gateway")),
   ));
   const catalogue = $derived(composerAgent?.model_catalogue);
-  const offeredModels = $derived(catalogue ? Object.keys(catalogue.offered) : modelOptions);
+  const offeredModels = $derived(scopedCatalogueError ? [] : catalogue ? Object.keys(catalogue.offered) : modelOptions);
   const composerModelNames = $derived(catalogue?.offered ?? modelNames);
   const configuredModel = $derived(
     catalogue ? catalogue.default_model ?? null : composerAgent?.model_id ?? defaultModelId,
@@ -143,7 +147,7 @@
   const composerModel = $derived(unmatchedModel !== null ? null : activeConversation?.selected_model_id || configuredModel);
   const catalogueReady = $derived(Boolean(catalogue) || modelCatalogueReady);
   const configurationError = $derived(
-    catalogue ? catalogue.configuration_error ?? null : topicConfigurationError,
+    scopedCatalogueError ?? (catalogue ? catalogue.configuration_error ?? null : topicConfigurationError),
   );
   const unavailableModel = $derived(
     unmatchedModel ?? (catalogueReady && composerModel && !offeredModels.includes(composerModel) ? composerModel : null),
@@ -218,6 +222,9 @@
     {displayPreferences}
     {onNavigate}
     threadAbandoned={activeBranchAbandoned}
+    sendBlockedReason={() => composer?.sendBlockedReason()}
+    refreshSendModels={onRefreshModels}
+    prepareSendRequest={() => composer?.prepareSendRequest()}
     sendRequest={(content, attachments) => composer?.sendRequest(content, attachments)}
   />
   <!-- Keep the composer, and any waiting question above it, visible while the transcript scrolls. -->
@@ -233,7 +240,7 @@
     {#if activeBranchAbandoned}
       <p class="thread-notice" role="status">This branch is abandoned — it takes no further messages. Switch to the main thread or another branch to continue.</p>
     {:else}
-      <MessageInput bind:this={composer} store={streamingStore} modelOptions={offeredModels} modelNames={composerModelNames} modelCatalogueReady={catalogueReady} topicConfigurationError={configurationError} selectedModelId={composerModel} {unavailableModel} {unmatchedModel} switchedOffModels={composerSwitchedOff} sessionId={activeConversation?.id ?? null} {agentDefinitions} canSelectAgent={!activeConversation} bind:selectedAgentId {onNavigate} />
+      <MessageInput bind:this={composer} store={streamingStore} modelOptions={offeredModels} modelNames={composerModelNames} modelCatalogueReady={catalogueReady} topicConfigurationError={configurationError} selectedModelId={composerModel} {unavailableModel} {unmatchedModel} switchedOffModels={composerSwitchedOff} sessionId={activeConversation?.id ?? null} threadId={activeThreadId} followDefault={Boolean(activeConversation && !activeConversation.selected_model_id)} {onRefreshModels} {agentDefinitions} canSelectAgent={!activeConversation} bind:selectedAgentId {onNavigate} />
     {/if}
   </div>
 </section>

@@ -189,7 +189,7 @@ describe("MessageInput", () => {
     });
 
     expect(document.querySelector(".model-guidance")?.textContent).toContain(
-      "No models are configured",
+      "No chat models are available",
     );
 
     flushSync(() => {
@@ -271,6 +271,43 @@ describe("MessageInput", () => {
       (document.querySelector(".action.send") as HTMLButtonElement).click();
     });
     expect(store.startTurn).toHaveBeenCalledWith("Use the named model", "other/coder", null, null);
+  });
+
+  it("keeps an explicit choice of the displayed default after the default changes", () => {
+    const store = makeStreamingStore();
+    const input = createClassComponent({
+      component: MessageInput, target: document.body, props: {
+        store, modelOptions: ["default", "other"], selectedModelId: "default",
+        followDefault: true, sessionId: "conversation",
+      },
+    });
+    try {
+      flushSync();
+      const picker = document.querySelector<HTMLSelectElement>('[aria-label="Model"]')!;
+      expect(picker.selectedOptions[0]?.textContent).toContain("Default · default");
+      setTextareaValue("Use this exact model");
+      flushSync(() => {
+        picker.value = "default";
+        picker.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      input.$set({ selectedModelId: "other" });
+      flushSync();
+      flushSync(() => document.querySelector<HTMLButtonElement>(".action.send")!.click());
+      expect(store.startTurn).toHaveBeenCalledWith("Use this exact model", "default", null, null);
+    } finally {
+      input.$destroy();
+    }
+  });
+
+  it("offers files and folders on an existing conversation whose model has gone", () => {
+    mountComponent(undefined, {
+      unavailableModel: "withdrawn",
+      sessionId: "conversation",
+      modelOptions: ["replacement"],
+    });
+    const buttons = [...document.querySelectorAll("button")];
+    expect(buttons.find((button) => button.textContent === "Attach files")?.disabled).toBe(false);
+    expect(buttons.find((button) => button.textContent === "Attach folder")?.disabled).toBe(false);
   });
 
   it("asks for another model when the conversation's own has gone, and sends only once one is chosen", () => {

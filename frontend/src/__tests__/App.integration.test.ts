@@ -1434,9 +1434,9 @@ describe("App", () => {
       expect(picker?.value).toBe("global");
     } else if (error) {
       expect(document.querySelector(".model-guidance[role=alert]")?.textContent).toBe(error);
-      expect(document.body.textContent).not.toContain("No models are configured.");
+      expect(document.body.textContent).not.toContain("No chat models are available.");
     } else {
-      expect(document.body.textContent).toContain("No models are configured.");
+      expect(document.body.textContent).toContain("No chat models are available.");
     }
     const textarea = document.querySelector("textarea")!;
     flushSync(() => {
@@ -2726,7 +2726,7 @@ describe("App", () => {
     setPath("/conversations/conv-settings-model");
     component = mount(App, { target: document.body });
     await settleUi();
-    expect(document.body.textContent).toContain("No models are configured");
+    expect(document.body.textContent).toContain("No chat models are available");
 
     const settingsButton = Array.from(document.querySelectorAll("button")).find(
       (button) => button.textContent?.trim() === "Settings",

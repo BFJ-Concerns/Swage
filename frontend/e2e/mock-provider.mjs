@@ -88,11 +88,20 @@ async function handle(request, response) {
   let raw = "";
   for await (const chunk of request) raw += chunk;
   const body = JSON.parse(raw);
+  const lastContent = body.messages.at(-1)?.content;
+  const text = typeof lastContent === "string"
+    ? lastContent
+    : lastContent?.filter((block) => block.type === "text").map((block) => block.text).join("");
+  // Swage appends the time as a final text part. Keep the fixture commands
+  // and text-only request assertions keyed to the person's submitted text.
+  const lastText = text?.replace(/\n\n\[Platform note: this message reached you on [A-Za-z]+ \d{4}-\d{2}-\d{2} at \d{2}:\d{2}:\d{2} UTC\.\]$/, "");
+  const prompt = typeof lastContent === "string" || lastContent?.every((block) => block.type === "text")
+    ? lastText : lastContent;
   if (process.env.SWAGE_E2E_PROVIDER_REQUESTS) {
     await appendFile(
       process.env.SWAGE_E2E_PROVIDER_REQUESTS,
       `${JSON.stringify({
-        prompt: body.messages.at(-1)?.content ?? null,
+        prompt: prompt ?? null,
         system: body.system ?? null,
         effort: body.output_config?.effort ?? null,
         model: body.model,
@@ -110,10 +119,6 @@ async function handle(request, response) {
   response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", "x-request-id": "e2e-provider" });
 
   const serialised = JSON.stringify(body.messages);
-  const lastContent = body.messages.at(-1)?.content;
-  const lastText = typeof lastContent === "string"
-    ? lastContent
-    : lastContent?.filter((block) => block.type === "text").map((block) => block.text).join("");
   const definitionResult = Array.isArray(lastContent) && lastContent.find((block) =>
     block.type === "tool_result" && ["create-e2e-agent", "refuse-e2e-agent"].includes(block.tool_use_id));
   if (lastText === "accepted before disconnect") {

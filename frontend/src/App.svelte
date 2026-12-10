@@ -191,6 +191,10 @@
     const recovery = recoveringTurn(conversationId);
     const recordedEnding = recovery && !recovery.ending && streamingStore.recordedTurnEnding(conversationId);
     streamingStore.handleServerEvent(event, conversationId, Boolean(recordedEnding));
+    if ((event.type === "message_refused" || event.type === "turn_failed") &&
+        conversationStore.activeConversation?.id === conversationId) {
+      void refreshScopeModels();
+    }
     if (recordedEnding && (
       !connectionStore.hasLocalStream(conversationId) ||
       streamingStore.streamFor(conversationId).activeTurnGeneration !== recovery.generation
@@ -274,23 +278,28 @@
 
     const conversation = conversationStore.activeConversation;
     if (conversation) {
-      await bringScopeIntoView(conversation.topic_id ?? null).catch((error) => {
+      await bringScopeIntoView(conversation.topic_id ?? null, undefined, true).catch((error) => {
         if (isCurrent()) actionError = describeActionError("Could not load session scope", error);
       });
     }
   }
 
   // The sidebar and agent list follow the session's scope: its topic, or
-  // the general scope for a session without one. A scope already in view
-  // is left alone so nothing reloads needlessly.
+  // the general scope for a session without one. Opening a conversation
+  // reads the catalogue again so it reflects current scope files.
   async function bringScopeIntoView(
     topicId: string | null,
     knownDefinitions?: EffectiveAgentDefinitionResponse[],
+    reopening = false,
   ): Promise<void> {
     const inView = topicStore.currentTopic?.id ?? null;
-    if (inView === topicId && scopeLoadedFor === topicId) return;
+    if (inView === topicId && scopeLoadedFor === topicId) {
+      if (reopening) await loadScopeAgentDefinitions(topicId);
+      return;
+    }
     scopeLoadedFor = topicId;
     agentDefinitions = knownDefinitions ?? [];
+    scopedCatalogueError = null;
     // Clear the old rows before publishing the new scope. Awaiting even a
     // local topic selection can yield a rendered frame beneath its header.
     const loading = conversationStore.loadConversations(topicId);
@@ -304,14 +313,25 @@
   }
 
   let scopeDefinitionsGeneration = 0;
+  let scopedCatalogueError = $state<string | null>(null);
+
+  async function refreshScopeModels(): Promise<void> {
+    if (scopeLoadedFor !== undefined) await loadScopeAgentDefinitions(scopeLoadedFor);
+  }
+
   async function loadScopeAgentDefinitions(topicId: string | null): Promise<void> {
     const generation = ++scopeDefinitionsGeneration;
     try {
       const definitions = await listEffectiveAgentDefinitions(topicId);
       if (generation === scopeDefinitionsGeneration && scopeLoadedFor === topicId) {
         agentDefinitions = definitions;
+        scopedCatalogueError = null;
       }
     } catch (error) {
+      if (generation === scopeDefinitionsGeneration && scopeLoadedFor === topicId) {
+        agentDefinitions = [];
+        scopedCatalogueError = "Could not load the conversation's models. Refresh models to try again.";
+      }
       console.error("Failed to load agent definitions:", error);
     }
   }
@@ -543,7 +563,7 @@
     const request = ++catalogueRequest;
     const settings = await fetchSettings();
     if (request !== catalogueRequest) return;
-    // A model switched off in Settings is offered nowhere a model is chosen.
+    // The settings catalogue marks the keys switched off globally.
     globalModelOptions = Object.keys(settings.models).filter((id) => settings.models[id].offered !== false);
     switchedOffModels = Object.keys(settings.models).filter((id) => settings.models[id].offered === false);
     modelNames = Object.fromEntries(globalModelOptions.flatMap((id) => {
@@ -557,13 +577,15 @@
   let settingsRevision = $state(0);
 
   async function refreshModelCatalogueAfterSave(): Promise<void> {
-    try {
-      await refreshModelCatalogue();
-      await topicStore.loadTopics();
-      if (scopeLoadedFor !== undefined) await loadScopeAgentDefinitions(scopeLoadedFor);
-    } catch (error) {
-      console.error("Failed to refresh model settings after saving:", error);
-    }
+    await Promise.all([
+      refreshModelCatalogue().catch((error) => {
+        console.error("Failed to refresh model settings after saving:", error);
+      }),
+      topicStore.loadTopics().catch((error) => {
+        console.error("Failed to refresh topics after saving:", error);
+      }),
+      refreshScopeModels(),
+    ]);
   }
 
   // ---------------------------------------------------------------------------
@@ -737,8 +759,7 @@
 
   onMount(() => {
     const channel = openSharedWorkSurfaceChannel();
-    function refreshPickers(): void {
-      if (scopeLoadedFor !== undefined) void loadScopeAgentDefinitions(scopeLoadedFor);
+    function refreshStartPicker(): void {
       if (startScope !== undefined) void loadStartAgentDefinitions(startScope);
     }
     function refreshUnseenRecovery(id: string): void {
@@ -755,7 +776,8 @@
       for (const id of recoveringTurns.keys()) refreshUnseenRecovery(id);
     }
     channel.onSignal((event) => {
-      if (event.type === "agent_definitions_changed" || event.type === "lagged") refreshPickers();
+      if (event.type === "agent_definitions_changed") void refreshScopeModels();
+      if (event.type === "agent_definitions_changed" || event.type === "lagged") refreshStartPicker();
       if (event.type === "settings_changed" || event.type === "lagged") {
         settingsRevision++;
         void refreshModelCatalogueAfterSave();
@@ -766,7 +788,7 @@
     channel.onReconnect(() => {
       settingsRevision++;
       void refreshModelCatalogueAfterSave();
-      refreshPickers();
+      refreshStartPicker();
       refreshUnseenRecoveries();
     });
     return () => channel.close();
@@ -878,6 +900,8 @@
     {switchedOffModels}
     {modelCatalogueReady}
     {topicConfigurationError}
+    {scopedCatalogueError}
+    onRefreshModels={refreshScopeModels}
     {defaultModelId}
     {agentDefinitions}
     onNewConversation={startNewConversation}

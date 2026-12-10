@@ -1939,6 +1939,26 @@ describe("a message sent while a turn runs", () => {
     return { store, conversation, conversationStore, connection, clientId };
   }
 
+  it("returns only the refused follow-up and leaves the running turn intact", () => {
+    const { store, connection, clientId } = runningTurn();
+    store.startTurn("Another follow-up");
+    const anotherId = connection.sendMessage.mock.lastCall![5];
+    const reason = "The chosen model is switched off in Settings.";
+    store.handleServerEvent({ type: "token", content: "Partial" }, "conv-1");
+    store.handleServerEvent({
+      type: "message_refused", client_id: "unrelated", code: "request_failed", message: reason,
+    }, "conv-1");
+    const stream = store.streamFor("conv-1");
+    expect(stream.waitingSends).toHaveLength(2);
+    store.handleServerEvent({
+      type: "message_refused", client_id: clientId, code: "request_failed", message: reason,
+    }, "conv-1");
+    expect(stream.waitingSends).toEqual([expect.objectContaining({ client_id: anotherId })]);
+    expect(stream.refusedSends).toEqual([expect.objectContaining({ client_id: clientId, content: "Follow-up", reason })]);
+    expect(stream.isStreaming).toBe(true);
+    expect(stream.streamedContent).toBe("Partial");
+  });
+
   it("waits in view until the gateway announces it queued", () => {
     const { store, conversation, conversationStore, clientId } = runningTurn();
     expect(store.streamFor("conv-1").waitingSends).toEqual([

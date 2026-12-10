@@ -55,6 +55,10 @@ export interface WaitingSend {
   readonly unconfirmed?: string;
 }
 
+export interface RefusedSend extends WaitingSend {
+  readonly reason: string;
+}
+
 export interface ProviderRetryState {
   turn_id: string;
   attempt: number;
@@ -85,6 +89,7 @@ export interface ConversationStreamState {
   readonly turnAwaitingAnswer: boolean;
   /** Messages sent while a turn ran that the gateway has not yet accounted for. */
   readonly waitingSends: readonly WaitingSend[];
+  readonly refusedSends: readonly RefusedSend[];
 }
 
 export interface StreamingStore {
@@ -155,6 +160,7 @@ export interface StreamingStore {
     checkMissing?: ReadonlySet<string>,
   ): void;
   clearUnconfirmedSend?(clientId: string): boolean;
+  takeRefusedSend?(conversationId: string, clientId: string): void;
 }
 
 const UNCONFIRMED_SEND = "The gateway has no record of this message after reconnecting.";
@@ -227,6 +233,7 @@ export interface StreamingStoreOptions {
     appendRecordedMessage?: ConversationStore["appendRecordedMessage"];
     /** Drops messages the conversation no longer holds. */
     removeMessages?: ConversationStore["removeMessages"];
+    discardOptimisticRequest?: ConversationStore["discardOptimisticRequest"];
     /** Gives a person's message its recorded identity, text and cause. */
     adoptRecordedRequest?: ConversationStore["adoptRecordedRequest"];
     /** Shows a message the gateway holds for the conversation's next turn. */
@@ -282,6 +289,8 @@ export function createStreamingStore(
     pendingApprovalsStore: Writable<PendingApproval[]>;
     waitingSendsStore: Writable<WaitingSend[]>;
     waitingSendsState: { current: WaitingSend[] };
+    refusedSendsStore: Writable<RefusedSend[]>;
+    refusedSendsState: { current: RefusedSend[] };
     isStreamingState: { current: boolean };
     streamedContentState: { current: string };
     turnErrorState: { current: { code: string; message: string } | null };
@@ -317,6 +326,7 @@ export function createStreamingStore(
     pendingApproval: null,
     turnAwaitingAnswer: false,
     waitingSends: [],
+    refusedSends: [],
   };
 
   function createStreamState(): InternalStreamState {
@@ -331,6 +341,7 @@ export function createStreamingStore(
     const providerRetryStore = writable<ProviderRetryState | null>(null);
     const pendingApprovalsStore = writable<PendingApproval[]>([]);
     const waitingSendsStore = writable<WaitingSend[]>([]);
+    const refusedSendsStore = writable<RefusedSend[]>([]);
     return {
       isStreamingStore,
       stopRequestedStore,
@@ -343,6 +354,8 @@ export function createStreamingStore(
       pendingApprovalsStore,
       waitingSendsStore,
       waitingSendsState: fromStore(waitingSendsStore),
+      refusedSendsStore,
+      refusedSendsState: fromStore(refusedSendsStore),
       isStreamingState: fromStore(isStreamingStore),
       streamedContentState: fromStore(streamedContentStore),
       turnErrorState: fromStore(turnErrorStore),
@@ -406,6 +419,7 @@ export function createStreamingStore(
       get pendingApproval() { return stream.pendingApprovalState.current; },
       get turnAwaitingAnswer() { return stream.turnAwaitingAnswerState.current; },
       get waitingSends() { return stream.waitingSendsState.current; },
+      get refusedSends() { return stream.refusedSendsState.current; },
     };
   }
 
@@ -678,6 +692,25 @@ export function createStreamingStore(
           stream.activeToolCallsStore.set([]);
           stream.providerRetryStore.set(null);
           break;
+
+        case "message_refused": {
+          const waiting = takeWaitingSend(stream, event.client_id);
+          if (waiting) {
+            stream.refusedSendsStore.update((sends) => [...sends, { ...waiting, reason: event.message }]);
+            break;
+          }
+          const pending = stream.pendingRequest;
+          if (!pending || pending.queued || stream.runningTurnId ||
+              (event.client_id != null && event.client_id !== pending.message.client_id)) break;
+
+          if (ownerId) options?.conversationStore?.discardOptimisticRequest?.(pending.message.client_id, ownerId);
+          stream.refusedSendsStore.update((sends) => [...sends, {
+            ...pending.message, thread_id: stream.threadId, reason: event.message,
+          }]);
+          setStreamActive(ownerId, stream, false);
+          stream.turnStartedAtStore.set(null);
+          break;
+        }
 
         case "turn_failed":
           // The ending of a turn this view is not running — one another
@@ -1057,6 +1090,11 @@ export function createStreamingStore(
       }));
     },
 
+    takeRefusedSend(conversationId, clientId): void {
+      streams.get(conversationId)?.refusedSendsStore.update((sends) =>
+        sends.filter((send) => send.client_id !== clientId));
+    },
+
     clearUnconfirmedSend(clientId): boolean {
       const stream = currentStreamState();
       if (!stream) return false;
@@ -1217,6 +1255,7 @@ export function withConversationAutoCreate(
         pendingApproval: base.pendingApproval,
         turnAwaitingAnswer: base.turnAwaitingAnswer,
         waitingSends: [],
+        refusedSends: [],
       };
       if (!isCreatingState.current || conversationId !== null) return stream;
       return { ...stream, isStreaming: true };
@@ -1253,6 +1292,7 @@ export function withConversationAutoCreate(
     cancelTurn: () => base.cancelTurn(),
     reconcileWaitingSends: (conversationId, threadId, messages, queued, checkMissing) =>
       base.reconcileWaitingSends?.(conversationId, threadId, messages, queued, checkMissing),
+    takeRefusedSend: (conversationId, clientId) => base.takeRefusedSend?.(conversationId, clientId),
     clearUnconfirmedSend: (clientId) => base.clearUnconfirmedSend?.(clientId) ?? false,
 
     startTurn(
