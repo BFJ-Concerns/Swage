@@ -2,9 +2,11 @@
 //! test over the mock reads the turns, tool calls and attachments a branch
 //! would have in the product.
 
-use swage_core::Role;
+use swage_core::{CompactToolReplay, Role, tool_result_reference};
 use swage_storage::SqliteStorage;
-use swage_storage::model::{NewMessage, NewThread, NewToolCall, NewTurn, TurnState};
+use swage_storage::model::{
+    NewMessage, NewThread, NewToolCall, NewTurn, ToolCallRecord, TurnState,
+};
 use swage_storage::store::{
     MessageStore, ProviderRoundStore, SessionStore, ThreadStore, ToolCallStore, TopicStore,
     TurnStore,
@@ -25,7 +27,7 @@ struct BranchContents {
 /// A branch turn as both stores can be compared on it: its outcome, the
 /// request and reply it keeps, its step-failure notices, its provider round
 /// text and reasoning count, and its tool calls with their results and
-/// model replays (the turn's own id written as `<turn>`).
+/// model replays (the copied turn and call record IDs made comparable).
 #[derive(Debug, PartialEq)]
 struct BranchTurn {
     state: TurnState,
@@ -147,6 +149,31 @@ async fn two_turns(storage: &dyn BranchStore, topic_id: Uuid) -> (Uuid, Vec<Uuid
     (thread.id, messages)
 }
 
+/// Check that a compact replay points at its copied call before making the
+/// generated IDs comparable across stores. Keep the account and payload.
+fn comparable_replay(stored: &str, call: &ToolCallRecord) -> String {
+    let (account, envelope) = match stored.rsplit_once('\n') {
+        Some((account, envelope)) => (Some(account), envelope),
+        None => (None, stored),
+    };
+    let Ok(mut replay) = serde_json::from_str::<CompactToolReplay>(envelope) else {
+        return stored.to_owned();
+    };
+    let reference = tool_result_reference(&call.turn_id.to_string(), &call.call_id, Some(call.id));
+    assert_eq!(
+        replay.full_result_ref.as_deref(),
+        Some(reference.as_str()),
+        "replay for copied call {}",
+        call.call_id
+    );
+    replay.full_result_ref = Some(format!("tool_call:<turn>:{}:<record>:result", call.call_id));
+    let envelope = replay.to_stable_json();
+    match account {
+        Some(account) => format!("{account}\n{envelope}"),
+        None => envelope,
+    }
+}
+
 async fn branch_contents(
     storage: &dyn BranchStore,
     thread_id: Uuid,
@@ -168,7 +195,6 @@ async fn branch_contents(
     messages.sort_by_key(|message| message.position);
     let mut turn_contents = Vec::new();
     for turn in &turns {
-        let own_id = turn.id.to_string();
         let calls = storage
             .list_tool_calls_by_turn(turn.id)
             .await
@@ -177,7 +203,8 @@ async fn branch_contents(
             .map(|call| {
                 let replay = call
                     .model_result
-                    .map(|replay| replay.replace(&own_id, "<turn>"));
+                    .as_deref()
+                    .map(|replay| comparable_replay(replay, &call));
                 (call.call_id, call.result, replay)
             })
             .collect();
@@ -266,7 +293,7 @@ async fn batched_turn(storage: &dyn BranchStore, topic_id: Uuid) -> (Uuid, Vec<U
             swage_core::compact_tool_result_for_model_with_reference(
                 result,
                 false,
-                swage_core::tool_result_reference(&turn.id.to_string(), call_id),
+                tool_result_reference(&turn.id.to_string(), call_id, None),
             )
         }),
         status: result.as_ref().map(|_| "success".to_owned()),
@@ -512,7 +539,11 @@ async fn the_mock_branches_a_thread_as_sqlite_does() {
     assert_eq!(last.calls.len(), 2);
     // A copied call's replay points at the branch's copy of the call.
     let replay = last.calls[0].2.as_deref().unwrap();
-    assert!(replay.contains("<turn>"), "{replay}");
+    let replay: CompactToolReplay = serde_json::from_str(replay).unwrap();
+    assert_eq!(
+        replay.full_result_ref.as_deref(),
+        Some("tool_call:<turn>:made-with-result:<record>:result")
+    );
     // A cut at the final reply keeps how the turn ended: an incomplete
     // turn's account after the reply, and a stopped turn's cancelled call.
     let incomplete = &expected[8];
