@@ -425,6 +425,15 @@ struct UsageMetadata {
     candidates_token_count: u32,
 }
 
+impl From<&UsageMetadata> for TokenUsage {
+    fn from(usage: &UsageMetadata) -> Self {
+        Self {
+            input_tokens: usage.prompt_token_count,
+            output_tokens: usage.candidates_token_count,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // GoogleProvider
 // ---------------------------------------------------------------------------
@@ -509,10 +518,7 @@ impl GoogleProvider {
             report(CallObservation::ResponseModel(model.clone()));
         }
         if let Some(usage) = &gemini_response.usage_metadata {
-            report(CallObservation::Usage(TokenUsage {
-                input_tokens: usage.prompt_token_count,
-                output_tokens: usage.candidates_token_count,
-            }));
+            report(CallObservation::Usage(usage.into()));
         }
         Ok(gemini_response)
     }
@@ -1090,6 +1096,19 @@ struct GeminiStream {
 }
 
 impl GeminiStream {
+    /// The usage an event after the finish reason reports, and nothing
+    /// else of it: the reply was settled at its finish. An event that is
+    /// not a reply's shape reports none.
+    fn read_trailing_usage(&mut self, data: &str) {
+        if let Ok(GenerateContentResponse {
+            usage_metadata: Some(usage),
+            ..
+        }) = serde_json::from_str(data)
+        {
+            self.usage = Some((&usage).into());
+        }
+    }
+
     fn parse_event(&mut self, data: &str) -> Result<Vec<StreamChunk>, ProviderError> {
         let response: GenerateContentResponse = serde_json::from_str(data).map_err(|error| {
             ProviderError::InvalidResponse(format!("failed to parse Gemini SSE payload: {error}"))
@@ -1101,11 +1120,8 @@ impl GeminiStream {
             }
             self.stop_reason = Some(reason);
         }
-        if let Some(usage) = response.usage_metadata {
-            self.usage = Some(TokenUsage {
-                input_tokens: usage.prompt_token_count,
-                output_tokens: usage.candidates_token_count,
-            });
+        if let Some(usage) = &response.usage_metadata {
+            self.usage = Some(usage.into());
         }
 
         let mut chunks = Vec::new();
@@ -1348,10 +1364,41 @@ impl LlmProvider for GoogleProvider {
             };
             let mut forwarded = crate::provider::ReportedUsage::default();
             let mut saw_output = false;
+            // Set at the finish reason, the provider's last word: what
+            // follows it is read until then for the usage it reports, and
+            // nothing in it undoes the reply.
+            let mut settles_by = None;
+            let mut held_open = false;
 
-            while let Some(event) = events.next().await {
+            loop {
+                let next = match settles_by {
+                    None => events.next().await,
+                    Some(deadline) => tokio::time::timeout_at(deadline, events.next())
+                        .await
+                        .unwrap_or_else(|_| {
+                            held_open = true;
+                            None
+                        }),
+                };
+                let Some(event) = next else { break };
                 if matches!(&event, Ok(event) if event.data == crate::http::END_OF_EVENTS) {
                     break;
+                }
+                if settles_by.is_some() {
+                    match event {
+                        Ok(event) => stream.read_trailing_usage(&event.data),
+                        Err(error @ ProviderError::CallStopped { .. }) => {
+                            let _ = tx.send(crate::http::failure_chunk(error));
+                            return;
+                        }
+                        Err(_) => break,
+                    }
+                    if let Some(growth) = stream.usage.clone().and_then(|u| forwarded.growth(u))
+                        && tx.send(StreamChunk::Usage(growth)).is_err()
+                    {
+                        return;
+                    }
+                    continue;
                 }
                 let chunks = match event.and_then(|event| stream.parse_event(&event.data)) {
                     Ok(chunks) => chunks,
@@ -1386,7 +1433,7 @@ impl LlmProvider for GoogleProvider {
                 // A finish reason is the provider's last word: the reply is
                 // settled on it, not on the body's end.
                 if stream.finish_reason.is_some() {
-                    break;
+                    settles_by = Some(tokio::time::Instant::now() + crate::http::WRAPPED_END_LIMIT);
                 }
             }
 
@@ -1422,15 +1469,15 @@ impl LlmProvider for GoogleProvider {
                     },
                 ));
             }
-            crate::http::end_reply(
-                &tx,
-                events.as_mut(),
-                StreamChunk::Done {
-                    finish_reason: Some(finish_reason),
-                },
-                wrapped,
-            )
-            .await;
+            let done = StreamChunk::Done {
+                finish_reason: Some(finish_reason),
+            };
+            if held_open {
+                // The rest was read for as long as a wrapped reply's end is.
+                let _ = tx.send(done);
+            } else {
+                crate::http::end_reply_by(&tx, events.as_mut(), done, wrapped, settles_by).await;
+            }
         })
     }
 }

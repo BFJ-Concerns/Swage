@@ -715,7 +715,8 @@ async fn a_known_failure_is_reported_while_the_body_is_held_open() {
 }
 
 /// A Gemini reply whose last candidate carries a finish reason is finished
-/// there, whether or not the endpoint closes the body after it.
+/// there, within the bound a wrapped reply's end is read for, whether or
+/// not the endpoint closes the body after it.
 #[tokio::test]
 async fn a_gemini_finish_reason_settles_a_reply_held_open() {
     let base_url = held_open(events(
@@ -724,14 +725,69 @@ async fn a_gemini_finish_reason_settles_a_reply_held_open() {
     ));
     let provider =
         GoogleProvider::from_config(ProviderConfig::new("test-key", "test-model", &base_url));
-    let chunks: Vec<_> =
-        tokio::time::timeout(Duration::from_secs(6), provider.stream(request()).collect())
-            .await
-            .expect("the finish reason settles the reply");
+    let chunks: Vec<_> = tokio::time::timeout(
+        Duration::from_secs(12),
+        provider.stream(request()).collect(),
+    )
+    .await
+    .expect("the finish reason settles the reply");
     assert!(
         matches!(chunks.last(), Some(StreamChunk::Done { .. })),
         "{chunks:?}"
     );
+}
+
+/// The usage a Gemini stream reports in an event after its finish reason
+/// is counted, and nothing else that event carries is added to the reply,
+/// wrapped or not.
+#[tokio::test]
+async fn a_gemini_usage_event_after_the_finish_is_counted() {
+    let frames = events(
+        &[
+            json!({"candidates":[{"content":{"parts":[{"text":"hello"}]},"finishReason":"STOP"}]}),
+            json!({"candidates":[{"content":{"parts":[{"text":" more"}]},"finishReason":"SAFETY"}],"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":3}}),
+        ],
+        false,
+    );
+    for wrapped in [false, true] {
+        let body = frames.clone();
+        let (base_url, _paths) = endpoint(move |_| streamed(body.clone()));
+        let mut config = ProviderConfig::new("test-key", "test-model", &base_url);
+        if wrapped {
+            config =
+                config.with_call_wrapper(Some(Arc::new(Probe::default()) as Arc<dyn CallWrapper>));
+        }
+        let chunks: Vec<_> = GoogleProvider::from_config(config)
+            .stream(request())
+            .collect()
+            .await;
+        let usage = chunks.iter().rev().find_map(|chunk| match chunk {
+            StreamChunk::Usage(usage) => Some(usage.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            usage.map(|usage| (usage.input_tokens, usage.output_tokens)),
+            Some((7, 3)),
+            "wrapped {wrapped}: {chunks:?}"
+        );
+        let text: String = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                StreamChunk::Delta { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "hello", "wrapped {wrapped}");
+        assert!(
+            matches!(
+                chunks.last(),
+                Some(StreamChunk::Done {
+                    finish_reason: Some(swage_core::FinishReason::Stop)
+                })
+            ),
+            "wrapped {wrapped}: {chunks:?}"
+        );
+    }
 }
 
 /// Lets each request go once released, after telling that it was asked.
