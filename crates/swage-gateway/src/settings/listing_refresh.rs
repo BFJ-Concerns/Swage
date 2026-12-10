@@ -1199,6 +1199,80 @@ mod tests {
         server.abort();
     }
 
+    /// A listing read leaves an owner's file as written where it names a
+    /// model the listing alone supplies, with no row for it: as a diagnosis
+    /// model, or as the default.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listing_read_leaves_names_of_listed_models_unwritten() {
+        for named in [
+            "[context]\ndiagnosis_reader_model = \"local/gamma\"\n\
+             diagnosis_synthesis_model = \"local/gamma\"\n",
+            "[models]\ndefault = \"local/gamma\"\n",
+        ] {
+            let listing = Arc::new(Mutex::new(Some(json!({"data": [{"id": "gamma"}]}))));
+            let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+            let home = SwageHomeGuard::new();
+            std::fs::write(
+                home.path().join("config.toml"),
+                format!(
+                    "[providers.entries.local]\nprotocol = \"openai\"\nbase_url = \"{base_url}\"\n"
+                ),
+            )
+            .unwrap();
+            let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+            let state = AppState::new_with_config_root(
+                Arc::clone(&storage) as Arc<dyn Storage>,
+                storage as Arc<dyn TopicStore>,
+                Arc::new(crate::test_support::MockProvider::new(vec![])),
+                swage_config::load_resolved_config_from(
+                    home.path(),
+                    &ScopeLocation::General,
+                    "default",
+                )
+                .unwrap(),
+                crate::tool::ToolDispatcher::allow_all(vec![]),
+                None,
+                home.path().to_path_buf(),
+            );
+            // The listing is saved first; then the owner names its model by
+            // hand and the gateway starts from that file.
+            read_listing_again(&state).await;
+            let owners = format!(
+                "# Named by hand.\n[providers.entries.local]\nprotocol = \"openai\"\n\
+                 base_url = \"{base_url}\"\n\n{named}"
+            );
+            std::fs::write(home.path().join("config.toml"), &owners).unwrap();
+            let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+            let state = AppState::new_with_config_root(
+                Arc::clone(&storage) as Arc<dyn Storage>,
+                storage as Arc<dyn TopicStore>,
+                Arc::new(crate::test_support::MockProvider::new(vec![])),
+                swage_config::load_resolved_config_from(
+                    home.path(),
+                    &ScopeLocation::General,
+                    "default",
+                )
+                .unwrap(),
+                crate::tool::ToolDispatcher::allow_all(vec![]),
+                None,
+                home.path().to_path_buf(),
+            );
+
+            *listing.lock().unwrap() = Some(json!({"data": [{"id": "gamma"}, {"id": "delta"}]}));
+            read_listing_again(&state).await;
+            assert!(
+                state
+                    .active_config()
+                    .models
+                    .entries
+                    .contains_key("local/delta"),
+                "the listing was followed"
+            );
+            assert_eq!(read_config_file(&home), owners);
+            server.abort();
+        }
+    }
+
     /// A default Swage chose from a listing is chosen again from what the
     /// listing still offers once it drops that model, without writing
     /// `config.toml`; the default the owner chose stays though its listing

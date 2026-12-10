@@ -549,6 +549,11 @@ fn toml_value(partial: &swage_config::PartialConfig) -> Result<toml::Value, ApiE
         .map_err(|error| ApiError::validation(format!("failed to serialise settings: {error}")))
 }
 
+/// `next`, where it names something other than `previous`.
+fn newly_named<'a>(next: Option<&'a String>, previous: Option<&String>) -> Option<&'a String> {
+    next.filter(|name| Some(*name) != previous)
+}
+
 /// A default effort this save sets or changes on a model that is served no
 /// effort control as the catalogue now stands. Loading the configuration
 /// judges only what a row's own effort setting contradicts, since a listing
@@ -797,16 +802,35 @@ pub(crate) async fn change_catalogue(
     );
 
     // A row the listing alone offers, saved as it was served, is the
-    // listing's and not written; the owner's rows, and any row the
-    // document names, the owner's default included, are. A default Swage
-    // chose is not the owner's: it is kept with the listings.
+    // listing's and not written; the owner's rows are, and so is a row this
+    // save names as the owner's default or a diagnosis model. A name the
+    // document already held writes nothing new, so a save that leaves it
+    // alone, such as a listing read, leaves `config.toml` as it was. A
+    // default Swage chose is not the owner's: it is kept with the listings.
     let mut next_runtime = previous_config.runtime.clone();
     runtime.clone().apply(&mut next_runtime);
     let owners_default = listings.settled_default.as_ref() != Some(&default_model);
     let named_by_document = [
-        owners_default.then_some(&default_model),
-        next_runtime.context.diagnosis_reader_model.as_ref(),
-        next_runtime.context.diagnosis_synthesis_model.as_ref(),
+        newly_named(
+            owners_default.then_some(&default_model),
+            Some(&previous_config.models.default),
+        ),
+        newly_named(
+            next_runtime.context.diagnosis_reader_model.as_ref(),
+            previous_config
+                .runtime
+                .context
+                .diagnosis_reader_model
+                .as_ref(),
+        ),
+        newly_named(
+            next_runtime.context.diagnosis_synthesis_model.as_ref(),
+            previous_config
+                .runtime
+                .context
+                .diagnosis_synthesis_model
+                .as_ref(),
+        ),
     ];
     let models: HashMap<String, swage_config::ModelEndpointConfig> = requested_models
         .iter()
