@@ -358,7 +358,7 @@ pub(crate) async fn poll_submission(
             let settled = turn.state.is_terminal();
             let mut response = turn_poll_response(turn);
             if settled {
-                response.serving_models = read_serving_models(&state, turn_id).await;
+                response.serving_models = read_serving_models(state, turn_id).await;
             }
             response
         }
