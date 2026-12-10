@@ -175,6 +175,16 @@ async fn recover_orphaned_turns_with_lifetime(
     for topic in topic_store.list_scopes().await? {
         for session in storage.list_by_topic(topic.id).await? {
             for thread in storage.list_by_session(session.id).await? {
+                // Recovery runs before new work can begin, so a thread still
+                // processing has no turn running behind it, whether or not
+                // its last turn was marked ended before the process went: an
+                // orphaned worker can only be replayed after its Processing →
+                // Idle transition. Reset it before terminalising any turn so
+                // a failed reset leaves the turns recoverable on the next
+                // startup.
+                if thread.state == ThreadState::Processing {
+                    storage.update_state(thread.id, ThreadState::Idle).await?;
+                }
                 for turn in storage.list_turns_by_thread(thread.id).await? {
                     if !seen_turn_ids.insert(turn.id) {
                         continue;
@@ -211,19 +221,6 @@ async fn recover_orphaned_turns_with_lifetime(
                         thread_id = %turn.thread_id,
                         "Recovered orphaned turn from a previous shutdown"
                     );
-
-                    // Recovery runs before new work can begin. Read the persisted
-                    // thread state at the recovery point: an orphaned worker can
-                    // only be replayed after its Processing → Idle transition. Do
-                    // this before terminalising the turn so a failed reset leaves
-                    // the turn recoverable on the next startup.
-                    if storage
-                        .get(thread.id)
-                        .await?
-                        .is_some_and(|persisted| persisted.state == ThreadState::Processing)
-                    {
-                        storage.update_state(thread.id, ThreadState::Idle).await?;
-                    }
 
                     // Enqueueing the continuation consumes the delegation
                     // recovery mark. Until then the turn remains recoverable.
@@ -2521,6 +2518,69 @@ mod tests {
             TurnState::Processing,
             "a failed worker release must leave the turn recoverable on the next startup"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn startup_frees_a_thread_whose_turn_was_marked_interrupted_before_the_process_went() {
+        use swage_storage::SqliteStorage;
+
+        let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+        let topic = storage.general_scope().await.expect("topic");
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .expect("session");
+        let thread = ThreadStore::create(
+            storage.as_ref(),
+            NewThread {
+                session_id: session.id,
+                agent_id: "gateway".into(),
+            },
+        )
+        .await
+        .expect("thread");
+        storage
+            .update_state(thread.id, ThreadState::Processing)
+            .await
+            .expect("thread processing");
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: "gateway".into(),
+                state: TurnState::Processing,
+                user_input: Some("hello".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .expect("turn");
+        // The stop's first write landed; the turn's task never set the
+        // thread idle.
+        storage
+            .interrupt_turn_for_shutdown(turn.id)
+            .await
+            .expect("interrupt for shutdown");
+
+        let recovered = recover_orphaned_turns(
+            storage.as_ref(),
+            storage.as_ref(),
+            &MessageRouter::new(storage.clone(), None),
+        )
+        .await
+        .expect("recovery");
+
+        assert_eq!(recovered, 0, "the ended turn is not recovered again");
+        assert_eq!(
+            ThreadStore::get(storage.as_ref(), thread.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            ThreadState::Idle
+        );
+        storage
+            .update_state(thread.id, ThreadState::Processing)
+            .await
+            .expect("the next turn begins on the thread");
     }
 
     // -----------------------------------------------------------------------
