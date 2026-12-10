@@ -962,7 +962,7 @@ fn keyed_config(base_url: &str, wrapped: bool) -> ProviderConfig {
     let config = ProviderConfig::new(
         "test-key",
         "test-model",
-        &format!("{base_url}/proxy/{ADDRESS_KEY}/v1"),
+        format!("{base_url}/proxy/{ADDRESS_KEY}/v1"),
     );
     if wrapped {
         config.with_call_wrapper(Some(Arc::new(Probe::default()) as Arc<dyn CallWrapper>))
@@ -1038,7 +1038,7 @@ async fn a_reply_echoing_its_address_hands_on_no_key() {
         (
             "chat completions",
             adapters()[0].1,
-            events(&[error.clone()], false),
+            events(std::slice::from_ref(&error), false),
         ),
         (
             "responses",
@@ -1062,7 +1062,10 @@ async fn a_reply_echoing_its_address_hands_on_no_key() {
         let unstreamed = error.to_string();
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let (base_url, paths) = endpoint(move |_| {
-            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) % 2 == 0 {
+            if calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .is_multiple_of(2)
+            {
                 response("200 OK", "application/json", &unstreamed)
             } else {
                 streamed(stream.clone())
