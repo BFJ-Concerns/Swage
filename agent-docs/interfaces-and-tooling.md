@@ -175,7 +175,7 @@ event is written by storage triggers (`trg_tool_calls_*_audit` in
 and duration, attributed to the turn's session. A `completion` event is
 written by `RecordingProvider` (`crates/swage-gateway/src/completion_record.rs`),
 which `startup::create_provider` wraps around each model's adapter beneath
-retry and failover, so each attempt is recorded under the model that served it:
+its retry, so each attempt is recorded under the model that served it:
 one event per `complete`, `complete_with_tools` or `stream` call, carrying the
 model, `max_tokens`, `finish_reason`, an `outcome` (`cut off at its length
 limit`, `interrupted` for a stream dropped before it ended, `failed`, …),
@@ -388,8 +388,8 @@ protocol is the ceiling: over a protocol that cannot carry images
   carry images.
 - `ProviderConfig::reads_images` (`with_images_read`, set from
   `EntryServing` in `startup.rs`) — `messages_for_model` strips tool-result
-  image data before the adapter builds its body, so a failover target that
-  reads none is sent text even when the turn's model reads images.
+  image data before the adapter builds its body, so a model that reads none
+  is sent text in their place.
 - `turn_recent_result_images` (`turn/configuration.rs`) — zero for a model
   that reads none (see *Images in tool results*).
 
@@ -682,7 +682,7 @@ model's own value, else `Protocol::accepts_supplied_reasoning` /
   its body, so the request snapshot the inspector shows matches what was
   sent.
 - `RecordingProvider` (`completion_record.rs`), which wraps each model's
-  adapter beneath retry and failover, is given the catalogue name and `why`
+  adapter beneath its retry, is given the catalogue name and `why`
   of a model that refuses supplied reasoning
   (`refusing_supplied_reasoning`, set in `startup.rs`). Every request to it
   whose messages carry `supplied_reasoning` writes a
@@ -728,10 +728,21 @@ A provider entry in `config.toml` has two credential fields
 | `api_key_secret_ref` | Resolved through `SecretManager` using `secret://{backend}/{id}` | Secret-access audit; active values redact captured provider requests and provider-attempt errors |
 | `api_key_env` | Direct `std::env::var` read when the provider runtime is built; legacy path with a warning | No secret-access audit or value-based redaction; pattern-based safety filtering still applies |
 
-`resolve_provider_config` in `swage-gateway/src/startup.rs` checks
+`provider_api_key` in `swage-gateway/src/startup.rs` checks
 `api_key_secret_ref` first; if absent, it falls back to `api_key_env`. The
 resolved secret must have `material_kind` `"provider_key"`. OAuth-token
-records are not provider-key secrets.
+records are not provider-key secrets. The gateway's start, a settings save
+and a listing read (from Settings or the hourly refresh; the read made as
+the gateway starts belongs to the start) each read a provider's key once,
+through a `ProviderKeys` (`swage-gateway/src/provider_keys.rs`) the
+operation holds: every model's adapter, the voice provider and the listing
+request share that read, so a listing of hundreds of models makes one secret
+access per operation. A save that writes a provider credential reads afresh
+after the write. A listing read whose catalogue change waited behind another
+change reuses its keys for the rebuild only if no governed secret they read
+has been rotated, revoked or restored since (`ProviderKeys::still_current`,
+which reads the secret's record and not its value). Each operation's keys
+are dropped with it.
 
 For credentials sent over `http://` to a non-loopback address,
 `plaintext_credentials` applies to provider requests and model discovery.
@@ -2184,11 +2195,12 @@ field. A completion's reply reports the provider-facing model ID, and its
 `swage.model()` needs no grant: `PluginHost::model` answers a
 `SessionModel { model, accepts_supplied_reasoning, drops_earlier_reasoning, reads_images, supports_tools }`
 for the model the conversation selects. The conversation's requests name
-that model, and a request naming a configured model is tried only on the
-first provider configured for it (`route_to_requested_model`,
-`crates/swage-provider/src/failover.rs`), so failover never puts another
-model's answer under it; each `completion` event names the model that
-served. Like every
+that model. The gateway's provider routes each request to the first
+provider configured for the model it names, or to the selected model's
+when it names none, and no other provider answers it
+(`ModelRouterProvider`, `crates/swage-provider/src/model_router.rs`), so
+another model's answer never stands under it; each `completion` event names
+the model that served. Like every
 host call, it is refused once the invocation has read a secret. It answers
 in a slot, step or hook using the turn's captured configuration,
 including a context-program body (`CompositionHost` forwards to its slot
