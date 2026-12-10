@@ -412,7 +412,7 @@ async fn resolve_turn_end(
                 id: session.topic_id,
             })?;
     let scope = topic.location();
-    let config = effective_session_config(
+    let mut config = effective_session_config(
         load_agent_config(state, &scope, &session.agent_id, topic.id, None).await?,
         session.selected_model_id.as_deref(),
     );
@@ -444,7 +444,10 @@ async fn resolve_turn_end(
         ..crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path)
     };
     let provider: Arc<dyn swage_provider::LlmProvider> =
-        if !config.models.default.is_empty() && config.models.default_model().is_none() {
+        if let Some(refusal) = unmatched_model_refusal(&session) {
+            config.models.default.clear();
+            Arc::new(swage_provider::UnsupportedLlmProvider::new(refusal))
+        } else if !config.models.default.is_empty() && config.models.default_model().is_none() {
             Arc::new(swage_provider::UnsupportedLlmProvider::for_model(
                 format!(
                     "The conversation's model '{}' is {}.",
@@ -656,7 +659,8 @@ async fn coordinate_turn(
     // and replace the cached write bit before assembly or sandbox creation.
     reauthorise_worker_placement_for_turn(state, &mut session).await?;
 
-    let pin_default_model = requested_model.is_none()
+    let pin_default_model = session.unmatched_model_choice.is_none()
+        && requested_model.is_none()
         && session
             .selected_model_id
             .as_deref()

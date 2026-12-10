@@ -1142,6 +1142,11 @@ async fn resolve_agent_call_config(
                 .await
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| format!("session {} no longer exists", session_ref.session_id))?;
+            if let Some(refusal) = crate::turn::unmatched_model_refusal(&session) {
+                return Err(AgentCallRouteError::Refused(format!(
+                    "AgentCallError: {refusal}"
+                )));
+            }
             (
                 session.agent_id,
                 session.selected_model_id,

@@ -139,13 +139,14 @@
   const configuredModel = $derived(
     catalogue ? catalogue.default_model ?? null : composerAgent?.model_id ?? defaultModelId,
   );
-  const composerModel = $derived(activeConversation?.selected_model_id || configuredModel);
+  const unmatchedModel = $derived(activeConversation?.unmatched_model_choice ?? null);
+  const composerModel = $derived(unmatchedModel !== null ? null : activeConversation?.selected_model_id || configuredModel);
   const catalogueReady = $derived(Boolean(catalogue) || modelCatalogueReady);
   const configurationError = $derived(
     catalogue ? catalogue.configuration_error ?? null : topicConfigurationError,
   );
   const unavailableModel = $derived(
-    catalogueReady && composerModel && !offeredModels.includes(composerModel) ? composerModel : null,
+    unmatchedModel ?? (catalogueReady && composerModel && !offeredModels.includes(composerModel) ? composerModel : null),
   );
   const composerSwitchedOff = $derived(catalogue?.switched_off ?? switchedOffModels);
 
@@ -232,7 +233,7 @@
     {#if activeBranchAbandoned}
       <p class="thread-notice" role="status">This branch is abandoned — it takes no further messages. Switch to the main thread or another branch to continue.</p>
     {:else}
-      <MessageInput bind:this={composer} store={streamingStore} modelOptions={offeredModels} modelNames={composerModelNames} modelCatalogueReady={catalogueReady} topicConfigurationError={configurationError} selectedModelId={composerModel} {unavailableModel} switchedOffModels={composerSwitchedOff} sessionId={activeConversation?.id ?? null} {agentDefinitions} canSelectAgent={!activeConversation} bind:selectedAgentId {onNavigate} />
+      <MessageInput bind:this={composer} store={streamingStore} modelOptions={offeredModels} modelNames={composerModelNames} modelCatalogueReady={catalogueReady} topicConfigurationError={configurationError} selectedModelId={composerModel} {unavailableModel} {unmatchedModel} switchedOffModels={composerSwitchedOff} sessionId={activeConversation?.id ?? null} {agentDefinitions} canSelectAgent={!activeConversation} bind:selectedAgentId {onNavigate} />
     {/if}
   </div>
 </section>

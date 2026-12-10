@@ -543,6 +543,7 @@ impl ConversationService {
             )
             .await?,
             selected_model_id: session.selected_model_id,
+            unmatched_model_choice: session.unmatched_model_choice,
             permission_preset,
             created_at: session.created_at,
             last_activity: session.updated_at,
@@ -957,6 +958,7 @@ fn conversation_summary(activity: SessionActivity) -> ConversationSummary {
         id: session.id,
         agent_id: session.agent_id,
         selected_model_id: session.selected_model_id,
+        unmatched_model_choice: session.unmatched_model_choice,
         created_at: session.created_at,
         last_activity: activity.last_activity,
         message_preview: activity.latest_message,

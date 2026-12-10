@@ -22,6 +22,7 @@
     modelNames?: Record<string, string>;
     /** The conversation's own model where the catalogue no longer offers it. */
     unavailableModel?: string | null;
+    unmatchedModel?: string | null;
     switchedOffModels?: string[];
     modelCatalogueReady?: boolean;
     topicConfigurationError?: string | null;
@@ -38,6 +39,7 @@
     modelOptions = [],
     modelNames = {},
     unavailableModel = null,
+    unmatchedModel = null,
     switchedOffModels = [],
     modelCatalogueReady = false,
     topicConfigurationError = null,
@@ -530,7 +532,11 @@
       <p class="model-guidance configuration-error" role="alert">{topicConfigurationError}</p>
     {:else if modelChoiceNeeded}
       <p class="model-guidance configuration-error" role="alert">
-        Model {missingModel} is {modelSwitchedOff ? "switched off in Settings" : "no longer offered"}.
+        {#if missingModel === unmatchedModel}
+          The previous model choice, {missingModel}, could not be matched during upgrade.
+        {:else}
+          Model {missingModel} is {modelSwitchedOff ? "switched off in Settings" : "no longer offered"}.
+        {/if}
         {hasNoConfiguredModels ? "Offer a model in Settings to send your message." : "Choose another model to send your message."}
       </p>
     {:else if hasNoConfiguredModels}

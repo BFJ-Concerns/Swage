@@ -258,6 +258,10 @@ All notable changes to Swage are documented in this file.
   metadata, and the store and its files keep their bytes. The refusal names
   the release that made the store where its schema is a past release's, and
   says what to do.
+- On upgrade from 0.0.2, a conversation's saved model alias is kept as
+  the catalogue key it names in its own scope. If the alias cannot be
+  matched to one model, the conversation asks for an explicit choice
+  before sending another turn.
 - A conversation whose model has left the catalogue, because its
   provider's listing dropped it or it was switched off, is no longer sent
   on to the default model. The composer says the model is no longer

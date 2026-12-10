@@ -1355,6 +1355,11 @@ impl DelegationHandler for GatewayDelegationHandler {
         let fixed_selection = existing_named_child
             .as_ref()
             .map(|child| {
+                if let Some(choice) = &child.session.unmatched_model_choice {
+                    return Err(AgentError::InvalidConfig(format!(
+                        "The named child's previous model choice '{choice}' could not be matched during upgrade. Start a new child under a different name with an offered model."
+                    )));
+                }
                 child.session.delegated_selection.clone().ok_or_else(|| {
                     AgentError::InvalidConfig("named child has no creation selection".into())
                 })

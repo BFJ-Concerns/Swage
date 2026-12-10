@@ -628,6 +628,44 @@ async fn a_withdrawn_configured_default_cannot_send_a_first_turn_to_an_alias() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_unmatched_carried_choice_requires_explicit_reselection() {
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage
+        .create_conversation_session(swage_storage::fixtures::new_session(topic.id), None)
+        .await
+        .unwrap();
+    let id = session.id;
+    storage
+        .with_conn(move |conn| {
+            conn.execute(
+                "UPDATE sessions SET unmatched_model_choice = 'legacy' WHERE id = ?1",
+                [id.to_string()],
+            )
+        })
+        .await
+        .unwrap();
+    let mut config = catalogue_with_switched_off_model();
+    config.models.entries.get_mut("default").unwrap().aliases = vec!["legacy".into()];
+
+    let service = crate::service::ConversationService::new(storage.clone(), storage.clone());
+    let detail = service.get_conversation(id).await.unwrap();
+    assert_eq!(detail.unmatched_model_choice.as_deref(), Some("legacy"));
+    let (outcome, asked) = send_under(Arc::clone(&storage), id, config.clone()).await;
+    assert!(matches!(outcome, Err(GatewayError::ValidationError(reason))
+        if reason.contains("'legacy'") && reason.contains("could not be matched during upgrade")));
+    assert!(!asked);
+
+    storage
+        .set_session_selected_model(id, Some("default".into()))
+        .await
+        .unwrap();
+    let (outcome, asked) = send_under(storage, id, config).await;
+    outcome.unwrap();
+    assert!(asked);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_definition_read_failure_refuses_the_turn() {
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
     let general = storage.general_scope().await.unwrap();

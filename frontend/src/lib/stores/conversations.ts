@@ -569,8 +569,14 @@ export function createConversationStore(
     const active = get(activeConversationStore);
     if (summary && active && active.id === summary.id &&
         active.selected_model_id === opened?.selected_model_id &&
-        (active.selected_model_id ?? null) !== (summary.selected_model_id ?? null)) {
-      activeConversationStore.set({ ...active, selected_model_id: summary.selected_model_id ?? null });
+        active.unmatched_model_choice === opened?.unmatched_model_choice &&
+        ((active.selected_model_id ?? null) !== (summary.selected_model_id ?? null) ||
+         (active.unmatched_model_choice ?? null) !== (summary.unmatched_model_choice ?? null))) {
+      activeConversationStore.set({
+        ...active,
+        selected_model_id: summary.selected_model_id ?? null,
+        unmatched_model_choice: summary.unmatched_model_choice ?? null,
+      });
     }
   }
 

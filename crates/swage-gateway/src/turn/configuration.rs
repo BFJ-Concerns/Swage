@@ -944,10 +944,19 @@ pub(crate) fn ensure_model_offered(
     )))
 }
 
+pub(crate) fn unmatched_model_refusal(session: &swage_storage::Session) -> Option<String> {
+    session.unmatched_model_choice.as_ref().map(|choice| format!(
+        "The conversation's previous model choice '{choice}' could not be matched during upgrade. Choose an offered model and try again."
+    ))
+}
+
 pub(crate) fn conversation_model_config(
     config: swage_config::ResolvedConfig,
     session: &swage_storage::Session,
 ) -> Result<swage_config::ResolvedConfig, GatewayError> {
+    if let Some(refusal) = unmatched_model_refusal(session) {
+        return Err(GatewayError::ValidationError(refusal));
+    }
     let selected = session
         .selected_model_id
         .as_deref()

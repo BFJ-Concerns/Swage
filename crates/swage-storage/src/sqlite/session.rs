@@ -21,7 +21,8 @@ const SESSION_COLUMNS: &str = "sessions.id, sessions.topic_id, sessions.agent_id
     sessions.metadata_json, sessions.selected_model_id, \
     sessions.active_workspace_attachment_id, sessions.created_at, sessions.updated_at, \
     sessions.origin_kind, sessions.origin_source_id, sessions.archived_at, \
-    sessions.permission_preset, sessions.dispatch_bounds_json, sessions.delegated_selection_json";
+    sessions.permission_preset, sessions.dispatch_bounds_json, sessions.delegated_selection_json, \
+    sessions.unmatched_model_choice";
 
 pub(super) fn preset_column(preset: PermissionPreset) -> String {
     match serde_json::to_value(preset) {
@@ -72,6 +73,7 @@ pub(crate) fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sessio
             .map(|json| parse_json_column(&json, 3))
             .transpose()?,
         selected_model_id,
+        unmatched_model_choice: row.get(14)?,
         active_workspace_attachment_id: active_workspace_attachment_id
             .as_deref()
             .map(parse_uuid)
@@ -96,9 +98,9 @@ pub(crate) fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sessio
 /// A session row joined with its message and turn activity.
 fn row_to_session_activity(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionActivity> {
     let session = row_to_session(row)?;
-    let last_activity: String = row.get(14)?;
-    let latest_message: Option<String> = row.get(15)?;
-    let has_interrupted_turn: bool = row.get(16)?;
+    let last_activity: String = row.get(15)?;
+    let latest_message: Option<String> = row.get(16)?;
+    let has_interrupted_turn: bool = row.get(17)?;
     let read_turn = |id_column: usize, state_column: usize| {
         row.get::<_, Option<String>>(id_column)?
             .map(|id| {
@@ -116,18 +118,18 @@ fn row_to_session_activity(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionA
             })
             .transpose()
     };
-    let has_processing_turn = row.get(19)?;
+    let has_processing_turn = row.get(20)?;
     Ok(SessionActivity {
-        latest_turn: read_turn(17, 18)?,
+        latest_turn: read_turn(18, 19)?,
         active_turn: if has_processing_turn {
-            read_turn(20, 21)?
+            read_turn(21, 22)?
         } else {
             None
         },
         has_processing_turn,
         last_activity: parse_dt(&last_activity)?,
         latest_message,
-        opening_message: row.get(22)?,
+        opening_message: row.get(23)?,
         has_interrupted_turn,
         session,
     })
@@ -643,7 +645,9 @@ impl SessionStore for SqliteStorage {
                 let now_str = Utc::now().to_rfc3339();
                 conn.execute(
                     "UPDATE sessions
-                     SET selected_model_id = ?2, updated_at = ?3
+                     SET selected_model_id = ?2,
+                         unmatched_model_choice = CASE WHEN ?2 IS NULL THEN unmatched_model_choice END,
+                         updated_at = ?3
                      WHERE id = ?1",
                     params![id.to_string(), selected_model_id, now_str],
                 )
@@ -671,7 +675,8 @@ impl SessionStore for SqliteStorage {
         self.with_conn(move |conn| {
             conn.execute(
                 "UPDATE sessions SET selected_model_id = ?2, updated_at = ?3
-                 WHERE id = ?1 AND (selected_model_id IS NULL OR trim(selected_model_id) = '')",
+                 WHERE id = ?1 AND unmatched_model_choice IS NULL
+                   AND (selected_model_id IS NULL OR trim(selected_model_id) = '')",
                 params![id.to_string(), model_key, Utc::now().to_rfc3339()],
             )
             .map(|affected| affected != 0)

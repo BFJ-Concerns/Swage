@@ -920,6 +920,7 @@ impl SessionStore for MockStorage {
             updated_at: chrono::Utc::now(),
             metadata: session.metadata,
             selected_model_id: None,
+            unmatched_model_choice: None,
             active_workspace_attachment_id: session.active_workspace_attachment_id,
             permission_preset: None,
         };
@@ -1200,6 +1201,9 @@ impl SessionStore for MockStorage {
                 entity: "session".to_string(),
                 id: id.to_string(),
             })?;
+        if selected_model_id.is_some() {
+            session.unmatched_model_choice = None;
+        }
         session.selected_model_id = selected_model_id;
         session.updated_at = chrono::Utc::now();
         Ok(session.clone())
@@ -1214,10 +1218,11 @@ impl SessionStore for MockStorage {
         let Some(session) = db.sessions.get_mut(&id) else {
             return Ok(false);
         };
-        if session
-            .selected_model_id
-            .as_deref()
-            .is_some_and(|key| !key.trim().is_empty())
+        if session.unmatched_model_choice.is_some()
+            || session
+                .selected_model_id
+                .as_deref()
+                .is_some_and(|key| !key.trim().is_empty())
         {
             return Ok(false);
         }
