@@ -83,8 +83,15 @@ impl Tool for ModelListTool {
          call asking for a level not in that list is served at the nearest listed level below \
          it, or at the lowest when none is below it, and `off` never counts as either: it is \
          listed where the model can switch reasoning off, and only a call that asks for `off` \
-         is served it. A model whose list is empty takes no effort setting. A workflow call \
-         that gives `minEffort` is refused rather than served below that level. `default` is \
+         is served it. A model whose list is empty takes no effort setting. A model that \
+         takes no level, because its reasoning is only on or off, carries \
+         `effort_switches_reasoning: true`, which every other entry leaves out, and its list \
+         holds `off` alone. A call that asks it for `off` runs with reasoning off; a call \
+         that asks for any other level runs with reasoning on, at a depth the model chooses \
+         and the same whichever level was asked. A workflow call that gives `minEffort` is \
+         refused rather than served below that level; reasoning that is only switched on is \
+         served at no level, so a call to such a model that gives `minEffort` and asks for \
+         any level but `off` is refused. `default` is \
          the id a workflow call runs on when neither the call nor its script's `defaults` \
          gives a `model`, an `agent` or a `task`. The listing is read from configuration: it \
          uses no provider credential, calls no provider and changes nothing, so a listed \
