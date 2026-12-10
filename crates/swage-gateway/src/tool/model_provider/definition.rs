@@ -54,9 +54,16 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      that no request to it would carry an effort setting; the error names the model and says to \
      remove the setting. Whether a model is served an effort control is settled by its own \
      effort setting, or, where it has none, by its provider's listing, or, where the listing \
-     says nothing of effort, by what its provider's `protocol` gives the model. A default \
-     effort already saved is kept when the model's listing later stops serving it an effort \
-     control: `list` goes on showing it, and requests to the model carry no effort setting.\n\n\
+     says nothing of effort, by what its provider's `protocol` gives the model. `list` gives \
+     `default_effort` as a turn that starts on the model is served it, not as it was saved. A \
+     saved level the model lacks is given as the level it is clamped to. A default effort \
+     already saved is kept when the model's listing later stops serving it an effort control, \
+     and no request to the model then carries it: `list` gives `default_effort` as null beside \
+     the source that still holds it, `model` or `listing`, where a model with no default at all \
+     has a null source too. A model that takes no level, because its reasoning is only on or \
+     off, carries `effort_switches_reasoning: true`, which every other model leaves out: its \
+     `default_effort` is `off` where its sessions start with reasoning off, and any other level \
+     means they start with it on, at a depth the model chooses.\n\n\
      It applies when the person asks which providers or models are configured, or asks for one \
      of these settings to be changed. A request to make a provider the default is a request for \
      one of its models to become the installation's default model; where the provider serves \
@@ -124,7 +131,7 @@ pub(super) fn parameters() -> Value {
             "default_effort": {
                 "type": ["string", "null"],
                 "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max", null],
-                "description": "For update: the reasoning effort a session on that model starts at unless the person chooses another when starting it. The levels run from off, lowest, to max, highest. `model_list` shows the levels each model is served at as asked. A level outside a model's list is still accepted here, and is served at the nearest level the model has. A model whose list is empty is served no effort control: going by its own effort setting, or, where it has none, by its provider's listing, or, where the listing says nothing of effort, by what its provider's `protocol` gives the model, no request to it would carry an effort setting. An update that sets a level on such a model, `off` included, or changes the level it has, is refused with nothing else in the call applied, and the error names the model and says to remove the setting. Call again without this argument to change that model's other settings; this tool cannot give a model an effort control. A level already saved is kept when the model's listing later stops serving it an effort control, and its requests then carry none. Null clears the model's own default and is never refused: the default its provider's listing declares then applies, if it declares one; otherwise requests to the model carry no effort setting."
+                "description": "For update: the reasoning effort a session on that model starts at unless the person chooses another when starting it. The levels run from off, lowest, to max, highest. `model_list` shows the levels each model is served at as asked. A level outside a model's list is still accepted here, and is served at the nearest level the model has. On a model that list gives with `effort_switches_reasoning: true`, which takes no level, `off` starts sessions with reasoning off and every other level starts them with it on, at a depth the model chooses. A model whose list is empty is served no effort control: going by its own effort setting, or, where it has none, by its provider's listing, or, where the listing says nothing of effort, by what its provider's `protocol` gives the model, no request to it would carry an effort setting. An update that sets a level on such a model, `off` included, or changes the level it has, is refused with nothing else in the call applied, and the error names the model and says to remove the setting. Call again without this argument to change that model's other settings; this tool cannot give a model an effort control. A level already saved is kept when the model's listing later stops serving it an effort control, and its requests then carry none. Null clears the model's own default and is never refused: the default its provider's listing declares then applies, if it declares one; otherwise requests to the model carry no effort setting."
             },
             "reasoning_replay": {
                 "type": ["string", "null"],
