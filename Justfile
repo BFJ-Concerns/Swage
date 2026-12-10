@@ -70,6 +70,10 @@ ci: verify
 sweep: fetch-v8
     cargo run -p xtask -- sweep
 
+# Record the store schema shipped by a release before bumping its version.
+record-release-schema version:
+    python3 scripts/record-release-schema.py {{quote(version)}}
+
 release: fetch-v8
     cargo run -p xtask -- release
 
