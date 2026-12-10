@@ -638,15 +638,19 @@ fn write_schema<T: schemars::JsonSchema>(name: &str) {
 }
 
 /// Every JSON projection has the same byte representation across feature sets.
-fn write_json_projection(name: &str, mut document: serde_json::Value) {
-    document.sort_all_objects();
-    let rendered = serde_json::to_string_pretty(&document).expect("projection serialises") + "\n";
+fn write_json_projection(name: &str, document: serde_json::Value) {
+    let rendered = render_json_projection(document);
 
     let schema_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("schema")
         .join(name);
     std::fs::create_dir_all(schema_path.parent().expect("schema dir")).expect("create schema dir");
     std::fs::write(schema_path, rendered).expect("write schema document");
+}
+
+fn render_json_projection(mut document: serde_json::Value) -> String {
+    document.sort_all_objects();
+    serde_json::to_string_pretty(&document).expect("projection serialises") + "\n"
 }
 
 /// The one projection rule for `Option<T>` fields: the JSON Schema leaves

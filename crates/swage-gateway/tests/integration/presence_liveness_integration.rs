@@ -121,6 +121,11 @@ async fn presence_snapshot_tracks_client_disconnect_and_reconnect() {
     let mut ws = connect_ws(addr, conversation_id).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
 
+    let response = reqwest::get(format!("http://{addr}/api/presence"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
     let connected = client.presence().await.unwrap();
     let record = connected
         .clients
