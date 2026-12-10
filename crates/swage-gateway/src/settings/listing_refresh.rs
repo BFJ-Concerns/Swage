@@ -1961,6 +1961,55 @@ mod tests {
         inner_server.abort();
     }
 
+    /// A default written into `config.toml` by hand with a row of its own,
+    /// and not yet loaded, while Swage's default runs, blocks neither a
+    /// listing read nor a save about something else: the read leaves the
+    /// file as written, and the next start takes the hand-written default.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hand_written_default_not_yet_loaded_blocks_no_read_or_save() {
+        let listing = Arc::new(Mutex::new(Some(
+            json!({"data": [{"id": "alpha"}, {"id": "beta"}]}),
+        )));
+        let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+        let home = SwageHomeGuard::new();
+        write_owners_file(&home, &base_url, "");
+        let state = started_from_file(&home);
+        read_listing_again(&state).await;
+        assert!(state.active_config().models.default_is_automatic());
+
+        let edited = write_owners_file(
+            &home,
+            &base_url,
+            "[models]\ndefault = \"my-choice\"\n\n\
+             [models.entries.my-choice]\nprovider_id = \"local\"\nmodel_id = \"beta\"\n",
+        );
+        *listing.lock().unwrap() =
+            Some(json!({"data": [{"id": "alpha"}, {"id": "beta"}, {"id": "new-model"}]}));
+        read_listing_again(&state).await;
+        assert!(
+            state
+                .active_config()
+                .models
+                .entries
+                .contains_key("local/new-model"),
+            "the listing was followed"
+        );
+        assert_eq!(read_config_file(&home), edited, "the read leaves the file");
+        assert_eq!(
+            started_from_file(&home).active_config().models.default,
+            "my-choice"
+        );
+
+        save_edit(&state, |document| {
+            document.providers.get_mut("local").unwrap().display_name = Some("Mine".into());
+        })
+        .await
+        .expect("a save about something else is taken");
+        swage_config::load_resolved_config_from(home.path(), &ScopeLocation::General, "default")
+            .expect("the file the save wrote loads");
+        server.abort();
+    }
+
     /// A diagnosis setting naming a model the listing has since dropped
     /// refuses no save that leaves the setting be.
     #[tokio::test(flavor = "multi_thread")]

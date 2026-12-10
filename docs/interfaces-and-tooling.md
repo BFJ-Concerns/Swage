@@ -711,9 +711,13 @@ the listing drops the model, when the model is switched off, and when the
 gateway starts with no choice saved, so a root starts with a default
 whichever of the two files is missing or out of date. The gateway's log
 says at start which default it settled, and whether `config.toml` set it.
-A save made while Swage's default is in force leaves the `default` line of
-`config.toml` as it is on disk, a default you wrote there by hand and not
-yet restarted into included, and does not take Swage's choice for yours.
+A save made while Swage's default is in force does not take Swage's choice
+for yours. A listing read leaves `config.toml` as it is on disk, a default
+and model rows you wrote there by hand and not yet restarted into
+included. A save that writes the file writes the catalogue as the gateway
+runs it, as it does every row; it keeps a `default` line you wrote by hand
+where that catalogue still serves the model it names, and otherwise clears
+it, so the file it writes always loads.
 Swage's choice never sets the default provider, which only you set.
 
 A save is judged on what it changes. A diagnosis model under `[context]`

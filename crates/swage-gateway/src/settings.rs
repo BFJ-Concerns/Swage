@@ -925,13 +925,31 @@ pub(crate) async fn change_catalogue_with_keys(
     let previous_owners_default =
         (!previous_config.models.default_is_automatic()).then_some(&previous_config.models.default);
     // What `config.toml` names as the default. While Swage's default stands
-    // the file's line is left as it is, so a default written there by hand
-    // and not yet loaded is neither lost nor taken up by a save; where the
-    // save switches the owner's default off it is cleared.
+    // the file's line is left as it is where the catalogue this save writes
+    // still serves it, so a default written there by hand and not yet
+    // loaded is neither taken up by a save nor lost to one; where the save
+    // switches the owner's default off it is cleared. A line naming a row
+    // this save does not write (the save writes the catalogue as it runs,
+    // as it does every hand-edited row), a switched-off model, or a key two
+    // providers could have written is cleared with it, so the file the save
+    // writes always loads.
     let file_default = on_disk
         .models
         .as_ref()
         .and_then(|models| models.default.clone())
+        .filter(|name| {
+            let catalogue = swage_config::ProviderCatalogConfig {
+                default: default_provider.clone(),
+                entries: providers.clone(),
+            };
+            requested_models.get(name).is_some_and(|row| {
+                row.offered
+                    && (!row.from_listing
+                        || swage_config::model_listing::listing_key_readings(name, &catalogue)
+                            .len()
+                            == 1)
+            })
+        })
         .unwrap_or_default();
     let written_default = |owners: bool, default: &str, owner_had_one: bool| {
         if owners {

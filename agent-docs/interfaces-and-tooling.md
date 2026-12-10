@@ -461,7 +461,8 @@ Settings discovery and a plugin adapter's `models()` both return.
   a `default_model` other than the one in force is the owner's pick; an
   owner's default the save switches off is replaced by Swage's. While
   Swage's default stands, the file's `models.default` line is written as it
-  is on disk. `save_settings` sets `providers.default` from the default's
+  is on disk where the save's rows serve it (an offered row, and an
+  unambiguous key where the row is the listing's), else cleared. `save_settings` sets `providers.default` from the default's
   row only when the page picked the default. Diagnosis settings are judged
   by `diagnosis_models_the_save_breaks` against what the save changes (a
   newly named model must be offered; an offered one it names must not be
