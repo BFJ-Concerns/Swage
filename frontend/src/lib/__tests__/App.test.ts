@@ -21,6 +21,7 @@ import { createMaterial } from "../api/materials";
 import { ApiError } from "../api/error";
 import * as operatorApi from "../api/operator";
 import type { WebSocketClient } from "../api/websocket";
+import { emptySettings } from "./fixtures/settings";
 import { MockWebSocket, installMockWebSocket, latestWs } from "./fixtures/websocket";
 
 vi.mock("../api/gateway-socket", () => import("./fixtures/gateway-socket"));
@@ -849,7 +850,15 @@ describe("ambient channel control path", () => {
       .toContain("Reply from the gateway"));
   });
 
-  it("creates a conversation in place, leaving the user on the work surface", async () => {
+  it.each([null, "alternate-model"])("creates a conversation in place with model choice %s", async (choice) => {
+    vi.mocked(fetchSettings).mockResolvedValueOnce({
+      ...emptySettings(),
+      models: {
+        "test-model": { provider_id: "local", model_id: "test-model", aliases: [] },
+        "alternate-model": { provider_id: "local", model_id: "alternate-model", aliases: [] },
+      },
+      default_model: "test-model",
+    });
     await mountAppOnConversation();
     surfaceButton("Surfaces").click();
     await vi.waitFor(() => {
@@ -861,7 +870,7 @@ describe("ambient channel control path", () => {
       agent_id: "gateway",
       agent_display_name: "Swage default",
       topic_id: topic.id,
-      selected_model_id: null,
+      selected_model_id: choice,
       created_at: "2026-08-29T10:10:00Z",
       last_activity: "2026-08-29T10:10:00Z",
     });
@@ -869,12 +878,20 @@ describe("ambient channel control path", () => {
     (document.querySelector(
       'main.surfaces-surface button.new-session',
     ) as HTMLButtonElement).click();
+    const picker = () => document.querySelector<HTMLSelectElement>('main.surfaces-surface select[aria-label="Model"]');
+    await vi.waitFor(() => expect(picker()?.value).toBe("test-model"));
+    if (choice) {
+      flushSync(() => {
+        picker()!.value = choice;
+        picker()!.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    }
     await sendDraft();
 
     await vi.waitFor(() => {
       expect(window.location.pathname).toBe("/conversations/conv-new");
     });
-    expect(createConversation).toHaveBeenCalledWith(topic.id, "test-model", null, null);
+    expect(createConversation).toHaveBeenCalledWith(topic.id, choice, null, null);
     expect((document.querySelector(
       'main.surfaces-surface select[aria-label="Active conversation"]',
     ) as HTMLSelectElement).value).toBe("conv-new");

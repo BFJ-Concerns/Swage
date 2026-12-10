@@ -38,6 +38,7 @@ pub(super) struct TurnProjection<'a> {
     pub(super) activity_tracker: &'a ActivityTracker,
     pub(super) pricing_config: &'a PricingConfig,
     pub(super) model_name: &'a str,
+    pub(super) initial_model: Option<&'a str>,
     /// How the turn's failure is worded for the person and its record.
     pub(super) failure_wording: &'a TurnFailureWording,
     pub(super) workflow_observer: Option<&'a WorkflowTurnObserver>,
@@ -156,6 +157,7 @@ pub(super) async fn project_agent_events(
         activity_tracker,
         pricing_config,
         model_name,
+        initial_model,
         failure_wording,
         workflow_observer,
     } = projection;
@@ -177,6 +179,23 @@ pub(super) async fn project_agent_events(
             AgentEvent::TurnStarted {
                 turn_id: started_id,
             } => {
+                if let Some(model) = initial_model.filter(|_| turn_id.is_none()) {
+                    match state
+                        .storage
+                        .initialise_session_selected_model(session_id, model.to_owned())
+                        .await
+                    {
+                        Ok(true) => {
+                            crate::service::announce_session_updated(&state.broadcast, session_id)
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            record_integrity_lost.get_or_insert(format!(
+                                "could not pin the conversation's first model: {error}"
+                            ));
+                        }
+                    }
+                }
                 turn_id = Some(started_id);
                 // Record the turn_id in the tracing span now that the agent
                 // has created the Turn record.
@@ -326,7 +345,8 @@ pub(super) async fn project_agent_events(
             }
             event @ (AgentEvent::ProviderReasoningCaptured { .. }
             | AgentEvent::ProviderResponseCaptured { .. }
-            | AgentEvent::ProviderAttempt { .. }) => {
+            | AgentEvent::ProviderAttempt { .. }
+            | AgentEvent::RuntimeModelServed { .. }) => {
                 let (snapshot_turn_id, record_kind) = match &event {
                     AgentEvent::ProviderReasoningCaptured { turn_id, .. } => {
                         (*turn_id, "provider_reasoning_snapshot")
@@ -336,6 +356,9 @@ pub(super) async fn project_agent_events(
                     }
                     AgentEvent::ProviderAttempt { turn_id, .. } => {
                         (*turn_id, "provider_attempt_snapshot")
+                    }
+                    AgentEvent::RuntimeModelServed { turn_id, .. } => {
+                        (*turn_id, "runtime_serving_model")
                     }
                     _ => unreachable!(),
                 };

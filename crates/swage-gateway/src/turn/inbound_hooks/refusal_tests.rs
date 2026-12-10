@@ -102,6 +102,12 @@ async fn a_refused_message_leaves_its_refusal_in_the_conversation() {
     let root = tempfile::tempdir().unwrap();
     let (state, storage, session) = state_with_refusing_plugin(root.path()).await;
 
+    state
+        .runtime_config
+        .write()
+        .unwrap()
+        .set_default_model_id("vetoed-model".into());
+
     let (tx, _rx) = mpsc::unbounded_channel();
     let refusal = process_turn(
         &state,
@@ -139,6 +145,10 @@ async fn a_refused_message_leaves_its_refusal_in_the_conversation() {
         refusal
             .to_string()
             .contains("message_inbound: not this one")
+    );
+    assert!(
+        detail.selected_model_id.is_none(),
+        "the vetoed turn cannot pin its model"
     );
     assert!(state.occupied_sessions().await.is_empty());
 }

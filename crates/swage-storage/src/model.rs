@@ -366,6 +366,8 @@ pub struct Session {
     pub metadata: Option<serde_json::Value>,
     /// Optional configured model key selected for this conversation.
     pub selected_model_id: Option<String>,
+    /// Original selection set aside during release carry.
+    pub unmatched_model_choice: Option<String>,
     pub active_workspace_attachment_id: Option<Uuid>,
     /// Set when the inactivity sweep hid the session from the recent list.
     /// Archiving is visibility only: nothing about the session's threads,

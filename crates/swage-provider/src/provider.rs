@@ -637,6 +637,12 @@ pub trait LlmProvider: Send + Sync {
         None
     }
 
+    /// Configured identity of a concrete provider, separate from its adapter
+    /// name. A wrapper around one provider forwards that provider's identity.
+    fn configured_provider_id(&self) -> Option<&str> {
+        None
+    }
+
     /// Return the provider-visible request body for a completion request.
     ///
     /// Concrete providers override this with their exact wire conversion. The
@@ -841,6 +847,10 @@ use std::sync::Arc;
 impl LlmProvider for Arc<dyn LlmProvider> {
     fn model_id(&self) -> &str {
         (**self).model_id()
+    }
+
+    fn configured_provider_id(&self) -> Option<&str> {
+        (**self).configured_provider_id()
     }
 
     fn effort_capability(&self, model: &str) -> Option<EffortCapability> {

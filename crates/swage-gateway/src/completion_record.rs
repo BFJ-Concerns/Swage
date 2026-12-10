@@ -52,6 +52,7 @@ use crate::secret::SecretManager;
 
 /// Wraps a provider so that every completion made through it is recorded.
 pub struct RecordingProvider {
+    provider_id: Option<String>,
     inner: Arc<dyn LlmProvider>,
     recorder: CompletionRecorder,
     refused_reasoning: Option<RefusedReasoning>,
@@ -78,6 +79,7 @@ impl RecordingProvider {
         secret_manager: SecretManager,
     ) -> Self {
         Self {
+            provider_id: None,
             inner,
             recorder: CompletionRecorder {
                 storage,
@@ -85,6 +87,12 @@ impl RecordingProvider {
             },
             refused_reasoning: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_provider_id(mut self, provider_id: &str) -> Self {
+        self.provider_id = Some(provider_id.to_owned());
+        self
     }
 
     /// Record, beside each completion, the reasoning steps supplied that
@@ -491,6 +499,12 @@ impl Stream for RecordingStream {
 impl LlmProvider for RecordingProvider {
     fn model_id(&self) -> &str {
         self.inner.model_id()
+    }
+
+    fn configured_provider_id(&self) -> Option<&str> {
+        self.provider_id
+            .as_deref()
+            .or_else(|| self.inner.configured_provider_id())
     }
 
     fn effort_capability(&self, model: &str) -> Option<EffortCapability> {

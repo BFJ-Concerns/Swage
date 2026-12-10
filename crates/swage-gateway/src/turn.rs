@@ -415,7 +415,7 @@ async fn resolve_turn_end(
                 id: session.topic_id,
             })?;
     let scope = topic.location();
-    let config = effective_session_config(
+    let mut config = effective_session_config(
         load_agent_config(state, &scope, &session.agent_id, topic.id, None).await?,
         session.selected_model_id.as_deref(),
     );
@@ -446,7 +446,22 @@ async fn resolve_turn_end(
         .await?,
         ..crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path)
     };
-    let provider = crate::startup::conversation_completion_provider(state, &config).await;
+    let provider: Arc<dyn swage_provider::LlmProvider> =
+        if let Some(refusal) = unmatched_model_refusal(&session) {
+            config.models.default.clear();
+            Arc::new(swage_provider::UnsupportedLlmProvider::new(refusal))
+        } else if !config.models.default.is_empty() && config.models.default_model().is_none() {
+            Arc::new(swage_provider::UnsupportedLlmProvider::for_model(
+                format!(
+                    "The conversation's model '{}' is {}.",
+                    config.models.default,
+                    model_unavailable_reason(&config.models, &config.models.default)
+                ),
+                &config.models.default,
+            ))
+        } else {
+            crate::startup::conversation_completion_provider(state, &config).await
+        };
     let hooks = crate::plugin::slot::hooks_for_turn(
         state,
         &graph,
@@ -647,51 +662,62 @@ async fn coordinate_turn(
     // and replace the cached write bit before assembly or sandbox creation.
     reauthorise_worker_placement_for_turn(state, &mut session).await?;
 
-    let (mut config, task_defines_output_retries, browser) = {
+    let pin_default_model = session.unmatched_model_choice.is_none()
+        && requested_model.is_none()
+        && session
+            .selected_model_id
+            .as_deref()
+            .is_none_or(|key| key.trim().is_empty());
+    let (config, effective_model_source, selected_model_id, task_defines_output_retries, browser) = {
         let _settings = state.config_updates.lock().await;
-        let (config, output_retries) =
+        let (mut config, output_retries) =
             resolve_turn_admission_config(state, &scope, &session, instructions.as_deref()).await?;
+
+        // Workflow admission supplies the exact key and catalogue whose route
+        // was admitted. It is never reinterpreted as an alias.
+        let mut source = None;
+        let mut admitted_key = None;
+        if let Some(admitted) = admitted_workflow_model {
+            if let Some(error) = admitted.refusal {
+                return Err(error);
+            }
+            admitted.catalogue.apply(&mut config);
+            source = Some(admitted.source);
+            admitted_key = admitted.key;
+        }
+        let (config, model_source, selected_model_id) = if let Some(key) = admitted_key {
+            ensure_model_offered(
+                &config.models,
+                &key,
+                "The workflow call's model",
+                "Choose another model for the workflow call.",
+            )?;
+            config.models.default.clone_from(&key);
+            admit_attachments(state, &config, session_id, &attachments).await?;
+            (config, source.unwrap_or("request"), Some(key))
+        } else {
+            resolve_turn_model_and_attachments(
+                state,
+                config,
+                requested_model.as_deref(),
+                &session,
+                &attachments,
+            )
+            .await?
+        };
         let browser = state
             .browser_runtime
             .for_turn(session_id.to_string(), &config)
             .await
             .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;
-        (config, output_retries, Arc::new(browser))
+        (
+            config,
+            model_source,
+            selected_model_id,
+            output_retries,
+            Arc::new(browser),
+        )
     };
-
-    // Worker grants still resolve in the execution scope. Admission supplies
-    // only the catalogue snapshot and choice that its allowance covered.
-    let (model_key, model_source) = match admitted_workflow_model {
-        Some(admitted) => {
-            admitted.catalogue.apply(&mut config);
-            (admitted.key.or(requested_model), Some(admitted.source))
-        }
-        None => (requested_model, None),
-    };
-    let (config, effective_model_source, selected_model_id) = resolve_turn_model_and_attachments(
-        state,
-        config,
-        model_key.as_deref(),
-        &session,
-        &attachments,
-    )
-    .await?;
-    let effective_model_source = model_source.unwrap_or(effective_model_source);
-    // A conversation that has no model of its own keeps the one its first
-    // turn runs on, so that a later change of the default, or a listing
-    // dropping that model, does not move it to another model unasked.
-    if model_key.is_none()
-        && session
-            .selected_model_id
-            .as_deref()
-            .is_none_or(|model| model.trim().is_empty())
-        && config.models.entries.contains_key(&config.models.default)
-    {
-        state
-            .storage
-            .set_session_selected_model(session_id, Some(config.models.default.clone()))
-            .await?;
-    }
 
     // Skill discovery, topic memory loading, and assembly search paths all use
     // the root retained when this application state was constructed.
@@ -1759,6 +1785,8 @@ async fn coordinate_turn(
             subscription: &subscription,
             activity_tracker: &activity_tracker,
             pricing_config: &pricing_config,
+            initial_model: (pin_default_model && config.models.default_model().is_some())
+                .then_some(config.models.default.as_str()),
             model_name: &model_name,
             failure_wording: &failure_wording,
             workflow_observer: workflow_observer.as_ref(),

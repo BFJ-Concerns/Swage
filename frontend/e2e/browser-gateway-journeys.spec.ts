@@ -1690,7 +1690,7 @@ test("asks for another model after Settings removes the session’s selected mod
     await page.getByRole("button", { name: "Close settings", exact: true }).click();
     // The conversation's model has gone: the composer says so and waits for
     // a choice rather than send to the new default.
-    await expect(page.getByRole("alert").filter({ hasText: "e2e-model, is no longer offered" })).toBeVisible();
+    await expect(page.getByRole("alert").filter({ hasText: "e2e-model is no longer offered" })).toBeVisible();
     await expect(model).toHaveValue("");
     const send = page.getByRole("button", { name: "Send", exact: true });
     await page.getByRole("textbox", { name: "Message", exact: true }).fill("Carry on with another model");

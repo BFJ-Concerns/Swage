@@ -93,11 +93,21 @@ CREATE TABLE sessions (
     dispatch_bounds_json TEXT NOT NULL DEFAULT '{}',
     delegated_selection_json TEXT,
     active_workspace_attachment_id TEXT REFERENCES workspace_attachments(id) ON DELETE SET NULL,
+    -- The catalogue key of the session's model. A key and never an alias: an
+    -- alias can come to name another model, and a key names the one model
+    -- it was the key of.
     selected_model_id TEXT,
     origin_kind TEXT NOT NULL DEFAULT 'direct',
     origin_source_id TEXT,
     archived_at TEXT,
-    permission_preset TEXT
+    permission_preset TEXT,
+    -- A model chosen for the session by a name that was no one model's:
+    -- an alias no offered model had, or one that several had. It is kept as
+    -- it was given, for the person to read, and is never looked up in the
+    -- catalogue, so it cannot come to name a model nobody chose. Choosing a
+    -- model for the session clears it.
+    unmatched_model_choice TEXT,
+    CHECK (unmatched_model_choice IS NULL OR selected_model_id IS NULL)
 );
 
 CREATE INDEX idx_sessions_topic_id ON sessions(topic_id);
