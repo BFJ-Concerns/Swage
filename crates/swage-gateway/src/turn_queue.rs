@@ -422,6 +422,7 @@ async fn drain_claimed(
             reply_request: None,
             step_failure_plan: None,
             held_turn_end: None,
+            model_choice: None,
         };
         Box::pin(crate::turn::process_turn_with_composition_and_focus(
             state,

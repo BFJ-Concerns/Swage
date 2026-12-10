@@ -15,7 +15,7 @@ use swage_storage::MessageOrigin;
 use super::{
     AppState, ContentPart, GatewayError, MessageAttachment, Uuid, apply_dispatch_bounds,
     apply_dispatch_task_bounds, apply_task_definition, apply_workflow_call_tools,
-    conversation_model_config, load_agent_config, resolve_requested_turn_model,
+    conversation_model_config, load_agent_config, resolve_offered_model_key,
 };
 
 /// What a caller submits for one turn: the message text, the content parts
@@ -44,6 +44,12 @@ pub struct TurnInput {
     /// hooks at `turn_end` here and the pass tells them once its ending is
     /// final.
     pub(crate) held_turn_end: Option<crate::turn::HeldTurnEnd>,
+    /// The catalogue key a person chose for the conversation with this
+    /// message. The turn records it as the conversation's model once it
+    /// holds the session, so a Stop reaches the message while the choice
+    /// waits, and a choice the catalogue no longer offers by that key
+    /// refuses the turn.
+    pub(crate) model_choice: Option<String>,
 }
 
 impl Default for TurnInput {
@@ -63,6 +69,7 @@ impl TurnInput {
             reply_request: None,
             step_failure_plan: None,
             held_turn_end: None,
+            model_choice: None,
         }
     }
 
@@ -76,11 +83,19 @@ impl TurnInput {
             reply_request: None,
             step_failure_plan: None,
             held_turn_end: None,
+            model_choice: None,
         }
     }
 
     pub fn with_client_id(mut self, client_id: Option<Uuid>) -> Self {
         self.client_id = client_id;
+        self
+    }
+
+    /// Make `model_choice` the conversation's model as this message's turn
+    /// starts.
+    pub(crate) fn with_model_choice(mut self, model_choice: Option<String>) -> Self {
+        self.model_choice = model_choice;
         self
     }
 
@@ -316,8 +331,9 @@ pub(crate) async fn resolve_turn_admission_config(
 }
 
 /// Resolve the request's effective model and admit its attachments against
-/// that model's provider protocol. Every entry point uses this seam before it
-/// persists a turn, so the admission decision cannot drift from execution.
+/// that model's provider protocol. `requested_model` is a catalogue key the
+/// request was admitted with, resolved by that key alone; a name a caller
+/// sent is resolved to its key first ([`super::resolve_requested_turn_model`]).
 pub(crate) async fn resolve_turn_model_and_attachments(
     state: &AppState,
     config: swage_config::ResolvedConfig,
@@ -328,12 +344,12 @@ pub(crate) async fn resolve_turn_model_and_attachments(
     let mut config = config;
     let (source, selected_model_id) = match requested_model {
         Some(requested) => {
-            let key = resolve_requested_turn_model(&config, requested)?;
+            let key = resolve_offered_model_key(&config, requested)?;
             config.models.default.clone_from(&key);
             ("request", Some(key))
         }
         None => {
-            config = conversation_model_config(config, session)?;
+            config = conversation_model_config(config, session, super::ModelUse::Message)?;
             let selected = session
                 .selected_model_id
                 .clone()

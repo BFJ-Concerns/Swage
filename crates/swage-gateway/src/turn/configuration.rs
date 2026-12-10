@@ -917,6 +917,29 @@ pub(crate) fn resolve_requested_turn_model(
         })
 }
 
+/// `key` as the catalogue offers it now, by that key alone. A key a person
+/// chose, or one a request was admitted with and that waits to run, names
+/// the model it named then: a key the catalogue no longer holds is refused
+/// even where another model now answers to it as an alias.
+pub(crate) fn resolve_offered_model_key(
+    config: &swage_config::ResolvedConfig,
+    key: &str,
+) -> Result<String, GatewayError> {
+    if config.models.entries.contains_key(key) {
+        return Ok(key.to_owned());
+    }
+    let reason = if config.models.withheld.contains_key(key) {
+        "is switched off in Settings"
+    } else if matches!(config.models.lookup(key), Ok(Some(_)) | Err(_)) {
+        "names no model in the catalogue, only an alias"
+    } else {
+        "is not offered"
+    };
+    Err(GatewayError::ValidationError(format!(
+        "The model '{key}' {reason}. Choose an offered model and send the message again."
+    )))
+}
+
 /// Use the stored catalogue key as the default. An offered model's alias
 /// cannot take over a stored selection.
 pub(crate) fn effective_session_config(
@@ -944,17 +967,61 @@ pub(crate) fn ensure_model_offered(
     )))
 }
 
-pub(crate) fn unmatched_model_refusal(session: &swage_storage::Session) -> Option<String> {
+/// Why a conversation whose earlier choice of model an upgrade could not
+/// match has no model, ending on `remedy`.
+pub(crate) fn unmatched_model_refusal(
+    session: &swage_storage::Session,
+    remedy: &str,
+) -> Option<String> {
     session.unmatched_model_choice.as_ref().map(|choice| format!(
-        "The conversation's previous model choice '{choice}' could not be matched during upgrade. Choose an offered model and try again."
+        "The conversation's previous model choice '{choice}' could not be matched during upgrade. {remedy}"
     ))
 }
 
+/// What a person was doing when the conversation's model refused it, so a
+/// refusal tells them what to do next in words true of that action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModelUse {
+    /// Sending a message, which may carry a new choice of model.
+    Message,
+    /// Attaching an image, which waits on whether the model reads images.
+    Image,
+    /// A reply control asking the conversation's model for a completion.
+    ReplyControl,
+}
+
+impl ModelUse {
+    fn retry(self) -> &'static str {
+        match self {
+            Self::Message => "send the message again",
+            Self::Image => "attach the image again",
+            Self::ReplyControl => "use the control again",
+        }
+    }
+
+    fn choose_another(self) -> String {
+        match self {
+            Self::Message => {
+                "Choose another model for the conversation and send the message again.".to_owned()
+            }
+            other => format!(
+                "Send a message with another model chosen for the conversation, then {}.",
+                other.retry()
+            ),
+        }
+    }
+}
+
+/// `config` with the conversation's model as its default, or why the
+/// conversation has no model to serve `model_use`: an upgrade that could
+/// not match its choice, a scope that switches off every model, or a model
+/// the catalogue no longer offers.
 pub(crate) fn conversation_model_config(
     config: swage_config::ResolvedConfig,
     session: &swage_storage::Session,
+    model_use: ModelUse,
 ) -> Result<swage_config::ResolvedConfig, GatewayError> {
-    if let Some(refusal) = unmatched_model_refusal(session) {
+    if let Some(refusal) = unmatched_model_refusal(session, &model_use.choose_another()) {
         return Err(GatewayError::ValidationError(refusal));
     }
     let selected = session
@@ -965,9 +1032,10 @@ pub(crate) fn conversation_model_config(
     // A scope that switches off every model it had leaves no default, and a
     // turn with none would run on the installation's provider instead.
     if config.models.default.is_empty() && !config.models.withheld.is_empty() {
-        return Err(GatewayError::ValidationError(
-            "No model is offered for this conversation: every model it could run on is switched off in Settings. Switch one on and send the message again.".to_owned(),
-        ));
+        return Err(GatewayError::ValidationError(format!(
+            "No model is offered for this conversation: every model it could run on is switched off in Settings. Switch one on and {}.",
+            model_use.retry()
+        )));
     }
     if !config.models.default.is_empty() {
         let subject = if selected.is_some() {
@@ -979,7 +1047,7 @@ pub(crate) fn conversation_model_config(
             &config.models,
             &config.models.default,
             &subject,
-            "Choose another model for the conversation and send the message again.",
+            &model_use.choose_another(),
         )?;
     }
     Ok(config)

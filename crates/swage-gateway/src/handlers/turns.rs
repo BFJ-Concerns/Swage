@@ -132,10 +132,19 @@ pub async fn submit_turn(
             .await
             .map_err(ApiError::from)?;
 
+    // The name the caller sent resolves to its catalogue key here, once:
+    // the turn, at once or from the queue, runs on that key, so a name that
+    // later comes to mean another model never moves the request to it.
+    let model = req
+        .model
+        .as_deref()
+        .map(|name| crate::turn::resolve_requested_turn_model(&config, name))
+        .transpose()
+        .map_err(ApiError::from)?;
     crate::turn::resolve_turn_model_and_attachments(
         &state,
         config,
-        req.model.as_deref(),
+        model.as_deref(),
         &session,
         &req.attachments,
     )
@@ -180,7 +189,7 @@ pub async fn submit_turn(
                 req.conversation_id,
                 thread.id,
                 crate::turn::TurnInput::with_attachments(req.message, req.attachments),
-                req.model,
+                model,
                 turn_options,
                 crate::turn_queue::QueueAttendance::Api,
                 found_holding,
@@ -211,7 +220,6 @@ pub async fn submit_turn(
     let input = crate::turn::TurnInput::with_attachments(req.message, req.attachments);
     let output_schema = req.output_schema;
     let compaction_focus = req.compaction_focus;
-    let model = req.model;
     let session_id = req.conversation_id;
     let bg_state = state.clone();
     tokio::spawn(async move {

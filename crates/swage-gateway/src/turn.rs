@@ -446,22 +446,23 @@ async fn resolve_turn_end(
         .await?,
         ..crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path)
     };
-    let provider: Arc<dyn swage_provider::LlmProvider> =
-        if let Some(refusal) = unmatched_model_refusal(&session) {
-            config.models.default.clear();
-            Arc::new(swage_provider::UnsupportedLlmProvider::new(refusal))
-        } else if !config.models.default.is_empty() && config.models.default_model().is_none() {
-            Arc::new(swage_provider::UnsupportedLlmProvider::for_model(
-                format!(
-                    "The conversation's model '{}' is {}.",
-                    config.models.default,
-                    model_unavailable_reason(&config.models, &config.models.default)
-                ),
-                &config.models.default,
-            ))
-        } else {
-            crate::startup::conversation_completion_provider(state, &config).await
-        };
+    let provider: Arc<dyn swage_provider::LlmProvider> = if let Some(refusal) =
+        unmatched_model_refusal(&session, "Choose an offered model and try again.")
+    {
+        config.models.default.clear();
+        Arc::new(swage_provider::UnsupportedLlmProvider::new(refusal))
+    } else if !config.models.default.is_empty() && config.models.default_model().is_none() {
+        Arc::new(swage_provider::UnsupportedLlmProvider::for_model(
+            format!(
+                "The conversation's model '{}' is {}.",
+                config.models.default,
+                model_unavailable_reason(&config.models, &config.models.default)
+            ),
+            &config.models.default,
+        ))
+    } else {
+        crate::startup::conversation_completion_provider(state, &config).await
+    };
     let hooks = crate::plugin::slot::hooks_for_turn(
         state,
         &graph,
@@ -569,6 +570,7 @@ async fn coordinate_turn(
         reply_request,
         step_failure_plan,
         held_turn_end,
+        model_choice,
     } = input;
 
     let cancel_token = match &authority {
@@ -662,16 +664,37 @@ async fn coordinate_turn(
     // and replace the cached write bit before assembly or sandbox creation.
     reauthorise_worker_placement_for_turn(state, &mut session).await?;
 
-    let pin_default_model = session.unmatched_model_choice.is_none()
-        && requested_model.is_none()
-        && session
-            .selected_model_id
-            .as_deref()
-            .is_none_or(|key| key.trim().is_empty());
-    let (config, effective_model_source, selected_model_id, task_defines_output_retries, browser) = {
+    let (
+        config,
+        effective_model_source,
+        selected_model_id,
+        task_defines_output_retries,
+        browser,
+        pin_default_model,
+    ) = {
         let _settings = state.config_updates.lock().await;
         let (mut config, output_retries) =
             resolve_turn_admission_config(state, &scope, &session, instructions.as_deref()).await?;
+        // The person's choice of model, sent with this message, becomes the
+        // conversation's own once the turn holds the session.
+        if let Some(choice) = model_choice.as_deref() {
+            let key = resolve_offered_model_key(&config, choice)?;
+            if session.selected_model_id.as_deref() != Some(key.as_str())
+                || session.unmatched_model_choice.is_some()
+            {
+                session = state
+                    .storage
+                    .set_session_selected_model(session_id, Some(key))
+                    .await?;
+                crate::service::announce_session_updated(&state.broadcast, session_id);
+            }
+        }
+        let pin_default_model = session.unmatched_model_choice.is_none()
+            && requested_model.is_none()
+            && session
+                .selected_model_id
+                .as_deref()
+                .is_none_or(|key| key.trim().is_empty());
 
         // Workflow admission supplies the exact key and catalogue whose route
         // was admitted. It is never reinterpreted as an alias.
@@ -716,6 +739,7 @@ async fn coordinate_turn(
             selected_model_id,
             output_retries,
             Arc::new(browser),
+            pin_default_model,
         )
     };
 
