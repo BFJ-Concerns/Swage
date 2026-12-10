@@ -3879,7 +3879,7 @@ override, but `undefined` at the call site falls back to the default.
 | `workerPlacements()` | `Promise<{paths: string[]}>` | Journalled list of isolated worktree paths from completed placement entries for this run. |
 | `capturedSources()` | `Promise<{sources: Array<{url, observation_id}>}>` | Journalled list of captured URLs and their observation ids for this run's agent calls. Only present when `capabilities.captured_sources` is true. |
 | `budget.spent()` | `number` | Synchronous, not journalled — NOT safe for branching (replay sees end-state values). |
-| `budget.remaining()` | `number \| undefined` | The fallback ledger's unused allowance; a route's is in `budgetSnapshot().per_route`. Synchronous, not journalled — NOT safe for branching. |
+| `budget.remaining()` | `number \| undefined` | The fallback ledger's unused allowance, the same figure as `budgetSnapshot().remaining`: counted to the closing limit once a wind-down begins, and `undefined` without a fallback ceiling or with fallback usage unavailable. A route's is in `budgetSnapshot().per_route`. Synchronous, not journalled — NOT safe for branching. |
 | `log(message)` | — | Records via `host.record("log", ...)`. `console.log/warn/error` alias this. |
 | `phase(title)` | — | Records via `host.record("phase", ...)`. |
 
@@ -4078,18 +4078,36 @@ their respective workflow grants.
 Every host call that could produce a different result on replay is
 journalled as a write-ahead intent — with one deliberate exception:
 `budget.spent()` and `budget.remaining()` are live synchronous reads of
-a reading the command loop refreshes as each agent call settles, not
-journalled commands. `budget.spent()` adds the settled spend of the
-fallback ledger and every configured route ledger; `budget.remaining()` is
-the fallback ledger's `max_total_tokens` less its spend, and never adds a
-route's unused allowance into it. It equals the snapshot's top-level
-`remaining` only until a wind-down begins; during a wind-down the snapshot's
-`remaining` is the closing limit less spend, and `budget.remaining()` is
-still `max_total_tokens` less spend. They exist for
-informational display; branching on them is unsafe because replay sees
-end-state values. The journalled route for budget reads is
-`budgetSnapshot()`, which records the reading so replay returns the
-same values the original run saw.
+a reading the command loop refreshes as each agent call settles and as a
+wind-down begins, not journalled commands. `budget.spent()` adds the settled
+spend of the fallback ledger and every configured route ledger.
+`budget.remaining()` is the fallback ledger's unused allowance, the figure
+`budgetSnapshot()` gives as its top-level `remaining`. A route's unused
+allowance is never added into it and is read from that route's entry in
+`per_route`.
+
+Both readings count down to `max_total_tokens` until a wind-down begins and
+to the closing limit from then on. The reading that begins the wind-down is
+already on the closing side: a `budgetSnapshot()` that begins one returns the
+closing allowance in `remaining` and in `closing_remaining`, with
+`working_remaining: 0`, and `budget.remaining()` gives that figure from then
+on, as it does after an agent call refused with `BudgetWindDownError`. A
+working call that settles after the wind-down raises the closing limit by
+what it spent, so it leaves `remaining` where it was.
+
+`budget.remaining()` is `undefined` in two cases: the run has no top-level
+`max_total_tokens`, or a call on the fallback ledger settled with its usage
+unavailable. In the second the ledger's spend is missing that call's tokens,
+and the read gives no figure in place of one that is too high. The snapshot
+gives `remaining: null` in the same two cases and counts the second in
+`usage_unavailable_calls`.
+
+The live reads exist for informational display. Branching on them is unsafe
+because replay sees end-state values: a resumed run starts them from all
+the spend its journal holds, and from any wind-down recorded there, before
+the script has replayed a single call. The journalled route for budget reads is
+`budgetSnapshot()`, which records the reading so replay returns the same
+values the original run saw.
 
 1. **Intent** — `create_workflow_journal_intent` creates a row in status
    `started`.
@@ -4242,7 +4260,8 @@ is written with a budget reading and that call is refused with
 `BudgetWindDownError`. When `budgetSnapshot()` triggers it, no `wind_down`
 entry is written: the snapshot completes its `budget` entry with
 `winding_down: true` and succeeds, and the next agent call is admitted
-against `closing_limit`.
+against `closing_limit`. That entry's balances are read from the
+`closing_limit` it latches, as *Journal and replay* describes.
 
 Once `winding_down` is true, new agent calls are admitted against
 `closing_limit`. If `closing_limit - (spent + closing_reserved) <
