@@ -484,7 +484,7 @@ impl<F: FnOnce(Option<Bytes>)> Departure<F> {
             || outcome.is_ok()
             || outcome
                 .as_ref()
-                .is_err_and(|error| !self.marks && !(error.is_connect() || error.is_builder()));
+                .is_err_and(|error| !self.marks && !error.is_connect() && !error.is_builder());
         if let Some((rewritten, sent)) = self.sent.take()
             && left
         {
