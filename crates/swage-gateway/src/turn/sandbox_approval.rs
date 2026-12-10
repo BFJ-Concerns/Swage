@@ -199,9 +199,14 @@ pub(super) async fn request_sandbox_degradation_approval(
             }
         }
         ApprovalWait::Cancelled => {
+            let reason = state
+                .turn_ownership
+                .session(session_id)
+                .cancellation_reason(turn_id)
+                .await;
             state
                 .storage
-                .update_approval_state(approval.id, ApprovalState::Expired, Some("turn cancelled"))
+                .update_approval_state(approval.id, ApprovalState::Expired, Some(reason))
                 .await?;
             SandboxDegradationApproval::Cancelled
         }

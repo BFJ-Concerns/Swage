@@ -105,8 +105,12 @@ pub async fn shutdown_active_turns(state: &AppState) {
         }
     }
     // Parent cancellation also wakes children, so record their interruptions
-    // before cancelling any token. Halt workflow runs before cancelling
+    // before cancelling any token. Plugin invocations stop only once every
+    // turn is recorded as interrupted: a handler the stop ends — a wrapper
+    // around a turn's provider call among them — then fails a turn whose
+    // ending is already the shutdown's. Halt workflow runs before cancelling
     // held turns so their workers can distinguish shutdown from failure.
+    state.plugin_invocations.stop();
     state.workflow_shutdown.cancel();
     for held in &turns {
         held.token.cancel();

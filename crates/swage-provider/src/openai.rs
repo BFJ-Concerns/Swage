@@ -1475,7 +1475,7 @@ impl LlmProvider for OpenAiProvider {
                     return;
                 }
             };
-            let (_metadata, sse_stream) = match client
+            let (metadata, sse_stream) = match client
                 .post_stream(CHAT_COMPLETIONS_PATH, &body, HeaderMap::new())
                 .await
             {
@@ -1549,7 +1549,7 @@ impl LlmProvider for OpenAiProvider {
             {
                 return;
             }
-            crate::http::end_reply(&tx, sse_stream.as_mut(), terminal).await;
+            crate::http::end_reply(&tx, sse_stream.as_mut(), terminal, metadata.wrapped).await;
         })
     }
 }

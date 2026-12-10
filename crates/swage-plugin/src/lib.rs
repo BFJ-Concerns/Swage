@@ -37,6 +37,6 @@ pub use process::{
 };
 pub use runtime::{
     HookInvocation, HostCallFailure, InvocationContext, PluginError, PluginHost, PluginRuntime,
-    PluginRuntimeState,
+    PluginRuntimeState, ProgramId,
 };
 pub use swage_isolate::Termination;

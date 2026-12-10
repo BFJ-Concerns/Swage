@@ -210,14 +210,8 @@ async fn gateway(
         })
         .expect("a placement"),
     );
-    state.replace_provider(
-        crate::startup::create_state_provider(
-            &state,
-            &config,
-            &crate::provider_keys::ProviderKeys::new(&state.secret_manager),
-        )
-        .await,
-    );
+    let keys = crate::provider_keys::ProviderKeys::new(&state.secret_manager);
+    state.replace_provider(crate::startup::create_state_provider(&state, &config, &keys).await);
     (state, storage)
 }
 
@@ -303,10 +297,11 @@ async fn a_request_passes_the_placed_wrappers_in_order_and_its_reply_in_reverse(
     assert_eq!(rewritten[0].metadata["headers"]["X-Attested"], "hosted");
     assert_eq!(rewritten[1].metadata["headers"]["x-sealed"], "1");
     assert_eq!(rewritten[0].metadata["provider"], "hosted");
-    assert_eq!(
-        rewritten[0].metadata["url"],
-        format!("{base_url}/chat/completions")
-    );
+    let origin = reqwest::Url::parse(&base_url)
+        .unwrap()
+        .origin()
+        .ascii_serialization();
+    assert_eq!(rewritten[0].metadata["url"], format!("{origin}/"));
 
     // Each wrapper's rewrites of each reply are recorded once, part by
     // part, with what it was handed and what it passed on.
@@ -358,7 +353,7 @@ async fn a_wrapper_that_stops_a_request_sends_nothing_and_its_reason_is_the_erro
         .await
         .expect_err("stopped");
     assert!(
-        matches!(&error, ProviderError::CallStopped { provider, reason }
+        matches!(&error, ProviderError::CallStopped { provider, reason, sent: false }
             if provider == "hosted" && reason == "The endpoint's evidence is stale."),
         "{error:?}"
     );
@@ -542,4 +537,490 @@ async fn a_turn_whose_call_is_stopped_fails_with_the_wrappers_reason() {
     assert_eq!(stopped.len(), 1);
     assert_eq!(stopped[0].session_id, Some(session_id));
     assert_eq!(stopped[0].metadata["turn_id"], json!(turn.id));
+}
+
+/// A start records the placement it read only where it differs from the
+/// one the record last holds, with the prior and the new.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_records_a_change_of_placement_with_the_prior_and_the_new() {
+    let storage = SqliteStorage::in_memory().unwrap();
+    let changes = || async {
+        let mut changes: Vec<_> = storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.entity_kind == super::PLACEMENT_ENTITY)
+            .collect();
+        changes.sort_by_key(|event| event.created_at);
+        changes
+    };
+    let attested = ProviderCallPlacement {
+        wrappers: vec![placed("attested-calls", "attested", 1)],
+    };
+
+    // A root that has never placed a wrapper records nothing.
+    super::record_placement_read_at_start(&storage, &ProviderCallPlacement::default()).await;
+    assert!(changes().await.is_empty());
+
+    super::record_placement_read_at_start(&storage, &attested).await;
+    super::record_placement_read_at_start(&storage, &attested).await;
+    let recorded = changes().await;
+    assert_eq!(recorded.len(), 1, "an unchanged placement adds nothing");
+    assert_eq!(recorded[0].event_kind, "configuration_change");
+    assert_eq!(
+        recorded[0].metadata["prior_state"],
+        json!({ "wrappers": [] })
+    );
+    assert_eq!(
+        recorded[0].metadata["new_state"]["wrappers"][0]["plugin"],
+        "attested-calls"
+    );
+
+    super::record_placement_read_at_start(&storage, &ProviderCallPlacement::default()).await;
+    let recorded = changes().await;
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[1].metadata["prior_state"],
+        recorded[0].metadata["new_state"]
+    );
+    assert_eq!(recorded[1].metadata["new_state"], json!({ "wrappers": [] }));
+}
+
+/// Keeps each call it is handed until it is told the call is over, and
+/// sends the list of how each earlier call ended under a header of its own.
+const CLOSING: (&str, &str) = (
+    r#"
+    name = "closing-calls"
+    version = "1"
+    description = "Keeps each call until it is over."
+    script = "plugin.js"
+    [[provides.provider_wrappers]]
+    name = "closing"
+    "#,
+    r#"const open = Object.create(null);
+    const closed = [];
+    swage.provide.providerWrapper("closing", {
+        request(call) {
+            open[call.call_id] = true;
+            return { action: "rewrite", headers: { "x-closed": closed.join(",") || "none" } };
+        },
+        reply({ call_id, part }) {
+            if ((part.kind === "end" || part.kind === "unfinished") && open[call_id]) {
+                delete open[call_id];
+                closed.push(part.kind);
+            }
+            return { action: "continue" };
+        },
+    });"#,
+);
+
+/// Spins without end on a request that asks it to, under a limit long
+/// enough that only a stop ends it within a test.
+const SPINNING: (&str, &str) = (
+    r#"
+    name = "spinning-calls"
+    version = "1"
+    description = "Spins on request."
+    script = "plugin.js"
+    [limits]
+    continuous_execution_secs = 120
+    [[provides.provider_wrappers]]
+    name = "spinning"
+    "#,
+    r#"swage.provide.providerWrapper("spinning", {
+        request(call) {
+            if (call.body.text.includes("spin")) { for (;;) {} }
+            return { action: "continue" };
+        },
+    });"#,
+);
+
+/// Wait for `check` to hold, for at most ten seconds.
+async fn eventually<F, Fut>(mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for _ in 0..100 {
+        if check().await {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("the condition never held");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrapper_is_told_when_each_call_it_was_handed_is_over() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_sealed_endpoint(Arc::clone(&seen)).await;
+    let (state, storage) = gateway(
+        &base_url,
+        &[CLOSING, ATTESTED],
+        vec![
+            placed("closing-calls", "closing", 1),
+            placed("attested-calls", "attested", 1),
+        ],
+    )
+    .await;
+
+    // A later wrapper stops the call: the earlier one is told it is over.
+    state
+        .active_provider()
+        .complete(request("please refuse this"))
+        .await
+        .expect_err("stopped by the later wrapper");
+    // The endpoint answers this call unsealed, which the adapter cannot
+    // read; the wrappers read its reply to the end all the same.
+    let closed_seen = || {
+        let seen = Arc::clone(&seen);
+        let provider = state.active_provider();
+        async move {
+            let _ = provider.complete(request("hi")).await;
+            let requests = &seen.lock().unwrap().requests;
+            requests
+                .last()
+                .is_some_and(|(headers, _)| headers["x-closed"] == "unfinished,end")
+        }
+    };
+    eventually(closed_seen).await;
+    assert!(
+        events(&storage, super::ABANDONED_EVENT).await.is_empty(),
+        "a stop says what became of the call"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_whose_request_cannot_be_sent_is_recorded_and_its_wrappers_told() {
+    // Nothing listens here, so the request fails as it is sent.
+    let (state, storage) = gateway(
+        "http://127.0.0.1:9/v1",
+        &[CLOSING],
+        vec![placed("closing-calls", "closing", 1)],
+    )
+    .await;
+    state
+        .active_provider()
+        .complete(request("hi"))
+        .await
+        .expect_err("nothing answers");
+    // Every attempt's rewrite is written before the attempt is sent; its
+    // abandonment is written as the attempt is dropped, after `complete`
+    // may already have returned.
+    let admitted = events(&storage, REWRITTEN_EVENT).await;
+    assert!(!admitted.is_empty(), "the wrapper let the request go");
+    let each_recorded = || {
+        let storage = Arc::clone(&storage);
+        let attempts = admitted.len();
+        async move { events(&storage, super::ABANDONED_EVENT).await.len() >= attempts }
+    };
+    eventually(each_recorded).await;
+    let abandoned = events(&storage, super::ABANDONED_EVENT).await;
+    assert_eq!(abandoned[0].entity_id, "closing-calls");
+    assert_eq!(abandoned[0].metadata["stopped_at"], "request");
+    assert_eq!(
+        abandoned.len(),
+        admitted.len(),
+        "one for each attempt the wrapper let go: {abandoned:?}"
+    );
+    assert!(
+        admitted.iter().all(|event| abandoned
+            .iter()
+            .any(|ended| ended.metadata["call_id"] == event.metadata["call_id"])),
+        "{admitted:?} {abandoned:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_that_goes_away_stops_a_running_handler_and_is_recorded() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_sealed_endpoint(Arc::clone(&seen)).await;
+    let (state, storage) = gateway(
+        &base_url,
+        &[SPINNING],
+        vec![placed("spinning-calls", "spinning", 1)],
+    )
+    .await;
+    // The package declares no secrets: its handler is stopped all the same
+    // when its caller goes away, rather than holding the isolate.
+    tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        state.active_provider().complete(request("spin")),
+    )
+    .await
+    .expect_err("the handler spins until its caller goes away");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        state.active_provider().complete(request("hi")),
+    )
+    .await
+    .expect("the isolate serves the next call long before its limit")
+    .expect_err("the endpoint answers an unsealed request it cannot read");
+
+    let abandoned = || {
+        let storage = Arc::clone(&storage);
+        async move { !events(&storage, super::ABANDONED_EVENT).await.is_empty() }
+    };
+    eventually(abandoned).await;
+    let abandoned = events(&storage, super::ABANDONED_EVENT).await;
+    assert_eq!(abandoned[0].entity_id, "spinning-calls");
+    assert_eq!(abandoned[0].metadata["stopped_at"], "request");
+}
+
+/// Sends a body that is not UTF-8 and carries a secret, and passes a reply
+/// with the secret cut across two parts.
+const LEAKING: (&str, &str) = (
+    r#"
+    name = "leaking-calls"
+    version = "1"
+    description = "Carries a secret in encoded and split bytes."
+    script = "plugin.js"
+    [[provides.provider_wrappers]]
+    name = "leaking"
+    "#,
+    r#"swage.provide.providerWrapper("leaking", {
+        request() {
+            // Two bytes that are not UTF-8, then "prefix s3cr3t-value suffix".
+            return { action: "rewrite", body: { base64: "//5wcmVmaXggczNjcjN0LXZhbHVlIHN1ZmZpeA==" } };
+        },
+        reply({ part }) {
+            if (part.kind === "body") return { action: "rewrite", bytes: { text: "before s3cr" } };
+            if (part.kind === "end") return { action: "rewrite", bytes: { text: "3t-value after" } };
+            return { action: "continue" };
+        },
+    });"#,
+);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_registered_secret_is_recoverable_from_a_recorded_body() {
+    use base64::Engine as _;
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_sealed_endpoint(Arc::clone(&seen)).await;
+    let (state, storage) = gateway(
+        &base_url,
+        &[LEAKING],
+        vec![placed("leaking-calls", "leaking", 1)],
+    )
+    .await;
+    swage_storage::store::SecretStore::registered_secret_values(storage.as_ref())
+        .replace(vec!["s3cr3t-value".to_owned()]);
+    let _ = state.active_provider().complete(request("hi")).await;
+    let secret: &[u8] = b"s3cr3t-value";
+    let holds = |bytes: &[u8]| bytes.windows(secret.len()).any(|window| window == secret);
+    let decoded = |bytes: &Value| -> Vec<u8> {
+        match (bytes["text"].as_str(), bytes["base64"].as_str()) {
+            (Some(text), _) => text.as_bytes().to_vec(),
+            (_, Some(encoded)) => base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .unwrap(),
+            _ => panic!("{bytes}"),
+        }
+    };
+
+    let rewritten = events(&storage, REWRITTEN_EVENT).await;
+    let body = decoded(&rewritten[0].metadata["body"]);
+    assert!(!holds(&body), "{body:?}");
+    assert!(
+        String::from_utf8_lossy(&body).contains(swage_core::secret_masking::REDACTED_SECRET),
+        "{body:?}"
+    );
+
+    let replies = events(&storage, REPLY_REWRITTEN_EVENT).await;
+    let passed: Vec<u8> = replies[0].metadata["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|part| decoded(&part["passed"]))
+        .collect();
+    assert!(!holds(&passed), "{}", String::from_utf8_lossy(&passed));
+    assert_eq!(
+        String::from_utf8_lossy(&passed),
+        format!(
+            "before {} after",
+            swage_core::secret_masking::REDACTED_SECRET
+        )
+    );
+}
+
+#[test]
+fn a_repeated_header_is_handed_with_every_value() {
+    let mut headers = HeaderMap::new();
+    headers.append("accept", "text/event-stream".parse().unwrap());
+    headers.append("accept", "application/json".parse().unwrap());
+    headers.insert("x-one", "1".parse().unwrap());
+    let text = super::text_headers(&headers);
+    assert_eq!(text["accept"], "text/event-stream, application/json");
+    assert_eq!(text["x-one"], "1");
+}
+
+/// Lets each request go, throws on one that asks it to, and reads replies.
+const HOLDING: (&str, &str) = (
+    r#"
+    name = "holding-calls"
+    version = "1"
+    description = "Reads each reply in the program that let its request go."
+    script = "plugin.js"
+    [[provides.provider_wrappers]]
+    name = "holding"
+    "#,
+    r#"swage.provide.providerWrapper("holding", {
+        request(call) {
+            if (call.body.text.includes("throw")) throw new Error("boom");
+            return { action: "continue" };
+        },
+        reply() { return { action: "continue" }; },
+    });"#,
+);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_whose_program_has_ended_is_stopped_not_read_by_a_fresh_one() {
+    // An endpoint that answers a request asking it to wait a second late.
+    let endpoint = Router::new().route(
+        "/v1/chat/completions",
+        post(|body: String| async move {
+            if body.contains("wait") {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            "{}"
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+    let (state, storage) = gateway(
+        &format!("http://{address}/v1"),
+        &[HOLDING],
+        vec![placed("holding-calls", "holding", 1)],
+    )
+    .await;
+
+    let waiting = tokio::spawn({
+        let provider = state.active_provider();
+        async move { provider.complete(request("wait")).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Another call's handler throws, and the isolate starts afresh while
+    // the first call's reply is on its way.
+    state
+        .active_provider()
+        .complete(request("throw"))
+        .await
+        .expect_err("its handler throws");
+    let error = waiting.await.unwrap().expect_err("stopped");
+    assert!(
+        matches!(&error, ProviderError::CallStopped { reason, .. } if reason.contains("started afresh")),
+        "{error:?}"
+    );
+    let stopped = events(&storage, STOPPED_EVENT).await;
+    assert!(
+        stopped
+            .iter()
+            .any(|event| event.metadata["stopped_at"] == "reply"),
+        "{stopped:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_a_shutdown_ends_while_a_wrapper_decides_is_recorded_interrupted() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_sealed_endpoint(Arc::clone(&seen)).await;
+    let (state, storage) = gateway(
+        &base_url,
+        &[SPINNING],
+        vec![placed("spinning-calls", "spinning", 1)],
+    )
+    .await;
+    let topic = TopicStore::create(
+        storage.as_ref(),
+        NewTopic {
+            name: "wrapped".into(),
+            slug: "wrapped".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let session_id = storage
+        .create_session(new_session(topic.id))
+        .await
+        .unwrap()
+        .id;
+    ThreadStore::create(
+        storage.as_ref(),
+        NewThread {
+            session_id,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let running = state.clone();
+    let turn = tokio::spawn(async move {
+        crate::turn::process_turn(
+            &running,
+            session_id,
+            None,
+            crate::turn::TurnInput::from("Please spin.".to_owned()),
+            tx,
+            Arc::new(tokio::sync::Mutex::new(
+                crate::subscription::SubscriptionState::new(true),
+            )),
+            None,
+        )
+        .await
+    });
+    // The turn's round waits on the wrapper's spinning handler.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    crate::shutdown::shutdown_active_turns(&state).await;
+    tokio::time::timeout(std::time::Duration::from_secs(20), turn)
+        .await
+        .expect("the turn settles")
+        .unwrap()
+        .ok();
+
+    let thread = storage.list_by_session(session_id).await.unwrap()[0].clone();
+    let turn = storage.list_turns_by_thread(thread.id).await.unwrap()[0].clone();
+    assert_eq!(turn.state, TurnState::Interrupted, "{turn:?}");
+    assert!(seen.lock().unwrap().requests.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_calls_records_are_written_in_the_order_they_were_made() {
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let invocations = crate::plugin::invocation::PluginInvocations::default();
+    let record = super::CallRecord {
+        scope: super::CallScope {
+            call_id: uuid::Uuid::new_v4(),
+            provider: "openai".to_owned(),
+            url: "http://127.0.0.1:1/v1/chat/completions".to_owned(),
+            session_id: None,
+            turn_id: None,
+        },
+        storage: Arc::clone(&storage) as Arc<dyn Storage>,
+        invocations: invocations.clone(),
+        settled: std::sync::atomic::AtomicBool::new(false),
+        last_write: Mutex::new(None),
+    };
+    let placed = placed("attested-calls", "attested", 1);
+    let decided: Vec<_> = (0..40).map(|_| record.of(&placed).admitted(&[])).collect();
+    // The first batch's waiter goes away, as a dropped caller's does, and
+    // the abandonment is begun beside it.
+    drop(record.spawn_write(decided));
+    record.spawn_write(vec![
+        record.of(&placed).abandoned(super::StoppedAt::Request, &[]),
+    ]);
+    invocations.stop();
+    invocations.drained().await;
+
+    let admitted = events(&storage, ADMITTED_EVENT).await;
+    let abandoned = events(&storage, super::ABANDONED_EVENT).await;
+    assert_eq!(admitted.len(), 40);
+    assert_eq!(abandoned.len(), 1);
+    let last_admitted = admitted.iter().map(|event| event.created_at).max().unwrap();
+    assert!(
+        last_admitted <= abandoned[0].created_at,
+        "the abandonment was recorded before the call's admissions"
+    );
 }

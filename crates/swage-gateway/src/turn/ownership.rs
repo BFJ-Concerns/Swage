@@ -156,10 +156,9 @@ impl SessionTurns {
 
     /// Stop wins until the owner has selected its terminal state. An
     /// acknowledged Stop keeps the queue standing even if admission then fails.
-    /// `before_cancel` runs with the running turn's id before its token is
-    /// cancelled, so what it records about the stop is in place before the
-    /// turn wakes to it.
-    pub async fn stop(&self, before_cancel: impl AsyncFnOnce(Uuid)) -> Option<Uuid> {
+    /// Signal cancellation immediately. The owner waits for `record_stop`
+    /// under the slot lock before settling the turn.
+    pub async fn stop(&self, record_stop: impl AsyncFnOnce(Uuid)) -> Option<Uuid> {
         let mut slot = self.slot.lock().await;
         let Slot::Running {
             turn_id,
@@ -170,9 +169,21 @@ impl SessionTurns {
             return None;
         };
         *stop_requested = true;
-        before_cancel(*turn_id).await;
         token.cancel();
+        record_stop(*turn_id).await;
         Some(*turn_id)
+    }
+
+    /// Read the cancellation reason after any Stop has recorded its questions.
+    pub async fn cancellation_reason(&self, turn_id: Uuid) -> &'static str {
+        match &*self.slot.lock().await {
+            Slot::Running {
+                turn_id: running,
+                stop_requested: true,
+                ..
+            } if *running == turn_id => super::STOPPED_BY_PERSON,
+            _ => "turn cancelled",
+        }
     }
 
     /// Whether a turn holds this session, running or delivering its ending.
@@ -421,6 +432,28 @@ mod tests {
     use crate::turn::{TurnInput, cancel_turn, claim_person_turn};
     use swage_protocol::client::{turn::MessageAttachment, websocket::ServerEvent};
     use swage_storage::{MessageOrigin, NewQueuedTurnInput};
+
+    #[tokio::test]
+    async fn stop_signals_execution_before_recording_questions() {
+        let ownership = TurnOwnership::default();
+        let session = ownership.session(Uuid::new_v4());
+        let turn_id = Uuid::new_v4();
+        let token = CancellationToken::new();
+        let owner = session.claim().await.unwrap().start(turn_id, token.clone());
+        assert_eq!(
+            session
+                .stop(async |id| {
+                    assert_eq!(id, turn_id);
+                    assert!(token.is_cancelled());
+                })
+                .await,
+            Some(turn_id)
+        );
+        assert_eq!(
+            owner.conclude(TurnState::Completed).await,
+            TurnState::Cancelled
+        );
+    }
 
     #[tokio::test]
     async fn a_completed_owner_cannot_drain_past_a_stop_during_admission() {

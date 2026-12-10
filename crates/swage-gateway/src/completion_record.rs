@@ -240,7 +240,8 @@ impl CompletionAccount {
             }
             StreamChunk::Error { message }
             | StreamChunk::ProviderClientUnavailable { message }
-            | StreamChunk::ProviderCallStopped { message } => {
+            | StreamChunk::ProviderRedirected { message }
+            | StreamChunk::ProviderCallStopped { message, .. } => {
                 self.error = Some(message.clone());
             }
             StreamChunk::ProviderAnomaly { message } => {
