@@ -918,6 +918,12 @@ pub(crate) fn carry_data_root_store(root: &std::path::Path) -> Result<(), String
         .map_err(|error| storage_open_error(&store, &error))
 }
 
+/// Whether the store under the data root `root` is being carried forward by
+/// a gateway that holds the root.
+pub(crate) fn data_root_carry_in_progress(root: &std::path::Path) -> bool {
+    swage_storage::SqliteStorage::carry_in_progress(&root.join(STORE_FILE))
+}
+
 /// What an operator is told of a store this build will not open: whose
 /// form its schema has, as far as this build knows it, and what to do. The
 /// schema tells the form apart, not which build wrote the store.

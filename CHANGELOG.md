@@ -253,10 +253,10 @@ All notable changes to Swage are documented in this file.
   stored data and configuration. While this release's schema is 0.0.2's,
   the store is opened as it is; once it differs, the store is rebuilt in
   this release's form with every row, rows a killed gateway left only in
-  its write-ahead log included. The 0.0.2 store is only read while the new
-  one is built beside it, so a rebuild that fails or is cut off leaves every
-  byte of it, and a start cut off after the rebuild finished puts the new
-  store in place at the next start. A store whose schema is 0.0.1's, or one
+  its write-ahead log included. The new store is built beside the 0.0.2 one,
+  which is only read, and then replaces its rows in one transaction, so a
+  rebuild that fails leaves every byte of the 0.0.2 store and one cut off
+  leaves its rows as 0.0.2 wrote them. A store whose schema is 0.0.1's, or one
   no release shipped, as a build of main between releases or a later build
   may write, is still refused, now before anything under the data root is
   written: `swage gateway start` and `swage gateway restart` write no log
@@ -270,7 +270,9 @@ All notable changes to Swage are documented in this file.
   owed a rebuild is rebuilt by the start command before the gateway starts,
   which says so, and a detached gateway that does not become ready within
   the start's wait is stopped rather than left running behind a reported
-  failure.
+  failure. A restart through a systemd service waits for a gateway still
+  rebuilding its store, however long that takes, rather than report a
+  failure while it goes on.
 - The built-in browser offers three tools. `browser_act` handles clicks,
   typing, selections and scrolling alongside `browser_navigate` and
   `browser_snapshot`. Explicit grants and approval settings use

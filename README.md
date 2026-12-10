@@ -276,9 +276,10 @@ order. The data root contains:
   one schema definition in a single transaction. A store whose schema is
   that of a release this build carries forward from is opened as it is
   where that schema is still this build's, and otherwise rebuilt in this
-  build's form with all its rows. The release's store is only read while the
-  new one is built beside it, so a rebuild that fails or is cut off leaves it
-  as it was. Any other store is refused before anything under the data root
+  build's form with all its rows: the new store is built beside the
+  release's, which is only read, and then replaces its rows in one
+  transaction, so a rebuild that fails or is cut off leaves the release's
+  rows as they were. Any other store is refused before anything under the data root
   is written, and the refusal says whose schema the store has, as far as
   this build knows, and what to do. One gateway, or one start, holds a data
   root at a time.

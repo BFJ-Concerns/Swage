@@ -20,11 +20,13 @@ pub async fn run(args: &RestartArgs) -> Result<(), ClientError> {
                 // The service starts the gateway again on the root the
                 // running one has; where that root cannot be read, nothing
                 // here can tell what the service would refuse.
+                let data_root =
+                    super::recovery::recover_gateway_lifecycle_environment(metadata.pid)
+                        .ok()
+                        .map(|environment| environment.swage_home().to_path_buf());
                 let admit = || {
-                    if let Ok(environment) =
-                        super::recovery::recover_gateway_lifecycle_environment(metadata.pid)
-                    {
-                        refuse_unknown_store(environment.swage_home())?;
+                    if let Some(root) = &data_root {
+                        refuse_unknown_store(root)?;
                     }
                     if recovered {
                         super::recovery::restore_metadata(&metadata, &metadata_path);
@@ -32,7 +34,7 @@ pub async fn run(args: &RestartArgs) -> Result<(), ClientError> {
                     Ok(())
                 };
                 return service
-                    .restart(args, &metadata, &metadata_path, admit)
+                    .restart(args, &metadata, &metadata_path, admit, data_root.as_deref())
                     .await;
             }
             let environment =
