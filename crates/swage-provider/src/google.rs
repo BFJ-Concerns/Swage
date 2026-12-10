@@ -678,7 +678,7 @@ impl GoogleProvider {
                                 parts.push(text_part(text, None));
                             }
                             ContentPart::ImageUrl { url } => {
-                                parts.push(Self::image_part(url));
+                                parts.extend(Self::image_part(url));
                             }
                             ContentPart::Text { .. } => {}
                         }
@@ -785,37 +785,37 @@ impl GoogleProvider {
     /// `fileData.fileUri`, which addresses a resource already held by the
     /// Google File API. Gemini fetches nothing, so the intake gate admits
     /// only references of those two forms.
-    fn image_part(url: &str) -> GeminiPart {
-        if let Some((mime_type, data)) = url.strip_prefix("data:").and_then(|data_url| {
+    fn image_part(url: &str) -> Option<GeminiPart> {
+        let (inline_data, file_data) = if let Some(data_url) = url.strip_prefix("data:") {
             let (metadata, data) = data_url.split_once(',')?;
             let mime_type = metadata.strip_suffix(";base64")?;
-            (!mime_type.is_empty()).then_some((mime_type, data))
-        }) {
-            GeminiPart {
-                text: None,
-                inline_data: Some(GeminiBlob {
+            if mime_type.is_empty() || data.is_empty() {
+                return None;
+            }
+            (
+                Some(GeminiBlob {
                     mime_type: mime_type.to_string(),
                     data: data.to_string(),
                 }),
-                file_data: None,
-                function_call: None,
-                function_response: None,
-                thought_signature: None,
-                thought: None,
-            }
+                None,
+            )
         } else {
-            GeminiPart {
-                text: None,
-                inline_data: None,
-                file_data: Some(GeminiFileData {
+            (
+                None,
+                Some(GeminiFileData {
                     file_uri: url.to_string(),
                 }),
-                function_call: None,
-                function_response: None,
-                thought_signature: None,
-                thought: None,
-            }
-        }
+            )
+        };
+        Some(GeminiPart {
+            text: None,
+            inline_data,
+            file_data,
+            function_call: None,
+            function_response: None,
+            thought_signature: None,
+            thought: None,
+        })
     }
 
     /// Build the request body for a text-only completion.
@@ -1403,6 +1403,11 @@ mod tests {
                 }}
             ])
         );
+    }
+
+    #[test]
+    fn image_part_rejects_an_empty_inline_payload() {
+        assert!(GoogleProvider::image_part("data:image/png;base64,").is_none());
     }
 
     #[test]
