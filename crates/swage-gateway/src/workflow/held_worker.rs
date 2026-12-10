@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use serde_json::Value;
-use swage_storage::{NewWorkflowJournalIntent, Storage, WorkflowJournalRecord};
+use swage_storage::{NewWorkflowJournalIntent, WorkflowJournalRecord};
 use swage_workflow::{AgentCallRequest, HeldWorkerOpen, journal_args_hash};
 use uuid::Uuid;
 
@@ -276,20 +276,11 @@ pub(super) fn held_worker_staleness_reading(
     })
 }
 
-/// Close every worker the run still holds open.
-///
-/// Run at every terminal outcome — return, throw, or cancellation — so a
-/// worker outlives its run by no path. A parked run is deliberately not
-/// terminal: it resumes, and its workers are stored sessions that must still
-/// be there when it does.
-pub(super) async fn close_open_held_workers(storage: &dyn Storage, run_id: Uuid) {
-    let journal = match storage.list_workflow_journal(run_id).await {
-        Ok(journal) => journal,
-        Err(error) => {
-            tracing::warn!(%run_id, %error, "could not read journal to close held workers");
-            return;
-        }
-    };
+/// Journal completions for workers still held when the run ends.
+pub(super) fn held_worker_closures(
+    journal: &[WorkflowJournalRecord],
+    run_id: Uuid,
+) -> Vec<(NewWorkflowJournalIntent, Value)> {
     let worker_id_of = |entry: &WorkflowJournalRecord| -> Option<Uuid> {
         entry
             .result
@@ -328,37 +319,26 @@ pub(super) async fn close_open_held_workers(storage: &dyn Storage, run_id: Uuid)
         .max()
         .unwrap_or(0)
         + 1;
-    for (next_seq, worker_id) in (first_seq..).zip(open) {
-        let request = serde_json::json!({
-            "action": "close", "worker_id": worker_id, "closed_by": "run_end",
-        });
-        let intent = storage
-            .create_workflow_journal_intent(NewWorkflowJournalIntent {
+    (first_seq..)
+        .zip(open)
+        .map(|(seq, worker_id)| {
+            let request = serde_json::json!({
+                "action": "close", "worker_id": worker_id, "closed_by": "run_end",
+            });
+            let intent = NewWorkflowJournalIntent {
                 run_id,
-                seq: next_seq,
+                seq,
                 kind: "worker".into(),
                 args_hash: journal_args_hash(&request),
                 request,
                 effect_kind: None,
                 idempotency_key: None,
                 target_kind: None,
-            })
-            .await;
-        match intent {
-            Ok(intent) => {
-                let result = serde_json::json!({ "worker_id": worker_id, "closed_by": "run_end" });
-                if let Err(error) = storage
-                    .complete_workflow_journal_entry(intent.id, result)
-                    .await
-                {
-                    tracing::warn!(%run_id, %worker_id, %error, "could not record held-worker closure");
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%run_id, %worker_id, %error, "could not record held-worker closure");
-            }
-        }
-    }
+            };
+            let result = serde_json::json!({ "worker_id": worker_id, "closed_by": "run_end" });
+            (intent, result)
+        })
+        .collect()
 }
 
 #[cfg(test)]

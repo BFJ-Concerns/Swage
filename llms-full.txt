@@ -3993,11 +3993,11 @@ override, but `undefined` at the call site falls back to the default.
 | `deliverEvents(upToSeq)` | `Promise<Value>` | Stamps pending events as delivered up to a sequence number. |
 | `parallel(thunks)` | `Promise<Array>` | `Promise.all` with per-thunk worker-failure swallowing (a failed worker collapses its slot to `null`). A pre-spawn author error propagates and fails the run. |
 | `pipeline(items, ...stages)` | `Promise<Array>` | Per-item stage chain; a failed worker collapses that item to `null` at the failing stage. A pre-spawn author error propagates and fails the run. |
-| `budgetSnapshot()` | `Promise<Value>` | Journalled budget reading. Returns `{spent, remaining, working_remaining, closing_remaining, winding_down, per_route, usage_unavailable_calls}`. The `per_route` map is empty without explicit route budgets. |
+| `budgetSnapshot()` | `Promise<Value>` | Journalled budget reading, the one safe to branch on. Returns `{spent, remaining, working_remaining, closing_remaining, winding_down, per_route, usage_unavailable_calls}`. The top-level fields are the fallback ledger's; each configured route's balance is its entry in `per_route`, which is empty without explicit route budgets. |
 | `workerPlacements()` | `Promise<{paths: string[]}>` | Journalled list of isolated worktree paths from completed placement entries for this run. |
 | `capturedSources()` | `Promise<{sources: Array<{url, observation_id}>}>` | Journalled list of captured URLs and their observation ids for this run's agent calls. Only present when `capabilities.captured_sources` is true. |
 | `budget.spent()` | `number` | Synchronous, not journalled — NOT safe for branching (replay sees end-state values). |
-| `budget.remaining()` | `number \| undefined` | The fallback ledger's unused allowance, the same figure as `budgetSnapshot().remaining`: counted to the closing limit once a wind-down begins, and `undefined` without a fallback ceiling or with fallback usage unavailable. A route's is in `budgetSnapshot().per_route`. Synchronous, not journalled — NOT safe for branching. |
+| `budget.remaining()` | `number \| undefined` | The fallback ledger's unused allowance, the same figure as `budgetSnapshot().remaining`: counted to that ledger's closing limit once it winds down, and `undefined` without a fallback ceiling or with fallback usage unavailable. A configured route's wind-down does not move it; a route's balance is in `budgetSnapshot().per_route`. Synchronous, not journalled — NOT safe for branching. |
 | `log(message)` | — | Records via `host.record("log", ...)`. `console.log/warn/error` alias this. |
 | `phase(title)` | — | Records via `host.record("phase", ...)`. |
 
@@ -4196,36 +4196,51 @@ their respective workflow grants.
 Every host call that could produce a different result on replay is
 journalled as a write-ahead intent — with one deliberate exception:
 `budget.spent()` and `budget.remaining()` are live synchronous reads of
-a reading the command loop refreshes as each agent call settles and as a
-wind-down begins, not journalled commands. `budget.spent()` adds the settled
-spend of the fallback ledger and every configured route ledger.
+a reading the command loop refreshes as each agent call settles and as the
+fallback ledger's wind-down begins, not journalled commands.
+`budget.spent()` adds the settled spend of the fallback ledger and every
+configured route ledger.
 `budget.remaining()` is the fallback ledger's unused allowance, the figure
 `budgetSnapshot()` gives as its top-level `remaining`. A route's unused
 allowance is never added into it and is read from that route's entry in
 `per_route`.
 
-Both readings count down to `max_total_tokens` until a wind-down begins and
-to the closing limit from then on. The reading that begins the wind-down is
-already on the closing side: a `budgetSnapshot()` that begins one returns the
-closing allowance in `remaining` and in `closing_remaining`, with
+Both readings follow the fallback ledger's wind-down and no other. They
+count down to the top-level `max_total_tokens` until that ledger winds down
+and to its closing limit from then on. The reading that begins the wind-down
+is already on the closing side: a `budgetSnapshot()` that begins one returns
+the closing allowance in `remaining` and in `closing_remaining`, with
 `working_remaining: 0`, and `budget.remaining()` gives that figure from then
-on, as it does after an agent call refused with `BudgetWindDownError`. A
-working call that settles after the wind-down raises the closing limit by
-what it spent, so it leaves `remaining` where it was.
+on, as it does after an agent call on the fallback ledger is refused with
+`BudgetWindDownError`. A working call that settles after the wind-down raises
+the closing limit by what it spent, so it leaves `remaining` where it was.
+
+A configured route's wind-down refuses its call with the same
+`BudgetWindDownError` and moves neither reading: `budget.remaining()`, and
+the snapshot's top-level `remaining`, `working_remaining`,
+`closing_remaining` and `winding_down`, stay where the fallback ledger has
+them. The route's balance is read from its entry in `per_route`
+(*Per-route budgets*).
 
 `budget.remaining()` is `undefined` in two cases: the run has no top-level
-`max_total_tokens`, or a call on the fallback ledger settled with its usage
-unavailable. In the second the ledger's spend is missing that call's tokens,
-and the read gives no figure in place of one that is too high. The snapshot
-gives `remaining: null` in the same two cases and counts the second in
-`usage_unavailable_calls`.
+`max_total_tokens`, or the fallback ledger's usage is unavailable, because a
+call it admitted settled with spend the record cannot vouch for in full. That
+call may have completed without full usage from its provider or from its
+declared fallback attempts, failed, or been cut short (*Usage*). The ledger's
+spend is then missing tokens, and the read gives no figure in place of one
+that is too high. The snapshot gives `remaining: null` in the same two cases
+and counts the second in `usage_unavailable_calls`. Unavailable usage on a
+route's ledger leaves `budget.remaining()` as it was and makes that route's
+`per_route` balances `null`.
 
 The live reads exist for informational display. Branching on them is unsafe
 because replay sees end-state values: a resumed run starts them from all
-the spend its journal holds, and from any wind-down recorded there, before
-the script has replayed a single call. The journalled route for budget reads is
-`budgetSnapshot()`, which records the reading so replay returns the same
-values the original run saw.
+the spend its journal holds, and from any fallback wind-down recorded there,
+before the script has replayed a single call. A script branches on
+`budgetSnapshot()`, the journalled read: its `budget` entry records the
+whole reading, `per_route` included, and replay returns that recorded
+reading in place of a fresh one, so the branch goes the way it went in the
+original run.
 
 1. **Intent** — `create_workflow_journal_intent` creates a row in status
    `started`.
@@ -4288,7 +4303,7 @@ rank, preserving the original interleaving for deterministic scripts.
 | `worker_placement` | Worker placement and `workerPlacements()` | Records placement operations and the run's worktree listing. |
 | `captured_sources` | `capturedSources()` | Records the source-list reading. |
 | `budget` | `budgetSnapshot()` | Recorded reading replayed, not re-read, to preserve branch determinism. |
-| `wind_down` | Agent admission | Written when an agent call finds the working allowance exhausted; that call is refused with `BudgetWindDownError`. A transition triggered by `budgetSnapshot()` writes no `wind_down` entry: the snapshot's own `budget` entry records `winding_down: true`. |
+| `wind_down` | Agent admission | Written when an agent call finds the working allowance exhausted; that call is refused with `BudgetWindDownError`. The completed entry names the ledger that wound down, `{"kind":"fallback"}` or `{"kind":"provider_route","provider_route":"…"}`, which the error does not. A transition triggered by `budgetSnapshot()` writes no `wind_down` entry: the snapshot's own `budget` entry records `winding_down: true`. |
 
 ### Effect recovery
 
@@ -4335,18 +4350,35 @@ and a closing reserve is configured, it records `wind_down`, latches
 `closing_limit`. `budgetSnapshot()` reports explicit route balances without
 latching their wind-down.
 
-When a provider reports no usage, the ledger adds no tokens,
-increments `usage_unavailable_calls` and reports unknown balances.
-Explicit route ledgers and a capped top-level ledger refuse later new
-calls. An uncapped top-level ledger can still admit them. The refusal
-throws `AgentCallError` with a message starting
-`BudgetUsageUnavailableError:`. Exhausting a ledger with no closing allowance left
-refuses new calls with `BudgetExceededError`.
+A route's wind-down is that route's alone. Calls on other routes and on the
+fallback ledger are admitted as before, and the fallback readings do not
+move: `budget.remaining()` and the snapshot's top-level `remaining`,
+`working_remaining`, `closing_remaining` and `winding_down` describe the
+fallback ledger whichever route has wound down. The refusal's error does not
+say which ledger raised it. A `budgetSnapshot()` taken after the refusal that
+reads `winding_down: false` shows it was a route's, and the completed
+`wind_down` journal entry names the ledger.
+
+A ledger is charged what each call it admitted is recorded as spending,
+whether the call completed, failed or was cut short (*Usage*). When the
+record cannot vouch for a call's whole spend, the ledger adds the tokens
+that are known, increments `usage_unavailable_calls` and reports unknown
+balances. This applies to completed, failed and cut-short calls, including
+a successful declared fallback whose first attempt has incomplete usage. Explicit route
+ledgers and a capped top-level ledger refuse later new calls. An uncapped
+top-level ledger can still admit them. The refusal throws `AgentCallError`
+with a message starting `BudgetUsageUnavailableError:`. Exhausting a ledger
+with no closing allowance left refuses new calls with `BudgetExceededError`.
 
 `budgetSnapshot()` reports balances for explicit routes in its `per_route`
 map. Each entry reports `{spent, remaining,
-closing_remaining, usage_unavailable_calls}`. The terminal budget record
-written at run completion carries the same per-route shape.
+closing_remaining, usage_unavailable_calls}` for that route's ledger alone:
+the top-level `spent` leaves route spend out, and `budget.spent()` is the
+one figure that adds every ledger's. `closing_remaining` is what the route's
+closing calls may still spend, before its wind-down and after. `remaining`
+and `closing_remaining` are `null` while the route's usage is unavailable.
+The terminal budget record written at run completion carries the same
+per-route shape.
 
 Validation at `start_run` (`validate_budget`): a `per_route` key must not be
 blank, and `reserved_closing_tokens` on a route requires `max_total_tokens`
@@ -4741,8 +4773,25 @@ never read as a call that made no provider request.
 | Variant | Fields | Meaning |
 |---|---|---|
 | `known` | `input_tokens`, `output_tokens` | The provider reported token counts. |
-| `recorded_spend` | `tokens`, `incomplete` | Combined tokens recorded for a failed call. When `incomplete` is true, the recorded count is a lower bound. |
+| `recorded_spend` | `tokens`, `incomplete` | Recorded input and output tokens combined, including spend from the first attempt when a declared fallback succeeds. |
 | `unavailable` | `reason` | Usage is not known. |
+
+A failed or cut-short call reads one of three ways, and each is a different
+fact:
+
+- `recorded_spend` with `incomplete: false`: `tokens` is the call's whole
+  spend. `tokens: 0` here is a known zero, a call that made no provider
+  request or whose provider reported none spent, and is not an absent
+  record.
+- `recorded_spend` with `incomplete: true`: part of the spend is known and
+  part went unreported, as when one of several attempts or rounds returned no
+  usage. `tokens` is a lower bound.
+- `unavailable` with reason `call_did_not_settle`: nothing of the spend was
+  recorded. It is never read as zero.
+
+The ledger that admitted the call is charged `tokens` in the first two
+cases and counts the call in `usage_unavailable_calls` in the last two,
+where its whole spend is not known (*Per-route budgets*).
 
 `WorkflowUsageUnavailableReason` values: `provider_reported_no_usage` (the
 turn completed without token counts from the provider) and

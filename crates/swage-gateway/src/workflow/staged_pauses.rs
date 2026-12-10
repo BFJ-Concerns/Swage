@@ -153,6 +153,15 @@ pub(super) const PAUSE_AFTER_HOLD_SETTLEMENT: &str = "hold-settlement";
 /// Between reading a run to cancel and claiming its cancellation.
 pub(super) const PAUSE_BEFORE_CANCELLATION_CLAIM: &str = "cancellation-claim";
 
+/// After start is announced and before the engine can run.
+pub(super) const PAUSE_AFTER_START_ANNOUNCEMENT: &str = "start-announcement";
+
+/// After the engine hands back its result and before the host loop drains.
+pub(super) const PAUSE_BEFORE_HOST_DRAIN: &str = "host-drain";
+
+/// After parked cancellation commits and before its caller can return.
+pub(super) const PAUSE_AFTER_PARKED_CANCELLATION: &str = "parked-cancellation";
+
 /// Between a hold opening and the durable park it asks for.
 pub(super) const PAUSE_BEFORE_HOLD_PARK: &str = "hold-park";
 

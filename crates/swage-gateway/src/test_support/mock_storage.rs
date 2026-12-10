@@ -340,15 +340,6 @@ impl swage_storage::WorkflowStore for MockStorage {
         }
         Ok(())
     }
-    async fn cut_short_workflow_journal_entry(
-        &self,
-        _: Uuid,
-        _: serde_json::Value,
-        _: &str,
-        _: Option<serde_json::Value>,
-    ) -> Result<swage_storage::WorkflowJournalRecord, StorageError> {
-        unimplemented!()
-    }
     async fn list_workflow_runs(
         &self,
         _: Uuid,
@@ -372,14 +363,11 @@ impl swage_storage::WorkflowStore for MockStorage {
     ) -> Result<(), StorageError> {
         unimplemented!()
     }
-    async fn try_cancel_parked_workflow_run(
+    async fn try_finalise_workflow_run(
         &self,
         _: Uuid,
-        _: serde_json::Value,
-        _: Option<&str>,
-        _: Option<serde_json::Value>,
-        _: std::collections::HashMap<Uuid, serde_json::Value>,
-    ) -> Result<bool, StorageError> {
+        _: swage_storage::model::WorkflowRunFinalisation,
+    ) -> Result<Option<Vec<swage_storage::WorkflowJournalRecord>>, StorageError> {
         unimplemented!()
     }
     async fn record_gateway_interruption(

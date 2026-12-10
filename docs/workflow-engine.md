@@ -335,17 +335,18 @@ calls on the route are checked against the closing limit.
 `budgetSnapshot()` reports these route balances. Only an agent call can
 start wind-down on an explicit route.
 
-The top-level budget includes tokens reported for failed worker calls.
-This includes usage from replies rejected by an output schema and usage
-from a successful turn whose worktree could not be finished. A worker
-that fails during setup before requesting a provider costs zero. When a
-failed call makes a provider request and usage is missing, the known
-spend still counts and the budget reading records the call as incomplete.
-The journal preserves that accounting when the run resumes.
+A failed or cut-short worker is charged to the ledger that admitted it.
+This includes tokens from replies rejected by an output schema and from a
+successful turn whose worktree could not be finished. A worker that fails
+before requesting a provider costs zero. If the record cannot account for
+all the tokens, the ledger adds the known spend, increments
+`usage_unavailable_calls` and reports unknown balances. The ledger uses
+the same spend when replay rebuilds it from the journal.
 
-Declared fallback models that resolve to a routed provider entry are admitted
-against that entry's ledger. When a provider reports no usage, the ledger
-adds no tokens, increments `usage_unavailable_calls` and reports unknown balances.
+A declared fallback is checked against its provider's route. When the
+fallback succeeds, the completed call's usage includes the primary
+attempt's recorded spend. The completed call settles on the served route,
+or the shared ledger if that route has no configured budget.
 Explicit route ledgers and a capped top-level ledger refuse later new
 calls. An uncapped top-level ledger can still admit them. The refusal
 throws `AgentCallError` with a message starting
@@ -412,6 +413,9 @@ route ledgers. `budget.remaining()` and the snapshot's top-level `remaining`
 give the fallback ledger's unused allowance. They count down to
 `max_total_tokens` until wind-down, then to the closing limit, including on
 the snapshot that starts wind-down. Route allowances appear in `per_route`.
+A configured route's `BudgetWindDownError` leaves the fallback reading
+where it was. Read that route's closing allowance from its
+`per_route` entry. The wind-down journal entry names the ledger.
 The live read returns `undefined` when there is no fallback ceiling or
 fallback usage is unavailable. Branch on the snapshot during replay because
 live reads reflect end-state values.
@@ -617,11 +621,17 @@ settles) but always present in the run detail.
 
 ### Usage
 
-A call can carry known input and output token counts, recorded spend on a
-failed call, or unavailable usage with a reason. Failed spend is a combined
-token count. If some attempts or rounds have unknown usage, the count is
-the amount recorded so far and the total is unknown. Both the live entry
-event and the run detail carry the recorded spend.
+A call can carry known input and output token counts, a combined
+`recorded_spend` count, or unavailable usage with a reason. A failed or
+cut-short worker keeps the tokens its turns recorded, including a known
+zero. If some attempts or rounds have unknown usage, `incomplete: true`
+marks the recorded total as a lower bound. Both the live entry event and
+the run detail carry the recorded spend.
+
+The final budget reading is committed with the terminal run state,
+account and any cut-short journal settlements. A failure to write those
+records leaves the run available to resume, with unfinished journal
+entries still available for replay.
 
 The reason `provider_reported_no_usage` means the turn completed without
 token counts from the provider. The reason `call_did_not_settle` means the
