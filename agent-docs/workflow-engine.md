@@ -726,10 +726,31 @@ loop that never yields. The engine returns `WorkflowEngineError::Cancelled`.
 
 Send `POST /api/workflow-runs/{id}/cancel` with no body. It returns
 a `WorkflowRun`; refetch the run to observe active cancellation settle.
-The gateway signals the engine for an active run. For a run that is still
-parked, `try_cancel_parked_workflow_run` writes the terminal account, settles
-open entries and sets `cancelled` in one transaction. An `interrupted` run
-must resume before it can be cancelled (HTTP 409).
+The request runs detached from its caller (`cancellation::cancel_workflow_run`),
+so a dropped connection cannot leave a cancellation half-written.
+
+- **A run with an engine generation.** The gateway records the
+  `cancellation_requested` audit event and calls
+  `ActiveWorkflowRun::request_stop` under the active-run lock, which marks
+  the Stop and cancels the engine's halt together. A generation stays
+  stoppable until its supervisor (`engine_supervision::supervise_generation`)
+  has written the ending, recorded a park, or left the run to resume. A
+  Stop before the engine's result ends the run `cancelled`; one after it,
+  while host work drains, halts that work and keeps the engine's ending. A
+  Stop that reaches a generation as it parks ends the parked run.
+- **A run with no engine.** A `parked` or `interrupted` run is ended by
+  `cancellation::cancel_without_engine`: one transaction, claimed on the
+  state the run was read in, writes the terminal account, settles open
+  entries, records the request and sets `cancelled`. Losing the claim to a
+  wake or a resume answers HTTP 409 and writes nothing.
+- **A stopped run whose ending was not written.** A failed finalisation
+  leaves the run `interrupted`. `resumption::resume_workflow_run_record`
+  ends any run carrying a `cancellation_requested` event as `cancelled`
+  instead of replaying it.
+
+A parent's cancellation stops its composed child through the same path
+(`child_run::PARENT_CANCELLATION_SOURCE`), so a parked child never wakes
+after its parent has stopped.
 
 ## Failure attribution and handover records
 
@@ -937,8 +958,11 @@ it in the journal result.
 
 When a run ends, the gateway assembles a `WorkflowRunTerminalAccount` —
 a single record of what ended it, where every worker stood, and what
-work survived. The engine supervisor persists the account before updating
-the run state. Readers can observe an account with a non-terminal state.
+work survived. `ending::finalise_workflow_run` writes the account, the
+terminal state, the last budget reading and the ending's audit events
+(`WorkflowRunFinalisation::audit_events`) in one transaction. Only
+`record_terminal_account`, for an `interrupted_without_resume` ending, writes
+an account beside a non-terminal state.
 
 Primary source: `crates/swage-protocol/src/client/workflow.rs`
 (`WorkflowRunTerminalAccount` and its children);

@@ -535,10 +535,21 @@ hash would change and replay would fail with a non-deterministic-call error.
 ## Cancellation
 
 Cancelling a running workflow stops the script while it runs or waits for a
-host call. Finalisation records the ending and settles open journal entries
-as cut short. If the run is still parked, the gateway writes the account,
-settles open entries and changes the state to `cancelled` in one transaction.
-An interrupted run needs to resume before it can be cancelled.
+host call, and halts the work it has in flight. A cancellation is accepted
+for as long as anything of the run is still working: one that arrives after
+the script has returned or thrown, while its workers are still finishing,
+halts them and leaves the run's ending the script's own. Finalisation records
+the ending and settles open journal entries as cut short.
+
+A parked run, or one a gateway stop interrupted and that has not resumed yet,
+has no engine to signal. The gateway ends it in its record: it writes the
+account, settles open entries, records who cancelled it and changes the state
+to `cancelled` in one transaction, so the run never wakes. A cancelled
+parent ends its composed child the same way, parked or not.
+
+A cancelled run whose ending could not be written — the write failed, or the
+gateway stopped first — is ended as cancelled the next time it is taken up,
+and its script never runs again.
 
 ## Failure attribution and handover records
 
@@ -678,8 +689,11 @@ record.
 
 When a run ends, the gateway assembles a terminal account — a single record
 of what ended it, where every worker stood at that moment, and what completed
-work survived. The gateway writes the account before updating the run state,
-so it can appear before the terminal state does.
+work survived. The gateway writes the account, the run's terminal state, its
+last budget reading and the audit event naming the ending in one transaction,
+so a reader finds all of them or none. The one exception is a run the gateway
+could not resume after an interruption: its account says so while the run
+keeps the state it was found in.
 
 ### How a run ended
 
