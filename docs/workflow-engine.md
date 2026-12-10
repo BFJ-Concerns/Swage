@@ -453,11 +453,12 @@ If further timers drain from the queue while parking is in progress, they join:
 ### The wake loop
 
 A background loop ticks every five seconds. Each pass first ends every
-parked run owed a cancellation, whether or not it is due (see
-Cancellation). It then lists interrupted runs and parked runs whose
-`wake_at` has arrived, ends those owed a cancellation and relaunches the
-rest by replaying their journals. A relaunch that fails before the script
-starts leaves the run interrupted for the next pass. The first pass runs
+parked run owed an ending — one its engine reached, or a cancellation —
+whether or not it is due (see Cancellation). It then lists interrupted runs
+and parked runs whose `wake_at` has arrived, ends those owed an ending and
+relaunches the rest by replaying their journals. A relaunch that fails
+before the script starts returns the run to interrupted for the next pass,
+trying that write again until it succeeds. The first pass runs
 immediately at gateway startup — the boot resume — picking up both stale
 interrupted runs and any parked runs that became due while the gateway was
 down.
@@ -551,18 +552,25 @@ the ending and settles open journal entries as cut short.
 A parked run, or one a gateway stop interrupted and that has not resumed yet,
 has no engine to signal. The gateway ends it in its record: it writes the
 account, settles open entries, records who cancelled it and changes the state
-to `cancelled` in one transaction, so the run never wakes. A cancelled
-parent ends its composed child the same way, parked or not, and its own
-ending waits until the child's Stop is written.
+to `cancelled` in one transaction, so the run never wakes.
+
+A cancelled parent stops its composed child too. A parked or interrupted
+child is ended in its record, and the parent's own ending waits until that
+is written. A running child is stopped through its engine and ends on its
+own, possibly after the parent: the parent's ending does not wait for it,
+and where the child's record of the Stop cannot be written, the child
+carries the parent's Stop until its ending can be written with it.
 
 A run whose ending fails to write keeps the outcome its script reached and
 writes it again until it succeeds; meanwhile the run stays `running`, with
-nothing of its ending visible, and open views are told it changed. If the
-gateway stops first, a cancelled run is ended as cancelled the next time it
-is taken up, and its script never runs again; a run stopped only during its
-drain is taken up again to the ending its script reached. A composed child
-whose parent has been stopped or has ended is ended rather than woken or
-resumed.
+nothing of its ending visible, and open views are told it changed. The
+gateway also records that outcome on its own, so a gateway that stops
+before the ending is written writes that same ending the next time the run
+is taken up, and the script never runs again. Only if neither could be
+written is the run treated as after a crash: a cancelled run is still ended
+as cancelled, and any other is replayed from its journal. A composed child
+whose parent has been stopped, has ended, or has reached an ending not yet
+written is ended rather than woken or resumed.
 
 ## Failure attribution and handover records
 
