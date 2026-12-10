@@ -510,7 +510,11 @@ Settings discovery and a plugin adapter's `models()` both return.
   is what Settings (`model_effort_choices`, `effort_choices`), `model_list`
   and `model_provider` (`effort_switches_reasoning`) and
   `ListedCapabilities::validated` (`EffortChoices::serves`) read, with
-  `switch_on` the level written for On (`Effort::SWITCH_ON`); and `ResolvedEffort::served_level` is `None` for `Enabled` as for
+  `switch_on` the level written for On (`Effort::SWITCH_ON`); Settings'
+  choices come from `ModelEndpointConfig::effort_choices`, which adds
+  `listed_default` (`listed_default_effort`: the listing's default a turn
+  takes, unset where a listing switch's on/off gives way to named levels),
+  and the page labels "From listing" from it; and `ResolvedEffort::served_level` is `None` for `Enabled` as for
   `Omitted`: the workflow attempt record and the `minEffort` check
   (`workflow/agent_call.rs`) read it, so a switched-on request counts as
   no named level. `runtime_launch::resolve_turn_effort` puts the
