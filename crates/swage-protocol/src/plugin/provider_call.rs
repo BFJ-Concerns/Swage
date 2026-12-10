@@ -9,9 +9,11 @@
 //!   is sent ([`ProviderCallRequest`]), and answers a [`RequestDecision`]:
 //!   send it as built, send other bytes in its place, or stop the call with
 //!   a reason the conversation shows.
-//! - `reply` is handed the reply in parts as it arrives, before the gateway
-//!   reads any of it ([`ProviderCallReply`]), and answers a
-//!   [`ReplyDecision`] for each part.
+//! - `reply`, which a wrapper may leave out, is handed the reply in parts
+//!   as it arrives, before the gateway reads any of it
+//!   ([`ProviderCallReply`]), and answers a [`ReplyDecision`] for each part.
+//!   Every call it was handed a request of ends in one last part: `end`
+//!   when the reply was read to its end, `unfinished` otherwise.
 //!
 //! The decisions use the words a hook's answer does: `continue`, `rewrite`
 //! and `veto`.
@@ -49,7 +51,9 @@ pub struct ProviderCallRequest {
     /// value, so a wrapper that keeps something between the request and its
     /// reply keeps it under this.
     pub call_id: Uuid,
-    /// The provider the request is for, by the name Settings lists it under.
+    /// The provider the request is for, by its configured id: the key it
+    /// has under `providers` in `config.toml`, which Settings shows beside
+    /// its name.
     pub provider: String,
     /// The HTTP method, in upper case.
     pub method: String,
@@ -57,8 +61,9 @@ pub struct ProviderCallRequest {
     /// without a user name or password and without a fragment.
     pub url: String,
     /// The request's headers as the gateway built them, by lower-case name,
-    /// without any that carries the provider's credential. A header whose
-    /// value is not text is left out.
+    /// without any that carries the provider's credential. A header that
+    /// appears more than once is handed once, its values joined with `, `
+    /// in the order they appear. A value that is not text is left out.
     pub headers: BTreeMap<String, String>,
     pub body: CallBytes,
     /// The session the call serves, where it serves one.
@@ -93,12 +98,15 @@ pub enum RequestDecision {
 }
 
 /// One part of a reply, in the order the parts arrive: the head once, then
-/// the body in as many parts as the endpoint sends it in, then the end.
+/// the body in as many parts as the endpoint sends it in, then the end. A
+/// call that ends any other way ends in `unfinished` instead, wherever it
+/// had reached.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ReplyPart {
-    /// The reply's status and headers, by lower-case name. A header whose
-    /// value is not text is left out.
+    /// The reply's status and headers, by lower-case name, a repeated
+    /// header's values joined with `, ` as a request's are. A value that is
+    /// not text is left out.
     Head {
         status: u16,
         headers: BTreeMap<String, String>,
@@ -108,6 +116,12 @@ pub enum ReplyPart {
     Body { bytes: CallBytes },
     /// The body has ended.
     End,
+    /// The call ended before its reply was read to the end: the request
+    /// could not be sent or was stopped by another wrapper, the reply
+    /// failed or was stopped, or whoever made the call went away. Nothing
+    /// more of the call arrives, and the answer is not read. It reaches a
+    /// wrapper only in the program that decided the call's request.
+    Unfinished,
 }
 
 /// One part of the reply to the call `call_id` names: what the wrapper's

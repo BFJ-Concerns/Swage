@@ -1107,23 +1107,33 @@ pub(crate) async fn record_termination(
     plugin: &str,
     serving: &str,
     reason: &str,
-    mut detail: serde_json::Value,
+    detail: serde_json::Value,
 ) {
+    let event = termination_event(session_id, plugin, serving, reason, detail);
+    if let Err(error) = storage.create_audit_event(event).await {
+        tracing::warn!(plugin, %error, "plugin termination could not be recorded");
+    }
+}
+
+/// The record of a plugin's isolate terminated while serving `serving`, for
+/// a caller that writes it with the records it belongs beside.
+pub(crate) fn termination_event(
+    session_id: Option<Uuid>,
+    plugin: &str,
+    serving: &str,
+    reason: &str,
+    mut detail: serde_json::Value,
+) -> NewAuditEvent {
     detail["reason"] = serde_json::Value::from(reason);
     detail["serving"] = serde_json::Value::from(serving);
-    if let Err(error) = storage
-        .create_audit_event(NewAuditEvent {
-            id: Uuid::new_v4().to_string(),
-            session_id,
-            entity_kind: "plugin".to_owned(),
-            entity_id: plugin.to_owned(),
-            event_kind: "plugin_terminated".to_owned(),
-            summary: format!("Plugin {plugin} was terminated serving {serving}: {reason}"),
-            metadata: detail,
-        })
-        .await
-    {
-        tracing::warn!(plugin, %error, "plugin termination could not be recorded");
+    NewAuditEvent {
+        id: Uuid::new_v4().to_string(),
+        session_id,
+        entity_kind: "plugin".to_owned(),
+        entity_id: plugin.to_owned(),
+        event_kind: "plugin_terminated".to_owned(),
+        summary: format!("Plugin {plugin} was terminated serving {serving}: {reason}"),
+        metadata: detail,
     }
 }
 
