@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import {
+  discoverProviderModels,
   getMemoryPage,
   listConversationTurns,
   listMemoryPages,
@@ -16,6 +17,9 @@ it.each([
   ["memory scope", () => listMemoryPages(null), "/api/memory/pages"],
   ["memory page", () => getMemoryPage("general/a & b", null), "/api/memory/page?reference=general%2Fa+%26+b"],
   ["recent sessions", () => listRecentSessions(null, false), "/api/sessions?archived=false"],
+  ["topic sessions", () => listRecentSessions(topic, true), `/api/sessions?topic_id=${topic}&archived=true`],
+  ["populated turn filters", () => listConversationTurns(topic, topic, "completed", "agent/a"), `/api/conversations/${topic}/turns?thread_id=${topic}&state=completed&agent_id=agent%2Fa`],
+  ["provider model search", () => discoverProviderModels("my/provider", "a & b"), "/api/settings/providers/my%2Fprovider/models?q=a+%26+b"],
   ["turn filters", () => listConversationTurns(topic, null, null, null), `/api/conversations/${topic}/turns`],
   ["empty task", () => listWorkflowRuns(topic, ""), `/api/topics/${topic}/workflow-runs?task=`],
   ["topic memory page", () => getMemoryPage("topic/a", topic), `/api/memory/page?reference=topic%2Fa&topic_id=${topic}`],

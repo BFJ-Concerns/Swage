@@ -4338,6 +4338,18 @@
         ],
         "type": "object"
       },
+      "ModelDiscoveryQuery": {
+        "description": "Optional search text for a saved or draft provider's model listing.",
+        "properties": {
+          "q": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "ModelDiscoveryResponse": {
         "properties": {
           "models": {
@@ -12469,6 +12481,38 @@
           }
         ]
       },
+      "WorkflowCapabilitiesResponse": {
+        "description": "Capabilities available through the gateway's configured defaults.",
+        "properties": {
+          "embeddings": {
+            "type": "boolean"
+          },
+          "image_generation": {
+            "type": "boolean"
+          },
+          "text": {
+            "type": "boolean"
+          },
+          "transcription": {
+            "type": "boolean"
+          },
+          "tts": {
+            "type": "boolean"
+          },
+          "vision": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "text",
+          "vision",
+          "embeddings",
+          "image_generation",
+          "tts",
+          "transcription"
+        ],
+        "type": "object"
+      },
       "WorkflowCutShortCause": {
         "description": "The run-end circumstance that cut a worker short.",
         "oneOf": [
@@ -15237,6 +15281,28 @@
           }
         },
         "summary": "Whether the gateway gates this connection and whether it is admitted."
+      }
+    },
+    "/api/capabilities": {
+      "get": {
+        "operationId": "get_workflow_capabilities",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkflowCapabilitiesResponse"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Read the capabilities of the gateway's configured defaults."
       }
     },
     "/api/channels": {

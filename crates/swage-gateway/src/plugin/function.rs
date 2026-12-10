@@ -380,6 +380,10 @@ impl PluginService {
         })
     }
 
+    /// The package serving the hook at `location` for the session in
+    /// `attribution`, drawn among the eligible ones where experimentation is
+    /// on there: `Ok(None)` where none serves, and `Err` with why where the
+    /// session's variant could not be chosen.
     pub(super) async fn select_hook(
         &self,
         storage: &dyn Storage,
@@ -388,9 +392,9 @@ impl PluginService {
         location: &str,
         topic_id: Option<Uuid>,
         attribution: Option<CompletionAttribution>,
-    ) -> Option<HookBinding> {
+    ) -> Result<Option<HookBinding>, String> {
         let Some(attribution) = attribution else {
-            return self.resolve_hook(attachment, topic_id, &attachment.plugin);
+            return Ok(self.resolve_hook(attachment, topic_id, &attachment.plugin));
         };
         let mut candidates: BTreeMap<_, _> = self
             .read()
@@ -419,7 +423,10 @@ impl PluginService {
         // A live draw may only include eligible implementations.
         let default =
             if config.is_enabled_for(location) && !candidates.contains_key(&attachment.plugin) {
-                *names.first()?
+                let Some(first) = names.first() else {
+                    return Ok(None);
+                };
+                *first
             } else {
                 &attachment.plugin
             };
@@ -434,14 +441,16 @@ impl PluginService {
             attribution.turn_id,
         )
         .await
-        .map_err(|error| tracing::warn!(%error, "hook function selection refused"))
-        .ok()?;
+        .map_err(|error| {
+            tracing::warn!(%error, "hook function selection refused");
+            error.to_string()
+        })?;
         let owner = if chosen.reason == SelectionReason::RecordUnavailable {
             &attachment.plugin
         } else {
             &chosen.variant
         };
-        candidates.remove(owner)
+        Ok(candidates.remove(owner))
     }
 }
 

@@ -383,12 +383,14 @@ async fn capabilities_hide_and_reject_unsupported_attachment_workflows() {
 
     let (capability_status, capability_body) = get_json(&router, "/api/capabilities").await;
     assert_eq!(capability_status, StatusCode::OK);
-    assert_eq!(capability_body["text"], true);
-    assert_eq!(capability_body["vision"], false);
-    assert_eq!(capability_body["embeddings"], false);
-    assert_eq!(capability_body["image_generation"], false);
-    assert_eq!(capability_body["tts"], false);
-    assert_eq!(capability_body["transcription"], false);
+    let capabilities: swage_protocol::client::host::WorkflowCapabilitiesResponse =
+        serde_json::from_value(capability_body).unwrap();
+    assert!(capabilities.text);
+    assert!(!capabilities.vision);
+    assert!(!capabilities.embeddings);
+    assert!(!capabilities.image_generation);
+    assert!(!capabilities.tts);
+    assert!(!capabilities.transcription);
 
     let (rejected_status, rejected_body) = post_json(
         &router,

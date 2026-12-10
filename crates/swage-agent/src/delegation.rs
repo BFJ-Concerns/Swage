@@ -589,7 +589,8 @@ impl DelegationExecutor {
                 };
 
                 // Execute using the child turn created before context assembly.
-                let result = agent.process_turn_streaming(turn_request, event_tx).await;
+                // Keep the child turn's execution state out of the delegation future.
+                let result = Box::pin(agent.process_turn_streaming(turn_request, event_tx)).await;
 
                 // Delegated events are not delivered to the parent's live
                 // stream, but their diagnostic audit data belongs in the

@@ -272,7 +272,9 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                     let session_id = session.id;
                     Box::new(move |_: swage_storage::TurnState| {
                         Box::pin(async move {
-                            super::tell_turn_end(&state, session_id, turn_id, None, None).await;
+                            if state.child_turn_ends.claim(turn_id) {
+                                super::tell_turn_end(&state, session_id, turn_id, None, None).await;
+                            }
                         }) as futures::future::BoxFuture<'static, ()>
                     })
                 });
@@ -396,8 +398,12 @@ impl GatewayDelegatedContextAssembler {
         let start_hooks = account(hooks_at(HookPoint::TurnStart).await);
         let end_hooks = account(hooks_at(HookPoint::TurnEnd).await);
         let session_id = session.id;
+        let ends = Arc::clone(&self.state.child_turn_ends);
         *observe_end = Some(Box::new(move |state| {
             Box::pin(async move {
+                if !ends.claim(turn_id) {
+                    return;
+                }
                 crate::plugin::slot::observe(
                     &end_hooks,
                     "turn_end",
@@ -936,6 +942,7 @@ pub(crate) async fn track_delegated_session(
                             None
                         }
                     };
+                    state.child_turn_ends.watch(turn_id);
                     let mut registration = RegisteredChild { state: state.clone(), session_id, turn_id, owner };
                     crate::service::announce_session_updated(&state.broadcast, session_id);
                     if let Some(sender) = forward_started { let _ = sender.send(started); }
@@ -974,9 +981,13 @@ pub(crate) async fn track_delegated_session(
 /// A delegated child holding its session. A Wait-mode child is awaited
 /// inside its parent's tool call, which is dropped when the parent is stopped;
 /// the child's execution goes with it. Dropped before its owner hands the
-/// session on, the registration records the child's turn as cancelled, tells
-/// its `turn_end` hooks and its open view so, and frees the session, so the child is not shown or
-/// treated as running afterwards. Its queue stays standing, as after any stop.
+/// session on, the registration records a running child's turn as cancelled,
+/// sets the child's thread idle, tells its open view, and frees the session,
+/// so the child is not shown or treated as running afterwards and takes its
+/// next message. Where its execution went before telling the child's
+/// `turn_end` hooks — whether or not the child had settled its own turn —
+/// the registration tells them, so they are told once. Its queue stays
+/// standing, as after any stop.
 struct RegisteredChild {
     state: AppState,
     session_id: Uuid,
@@ -984,8 +995,42 @@ struct RegisteredChild {
     owner: Option<super::ownership::OwnedTurn>,
 }
 
+/// Which registered delegated children have had their `turn_end` hooks told.
+/// A child is watched while its [`RegisteredChild`] stands, so the child's
+/// executor and the registration's cleanup, whichever comes to it, tell the
+/// child's end hooks once between them. A child not watched is told by its
+/// executor alone.
+#[derive(Default)]
+pub(crate) struct ChildTurnEnds(std::sync::Mutex<std::collections::HashMap<Uuid, bool>>);
+
+impl ChildTurnEnds {
+    fn entries(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<Uuid, bool>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn watch(&self, turn_id: Uuid) {
+        self.entries().insert(turn_id, false);
+    }
+
+    /// Take the telling of `turn_id`'s end: false where it was already told.
+    pub(crate) fn claim(&self, turn_id: Uuid) -> bool {
+        match self.entries().get_mut(&turn_id) {
+            Some(told) => !std::mem::replace(told, true),
+            None => true,
+        }
+    }
+
+    /// Stop watching `turn_id`, returning whether its end was told.
+    fn forget(&self, turn_id: Uuid) -> bool {
+        self.entries().remove(&turn_id).unwrap_or(false)
+    }
+}
+
 impl Drop for RegisteredChild {
     fn drop(&mut self) {
+        let told = self.state.child_turn_ends.forget(self.turn_id);
         let Some(owner) = self.owner.take() else {
             return;
         };
@@ -994,31 +1039,43 @@ impl Drop for RegisteredChild {
         std::mem::drop(tokio::spawn(async move {
             use swage_storage::TurnState;
             match state.storage.get_turn(turn_id).await {
-                Ok(Some(turn))
-                    if matches!(
-                        turn.state,
-                        TurnState::Pending
-                            | TurnState::Processing
-                            | TurnState::Delegating
-                            | TurnState::AwaitingApproval
-                    ) =>
-                {
-                    match state
-                        .storage
-                        .update_turn_state(turn_id, TurnState::Cancelled)
-                        .await
-                    {
-                        // The child's executor went with it before it could
-                        // tell its end hooks; they are told here.
-                        Ok(()) => {
-                            super::tell_turn_end(&state, session_id, turn_id, None, None).await;
+                Ok(Some(turn)) => {
+                    let settled = turn.state.is_terminal()
+                        || match state
+                            .storage
+                            .update_turn_state(turn_id, TurnState::Cancelled)
+                            .await
+                        {
+                            Ok(()) => true,
+                            Err(error) => {
+                                tracing::warn!(%turn_id, %error, "could not record a dropped delegated turn as cancelled");
+                                false
+                            }
+                        };
+                    // The child's agent went with its execution, so nothing
+                    // else returns its thread to idle.
+                    match state.storage.get(turn.thread_id).await {
+                        Ok(Some(thread))
+                            if thread.state == swage_storage::ThreadState::Processing =>
+                        {
+                            if let Err(error) = state
+                                .storage
+                                .update_state(turn.thread_id, swage_storage::ThreadState::Idle)
+                                .await
+                            {
+                                tracing::warn!(%turn_id, %error, "could not set a dropped delegated turn's thread idle");
+                            }
                         }
+                        Ok(_) => {}
                         Err(error) => {
-                            tracing::warn!(%turn_id, %error, "could not record a dropped delegated turn as cancelled");
+                            tracing::warn!(%turn_id, %error, "could not read a dropped delegated turn's thread");
                         }
                     }
+                    if settled && !told {
+                        super::tell_turn_end(&state, session_id, turn_id, None, None).await;
+                    }
                 }
-                Ok(_) => {}
+                Ok(None) => {}
                 Err(error) => {
                     tracing::warn!(%turn_id, %error, "could not read a dropped delegated turn");
                 }

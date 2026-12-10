@@ -177,6 +177,9 @@ fn typescript_bindings_are_regenerated() {
     client::settings::SettingsResponse::export_all(&cfg).expect("export settings");
     client::settings::EffortCapability::export_all(&cfg).expect("export effort capability");
     client::settings::SaveSettingsRequest::export_all(&cfg).expect("export save settings");
+    client::settings::ModelDiscoveryQuery::export_all(&cfg).expect("export model discovery query");
+    client::host::WorkflowCapabilitiesResponse::export_all(&cfg)
+        .expect("export workflow capabilities");
     client::settings::ModelDiscoveryResponse::export_all(&cfg).expect("export model discovery");
     client::settings::ProviderCapabilitiesRequest::export_all(&cfg)
         .expect("export provider capabilities request");
@@ -270,6 +273,9 @@ fn typescript_bindings_are_regenerated() {
     hosting::ApprovalDecisionRequest::export_all(&cfg).expect("export hosting approval decision");
     hosting::OperatorOverviewResponse::export_all(&cfg).expect("export operator overview");
     hosting::OperatorHistoryResponse::export_all(&cfg).expect("export operator history");
+    hosting::RunListQuery::export_all(&cfg).expect("export supervised run query");
+    hosting::RunListResponse::export_all(&cfg).expect("export supervised run list");
+    hosting::RunDetailResponse::export_all(&cfg).expect("export supervised run detail");
     hosting::AuditEventListResponse::export_all(&cfg).expect("export audit events");
     hosting::AgentDefinitionScopeQuery::export_all(&cfg).expect("export agent definition query");
     hosting::CreateAgentDefinitionRequest::export_all(&cfg)
@@ -647,15 +653,19 @@ fn write_schema<T: schemars::JsonSchema>(name: &str) {
 }
 
 /// Every JSON projection has the same byte representation across feature sets.
-fn write_json_projection(name: &str, mut document: serde_json::Value) {
-    document.sort_all_objects();
-    let rendered = serde_json::to_string_pretty(&document).expect("projection serialises") + "\n";
+fn write_json_projection(name: &str, document: serde_json::Value) {
+    let rendered = render_json_projection(document);
 
     let schema_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("schema")
         .join(name);
     std::fs::create_dir_all(schema_path.parent().expect("schema dir")).expect("create schema dir");
     std::fs::write(schema_path, rendered).expect("write schema document");
+}
+
+fn render_json_projection(mut document: serde_json::Value) -> String {
+    document.sort_all_objects();
+    serde_json::to_string_pretty(&document).expect("projection serialises") + "\n"
 }
 
 /// The one projection rule for `Option<T>` fields: the JSON Schema leaves

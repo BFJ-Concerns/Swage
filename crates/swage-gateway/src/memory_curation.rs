@@ -435,13 +435,16 @@ async fn curator_session_config(
 ///
 /// The pass's turn ends with the pass: the hooks at `turn_end` are told of
 /// it once the steps around the body have settled it, as completed or as
-/// failed by a step before or after the body.
-async fn run_curator_turn(
+/// failed by a step before or after the body, and once `record` has written
+/// what a pass that ran leaves on record. A request dropped while the hooks
+/// are told so leaves no pass without its record.
+async fn run_curator_turn<T>(
     state: &AppState,
     curator_session_id: Uuid,
     brief: String,
     plan: Option<crate::turn_graph::steps::StepFailurePlan>,
-) -> Result<CurationPass, GatewayError> {
+    record: impl AsyncFnOnce(CurationPass) -> Result<T, GatewayError>,
+) -> Result<T, GatewayError> {
     let graph = match &plan {
         Some(plan) => Arc::clone(&plan.graph),
         None => {
@@ -473,10 +476,14 @@ async fn run_curator_turn(
         turn_end.clone(),
     )
     .await;
+    let recorded = match pass {
+        Ok(pass) => record(pass).await,
+        Err(error) => Err(error),
+    };
     turn_end
         .tell(state, curator_session_id, turn_id, graph)
         .await;
-    pass
+    recorded
 }
 
 /// The pass [`run_curator_turn`] runs in its turn `ids.turn_id`.
@@ -1275,50 +1282,52 @@ async fn curate_thread(
     };
     let brief = transcript_brief(attended, parted_at.map(|_| thread_id), &unread);
     let curator_session_id = curator_session_for(state, attended).await?;
-    let pass = run_curator_turn(state, curator_session_id, brief, None).await?;
-
-    // The position advances only once the pass has run: a pass that fails
-    // leaves the stretch unread for the next one. The positions are one key
-    // the curator alone writes, so it is read fresh and written whole.
-    let mut positions = state
-        .storage
-        .get_session(attended.id)
-        .await?
-        .map(|session| metadata_positions(&session))
-        .unwrap_or_default();
-    positions.insert(thread_id.to_string(), json!(stretch.to));
-    *attended = state
-        .storage
-        .set_session_metadata_key(
-            attended.id,
-            CURATION_POSITIONS_METADATA_KEY,
-            serde_json::Value::Object(positions),
-        )
-        .await?;
-    record_pass(
-        state,
-        Some(attended.id),
-        &pass,
-        CurationTrigger::Idle,
-        Some(&stretch),
-        None,
-    )
-    .await?;
-
-    if !pass.entries_written.is_empty() {
-        append_platform_message(
+    let pass = run_curator_turn(state, curator_session_id, brief, None, async |pass| {
+        // The position advances only once the pass has run: a pass that fails
+        // leaves the stretch unread for the next one. The positions are one key
+        // the curator alone writes, so it is read fresh and written whole.
+        let mut positions = state
+            .storage
+            .get_session(attended.id)
+            .await?
+            .map(|session| metadata_positions(&session))
+            .unwrap_or_default();
+        positions.insert(thread_id.to_string(), json!(stretch.to));
+        *attended = state
+            .storage
+            .set_session_metadata_key(
+                attended.id,
+                CURATION_POSITIONS_METADATA_KEY,
+                serde_json::Value::Object(positions),
+            )
+            .await?;
+        record_pass(
             state,
-            PlatformMessage {
-                session_id: attended.id,
-                thread_id,
-                turn_id: None,
-                agent_id: attended.agent_id.clone(),
-                origin: MessageOrigin::Platform,
-                content: change_notice(&pass.entries_written, attended.topic_id),
-            },
+            Some(attended.id),
+            &pass,
+            CurationTrigger::Idle,
+            Some(&stretch),
+            None,
         )
         .await?;
-    }
+
+        if !pass.entries_written.is_empty() {
+            append_platform_message(
+                state,
+                PlatformMessage {
+                    session_id: attended.id,
+                    thread_id,
+                    turn_id: None,
+                    agent_id: attended.agent_id.clone(),
+                    origin: MessageOrigin::Platform,
+                    content: change_notice(&pass.entries_written, attended.topic_id),
+                },
+            )
+            .await?;
+        }
+        Ok(pass)
+    })
+    .await?;
     Ok(Some(pass))
 }
 
@@ -1347,23 +1356,25 @@ pub(crate) async fn apply_instruction_with_plan(
         return Err(GatewayError::ValidationError(reason));
     }
     let curator_session_id = create_curator_session(state, topic_id, None).await?;
-    let pass = run_curator_turn(
+    run_curator_turn(
         state,
         curator_session_id,
         instruction_brief(instruction),
         plan.clone(),
+        async |pass| {
+            record_pass(
+                state,
+                None,
+                &pass,
+                CurationTrigger::Instruction,
+                None,
+                plan.as_ref(),
+            )
+            .await?;
+            Ok(pass)
+        },
     )
-    .await?;
-    record_pass(
-        state,
-        None,
-        &pass,
-        CurationTrigger::Instruction,
-        None,
-        plan.as_ref(),
-    )
-    .await?;
-    Ok(pass)
+    .await
 }
 
 /// The scope a selector names, resolved to its topic row.
@@ -2355,12 +2366,38 @@ mod tests {
                     curated.metadata["on_step_failure"],
                     json!({ "review_memory": action })
                 );
+                // The pass is on record before its end hook is told, so a
+                // request dropped while the hook runs keeps the record.
+                let told_at = storage
+                    .list_audit_events()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|event| {
+                        event.event_kind == "plugin_hook_answer_unused"
+                            && event.metadata["point"] == "turn_end"
+                    })
+                    .expect("the end hook is told")
+                    .created_at;
+                assert!(
+                    curated.created_at < told_at,
+                    "{} recorded at {}, end hook told at {told_at}",
+                    curated.event_kind,
+                    curated.created_at
+                );
                 (pass.curator_session_id, Ok(pass))
             } else {
                 let session_id = create_curator_session(&state, topic.id, None)
                     .await
                     .unwrap();
-                let pass = run_curator_turn(&state, session_id, "Check memory".into(), plan).await;
+                let pass = run_curator_turn(
+                    &state,
+                    session_id,
+                    "Check memory".into(),
+                    plan,
+                    async |pass| Ok(pass),
+                )
+                .await;
                 (session_id, pass)
             };
             let thread = storage.list_by_session(session_id).await.unwrap().remove(0);
@@ -2610,9 +2647,11 @@ mod tests {
             );
         }
 
-        let error = run_curator_turn(&state, session_id, "Brief".into(), None)
-            .await
-            .expect_err("an unreadable topic configuration fails the pass");
+        let error = run_curator_turn(&state, session_id, "Brief".into(), None, async |pass| {
+            Ok(pass)
+        })
+        .await
+        .expect_err("an unreadable topic configuration fails the pass");
         let thread =
             crate::thread_selection::resolve_thread_for_session(storage.as_ref(), session_id, None)
                 .await
@@ -2623,9 +2662,11 @@ mod tests {
         assert_eq!(turns[0].failure_message, Some(error.to_string()));
 
         std::fs::remove_file(topic_dir.join("config.toml")).unwrap();
-        let pass = run_curator_turn(&state, session_id, "Brief".into(), None)
-            .await
-            .expect("the mended topic's next pass runs");
+        let pass = run_curator_turn(&state, session_id, "Brief".into(), None, async |pass| {
+            Ok(pass)
+        })
+        .await
+        .expect("the mended topic's next pass runs");
         assert_eq!(pass.reply, "Nothing to keep");
     }
 
@@ -2663,9 +2704,11 @@ mod tests {
         let session_id = create_curator_session(&state, topic.id, None)
             .await
             .unwrap();
-        run_curator_turn(&state, session_id, "Brief".into(), None)
-            .await
-            .unwrap();
+        run_curator_turn(&state, session_id, "Brief".into(), None, async |pass| {
+            Ok(pass)
+        })
+        .await
+        .unwrap();
         let events = storage
             .list_audit_events_by_session(session_id)
             .await
@@ -2706,12 +2749,24 @@ mod tests {
         let session_id = create_curator_session(&state, topic.id, None)
             .await
             .unwrap();
-        let first = run_curator_turn(&state, session_id, "First brief".into(), None)
-            .await
-            .unwrap();
-        let second = run_curator_turn(&state, session_id, "Second brief".into(), None)
-            .await
-            .unwrap();
+        let first = run_curator_turn(
+            &state,
+            session_id,
+            "First brief".into(),
+            None,
+            async |pass| Ok(pass),
+        )
+        .await
+        .unwrap();
+        let second = run_curator_turn(
+            &state,
+            session_id,
+            "Second brief".into(),
+            None,
+            async |pass| Ok(pass),
+        )
+        .await
+        .unwrap();
         assert_ne!(first.turn_id, second.turn_id);
         assert_eq!(second.reply, "Second pass");
         let events = storage

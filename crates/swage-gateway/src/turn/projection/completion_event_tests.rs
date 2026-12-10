@@ -10,7 +10,7 @@ use super::*;
 use crate::test_support::{
     CapturingProvider, MockStorage, SwageHomeGuard, make_state_with_config,
     make_state_with_config_and_storage, make_state_with_provider_and_root, make_state_with_session,
-    make_storage_with_session,
+    make_storage_with_session, with_mock_provider_entries,
 };
 use crate::turn::{TurnInput, process_turn};
 
@@ -146,7 +146,25 @@ async fn process_turn_logs_token_usage_at_completion() {
                     finish_reason: None,
                 },
             ];
-            let (state, session_id) = make_state_with_session(chunks).await;
+            let mut config = swage_config::ResolvedConfig::default();
+            config.models.default = "fixture".into();
+            config.models.entries.insert(
+                "fixture".into(),
+                swage_config::ModelEndpointConfig {
+                    model_id: "mock-model".into(),
+                    provider_id: "fixture-provider".into(),
+                    ..Default::default()
+                },
+            );
+            config.runtime.pricing.models.insert(
+                "mock-model".into(),
+                swage_config::model::ModelPricing {
+                    input_price_per_mtok: 2_000_000,
+                    output_price_per_mtok: 4_000_000,
+                },
+            );
+            let config = with_mock_provider_entries(config);
+            let (state, session_id) = make_state_with_config(chunks, config).await;
             let (tx, _rx) = mpsc::unbounded_channel();
 
             process_turn(
@@ -168,13 +186,20 @@ async fn process_turn_logs_token_usage_at_completion() {
         .iter()
         .find(|event| {
             *event.metadata.level() == tracing::Level::INFO
-                && event.metadata.fields().field("input_tokens").is_some()
+                && event.message() == Some("turn_complete")
         })
-        .unwrap_or_else(|| {
-            panic!("expected an INFO event with input_tokens; saw events: {events:?}")
-        });
-    assert!(usage.metadata.fields().field("output_tokens").is_some());
-    assert!(usage.metadata.fields().field("cost_microcents").is_some());
+        .unwrap_or_else(|| panic!("expected an INFO turn_complete event; saw events: {events:?}"));
+    for (field, expected) in [
+        ("input_tokens", "100"),
+        ("output_tokens", "50"),
+        ("cost_microcents", "Some(400)"),
+    ] {
+        assert_eq!(
+            usage.fields.get(field).map(String::as_str),
+            Some(expected),
+            "{field}"
+        );
+    }
 }
 
 #[tokio::test]

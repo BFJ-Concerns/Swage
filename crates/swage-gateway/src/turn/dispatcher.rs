@@ -2613,38 +2613,34 @@ mod tests {
             return;
         }
         if std::env::var_os("SWAGE_DEGRADED_PYTHON_CHILD").is_none() {
-            use std::os::unix::fs::PermissionsExt;
-            let root = tempfile::tempdir().unwrap();
-            // Move out of Cargo's deps directory so the real backend selection
-            // runs, including starting the fallback agent over IPC.
+            let executable = std::env::current_exe().unwrap();
+            let deps = executable.parent().unwrap();
+            let root = tempfile::tempdir_in(deps).unwrap();
+            // Run outside Cargo's deps directory to select the real backend.
+            // Linking to existing executables avoids a writable descriptor that
+            // a concurrent fork could retain and block exec with ETXTBSY.
             let binary = root.path().join("dispatcher-test");
-            std::fs::copy(std::env::current_exe().unwrap(), &binary).unwrap();
+            std::fs::hard_link(&executable, &binary).unwrap();
             let agent = root.path().join("agent");
-            std::fs::write(
-                &agent,
-                // The fallback child is given the constructed environment, so
-                // the path is written in rather than read from a variable.
-                format!(
-                    "#!/bin/sh\nif [ \"$1\" = {flag} ]; then shift; SWAGE_TEST_GOVERNED_PROGRAM=\"$*\"; export SWAGE_TEST_GOVERNED_PROGRAM; fi\nexec \"{}\" --exact {name} --nocapture\n",
-                    binary.display(),
-                    flag = swage_sandbox::SANDBOX_EXEC_FLAG,
+            std::os::unix::fs::symlink(
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/degraded-python-agent.sh"
                 ),
+                &agent,
             )
             .unwrap();
-            std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
             let runtime = swage_python::runtime_resolver::ResolvedPythonRuntime::resolve(
                 &swage_config::model::PythonExecuteToolConfig::default(),
             )
             .unwrap();
             // Outside the workspace and outside /tmp, which the policy
             // always leaves writable.
-            let outside =
-                tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
+            let outside = tempfile::tempdir_in(deps).unwrap();
             let output = std::process::Command::new(&binary)
                 .args(["--exact", name, "--nocapture"])
                 .env("SWAGE_DEGRADED_PYTHON_CHILD", "1")
                 .env("SWAGE_TEST_OUTSIDE", outside.path())
-                .env("SWAGE_TEST_DISPATCHER_BINARY", &binary)
                 .env("SWAGE_SANDBOX_AGENT_BINARY", agent)
                 .env("SWAGE_ENABLE_TEST_SANDBOX", "1")
                 .env("SWAGE_TEST_PYTHON", runtime.executable_path)

@@ -88,6 +88,8 @@ pub struct AppState {
     pub(crate) turn_event_deliveries: Arc<AsyncMutex<crate::turn_queue::TurnEventDeliveries>>,
     /// The session claim held from the pending turn's creation through terminal delivery.
     pub(crate) turn_ownership: Arc<crate::turn::ownership::TurnOwnership>,
+    /// Which registered delegated children have had their `turn_end` hooks told.
+    pub(crate) child_turn_ends: Arc<crate::turn::ChildTurnEnds>,
     pub(crate) session_authority: Arc<crate::session_authority::SessionAuthority>,
     /// Detached workflow runs addressable by run id for cancellation.
     pub active_workflow_runs: Arc<AsyncMutex<HashMap<Uuid, CancellationToken>>>,
@@ -369,6 +371,7 @@ impl AppState {
             config: config.clone(),
             turn_event_deliveries: Arc::new(AsyncMutex::new(HashMap::new())),
             turn_ownership: Arc::default(),
+            child_turn_ends: Arc::default(),
             session_authority: Arc::default(),
             active_workflow_runs: Arc::new(AsyncMutex::new(HashMap::new())),
             workflow_shutdown: CancellationToken::new(),
