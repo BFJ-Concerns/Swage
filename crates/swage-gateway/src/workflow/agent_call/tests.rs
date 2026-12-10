@@ -1700,11 +1700,20 @@ async fn timed_out_agent_call_is_cancelled_journalled_and_replayed_without_reinv
     );
 
     // Let the worker reach the provider before starting its real deadline.
-    // The provider holds the request open until the call is cancelled.
+    // The provider holds the request open until the call is cancelled. The
+    // call must be held at its deadline, or the timing is not the one staged.
     let deadline = workflow_pause_test_hook::install(PAUSE_BEFORE_AGENT_CALL_DEADLINE, run.id);
     launch_existing_run(state.clone(), run.clone(), source.into(), None)
         .await
         .expect("launch timed workflow run");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        deadline.entered.acquire(),
+    )
+    .await
+    .expect("the call reaches its deadline")
+    .expect("the deadline pause stays open")
+    .forget();
     wait_for_provider_requests(&provider, 1).await;
     deadline.release.add_permits(1);
     wait_for_terminal(&state, run.id).await;
