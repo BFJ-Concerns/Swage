@@ -73,6 +73,7 @@ pub mod memory;
 pub mod memory_curation;
 pub mod onboarding;
 pub mod operator;
+pub mod outbound_tls;
 pub mod page_token;
 mod permission_preset;
 pub mod plugin;
