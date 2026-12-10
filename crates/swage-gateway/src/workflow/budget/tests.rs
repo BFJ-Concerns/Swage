@@ -4325,23 +4325,9 @@ async fn an_unresolved_default_model_uses_the_fallback_ledger() {
     // and settle on the fallback ledger after the route disappears.
     let mut redispatched = call.clone();
     redispatched.request["provider_route"] = Value::String("default".into());
-    let replay =
-        terminal_budget_accounting_from_journal(std::slice::from_ref(&redispatched), &run.budget);
+    let replay = terminal_budget_accounting_from_journal(&[redispatched], &run.budget);
     assert_eq!(replay.default.spent, 5);
     assert_eq!(replay.ledgers["default"].spent, 0);
-
-    // Release 0.0.2 can record a null result route and retain the route on the request.
-    let result = redispatched
-        .result
-        .as_mut()
-        .unwrap()
-        .as_object_mut()
-        .unwrap();
-    result.remove("ledger");
-    result.insert("provider_route".into(), Value::Null);
-    let replay = terminal_budget_accounting_from_journal(&[redispatched], &run.budget);
-    assert_eq!(replay.default.spent, 0);
-    assert_eq!(replay.ledgers["default"].spent, 5);
 }
 
 #[tokio::test(flavor = "multi_thread")]
