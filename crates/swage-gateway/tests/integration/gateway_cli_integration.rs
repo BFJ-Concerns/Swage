@@ -580,3 +580,75 @@ async fn assert_cli_reports_refusal(
         "a responding gateway must not be called unresponsive: {stderr}"
     );
 }
+
+/// Every file under `directory`, by its path below it, with its bytes.
+fn files_below(directory: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let below = path.strip_prefix(directory).unwrap().display().to_string();
+                files.insert(below, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    files
+}
+
+/// A data root whose store another build made is refused by `gateway start`,
+/// detached or in the foreground, before anything under it is written: no
+/// log, no stale metadata cleared, no regenerated files, and the store in its
+/// one file as that build left it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn gateway_start_refuses_another_builds_data_root_leaving_its_bytes() {
+    let scratch = crate::support::scratch_tempdir();
+    let root = scratch.path().join("root");
+    let runtime = scratch.path().join("runtime");
+    std::fs::create_dir_all(root.join("generated")).unwrap();
+    std::fs::create_dir_all(root.join("run")).unwrap();
+    std::fs::create_dir_all(&runtime).unwrap();
+    std::fs::write(root.join("generated/kept.txt"), "as another build wrote it").unwrap();
+    {
+        let store = rusqlite::Connection::open(root.join("swage.db")).unwrap();
+        store
+            .execute_batch(
+                "PRAGMA journal_mode=DELETE; CREATE TABLE topics (id TEXT NOT NULL PRIMARY KEY);",
+            )
+            .unwrap();
+    }
+    // Metadata a killed gateway left: a start that took the root would clear it.
+    swage_client::runtime::RuntimeMetadata::new(999_999_999, "http://127.0.0.1:9".into())
+        .save_to(&root.join("run/metadata.json"))
+        .unwrap();
+    let before = files_below(&root);
+
+    for foreground in [false, true] {
+        let mut start = tokio::process::Command::new(env!("CARGO_BIN_EXE_swage"));
+        start
+            .env("SWAGE_HOME", &root)
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .args(["gateway", "start", "--host", "127.0.0.1", "--port", "0"])
+            .kill_on_drop(true);
+        if foreground {
+            start.arg("--foreground");
+        }
+        let output = start.output().await.unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(
+            !output.status.success(),
+            "refused (foreground: {foreground})"
+        );
+        assert!(stderr.contains("will not open the store"), "{stderr}");
+        assert!(stderr.contains("left as it was"), "{stderr}");
+        assert!(
+            files_below(&root) == before,
+            "the refused root keeps every file and byte (foreground: {foreground})"
+        );
+    }
+}
