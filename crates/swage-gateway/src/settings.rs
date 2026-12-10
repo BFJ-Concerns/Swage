@@ -124,10 +124,10 @@ fn settings_from_config(
                 .providers
                 .entries
                 .get(&model.provider_id)
-                .map_or(swage_core::EffortCapability::None, |provider| {
-                    model.served_effort(&provider.protocol)
-                })
-                .choices();
+                .map_or_else(
+                    || swage_core::EffortCapability::None.choices(),
+                    |provider| model.effort_choices(&provider.protocol),
+                );
             (id.clone(), choices)
         })
         .collect();
@@ -1008,10 +1008,28 @@ pub(crate) async fn change_catalogue_with_keys(
         &path,
     ));
     if !problems.is_empty() {
-        let problems: Vec<String> = problems.iter().map(ToString::to_string).collect();
+        // Everything the change would break is named at once: the
+        // install's own file, and each topic's or agent's beside it.
+        let next = next_runtime_config(
+            &previous_config,
+            NextCatalogue {
+                default_provider: default_provider.clone(),
+                providers: providers.clone(),
+                default_model: default_model.clone(),
+                models: models.clone(),
+                listings: listings.clone(),
+                generation_presets: generation_presets.clone(),
+                runtime: next_runtime.clone(),
+            },
+        );
+        let mut reasons: Vec<String> = problems.iter().map(ToString::to_string).collect();
+        let refused = scope_files::refusals(&state.config_root, &previous_config, &next);
+        if !refused.is_empty() {
+            reasons.push(scope_files::describe(&refused));
+        }
         return Err(ApiError::validation(format!(
             "invalid settings: {}",
-            problems.join("; ")
+            reasons.join("; ")
         )));
     }
     if let Some(parent) = path.parent() {
@@ -1044,44 +1062,26 @@ pub(crate) async fn change_catalogue_with_keys(
         .as_ref()
         .and_then(|providers| providers.entries.as_ref())
         .expect("settings save always writes provider entries");
-    let mut runtime_config = previous_config.clone();
-    runtime_config.providers.default = default_provider;
-    runtime_config.providers.entries = saved_providers.clone();
     let listings_changed = listings != previous_config.models.listings;
-    runtime_config.models = swage_config::ModelCatalogConfig {
-        default: default_model,
-        entries: models,
-        withheld: HashMap::new(),
-        listings,
-    };
-    runtime_config.models.serve(&runtime_config.providers);
-    runtime_config.generation.presets = generation_presets;
-    runtime_config.runtime = next_runtime;
+    let runtime_config = next_runtime_config(
+        &previous_config,
+        NextCatalogue {
+            default_provider,
+            providers: saved_providers.clone(),
+            default_model,
+            models,
+            listings,
+            generation_presets,
+            runtime: next_runtime,
+        },
+    );
 
-    // What a topic's or agent's own model row may set depends on its
-    // provider's protocol, so a protocol change is judged against those
-    // files too, where the catalogue validation above sees only the
-    // install's own.
-    let protocol_changed = runtime_config
-        .providers
-        .entries
-        .iter()
-        .any(|(id, provider)| {
-            previous_config
-                .providers
-                .entries
-                .get(id)
-                .is_some_and(|previous| previous.protocol != provider.protocol)
-        });
-    if protocol_changed {
-        let refused =
-            scope_files::files_refused_after(&state.config_root, &previous_config, &runtime_config);
-        if !refused.is_empty() {
-            return Err(ApiError::validation(format!(
-                "invalid settings: a topic's or agent's own configuration would no longer load under this provider change; change it there first: {}",
-                refused.join("; ")
-            )));
-        }
+    let refused = scope_files::refusals(&state.config_root, &previous_config, &runtime_config);
+    if !refused.is_empty() {
+        return Err(ApiError::validation(format!(
+            "invalid settings: {}",
+            scope_files::describe(&refused)
+        )));
     }
 
     let response = settings_from_config(runtime_config.clone(), false, state.managed_gateway)?;
@@ -1457,7 +1457,56 @@ pub(crate) async fn list_models(
                 .collect()
         }
     };
-    Ok(models)
+    named_models(models)
+}
+
+/// What a settings save makes of the catalogue and runtime settings.
+struct NextCatalogue {
+    default_provider: String,
+    providers: HashMap<String, swage_config::ProviderEndpointConfig>,
+    default_model: String,
+    models: HashMap<String, swage_config::ModelEndpointConfig>,
+    listings: swage_config::ModelListings,
+    generation_presets: HashMap<String, swage_config::GenerationPresetConfig>,
+    runtime: swage_protocol::client::runtime_settings::RuntimeSettings,
+}
+
+/// The running configuration a save of `next` over `previous` produces.
+fn next_runtime_config(
+    previous: &swage_config::ResolvedConfig,
+    next: NextCatalogue,
+) -> swage_config::ResolvedConfig {
+    let mut config = previous.clone();
+    config.providers.default = next.default_provider;
+    config.providers.entries = next.providers;
+    config.models = swage_config::ModelCatalogConfig {
+        default: next.default_model,
+        entries: next.models,
+        withheld: HashMap::new(),
+        listings: next.listings,
+    };
+    config.models.serve(&config.providers);
+    config.generation.presets = next.generation_presets;
+    config.runtime = next.runtime;
+    config
+}
+
+/// The models a listing names by an id that is not blank. A listing that
+/// gave models and named none of them says nothing of which models are
+/// present, so it is refused rather than taken as a listing of none, which
+/// would mark every model found before as missing.
+fn named_models(models: Vec<DiscoveredModel>) -> Result<Vec<DiscoveredModel>, ApiError> {
+    let given = models.len();
+    let named: Vec<DiscoveredModel> = models
+        .into_iter()
+        .filter(|model| !model.id.trim().is_empty())
+        .collect();
+    if given > 0 && named.is_empty() {
+        return Err(ApiError::validation(
+            "model discovery answered with models none of which is named by an id".to_owned(),
+        ));
+    }
+    Ok(named)
 }
 
 /// What a turn on a provider of `request.protocol` does with each model
@@ -1483,12 +1532,12 @@ pub fn describe_provider_capabilities(
                 listed: ListedCapabilities {
                     effort: model.listed_effort,
                     effort_parameters: model.listed_effort_parameters,
+                    default_effort: model.listed_default_effort,
                     ..ListedCapabilities::default()
                 },
                 ..swage_config::ModelEndpointConfig::default()
             }
-            .served_effort(&protocol)
-            .choices();
+            .effort_choices(&protocol);
             (key, choices)
         })
         .collect();
@@ -1920,6 +1969,27 @@ mod tests {
     use crate::test_support::SwageHomeGuard;
     use swage_storage::store::SecretStore;
 
+    /// Whatever protocol's reader gave them, models with a blank id name
+    /// nothing: they are left out, and a listing of nothing but such models
+    /// is refused rather than read as a listing of none.
+    #[test]
+    fn a_listing_whose_models_have_blank_ids_names_none() {
+        let model = |id: &str| super::DiscoveredModel {
+            id: id.to_owned(),
+            listed: super::ListedCapabilities::default(),
+        };
+        let named = super::named_models(vec![model(""), model("kept"), model("  ")]).unwrap();
+        assert_eq!(
+            named
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            ["kept"]
+        );
+        assert!(super::named_models(vec![model(""), model(" ")]).is_err());
+        assert!(super::named_models(Vec::new()).unwrap().is_empty());
+    }
+
     #[test]
     fn settings_project_effort_levels_from_the_serving_protocol_and_catalogue() {
         use swage_config::{ModelEndpointConfig, Protocol, ProviderEndpointConfig, ResolvedConfig};
@@ -1992,6 +2062,7 @@ mod tests {
             effort_parameters: None,
             listed_effort: None,
             listed_effort_parameters: None,
+            listed_default_effort: None,
         };
         let budget = EffortCapability::Budget {
             min_tokens: 128,
@@ -2106,6 +2177,29 @@ mod tests {
             served(ProviderProtocol::OpenAiResponses),
             swage_core::EffortChoices::default()
         );
+
+        // A listing that says only that reasoning starts on gives that as
+        // the switch's position: it is the row's listed default where the
+        // switch serves the model, and none where documented levels do.
+        let starts_on = |model_id: &str| ModelCapabilitiesDraft {
+            listed_effort: Some(EffortCapability::Switch),
+            listed_default_effort: Some(swage_core::Effort::SWITCH_ON),
+            ..row(model_id, None)
+        };
+        let listed_default = |model_id: &str| {
+            describe_provider_capabilities(ProviderCapabilitiesRequest {
+                protocol: ProviderProtocol::OpenRouter,
+                models: [("row".to_string(), starts_on(model_id))].into(),
+            })
+            .unwrap()
+            .effort_choices["row"]
+                .listed_default
+        };
+        assert_eq!(
+            listed_default("glm-4.6"),
+            Some(swage_core::Effort::SWITCH_ON)
+        );
+        assert_eq!(listed_default("gpt-5"), None);
     }
 
     #[tokio::test]

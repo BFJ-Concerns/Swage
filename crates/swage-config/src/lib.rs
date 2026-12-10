@@ -49,7 +49,9 @@ pub use provider_calls::{PROVIDER_CALLS_FILE, PlacedWrapper, ProviderCallPlaceme
 pub use error::{ConfigError, ConfigProblem, ConfigProblemKind};
 
 // Discovery
-pub use discovery::{DiscoveredTopic, discover, effective_root_path, resolve_root};
+pub use discovery::{
+    DiscoveredTopic, discover, discover_agents, effective_root_path, resolve_root,
+};
 
 // Merge types — PartialConfig for programmatic overlays (task definitions)
 pub use merge::PartialConfig;

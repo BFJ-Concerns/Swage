@@ -2542,6 +2542,17 @@
           },
           "type": "array"
         },
+        "listed_default": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The default effort the model's listing gives, where a turn on the\nmodel takes it when nothing else names one. Unset where the listing\ngives none, or gives a reasoning switch's on or off that the control\nserving the model does not take; a reader of the listing's own value\nwould otherwise show a level the listing never named."
+        },
         "switch_on": {
           "anyOf": [
             {
@@ -4310,6 +4321,18 @@
           ],
           "default": null,
           "description": "The request fields the row names for its effort, if it names any."
+        },
+        "listed_default_effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The default effort the provider's model listing gives the row."
         },
         "listed_effort": {
           "anyOf": [

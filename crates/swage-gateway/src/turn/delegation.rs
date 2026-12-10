@@ -1232,9 +1232,7 @@ pub(crate) fn default_delegated_effort(
     provider: &dyn swage_provider::LlmProvider,
 ) -> Option<swage_core::ResolvedEffort> {
     let requested = resolved
-        .models
-        .default_model()?
-        .default_effort_in_force()?
+        .model_default_effort(resolved.models.default_model()?)?
         .value;
     Some(super::runtime_launch::resolve_turn_effort(
         resolved,
