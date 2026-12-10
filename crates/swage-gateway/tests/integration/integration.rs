@@ -490,7 +490,14 @@ async fn http_turn_queue_keeps_schema_and_compaction_focus() {
         .await;
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(queued["status"], "queued");
-        assert_eq!(queued["turn_id"], first["turn_id"]);
+        let queued_id = queued["turn_id"].as_str().expect("queued turn ID");
+        assert_ne!(queued["turn_id"], first["turn_id"]);
+        let poll_path = format!("/api/turns/{queued_id}");
+        let poll = || live_http_json(addr, reqwest::Method::GET, &poll_path, None);
+        let (status, waiting) = poll().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(waiting["turn_id"], queued_id);
+        assert_eq!(waiting["state"], "queued");
 
         for (sender, content) in [(first_tx, None), (queued_tx, Some(r#"{"answer":42}"#))] {
             if let Some(content) = content {
@@ -510,10 +517,15 @@ async fn http_turn_queue_keeps_schema_and_compaction_focus() {
         }
         let drained = ws_recv_until(&mut reader, |event| event["type"] == "queue_drained").await;
         assert_eq!(drained["queued_ids"], json!([queued["queued"]["id"]]));
-        assert_ne!(drained["turn_id"], first["turn_id"]);
+        assert_eq!(drained["turn_id"], queued_id);
         let completed = ws_recv_until(&mut reader, |event| event["type"] == "turn_complete").await;
         assert_eq!(completed["turn_id"], drained["turn_id"]);
         assert_eq!(completed["structured_output"], json!({"answer":42}));
+        let (status, result) = poll().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["turn_id"], queued_id);
+        assert_eq!(result["state"], "completed");
+        assert_eq!(result["structured_output"], json!({"answer":42}));
         let summary = summary_requests
             .try_recv()
             .expect("queued turn requested compaction");

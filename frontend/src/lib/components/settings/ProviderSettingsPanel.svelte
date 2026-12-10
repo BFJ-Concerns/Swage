@@ -12,7 +12,7 @@
   interface Props {
     settings: SettingsResponse;
     savedProviders: SettingsResponse["providers"];
-    modelEffortLevels: SettingsResponse["model_effort_levels"];
+    modelEffortChoices: SettingsResponse["model_effort_choices"];
     providerCredentialRevisions: Readonly<Record<string, number>>;
     // A provider to bring into view and select when the page opens.
     focusProvider?: string | null;
@@ -25,7 +25,7 @@
   let {
     settings = $bindable(),
     savedProviders,
-    modelEffortLevels,
+    modelEffortChoices,
     providerCredentialRevisions,
     focusProvider = null,
     isPersisting,
@@ -442,7 +442,7 @@
 {#each providerIds as id, ix (id)}
   {@const provider = settings.providers[id]}
   <ProviderConfiguration
-    {secrets} {secretsError} onretrysecrets={() => void loadSecrets()} {adapters} {adapterListing} {id} index={ix} bind:provider={settings.providers[id]} kindLabel={provider.protocol === "openai" && provider.base_url ? "OpenAI compatible" : PROVIDER_KINDS.find((kind) => kind.protocol === provider.protocol)?.label ?? provider.protocol} displayName={providerDisplayName(id)} models={providerModels(id)} {modelEffortLevels}
+    {secrets} {secretsError} onretrysecrets={() => void loadSecrets()} {adapters} {adapterListing} {id} index={ix} bind:provider={settings.providers[id]} kindLabel={provider.protocol === "openai" && provider.base_url ? "OpenAI compatible" : PROVIDER_KINDS.find((kind) => kind.protocol === provider.protocol)?.label ?? provider.protocol} displayName={providerDisplayName(id)} models={providerModels(id)} {modelEffortChoices}
     defaultModel={settings.default_model} saved={!!savedProviders[id]} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
     {deviceCode} selected={selectedProvider === id} discoveryWaiting={selectedProvider === id && discoveryWaitingForSave(id)} query={modelQuery} {listedCount} {isPersisting}
     onremoveprovider={removeProvider} onmanualadd={addManualModel} onremovemodel={removeModel} ondefault={setDefaultModel}

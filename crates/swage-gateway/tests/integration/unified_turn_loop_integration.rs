@@ -92,10 +92,14 @@ impl LlmProvider for MockProvider {
         request: CompletionRequest,
     ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
         if self.detached_comparison {
-            let is_child = request
-                .messages
-                .iter()
-                .any(|m| m.text_content() == "Delegated Task\n\nCompare");
+            // The brief opens the child's message; the time its turn began
+            // follows it as a part of its own.
+            let is_child = request.messages.iter().any(|m| {
+                matches!(
+                    m.content().first(),
+                    Some(swage_core::ContentPart::Text { text }) if text == "Delegated Task\n\nCompare"
+                )
+            });
             let chunks = if is_child {
                 vec![
                     StreamChunk::Delta {

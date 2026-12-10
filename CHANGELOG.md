@@ -249,6 +249,15 @@ All notable changes to Swage are documented in this file.
 
 ### Changed
 
+- A data root made by release 0.0.2 opens under this release with its
+  stored data and configuration. Its store is rebuilt in this release's form
+  with every row, and a rebuild cut off part-way leaves the 0.0.2 store in
+  place. A data root made by 0.0.1, by a build of main between releases or
+  by a later build is still refused, now before anything under it is
+  written: `swage gateway start` writes no log there and clears no runtime
+  metadata, and the store and its files keep their bytes. The refusal names
+  the release that made the store where its schema is a past release's, and
+  says what to do.
 - The built-in browser offers three tools. `browser_act` handles clicks,
   typing, selections and scrolling alongside `browser_navigate` and
   `browser_snapshot`. Explicit grants and approval settings use
@@ -324,6 +333,49 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
+- A model row in `config.toml` that sets `short_replies = true` on a
+  provider other than an OpenAI Responses one is refused when the
+  configuration loads, since no other provider's requests carry a reply
+  length. A key Swage does not know in a model's row or its capabilities,
+  such as a misspelt `offerred`, is refused too, rather than dropped with
+  the setting it meant left unset.
+- A model whose only effort control is a reasoning switch is no longer
+  counted as serving a named level. Settings offers its default effort as
+  Off or On, `model_list` and `model_provider` mark it with
+  `effort_switches_reasoning: true`, a workflow call's attempt on it
+  records no level, and a call's `minEffort` above `off` is refused with
+  the reason, since switched on it reasons at its own depth.
+- `model_provider` lists a model's default effort as a turn starting on it
+  is served it: a level the model lacks as its clamp, and null beside its
+  source where no request carries it.
+- A delegated turn whose model sets no output limit in a generation preset
+  sends the model's own limit, else its listing's, as an ordinary turn
+  does, and records it in its snapshot.
+- An entry its provider's listing marks as a model that answers no chat,
+  such as an embedding or speech-recognition model, is no longer offered
+  in the composer or as a default on the listing's word alone. A listing
+  that says a model reasons without naming levels (Chutes, Phala,
+  OpenRouter) gives it a reasoning switch, one that says its reasoning
+  is mandatory gives no request a way to switch it off, and a llama-swap listing's
+  `reasoning: false` makes `swage.model()` answer that the model takes no
+  supplied reasoning unless its own row says otherwise.
+- A conversation's later turns send what its earlier turns sent unchanged
+  ahead of what they add, so a provider's prompt cache is read from one
+  turn to the next. The time to the second no longer opens the request
+  each turn: each turn's first message carries the time the turn began.
+- A conversation carried on by another model sends a transcript that
+  model's provider accepts. A tool call's id another provider would refuse
+  is sent in a form it takes; a tool result reaches Anthropic and Gemini as
+  a tool result rather than in a role they refuse or as plain text; a
+  message left empty once another provider's reasoning is taken out is
+  left out; and messages of one role side by side go as one message to
+  Anthropic, Gemini and Chat Completions servers.
+- A local model's `<think>…</think>` block at the start of a reply is shown
+  and kept as its reasoning, and no longer sent on as what it said.
+- A summary of earlier tool rounds is written by a model that has read the
+  person's request those rounds answer. The summariser is told which of the
+  messages it reads stays after the summary, and is no longer told that a
+  message it replaces stays.
 - On a busy machine, a plugin's hook or added step is no longer cancelled
   by the stop of the entry the same plugin ran before it. Such a hook's
   rewrite was skipped, or a tool call was refused with "the plugin's

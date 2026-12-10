@@ -358,7 +358,7 @@
         ...baseline,
         providers: live.providers,
         models: live.models,
-        model_effort_levels: live.model_effort_levels,
+        model_effort_choices: live.model_effort_choices,
         generation_presets: live.generation_presets,
         default_model: live.default_model,
         default_provider: live.default_provider,
@@ -709,7 +709,7 @@
         <ProviderSettingsPanel
           bind:settings
           savedProviders={saved?.providers ?? {}}
-          modelEffortLevels={saved?.model_effort_levels ?? {}}
+          modelEffortChoices={saved?.model_effort_choices ?? {}}
           {providerCredentialRevisions}
           focusProvider={provider}
           {isPersisting}

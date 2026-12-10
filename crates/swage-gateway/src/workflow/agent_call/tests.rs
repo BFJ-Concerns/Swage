@@ -9,7 +9,7 @@ use swage_protocol::client::workflow::{
 };
 use swage_storage::{
     AgentDefinitionStore, AuditStore, ContextSnapshotStore, NewWorkflowRun, SessionStore,
-    SqliteStorage, Storage, TaskDefinitionStore, TopicStore, TurnStore, WorkflowStore,
+    SqliteStorage, Storage, TaskDefinitionStore, ThreadStore, TopicStore, TurnStore, WorkflowStore,
 };
 use swage_workflow::{
     AgentCallRequest, AgentSessionRef, ResolvedWorkerPlacement, WorkflowHostError,
@@ -748,15 +748,31 @@ async fn workflow_journal_preserves_and_recomposes_call_scoped_context() {
                 1,
             )),
         );
-        // Each call reads the clock when it is composed, so the two calls'
-        // times may differ by a second.
-        if let Some(current_time) = report["elements"].as_array_mut().and_then(|elements| {
-            elements
-                .iter_mut()
-                .find(|element| element["name"] == "current_time")
-        }) {
-            current_time["full_text"] = Value::String("<call time>".to_owned());
-        }
+        // Each call's turn begins at its own time, which its opening
+        // message carries, so the two calls' times may differ by a second.
+        let history = report["elements"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|element| element["name"] == "history")
+            .expect("history element");
+        let thread = storage
+            .list_by_session(result.session_id.expect("session id"))
+            .await
+            .expect("call threads")
+            .remove(0);
+        let turn = storage
+            .list_turns_by_thread(thread.id)
+            .await
+            .expect("call turns")
+            .remove(0);
+        let time = swage_context::turn_time::turn_time_text(turn.created_at);
+        let text = history["full_text"].as_str().expect("history text");
+        assert!(
+            text.contains(&time),
+            "the call's opening carries its time: {text}"
+        );
+        history["full_text"] = Value::String(text.replace(&time, "<call time>"));
         reports.push(report);
     }
     assert_ne!(
@@ -1832,9 +1848,11 @@ async fn parent_cancellation_wins_over_a_configured_agent_call_timeout() {
         .find(|entry| entry.kind == "terminal_budget")
         .expect("terminal budget entry");
     assert_eq!(terminal.status, "completed");
-    assert_eq!(terminal.result.as_ref().unwrap()["spent"], 0);
-    assert_eq!(terminal.result.as_ref().unwrap()["remaining"], 10);
-    assert_eq!(terminal.result.as_ref().unwrap()["closing_remaining"], 4);
+    let reading = terminal.result.as_ref().expect("terminal budget reading");
+    assert_eq!(reading["spent"], 0);
+    assert_eq!(reading["usage_unavailable_calls"], 1);
+    assert_eq!(reading["remaining"], Value::Null);
+    assert_eq!(reading["closing_remaining"], Value::Null);
     assert_eq!(
         journal
             .iter()
@@ -2008,6 +2026,23 @@ async fn a_call_below_its_effort_floor_is_refused_and_journalled() {
         ],
         can_disable: false,
     });
+    // A model whose only control is a switch reasons at its own depth when
+    // switched on, which serves no named level.
+    let switched = &mut config
+        .models
+        .entries
+        .get_mut("fallback")
+        .expect("fallback model")
+        .capabilities;
+    switched.effort = Some(swage_core::EffortCapability::Switch);
+    switched.effort_parameters = Some(swage_config::EffortParameters {
+        level: None,
+        switch: Some(swage_protocol::client::settings::RequestParameter {
+            key: "enable_thinking".into(),
+            placement: swage_protocol::client::settings::ParameterPlacement::ChatTemplateKwargs,
+        }),
+        off_level: None,
+    });
     let provider = Arc::new(ScriptedRecordingProvider {
         outputs: std::sync::Mutex::new(vec![scripted_text_output("served")].into()),
         requests: std::sync::Mutex::new(Vec::new()),
@@ -2022,9 +2057,13 @@ async fn a_call_below_its_effort_floor_is_refused_and_journalled() {
     );
     let source = r#"
         const refusals = [];
-        for (const options of [{ effort: "max", minEffort: "xhigh" }, { minEffort: "low" }]) {
+        for (const options of [
+            { model: "pinned", effort: "max", minEffort: "xhigh" },
+            { model: "pinned", minEffort: "low" },
+            { model: "fallback", effort: "high", minEffort: "low" },
+        ]) {
             try {
-                await agent("answer", { agent: "gateway", model: "pinned", ...options });
+                await agent("answer", { agent: "gateway", ...options });
             } catch (error) {
                 refusals.push(`${error.name}: ${error.message}`);
             }
@@ -2072,10 +2111,11 @@ async fn a_call_below_its_effort_floor_is_refused_and_journalled() {
                 "refusals": [
                     "EffortFloorError: the call accepts no effort below xhigh (minEffort), but model 'pinned' would serve max as high",
                     "EffortFloorError: the call accepts no effort below low (minEffort), but no effort is set for the call and model 'pinned' has no default effort",
+                    "EffortFloorError: the call accepts no effort below low (minEffort), but model 'fallback' takes no effort level: high switches its reasoning on at its own depth",
                 ],
                 "answer": "served",
             })),
-            vec![false, false, true],
+            vec![false, false, false, true],
             1,
             0
         ),
@@ -2096,7 +2136,7 @@ async fn a_call_below_its_effort_floor_is_refused_and_journalled() {
         .filter_map(|entry| entry.error_message.as_deref())
         .filter(|error| error.contains("EffortFloorError"))
         .count();
-    assert_eq!(refused, 2, "each refusal is journalled with its call");
+    assert_eq!(refused, 3, "each refusal is journalled with its call");
     assert_eq!(
         storage
             .list_sessions_by_agent_id("gateway")
@@ -2282,7 +2322,7 @@ async fn declared_fallback_model_retries_only_before_output_and_records_the_serv
             requests[0]
                 .messages
                 .iter()
-                .filter(|message| message.text_content() == "answer")
+                .filter(|message| { crate::test_support::said(message) == "answer" })
                 .count(),
             1,
             "an unknown primary must pass the original prompt to its fallback exactly once"
@@ -2375,7 +2415,7 @@ async fn declared_fallback_model_retries_only_before_output_and_records_the_serv
             requests[1]
                 .messages
                 .iter()
-                .filter(|message| message.text_content() == "answer")
+                .filter(|message| { crate::test_support::said(message) == "answer" })
                 .count(),
             1,
             "the fallback must reuse the primary prompt rather than append it again"

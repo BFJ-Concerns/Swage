@@ -199,12 +199,35 @@ async fn async_turn_focus_reaches_compaction_prompt_and_snapshot() {
     server.abort();
 }
 
-#[tokio::test]
-async fn post_turns_queues_a_message_behind_a_pending_turn() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_api_turn_can_be_polled_before_and_after_a_sibling_finishes() {
     use swage_storage::model::{NewTurn, TurnState};
     use swage_storage::store::{SessionStore, ThreadStore, TurnQueueStore, TurnStore};
 
-    let (router, storage) = make_router();
+    use swage_core::StreamChunk;
+    use swage_protocol::client::turn::{SubmitTurnResponse, TurnPollResponse};
+    use swage_storage::NewThread;
+
+    let root = tempfile::tempdir().unwrap();
+    let storage =
+        Arc::new(swage_storage::SqliteStorage::open(&root.path().join("turns.sqlite")).unwrap());
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(MockProvider::new(vec![
+            StreamChunk::Delta {
+                content: r#"{"answer":"queued"}"#.into(),
+            },
+            StreamChunk::Done {
+                finish_reason: None,
+            },
+        ])),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    let router = build_router(state.clone());
 
     let create_resp = router
         .clone()
@@ -237,9 +260,18 @@ async fn post_turns_queues_a_message_behind_a_pending_turn() {
         .next()
         .expect("root thread exists");
 
-    storage
+    let sibling = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let first = storage
         .create_turn(NewTurn {
-            thread_id: thread.id,
+            thread_id: sibling.id,
             agent_id: session.agent_id.clone(),
             state: TurnState::Pending,
             user_input: Some("first message".to_string()),
@@ -248,7 +280,17 @@ async fn post_turns_queues_a_message_behind_a_pending_turn() {
         .await
         .expect("seed pending placeholder turn");
 
+    state
+        .occupy_session(conversation_id, tokio_util::sync::CancellationToken::new())
+        .await;
+
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {"answer": {"type": "string"}},
+        "required": ["answer"]
+    });
     let resp = router
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -258,8 +300,9 @@ async fn post_turns_queues_a_message_behind_a_pending_turn() {
                     serde_json::json!({
                         "conversation_id": conversation_id,
                         "message": "second message",
-                        "thread_id": null,
-                        "output_schema": null
+                        "thread_id": thread.id,
+                        "output_schema": schema,
+                        "compaction_focus": "keep the question"
                     })
                     .to_string(),
                 ))
@@ -268,23 +311,66 @@ async fn post_turns_queues_a_message_behind_a_pending_turn() {
         .await
         .unwrap();
 
-    // Never refused: accepted, held for the next turn, and named as such.
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
-    let body = body_json(resp).await;
-    assert_eq!(body["status"], "queued");
-    assert_eq!(body["queued"]["content"], "second message");
-    assert_eq!(body["queued"]["origin"], "user");
+    let body: SubmitTurnResponse = serde_json::from_value(body_json(resp).await).unwrap();
+    assert_eq!(body.status, "queued");
+    let turn_id = body.turn_id.expect("a queued submission has its own ID");
+    assert_ne!(turn_id, first.id);
     let queued = storage
         .list_queued_turn_inputs(conversation_id)
         .await
-        .expect("list queue");
+        .unwrap();
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].content, "second message");
-    assert!(!queued[0].attended, "REST attendance must survive queuing");
-    assert!(
-        queued[0].unattended_only,
-        "REST inputs cannot join an attended turn"
+    assert!(!queued[0].attended);
+    assert!(queued[0].unattended_only);
+    let options = queued[0].turn_options.as_ref().unwrap();
+    assert_eq!(options.output_schema.as_ref(), Some(&schema));
+    assert_eq!(
+        options.compaction_focus.as_deref(),
+        Some("keep the question")
     );
+
+    async fn poll(router: &Router, id: Uuid) -> TurnPollResponse {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/turns/{id}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_value(body_json(response).await).unwrap()
+    }
+
+    let waiting = poll(&router, turn_id).await;
+    assert_eq!(waiting.turn_id, turn_id);
+    assert_eq!(waiting.state, "queued");
+    storage
+        .update_turn_state(first.id, TurnState::Completed)
+        .await
+        .unwrap();
+    state.vacate_session(conversation_id).await;
+    assert_eq!(
+        crate::turn_queue::drain_queue(&state, conversation_id)
+            .await
+            .unwrap(),
+        Some(turn_id)
+    );
+
+    let completed = poll(&router, turn_id).await;
+    assert_eq!(completed.turn_id, turn_id);
+    assert_eq!(completed.state, "completed");
+    assert_eq!(
+        completed.structured_output,
+        Some(serde_json::json!({"answer":"queued"}))
+    );
+    let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
+    assert_eq!(turn.thread_id, thread.id);
+    assert!(!turn.attribution.attended);
 }
 
 #[tokio::test]

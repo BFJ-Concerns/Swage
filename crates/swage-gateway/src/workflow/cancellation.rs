@@ -11,8 +11,9 @@ use uuid::Uuid;
 
 use super::budget::record_terminal_budget_from_journal;
 use super::ending::{
-    CANCELLED_JOURNAL_SETTLEMENT, cut_short_termination, interrupt_cut_short_worker_rounds,
-    refine_ending, retained_placements, terminal_account_from_journal,
+    CANCELLED_JOURNAL_SETTLEMENT, cut_short_termination, cut_short_worker_metadata,
+    interrupt_cut_short_worker_rounds, refine_ending, retained_placements,
+    terminal_account_from_journal,
 };
 use super::held_worker::close_open_held_workers;
 use super::internal;
@@ -158,9 +159,25 @@ pub(crate) async fn cancel_workflow_run(
         )
         .await;
         let account = serde_json::to_value(account).expect("terminal account serialises to JSON");
+        let mut journal_metadata = std::collections::HashMap::new();
+        if journal_error.is_some() {
+            for entry in journal.iter().filter(|entry| entry.status == "started") {
+                if let Some(metadata) =
+                    cut_short_worker_metadata(state.storage.as_ref(), entry).await
+                {
+                    journal_metadata.insert(entry.id, metadata);
+                }
+            }
+        }
         let claimed = state
             .storage
-            .try_cancel_parked_workflow_run(id, account, journal_error, journal_termination)
+            .try_cancel_parked_workflow_run(
+                id,
+                account,
+                journal_error,
+                journal_termination,
+                journal_metadata,
+            )
             .await
             .map_err(internal)?;
         if !claimed {

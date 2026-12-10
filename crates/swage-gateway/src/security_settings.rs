@@ -1283,7 +1283,7 @@ mod tests {
         let fields = general.as_object_mut().unwrap();
         for field in [
             "sandbox",
-            "model_effort_levels",
+            "model_effort_choices",
             "restart_required",
             "can_restart",
         ] {

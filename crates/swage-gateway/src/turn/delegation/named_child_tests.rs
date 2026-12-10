@@ -478,6 +478,35 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
                 && second.contains("the bridge is unsafe after dusk"),
             "the returned-to child still sees what it was told and what it answered: {second}"
         );
+        // The child's first turn is sent again as it was first sent, its
+        // time on the same message, so a cached prefix still matches.
+        let conversation = |request: &swage_core::CompletionRequest| {
+            request
+                .messages
+                .iter()
+                .filter(|message| message.role() != Role::System)
+                .map(|message| message.content().to_vec())
+                .collect::<Vec<_>>()
+        };
+        let (first, second) = (conversation(&requests[0]), conversation(&requests[1]));
+        assert_eq!(
+            second[..first.len()],
+            first[..],
+            "the first turn is resent unchanged"
+        );
+        let stamped = |message: &[swage_core::ContentPart]| {
+            message
+                .iter()
+                .any(|part| swage_context::turn_time::turn_time_in(part).is_some())
+        };
+        assert_eq!(
+            first
+                .iter()
+                .map(|message| stamped(message))
+                .collect::<Vec<_>>(),
+            [true, false],
+            "the first message the turn stored carries its time"
+        );
     }
 
     handler

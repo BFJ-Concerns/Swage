@@ -618,7 +618,7 @@ impl NestedToolRuntime {
         self.storage
             .registered_secret_values()
             .mask(&mut result_text);
-        let safe_result = swage_safety::LeakDetector::default().scan(&result_text);
+        let safe_result = super::redact_credential_patterns(&result_text);
         let model_result = swage_core::compact_tool_result_for_model_with_reference(
             &safe_result,
             status != "success",
