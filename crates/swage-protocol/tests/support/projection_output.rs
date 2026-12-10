@@ -22,10 +22,18 @@ fn client_schema_bytes_are_stable() {
 
 #[test]
 fn client_openapi_bytes_are_stable() {
+    // Regeneration should pick up a workspace version bump on this run.
+    // Keep the embedded document as the byte baseline for everything else.
+    let baseline = include_str!("../../schema/client-openapi.json");
+    let mut expected: serde_json::Value =
+        serde_json::from_str(baseline).expect("valid OpenAPI baseline");
+    assert_eq!(baseline, render_json_projection(expected.clone()));
+    expected["info"]["version"] = env!("CARGO_PKG_VERSION").into();
+
     client_route_projections_are_regenerated();
     assert_projection_bytes(
         "client-openapi.json",
-        include_bytes!("../../schema/client-openapi.json"),
+        render_json_projection(expected).as_bytes(),
     );
 }
 
