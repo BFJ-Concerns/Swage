@@ -15,6 +15,7 @@ use swage_core::{
     ToolCompletionResponse, ToolReplayPart,
 };
 
+use crate::call_wrapper::report_rewritten;
 use crate::http::{HttpClient, SseEvent, StreamResponseMetadata, request_destination};
 use crate::provider::{
     CallObservation, CallReport, LlmProvider, ProviderConfig, ReasoningOrigin,
@@ -1527,12 +1528,17 @@ impl AnthropicProvider {
         report: &CallReport<'_>,
     ) -> Result<MessagesResponse, ProviderError> {
         let client = self.make_http_client(false)?;
-        report(CallObservation::RequestSent {
-            model: body.model.clone(),
-            request: Self::request_document(body, temperature, false),
-        });
-        let result: Result<MessagesResponse, _> =
-            client.post_json(ANTHROPIC_MESSAGES_PATH, body).await;
+        let result: Result<MessagesResponse, _> = client
+            .post_json(ANTHROPIC_MESSAGES_PATH, body, |rewritten| {
+                report(CallObservation::RequestSent {
+                    model: body.model.clone(),
+                    request: crate::call_wrapper::as_sent(
+                        Self::request_document(body, temperature, false),
+                        rewritten.as_ref(),
+                    ),
+                });
+            })
+            .await;
         match &result {
             Ok(response) => {
                 if let Some(model) = &response.model {
@@ -1643,7 +1649,9 @@ impl LlmProvider for AnthropicProvider {
         let body = self.build_count_request(request);
         let client = self.make_http_client(false)?;
         let response: CountTokensResponse =
-            client.post_json(ANTHROPIC_COUNT_TOKENS_PATH, &body).await?;
+            client
+                .post_json(ANTHROPIC_COUNT_TOKENS_PATH, &body, |_| {})
+                .await?;
         Ok(Some(response.input_tokens))
     }
 
@@ -1746,6 +1754,8 @@ impl LlmProvider for AnthropicProvider {
         let stated_output_limits = self.stated_output_limits.clone();
         let origin = self.config.reasoning_origin(ADAPTER, &body.model);
 
+        let document = Self::request_document(&body, request.temperature, true);
+
         spawn_stream_forwarder(move |tx| async move {
             let client = match client {
                 Ok(client) => client,
@@ -1755,7 +1765,10 @@ impl LlmProvider for AnthropicProvider {
                 }
             };
             let (metadata, sse_stream) = match client
-                .post_stream(ANTHROPIC_MESSAGES_PATH, &body, HeaderMap::new())
+                .post_stream(ANTHROPIC_MESSAGES_PATH, &body, HeaderMap::new(), {
+                    let tx = tx.clone();
+                    move |rewritten| report_rewritten(&tx, document, rewritten)
+                })
                 .await
             {
                 Ok(s) => s,

@@ -103,6 +103,14 @@ pub trait ReplyReader: Send {
     async fn body(&mut self, bytes: Bytes) -> Result<Bytes, CallStopped>;
     /// The body has ended; what the reader still holds goes on from here.
     async fn end(&mut self) -> Result<Bytes, CallStopped>;
+    /// The transport refused a rewrite this call's wrappers answered with —
+    /// of the request, or of a reply part — and stopped the call for
+    /// `stopped`'s reason. Told at most once; nothing more of the call is
+    /// read after it. A reader that records what its wrappers decide
+    /// records the refusal here; one that records nothing has nothing to do.
+    async fn refused(&mut self, stopped: &CallStopped) {
+        let _ = stopped;
+    }
 }
 
 /// A call a wrapper stopped, with the wrapper's reason.
@@ -167,6 +175,19 @@ pub async fn send(
     address: &str,
     request: reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, SendError> {
+    send_observed(wrapper, provider, address, request, |_| {}).await
+}
+
+/// [`send`], telling `sent` as the request is handed to the transport —
+/// never for one that does not leave — with the body a wrapper had it sent
+/// with in place of the one built, where it replaced it.
+pub async fn send_observed(
+    wrapper: Option<&Arc<dyn CallWrapper>>,
+    provider: &str,
+    address: &str,
+    request: reqwest::RequestBuilder,
+    sent: impl FnOnce(Option<Bytes>),
+) -> Result<reqwest::Response, SendError> {
     let withdrawn = crate::withdrawal::current();
     let is_withdrawn = || withdrawn.as_ref().is_some_and(|token| token.is_cancelled());
     let withdrawal = || SendError::Withdrawn {
@@ -176,20 +197,19 @@ pub async fn send(
         if is_withdrawn() {
             return Err(withdrawal());
         }
+        sent(None);
         return request.send().await.map_err(SendError::Transport);
     };
-    let stopped = |reason: &str| {
-        SendError::Stopped(CallStopped {
-            provider: provider.to_owned(),
-            reason: reason.to_owned(),
-        })
+    let stopped = |reason: &str| CallStopped {
+        provider: provider.to_owned(),
+        reason: reason.to_owned(),
     };
     let (client, request) = request.build_split();
     let mut request = request.map_err(SendError::Transport)?;
     let body = match request.body() {
         None => Bytes::new(),
         Some(body) => Bytes::copy_from_slice(body.as_bytes().ok_or_else(|| {
-            stopped("the request's body is not held in memory, so it cannot be handed to what stands around this provider's calls")
+            SendError::Stopped(stopped("the request's body is not held in memory, so it cannot be handed to what stands around this provider's calls"))
         })?),
     };
     let secrets = credential_values(&request, address);
@@ -205,7 +225,7 @@ pub async fn send(
         headers: visible_headers(request.headers(), &secrets),
         body: masked_body.clone(),
     });
-    let admitted = match &withdrawn {
+    let mut admitted = match &withdrawn {
         Some(token) => tokio::select! {
             biased;
             () = token.cancelled() => return Err(withdrawal()),
@@ -214,35 +234,45 @@ pub async fn send(
         None => asked.await,
     }
     .map_err(SendError::Stopped)?;
-    for (name, value) in &admitted.headers {
-        if protected_header(name)
+    let refusal = if admitted.headers.iter().any(|(name, value)| {
+        protected_header(name)
             || value.is_sensitive()
             || request.headers().get_all(name).iter().any(|original| {
                 original.is_sensitive() || contains_credential(original.as_bytes(), &secrets)
             })
-        {
-            return Err(stopped(
-                "the wrapper tried to set a protected request header",
-            ));
+    }) {
+        Some("the wrapper tried to set a protected request header")
+    } else if admitted
+        .body
+        .as_ref()
+        .is_some_and(|replacement| *replacement != masked_body && masked_body != body)
+    {
+        Some("the wrapper tried to rewrite a request body containing masked credentials")
+    } else {
+        None
+    };
+    if let Some(reason) = refusal {
+        let refused = stopped(reason);
+        if let Some(reader) = admitted.reply.as_mut() {
+            reader.refused(&refused).await;
         }
+        return Err(SendError::Stopped(refused));
     }
     request.headers_mut().extend(admitted.headers);
+    let mut rewritten = None;
     if let Some(replacement) = admitted.body
         && replacement != masked_body
     {
-        if masked_body != body {
-            return Err(stopped(
-                "the wrapper tried to rewrite a request body containing masked credentials",
-            ));
-        }
-        *request.body_mut() = Some(replacement.into());
+        *request.body_mut() = Some(replacement.clone().into());
         request.headers_mut().remove(CONTENT_LENGTH);
+        rewritten = Some(replacement);
     }
     // A wrapper's answer can arrive after its caller went away: what it let
     // go is not sent then.
     if is_withdrawn() {
         return Err(withdrawal());
     }
+    sent(rewritten);
     let response = client
         .execute(request)
         .await
@@ -266,6 +296,35 @@ pub async fn send(
         });
     }
     Ok(response)
+}
+
+/// `document`, an adapter's account of a request with its body under
+/// `body`, as the request left: with the bytes a wrapper had it sent with in
+/// place of the body built, where it replaced it — as JSON where they read
+/// as JSON, and as text otherwise.
+pub fn as_sent(mut document: serde_json::Value, rewritten: Option<&Bytes>) -> serde_json::Value {
+    if let Some(bytes) = rewritten {
+        document["body"] = serde_json::from_slice(bytes).unwrap_or_else(|_| {
+            serde_json::Value::String(String::from_utf8_lossy(bytes).into_owned())
+        });
+    }
+    document
+}
+
+/// Tell a stream's reader, where a wrapper replaced the body built, that the
+/// request left with `rewritten` in its place: the attempt's record then
+/// holds `document` as it left (`StreamChunk::ProviderRequestSent`).
+pub(crate) fn report_rewritten(
+    tx: &tokio::sync::mpsc::UnboundedSender<swage_core::StreamChunk>,
+    document: serde_json::Value,
+    rewritten: Option<Bytes>,
+) {
+    if let Some(rewritten) = rewritten {
+        let _ = tx.send(swage_core::StreamChunk::ProviderRequestSent {
+            request: as_sent(document, Some(&rewritten)),
+            destination: None,
+        });
+    }
 }
 
 /// The wrapper's stop behind an error an adapter met reading a reply, where
@@ -559,11 +618,13 @@ async fn read_body_part(
         return Ok(original);
     }
     if original != visible {
-        return Err(CallStopped {
+        let refused = CallStopped {
             provider: provider.to_owned(),
             reason: "the wrapper tried to rewrite a reply part containing masked credentials"
                 .into(),
-        });
+        };
+        reader.refused(&refused).await;
+        return Err(refused);
     }
     Ok(replacement)
 }
@@ -977,7 +1038,7 @@ mod tests {
         )
         .expect("client");
         let _: serde_json::Value = client
-            .post_json("/", &serde_json::json!({}))
+            .post_json("/", &serde_json::json!({}), |_| {})
             .await
             .expect("sent");
         let received = received.recv().expect("request");

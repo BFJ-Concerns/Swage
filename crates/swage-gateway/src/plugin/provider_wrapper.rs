@@ -422,6 +422,8 @@ impl CallWrapper for InstallCallWrapper {
             deciding: None,
             handed: Vec::new(),
             readers: Vec::new(),
+            request_rewriter: None,
+            reply_rewriter: None,
             head_read: false,
             ended: false,
         };
@@ -451,14 +453,17 @@ impl CallWrapper for InstallCallWrapper {
                 }
                 Ok((RequestDecision::Rewrite { body, headers }, program)) => {
                     let set = headers.clone();
+                    let replaces_body = body.is_some();
                     if let Err(what) = rewrite(&mut request, &mut admitted, body, headers) {
                         return Err(wrapped.stop_request(placed, answered(placed, what)).await);
                     }
-                    let event =
-                        record
-                            .of(placed)
-                            .rewritten(&request.body, &set, &record.secret_values());
+                    let event = record.of(placed).rewritten(
+                        replaces_body.then_some(&request.body),
+                        &set,
+                        &record.secret_values(),
+                    );
                     wrapped.decided.push(event);
+                    wrapped.request_rewriter = Some(placed.clone());
                     program
                 }
                 Err(error) => {
@@ -743,6 +748,10 @@ struct WrappedCallState {
     /// The wrappers that let the request go, in the order placed.
     handed: Vec<PlacedWrapper>,
     readers: Vec<PluginReplyReader>,
+    /// The last wrapper whose rewrite of the request went on to be sent.
+    request_rewriter: Option<PlacedWrapper>,
+    /// The last wrapper whose rewrite of a reply part was passed on.
+    reply_rewriter: Option<PlacedWrapper>,
     /// Whether any of the reply reached the wrappers.
     head_read: bool,
     /// Whether the reply was read to its end by every wrapper.
@@ -765,8 +774,14 @@ impl WrappedCallState {
     /// gives no bytes for it.
     async fn read(&mut self, index: usize, part: ReplyPart) -> Result<Bytes, CallStopped> {
         let record = Arc::clone(&self.record);
+        let rewrites = self.readers[index].rewrites.len();
         match self.readers[index].decide(&record, part).await {
-            Ok(bytes) => Ok(bytes),
+            Ok(bytes) => {
+                if self.readers[index].rewrites.len() > rewrites {
+                    self.reply_rewriter = Some(self.readers[index].wrapper.placed.clone());
+                }
+                Ok(bytes)
+            }
             Err(failure) => {
                 let mut events: Vec<_> = failure
                     .termination
@@ -916,6 +931,25 @@ impl ReplyReader for WrappedCallState {
         self.record.settled.store(true, Ordering::SeqCst);
         self.record.write(rewrites).await;
         Ok(carried)
+    }
+
+    /// A rewrite the transport refused stops the call: the stop is recorded
+    /// against the wrapper whose rewrite was the last taken before it, after
+    /// the rewrites themselves.
+    async fn refused(&mut self, stopped: &CallStopped) {
+        let (at, rewriter) = if self.head_read {
+            (StoppedAt::Reply, self.reply_rewriter.clone())
+        } else {
+            (StoppedAt::Request, self.request_rewriter.clone())
+        };
+        let Some(placed) = rewriter else {
+            return;
+        };
+        let events = self.take_rewrites();
+        let record = Arc::clone(&self.record);
+        record
+            .stop(events, &placed, at, stopped.reason.clone())
+            .await;
     }
 }
 
@@ -1083,16 +1117,18 @@ impl WrappedCall<'_> {
     }
 
     /// The rewrite, with the body as passed on and the headers set.
+    /// A request rewritten: the body passed on where the rewrite replaced
+    /// it, and the headers it set.
     fn rewritten(
         &self,
-        body: &CallBytes,
+        body: Option<&CallBytes>,
         headers: &std::collections::BTreeMap<String, String>,
         secret_values: &[String],
     ) -> NewAuditEvent {
-        let body = match bytes_of(body) {
+        let body = body.map(|body| match bytes_of(body) {
             Some(bytes) => call_bytes(&masked_run(&[bytes], secret_values).concat()),
             None => body.clone(),
-        };
+        });
         self.event(
             REWRITTEN_EVENT,
             format!(

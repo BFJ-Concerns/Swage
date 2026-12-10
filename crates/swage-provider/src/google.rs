@@ -467,15 +467,20 @@ impl GoogleProvider {
         report: &CallReport<'_>,
     ) -> Result<GenerateContentResponse, ProviderError> {
         let request = self.http_request(model, false, body)?;
-        report(CallObservation::RequestSent {
-            model: model.to_owned(),
-            request: Self::request_document(body, false),
-        });
-        let response = crate::call_wrapper::send(
+        let response = crate::call_wrapper::send_observed(
             self.config.call_wrapper(),
             self.config.provider_id_or(ADAPTER),
             &self.config.base_url,
             request,
+            |rewritten| {
+                report(CallObservation::RequestSent {
+                    model: model.to_owned(),
+                    request: crate::call_wrapper::as_sent(
+                        Self::request_document(body, false),
+                        rewritten.as_ref(),
+                    ),
+                });
+            },
         )
         .await
         .map_err(|error| self.redacted(error.into()))?;
@@ -1282,6 +1287,7 @@ impl LlmProvider for GoogleProvider {
         let origin = self.config.reasoning_origin(ADAPTER, model);
         let wrapper = self.config.call_wrapper().cloned();
         let address = self.config.base_url.clone();
+        let document = Self::request_document(&body, true);
 
         spawn_stream_forwarder(move |tx| async move {
             let request = match request {
@@ -1292,8 +1298,19 @@ impl LlmProvider for GoogleProvider {
                 }
             };
             let response =
-                match crate::call_wrapper::send(wrapper.as_ref(), &provider_id, &address, request)
-                    .await
+                match crate::call_wrapper::send_observed(
+                    wrapper.as_ref(),
+                    &provider_id,
+                    &address,
+                    request,
+                    {
+                        let tx = tx.clone();
+                        move |rewritten| {
+                            crate::call_wrapper::report_rewritten(&tx, document, rewritten);
+                        }
+                    },
+                )
+                .await
                 {
                     Ok(r) => r,
                     Err(error) => {

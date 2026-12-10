@@ -126,20 +126,23 @@ impl TranslatedProvider {
     }
 
     /// Send the prepared request and read the answer through the translator.
+    /// `sent` is told as the request leaves, as
+    /// `call_wrapper::send_observed` tells it.
     async fn exchange(
         config: &ProviderConfig,
         label: &str,
         round: &dyn EndpointRound,
         post: reqwest::RequestBuilder,
+        sent: impl FnOnce(Option<bytes::Bytes>),
     ) -> Result<Exchange, ProviderError> {
-        let response =
-            crate::call_wrapper::send(
-                config.call_wrapper(),
-                config.provider_id_or(label),
-                &config.base_url,
-                post,
-            )
-            .await?;
+        let response = crate::call_wrapper::send_observed(
+            config.call_wrapper(),
+            config.provider_id_or(label),
+            &config.base_url,
+            post,
+            sent,
+        )
+        .await?;
         let http_status = response.status().as_u16();
         let request_id = response
             .headers()
@@ -194,12 +197,15 @@ impl TranslatedProvider {
         let model = self.model_for(&request);
         let body = round.prepare(&model, &request).await?;
         let post = Self::prepare_post(&self.config, label, &url, &body)?;
-        report(CallObservation::RequestSent {
-            model: model.clone(),
-            request: request_document(label, &model, body.clone()),
-        });
+        let document = request_document(label, &model, body);
         let Exchange { reply, .. } =
-            Self::exchange(&self.config, label, round.as_ref(), post).await?;
+            Self::exchange(&self.config, label, round.as_ref(), post, |rewritten| {
+                report(CallObservation::RequestSent {
+                    model: model.clone(),
+                    request: crate::call_wrapper::as_sent(document, rewritten.as_ref()),
+                });
+            })
+            .await?;
         if let Some(usage) = &reply.usage {
             report(CallObservation::Usage(usage.clone()));
         }
@@ -473,17 +479,17 @@ impl LlmProvider for TranslatedProvider {
                 Ok(post) => post,
                 Err(error) => return fail(error),
             };
-            let sent = request_document(&label, &model, body);
-            if tx
-                .send(StreamChunk::ProviderRequestSent {
-                    request: sent,
-                    destination: request_destination(&url, ""),
-                })
-                .is_err()
-            {
-                return;
-            }
-            match Self::exchange(&config, &label, round.as_ref(), post).await {
+            let document = request_document(&label, &model, body);
+            let left = {
+                let tx = tx.clone();
+                move |rewritten: Option<bytes::Bytes>| {
+                    let _ = tx.send(StreamChunk::ProviderRequestSent {
+                        request: crate::call_wrapper::as_sent(document, rewritten.as_ref()),
+                        destination: request_destination(&url, ""),
+                    });
+                }
+            };
+            match Self::exchange(&config, &label, round.as_ref(), post, left).await {
                 Ok(exchange) => {
                     for chunk in reply_chunks(exchange) {
                         if tx.send(chunk).is_err() {

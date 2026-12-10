@@ -220,15 +220,21 @@ impl HttpClient {
         })
     }
 
-    /// POST JSON body to `path` and deserialise the response.
-    pub async fn post_json<T, R>(&self, path: &str, body: &T) -> Result<R, ProviderError>
+    /// POST JSON body to `path` and deserialise the response. `sent` is
+    /// told as the request leaves, as `call_wrapper::send_observed` tells it.
+    pub async fn post_json<T, R>(
+        &self,
+        path: &str,
+        body: &T,
+        sent: impl FnOnce(Option<Bytes>),
+    ) -> Result<R, ProviderError>
     where
         T: Serialize,
         R: DeserializeOwned,
     {
         let url = format!("{}{}", self.base_url, path);
 
-        let response = crate::call_wrapper::send(
+        let response = crate::call_wrapper::send_observed(
             self.wrapper.as_ref(),
             &self.provider_id,
             &self.base_url,
@@ -236,6 +242,7 @@ impl HttpClient {
                 .post(&url)
                 .headers(self.default_headers.clone())
                 .json(body),
+            sent,
         )
         .await?;
 
@@ -254,11 +261,14 @@ impl HttpClient {
     /// POST JSON body to `path` and return a stream of parsed SSE events.
     ///
     /// `extra_headers` are merged with the client's defaults for this request.
+    /// `sent` is told as the request leaves, as `call_wrapper::send_observed`
+    /// tells it.
     pub async fn post_stream(
         &self,
         path: &str,
         body: &impl Serialize,
         extra_headers: HeaderMap,
+        sent: impl FnOnce(Option<Bytes>),
     ) -> Result<
         (
             StreamResponseMetadata,
@@ -270,11 +280,12 @@ impl HttpClient {
 
         let mut headers = self.default_headers.clone();
         headers.extend(extra_headers);
-        let response = crate::call_wrapper::send(
+        let response = crate::call_wrapper::send_observed(
             self.wrapper.as_ref(),
             &self.provider_id,
             &self.base_url,
             self.client.post(&url).headers(headers).json(body),
+            sent,
         )
         .await?;
 
@@ -807,7 +818,7 @@ mod tests {
         .unwrap();
         let body = serde_json::json!({});
         let (_, stream) = client
-            .post_stream("/", &body, HeaderMap::new())
+            .post_stream("/", &body, HeaderMap::new(), |_| {})
             .await
             .unwrap();
         tokio::time::pause();

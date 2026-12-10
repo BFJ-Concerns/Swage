@@ -729,3 +729,107 @@ async fn a_withdrawn_call_sends_nothing_after_its_wrapper_lets_it_go() {
         }
     }
 }
+
+/// Stops every request before it leaves.
+#[derive(Debug)]
+struct Vetoing;
+
+#[async_trait]
+impl CallWrapper for Vetoing {
+    async fn before_send(&self, call: OutgoingCall) -> Result<Admitted, CallStopped> {
+        Err(stopped(&call.provider, "vetoed"))
+    }
+}
+
+/// A request a wrapper stopped before it left is recorded, by every
+/// adapter, as an attempt that was not sent.
+#[tokio::test]
+async fn a_vetoed_request_is_recorded_as_not_sent() {
+    for (name, build) in adapters() {
+        let (base_url, paths) = endpoint(failing);
+        let provider = swage_provider::retry::RetryProvider::new_erased(
+            build(
+                ProviderConfig::new("test-key", "test-model", &base_url)
+                    .with_provider_id("hosted")
+                    .with_call_wrapper(Some(Arc::new(Vetoing) as Arc<dyn CallWrapper>)),
+            ),
+            Default::default(),
+        );
+        let chunks: Vec<_> = provider.stream(request()).collect().await;
+        let settled = chunks.iter().rev().find_map(|chunk| match chunk {
+            StreamChunk::ProviderAttempt(record) => Some(record.outcome),
+            _ => None,
+        });
+        assert_eq!(
+            settled,
+            Some(swage_core::ProviderAttemptOutcome::NotSent),
+            "{name}: {chunks:?}"
+        );
+        assert!(paths.lock().unwrap().is_empty(), "{name}");
+    }
+}
+
+/// Sends every request with a body of its own in place of the one built.
+#[derive(Debug)]
+struct Rewriting;
+
+#[async_trait]
+impl CallWrapper for Rewriting {
+    async fn before_send(&self, _call: OutgoingCall) -> Result<Admitted, CallStopped> {
+        Ok(Admitted {
+            body: Some(Bytes::from_static(br#"{"rewritten":true}"#)),
+            ..Admitted::default()
+        })
+    }
+}
+
+/// What a call through `wrapper` reported as sent, unstreamed, and what
+/// its streamed attempt's record holds as the request.
+async fn reported_requests(
+    build: Build,
+    wrapper: Arc<dyn CallWrapper>,
+) -> (Vec<Value>, Option<Value>) {
+    let (base_url, _paths) = endpoint(|_| response("400 Bad Request", "text/plain", "refused"));
+    let config = || {
+        ProviderConfig::new("test-key", "test-model", &base_url)
+            .with_provider_id("hosted")
+            .with_call_wrapper(Some(Arc::clone(&wrapper)))
+    };
+    let sent = Mutex::new(Vec::new());
+    let _ = build(config())
+        .complete_reporting(request(), &|observation| {
+            if let swage_provider::CallObservation::RequestSent { request, .. } = observation {
+                sent.lock().unwrap().push(request);
+            }
+        })
+        .await;
+    let chunks: Vec<_> =
+        swage_provider::retry::RetryProvider::new_erased(build(config()), Default::default())
+            .stream(request())
+            .collect()
+            .await;
+    let attempt = chunks.iter().rev().find_map(|chunk| match chunk {
+        StreamChunk::ProviderAttempt(record) => record.request.clone(),
+        _ => None,
+    });
+    (sent.into_inner().unwrap(), attempt)
+}
+
+/// A request a wrapper stopped is never reported as sent, and one it
+/// rewrote is reported, and held by its attempt's record, as it left.
+#[tokio::test]
+async fn a_request_is_recorded_as_sent_only_as_it_left() {
+    for (name, build) in adapters() {
+        let (sent, _) = reported_requests(build, Arc::new(Vetoing)).await;
+        assert!(sent.is_empty(), "{name}: {sent:?}");
+
+        let (sent, attempt) = reported_requests(build, Arc::new(Rewriting)).await;
+        assert_eq!(sent.len(), 1, "{name}: {sent:?}");
+        assert_eq!(sent[0]["body"], json!({"rewritten": true}), "{name}");
+        assert_eq!(
+            attempt.map(|request| request["body"].clone()),
+            Some(json!({"rewritten": true})),
+            "{name}"
+        );
+    }
+}

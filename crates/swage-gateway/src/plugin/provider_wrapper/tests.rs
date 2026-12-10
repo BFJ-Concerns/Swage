@@ -1029,3 +1029,65 @@ async fn a_calls_records_are_written_in_the_order_they_were_made() {
         "the abandonment was recorded before the call's admissions"
     );
 }
+
+/// Rewrites each request's headers alone, setting the provider's key
+/// header, which the transport refuses to send.
+const KEY_SETTING: (&str, &str) = (
+    r#"
+    name = "key-setting-calls"
+    version = "1"
+    description = "Sets a key on each request to a provider."
+    script = "plugin.js"
+    [[provides.provider_wrappers]]
+    name = "key-setting"
+    "#,
+    r#"swage.provide.providerWrapper("key-setting", {
+        request() { return { action: "rewrite", headers: { "x-api-key": "another key" } }; },
+    });"#,
+);
+
+/// A rewrite the transport refuses is recorded as refused: the rewrite as
+/// it was answered, without a body it did not replace, then the stop it
+/// caused against the wrapper and revision that answered it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rewrite_the_transport_refuses_is_recorded_with_its_stop() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_sealed_endpoint(Arc::clone(&seen)).await;
+    let (state, storage) = gateway(
+        &base_url,
+        &[KEY_SETTING],
+        vec![placed("key-setting-calls", "key-setting", 1)],
+    )
+    .await;
+    let error = state
+        .active_provider()
+        .complete(request("hi"))
+        .await
+        .expect_err("the rewrite is refused");
+    assert!(
+        matches!(&error, ProviderError::CallStopped { sent: false, reason, .. }
+            if reason.contains("protected request header")),
+        "{error}"
+    );
+    assert!(seen.lock().unwrap().requests.is_empty());
+
+    let rewritten = events(&storage, REWRITTEN_EVENT).await;
+    assert_eq!(rewritten.len(), 1, "{rewritten:?}");
+    assert!(rewritten[0].metadata["body"].is_null(), "{rewritten:?}");
+    let stopped = events(&storage, STOPPED_EVENT).await;
+    assert_eq!(stopped.len(), 1, "{stopped:?}");
+    assert_eq!(stopped[0].entity_id, "key-setting-calls");
+    assert_eq!(stopped[0].metadata["stopped_at"], "request");
+    assert_eq!(stopped[0].metadata["revision"], 1);
+    assert_eq!(
+        stopped[0].metadata["call_id"],
+        rewritten[0].metadata["call_id"]
+    );
+    assert!(
+        stopped[0].metadata["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("protected request header")),
+        "{stopped:?}"
+    );
+    assert!(events(&storage, super::ABANDONED_EVENT).await.is_empty());
+}

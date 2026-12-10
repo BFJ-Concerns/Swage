@@ -2374,7 +2374,15 @@ address `send` is given — each query value and each path segment of at
 least `SHORTEST_ADDRESS_KEY` (16) bytes — which `request_destination` and
 `failure_text` mask too. A value shorter than `SHORTEST_MASKED` (8) bytes is
 withheld as its header only and not searched for. Continuing or returning the visible body bytes unchanged passes
-the original. A change to a masked body or reply part stops the call.
+the original. A change to a masked body or reply part stops the call. Such a refusal
+is told to the call's reader (`ReplyReader::refused`), which records
+`provider_call_stopped` against the last wrapper whose rewrite was taken,
+after the rewrite records. An adapter reports the request it sent
+(`CallObservation::RequestSent`, and for a stream
+`StreamChunk::ProviderRequestSent` where a wrapper replaced the body) only
+as it is handed to the transport (`call_wrapper::send_observed`), with the
+body a wrapper replaced it with (`as_sent`), so a vetoed request is never
+recorded as sent and the inspector shows a rewritten one as it left.
 Request rewrites that set a protected credential, routing, connection,
 framing or masked header stop before the request is sent. A package with
 a wrapper holds no grants, provides nothing else an isolate serves, and
@@ -2398,7 +2406,8 @@ as its failure message; at shutdown the turns are recorded interrupted
 before plugin invocations stop. Each stop records `provider_call_stopped`
 (`stopped_at` `request` or `reply`, `reason`), each request let go
 unchanged `provider_call_admitted`, each request rewrite
-`provider_call_rewritten` (`body` as passed on, `headers` set) and each
+`provider_call_rewritten` (`body` as passed on where the rewrite replaced
+it, otherwise null; `headers` set) and each
 wrapper's reply rewrites one `provider_call_reply_rewritten` (`parts`:
 `part`, `handed`, `passed`); a call that ended with none of these saying
 how — its caller went away, the request could not be sent, the reply

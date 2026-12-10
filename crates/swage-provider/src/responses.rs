@@ -25,6 +25,7 @@ use swage_core::{
 
 use crate::openai::{is_openai_reasoning_model, model_effort_capability, openai_reasoning_effort};
 
+use crate::call_wrapper::report_rewritten;
 use crate::http::{HttpClient, SseEvent, StreamResponseMetadata, request_destination};
 use crate::provider::{
     CallObservation, CallReport, LlmProvider, ModelOutputWitness, ProviderConfig, ReasoningOrigin,
@@ -845,11 +846,17 @@ impl ResponsesProvider {
         report: &CallReport<'_>,
     ) -> Result<ResponsesResponse, ProviderError> {
         let client = self.make_http_client(false)?;
-        report(CallObservation::RequestSent {
-            model: body.model.clone(),
-            request: Self::request_document(body, false),
-        });
-        let response: ResponsesResponse = client.post_json(RESPONSES_PATH, body).await?;
+        let response: ResponsesResponse = client
+            .post_json(RESPONSES_PATH, body, |rewritten| {
+                report(CallObservation::RequestSent {
+                    model: body.model.clone(),
+                    request: crate::call_wrapper::as_sent(
+                        Self::request_document(body, false),
+                        rewritten.as_ref(),
+                    ),
+                });
+            })
+            .await?;
         if let Some(model) = &response.model {
             report(CallObservation::ResponseModel(model.clone()));
         }
@@ -989,6 +996,8 @@ impl LlmProvider for ResponsesProvider {
         let client = self.make_http_client(true);
         let origin = self.config.reasoning_origin(ADAPTER, &body.model);
 
+        let document = Self::request_document(&body, true);
+
         spawn_stream_forwarder(move |tx| async move {
             let client = match client {
                 Ok(client) => client,
@@ -998,7 +1007,10 @@ impl LlmProvider for ResponsesProvider {
                 }
             };
             let (metadata, sse_stream) = match client
-                .post_stream(RESPONSES_PATH, &body, HeaderMap::new())
+                .post_stream(RESPONSES_PATH, &body, HeaderMap::new(), {
+                    let tx = tx.clone();
+                    move |rewritten| report_rewritten(&tx, document, rewritten)
+                })
                 .await
             {
                 Ok(s) => s,
