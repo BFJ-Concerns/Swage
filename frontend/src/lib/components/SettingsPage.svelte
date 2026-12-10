@@ -286,35 +286,34 @@
       default_provider: current.default_provider,
       providers: providersForSave(current, last),
       default_model: current.default_model,
+      default_model_automatic: current.default_model_automatic,
       models: modelsForSave(current, last, presets),
       generation_presets: presets,
       ...runtimeSettingsForSave(current, last, refused),
     } satisfies SettingsPayload)) as SettingsPayload;
   }
 
+  // A default the draft no longer offers is left for the gateway to settle
+  // from what is offered. The default provider is the owner's setting, set
+  // only where the owner picks a default; it is cleared only once its
+  // provider is gone.
   function normaliseDefaultModel(): void {
     if (!settings) return;
-    if (settings.default_model && settings.models[settings.default_model] && settings.models[settings.default_model].offered !== false) {
-      settings.default_provider = settings.models[settings.default_model].provider_id;
-      return;
-    }
-    const models = settings.models;
-    const replacement = Object.keys(models).filter((id) => models[id].offered !== false).sort()[0] ?? "";
-    settings.default_model = replacement;
-    if (replacement) {
-      settings.default_provider = settings.models[replacement].provider_id;
-    } else if (!settings.providers[settings.default_provider]) {
-      settings.default_provider = "";
-    }
+    const current = settings.models[settings.default_model];
+    if (settings.default_model && (!current || current.offered === false)) settings.default_model_automatic = true;
+    if (!settings.providers[settings.default_provider]) settings.default_provider = "";
   }
 
-  type ModelCatalogue = Pick<SettingsResponse, "models" | "generation_presets" | "default_model" | "default_provider">;
+  type ModelCatalogue = Pick<SettingsResponse, "models" | "generation_presets" | "default_model" | "default_provider"> & { default_model_automatic?: boolean | null };
 
   function adoptCatalogue(draft: ModelCatalogue, baseline: ModelCatalogue, live: ModelCatalogue): void {
     draft.models = adoptRows(draft.models, baseline.models, live.models);
     draft.generation_presets = adoptRows(draft.generation_presets, baseline.generation_presets, live.generation_presets);
-    if (draft.default_model === baseline.default_model && draft.default_provider === baseline.default_provider) {
+    if (draft.default_model === baseline.default_model
+      && !!draft.default_model_automatic === !!baseline.default_model_automatic
+      && draft.default_provider === baseline.default_provider) {
       draft.default_model = live.default_model;
+      draft.default_model_automatic = live.default_model_automatic;
       draft.default_provider = live.default_provider;
     }
   }
@@ -354,6 +353,7 @@
       if (destroyed || revision !== settingsRevision || isPersisting || saved !== baseline || !settings) return;
       adoptCatalogue(settings, baseline, live);
       settings.providers = adoptRows(settings.providers, baseline.providers, live.providers);
+      settings.listed_model_counts = live.listed_model_counts;
       saved = {
         ...baseline,
         providers: live.providers,
@@ -361,7 +361,9 @@
         model_effort_choices: live.model_effort_choices,
         generation_presets: live.generation_presets,
         default_model: live.default_model,
+        default_model_automatic: live.default_model_automatic,
         default_provider: live.default_provider,
+        listed_model_counts: live.listed_model_counts,
       };
       const previous = JSON.parse(savedRequest) as SettingsPayload;
       adoptCatalogue(previous, baseline, live);
@@ -390,6 +392,7 @@
           default_provider: saved.default_provider,
           providers: providersForSave(saved, saved),
           default_model: saved.default_model,
+          default_model_automatic: saved.default_model_automatic,
           models: JSON.parse(JSON.stringify(saved.models)),
           generation_presets: JSON.parse(JSON.stringify(saved.generation_presets)),
         },
@@ -405,6 +408,7 @@
       adoptCatalogue(settings, request, answer);
       adoptCatalogue(stored, request, answer);
       settings.restart_required = answer.restart_required;
+      settings.listed_model_counts = answer.listed_model_counts;
       settings.can_restart = answer.can_restart;
       saved = answer;
       savedRequest = requestKey(stored);

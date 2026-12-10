@@ -78,6 +78,8 @@ pub struct AppState {
     /// could not be read (`provider_keys`), so they are built again once it
     /// reads.
     provider_keys_unread: Arc<AtomicBool>,
+    /// The order in which providers' model listings were asked for.
+    pub(crate) listing_reads: Arc<crate::settings::listing_refresh::ListingReads>,
     /// Persistent storage backend (sessions, threads, turns, messages, tool calls).
     pub storage: Arc<dyn Storage>,
     /// Topic storage backend. Separate from `storage` because `TopicStore` is
@@ -368,6 +370,7 @@ impl AppState {
             config_root,
             config_updates: Arc::new(AsyncMutex::new(())),
             provider_keys_unread: Arc::default(),
+            listing_reads: Arc::default(),
             storage: storage.clone(),
             topic_store,
             voice_provider: Arc::new(RwLock::new(Arc::new(UnsupportedVoiceProvider::new(

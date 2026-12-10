@@ -117,7 +117,7 @@
         <div class="model-facts">
           <span>{model.context_window ? `${model.context_window.toLocaleString()} ctx` : listedContext ? `${listedContext.toLocaleString()} ctx (listed)` : "context unknown"}</span>
           {#if model.missing_from_listing}<span class="fact-strong" title="The provider's model listing, when last read, did not name this model. It keeps anything the listing declared of it before until it is removed.">Not in the provider's listing</span>{/if}
-          {#if model.from_listing}<span title="Offered because the provider's listing names it. Setting anything on it keeps it here if the listing later drops it.">From the listing</span>{/if}
+          {#if model.from_listing}<span title="Offered because the provider's listing names it. Setting anything on it, or choosing it as the default, keeps it here if the listing later drops it.">From the listing</span>{/if}
           <span>{model.generation_preset ?? "provider generation defaults"}</span>
           {#if efforts.length || model.default_effort}
             <label class="model-effort">

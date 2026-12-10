@@ -21,7 +21,15 @@ import type { VoiceConfig } from "./VoiceConfig";
  * gateway's to report; a save carrying any field not declared here is
  * refused rather than applied in part.
  */
-export type SaveSettingsRequest = { default_provider: string, providers: { [key in string]: SaveProviderSettings }, default_model: string, models: { [key in string]: ModelSettings },
+export type SaveSettingsRequest = { default_provider: string, providers: { [key in string]: SaveProviderSettings }, default_model: string,
+/**
+ * Leave the default for Swage to choose from what is offered: it keeps
+ * the default in force while that is offered and chooses another when
+ * not. A `default_model` other than the one in force is the owner's
+ * choice whatever this says; unset, a named `default_model` is the
+ * owner's, the model already in force included.
+ */
+default_model_automatic?: boolean, models: { [key in string]: ModelSettings },
 /**
  * With a baseline, apply only the catalogue fields the caller edited.
  * Without one, replace the catalogue with the supplied settings.

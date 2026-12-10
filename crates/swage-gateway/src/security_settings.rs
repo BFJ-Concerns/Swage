@@ -1284,6 +1284,7 @@ mod tests {
         for field in [
             "sandbox",
             "model_effort_choices",
+            "listed_model_counts",
             "restart_required",
             "can_restart",
         ] {

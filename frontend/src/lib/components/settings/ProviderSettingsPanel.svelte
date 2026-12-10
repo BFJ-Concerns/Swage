@@ -180,13 +180,12 @@
   // How many models the listing of a provider not yet saved names; nothing
   // it names becomes a row until the provider is saved.
   let unsavedListedCount = $state(0);
-  // What a saved provider's listing names, counted from the rows the page
-  // holds, so a read that adds or drops a model is counted with its rows.
+  // What a saved provider's listing names, as the gateway last saved it,
+  // models that answer no chat included; the page takes the gateway's
+  // count again whenever a listing read changes it.
   const listedCount = $derived(discoveredFrom === discoverySource(selectedProvider) && discovered
     ? selectedProvider in savedProviders
-      ? new Set(Object.values(settings.models)
-        .filter((model) => model.provider_id === selectedProvider && !model.missing_from_listing)
-        .map((model) => model.model_id)).size
+      ? settings.listed_model_counts?.[selectedProvider] ?? null
       : unsavedListedCount
     : null);
   // Discover again after Settings accepts a changed endpoint or credential,
@@ -424,8 +423,11 @@
     return null;
   }
 
+  // Picking a default makes it the owner's, the model already in force
+  // included.
   function setDefaultModel(id: string): void {
     settings.default_model = id;
+    settings.default_model_automatic = false;
     settings.default_provider = settings.models[id].provider_id;
   }
 
@@ -442,10 +444,11 @@
   function removeModel(id: string): void {
 
     delete settings.models[id];
+    // Removing the default leaves the choice to Swage, which settles it
+    // from what is still offered.
     if (settings.default_model === id) {
-      const replacement = modelIds.find((modelId) => modelId !== id) ?? "";
-      settings.default_model = replacement;
-      settings.default_provider = replacement ? settings.models[replacement]?.provider_id ?? "" : "";
+      settings.default_model = "";
+      settings.default_model_automatic = true;
     }
   }
 </script>
@@ -454,7 +457,7 @@
   {#if providerCalls}
     <ProviderCallWrappers placement={providerCalls} />
   {/if}
-  <ProviderDefaultModel models={settings.models} providerName={providerDisplayName} {modelIds} defaultModel={settings.default_model} onselect={setDefaultModel} />
+  <ProviderDefaultModel models={settings.models} providerName={providerDisplayName} {modelIds} defaultModel={settings.default_model} automatic={!!settings.default_model_automatic} onselect={setDefaultModel} />
   <ProviderCreation kinds={offeredKinds} {adapters} onpick={pickProviderKind} onconnect={commitEndpointProvider} onclearerror={() => error = null} />
   {#if adapterListing === "failed"}
     <p role="status">Could not list installed plugins or what stands around provider calls. <button type="button" class="opt" onclick={() => void loadPluginListing()}>Retry</button></p>
