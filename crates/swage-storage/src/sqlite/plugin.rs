@@ -177,6 +177,40 @@ impl EnablementScope {
     }
 }
 
+/// Remove a deleted topic's explicit decisions and record what each held.
+pub(super) fn clear_topic_enablement(
+    conn: &rusqlite::Transaction<'_>,
+    topic_id: Uuid,
+) -> rusqlite::Result<()> {
+    let mut delete = conn
+        .prepare("DELETE FROM plugin_enablement WHERE scope = ?1 RETURNING plugin_name, enabled")?;
+    let mut removed = delete
+        .query_map([topic_id.to_string()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    removed.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    for (plugin_name, enabled) in removed {
+        super::audit::insert_audit_event(
+            conn,
+            NewAuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id: None,
+                entity_kind: "plugin".into(),
+                entity_id: plugin_name.clone(),
+                event_kind: "plugin_enablement_cleared".into(),
+                summary: format!(
+                    "Cleared plugin {plugin_name} enablement for deleted topic {topic_id}"
+                ),
+                metadata: serde_json::json!({
+                    "enablement_changes": [EnablementScope::Topic(topic_id).change(Some(enabled), None)],
+                }),
+            },
+        )?;
+    }
+    Ok(())
+}
+
 fn removed_enablement(
     conn: &rusqlite::Connection,
     name: &str,

@@ -445,19 +445,65 @@ async fn deleting_a_topic_clears_its_plugin_decision_in_memory_and_after_reload(
     assert_eq!(status, StatusCode::OK, "{disabled}");
     assert_eq!(disabled["disabled_topics"], json!([fixture.topic]));
 
-    let (status, body) = fixture
-        .request(
-            "DELETE",
-            &format!("/api/topics/{}", fixture.topic),
-            Value::Null,
-        )
-        .await;
+    let deletion = format!("/api/topics/{}", fixture.topic);
+    fixture
+        .storage
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER refuse_clear BEFORE INSERT ON audit_events
+         WHEN NEW.event_kind = 'plugin_enablement_cleared'
+         BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END;",
+            )
+        })
+        .await
+        .unwrap();
+    let (status, body) = fixture.request("DELETE", &deletion, Value::Null).await;
+    assert!(!status.is_success(), "{body}");
+    assert!(
+        TopicStore::get(fixture.storage.as_ref(), fixture.topic)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        fixture
+            .storage
+            .list_plugin_enablement()
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        fixture
+            .state
+            .plugins
+            .summary("greeter")
+            .unwrap()
+            .disabled_topics,
+        [fixture.topic]
+    );
+    fixture
+        .storage
+        .with_conn(|conn| conn.execute_batch("DROP TRIGGER refuse_clear"))
+        .await
+        .unwrap();
+
+    let (status, body) = fixture.request("DELETE", &deletion, Value::Null).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     let summary = fixture.state.plugins.summary("greeter").unwrap();
     assert!(summary.disabled_topics.is_empty());
     let rows = fixture.storage.list_plugin_enablement().await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].topic_id, None);
+    let events = fixture.plugin_events().await;
+    assert_eq!(
+        events["plugin_enablement_cleared"].1["enablement_changes"],
+        json!([{
+            "scope": "topic", "topic_id": fixture.topic, "label": "Enabled in this topic",
+            "prior_enabled": false, "enabled": null,
+        }])
+    );
     fixture.state.plugins.load().await.unwrap();
     let summary = fixture.state.plugins.summary("greeter").unwrap();
     assert!(summary.disabled_topics.is_empty());

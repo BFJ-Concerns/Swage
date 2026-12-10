@@ -1851,7 +1851,8 @@ If any write fails, the previous revision and enablement still apply.
 With a `topic_id`, it changes that scope's answer. With none, it changes the
 install's. The audit record's `enablement_changes` lists the scope and switch
 label with the prior and new saved decisions. A null decision means the
-scope has no saved answer.
+scope has no saved answer. Deleting a topic records a
+`plugin_enablement_cleared` event for each saved plugin decision it clears.
 
 Settings → Plugins labels its switches **Enabled for the install** and
 **Enabled in this topic**. The general scope has no Settings switch.
