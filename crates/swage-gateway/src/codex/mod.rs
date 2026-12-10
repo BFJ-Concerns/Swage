@@ -238,26 +238,35 @@ pub async fn run_turn(
 ) -> Result<OutboundMessage, AgentError> {
     let turn_id = request.turn_id;
     let thread_id = request.thread_id;
+    let session_id = request.session_id;
     let event_tx = request.event_tx.clone();
     let failure_wording = request.failure_wording.clone();
-    let result = run_turn_inner(state.clone(), request).await;
+    let mut schema_failure = None;
+    let result = run_turn_inner(state.clone(), request, &mut schema_failure).await;
     if let Err(error) = &result
         && !matches!(error, AgentError::Cancelled)
     {
-        // Why the turn failed is kept before it reads as failed.
-        let failed = AgentEvent::Error {
+        let failed = schema_failure.unwrap_or_else(|| AgentEvent::Error {
             message: error.to_string(),
             provider_failure: matches!(error, AgentError::ProviderFailed(_)),
-        };
-        // A schema exhaustion recorded its own explanation; the error is the
-        // reason only where nothing stands.
-        let explanation = (!matches!(error, AgentError::OutputSchemaFailed { .. }))
-            .then(|| swage_agent::FailureExplanation::explain(&failure_wording, &failed))
-            .flatten()
+        });
+        let explanation = swage_agent::FailureExplanation::explain(&failure_wording, &failed)
             .unwrap_or_else(|| error.to_string());
-        if let Err(storage_error) = state.storage.fail_turn(turn_id, &explanation).await {
-            tracing::warn!(%turn_id, error = %storage_error, "failed to mark Codex turn failed with its reason");
-        }
+        let recorded = match crate::turn::turn_release::record_failed_state(
+            &state,
+            session_id,
+            turn_id,
+            &explanation,
+        )
+        .await
+        {
+            Ok(TurnState::Failed) => true,
+            Ok(_) => false,
+            Err(storage_error) => {
+                tracing::warn!(%turn_id, error = %storage_error, "failed to record Codex turn ending");
+                false
+            }
+        };
         if let Err(storage_error) = state
             .storage
             .update_state(thread_id, ThreadState::Idle)
@@ -265,7 +274,7 @@ pub async fn run_turn(
         {
             tracing::warn!(%thread_id, error = %storage_error, "failed to return Codex thread to idle");
         }
-        if !matches!(error, AgentError::OutputSchemaFailed { .. }) {
+        if recorded {
             let _ = event_tx.send(failed);
         }
     }
@@ -275,6 +284,7 @@ pub async fn run_turn(
 async fn run_turn_inner(
     state: AppState,
     request: CodexTurnRequest,
+    schema_failure: &mut Option<AgentEvent>,
 ) -> Result<OutboundMessage, AgentError> {
     let handle = state
         .codex_supervisor
@@ -794,22 +804,11 @@ async fn run_turn_inner(
                 })
                 .await?;
             let attempts = attempt + 1;
-            let failed = AgentEvent::OutputSchemaFailed {
+            *schema_failure = Some(AgentEvent::OutputSchemaFailed {
                 turn_id: request.turn_id,
                 attempts,
                 errors,
-            };
-            // Why the turn failed is kept before `run_turn` marks it failed.
-            if let Some(explanation) =
-                swage_agent::FailureExplanation::explain(&request.failure_wording, &failed)
-                && let Err(error) = state
-                    .storage
-                    .record_turn_failure_message(request.turn_id, &explanation)
-                    .await
-            {
-                tracing::warn!(turn_id = %request.turn_id, %error, "failed to record why the Codex turn failed");
-            }
-            let _ = request.event_tx.send(failed);
+            });
             return Err(AgentError::OutputSchemaFailed {
                 attempts,
                 final_reply: response_text,
@@ -2069,6 +2068,14 @@ mod tests {
                 ..
             } if errors.len() == 1
         )));
+        let terminal = storage.terminal_writes();
+        assert!(terminal.iter().any(|write| {
+            write.state == TurnState::Failed
+                && write
+                    .failure_message
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("did not match the required JSON schema"))
+        }));
         let turns = storage.db.lock().await.turns.clone();
         let turn = turns
             .values()

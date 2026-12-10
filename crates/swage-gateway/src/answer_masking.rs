@@ -28,7 +28,7 @@ use swage_storage::store::SecretStore;
 mod server_event;
 mod workflow;
 
-pub(crate) use server_event::server_event_text;
+pub(crate) use server_event::{mask_server_event, server_event_text};
 
 /// Marks a response whose content was masked before serialisation.
 #[derive(Clone)]

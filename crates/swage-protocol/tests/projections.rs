@@ -172,6 +172,8 @@ fn typescript_bindings_are_regenerated() {
     client::turn::TurnListQuery::export_all(&cfg).expect("export turn filters");
     client::turn::TurnListResponse::export_all(&cfg).expect("export turn listing");
     client::turn::TurnPollResponse::export_all(&cfg).expect("export turn polling");
+    client::turn_follow::TurnFollowRequest::export_all(&cfg).expect("export follow request");
+    client::turn_follow::TurnFollowEvent::export_all(&cfg).expect("export follow events");
     client::turn::SendMessageRequest::export_all(&cfg).expect("export send message");
     client::turn::MessageResponse::export_all(&cfg).expect("export message response");
     client::settings::SettingsResponse::export_all(&cfg).expect("export settings");

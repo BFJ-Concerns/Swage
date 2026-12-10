@@ -20,13 +20,14 @@ pub(crate) struct TurnOwnership {
 }
 
 /// The slots of sessions whose last turn was stopped, held so that
-/// `SessionTurns::drains_arrival` still knows of that Stop once nothing else
+/// `SessionTurns::claim_arrival` still knows of that Stop once nothing else
 /// holds the slot. A session leaves when its next turn starts.
 type StoppedSlots = Arc<IndexLock<HashMap<Uuid, Arc<Mutex<Slot>>>>>;
 
 /// A turn holding its session, as shutdown and the session listings see it.
 pub(crate) struct HeldTurn {
     pub session_id: Uuid,
+    pub turn_id: Uuid,
     pub token: CancellationToken,
 }
 
@@ -49,6 +50,13 @@ impl TurnOwnership {
         }
     }
 
+    pub fn forget_stopped(&self, id: Uuid) {
+        self.stopped
+            .lock()
+            .expect("stopped sessions poisoned")
+            .remove(&id);
+    }
+
     /// Every session whose turn is running or still delivering its ending.
     pub async fn held(&self) -> Vec<HeldTurn> {
         let slots: Vec<(Uuid, Arc<Mutex<Slot>>)> = self
@@ -60,9 +68,12 @@ impl TurnOwnership {
             .collect();
         let mut held = Vec::new();
         for (session_id, slot) in slots {
-            if let Slot::Running { token, .. } | Slot::Ending { token, .. } = &*slot.lock().await {
+            if let Slot::Running { turn_id, token, .. } | Slot::Ending { turn_id, token, .. } =
+                &*slot.lock().await
+            {
                 held.push(HeldTurn {
                     session_id,
+                    turn_id: *turn_id,
                     token: token.clone(),
                 });
             }
@@ -80,6 +91,12 @@ impl TurnOwnership {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct TurnFailure {
+    pub reason: String,
+    pub inbound_veto: bool,
+}
+
 enum Slot {
     /// Free, naming the turn that last released it: only that turn's
     /// drain permission may claim it before anything else does.
@@ -94,6 +111,8 @@ enum Slot {
     Ending {
         turn_id: Uuid,
         token: CancellationToken,
+        state: TurnState,
+        failure: Option<TurnFailure>,
     },
 }
 
@@ -145,12 +164,18 @@ impl SessionTurns {
     /// (`found_holding`) waits, as the queue does, when the session's last
     /// ending was a Stop: it was asked before that Stop. Input that found the
     /// session free starts the drain, which takes whatever stands before it.
-    pub async fn drains_arrival(&self, found_holding: Option<Uuid>) -> bool {
-        match &*self.slot.lock().await {
-            Slot::Running { .. } | Slot::Ending { .. } => false,
-            Slot::Available(released) => {
-                found_holding.is_none() || released.is_none_or(|released| released.drains)
+    pub async fn claim_arrival(&self, found_holding: Option<Uuid>) -> Option<TurnClaim> {
+        let slot = self.slot.clone().lock_owned().await;
+        match &*slot {
+            Slot::Available(released)
+                if found_holding.is_none() || released.is_none_or(|released| released.drains) =>
+            {
+                Some(TurnClaim {
+                    session: self.clone(),
+                    slot,
+                })
             }
+            _ => None,
         }
     }
 
@@ -211,11 +236,55 @@ impl SessionTurns {
         }
     }
 
-    /// Choose the terminal state `turn_id` records. While that turn holds
-    /// the session, an acknowledged Stop turns any ending but a shutdown's
-    /// interruption into cancellation, and from here on Stop is refused.
-    /// A turn that does not hold the session records what it proposed.
+    /// Choose and retain the terminal state while the turn holds the session.
+    /// An acknowledged Stop wins over the proposed ending. A cancelled token
+    /// also stops the turn unless shutdown is recording an interruption.
+    /// Further Stops are refused, and a retry uses the same choice.
     pub async fn conclude(&self, turn_id: Uuid, proposed: TurnState) -> TurnState {
+        self.choose_ending(turn_id, proposed, None).await
+    }
+
+    pub async fn conclude_failure(&self, turn_id: Uuid, reason: &str) -> TurnState {
+        self.choose_ending(
+            turn_id,
+            TurnState::Failed,
+            Some(TurnFailure {
+                reason: reason.into(),
+                inbound_veto: false,
+            }),
+        )
+        .await
+    }
+
+    pub async fn conclude_veto(&self, turn_id: Uuid, reason: &str) -> TurnState {
+        self.choose_ending(
+            turn_id,
+            TurnState::Failed,
+            Some(TurnFailure {
+                reason: reason.into(),
+                inbound_veto: true,
+            }),
+        )
+        .await
+    }
+
+    pub(super) async fn failure(&self, turn_id: Uuid) -> Option<TurnFailure> {
+        match &*self.slot.lock().await {
+            Slot::Ending {
+                turn_id: ending,
+                failure,
+                ..
+            } if *ending == turn_id => failure.clone(),
+            _ => None,
+        }
+    }
+
+    async fn choose_ending(
+        &self,
+        turn_id: Uuid,
+        proposed: TurnState,
+        failure: Option<TurnFailure>,
+    ) -> TurnState {
         let mut slot = self.slot.lock().await;
         match &*slot {
             Slot::Running {
@@ -223,7 +292,8 @@ impl SessionTurns {
                 token,
                 stop_requested,
             } if *running == turn_id => {
-                let state = if *stop_requested && proposed != TurnState::Interrupted {
+                let cancelled = token.is_cancelled() && proposed != TurnState::Interrupted;
+                let state = if *stop_requested || cancelled {
                     TurnState::Cancelled
                 } else {
                     proposed
@@ -231,9 +301,16 @@ impl SessionTurns {
                 *slot = Slot::Ending {
                     turn_id,
                     token: token.clone(),
+                    state: state.clone(),
+                    failure,
                 };
                 state
             }
+            Slot::Ending {
+                turn_id: ending,
+                state,
+                ..
+            } if *ending == turn_id => state.clone(),
             _ => proposed,
         }
     }
@@ -265,6 +342,7 @@ impl TurnClaim {
             turn_id,
             token,
             released: false,
+            settlement: None,
         }
     }
 }
@@ -278,9 +356,25 @@ pub(crate) struct OwnedTurn {
     turn_id: Uuid,
     token: CancellationToken,
     released: bool,
+    settlement: Option<tokio::sync::oneshot::Sender<Option<swage_storage::Turn>>>,
 }
 
 impl OwnedTurn {
+    /// Let the queue wait for hand-off if it has accounting or delivery to do.
+    pub(crate) fn observe_settlement(
+        &mut self,
+    ) -> tokio::sync::oneshot::Receiver<Option<swage_storage::Turn>> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.settlement = Some(sender);
+        receiver
+    }
+
+    pub(super) fn take_settlement(
+        &mut self,
+    ) -> Option<tokio::sync::oneshot::Sender<Option<swage_storage::Turn>>> {
+        self.settlement.take()
+    }
+
     pub fn id(&self) -> Uuid {
         self.turn_id
     }
@@ -303,10 +397,11 @@ impl OwnedTurn {
     /// observing `turn_end`; the returned permission drains the queue only
     /// if nothing has claimed the session since.
     pub async fn release(mut self, recorded: TurnState) -> Option<DrainPermission> {
+        let mut slot = self.session.slot.lock().await;
         self.released = true;
         let drains = crate::turn_queue::drains_queue_after(recorded);
         self.session.record_release(
-            &mut *self.session.slot.lock().await,
+            &mut slot,
             Released {
                 turn_id: self.turn_id,
                 drains,
@@ -569,23 +664,29 @@ mod tests {
     async fn input_that_found_a_turn_waits_after_a_stop_and_drains_after_an_ending() {
         let (state, session_id) = make_state_with_session(vec![]).await;
         let session = state.turn_ownership.session(session_id);
-        assert!(session.drains_arrival(None).await, "a fresh session drains");
+        assert!(
+            session.claim_arrival(None).await.is_some(),
+            "a fresh session drains"
+        );
 
         let stopped = session
             .claim()
             .await
             .unwrap()
             .start(Uuid::new_v4(), CancellationToken::new());
-        assert!(!session.drains_arrival(None).await, "a held session waits");
-        assert!(!session.drains_arrival(Some(stopped.id())).await);
+        assert!(
+            session.claim_arrival(None).await.is_none(),
+            "a held session waits"
+        );
+        assert!(session.claim_arrival(Some(stopped.id())).await.is_none());
         let holder = stopped.id();
         assert!(stopped.release(TurnState::Cancelled).await.is_none());
         assert!(
-            !session.drains_arrival(Some(holder)).await,
+            session.claim_arrival(Some(holder)).await.is_none(),
             "input queued behind the stopped turn stands with the queue"
         );
         assert!(
-            session.drains_arrival(None).await,
+            session.claim_arrival(None).await.is_some(),
             "input that found the session free takes the queue on"
         );
 
@@ -597,7 +698,7 @@ mod tests {
         let holder = completed.id();
         assert!(completed.release(TurnState::Completed).await.is_some());
         assert!(
-            session.drains_arrival(Some(holder)).await,
+            session.claim_arrival(Some(holder)).await.is_some(),
             "input queued behind a turn that ended drains"
         );
     }

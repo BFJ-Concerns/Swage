@@ -2649,6 +2649,10 @@ impl Agent {
                         attempts: attempt,
                         final_reply: safe_attempt,
                     };
+                    let explanation = crate::failure_explanation::describe_schema_failure(
+                        attempt,
+                        &validation_errors,
+                    );
                     self.record_failed_reply(
                         &execution,
                         &prior_attempts,
@@ -2657,7 +2661,7 @@ impl Agent {
                             attempts: attempt,
                             errors: validation_errors,
                         },
-                        &exhausted.to_string(),
+                        &explanation,
                         &mut reply_events,
                     )
                     .await;

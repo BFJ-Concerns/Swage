@@ -76,25 +76,6 @@ impl TurnFailureWording {
             None => format!("Model {model_name}: {message}"),
         }
     }
-
-    /// Structured output that failed validation on every attempt.
-    fn schema_exhaustion(
-        attempts: u32,
-        errors: &[swage_agent::event::SchemaValidationError],
-    ) -> String {
-        format!(
-            "Structured output validation failed after {attempts} attempts: {}",
-            errors
-                .iter()
-                .map(|error| if error.path.is_empty() {
-                    error.message.clone()
-                } else {
-                    format!("{}: {}", error.path, error.message)
-                })
-                .collect::<Vec<_>>()
-                .join("; ")
-        )
-    }
 }
 
 impl swage_agent::FailureExplanation for TurnFailureWording {
@@ -106,7 +87,9 @@ impl swage_agent::FailureExplanation for TurnFailureWording {
             } => Some(self.error(message.clone(), *provider_failure)),
             AgentEvent::OutputSchemaFailed {
                 attempts, errors, ..
-            } => Some(Self::schema_exhaustion(*attempts, errors)),
+            } => Some(swage_agent::failure_explanation::describe_schema_failure(
+                *attempts, errors,
+            )),
             _ => None,
         }
     }
@@ -493,20 +476,16 @@ pub(super) async fn project_agent_events(
                 attempts,
                 errors,
             } => {
-                let message = TurnFailureWording::schema_exhaustion(attempts, &errors);
-                if let Some(reason) =
-                    record_failure_explanation(state, session_id, turn_id, &message).await
-                {
-                    record_integrity_lost.get_or_insert(reason);
+                let message =
+                    swage_agent::failure_explanation::describe_schema_failure(attempts, &errors);
+                if confirm_runtime_failure(state, session_id, turn_id, &message).await {
+                    let _ = ws_tx.send(ServerEvent::OutputSchemaFailed {
+                        failure_message: message,
+                        turn_id,
+                        attempts,
+                        errors,
+                    });
                 }
-                // Schema exhaustion is an error condition — always deliver regardless
-                // of subscription state.
-                let _ = ws_tx.send(ServerEvent::OutputSchemaFailed {
-                    failure_message: message,
-                    turn_id,
-                    attempts,
-                    errors,
-                });
             }
             AgentEvent::TurnCompleted {
                 turn_id,
@@ -613,7 +592,7 @@ pub(super) async fn project_agent_events(
                         .unwrap_or_else(|error| error.into_inner())
                         .provider_failure = Some(message.clone());
                 }
-                if let Some(reason) = record_failure_explanation(
+                if confirm_runtime_failure(
                     state,
                     session_id,
                     turn_id.unwrap_or(prepared_turn_id),
@@ -621,12 +600,11 @@ pub(super) async fn project_agent_events(
                 )
                 .await
                 {
-                    record_integrity_lost.get_or_insert(reason);
+                    let _ = ws_tx.send(ServerEvent::Error {
+                        code: "agent_error".to_string(),
+                        message,
+                    });
                 }
-                let _ = ws_tx.send(ServerEvent::Error {
-                    code: "agent_error".to_string(),
-                    message,
-                });
             }
             AgentEvent::RecordIntegrityLost { reason, .. } => {
                 // Constitutive record (record_durability.rs): the coordinator
@@ -744,6 +722,33 @@ pub(crate) fn route_approval_agent_event(
             true
         }
         _ => false,
+    }
+}
+
+/// A runtime can emit its last error after a failed terminal write. Keep
+/// the explanation for hand-off and emit only once the record has ended.
+async fn confirm_runtime_failure(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    message: &str,
+) -> bool {
+    use swage_storage::TurnState;
+    if let Ok(Some(turn)) = state.storage.get_turn(turn_id).await
+        && turn.state.is_terminal()
+    {
+        return matches!(
+            turn.state,
+            TurnState::Failed | TurnState::Refused | TurnState::Interrupted
+        );
+    }
+    match super::turn_release::record_failed_state(state, session_id, turn_id, message).await {
+        Ok(TurnState::Failed | TurnState::Refused | TurnState::Interrupted) => true,
+        Ok(_) => false,
+        Err(error) => {
+            tracing::warn!(%turn_id, %error, "runtime failure awaits durable settlement");
+            false
+        }
     }
 }
 
