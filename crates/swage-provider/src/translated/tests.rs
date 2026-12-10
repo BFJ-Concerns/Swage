@@ -327,10 +327,6 @@ async fn dropping_the_stream_abandons_the_request() {
     );
 
     let mut stream = provider.stream(request());
-    assert!(matches!(
-        stream.next().await,
-        Some(StreamChunk::ProviderRequestSent { .. })
-    ));
     // Keep the stream polled until the endpoint holds the request.
     let held =
         tokio::task::spawn_blocking(move || received_rx.recv_timeout(Duration::from_secs(5)));

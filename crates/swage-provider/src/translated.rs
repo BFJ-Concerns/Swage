@@ -126,7 +126,7 @@ impl TranslatedProvider {
     }
 
     /// Send the prepared request and read the answer through the translator.
-    /// `sent` is told as the request leaves, as
+    /// `sent` is told that the request left, as
     /// `call_wrapper::send_observed` tells it.
     async fn exchange(
         config: &ProviderConfig,
@@ -164,16 +164,10 @@ impl TranslatedProvider {
                 retry_after,
             ));
         }
-        let answer: Value = response.json().await.map_err(|error| {
-            crate::call_wrapper::stopped_in(&error).map_or_else(
-                || {
-                    ProviderError::ProviderAnomaly(format!(
-                        "the endpoint's answer was not JSON: {error}"
-                    ))
-                },
-                Into::into,
-            )
-        })?;
+        let answer: Value = crate::http::reply_json(response, &config.base_url, |error| {
+            ProviderError::ProviderAnomaly(format!("the endpoint's answer was not JSON: {error}"))
+        })
+        .await?;
         let reply = round.read_reply(&answer).await?;
         Ok(Exchange {
             reply,

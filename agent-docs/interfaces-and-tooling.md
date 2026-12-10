@@ -2372,18 +2372,22 @@ masked (`call_wrapper::credential_values`): credential headers, the
 address's user and password, and `address_credentials` of the configured
 address `send` is given — each query value, and each path segment that is
 not a plain lower-case word, of at least `SHORTEST_MASKED` (8) bytes —
-which `request_destination` and
-`failure_text` mask too. A value shorter than `SHORTEST_MASKED` (8) bytes is
+which `request_destination`, `failure_text`, a successful reply's JSON
+(`http::reply_json`) and each streamed event's data
+(`sse_stream_from_bytes`) mask too; a transport or body-read error names its URL
+masked the same way (`call_wrapper::address_masked`). A value shorter than `SHORTEST_MASKED` (8) bytes is
 withheld as its header only and not searched for. Continuing or returning the visible body bytes unchanged passes
 the original. A change to a masked body or reply part stops the call. Such a refusal
 is told to the call's reader (`ReplyReader::refused`), which records
 `provider_call_stopped` against the last wrapper whose rewrite was taken,
 after the rewrite records. An adapter reports the request it sent
 (`CallObservation::RequestSent`, and for a stream
-`StreamChunk::ProviderRequestSent` where a wrapper replaced the body) only
-as it is handed to the transport (`call_wrapper::send_observed`), with the
-body a wrapper replaced it with (`as_sent`), so a vetoed request is never
-recorded as sent and the inspector shows a rewritten one as it left.
+`StreamChunk::ProviderRequestSent` where a wrapper replaced the body) once
+the transport settles it as having left (`call_wrapper::send_observed`) —
+a reply arrived, it failed after reaching the endpoint, or it was abandoned
+in flight — with the body a wrapper replaced it with (`as_sent`), so a
+vetoed, withdrawn or unconnectable request is never recorded as sent and
+the inspector shows a rewritten one as it left.
 Request rewrites that set a protected credential, routing, connection,
 framing or masked header stop before the request is sent. A package with
 a wrapper holds no grants, provides nothing else an isolate serves, and

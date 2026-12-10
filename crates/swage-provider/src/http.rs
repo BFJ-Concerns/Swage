@@ -110,6 +110,38 @@ pub async fn failure_text(
     }
 }
 
+/// A reply body that could not be read: stopped by what stands around the
+/// call, or `describe`d from an error naming its URL with any key the
+/// configured `address` carries masked.
+pub fn body_read_failure(
+    error: reqwest::Error,
+    address: &str,
+    describe: impl FnOnce(String) -> ProviderError,
+) -> ProviderError {
+    stopped_in(&error).map_or_else(
+        || describe(crate::call_wrapper::address_masked(error, address).to_string()),
+        Into::into,
+    )
+}
+
+/// A successful reply's JSON body, with any key the configured `address`
+/// carries masked before it is parsed, so that an endpoint echoing its own
+/// address hands no key on. `describe` names a body that could not be read
+/// or parsed.
+pub async fn reply_json<R: DeserializeOwned>(
+    response: reqwest::Response,
+    address: &str,
+    describe: impl Fn(String) -> ProviderError,
+) -> Result<R, ProviderError> {
+    let body = response
+        .bytes()
+        .await
+        .map_err(|error| body_read_failure(error, address, &describe))?;
+    let text =
+        crate::call_wrapper::mask_address_credentials(&String::from_utf8_lossy(&body), address);
+    serde_json::from_str(&text).map_err(|error| describe(error.to_string()))
+}
+
 pub(crate) async fn read_failure_body(
     mut response: reqwest::Response,
 ) -> (String, Option<reqwest::Error>) {
@@ -223,7 +255,7 @@ impl HttpClient {
     }
 
     /// POST JSON body to `path` and deserialise the response. `sent` is
-    /// told as the request leaves, as `call_wrapper::send_observed` tells it.
+    /// told that the request left, as `call_wrapper::send_observed` tells it.
     pub async fn post_json<T, R>(
         &self,
         path: &str,
@@ -255,15 +287,13 @@ impl HttpClient {
             return Err(map_http_error(&self.provider_id, status, body_text, None));
         }
 
-        response.json::<R>().await.map_err(|e| {
-            stopped_in(&e).map_or_else(|| ProviderError::InvalidResponse(e.to_string()), Into::into)
-        })
+        reply_json(response, &self.base_url, ProviderError::InvalidResponse).await
     }
 
     /// POST JSON body to `path` and return a stream of parsed SSE events.
     ///
     /// `extra_headers` are merged with the client's defaults for this request.
-    /// `sent` is told as the request leaves, as `call_wrapper::send_observed`
+    /// `sent` is told that the request left, as `call_wrapper::send_observed`
     /// tells it.
     pub async fn post_stream(
         &self,
@@ -322,7 +352,7 @@ impl HttpClient {
                 request_id,
                 wrapped,
             },
-            sse_stream_from_bytes(response.bytes_stream(), wrapped),
+            sse_stream_from_bytes(response.bytes_stream(), wrapped, &self.base_url),
         ))
     }
 }
@@ -340,10 +370,17 @@ pub(crate) const END_OF_EVENTS: &str = "[DONE]";
 /// The [`END_OF_EVENTS`] event is passed on as the last event; after it, an
 /// unwrapped stream ends and a wrapped one goes on only to carry an error
 /// that keeps the body from its end, a wrapper's stop among them.
+///
+/// Any key the configured `address` carries is masked in each event's data,
+/// so that an endpoint echoing its address — in an error event, say — hands
+/// no key on to what reads the events.
 pub(crate) fn sse_stream_from_bytes(
     byte_stream: impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
     wrapped: bool,
+    address: &str,
 ) -> impl Stream<Item = Result<SseEvent, ProviderError>> + Send + 'static {
+    let credentials = crate::call_wrapper::address_credentials(address);
+    let address = address.to_owned();
     spawn_stream_forwarder(move |tx| async move {
         let mut buffer = Vec::new();
         let mut line_start = 0;
@@ -352,8 +389,11 @@ pub(crate) fn sse_stream_from_bytes(
         'outer: while let Some(chunk) = byte_stream.next().await {
             let bytes = match chunk {
                 Err(e) => {
-                    let _ = tx.send(Err(stopped_in(&e)
-                        .map_or_else(|| ProviderError::StreamError(e.to_string()), Into::into)));
+                    let _ = tx.send(Err(body_read_failure(
+                        e,
+                        &address,
+                        ProviderError::StreamError,
+                    )));
                     break;
                 }
                 Ok(b) => b,
@@ -376,12 +416,19 @@ pub(crate) fn sse_stream_from_bytes(
                             "invalid UTF-8 in stream: {error}"
                         ))));
                         if wrapped {
-                            read_bytes_to_end(&mut byte_stream, &tx).await;
+                            read_bytes_to_end(&mut byte_stream, &tx, &address).await;
                         }
                         break 'outer;
                     }
                 };
-                let event = parse_sse_block(block);
+                let event = parse_sse_block(block).map(|mut event| {
+                    for credential in &credentials {
+                        if event.data.contains(credential.as_str()) {
+                            event.data = event.data.replace(credential.as_str(), "REDACTED");
+                        }
+                    }
+                    event
+                });
                 buffer.clear();
                 line_start = 0;
                 if let Some(event) = event {
@@ -394,7 +441,7 @@ pub(crate) fn sse_stream_from_bytes(
                             break 'outer;
                         }
                         if wrapped {
-                            read_bytes_to_end(&mut byte_stream, &tx).await;
+                            read_bytes_to_end(&mut byte_stream, &tx, &address).await;
                         }
                         break 'outer;
                     }
@@ -412,12 +459,14 @@ pub(crate) fn sse_stream_from_bytes(
 async fn read_bytes_to_end(
     bytes: &mut (impl Stream<Item = Result<Bytes, reqwest::Error>> + Unpin),
     tx: &tokio::sync::mpsc::UnboundedSender<Result<SseEvent, ProviderError>>,
+    address: &str,
 ) {
     while let Some(chunk) = bytes.next().await {
         if let Err(error) = chunk {
-            let _ = tx.send(Err(stopped_in(&error).map_or_else(
-                || ProviderError::StreamError(error.to_string()),
-                Into::into,
+            let _ = tx.send(Err(body_read_failure(
+                error,
+                address,
+                ProviderError::StreamError,
             )));
             return;
         }
@@ -708,6 +757,7 @@ mod tests {
                     dropped: Arc::clone(&dropped),
                 },
                 false,
+                "",
             );
             tokio::pin!(stream);
             assert!(futures::poll!(stream.next()).is_pending());
@@ -730,7 +780,7 @@ mod tests {
             let body =
                 futures::stream::iter([Ok(Bytes::from_static(b"data: reply\n\ndata: [DONE]\n\n"))])
                     .chain(futures::stream::pending());
-            let stream = sse_stream_from_bytes(body, wrapped);
+            let stream = sse_stream_from_bytes(body, wrapped, "");
             tokio::pin!(stream);
             assert_eq!(stream.next().await.unwrap().unwrap().data, "reply");
             assert_eq!(stream.next().await.unwrap().unwrap().data, END_OF_EVENTS);
@@ -768,7 +818,7 @@ mod tests {
             Ok(Bytes::from_static(b"data: caf\xc3")),
             Ok(Bytes::from_static(b"\xa9\n\n")),
         ];
-        let events: Vec<_> = sse_stream_from_bytes(futures::stream::iter(chunks), false)
+        let events: Vec<_> = sse_stream_from_bytes(futures::stream::iter(chunks), false, "")
             .collect()
             .await;
         assert_eq!(events.into_iter().next().unwrap().unwrap().data, "café");
@@ -780,7 +830,7 @@ mod tests {
             Ok(Bytes::from_static(b"data: first\r\n\r")),
             Ok(Bytes::from_static(b"\ndata: second\r\n\r\n")),
         ];
-        let events: Vec<_> = sse_stream_from_bytes(futures::stream::iter(chunks), false)
+        let events: Vec<_> = sse_stream_from_bytes(futures::stream::iter(chunks), false, "")
             .map(|event| event.unwrap().data)
             .collect()
             .await;

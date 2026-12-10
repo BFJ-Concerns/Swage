@@ -271,7 +271,7 @@ impl OpenAiVoiceProvider {
         if !status.is_success() {
             let (body, read_error) = crate::http::read_failure_body(response).await;
             if let Some(error) = read_error {
-                return Err(read_failure(error));
+                return Err(read_failure(error, &self.base_url));
             }
             return Err(ProviderError::HttpError {
                 status: status.as_u16(),
@@ -279,7 +279,10 @@ impl OpenAiVoiceProvider {
             });
         }
 
-        let bytes = response.bytes().await.map_err(read_failure)?;
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| read_failure(error, &self.base_url))?;
 
         Ok(SpeechResponse {
             audio_bytes: bytes.to_vec(),
@@ -303,11 +306,8 @@ const VOICE_ADAPTER: &str = "openai-voice";
 
 /// A reply that could not be read: stopped by what stands around the call,
 /// or not what the endpoint should have sent.
-fn read_failure(error: reqwest::Error) -> ProviderError {
-    crate::call_wrapper::stopped_in(&error).map_or_else(
-        || ProviderError::InvalidResponse(error.to_string()),
-        Into::into,
-    )
+fn read_failure(error: reqwest::Error, address: &str) -> ProviderError {
+    crate::http::body_read_failure(error, address, ProviderError::InvalidResponse)
 }
 
 /// The transcription request's `multipart/form-data` body, held whole in
@@ -397,7 +397,9 @@ impl VoiceProvider for OpenAiVoiceProvider {
             });
         }
 
-        let parsed: OpenAiTranscriptionResponse = response.json().await.map_err(read_failure)?;
+        let parsed: OpenAiTranscriptionResponse =
+            crate::http::reply_json(response, &self.base_url, ProviderError::InvalidResponse)
+                .await?;
         Ok(TranscriptionResponse { text: parsed.text })
     }
 

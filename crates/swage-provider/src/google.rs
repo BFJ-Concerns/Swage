@@ -498,10 +498,12 @@ impl GoogleProvider {
             ));
         }
 
-        let gemini_response: GenerateContentResponse = response.json().await.map_err(|e| {
-            crate::call_wrapper::stopped_in(&e)
-                .map_or_else(|| ProviderError::InvalidResponse(e.to_string()), Into::into)
-        })?;
+        let gemini_response: GenerateContentResponse = crate::http::reply_json(
+            response,
+            &self.config.base_url,
+            ProviderError::InvalidResponse,
+        )
+        .await?;
 
         if let Some(model) = &gemini_response.model_version {
             report(CallObservation::ResponseModel(model.clone()));
@@ -1341,7 +1343,7 @@ impl LlmProvider for GoogleProvider {
 
             let http_status = response.status().as_u16();
             let wrapped = crate::http::reply_is_wrapped(&response);
-            let events = sse_stream_from_bytes(response.bytes_stream(), wrapped);
+            let events = sse_stream_from_bytes(response.bytes_stream(), wrapped, &address);
             tokio::pin!(events);
             let mut stream = GeminiStream {
                 origin: Some(origin),

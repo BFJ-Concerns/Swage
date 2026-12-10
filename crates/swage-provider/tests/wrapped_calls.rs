@@ -952,3 +952,138 @@ async fn a_body_held_open_after_the_final_event_settles_within_its_bound() {
         }
     }
 }
+
+/// A key carried in a provider's address.
+const ADDRESS_KEY: &str = "not-a-real-key-at-all";
+
+/// Every adapter's configuration for `base_url` with [`ADDRESS_KEY`] in
+/// its path, wrapped or not.
+fn keyed_config(base_url: &str, wrapped: bool) -> ProviderConfig {
+    let config = ProviderConfig::new(
+        "test-key",
+        "test-model",
+        &format!("{base_url}/proxy/{ADDRESS_KEY}/v1"),
+    );
+    if wrapped {
+        config.with_call_wrapper(Some(Arc::new(Probe::default()) as Arc<dyn CallWrapper>))
+    } else {
+        config
+    }
+}
+
+/// What a call reported as sent, and the error it ended on, unstreamed;
+/// and what its stream yielded.
+async fn keyed_call(
+    build: Build,
+    base_url: &str,
+    wrapped: bool,
+) -> (usize, String, Vec<StreamChunk>) {
+    let sent = Mutex::new(0);
+    let outcome = build(keyed_config(base_url, wrapped))
+        .complete_reporting(request(), &|observation| {
+            if let swage_provider::CallObservation::RequestSent { .. } = observation {
+                *sent.lock().unwrap() += 1;
+            }
+        })
+        .await;
+    let chunks = build(keyed_config(base_url, wrapped))
+        .stream(request())
+        .collect()
+        .await;
+    (sent.into_inner().unwrap(), format!("{outcome:?}"), chunks)
+}
+
+/// A request that could not reach its endpoint is never reported as sent,
+/// and its failure names where it went with no key the address carries,
+/// wrapped or not.
+#[tokio::test]
+async fn an_unreachable_endpoint_is_not_sent_to_and_its_failure_names_no_key() {
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    for (name, build) in adapters() {
+        for wrapped in [false, true] {
+            let (sent, outcome, chunks) = keyed_call(build, &base_url, wrapped).await;
+            assert_eq!(sent, 0, "{name} wrapped {wrapped}: {outcome}");
+            assert!(
+                outcome.starts_with("Err"),
+                "{name} wrapped {wrapped}: {outcome}"
+            );
+            assert!(
+                !outcome.contains(ADDRESS_KEY),
+                "{name} wrapped {wrapped}: {outcome}"
+            );
+            assert!(
+                outcome.contains("/proxy/REDACTED/v1"),
+                "{name} wrapped {wrapped} names where it went: {outcome}"
+            );
+            let chunks = format!("{chunks:?}");
+            assert!(
+                !chunks.contains(ADDRESS_KEY),
+                "{name} wrapped {wrapped}: {chunks}"
+            );
+        }
+    }
+}
+
+/// A provider echoing its own address in a reply — an error event in a
+/// stream, an error body unstreamed — hands on no key the address carries.
+#[tokio::test]
+async fn a_reply_echoing_its_address_hands_on_no_key() {
+    let echo = format!("no such route /proxy/{ADDRESS_KEY}/v1");
+    let error = json!({"error": {"type": "invalid_request_error", "message": echo}});
+    let typed =
+        json!({"type": "error", "error": {"type": "invalid_request_error", "message": echo}});
+    let replies: [(&str, Build, String); 4] = [
+        (
+            "chat completions",
+            adapters()[0].1,
+            events(&[error.clone()], false),
+        ),
+        (
+            "responses",
+            adapters()[1].1,
+            events(&[json!({"type": "error", "message": echo})], true),
+        ),
+        ("anthropic", adapters()[2].1, events(&[typed], true)),
+        (
+            "google",
+            adapters()[3].1,
+            events(
+                &[
+                    json!({"candidates": [{"content": {"role": "model", "parts": [{"text": echo}]}}]}),
+                ],
+                false,
+            ),
+        ),
+    ];
+    for (name, build, stream) in replies {
+        // Each call is made unstreamed, then streamed.
+        let unstreamed = error.to_string();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let (base_url, paths) = endpoint(move |_| {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) % 2 == 0 {
+                response("200 OK", "application/json", &unstreamed)
+            } else {
+                streamed(stream.clone())
+            }
+        });
+        for wrapped in [false, true] {
+            let (_, outcome, chunks) = keyed_call(build, &base_url, wrapped).await;
+            assert!(
+                !outcome.contains(ADDRESS_KEY),
+                "{name} wrapped {wrapped}: {outcome}"
+            );
+            let chunks = format!("{chunks:?}");
+            assert!(
+                !chunks.contains(ADDRESS_KEY),
+                "{name} wrapped {wrapped}: {chunks}"
+            );
+            assert!(
+                chunks.contains("REDACTED"),
+                "{name} wrapped {wrapped}: {chunks}"
+            );
+        }
+        assert!(!paths.lock().unwrap().is_empty(), "{name}");
+    }
+}

@@ -178,9 +178,12 @@ pub async fn send(
     send_observed(wrapper, provider, address, request, |_| {}).await
 }
 
-/// [`send`], telling `sent` as the request is handed to the transport —
-/// never for one that does not leave — with the body a wrapper had it sent
-/// with in place of the one built, where it replaced it.
+/// [`send`], telling `sent` that the request left, with the body a wrapper
+/// had it sent with in place of the one built, where it replaced it. It is
+/// told as the transport settles the request — a reply arrived, the request
+/// failed after reaching its endpoint, or it was abandoned in flight — and
+/// never for one a wrapper stopped, its caller withdrew, or that could not
+/// reach the endpoint.
 pub async fn send_observed(
     wrapper: Option<&Arc<dyn CallWrapper>>,
     provider: &str,
@@ -197,15 +200,16 @@ pub async fn send_observed(
         if is_withdrawn() {
             return Err(withdrawal());
         }
-        sent(None);
-        return request.send().await.map_err(SendError::Transport);
+        let departure = Departure::new(None, sent);
+        return departure.settle(request.send().await, address);
     };
     let stopped = |reason: &str| CallStopped {
         provider: provider.to_owned(),
         reason: reason.to_owned(),
     };
     let (client, request) = request.build_split();
-    let mut request = request.map_err(SendError::Transport)?;
+    let mut request =
+        request.map_err(|error| SendError::Transport(address_masked(error, address)))?;
     let body = match request.body() {
         None => Bytes::new(),
         Some(body) => Bytes::copy_from_slice(body.as_bytes().ok_or_else(|| {
@@ -272,11 +276,8 @@ pub async fn send_observed(
     if is_withdrawn() {
         return Err(withdrawal());
     }
-    sent(rewritten);
-    let response = client
-        .execute(request)
-        .await
-        .map_err(|error| SendError::Transport(error.without_url()))?;
+    let departure = Departure::new(rewritten, sent);
+    let response = departure.settle(client.execute(request).await, address)?;
     let response = match admitted.reply {
         Some(reader) => read_ahead(response, reader, secrets, provider.to_owned())
             .await
@@ -296,6 +297,49 @@ pub async fn send_observed(
         });
     }
     Ok(response)
+}
+
+/// A request handed to the transport, not yet known to have left. Dropped
+/// while the transport still holds it — the call abandoned in flight — it
+/// counts as having left, since it may have reached its endpoint.
+struct Departure<F: FnOnce(Option<Bytes>)> {
+    sent: Option<(Option<Bytes>, F)>,
+}
+
+impl<F: FnOnce(Option<Bytes>)> Departure<F> {
+    fn new(rewritten: Option<Bytes>, sent: F) -> Self {
+        Self {
+            sent: Some((rewritten, sent)),
+        }
+    }
+
+    /// The transport's outcome, telling `sent` unless the request never
+    /// reached its endpoint — it could not be built or could not connect —
+    /// with any error naming its URL as [`address_masked`] gives it.
+    fn settle(
+        mut self,
+        outcome: reqwest::Result<reqwest::Response>,
+        address: &str,
+    ) -> Result<reqwest::Response, SendError> {
+        let reached = match &outcome {
+            Ok(_) => true,
+            Err(error) => !(error.is_connect() || error.is_builder()),
+        };
+        if let Some((rewritten, sent)) = self.sent.take()
+            && reached
+        {
+            sent(rewritten);
+        }
+        outcome.map_err(|error| SendError::Transport(address_masked(error, address)))
+    }
+}
+
+impl<F: FnOnce(Option<Bytes>)> Drop for Departure<F> {
+    fn drop(&mut self) {
+        if let Some((rewritten, sent)) = self.sent.take() {
+            sent(rewritten);
+        }
+    }
 }
 
 /// `document`, an adapter's account of a request with its body under
@@ -431,6 +475,19 @@ pub fn address_credentials(address: &str) -> Vec<String> {
     parts.sort_unstable_by_key(|part| std::cmp::Reverse(part.len()));
     parts.dedup();
     parts
+}
+
+/// `error` naming its URL with every key [`address_credentials`] finds in
+/// `address` masked, so that it still says where the call went; an error
+/// whose URL cannot be shown masked names none.
+pub fn address_masked(error: reqwest::Error, address: &str) -> reqwest::Error {
+    let masked = error
+        .url()
+        .and_then(|url| reqwest::Url::parse(&mask_address_credentials(url.as_str(), address)).ok());
+    match masked {
+        Some(url) => error.with_url(url),
+        None => error.without_url(),
+    }
 }
 
 /// `text` with every key [`address_credentials`] finds in `address` masked.
