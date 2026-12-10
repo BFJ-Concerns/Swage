@@ -1178,6 +1178,9 @@ async fn check_agent_effort_floor(
                 (swage_core::EffortControl::Omitted, _) => {
                     Some(format!("model '{model}' takes no effort control"))
                 }
+                // Every level is at or above `off`, so that floor admits a
+                // switch whichever way it is served.
+                (_, None) if floor == swage_core::Effort::Off => None,
                 (_, None) => Some(format!(
                     "model '{model}' takes no effort level: {requested} switches its reasoning on at its own depth"
                 )),

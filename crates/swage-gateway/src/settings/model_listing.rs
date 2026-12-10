@@ -92,9 +92,12 @@ fn modalities_answer_chat(modalities: Option<Vec<String>>) -> Option<bool> {
 /// A listing that says a model reasons and names no levels: Chutes's
 /// `supported_features` naming `reasoning`, OpenRouter's
 /// `supported_parameters` naming it, or Phala's `reasoning.default_enabled`.
-/// Such a model reasons, and its reasoning switches on or off; where the
-/// listing says reasoning is mandatory there is nothing to set. A reader earlier in [`READERS`] that names
-/// levels takes precedence.
+/// Such a model reasons, and its reasoning switches on or off, starting on
+/// or off as `default_enabled` says; where the listing says reasoning is
+/// mandatory there is nothing to set. A reader earlier in [`READERS`] that
+/// names levels takes precedence, and the switch gives way to levels an
+/// adapter documents for the model's id
+/// (`ModelEndpointConfig::declared_effort`).
 fn read_reasoning_without_levels(entry: &Value) -> ListedCapabilities {
     let names_reasoning = |key: &str| {
         strings(entry.get(key)).is_some_and(|names| names.iter().any(|name| name == "reasoning"))
@@ -106,10 +109,13 @@ fn read_reasoning_without_levels(entry: &Value) -> ListedCapabilities {
         .and_then(|reasoning| reasoning.get("mandatory"))
         .and_then(Value::as_bool)
         == Some(true);
+    let default_enabled = reasoning
+        .and_then(|reasoning| reasoning.get("default_enabled"))
+        .and_then(Value::as_bool);
     let reasons = mandatory
         || names_reasoning("supported_features")
         || names_reasoning("supported_parameters")
-        || reasoning.is_some_and(|reasoning| reasoning.get("default_enabled").is_some());
+        || default_enabled.is_some();
     if !reasons {
         return ListedCapabilities::default();
     }
@@ -123,6 +129,13 @@ fn read_reasoning_without_levels(entry: &Value) -> ListedCapabilities {
         } else {
             EffortCapability::Switch
         }),
+        default_effort: default_enabled.filter(|_| !mandatory).map(|enabled| {
+            if enabled {
+                Effort::SWITCH_ON
+            } else {
+                Effort::Off
+            }
+        }),
         ..ListedCapabilities::default()
     }
 }
@@ -134,7 +147,7 @@ fn read_reasoning_without_levels(entry: &Value) -> ListedCapabilities {
 /// for some models, a `reasoning` object naming `supported_efforts`,
 /// `default_effort` and whether reasoning is `mandatory`.
 fn read_openrouter(entry: &Value) -> ListedCapabilities {
-    let modalities = strings(entry.pointer("/architecture/input_modalities"));
+    let modalities = modality_names(entry.pointer("/architecture/input_modalities"));
     let parameters = strings(entry.get("supported_parameters"));
     let reasoning = entry.get("reasoning");
     let efforts = reasoning
@@ -156,8 +169,8 @@ fn read_openrouter(entry: &Value) -> ListedCapabilities {
         })
     };
     let input_modalities = modalities.or_else(|| modality_side(0));
-    let output_modalities =
-        strings(entry.pointer("/architecture/output_modalities")).or_else(|| modality_side(1));
+    let output_modalities = modality_names(entry.pointer("/architecture/output_modalities"))
+        .or_else(|| modality_side(1));
     ListedCapabilities {
         context_window: tokens(entry.pointer("/top_provider/context_length")),
         output_limit: tokens(entry.pointer("/top_provider/max_completion_tokens")),
@@ -228,7 +241,7 @@ fn read_llama_swap_meta(entry: &Value) -> ListedCapabilities {
         });
         (effort, parameters)
     };
-    let input = strings(meta.get("input"));
+    let input = modality_names(meta.get("input"));
     ListedCapabilities {
         name: string(meta.get("name")),
         context_window: tokens(meta.get("context")),
@@ -310,14 +323,25 @@ fn string(value: Option<&Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The strings a listing's list holds, lower-cased; `None` where the field
+/// is not a list, or is a list holding items none of which is a string
+/// (`[null]`), which is malformed and says nothing. An empty list is kept:
+/// `supported_parameters: []` says the model takes none, tools among them.
 fn strings(value: Option<&Value>) -> Option<Vec<String>> {
-    value.and_then(Value::as_array).map(|items| {
-        items
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|item| item.trim().to_ascii_lowercase())
-            .collect()
-    })
+    let items = value.and_then(Value::as_array)?;
+    let names: Vec<String> = items
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|item| item.trim().to_ascii_lowercase())
+        .collect();
+    (items.is_empty() || !names.is_empty()).then_some(names)
+}
+
+/// The modalities a listing's list names; `None` where [`strings`] reads
+/// nothing or the list is empty, since every model takes something in and
+/// gives something back, so an empty list cannot be its account.
+fn modality_names(value: Option<&Value>) -> Option<Vec<String>> {
+    strings(value).filter(|names| !names.is_empty())
 }
 
 fn tokens(value: Option<&Value>) -> Option<u32> {
@@ -536,6 +560,14 @@ mod tests {
             );
             assert_eq!(model.listed.reasons, Some(true), "{model:?}");
         }
+        // A switch the listing starts on or off has that as its default.
+        for (enabled, default) in [(false, Effort::Off), (true, Effort::SWITCH_ON)] {
+            let model =
+                only(json!({"data": [{"id": "p", "reasoning": {"default_enabled": enabled}}]}));
+            assert_eq!(model.listed.default_effort, Some(default));
+        }
+        let unsaid = only(json!({"data": [{"id": "c", "supported_features": ["reasoning"]}]}));
+        assert_eq!(unsaid.listed.default_effort, None);
         // Mandatory reasoning with no levels is no control at all, so an
         // adapter's documented levels, `off` among them, do not stand in.
         for id in ["o3", "openai/gpt-5", "m"] {
@@ -623,6 +655,26 @@ mod tests {
             answers(json!({"id": "t", "architecture": {"modality": "text+image->text"}})),
             None
         );
+        // A modality list holding no string says nothing, on either side.
+        for architecture in [
+            json!({"output_modalities": [null]}),
+            json!({"input_modalities": [null, 3]}),
+            json!({"input_modalities": [], "output_modalities": []}),
+        ] {
+            let model = only(json!({"data": [{"id": "x", "architecture": architecture}]}));
+            assert_eq!(model.listed.answers_chat, None, "{architecture}");
+            assert_eq!(model.listed.reads_images, None, "{architecture}");
+        }
+        assert_eq!(
+            answers(json!({"id": "l", "meta": {"llamaswap": {"input": [null]}}})),
+            None
+        );
+        // A list of parameters that is empty says the model takes none,
+        // tools among them; one holding no string says nothing.
+        let none = only(json!({"data": [{"id": "n", "supported_parameters": []}]}));
+        assert_eq!(none.listed.supports_tools, Some(false));
+        let malformed = only(json!({"data": [{"id": "m", "supported_parameters": [null]}]}));
+        assert_eq!(malformed.listed.supports_tools, None);
         // A server naming each model's kind under `type`.
         assert_eq!(answers(json!({"id": "r", "type": "rerank"})), Some(false));
         assert_eq!(answers(json!({"id": "c", "type": "chat"})), Some(true));
