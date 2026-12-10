@@ -4349,6 +4349,10 @@
         "default_model": {
           "type": "string"
         },
+        "default_model_automatic": {
+          "default": false,
+          "type": "boolean"
+        },
         "default_provider": {
           "type": "string"
         },
@@ -4475,7 +4479,7 @@
           ]
         },
         "from_listing": {
-          "description": "Whether the provider's listing alone offers the model, with nothing\nset on it of its own. Saved unchanged, such a model is not written\nto the configuration, and it leaves the catalogue when the listing\ndrops it. The gateway reports it; a save ignores it.",
+          "description": "Whether the provider's listing alone offers the model, with nothing\nset on it of its own. Saved unchanged, such a model is not written\nto the configuration, and it leaves the catalogue when the listing\ndrops it unless it is the owner's default. The gateway reports it; a save ignores it.",
           "type": "boolean"
         },
         "generation_preset": {
@@ -4489,7 +4493,7 @@
           "description": "What the provider's model listing last declared about the model,\nkept so a gateway that cannot reach the listing still knows it.\nThe gateway reads it from the listing; a save ignores it."
         },
         "missing_from_listing": {
-          "description": "Whether the provider's listing, when last read, did not name the\nmodel. A model the owner set something on stays in the catalogue\nwith what was last listed; one the listing alone offered leaves it.\nThe gateway reports it; a save ignores it.",
+          "description": "Whether the provider's listing, when last read, did not name the\nmodel. A model the owner set something on, or chose as the default,\nstays in the catalogue with what was last listed; one the listing\nalone offered leaves it.\nThe gateway reports it; a save ignores it.",
           "type": "boolean"
         },
         "model_id": {
@@ -7466,6 +7470,10 @@
         "default_model": {
           "type": "string"
         },
+        "default_model_automatic": {
+          "description": "Leave the default for Swage to choose from what is offered: it keeps\nthe default in force while that is offered and chooses another when\nnot. A `default_model` other than the one in force is the owner's\nchoice whatever this says; unset, a named `default_model` is the\nowner's, the model already in force included.",
+          "type": "boolean"
+        },
         "default_provider": {
           "type": "string"
         },
@@ -9784,6 +9792,10 @@
         "default_model": {
           "type": "string"
         },
+        "default_model_automatic": {
+          "description": "Whether `default_model` is the one Swage chose from what is offered,\nthe owner having chosen none. Swage chooses again when what is\noffered no longer includes it.",
+          "type": "boolean"
+        },
         "default_provider": {
           "type": "string"
         },
@@ -9849,6 +9861,7 @@
         "models",
         "model_effort_choices",
         "default_model",
+        "default_model_automatic",
         "generation_presets",
         "sandbox",
         "judge",

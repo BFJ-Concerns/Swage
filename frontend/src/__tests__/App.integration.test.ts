@@ -240,6 +240,7 @@ function makeSettings(
     models,
     model_effort_choices: {},
     default_model: defaultModel,
+    default_model_automatic: false,
     generation_presets: {},
     tools: {
       max_identical_failures: 3,

@@ -169,13 +169,20 @@
   // How many models the listing of a provider not yet saved names; nothing
   // it names becomes a row until the provider is saved.
   let unsavedListedCount = $state(0);
+  // The models the last read of the listing names that answer no chat:
+  // they are never offered, so no row counts them.
+  let listedWithoutChat = $state<string[]>([]);
   // What a saved provider's listing names, counted from the rows the page
-  // holds, so a read that adds or drops a model is counted with its rows.
+  // holds, so a read that adds or drops a model is counted with its rows,
+  // and the models it names that answer no chat.
   const listedCount = $derived(discoveredFrom === discoverySource(selectedProvider) && discovered
     ? selectedProvider in savedProviders
-      ? new Set(Object.values(settings.models)
-        .filter((model) => model.provider_id === selectedProvider && !model.missing_from_listing)
-        .map((model) => model.model_id)).size
+      ? new Set([
+        ...Object.values(settings.models)
+          .filter((model) => model.provider_id === selectedProvider && !model.missing_from_listing)
+          .map((model) => model.model_id),
+        ...listedWithoutChat,
+      ]).size
       : unsavedListedCount
     : null);
   // Discover again after Settings accepts a changed endpoint or credential,
@@ -217,6 +224,7 @@
       const response = await discoverModels(selectedProvider, undefined, discoveryDraft);
       if (request !== discoveryRequest || source !== discoverySource(selectedProvider)) return;
       unsavedListedCount = response.models.length;
+      listedWithoutChat = response.models.filter((model) => model.answers_chat === false).map((model) => model.id);
       discovered = true;
       error = null;
     } catch (err) {
@@ -413,8 +421,11 @@
     return null;
   }
 
+  // Picking a default makes it the owner's, the model already in force
+  // included.
   function setDefaultModel(id: string): void {
     settings.default_model = id;
+    settings.default_model_automatic = false;
     settings.default_provider = settings.models[id].provider_id;
   }
 
@@ -431,16 +442,17 @@
   function removeModel(id: string): void {
 
     delete settings.models[id];
+    // Removing the default leaves the choice to Swage, which settles it
+    // from what is still offered.
     if (settings.default_model === id) {
-      const replacement = modelIds.find((modelId) => modelId !== id) ?? "";
-      settings.default_model = replacement;
-      settings.default_provider = replacement ? settings.models[replacement]?.provider_id ?? "" : "";
+      settings.default_model = "";
+      settings.default_model_automatic = true;
     }
   }
 </script>
 
 <div class="provider-settings-surface">
-  <ProviderDefaultModel models={settings.models} providerName={providerDisplayName} {modelIds} defaultModel={settings.default_model} onselect={setDefaultModel} />
+  <ProviderDefaultModel models={settings.models} providerName={providerDisplayName} {modelIds} defaultModel={settings.default_model} automatic={!!settings.default_model_automatic} onselect={setDefaultModel} />
   <ProviderCreation kinds={offeredKinds} {adapters} onpick={pickProviderKind} onconnect={commitEndpointProvider} onclearerror={() => error = null} />
   {#if adapterListing === "failed"}
     <p role="status">Could not list installed plugins. <button type="button" class="opt" onclick={() => void loadAdapters()}>Retry</button></p>

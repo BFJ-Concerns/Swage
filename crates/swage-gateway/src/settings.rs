@@ -135,6 +135,7 @@ fn settings_from_config(
         default_provider: config.providers.default.clone(),
         models,
         default_model: config.models.default.clone(),
+        default_model_automatic: config.models.default_is_automatic(),
         generation_presets: config.generation.presets.clone(),
         sandbox: config.sandbox.clone(),
         runtime: config.runtime,
@@ -424,38 +425,34 @@ fn saved_document(settings: &SettingsResponse) -> SaveSettingsRequest {
             })
             .collect(),
         default_model: settings.default_model.clone(),
+        default_model_automatic: settings.default_model_automatic,
         models: settings.models.clone().into_iter().collect(),
         generation_presets: settings.generation_presets.clone(),
         runtime: Default::default(),
     }
 }
 
-/// The default model a save leaves, whose choice it is, and the default
-/// provider, which only the owner sets.
+/// The default model a save leaves, and whether it is the owner's.
 ///
-/// A default the save names is the owner's, and is kept while it is offered
-/// or merely missing from its listing, and so is the default
-/// `config.toml` names (`file_names_default`), even where it is the one
-/// Swage settled on. Swage chooses one instead where the
-/// save names none, where it switches the default off, or where the default
-/// is one Swage chose earlier (`previous.listings.settled_default`, kept
-/// while the save leaves the default as it was) and nothing offers it any
-/// longer. It takes the same upstream model where a listing still offers it
-/// under its own key (the owner removed their row for it), else the first
-/// model offered, as an install's first listing does; with no model offered
-/// the default is left empty. Swage's choice is recorded in `listings` and
-/// never written as the owner's. A switched-off model the save newly names
-/// as the default is left for validation to refuse, since only the person
-/// switches a model back on.
+/// A default the save names and does not leave to Swage
+/// (`automatic`) is the owner's, the model already in force included, and
+/// is kept whatever its listing says of it; a switched-off model the save
+/// newly names is left for validation to refuse, since only the person
+/// switches a model back on. Swage chooses the default instead where the
+/// save names none, leaves it to Swage, or switches the owner's default
+/// off, by [`swage_config::ModelCatalogConfig::settle_automatic_default`]
+/// over what the save offers: a default left to Swage stands while it is
+/// offered. Swage's choice is recorded in `listings` and never written as
+/// the owner's.
 fn settle_default_model(
     default_model: String,
-    default_provider: String,
+    automatic: bool,
+    default_provider: &str,
     requested_models: &mut HashMap<String, swage_protocol::client::settings::ModelSettings>,
     providers: &HashMap<String, swage_config::ProviderEndpointConfig>,
     listings: &mut swage_config::ModelListings,
     previous: &swage_config::ModelCatalogConfig,
-    file_names_default: bool,
-) -> (String, String) {
+) -> (String, bool) {
     let mut offered = swage_config::ModelCatalogConfig {
         default: String::new(),
         // The rows as the save writes them: one that sets anything of its
@@ -473,49 +470,32 @@ fn settle_default_model(
         listings: listings.clone(),
     };
     offered.serve(&swage_config::ProviderCatalogConfig {
-        default: default_provider.clone(),
+        default: default_provider.to_owned(),
         entries: providers.clone(),
     });
-    let unchanged = default_model == previous.default;
-    let chosen_by_swage = unchanged
-        && !file_names_default
-        && previous.listings.settled_default.as_deref() == Some(default_model.as_str());
-    let keep = if chosen_by_swage {
-        offered.entries.contains_key(&default_model)
-    } else {
-        !(default_model.is_empty() || unchanged && offered.withheld.contains_key(&default_model))
-    };
-    if keep {
-        listings.settled_default = chosen_by_swage.then(|| default_model.clone());
-        return (default_model, default_provider);
-    }
-    let earlier = previous.entries.get(&previous.default);
-    let mut keys: Vec<&String> = offered.entries.keys().collect();
-    keys.sort();
-    let chosen = keys
-        .iter()
-        .find(|key| {
-            let model = &offered.entries[key.as_str()];
-            earlier.is_some_and(|earlier| {
-                earlier.provider_id == model.provider_id && earlier.model_id == model.model_id
-            })
-        })
-        .or(keys.first());
-    let Some(key) = chosen.map(|key| (*key).clone()) else {
+    let switched_off_by_save =
+        default_model == previous.default && offered.withheld.contains_key(&default_model);
+    if !automatic && !default_model.is_empty() && !switched_off_by_save {
         listings.settled_default = None;
-        return (String::new(), default_provider);
+        return (default_model, true);
+    }
+    offered.listings.settled_default =
+        Some(default_model).filter(|name| automatic && !name.is_empty());
+    let chosen = offered
+        .settle_automatic_default(previous.entries.get(&previous.default))
+        .map(str::to_owned);
+    listings.settled_default.clone_from(&chosen);
+    let Some(key) = chosen else {
+        return (String::new(), false);
     };
     let row = offered
         .entries
         .remove(&key)
         .expect("the chosen key is offered");
-    // The default provider is the owner's setting, written to
-    // `config.toml`: Swage's choice leaves it as the document has it.
     requested_models
         .entry(key.clone())
         .or_insert_with(|| row.into());
-    listings.settled_default = Some(key.clone());
-    (key, default_provider)
+    (key, false)
 }
 
 /// What `config.toml` holds of the catalogue: the owner's providers, the
@@ -558,16 +538,20 @@ fn newly_named<'a>(next: Option<&'a String>, previous: Option<&String>) -> Optio
     next.filter(|name| Some(*name) != previous)
 }
 
-/// A diagnosis model this save names anew that the catalogue holds no
-/// model or alias for. Loading the configuration takes such a name as it
-/// stands, since a listing may drop the model with nobody acting and the
-/// hourly read must still be followed; a name written now is refused here.
-fn unresolved_new_diagnosis_models(
-    resolved: &swage_config::ResolvedConfig,
-    previous: &swage_config::ContextConfig,
+/// What this save does to a diagnosis setting that the catalogue it leaves
+/// cannot serve. A save is judged on what it changes: a diagnosis model it
+/// newly names must be in the catalogue and offered, and a model a setting
+/// names that was offered must not be switched off by the save. A name that
+/// left the catalogue earlier, whether a listing dropped it or the file was
+/// edited by hand since it was loaded, refuses no save that leaves it be;
+/// its reader reports it when diagnosis runs.
+fn diagnosis_models_the_save_breaks(
+    models: &swage_config::ModelCatalogConfig,
+    next: &swage_config::ContextConfig,
+    previous_config: &swage_config::ResolvedConfig,
     path: &std::path::Path,
 ) -> Vec<swage_config::ConfigProblem> {
-    let next = &resolved.runtime.context;
+    let previous = &previous_config.runtime.context;
     [
         (
             "diagnosis_reader_model",
@@ -582,18 +566,34 @@ fn unresolved_new_diagnosis_models(
     ]
     .into_iter()
     .filter_map(|(field, next, previous)| {
-        let name = newly_named(next.as_ref(), previous.as_ref())?;
-        let known = swage_config::validation::model_catalogue_contains(&resolved.models, name)
-            || resolved.models.withheld.contains_key(name);
-        (!known).then(|| swage_config::ConfigProblem {
+        let name = next.as_ref()?;
+        if swage_config::validation::model_catalogue_contains(models, name) {
+            return None;
+        }
+        let newly_named = newly_named(Some(name), previous.as_ref()).is_some();
+        let switched_off = models
+            .withheld
+            .iter()
+            .any(|(id, entry)| id == name || entry.aliases.iter().any(|alias| alias == name));
+        let was_offered =
+            swage_config::validation::model_catalogue_contains(&previous_config.models, name);
+        let message = if switched_off && (newly_named || was_offered) {
+            format!(
+                "context.{field} names model '{name}', which is switched off; choose another \
+                 model for context.{field}, or clear it, before switching this one off"
+            )
+        } else if newly_named && !switched_off {
+            format!(
+                "context.{field} references '{name}', which is neither a model entry nor an \
+                 alias of one"
+            )
+        } else {
+            return None;
+        };
+        Some(swage_config::ConfigProblem {
             file_path: path.to_path_buf(),
             field_path: Some(format!("context.{field}")),
-            kind: swage_config::ConfigProblemKind::SemanticError {
-                message: format!(
-                    "context.{field} references '{name}', which is neither a model entry nor \
-                     an alias of one"
-                ),
-            },
+            kind: swage_config::ConfigProblemKind::SemanticError { message },
         })
     })
     .collect()
@@ -647,10 +647,14 @@ pub async fn save_settings(
         |document| {
             let mut request = request;
             if let Some(baseline) = request.model_baseline.take() {
-                if request.default_model == baseline.default_model
-                    && request.default_provider == baseline.default_provider
-                {
+                // The default is the page's to change only where the page
+                // changed it; the provider follows a default the owner
+                // picked, and is otherwise as the owner set it.
+                let picked = request.default_model != baseline.default_model
+                    || request.default_model_automatic != baseline.default_model_automatic;
+                if !picked && request.default_provider == baseline.default_provider {
                     request.default_model.clone_from(&document.default_model);
+                    request.default_model_automatic = document.default_model_automatic;
                     request
                         .default_provider
                         .clone_from(&document.default_provider);
@@ -673,7 +677,10 @@ pub async fn save_settings(
                     request.generation_presets,
                     &document.generation_presets,
                 )?;
-                if let Some(model) = request.models.get(&request.default_model) {
+                if picked
+                    && !request.default_model_automatic
+                    && let Some(model) = request.models.get(&request.default_model)
+                {
                     request.default_provider.clone_from(&model.provider_id);
                 }
             }
@@ -821,6 +828,7 @@ pub(crate) async fn change_catalogue_with_keys(
         default_provider,
         providers: requested_providers,
         default_model,
+        default_model_automatic,
         models: mut requested_models,
         generation_presets,
         runtime,
@@ -862,21 +870,41 @@ pub(crate) async fn change_catalogue_with_keys(
 
     let path = global_config_path(&state.config_root);
     let on_disk = read_partial_config(&path).await?;
-    // A default `config.toml` names is the owner's, whatever Swage chose.
-    let file_names_default = on_disk
-        .models
-        .as_ref()
-        .and_then(|models| models.default.as_deref())
-        .is_some_and(|default| !default.is_empty());
-    let (default_model, default_provider) = settle_default_model(
+    // A default other than the one in force is picked, and so the owner's,
+    // whatever the edit left of the flag.
+    let automatic = default_model_automatic
+        && (default_model.is_empty() || default_model == prior_settings.default_model);
+    let (default_model, owners_default) = settle_default_model(
         default_model,
-        default_provider,
+        automatic,
+        &default_provider,
         &mut requested_models,
         &providers,
         &mut listings,
         &previous_config.models,
-        file_names_default,
     );
+    // The owner's default as the running configuration has it; none where
+    // Swage's is in force.
+    let previous_owners_default =
+        (!previous_config.models.default_is_automatic()).then_some(&previous_config.models.default);
+    // What `config.toml` names as the default. While Swage's default stands
+    // the file's line is left as it is, so a default written there by hand
+    // and not yet loaded is neither lost nor taken up by a save; where the
+    // save switches the owner's default off it is cleared.
+    let file_default = on_disk
+        .models
+        .as_ref()
+        .and_then(|models| models.default.clone())
+        .unwrap_or_default();
+    let written_default = |owners: bool, default: &str, owner_had_one: bool| {
+        if owners {
+            default.to_owned()
+        } else if owner_had_one {
+            String::new()
+        } else {
+            file_default.clone()
+        }
+    };
 
     // A row the listing alone offers, saved as it was served, is the
     // listing's and not written; the owner's rows are, and so is a row this
@@ -886,11 +914,10 @@ pub(crate) async fn change_catalogue_with_keys(
     // default Swage chose is not the owner's: it is kept with the listings.
     let mut next_runtime = previous_config.runtime.clone();
     runtime.clone().apply(&mut next_runtime);
-    let owners_default = listings.settled_default.as_ref() != Some(&default_model);
     let named_by_document = [
         newly_named(
             owners_default.then_some(&default_model),
-            Some(&previous_config.models.default),
+            previous_owners_default,
         ),
         newly_named(
             next_runtime.context.diagnosis_reader_model.as_ref(),
@@ -951,19 +978,16 @@ pub(crate) async fn change_catalogue_with_keys(
     // leaves the file as the owner has it.
     let unchanged = {
         let mut unchanged = on_disk.clone();
-        let previous_settled = previous_config.models.listings.settled_default.as_ref();
         write_owner_catalogue(
             &mut unchanged,
             OwnerCatalogue {
                 default_provider: &previous_config.providers.default,
                 providers: &previous_config.providers.entries,
-                default_model: if !file_names_default
-                    && previous_settled == Some(&previous_config.models.default)
-                {
-                    ""
-                } else {
-                    &previous_config.models.default
-                },
+                default_model: &written_default(
+                    previous_owners_default.is_some(),
+                    &previous_config.models.default,
+                    false,
+                ),
                 models: &previous_config
                     .models
                     .every_row()
@@ -981,7 +1005,11 @@ pub(crate) async fn change_catalogue_with_keys(
         OwnerCatalogue {
             default_provider: &default_provider,
             providers: &providers,
-            default_model: if owners_default { &default_model } else { "" },
+            default_model: &written_default(
+                owners_default,
+                &default_model,
+                previous_owners_default.is_some(),
+            ),
             models: &models,
             generation_presets: &generation_presets,
         },
@@ -993,16 +1021,27 @@ pub(crate) async fn change_catalogue_with_keys(
         .map_err(|problems| ApiError::validation(format!("invalid settings: {problems:?}")))?;
     validated.model_listings = Some(listings.clone());
     let resolved = swage_config::merge::resolve(validated);
-    let mut problems =
-        swage_config::validation::validate_resolved_catalog_references(&resolved, &path);
+    // The diagnosis settings are judged on what this save changes, below,
+    // and not on what the file holds, which may have been edited by hand.
+    let mut problems: Vec<_> =
+        swage_config::validation::validate_resolved_catalog_references(&resolved, &path)
+            .into_iter()
+            .filter(|problem| {
+                !problem
+                    .field_path
+                    .as_deref()
+                    .is_some_and(|field| field.starts_with("context.diagnosis_"))
+            })
+            .collect();
     problems.extend(unserved_new_default_efforts(
         &resolved,
         &previous_config.models,
         &path,
     ));
-    problems.extend(unresolved_new_diagnosis_models(
-        &resolved,
-        &previous_config.runtime.context,
+    problems.extend(diagnosis_models_the_save_breaks(
+        &resolved.models,
+        &next_runtime.context,
+        &previous_config,
         &path,
     ));
     if !problems.is_empty() {
@@ -1075,15 +1114,19 @@ pub(crate) async fn change_catalogue_with_keys(
                 ))
             })?;
     }
-    if toml_value(&partial)? != unchanged {
-        write_config_atomically(&path, &body).await?;
-    }
+    // The listings are written first. A save cut off between the two files
+    // then leaves `config.toml` as it was beside the new listings, which a
+    // start reads as the owner's default where the file names one and
+    // otherwise settles Swage's afresh; either way the root starts.
     if listings_changed {
         write_config_atomically(
             &swage_config::ModelListings::path(&state.config_root),
             &runtime_config.models.listings.to_json(),
         )
         .await?;
+    }
+    if toml_value(&partial)? != unchanged {
+        write_config_atomically(&path, &body).await?;
     }
     let cleanup = if previous_keys
         .iter()
@@ -1241,9 +1284,11 @@ pub async fn discover_models(
     // The listing request and the rebuild that follows it share one read
     // of the provider's key.
     let keys = crate::provider_keys::ProviderKeys::new(&state.secret_manager);
+    let read = state.listing_reads.begin();
     let mut models = list_models(state, &keys, &provider_id, &provider, draft_api_key).await?;
     if follows_listing {
-        listing_refresh::follow_listing(state, &keys, &provider_id, &provider, &models).await?;
+        listing_refresh::follow_listing(state, &keys, read, &provider_id, &provider, &models)
+            .await?;
     }
 
     if let Some(query) = query.filter(|q| !q.trim().is_empty()) {
@@ -1517,6 +1562,7 @@ fn settings_response_from_saved_config(
         models: models.into_iter().collect(),
         model_effort_choices: Default::default(),
         default_model,
+        default_model_automatic: false,
         generation_presets: wire_from_config(generation_presets),
         sandbox: wire_from_config(sandbox),
         runtime: active_config.runtime,
@@ -1624,40 +1670,6 @@ fn validate_settings_request(request: &SaveSettingsRequest) -> Result<(), ApiErr
         return Err(ApiError::validation(format!(
             "tools.python_execute.runtime_path: the Python runtime {runtime_path} does not exist"
         )));
-    }
-    if let Some(context) = &request.runtime.context {
-        let catalogue = swage_config::ModelCatalogConfig {
-            default: request.default_model.clone(),
-            entries: request
-                .models
-                .iter()
-                .map(|(id, model)| {
-                    (
-                        id.clone(),
-                        swage_config::ModelEndpointConfig {
-                            aliases: model.aliases.clone(),
-                            ..Default::default()
-                        },
-                    )
-                })
-                .collect(),
-            ..Default::default()
-        };
-        for (field, name) in [
-            ("diagnosis_reader_model", &context.diagnosis_reader_model),
-            (
-                "diagnosis_synthesis_model",
-                &context.diagnosis_synthesis_model,
-            ),
-        ] {
-            if let Some(name) = name
-                && !swage_config::validation::model_catalogue_contains(&catalogue, name)
-            {
-                return Err(ApiError::validation(format!(
-                    "context.{field} references '{name}', which is neither a model entry nor an alias of one"
-                )));
-            }
-        }
     }
     // Declared sections carry their own semantic check: the same rule the
     // config file loader applies, so the API never admits what a file would
@@ -2512,6 +2524,7 @@ mod tests {
             default_provider: stale.default_provider.clone(),
             providers: stale.providers.clone(),
             default_model: stale.default_model.clone(),
+            default_model_automatic: false,
             models: stale.models.clone(),
             generation_presets: stale.generation_presets.clone(),
         });
@@ -2560,6 +2573,7 @@ mod tests {
             default_provider: stale.default_provider.clone(),
             providers: stale.providers.clone(),
             default_model: stale.default_model.clone(),
+            default_model_automatic: false,
             models: stale.models.clone(),
             generation_presets: stale.generation_presets.clone(),
         });
@@ -2682,6 +2696,7 @@ mod tests {
             default_provider: removal.default_provider.clone(),
             providers: removal.providers.clone(),
             default_model: removal.default_model.clone(),
+            default_model_automatic: false,
             models: removal.models.clone(),
             generation_presets: removal.generation_presets.clone(),
         });
@@ -3245,8 +3260,11 @@ mod tests {
         }
     }
 
+    /// A diagnosis setting written into `config.toml` by hand, naming a
+    /// model the catalogue lacks, refuses no save that leaves it be: the
+    /// save is judged on what it changes, and the file keeps the line.
     #[tokio::test]
-    async fn removing_a_model_retained_by_context_is_rejected_without_writing() {
+    async fn a_diagnosis_setting_written_by_hand_refuses_no_save_that_leaves_it_be() {
         let home = SwageHomeGuard::new();
         let storage = std::sync::Arc::new(crate::test_support::MockStorage::new());
         let state = AppState::new_with_config_root(
@@ -3259,16 +3277,34 @@ mod tests {
             home.path().to_path_buf(),
         );
         let path = home.path().join("config.toml");
-        let original = "[context]\ndiagnosis_reader_model = 'removed'\n";
-        std::fs::write(&path, original).expect("seed retained context");
-        let error = save_settings(&state, succession_settings_request(None))
+        std::fs::write(&path, "[context]\ndiagnosis_reader_model = 'removed'\n")
+            .expect("seed retained context");
+        save_settings(&state, succession_settings_request(None))
             .await
-            .expect_err("retained context names a removed model");
+            .expect("a save that leaves the diagnosis setting be is taken");
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("diagnosis_reader_model = \"removed\""),
+            "the hand-written line is kept"
+        );
+
+        // A save that names the missing model itself is refused, naming the
+        // setting.
+        let error = save_settings(
+            &state,
+            succession_settings_request(Some(serde_json::json!({
+                "assembly": "default", "timeout": 5,
+                "compaction_threshold": {"tokens": 1000},
+                "diagnosis_reader_model": "removed"
+            }))),
+        )
+        .await
+        .expect_err("naming a model the catalogue lacks is refused");
         assert!(
             error.message().contains("diagnosis_reader_model"),
             "{error:?}"
         );
-        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
     }
 
     #[tokio::test]
@@ -3771,6 +3807,7 @@ mod tests {
             .into_iter()
             .collect(),
             default_model: "local:fast".to_string(),
+            default_model_automatic: false,
             models: [(
                 "local:fast".to_string(),
                 ModelSettings {
@@ -4006,6 +4043,7 @@ mod tests {
         let changed = listing_refresh::follow_listing(
             &state,
             &crate::provider_keys::ProviderKeys::new(&state.secret_manager),
+            state.listing_reads.begin(),
             "local",
             &queried,
             &[swage_protocol::client::settings::DiscoveredModel {
@@ -4059,6 +4097,7 @@ mod tests {
             .into_iter()
             .collect(),
             default_model: "local:chat".to_string(),
+            default_model_automatic: false,
             models: [(
                 "local:chat".to_string(),
                 ModelSettings {
@@ -4365,6 +4404,7 @@ mod tests {
             default_provider: "unset".to_string(),
             providers,
             default_model: String::new(),
+            default_model_automatic: false,
             models: HashMap::new(),
             generation_presets: HashMap::new(),
             runtime: Default::default(),
@@ -4458,6 +4498,7 @@ mod tests {
             .into_iter()
             .collect(),
             default_model: "local:fast".to_string(),
+            default_model_automatic: false,
             models: [(
                 "local:fast".to_string(),
                 ModelSettings {
@@ -4621,6 +4662,7 @@ mod tests {
             .into_iter()
             .collect(),
             default_model: "local:fast".to_string(),
+            default_model_automatic: false,
             models: [(
                 "local:fast".to_string(),
                 ModelSettings {
@@ -4678,6 +4720,7 @@ mod tests {
             default_provider: String::new(),
             providers: HashMap::new(),
             default_model: String::new(),
+            default_model_automatic: false,
             models: HashMap::new(),
             generation_presets: HashMap::new(),
             runtime: swage_protocol::client::settings::RuntimeSettingsUpdate {
@@ -4788,6 +4831,7 @@ mod tests {
             default_provider: String::new(),
             providers: HashMap::new(),
             default_model: "fast".to_string(),
+            default_model_automatic: false,
             models: [("fast".to_string(), model("hollow"))]
                 .into_iter()
                 .collect(),

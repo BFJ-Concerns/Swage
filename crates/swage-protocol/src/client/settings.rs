@@ -691,8 +691,9 @@ pub struct ModelSettings {
     #[ts(optional, as = "Option<_>")]
     pub listed: ListedCapabilities,
     /// Whether the provider's listing, when last read, did not name the
-    /// model. A model the owner set something on stays in the catalogue
-    /// with what was last listed; one the listing alone offered leaves it.
+    /// model. A model the owner set something on, or chose as the default,
+    /// stays in the catalogue with what was last listed; one the listing
+    /// alone offered leaves it.
     /// The gateway reports it; a save ignores it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional, as = "Option<_>")]
@@ -700,7 +701,7 @@ pub struct ModelSettings {
     /// Whether the provider's listing alone offers the model, with nothing
     /// set on it of its own. Saved unchanged, such a model is not written
     /// to the configuration, and it leaves the catalogue when the listing
-    /// drops it. The gateway reports it; a save ignores it.
+    /// drops it unless it is the owner's default. The gateway reports it; a save ignores it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional, as = "Option<_>")]
     pub from_listing: bool,
@@ -899,6 +900,10 @@ pub struct SettingsResponse {
     /// configured provider serves it.
     pub model_effort_choices: BTreeMap<String, EffortChoices>,
     pub default_model: String,
+    /// Whether `default_model` is the one Swage chose from what is offered,
+    /// the owner having chosen none. Swage chooses again when what is
+    /// offered no longer includes it.
+    pub default_model_automatic: bool,
     pub generation_presets: HashMap<String, GenerationPresetConfig>,
     pub sandbox: SandboxConfig,
     #[serde(flatten)]
@@ -915,6 +920,9 @@ pub struct ModelCatalogueBaseline {
     pub default_provider: String,
     pub providers: HashMap<String, SaveProviderSettings>,
     pub default_model: String,
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub default_model_automatic: bool,
     pub models: HashMap<String, ModelSettings>,
     pub generation_presets: HashMap<String, GenerationPresetConfig>,
 }
@@ -930,6 +938,14 @@ pub struct SaveSettingsRequest {
     pub default_provider: String,
     pub providers: HashMap<String, SaveProviderSettings>,
     pub default_model: String,
+    /// Leave the default for Swage to choose from what is offered: it keeps
+    /// the default in force while that is offered and chooses another when
+    /// not. A `default_model` other than the one in force is the owner's
+    /// choice whatever this says; unset, a named `default_model` is the
+    /// owner's, the model already in force included.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
+    pub default_model_automatic: bool,
     pub models: HashMap<String, ModelSettings>,
     /// With a baseline, apply only the catalogue fields the caller edited.
     /// Without one, replace the catalogue with the supplied settings.

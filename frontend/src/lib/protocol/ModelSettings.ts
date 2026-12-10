@@ -22,8 +22,9 @@ offered?: boolean,
 listed?: ListedCapabilities,
 /**
  * Whether the provider's listing, when last read, did not name the
- * model. A model the owner set something on stays in the catalogue
- * with what was last listed; one the listing alone offered leaves it.
+ * model. A model the owner set something on, or chose as the default,
+ * stays in the catalogue with what was last listed; one the listing
+ * alone offered leaves it.
  * The gateway reports it; a save ignores it.
  */
 missing_from_listing?: boolean,
@@ -31,6 +32,6 @@ missing_from_listing?: boolean,
  * Whether the provider's listing alone offers the model, with nothing
  * set on it of its own. Saved unchanged, such a model is not written
  * to the configuration, and it leaves the catalogue when the listing
- * drops it. The gateway reports it; a save ignores it.
+ * drops it unless it is the owner's default. The gateway reports it; a save ignores it.
  */
 from_listing?: boolean, };

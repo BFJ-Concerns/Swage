@@ -174,6 +174,7 @@ describe("SettingsPage", () => {
       models: payload.models,
       model_effort_choices: {},
       default_model: payload.default_model,
+      default_model_automatic: payload.default_model_automatic ?? false,
       generation_presets: payload.generation_presets,
       tools: { ...emptySettings().tools, ...payload.tools },
       hitl: payload.hitl ?? emptySettings().hitl,
@@ -558,7 +559,7 @@ describe("SettingsPage", () => {
     expect(document.querySelector('input[aria-label="Offer proxy/listed-model"]')?.closest(".model-row")?.classList.contains("withheld")).toBe(true);
   });
 
-  it("switches the default model off, saving another offered model as the default", async () => {
+  it("switches the default model off, leaving the next default to the gateway", async () => {
     const settings = configuredProvider("stored");
     settings.models["proxy/listed-model"] = {
       provider_id: "proxy", model_id: "listed-model", aliases: [], context_window: null, generation_preset: null, from_listing: true,
@@ -573,10 +574,11 @@ describe("SettingsPage", () => {
     await waitForSaveCall();
     const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0];
     expect(sent.models["proxy:MixedCase-Model"].offered).toBe(false);
-    expect(sent.default_model).toBe("proxy/listed-model");
+    expect(sent.default_model_automatic).toBe(true);
+    expect(sent.default_provider).toBe(settings.default_provider);
   });
 
-  it("switches the only model off, saving no default", async () => {
+  it("switches the only model off, leaving the default to the gateway", async () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
@@ -585,7 +587,7 @@ describe("SettingsPage", () => {
     await waitForSaveCall();
     const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0];
     expect(sent.models["proxy:MixedCase-Model"].offered).toBe(false);
-    expect(sent.default_model).toBe("");
+    expect(sent.default_model_automatic).toBe(true);
   });
 
   it("adds no second row for a model switched off under its listing's key", async () => {
@@ -840,6 +842,17 @@ describe("SettingsPage", () => {
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.proxy.adapter).toBe("ledger-provider/ledger");
   });
 
+  it("counts the models a saved provider's listing names that answer no chat", async () => {
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
+    vi.mocked(settingsApi.discoverModels).mockResolvedValue({
+      provider_id: "proxy",
+      models: [{ id: "MixedCase-Model" }, { id: "embedder", answers_chat: false }],
+    });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    await vi.waitFor(() => expect(document.querySelector(".listing-note")?.textContent).toBe("The provider's listing names 2 models."));
+  });
+
   it("reads the listing again for the provider's current adapter", async () => {
     vi.mocked(pluginsApi.listPlugins).mockResolvedValue([pluginWithProviders("catalogue-provider", ["catalogue"]), pluginWithProviders("ledger-provider", ["ledger"])]);
     const settings = configuredProvider("stored");
@@ -1087,6 +1100,21 @@ describe("SettingsPage", () => {
     expect(choice.textContent?.trim()).toBe("MixedCase-Model · Homelab proxy");
     expect(document.querySelector<HTMLButtonElement>(".row-actions button")?.disabled).toBe(true);
     expect(document.querySelector(".row-actions button")?.textContent).toBe("Default");
+  });
+
+  it("says when Swage chose the default, and makes a pick of that same model the owner's", async () => {
+    const settings = configuredProvider("stored");
+    settings.default_model_automatic = true;
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } }); await flushUi();
+    expect(document.querySelector(".automatic-default")?.textContent).toContain("Chosen by Swage");
+
+    document.querySelector<HTMLButtonElement>(".provider-settings-surface .field button.active")!.click();
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0];
+    expect(sent.default_model).toBe(settings.default_model);
+    expect(sent.default_model_automatic).toBe(false);
+    expect(sent.model_baseline?.default_model_automatic).toBe(true);
   });
 
   it("orders provider and model choices deterministically despite input insertion order", async () => {

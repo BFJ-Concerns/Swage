@@ -7,6 +7,7 @@ export function emptySettings(): SettingsResponse {
     models: {},
     model_effort_choices: {},
     default_model: "",
+    default_model_automatic: false,
     generation_presets: {},
     tools: {
       max_identical_failures: 3,
