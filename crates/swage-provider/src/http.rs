@@ -293,13 +293,14 @@ impl HttpClient {
             .or_else(|| response.headers().get("x-request-id"))
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
+        let wrapped = reply_is_wrapped(&response);
         Ok((
             StreamResponseMetadata {
                 status,
                 request_id,
-                wrapped: reply_is_wrapped(&response),
+                wrapped,
             },
-            sse_stream_from_bytes(response.bytes_stream()),
+            sse_stream_from_bytes(response.bytes_stream(), wrapped),
         ))
     }
 }
@@ -313,6 +314,7 @@ impl HttpClient {
 /// Frame events before decoding UTF-8, since network chunks can end anywhere.
 pub(crate) fn sse_stream_from_bytes(
     byte_stream: impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+    wrapped: bool,
 ) -> impl Stream<Item = Result<SseEvent, ProviderError>> + Send + 'static {
     spawn_stream_forwarder(move |tx| async move {
         let mut buffer = Vec::new();
@@ -345,7 +347,9 @@ pub(crate) fn sse_stream_from_bytes(
                         let _ = tx.send(Err(ProviderError::StreamError(format!(
                             "invalid UTF-8 in stream: {error}"
                         ))));
-                        read_bytes_to_end(&mut byte_stream, &tx).await;
+                        if wrapped {
+                            read_bytes_to_end(&mut byte_stream, &tx).await;
+                        }
                         break 'outer;
                     }
                 };
@@ -357,7 +361,9 @@ pub(crate) fn sse_stream_from_bytes(
                     // What follows it is read but not passed on, so that
                     // what stands around the call reads the reply to its end.
                     if event.data == "[DONE]" {
-                        read_bytes_to_end(&mut byte_stream, &tx).await;
+                        if wrapped {
+                            read_bytes_to_end(&mut byte_stream, &tx).await;
+                        }
                         break 'outer;
                     }
                     if tx.send(Ok(event)).is_err() {
@@ -391,7 +397,7 @@ pub fn reply_is_wrapped(response: &reqwest::Response) -> bool {
     response.extensions().get::<WrappedReply>().is_some()
 }
 
-/// Settle a successful reply at EOF. Give a wrapped failure a bounded
+/// Settle a successful wrapped reply at EOF. Give a wrapped failure a bounded
 /// drain so a reader can reach its end or stop the call.
 pub(crate) async fn end_reply(
     tx: &tokio::sync::mpsc::UnboundedSender<StreamChunk>,
@@ -400,7 +406,7 @@ pub(crate) async fn end_reply(
     wrapped: bool,
 ) {
     let terminal = match &terminal {
-        StreamChunk::Done { .. } => match read_to_end(events).await {
+        StreamChunk::Done { .. } if wrapped => match read_to_end(events).await {
             Err(error) => failure_chunk(error),
             Ok(()) => terminal,
         },
@@ -650,9 +656,12 @@ mod tests {
         let dropped = Arc::new(AtomicBool::new(false));
 
         {
-            let stream = sse_stream_from_bytes(PendingByteStream {
-                dropped: Arc::clone(&dropped),
-            });
+            let stream = sse_stream_from_bytes(
+                PendingByteStream {
+                    dropped: Arc::clone(&dropped),
+                },
+                false,
+            );
             tokio::pin!(stream);
             assert!(futures::poll!(stream.next()).is_pending());
             tokio::task::yield_now().await;
@@ -668,13 +677,50 @@ mod tests {
         .expect("dropping the SSE stream must cancel its pending byte stream");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn done_sentinel_finishes_an_unwrapped_stream_with_an_open_body() {
+        for wrapped in [false, true] {
+            let body =
+                futures::stream::iter([Ok(Bytes::from_static(b"data: reply\n\ndata: [DONE]\n\n"))])
+                    .chain(futures::stream::pending());
+            let stream = sse_stream_from_bytes(body, wrapped);
+            tokio::pin!(stream);
+            assert_eq!(stream.next().await.unwrap().unwrap().data, "reply");
+            let next = tokio::time::timeout(Duration::from_secs(1), stream.next()).await;
+            if wrapped {
+                assert!(next.is_err());
+            } else {
+                assert!(next.unwrap().is_none());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_terminal_event_finishes_an_unwrapped_reply_with_an_open_body() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            end_reply(
+                &tx,
+                futures::stream::pending(),
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+                false,
+            ),
+        )
+        .await
+        .expect("the terminal event settles the reply");
+        assert!(matches!(rx.try_recv(), Ok(StreamChunk::Done { .. })));
+    }
+
     #[tokio::test]
     async fn stream_keeps_utf8_split_inside_a_character() {
         let chunks = [
             Ok(Bytes::from_static(b"data: caf\xc3")),
             Ok(Bytes::from_static(b"\xa9\n\n")),
         ];
-        let events: Vec<_> = sse_stream_from_bytes(futures::stream::iter(chunks))
+        let events: Vec<_> = sse_stream_from_bytes(futures::stream::iter(chunks), false)
             .collect()
             .await;
         assert_eq!(events.into_iter().next().unwrap().unwrap().data, "café");
@@ -686,7 +732,7 @@ mod tests {
             Ok(Bytes::from_static(b"data: first\r\n\r")),
             Ok(Bytes::from_static(b"\ndata: second\r\n\r\n")),
         ];
-        let events: Vec<_> = sse_stream_from_bytes(futures::stream::iter(chunks))
+        let events: Vec<_> = sse_stream_from_bytes(futures::stream::iter(chunks), false)
             .map(|event| event.unwrap().data)
             .collect()
             .await;

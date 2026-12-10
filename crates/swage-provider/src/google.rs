@@ -1306,7 +1306,7 @@ impl LlmProvider for GoogleProvider {
 
             let http_status = response.status().as_u16();
             let wrapped = crate::http::reply_is_wrapped(&response);
-            let events = sse_stream_from_bytes(response.bytes_stream());
+            let events = sse_stream_from_bytes(response.bytes_stream(), wrapped);
             tokio::pin!(events);
             let mut stream = GeminiStream {
                 origin: Some(origin),

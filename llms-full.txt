@@ -3737,8 +3737,8 @@ wrapper follows no redirect (`http::under_wrapper`, applied by
 `build_provider_client` and `ListingCall::client`). A failure reply's body
 is read through the wrappers within a two-second deadline
 (`http::failure_text`). An adapter gives a wrapper the same time to finish
-a stream whose failure is already known. A successful stream waits for
-EOF, including after `[DONE]`, and a stop while draining replaces the
+a stream whose failure is already known. A successful wrapped stream waits
+for EOF, including after `[DONE]`, and a stop while draining replaces the
 outcome. `GET /api/plugins` carries `provider_calls` (file path, each
 placed wrapper with `problem`) for Settings → Providers, read-only.
 `require_runtime_read_only` refuses file-tool writes to the file under any

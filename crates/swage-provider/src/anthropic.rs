@@ -709,7 +709,10 @@ async fn forward_anthropic_stream(
         }
     }
 
-    if stopped && let Err(error) = crate::http::read_to_end(sse_stream.as_mut()).await {
+    if stopped
+        && metadata.wrapped
+        && let Err(error) = crate::http::read_to_end(sse_stream.as_mut()).await
+    {
         let _ = tx.send(witness.witness_chunk());
         let _ = tx.send(crate::http::failure_chunk(error));
         return;
