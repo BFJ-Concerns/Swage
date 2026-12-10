@@ -60,7 +60,7 @@ impl TokenBudgetState {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct RouteTokenBudgetState {
     pub(super) default: TokenBudgetState,
     pub(super) ledgers: std::collections::BTreeMap<String, TokenBudgetState>,
@@ -306,6 +306,7 @@ pub(super) async fn record_terminal_budget(
     run_id: Uuid,
     budget: &WorkflowBudget,
     accounting: &Mutex<RouteTokenBudgetState>,
+    replayed_through: u64,
 ) -> Result<(), String> {
     let request = serde_json::json!({ "budget": "terminal" });
     let args_hash = journal_args_hash(&request);
@@ -314,6 +315,23 @@ pub(super) async fn record_terminal_budget(
         .list_workflow_journal(run_id)
         .await
         .map_err(|error| error.to_string())?;
+    let reading = async {
+        let mut accounting = accounting.lock().await.clone();
+        // A cut-short worker is settled by the run, outside the live
+        // command loop. Replay has already charged earlier settlements.
+        for entry in &journal {
+            if entry
+                .completed_order
+                .is_some_and(|order| order > replayed_through)
+                && worker_was_cut_short(entry)
+                && journal_entry_uses_fallback_budget(entry, budget)
+                && let Some(spend) = recorded_failed_call_spend(entry)
+            {
+                spend.record(&mut accounting.default);
+            }
+        }
+        terminal_budget_reading(&accounting, budget)
+    };
     if let Some(entry) = journal.iter().find(|entry| entry.kind == "terminal_budget") {
         if entry.args_hash != args_hash {
             return Err("NondeterministicReplayError".into());
@@ -329,7 +347,7 @@ pub(super) async fn record_terminal_budget(
                 .clone()
                 .unwrap_or_else(|| "recorded terminal budget failure".into())),
             "started" => {
-                let reading = terminal_budget_reading(&*accounting.lock().await, budget);
+                let reading = reading.await;
                 complete_terminal_budget_entry(state, entry.id, reading).await
             }
             other => Err(format!("unknown terminal budget entry status: {other}")),
@@ -340,7 +358,7 @@ pub(super) async fn record_terminal_budget(
     // audit record so a recovered incomplete run can continue its script
     // sequence without colliding with the already-recorded balance.
     let seq = TERMINAL_BUDGET_SEQUENCE;
-    let reading = terminal_budget_reading(&*accounting.lock().await, budget);
+    let reading = reading.await;
     let intent = state
         .create_workflow_journal_intent(NewWorkflowJournalIntent {
             run_id,
@@ -391,13 +409,20 @@ impl FailedCallSpend {
     }
 }
 
-pub(super) fn recorded_failed_call_spend(entry: &WorkflowJournalRecord) -> FailedCallSpend {
+fn worker_was_cut_short(entry: &WorkflowJournalRecord) -> bool {
+    entry.kind == "agent_call"
+        && entry
+            .termination
+            .as_ref()
+            .is_some_and(|termination| termination["termination"] == "cut_short")
+}
+
+pub(super) fn recorded_failed_call_spend(entry: &WorkflowJournalRecord) -> Option<FailedCallSpend> {
     entry
         .terminal_metadata
         .as_ref()
         .and_then(|metadata| metadata.get("failed_call_spend"))
         .and_then(|spend| serde_json::from_value(spend.clone()).ok())
-        .unwrap_or_default()
 }
 
 fn journal_entry_provider_route(entry: &WorkflowJournalRecord) -> Option<&str> {
@@ -429,7 +454,11 @@ pub(super) fn fallback_agent_usage_before(
         .filter(|entry| entry.seq < transition_seq && entry.kind == "agent_call")
     {
         match (entry.status.as_str(), entry.result.as_ref()) {
-            ("failed", _) => recorded_failed_call_spend(entry).record(&mut ledger),
+            ("failed", _) if journal_entry_uses_fallback_budget(entry, budget) => {
+                recorded_failed_call_spend(entry)
+                    .unwrap_or_default()
+                    .record(&mut ledger);
+            }
             ("completed", Some(result)) if journal_entry_uses_fallback_budget(entry, budget) => {
                 if let Some(spent) = journal_result_known_usage(result) {
                     ledger.spent = ledger.spent.saturating_add(spent);
@@ -478,8 +507,10 @@ pub(super) fn terminal_budget_accounting_from_journal(
 ) -> RouteTokenBudgetState {
     let mut accounting = RouteTokenBudgetState::default();
     for entry in journal.iter().filter(|entry| entry.kind == "agent_call") {
-        if entry.status == "failed" {
-            recorded_failed_call_spend(entry).record(&mut accounting.default);
+        if entry.status == "failed" && journal_entry_uses_fallback_budget(entry, budget) {
+            recorded_failed_call_spend(entry)
+                .unwrap_or_default()
+                .record(&mut accounting.default);
         }
         if entry.status != "completed" {
             continue;
@@ -559,7 +590,12 @@ pub(super) async fn record_terminal_budget_from_journal(
         .await
         .map_err(|error| error.to_string())?;
     let accounting = Mutex::new(terminal_budget_accounting_from_journal(&journal, budget));
-    record_terminal_budget(state, run_id, budget, &accounting).await
+    let replayed_through = journal
+        .iter()
+        .filter_map(|entry| entry.completed_order)
+        .max()
+        .unwrap_or(0);
+    record_terminal_budget(state, run_id, budget, &accounting, replayed_through).await
 }
 
 pub(super) fn token_reservation_per_call(limit: u64, budget: &WorkflowBudget) -> u64 {

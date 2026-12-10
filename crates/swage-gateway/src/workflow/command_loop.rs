@@ -26,9 +26,9 @@ use super::agent_call::{
 };
 use super::budget::{
     FailedCallSpend, LiveBudgetReading, RouteAdmission, RouteTokenBudgetState,
-    closing_partition_remaining, fallback_agent_usage_before, record_agent_budget_refusal,
-    route_is_exhausted, route_was_winding_down_before, terminal_budget_reading,
-    token_reservation_per_call, wind_down_reading,
+    closing_partition_remaining, fallback_agent_usage_before, journal_entry_uses_fallback_budget,
+    record_agent_budget_refusal, route_is_exhausted, route_was_winding_down_before,
+    terminal_budget_reading, token_reservation_per_call, wind_down_reading,
 };
 use super::captured_sources::complete_captured_sources;
 use super::child_run::{
@@ -173,7 +173,10 @@ async fn record_redispatch_refusal(
     live_budget: &StdMutex<LiveBudgetReading>,
     winding_down: bool,
 ) -> Result<(), String> {
-    let spend = settle_agent_call_refusal(state, entry, reason, budget).await?;
+    let spend = settle_agent_call_refusal(state, entry, reason).await?;
+    if !journal_entry_uses_fallback_budget(entry, budget) {
+        return Ok(());
+    }
     let mut accounting = accounting.lock().await;
     spend.record(&mut accounting.default);
     if !winding_down {

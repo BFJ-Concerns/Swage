@@ -1278,10 +1278,6 @@ pub(super) async fn complete_agent_entry(
     )
     .await;
     let liveness = workflow_worker_liveness(state, entry_id);
-    let completed_usage = result
-        .as_ref()
-        .ok()
-        .and_then(|result| result.usage.known_total());
     let result = async {
         let mut result = result?;
         if let Some(worktree_seq) = worktree_seq {
@@ -1334,28 +1330,14 @@ pub(super) async fn complete_agent_entry(
             (Err(error), FailedCallSpend::default())
         }
         Err(error) => {
-            let spend = if !journal_entry_uses_fallback_budget(entry, &route_admission.budget) {
-                FailedCallSpend::default()
-            } else if let Some(tokens) = completed_usage {
-                // The turn succeeded, but finishing its worktree failed.
-                FailedCallSpend::from_usage(Some(tokens))
-            } else {
-                match state.storage.list_workflow_journal(run_id).await {
-                    Ok(journal) => match journal.iter().find(|record| record.id == entry_id) {
-                        Some(record) => {
-                            failed_worker_spend(
-                                state.storage.as_ref(),
-                                record,
-                                &route_admission.budget,
-                            )
-                            .await
-                        }
-                        None => FailedCallSpend::from_usage(None),
-                    },
-                    Err(problem) => {
-                        tracing::warn!(journal_entry_id = %entry_id, %problem, "could not read worker journal for token accounting");
-                        FailedCallSpend::from_usage(None)
-                    }
+            let spend = match state.storage.list_workflow_journal(run_id).await {
+                Ok(journal) => match journal.iter().find(|record| record.id == entry_id) {
+                    Some(record) => failed_worker_spend(state.storage.as_ref(), record).await,
+                    None => FailedCallSpend::from_usage(None),
+                },
+                Err(problem) => {
+                    tracing::warn!(journal_entry_id = %entry_id, %problem, "could not read worker journal for token accounting");
+                    FailedCallSpend::from_usage(None)
                 }
             };
             if let Err(problem) = state
@@ -1364,7 +1346,13 @@ pub(super) async fn complete_agent_entry(
             {
                 tracing::warn!(journal_entry_id = %entry_id, %problem, "could not settle failed workflow worker");
             }
-            (Err(error), spend)
+            let fallback_spend =
+                if journal_entry_uses_fallback_budget(entry, &route_admission.budget) {
+                    spend
+                } else {
+                    FailedCallSpend::default()
+                };
+            (Err(error), fallback_spend)
         }
     }
 }
