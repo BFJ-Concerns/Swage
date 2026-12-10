@@ -40,10 +40,13 @@ pub(crate) fn effort_capability_for_model(
             .map(|endpoint| (endpoint, entry))
     }) {
         Some((endpoint, entry)) => entry.served_effort(&endpoint.protocol),
-        None => entry
-            .and_then(swage_config::ModelEndpointConfig::declared_effort)
-            .or_else(|| provider.and_then(|provider| provider.effort_capability(model)))
-            .unwrap_or(swage_core::EffortCapability::None),
+        None => {
+            let documented = provider.and_then(|provider| provider.effort_capability(model));
+            entry
+                .and_then(|entry| entry.declared_effort(documented.as_ref()))
+                .or(documented)
+                .unwrap_or(swage_core::EffortCapability::None)
+        }
     }
 }
 

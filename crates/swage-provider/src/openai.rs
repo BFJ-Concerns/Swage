@@ -49,7 +49,8 @@ pub(crate) fn openai_reasoning_effort(control: EffortControl) -> Option<String> 
     match control {
         EffortControl::Level { level } => Some(level.as_str().to_string()),
         EffortControl::Disabled => Some("none".to_string()),
-        // A switch is carried only in a field the model names
+        // A switch goes in a field the model names, else in an endpoint's
+        // own switch such as OpenRouter's `reasoning.enabled`
         // (`chat_effort_fields`); there is no level to send.
         EffortControl::Budget { .. } | EffortControl::Enabled | EffortControl::Omitted => None,
     }

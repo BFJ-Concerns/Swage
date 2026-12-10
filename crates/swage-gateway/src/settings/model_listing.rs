@@ -92,9 +92,12 @@ fn modalities_answer_chat(modalities: Option<Vec<String>>) -> Option<bool> {
 /// A listing that says a model reasons and names no levels: Chutes's
 /// `supported_features` naming `reasoning`, OpenRouter's
 /// `supported_parameters` naming it, or Phala's `reasoning.default_enabled`.
-/// Such a model reasons, and its reasoning switches on or off; where the
-/// listing says reasoning is mandatory there is nothing to set. A reader earlier in [`READERS`] that names
-/// levels takes precedence.
+/// Such a model reasons, and its reasoning switches on or off, starting on
+/// or off as `default_enabled` says; where the listing says reasoning is
+/// mandatory there is nothing to set. A reader earlier in [`READERS`] that
+/// names levels takes precedence, and the switch gives way to levels an
+/// adapter documents for the model's id
+/// (`ModelEndpointConfig::declared_effort`).
 fn read_reasoning_without_levels(entry: &Value) -> ListedCapabilities {
     let names_reasoning = |key: &str| {
         strings(entry.get(key)).is_some_and(|names| names.iter().any(|name| name == "reasoning"))
@@ -106,10 +109,13 @@ fn read_reasoning_without_levels(entry: &Value) -> ListedCapabilities {
         .and_then(|reasoning| reasoning.get("mandatory"))
         .and_then(Value::as_bool)
         == Some(true);
+    let default_enabled = reasoning
+        .and_then(|reasoning| reasoning.get("default_enabled"))
+        .and_then(Value::as_bool);
     let reasons = mandatory
         || names_reasoning("supported_features")
         || names_reasoning("supported_parameters")
-        || reasoning.is_some_and(|reasoning| reasoning.get("default_enabled").is_some());
+        || default_enabled.is_some();
     if !reasons {
         return ListedCapabilities::default();
     }
@@ -122,6 +128,13 @@ fn read_reasoning_without_levels(entry: &Value) -> ListedCapabilities {
             EffortCapability::None
         } else {
             EffortCapability::Switch
+        }),
+        default_effort: default_enabled.filter(|_| !mandatory).map(|enabled| {
+            if enabled {
+                Effort::SWITCH_ON
+            } else {
+                Effort::Off
+            }
         }),
         ..ListedCapabilities::default()
     }
@@ -536,6 +549,14 @@ mod tests {
             );
             assert_eq!(model.listed.reasons, Some(true), "{model:?}");
         }
+        // A switch the listing starts on or off has that as its default.
+        for (enabled, default) in [(false, Effort::Off), (true, Effort::SWITCH_ON)] {
+            let model =
+                only(json!({"data": [{"id": "p", "reasoning": {"default_enabled": enabled}}]}));
+            assert_eq!(model.listed.default_effort, Some(default));
+        }
+        let unsaid = only(json!({"data": [{"id": "c", "supported_features": ["reasoning"]}]}));
+        assert_eq!(unsaid.listed.default_effort, None);
         // Mandatory reasoning with no levels is no control at all, so an
         // adapter's documented levels, `off` among them, do not stand in.
         for id in ["o3", "openai/gpt-5", "m"] {
