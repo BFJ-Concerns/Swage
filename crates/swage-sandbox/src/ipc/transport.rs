@@ -105,8 +105,12 @@ impl IpcTransport {
             });
         }
 
-        let ended_with_newline = self.incoming_frame.last() == Some(&b'\n');
-        if self.incoming_frame.len() > MAX_IPC_MESSAGE_BYTES || !ended_with_newline {
+        if self.incoming_frame.last() != Some(&b'\n') {
+            if self.incoming_frame.len() <= MAX_IPC_MESSAGE_BYTES {
+                return Err(SandboxError::IpcError {
+                    message: "connection closed before the IPC frame delimiter".into(),
+                });
+            }
             return Err(SandboxError::IpcError {
                 message: format!("IPC message exceeds {MAX_IPC_MESSAGE_BYTES} byte limit"),
             });
@@ -185,10 +189,9 @@ mod tests {
                 .is_err()
         );
         let writer = tokio::spawn(async move {
-            peer.write_all(&vec![b' '; MAX_IPC_MESSAGE_BYTES - 1])
+            peer.write_all(&vec![b' '; MAX_IPC_MESSAGE_BYTES])
                 .await
                 .unwrap();
-            peer.write_all(b"\n").await.unwrap();
         });
         let error = transport.receive().await.unwrap_err();
         assert!(error.to_string().contains("byte limit"), "{error}");
@@ -309,6 +312,34 @@ mod tests {
 
         let result = transport.receive().await;
         assert!(result.is_err(), "closed connection should return an error");
+    }
+
+    #[tokio::test]
+    async fn a_maximum_size_json_frame_round_trips() {
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let mut sender = IpcTransport::new(sender);
+        let mut receiver = IpcTransport::new(receiver);
+        let base = IpcMessage::ErrorMessage {
+            request_id: None,
+            category: crate::ipc::message::ErrorCategory::Protocol,
+            description: String::new(),
+        };
+        let bytes = MAX_IPC_MESSAGE_BYTES - serde_json::to_vec(&base).unwrap().len();
+        let frame = IpcMessage::ErrorMessage {
+            request_id: None,
+            category: crate::ipc::message::ErrorCategory::Protocol,
+            description: "x".repeat(bytes),
+        };
+        assert_eq!(
+            serde_json::to_vec(&frame).unwrap().len(),
+            MAX_IPC_MESSAGE_BYTES
+        );
+        let (sent, received) = tokio::join!(sender.send(&frame), receiver.receive());
+        sent.unwrap();
+        let received = received.unwrap();
+        assert!(
+            matches!(received, IpcMessage::ErrorMessage { description, .. } if description.len() == bytes)
+        );
     }
 
     #[tokio::test]

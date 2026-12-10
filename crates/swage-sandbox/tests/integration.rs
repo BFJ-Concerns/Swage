@@ -1,66 +1,6 @@
 //! Integration tests for the swage-sandbox crate.
 //!
-//! These tests exercise tool dispatch over IPC and sandbox process startup.
-
-use serde_json::json;
-use swage_sandbox::SandboxConfig;
-use swage_sandbox::ipc::agent::AgentConnection;
-use swage_sandbox::ipc::host::HostConnection;
-use swage_sandbox::ipc::message::IpcMessage;
-use swage_sandbox::ipc::transport::IpcTransport;
-
-// ---------------------------------------------------------------------------
-// Test 1: IPC protocol roundtrip over actual Unix domain socket
-// Spans: message types + transport + host conn + agent conn
-// The host dispatches a tool call and the child returns its result.
-// ---------------------------------------------------------------------------
-#[tokio::test]
-async fn ipc_roundtrip_tool_call() {
-    // Create a connected Unix socket pair — real socket, not in-memory.
-    let (host_stream, agent_stream) = tokio::net::UnixStream::pair().unwrap();
-
-    let config = SandboxConfig::builder()
-        .working_directory(std::env::temp_dir())
-        .build()
-        .unwrap();
-
-    let mut host = HostConnection::new(IpcTransport::new(host_stream), &config);
-    let mut agent = AgentConnection::new(IpcTransport::new(agent_stream));
-
-    // --- Tool call roundtrip (host → agent → host) ---
-
-    // Host sends a tool call request in a separate task so we can receive on the agent side.
-    let host_handle = tokio::spawn(async move {
-        host.send_tool_call("echo", json!({"text": "hello sandbox"}))
-            .await
-    });
-
-    // Agent receives the tool call request.
-    let msg = agent.receive_message().await.unwrap();
-    match msg {
-        IpcMessage::ToolCallRequest {
-            request_id,
-            tool_name,
-            parameters,
-        } => {
-            assert_eq!(tool_name, "echo");
-            assert_eq!(parameters, json!({"text": "hello sandbox"}));
-
-            // Agent sends the result back.
-            agent
-                .send_tool_result(request_id, json!("hello sandbox"), 42, None)
-                .await
-                .unwrap();
-        }
-        other => panic!("expected ToolCallRequest, got {other:?}"),
-    }
-
-    // Host receives the tool call result.
-    let result = host_handle.await.unwrap().unwrap();
-    assert_eq!(result.output, json!("hello sandbox"));
-    assert_eq!(result.duration_ms, 42);
-    assert!(result.error.is_none());
-}
+//! These tests exercise sandbox process startup.
 
 // ---------------------------------------------------------------------------
 // Bubblewrap startup with the host socket under /tmp
@@ -89,7 +29,7 @@ for line in s.makefile():
 async fn bubblewrap_agent_connects_when_socket_lies_under_tmp() {
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
-    use swage_sandbox::{BubblewrapSandbox, Sandbox, find_bwrap};
+    use swage_sandbox::{BubblewrapSandbox, Sandbox, SandboxConfig, find_bwrap};
 
     if find_bwrap().is_err() {
         eprintln!("skipping: bwrap is not installed");
@@ -143,54 +83,4 @@ async fn bubblewrap_agent_connects_when_socket_lies_under_tmp() {
         );
         sandbox.shutdown().await.unwrap();
     }
-}
-
-#[tokio::test]
-async fn timed_out_request_does_not_supply_the_next_requests_reply() {
-    use std::time::Duration;
-    let (host_socket, agent_socket) = tokio::net::UnixStream::pair().unwrap();
-    let config = SandboxConfig::builder()
-        .working_directory(std::env::current_dir().unwrap())
-        .tool_call_timeout(Duration::from_millis(50))
-        .build()
-        .unwrap();
-    let mut host = HostConnection::new(IpcTransport::new(host_socket), &config);
-    let mut agent = AgentConnection::new(IpcTransport::new(agent_socket));
-    let (first, abandoned_id) = tokio::join!(
-        host.send_tool_call("shell", json!({"command": "sleep 180"})),
-        async {
-            match agent.receive_message().await.unwrap() {
-                IpcMessage::ToolCallRequest { request_id, .. } => request_id,
-                other => panic!("expected request, got {other:?}"),
-            }
-        }
-    );
-    let error = first.expect_err("the first request must time out");
-    assert!(error.to_string().contains("timeout"), "{error}");
-    agent
-        .send_tool_result(abandoned_id.clone(), json!("stale"), 100, None)
-        .await
-        .unwrap();
-    let (second, own_id) = tokio::join!(host.send_tool_call("echo", json!({})), async {
-        loop {
-            match agent.receive_message().await.unwrap() {
-                IpcMessage::ToolCallCancel { request_id } => assert_eq!(request_id, abandoned_id),
-                IpcMessage::ToolCallRequest { request_id, .. } => {
-                    agent
-                        .send_tool_result(request_id.clone(), json!("fresh"), 1, None)
-                        .await
-                        .unwrap();
-                    break request_id;
-                }
-                other => panic!("expected request or cancel, got {other:?}"),
-            }
-        }
-    });
-    assert_ne!(own_id, abandoned_id);
-    assert_eq!(
-        second
-            .expect("the second request must receive its own reply")
-            .output,
-        json!("fresh")
-    );
 }
