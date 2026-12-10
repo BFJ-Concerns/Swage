@@ -1,15 +1,12 @@
 //! Agent-side IPC connection.
 //!
 //! Runs inside the sandboxed child process. Receives tool call requests from
-//! the host, sends results back, and proxies LLM completion requests through
-//! the host.
+//! the host and sends results back.
 
 use serde_json::Value;
-use swage_core::{CompletionRequest, SandboxError};
-use uuid::Uuid;
+use swage_core::SandboxError;
 
-use crate::completion::request_payload;
-use crate::ipc::message::{ErrorCategory, IpcMessage, LlmResponse};
+use crate::ipc::message::{ErrorCategory, IpcMessage};
 use crate::ipc::transport::IpcTransport;
 
 // ---------------------------------------------------------------------------
@@ -19,8 +16,7 @@ use crate::ipc::transport::IpcTransport;
 /// Agent-side half of the host-agent IPC channel.
 ///
 /// Wraps an `IpcTransport` and provides typed send/receive methods suited to
-/// the agent's role: sending lifecycle signals and tool results toward the host,
-/// and making LLM completion requests that the host proxies to the real provider.
+/// the agent's role: sending lifecycle signals and tool results toward the host.
 pub struct AgentConnection {
     transport: IpcTransport,
 }
@@ -69,51 +65,6 @@ impl AgentConnection {
             .await
     }
 
-    /// Proxy an LLM completion request through the host.
-    ///
-    /// Generates a `request_id`, sends an `IpcMessage::LlmRequest`, then blocks
-    /// until the host returns a matching `IpcMessage::LlmResponse`. If the host
-    /// returns an `ErrorMessage` for the same request, that error is surfaced as
-    /// a `SandboxError::IpcError`.
-    ///
-    /// Credentials (API keys) never cross the sandbox boundary — the host
-    /// executes the actual provider call.
-    pub async fn send_llm_request(
-        &mut self,
-        request: CompletionRequest,
-    ) -> Result<LlmResponse, SandboxError> {
-        let request_id = Uuid::new_v4().to_string();
-        self.transport
-            .send(&IpcMessage::LlmRequest(request_payload(
-                request_id.clone(),
-                request,
-            )?))
-            .await?;
-
-        // The IPC channel is sequential (one outstanding LLM request at a
-        // time), but the request_id is still checked to catch protocol
-        // violations.
-        match self.transport.receive().await? {
-            IpcMessage::LlmResponse(response) if response.request_id == request_id => Ok(response),
-            IpcMessage::ErrorMessage {
-                request_id: Some(err_req_id),
-                description,
-                ..
-            } if err_req_id == request_id => Err(SandboxError::IpcError {
-                message: description,
-            }),
-            IpcMessage::LlmResponse(response) => Err(SandboxError::IpcError {
-                message: format!(
-                    "received LlmResponse for unexpected request_id '{}', expected '{request_id}'",
-                    response.request_id
-                ),
-            }),
-            other => Err(SandboxError::IpcError {
-                message: format!("unexpected message while awaiting LlmResponse: {other:?}"),
-            }),
-        }
-    }
-
     /// Acknowledge a `Shutdown` signal from the host.
     ///
     /// Must be sent before the agent process exits so the host knows the
@@ -150,11 +101,10 @@ impl AgentConnection {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use swage_core::{ChatMessage, CompletionRequest, FinishReason, Role, TokenUsage};
     use tokio::net::UnixStream;
 
     use super::AgentConnection;
-    use crate::ipc::message::{ErrorCategory, IpcMessage, LlmResponse};
+    use crate::ipc::message::{ErrorCategory, IpcMessage};
     use crate::ipc::transport::IpcTransport;
 
     #[tokio::test]
@@ -290,135 +240,6 @@ mod tests {
             other => panic!("expected ToolCallResult, got {other:?}"),
         }
     }
-
-    // -- send_llm_request -----------------------------------------------------
-
-    fn completion_request(model: Option<&str>) -> CompletionRequest {
-        CompletionRequest {
-            messages: vec![ChatMessage::new(Role::User, "What is 6 * 7?")],
-            model: model.map(str::to_owned),
-            effort: None,
-            max_tokens: Some(128),
-            temperature: Some(0.7),
-            stop_sequences: Some(vec!["END".into()]),
-            metadata: Some(json!({"user": "u-1"})),
-            tool_definitions: vec![json!({"name": "read_file"})],
-        }
-    }
-
-    fn reply(request_id: String) -> IpcMessage {
-        IpcMessage::LlmResponse(LlmResponse {
-            request_id,
-            model: Some("served-model".into()),
-            content: "The answer is 42.".into(),
-            tool_calls: vec![],
-            finish_reason: FinishReason::Stop,
-            provider_stop_reason: None,
-            usage: Some(TokenUsage {
-                input_tokens: 10,
-                output_tokens: 5,
-            }),
-            cost: None,
-        })
-    }
-
-    #[tokio::test]
-    async fn send_llm_request_receives_matching_response() {
-        let (agent_stream, host_stream) = UnixStream::pair().unwrap();
-        let mut agent = AgentConnection::new(IpcTransport::new(agent_stream));
-        let mut host_transport = IpcTransport::new(host_stream);
-
-        let host_handle = tokio::spawn(async move {
-            match host_transport.receive().await.unwrap() {
-                IpcMessage::LlmRequest(request) => {
-                    host_transport
-                        .send(&reply(request.request_id))
-                        .await
-                        .unwrap();
-                }
-                other => panic!("host expected LlmRequest, got {other:?}"),
-            }
-        });
-
-        let response = agent
-            .send_llm_request(completion_request(None))
-            .await
-            .unwrap();
-        host_handle.await.unwrap();
-
-        assert_eq!(response.content, "The answer is 42.");
-        assert_eq!(response.model.as_deref(), Some("served-model"));
-        assert_eq!(response.usage.unwrap().input_tokens, 10);
-        assert_eq!(response.finish_reason, FinishReason::Stop);
-    }
-
-    #[tokio::test]
-    async fn send_llm_request_sends_all_fields() {
-        let (agent_stream, host_stream) = UnixStream::pair().unwrap();
-        let mut agent = AgentConnection::new(IpcTransport::new(agent_stream));
-        let mut host_transport = IpcTransport::new(host_stream);
-
-        let agent_handle = tokio::spawn(async move {
-            agent
-                .send_llm_request(completion_request(Some("claude-3-opus")))
-                .await
-        });
-
-        match host_transport.receive().await.unwrap() {
-            IpcMessage::LlmRequest(request) => {
-                assert!(
-                    !request.request_id.is_empty(),
-                    "request_id should be auto-generated"
-                );
-                assert_eq!(request.model.as_deref(), Some("claude-3-opus"));
-                assert_eq!(request.max_tokens, Some(128));
-                assert_eq!(request.temperature, Some(0.7));
-                assert_eq!(request.stop_sequences, Some(vec!["END".to_owned()]));
-                assert_eq!(request.metadata, Some(json!({"user": "u-1"})));
-                assert_eq!(request.tool_definitions, vec![json!({"name": "read_file"})]);
-                assert_eq!(request.messages.len(), 1);
-                host_transport
-                    .send(&reply(request.request_id))
-                    .await
-                    .unwrap();
-            }
-            other => panic!("expected LlmRequest, got {other:?}"),
-        }
-
-        agent_handle.await.unwrap().unwrap();
-    }
-
-    #[tokio::test]
-    async fn send_llm_request_returns_error_on_error_message() {
-        let (agent_stream, host_stream) = UnixStream::pair().unwrap();
-        let mut agent = AgentConnection::new(IpcTransport::new(agent_stream));
-        let mut host_transport = IpcTransport::new(host_stream);
-
-        let agent_handle =
-            tokio::spawn(async move { agent.send_llm_request(completion_request(None)).await });
-
-        match host_transport.receive().await.unwrap() {
-            IpcMessage::LlmRequest(request) => {
-                host_transport
-                    .send(&IpcMessage::ErrorMessage {
-                        request_id: Some(request.request_id),
-                        category: ErrorCategory::Provider,
-                        description: "provider unavailable".into(),
-                    })
-                    .await
-                    .unwrap();
-            }
-            other => panic!("host expected LlmRequest, got {other:?}"),
-        }
-
-        let result = agent_handle.await.unwrap();
-        assert!(
-            result.is_err(),
-            "should return error when host sends ErrorMessage"
-        );
-    }
-
-    // -- send_shutdown_ack ----------------------------------------------------
 
     #[tokio::test]
     async fn send_shutdown_ack_sends_shutdown_ack() {
