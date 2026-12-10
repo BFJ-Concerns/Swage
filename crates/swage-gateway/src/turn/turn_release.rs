@@ -82,22 +82,27 @@ pub(super) async fn hand_off_with_hooks(
 
 async fn finish_handoff(
     state: &AppState,
-    owner: OwnedTurn,
-    recorded: Option<TurnState>,
+    mut owner: OwnedTurn,
+    recorded: Option<swage_storage::Turn>,
     error: Option<(String, String)>,
     end: Option<EarlyTurnEnd>,
 ) -> Option<DrainPermission> {
     let session_id = owner.session_id();
-    let ending = match &recorded {
+    let settlement = owner.take_settlement();
+    let final_state = recorded.as_ref().map(|turn| turn.state.clone());
+    let ending = match &final_state {
         Some(ending) => ending.clone(),
         None => owner.conclude(TurnState::Failed).await,
     };
     let permission = release_recorded(state, owner, ending, error).await;
+    if let Some(settlement) = settlement {
+        let _ = settlement.send(recorded);
+    }
     if let Some(end) = end {
         if let Some(permission) = permission {
             crate::turn_queue::spawn_drain_after(state.clone(), permission);
         }
-        end.tell(state, session_id, recorded).await;
+        end.tell(state, session_id, final_state).await;
         None
     } else {
         permission
@@ -108,7 +113,7 @@ async fn settle_handoff(
     state: &AppState,
     owner: &OwnedTurn,
     reason: &str,
-) -> Result<Option<TurnState>, swage_core::StorageError> {
+) -> Result<Option<swage_storage::Turn>, swage_core::StorageError> {
     let turn_id = owner.id();
     let mut recorded = state.storage.get_turn(turn_id).await?;
     if recorded
@@ -142,7 +147,7 @@ async fn settle_handoff(
             .update_state(turn.thread_id, swage_storage::ThreadState::Idle)
             .await?;
     }
-    Ok(Some(turn.state))
+    Ok(Some(turn))
 }
 
 async fn release_recorded(

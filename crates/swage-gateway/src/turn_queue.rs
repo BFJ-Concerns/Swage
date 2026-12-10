@@ -400,7 +400,8 @@ async fn drain_claimed(
         None => (None, None),
     };
 
-    let owner = claim.start(turn_id, tokio_util::sync::CancellationToken::new());
+    let mut owner = claim.start(turn_id, tokio_util::sync::CancellationToken::new());
+    let settlement = owner.observe_settlement();
     // No single client owns a turn the queue started.
     let events_tx = deliver_turn_to_session(state, session_id, turn_id).await;
     let result = async {
@@ -473,10 +474,18 @@ async fn drain_claimed(
         .await
     }
     .await;
-    // The turn has handed the session on. What remains — its schedule runs
-    // and its reply's delivery to the channels it came from — does not hold
-    // the next turn back.
-    let Some(settled) = state.storage.get_turn(turn.id).await? else {
+    // The coordinator can return while hand-off retries a failed ending.
+    // Keep schedule accounting and channel delivery behind that hand-off.
+    let settled = match settlement.await {
+        Ok(settled) => settled,
+        Err(_) => {
+            result?;
+            return Err(GatewayError::RuntimeError(format!(
+                "queued turn {turn_id} lost its owner before settlement"
+            )));
+        }
+    };
+    let Some(settled) = settled else {
         // An independent request stopped during admission keeps its ID in
         // the queue. Its provisional turn has no deliveries to settle.
         return Ok(None);

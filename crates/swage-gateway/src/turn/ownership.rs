@@ -342,6 +342,7 @@ impl TurnClaim {
             turn_id,
             token,
             released: false,
+            settlement: None,
         }
     }
 }
@@ -355,9 +356,25 @@ pub(crate) struct OwnedTurn {
     turn_id: Uuid,
     token: CancellationToken,
     released: bool,
+    settlement: Option<tokio::sync::oneshot::Sender<Option<swage_storage::Turn>>>,
 }
 
 impl OwnedTurn {
+    /// Let the queue wait for hand-off if it has accounting or delivery to do.
+    pub(crate) fn observe_settlement(
+        &mut self,
+    ) -> tokio::sync::oneshot::Receiver<Option<swage_storage::Turn>> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.settlement = Some(sender);
+        receiver
+    }
+
+    pub(super) fn take_settlement(
+        &mut self,
+    ) -> Option<tokio::sync::oneshot::Sender<Option<swage_storage::Turn>>> {
+        self.settlement.take()
+    }
+
     pub fn id(&self) -> Uuid {
         self.turn_id
     }
