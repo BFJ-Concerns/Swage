@@ -18,7 +18,7 @@ use swage_core::{
 };
 
 use crate::http::{HttpClient, SseEvent, request_destination};
-use crate::inline_thinking::{InlineThinking, ReplyPiece};
+use crate::inline_thinking::{InlineThinking, ReplyPiece, join_openings};
 use crate::provider::{
     CallObservation, CallReport, LlmProvider, ModelOutputWitness, ProviderConfig,
     spawn_stream_forwarder,
@@ -172,6 +172,9 @@ struct OpenAiMessage {
     /// The reasoning that led to an assistant message, sent back.
     #[serde(flatten)]
     reasoning: ChatReasoning,
+    /// Inline reasoning stays separate until adjacent replies are joined.
+    #[serde(skip)]
+    reply_opening: String,
 }
 
 /// The reasoning fields of a Chat Completions assistant message, under the
@@ -230,14 +233,8 @@ impl ChatReasoning {
             .push_str(delta.reasoning.as_deref().unwrap_or_default());
         self.reasoning_content
             .push_str(delta.reasoning_content.as_deref().unwrap_or_default());
-        match &delta.reasoning_details {
-            Some(serde_json::Value::Array(details)) => {
-                for detail in details {
-                    self.add_detail(detail);
-                }
-            }
-            Some(serde_json::Value::Null) | None => {}
-            Some(detail) => self.add_detail(detail),
+        for detail in reasoning_blocks(delta.reasoning_details.as_ref()) {
+            self.add_detail(detail);
         }
     }
 
@@ -294,11 +291,13 @@ impl ChatReasoning {
     fn sent_back<'a>(kept: impl Iterator<Item = &'a NativeReasoning>) -> KeptChatReasoning {
         let mut sent = KeptChatReasoning::default();
         for kept in kept {
-            let Ok(item) = serde_json::from_value::<KeptChatReasoning>(kept.item.clone()) else {
+            let Ok(mut item) = serde_json::from_value::<KeptChatReasoning>(kept.item.clone())
+            else {
                 continue;
             };
+            item.fields.reasoning_details.retain(is_reasoning_block);
             sent.fields.extend(item.fields);
-            sent.reply_opening.push_str(&item.reply_opening);
+            join_openings(&mut sent.reply_opening, &item.reply_opening);
         }
         if !sent.fields.reasoning_details.is_empty() {
             sent.fields.reasoning.clear();
@@ -704,14 +703,22 @@ impl OpenAiProvider {
                         .first_mut()
                         .filter(|reply| reply.role == "assistant")
                 {
-                    reply.content = Some(OpenAiContent::opened_by(
-                        kept.reply_opening,
-                        reply.content.take(),
-                    ));
+                    reply.reply_opening = kept.reply_opening;
                 }
                 converted
             })
             .fold(Vec::new(), Self::join_turn)
+            .into_iter()
+            .map(|mut reply| {
+                if !reply.reply_opening.is_empty() {
+                    reply.content = Some(OpenAiContent::opened_by(
+                        std::mem::take(&mut reply.reply_opening),
+                        reply.content.take(),
+                    ));
+                }
+                reply
+            })
+            .collect()
     }
 
     /// `messages` with `message` added as the servers behind this adapter
@@ -720,27 +727,32 @@ impl OpenAiProvider {
     /// user or assistant message following one of its own role joins it,
     /// since the chat templates of many local servers refuse two in a row,
     /// which interrupted tool rounds, notices and deliveries put side by
-    /// side. An assistant message that called tools is answered by the
-    /// tool messages after it and takes nothing more.
+    /// side. Tool calls from adjacent assistant messages stay in order.
     fn join_turn(mut messages: Vec<OpenAiMessage>, message: OpenAiMessage) -> Vec<OpenAiMessage> {
         let carries_nothing = message.content.as_ref().is_none_or(OpenAiContent::is_empty)
             && message.tool_calls.is_none()
             && message.tool_call_id.is_none()
-            && message.reasoning.is_empty();
+            && message.reasoning.is_empty()
+            && message.reply_opening.is_empty();
         if carries_nothing {
             return messages;
         }
         let joins = |previous: &OpenAiMessage| {
             previous.role == message.role
                 && matches!(message.role.as_str(), "user" | "assistant")
-                && previous.tool_calls.is_none()
                 && previous.name == message.name
         };
         match messages.last_mut() {
             Some(previous) if joins(previous) => {
                 previous.content = OpenAiContent::joined(previous.content.take(), message.content);
-                previous.tool_calls = message.tool_calls;
+                if let Some(calls) = message.tool_calls {
+                    previous
+                        .tool_calls
+                        .get_or_insert_with(Vec::new)
+                        .extend(calls);
+                }
                 previous.reasoning.extend(message.reasoning);
+                join_openings(&mut previous.reply_opening, &message.reply_opening);
             }
             _ => messages.push(message),
         }
@@ -772,6 +784,7 @@ impl OpenAiProvider {
             tool_call_id: None,
             tool_calls: None,
             reasoning,
+            reply_opening: String::new(),
         }]
     }
 
@@ -848,6 +861,7 @@ impl OpenAiProvider {
                         Some(tool_calls)
                     },
                     reasoning,
+                    reply_opening: String::new(),
                 }])
             }
             Role::User => {
@@ -863,6 +877,7 @@ impl OpenAiProvider {
                             tool_call_id: Some(call_id.clone()),
                             tool_calls: None,
                             reasoning: ChatReasoning::default(),
+                            reply_opening: String::new(),
                         }),
                         ToolReplayPart::Text { .. } | ToolReplayPart::ToolCall { .. } => None,
                     })
@@ -914,6 +929,7 @@ impl OpenAiProvider {
             tool_call_id: None,
             tool_calls: None,
             reasoning: ChatReasoning::default(),
+            reply_opening: String::new(),
         })
     }
 
@@ -1066,7 +1082,17 @@ impl OpenAiProvider {
         let has_details = carries_details(message.reasoning_details.as_ref());
         let content = message.content.as_deref().unwrap_or_default();
         let (reasoning, content) = if given_apart.is_some() || has_details {
-            (given_apart, content.to_owned())
+            let reasoning = given_apart.or_else(|| {
+                let text: String = reasoning_blocks(message.reasoning_details.as_ref())
+                    .filter_map(|block| {
+                        ["text", "summary"].into_iter().find_map(|field| {
+                            block.get(field)?.as_str().filter(|text| !text.is_empty())
+                        })
+                    })
+                    .collect();
+                (!text.is_empty()).then_some(text)
+            });
+            (reasoning, content.to_owned())
         } else {
             let split = crate::inline_thinking::split_reply(content);
             (split.reasoning, split.reply)
@@ -1179,7 +1205,6 @@ impl OpenAiProvider {
                 }
             }
 
-            // Check for finish_reason — emit accumulated tool calls and Done.
             let refusal = choice
                 .delta
                 .refusal
@@ -1190,6 +1215,13 @@ impl OpenAiProvider {
                 });
             *refused |= refusal.is_some();
 
+            let mut chunks = Self::parse_reply_delta(&choice.delta, inline);
+            if refusal.is_some() {
+                // A refusal's words follow any held reply text or reasoning.
+                chunks.extend(reply_pieces(inline.finish()));
+            }
+            chunks.extend(refusal);
+
             if let Some(ref reason) = choice.finish_reason {
                 let finish = if *refused {
                     FinishReason::Refusal
@@ -1197,11 +1229,6 @@ impl OpenAiProvider {
                     Self::parse_finish_reason(Some(reason))
                 };
 
-                // The terminal choice may still carry text; emit it, then any
-                // accumulated tool calls, before Done.
-                let mut chunks = Self::parse_reply_delta(&choice.delta, inline);
-                chunks.extend(reply_pieces(inline.finish()));
-                chunks.extend(refusal);
                 // A limit or filter can cut off a call mid-arguments.
                 let calls = if matches!(finish, FinishReason::Length | FinishReason::ContentFilter)
                 {
@@ -1209,37 +1236,25 @@ impl OpenAiProvider {
                 } else {
                     tool_acc.take()
                 };
-                match calls {
+                let terminal = match calls {
                     Ok(calls) => {
                         chunks.extend(calls.into_iter().map(|call| StreamChunk::ToolUse {
                             call_id: call.call_id,
                             name: call.name,
                             arguments: call.arguments,
-                        }))
+                        }));
+                        StreamChunk::Done {
+                            finish_reason: Some(finish),
+                        }
                     }
-                    Err(error) => {
-                        chunks.push(StreamChunk::Error {
-                            message: error.to_string(),
-                        });
-                        return chunks;
-                    }
-                }
-                if let Some(usage) = usage {
-                    chunks.push(usage);
-                }
-                chunks.push(StreamChunk::Done {
-                    finish_reason: Some(finish),
-                });
+                    Err(error) => StreamChunk::Error {
+                        message: error.to_string(),
+                    },
+                };
+                chunks.extend(usage);
+                chunks.push(terminal);
                 return chunks;
             }
-
-            let mut chunks = Self::parse_reply_delta(&choice.delta, inline);
-            if refusal.is_some() {
-                // A refusal's words are not the reply's text, whatever the
-                // text held back before them.
-                chunks.extend(reply_pieces(inline.finish()));
-            }
-            chunks.extend(refusal);
 
             chunks.extend(usage);
             return chunks;
@@ -1296,15 +1311,29 @@ impl OpenAiProvider {
     }
 }
 
-/// Whether a `reasoning_details` value holds any reasoning: a block, or a
-/// list or object of them; `null`, `[]` and `{}` hold none, and say nothing
-/// of whether the server separates reasoning.
 fn carries_details(details: Option<&serde_json::Value>) -> bool {
-    match details {
-        None | Some(serde_json::Value::Null) => false,
-        Some(serde_json::Value::Array(blocks)) => !blocks.is_empty(),
-        Some(serde_json::Value::Object(block)) => !block.is_empty(),
-        Some(_) => true,
+    reasoning_blocks(details).next().is_some()
+}
+
+/// The nonempty blocks in a `reasoning_details` field, in provider order.
+fn reasoning_blocks(
+    details: Option<&serde_json::Value>,
+) -> impl Iterator<Item = &serde_json::Value> {
+    let blocks = match details {
+        Some(serde_json::Value::Array(blocks)) => blocks.as_slice(),
+        Some(block) => std::slice::from_ref(block),
+        None => &[],
+    };
+    blocks.iter().filter(|block| is_reasoning_block(block))
+}
+
+fn is_reasoning_block(detail: &serde_json::Value) -> bool {
+    match detail {
+        serde_json::Value::Null => false,
+        serde_json::Value::Array(blocks) => !blocks.is_empty(),
+        serde_json::Value::Object(block) => !block.is_empty(),
+        serde_json::Value::String(text) => !text.is_empty(),
+        _ => true,
     }
 }
 
@@ -1572,6 +1601,7 @@ impl LlmProvider for OpenAiProvider {
 
                 for chunk in chunks {
                     match chunk {
+                        // Later frames can still carry reasoning and usage.
                         StreamChunk::Done { .. } => finish = Some(chunk),
                         StreamChunk::Usage(reported) => {
                             if let Some(growth) = usage.growth(reported)
@@ -1768,6 +1798,77 @@ mod tests {
             .collect()
     }
 
+    #[tokio::test]
+    async fn leading_whitespace_stays_held_until_reply_text_arrives() {
+        let chunks = streamed(&[content_frame(" \n\t")]).await;
+        assert!(
+            matches!(chunks.last(), Some(StreamChunk::ProviderAnomaly { message }) if message.contains("no Chat Completions model output")),
+            "{chunks:?}"
+        );
+        assert_eq!(reply_of(&chunks), "");
+
+        let chunks = streamed(&[
+            content_frame(" \n\t"),
+            "data: {\"error\":{\"message\":\"gone\",\"code\":500}}\n\n".into(),
+        ])
+        .await;
+        assert!(matches!(chunks.last(), Some(StreamChunk::Error { .. })));
+        assert_eq!(reply_of(&chunks), "");
+
+        let chunks = streamed(&[
+            content_frame(" \n\t"),
+            content_frame("Answer"),
+            STOP_FRAMES.into(),
+        ])
+        .await;
+        assert_eq!(reply_of(&chunks), " \n\tAnswer");
+    }
+
+    #[tokio::test]
+    async fn early_end_after_inline_reasoning_reports_a_cut_off_reply() {
+        let chunks = streamed(&[content_frame("<think>Plan</think>\n")]).await;
+        assert_eq!(reasoning_of(&chunks), "Plan");
+        assert_eq!(reply_of(&chunks), "");
+        assert!(
+            matches!(chunks.last(), Some(StreamChunk::ProviderAnomaly { message }) if message.contains("cut off")),
+            "{chunks:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finish_frame_leaves_an_empty_block_held_for_late_reasoning() {
+        let held = "<think></think>\n";
+        let finish = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+        let chunks = streamed(&[
+            content_frame(held),
+            finish.into(),
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"Plan\"}}]}\n\n".into(),
+            "data: [DONE]\n\n".into(),
+        ])
+        .await;
+        assert_eq!(reasoning_of(&chunks), "Plan");
+        assert_eq!(reply_of(&chunks), held);
+        assert!(!chunks.iter().any(|chunk| matches!(
+            chunk, StreamChunk::NativeReasoning(kept) if kept.item.get("reply_opening").is_some()
+        )));
+
+        let chunks = streamed(&[content_frame(held), finish.into()]).await;
+        assert_eq!(reply_of(&chunks), "");
+    }
+
+    #[tokio::test]
+    async fn a_malformed_tool_call_keeps_its_terminal_usage() {
+        let chunks = streamed(&[
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-a","function":{"name":"try_it","arguments":"{"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#
+                .to_owned() + "\n\n",
+        ])
+        .await;
+        assert!(
+            matches!(chunks.as_slice(), [.., StreamChunk::Usage(usage), StreamChunk::Error { .. }] if usage.input_tokens == 10 && usage.output_tokens == 5),
+            "{chunks:?}"
+        );
+    }
+
     /// Text the splitter holds when an error ends the stream goes out ahead
     /// of the error, whatever the error: a frame naming one, a frame that is
     /// not JSON, or one whose fields are not the shape expected.
@@ -1827,6 +1928,7 @@ mod tests {
         for empty in [
             serde_json::json!([]),
             serde_json::json!({}),
+            serde_json::json!([{}]),
             serde_json::Value::Null,
         ] {
             let chunks = streamed(&[
@@ -1991,6 +2093,77 @@ mod tests {
                 vec!["They want the tags.".to_owned()]
             )
         );
+    }
+
+    #[test]
+    fn a_whole_reply_reports_readable_reasoning_details() {
+        let response: ChatCompletionsResponse = serde_json::from_str(
+            r#"{"choices":[{"message":{"content":"<think>example</think>","reasoning_details":[{"type":"reasoning.text","text":"Plan. "},{"type":"reasoning.encrypted","data":"hidden"},{"type":"reasoning.summary","summary":"Check."}]},"finish_reason":"stop"}]}"#,
+        )
+        .unwrap();
+        let reported = std::sync::Mutex::new(Vec::new());
+        let (content, _) = OpenAiProvider::message_outcome(&response.choices[0], &|seen| {
+            if let CallObservation::Reasoning(text) = seen {
+                reported.lock().unwrap().push(text);
+            }
+        });
+        assert_eq!(content, "<think>example</think>");
+        assert_eq!(reported.into_inner().unwrap().concat(), "Plan. Check.");
+    }
+
+    #[test]
+    fn joined_assistant_reasoning_opens_one_block() {
+        let with_opening = |message: ChatMessage, opening: &str| {
+            message.with_reasoning(vec![kept_chat_reasoning(
+                "local",
+                "m",
+                serde_json::json!({"reply_opening": opening}),
+            )])
+        };
+        let messages = [
+            ChatMessage::new(Role::Assistant, "First."),
+            with_opening(
+                ChatMessage::new(Role::Assistant, "Second."),
+                "<think>Plan.</think>\n",
+            ),
+            with_opening(
+                ChatMessage::new(Role::Assistant, "Third."),
+                "<think>Check.</think>\n",
+            ),
+        ];
+        let sent =
+            serde_json::to_value(OpenAiProvider::convert_messages(&messages, &|_| true)).unwrap();
+        assert_eq!(
+            sent,
+            serde_json::json!([{
+                "role": "assistant",
+                "content": "<think>Plan.\n\nCheck.</think>\nFirst.\n\nSecond.\n\nThird."
+            }])
+        );
+    }
+
+    #[test]
+    fn joined_assistant_messages_keep_all_tool_calls() {
+        let messages = ["first", "second"].map(|name| {
+            ChatMessage::with_tool_replay(
+                Role::Assistant,
+                vec![ToolReplayPart::ToolCall {
+                    call_id: name.into(),
+                    name: name.into(),
+                    arguments: serde_json::json!({}),
+                }],
+            )
+        });
+        let sent = OpenAiProvider::convert_messages(&messages, &|_| true);
+        assert_eq!(sent.len(), 1);
+        let ids: Vec<_> = sent[0]
+            .tool_calls
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|call| call.id.as_str())
+            .collect();
+        assert_eq!(ids, ["first", "second"]);
     }
 
     /// Text joined to text stays a bare string, as a text-only message is
@@ -2781,6 +2954,20 @@ mod tests {
         );
         assert!(wire[0].get("reasoning").is_none());
         assert_eq!(wire[0]["content"], "Done.");
+    }
+
+    #[test]
+    fn empty_kept_reasoning_details_leave_readable_reasoning_in_replay() {
+        let message =
+            ChatMessage::new(Role::Assistant, "Done.").with_reasoning(vec![kept_chat_reasoning(
+                "local",
+                "m",
+                serde_json::json!({"reasoning": "Plan.", "reasoning_details": [{}]}),
+            )]);
+        let wire =
+            serde_json::to_value(OpenAiProvider::convert_messages(&[message], &|_| true)).unwrap();
+        assert_eq!(wire[0]["reasoning"], "Plan.");
+        assert!(wire[0].get("reasoning_details").is_none());
     }
 
     /// A stream's reasoning is gathered under the fields it came in, its

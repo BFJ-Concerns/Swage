@@ -18,7 +18,7 @@ use swage_core::{
 /// every new chunk kind must make the commitment decision deliberately.
 pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
     match chunk {
-        StreamChunk::Delta { content } => !content.is_empty(),
+        StreamChunk::Delta { content } => !content.trim().is_empty(),
         StreamChunk::Reasoning { .. } | StreamChunk::ToolUse { .. } => true,
         // Kept for sending back, never shown, so it commits nothing.
         StreamChunk::NativeReasoning(_)
@@ -106,7 +106,7 @@ impl Drop for AbortTaskOnDrop {
 ///
 /// A body that is not the adapter's protocol (an HTML page, another
 /// protocol's event stream) parses to no events and never completes; a
-/// completion with no text and no tool call carries nothing the model said.
+/// completion with no reply text, reasoning or tool call carries no output.
 /// Either is a provider failure unless an explicit finish cause names an
 /// output limit, a content filter or a refusal, which must reach the caller
 /// unchanged.
@@ -123,9 +123,8 @@ impl ModelOutputWitness {
     /// completion without model output that names no cause for having none:
     /// an output limit, a content filter or a refusal.
     pub(crate) fn observe(&mut self, chunk: StreamChunk) -> Option<StreamChunk> {
+        self.saw_output |= contains_user_visible_content(&chunk);
         match &chunk {
-            StreamChunk::Delta { content } if !content.is_empty() => self.saw_output = true,
-            StreamChunk::ToolUse { .. } => self.saw_output = true,
             StreamChunk::Done {
                 finish_reason:
                     Some(
@@ -925,6 +924,13 @@ impl LlmProvider for Arc<dyn LlmProvider> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whitespace_delta_does_not_commit_the_attempt() {
+        assert!(!contains_user_visible_content(&StreamChunk::Delta {
+            content: " \n\t".into(),
+        }));
+    }
 
     /// A forwarder that stops on a panic ends its stream on a failure that
     /// carries the panic's words, where the stream would otherwise close and
