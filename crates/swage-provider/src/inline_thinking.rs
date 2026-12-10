@@ -111,8 +111,7 @@ impl InlineThinking {
     /// is the reply's, and so is everything after it, unless some of the
     /// block has already gone out as reasoning, which stands.
     pub(crate) fn reasoning_given_apart(&mut self) -> Vec<ReplyPiece> {
-        let unread =
-            self.state == State::Opening || (self.state == State::Thinking && !self.gave_reasoning);
+        let unread = self.state != State::Reply && !self.gave_reasoning;
         if !unread {
             return Vec::new();
         }
@@ -366,6 +365,25 @@ mod tests {
             ]
         );
         assert_eq!(splitter.opening(), "<think>weigh it</think>");
+    }
+
+    /// An empty block held while only whitespace follows it has given
+    /// nothing out as reasoning, so it is still the reply's.
+    #[test]
+    fn a_held_empty_block_is_the_replys_when_reasoning_comes_apart() {
+        let mut splitter = InlineThinking::default();
+        let mut pieces = splitter.push("<think></think>\n");
+        pieces.extend(splitter.reasoning_given_apart());
+        pieces.extend(splitter.push("  shown"));
+        pieces.extend(splitter.finish());
+        assert_eq!(
+            pieces,
+            [
+                ReplyPiece::Text("<think></think>\n".to_owned()),
+                ReplyPiece::Text("  shown".to_owned()),
+            ]
+        );
+        assert_eq!(splitter.opening(), "");
     }
 
     #[test]
