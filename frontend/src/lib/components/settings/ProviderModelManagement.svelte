@@ -9,7 +9,7 @@
     providerId: string;
     providerName: string;
     models: [string, ModelSettings][];
-    modelEffortLevels: SettingsResponse["model_effort_levels"];
+    modelEffortChoices: SettingsResponse["model_effort_choices"];
     defaultModel: string;
     codexUsable: boolean;
     /** Whether the gateway also reads the listing as it starts and every hour, as it does for every provider but Codex. */
@@ -36,7 +36,7 @@
     onrefresh: (id: string) => void;
   }
 
-  let { providerId, providerName, models, modelEffortLevels, defaultModel, codexUsable, listingReadOnItsOwn, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, carriesImages, readsImages, supportsTools, selected, query, listedCount, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh }: Props = $props();
+  let { providerId, providerName, models, modelEffortChoices, defaultModel, codexUsable, listingReadOnItsOwn, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, carriesImages, readsImages, supportsTools, selected, query, listedCount, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh }: Props = $props();
 
   /** The provider's rows a search names by model id, listed name or catalogue key. */
   const shownModels = $derived.by(() => {
@@ -107,7 +107,9 @@
     </div>
     {#if selected && listedCount !== null}<p class="listing-note" role="status">The provider's listing names {listedCount} {listedCount === 1 ? "model" : "models"}.</p>{/if}
     {#each shownModels as [modelKey, model] (modelKey)}
-      {@const efforts = modelEffortLevels[modelKey] ?? []}
+      {@const choices = modelEffortChoices[modelKey] ?? { levels: [] }}
+      {@const efforts = choices.levels}
+      {@const switchOn = choices.switch_on ? (model.default_effort && model.default_effort !== "off" ? model.default_effort : choices.switch_on) : null}
       {@const listedContext = model.context_window ? null : model.listed?.context_window}
       {@const offered = model.offered !== false}
       <div class="model-row provider-model-row" class:withheld={!offered}>
@@ -122,19 +124,21 @@
               <span aria-hidden="true">{effortLabel}</span>
               <select aria-label={`${effortLabel} for ${modelKey}`} bind:value={model.default_effort}>
                 <option value={undefined}>{model.listed?.default_effort ? `From listing (${effortLabels[model.listed.default_effort]})` : "No effort"}</option>
-                {#if model.default_effort && !efforts.includes(model.default_effort)}
+                {#if model.default_effort && !switchOn && !efforts.includes(model.default_effort)}
                   <option value={model.default_effort} disabled>{effortLabels[model.default_effort]} (unavailable)</option>
                 {/if}
                 {#each efforts as effort (effort)}
                   <option value={effort}>{effortLabels[effort]}</option>
                 {/each}
+                <!-- A switch takes no level: any level but off switches it on, so a saved level is kept as on. -->
+                {#if switchOn}<option value={switchOn}>On</option>{/if}
               </select>
             </label>
           {/if}
           {#if supportsReasoningReplay}
             <label class="model-effort" title="Whether the model's earlier reasoning is sent back to it on later requests. The provider default sends it back on every request wherever Swage knows the form the provider takes it in, which excludes Codex and a plugin's adapter."><span aria-hidden="true">{reasoningReplayLabel}</span><select aria-label={`${reasoningReplayLabel} for ${modelKey}`} value={model.capabilities?.reasoning_replay ?? ""} onchange={(event) => setReasoningReplay(model, event.currentTarget.value)}><option value="">{model.listed?.reasoning_replay ? `From listing (${replayWords[model.listed.reasoning_replay]})` : "Provider default"}</option><option value="every_request">Sent back</option><option value="tool_rounds">Within a turn only</option><option value="off">Not sent back</option></select></label>
           {/if}
-          <label class="model-effort" title={`Whether the model takes reasoning a plugin's step supplies on a reply, sent in its provider's own form.${acceptsSuppliedReasoning ? ` Protocol default: ${acceptsSuppliedReasoning.grounds}.` : ""}`}><span aria-hidden="true">{suppliedReasoningLabel}</span><select aria-label={`${suppliedReasoningLabel} for ${modelKey}`} value={answerValue(model.capabilities?.accepts_supplied_reasoning)} onchange={(event) => setModelAnswer(model, "accepts_supplied_reasoning", event.currentTarget.value)}><option value="">{inheritedLabel("accepts_supplied_reasoning", null, acceptsSuppliedReasoning)}</option><option value="true">{answerWords.accepts_supplied_reasoning.yes}</option><option value="false">{answerWords.accepts_supplied_reasoning.no}</option></select></label>
+          <label class="model-effort" title={`Whether the model takes reasoning a plugin's step supplies on a reply, sent in its provider's own form.${acceptsSuppliedReasoning ? ` Protocol default: ${acceptsSuppliedReasoning.grounds}.` : ""}`}><span aria-hidden="true">{suppliedReasoningLabel}</span><select aria-label={`${suppliedReasoningLabel} for ${modelKey}`} value={answerValue(model.capabilities?.accepts_supplied_reasoning)} onchange={(event) => setModelAnswer(model, "accepts_supplied_reasoning", event.currentTarget.value)}><option value="">{inheritedLabel("accepts_supplied_reasoning", model.listed?.reasons === false ? false : null, acceptsSuppliedReasoning)}</option><option value="true">{answerWords.accepts_supplied_reasoning.yes}</option><option value="false">{answerWords.accepts_supplied_reasoning.no}</option></select></label>
           <label class="model-effort" title={`Whether the provider drops reasoning from replies before the latest user message, so the model no longer sees it.${dropsEarlierReasoning ? ` Protocol default: ${dropsEarlierReasoning.grounds}.` : ""}`}><span aria-hidden="true">{earlierReasoningLabel}</span><select aria-label={`${earlierReasoningLabel} for ${modelKey}`} value={answerValue(model.capabilities?.drops_earlier_reasoning)} onchange={(event) => setModelAnswer(model, "drops_earlier_reasoning", event.currentTarget.value)}><option value="">{inheritedLabel("drops_earlier_reasoning", null, dropsEarlierReasoning)}</option><option value="true">{answerWords.drops_earlier_reasoning.yes}</option><option value="false">{answerWords.drops_earlier_reasoning.no}</option></select></label>
           {#if carriesImages}
             <label class="model-effort" title={`Whether the model reads images: those a person attaches, and those a tool returns with its result. A model that reads none refuses an attached image before the turn starts, and is given a tool result's images as the text naming where each is saved.${readsImages ? ` Protocol default: ${readsImages.grounds}.` : ""}`}><span aria-hidden="true">{readsImagesLabel}</span><select aria-label={`${readsImagesLabel} for ${modelKey}`} value={answerValue(model.capabilities?.reads_images)} onchange={(event) => setModelAnswer(model, "reads_images", event.currentTarget.value)}><option value="">{inheritedLabel("reads_images", model.listed?.reads_images, readsImages)}</option><option value="true">{answerWords.reads_images.yes}</option><option value="false">{answerWords.reads_images.no}</option></select></label>

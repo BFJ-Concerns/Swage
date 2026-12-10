@@ -84,7 +84,8 @@ impl TranslatedProvider {
     /// `request` as the adapter is handed it: reasoning a step supplied
     /// stays on its message only where the model accepts supplied
     /// reasoning, tool-result images keep their bytes only where it reads
-    /// images, and the adapter decides how to send what stays.
+    /// images, no user message is marked as delivered material, and the
+    /// adapter decides how to send what stays.
     fn for_model(config: &ProviderConfig, mut request: CompletionRequest) -> CompletionRequest {
         let stripped = match config.messages_for_model(&request.messages) {
             std::borrow::Cow::Owned(messages) => Some(messages),

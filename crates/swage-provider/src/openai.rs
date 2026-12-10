@@ -63,8 +63,12 @@ pub(crate) fn openai_reasoning_effort(control: EffortControl) -> Option<String> 
 /// with no switch, `off` goes in the level's field under the name the
 /// model gives it (`EffortParameters::off_level`), else `none`.
 /// A field placed in `chat_template_kwargs` goes inside that object.
+/// Where the model names no switch field and the endpoint switches
+/// reasoning itself (`switches_reasoning_itself`, OpenRouter), a
+/// switched-on control goes in the endpoint's `reasoning.enabled`.
 fn chat_effort_fields(
     effort: Option<&ResolvedEffort>,
+    switches_reasoning_itself: bool,
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut fields = serde_json::Map::new();
     let Some(effort) = effort else {
@@ -85,8 +89,19 @@ fn chat_effort_fields(
             serde_json::Value::from(level),
         );
     }
-    if let (Some(field), Some(on)) = (&parameters.switch, switched_on) {
-        put_request_field(&mut fields, field, serde_json::Value::Bool(on));
+    match (&parameters.switch, switched_on) {
+        (Some(field), Some(on)) => {
+            put_request_field(&mut fields, field, serde_json::Value::Bool(on));
+        }
+        (None, Some(true))
+            if switches_reasoning_itself && effort.control == EffortControl::Enabled =>
+        {
+            fields.insert(
+                "reasoning".to_owned(),
+                serde_json::json!({ "enabled": true }),
+            );
+        }
+        _ => {}
     }
     fields
 }
@@ -906,7 +921,10 @@ impl OpenAiProvider {
         let messages = self.wire_messages(&request.messages, &model);
         ChatCompletionsRequest {
             model,
-            effort: chat_effort_fields(request.effort.as_ref()),
+            effort: chat_effort_fields(
+                request.effort.as_ref(),
+                self.config.switches_reasoning_itself,
+            ),
             messages,
             max_tokens: request.max_tokens,
             temperature: request.temperature,
@@ -2134,6 +2152,22 @@ mod tests {
             serde_json::json!({"enable_thinking": true})
         );
         assert!(on.get("reasoning_effort").is_none());
+
+        // With no switch field of its own, a switched-on model goes in an
+        // endpoint's own `reasoning.enabled` where it has one, and nowhere
+        // where it has none.
+        let own_switch =
+            OpenAiProvider::from_config(local_provider_config().with_own_reasoning_switch(true));
+        let mut on = empty_completion_request();
+        on.effort = Some(swage_core::resolve_effort(
+            Effort::High,
+            &EffortCapability::Switch,
+        ));
+        let body = serde_json::to_value(own_switch.build_request(&on, false)).unwrap();
+        assert_eq!(body["reasoning"], serde_json::json!({"enabled": true}));
+        assert!(body.get("reasoning_effort").is_none());
+        let body = serde_json::to_value(provider.build_request(&on, false)).unwrap();
+        assert!(body.get("reasoning").is_none());
 
         let top_level = EffortParameters {
             level: Some(RequestParameter {

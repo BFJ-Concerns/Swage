@@ -314,7 +314,11 @@ impl ModelCatalogConfig {
             };
             for (model_id, model) in &listing.models {
                 let key = listing_key(provider_id, model_id);
+                // A model its listing says answers no chat, an embedding or
+                // speech-recognition model for instance, is never offered
+                // on the listing's word alone: a turn on it can only fail.
                 if model.missing
+                    || model.listed.answers_chat == Some(false)
                     || named.contains(&(provider_id.clone(), model_id.clone()))
                     || entries.contains_key(&key)
                     || withheld.contains_key(&key)
@@ -397,6 +401,42 @@ mod tests {
                 .map(|id| ((*id).to_owned(), named(&id.to_uppercase()))),
         );
         listings
+    }
+
+    #[test]
+    fn a_model_its_listing_says_answers_no_chat_is_offered_only_by_a_row() {
+        let mut listings = ModelListings::default();
+        let endpoint = ListingEndpoint::of(&provider("http://local"));
+        listings.providers.insert(
+            "local".into(),
+            ProviderListing {
+                endpoint,
+                models: BTreeMap::from([
+                    ("chat".to_owned(), ListedModel::default()),
+                    (
+                        "asr".to_owned(),
+                        ListedModel {
+                            listed: ListedCapabilities {
+                                answers_chat: Some(false),
+                                ..ListedCapabilities::default()
+                            },
+                            missing: false,
+                        },
+                    ),
+                ]),
+            },
+        );
+        let mut models = catalogue(&[], listings.clone());
+        models.serve(&providers("http://local"));
+        let mut offered = models.entries.keys().cloned().collect::<Vec<_>>();
+        offered.sort();
+        assert_eq!(offered, ["local/chat"]);
+        assert!(models.withheld.is_empty());
+
+        // The owner's own row for it stands.
+        let mut models = catalogue(&[("dictation", row("asr"))], listings);
+        models.serve(&providers("http://local"));
+        assert!(models.entries.contains_key("dictation"));
     }
 
     #[test]

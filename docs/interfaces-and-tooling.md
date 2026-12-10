@@ -546,7 +546,10 @@ short replies (OpenAI's low verbosity) when it is a GPT model from GPT-5
 on other than a chat-tuned one; no other model is. Set `short_replies =
 true` or `false` under `[models.entries.<model>.capabilities]` where a
 model's endpoint answers otherwise, such as a gateway in front of OpenAI
-that takes the preference, or a new model that refuses it.
+that takes the preference, or a new model that refuses it. Only the
+Responses API carries the preference, so `short_replies = true` on a model
+whose provider speaks another protocol is refused when the configuration
+loads.
 
 ### Models that read images
 
@@ -596,7 +599,12 @@ into one set of answers about the model:
 - its reasoning control: the effort levels it takes, its default level,
   whether reasoning can be switched off, and the request fields the level
   and the switch go in;
-- how far its earlier reasoning is sent back.
+- how far its earlier reasoning is sent back;
+- whether it reasons at all: a model that does not takes no reasoning a
+  plugin's step supplies;
+- whether it answers chat: one that does not, such as an embedding or
+  speech-recognition model, is not offered on its listing's word alone,
+  though a row the owner adds for it stands.
 
 A listing that says nothing of one of these leaves it unset. Swage
 understands these listing formats, and reads every entry in each, the more
@@ -604,9 +612,10 @@ specific first; a value one format gives is not replaced by another:
 
 | Format | Where it is found | What it gives |
 |---|---|---|
-| llama-swap model metadata | `meta.llamaswap` on each entry | `name`; `input` (a list naming `image` for a model that reads images); `context`; `output`; `tools`; `reasoning` (false for a model that does not reason); `reasoning_levels` (a list, or one comma-separated string); `reasoning_default`; `reasoning_key`, the chat-template field the level goes in; `reasoning_toggle`, the chat-template field that switches reasoning on or off; `reasoning_replay` (`always`, `tool_rounds` or `never`) |
-| OpenRouter | `architecture`, `top_provider`, `supported_parameters` and `reasoning` on each entry | Images from `architecture.input_modalities`; tools from `supported_parameters` naming `tools`; context window and output limit from `top_provider.context_length` and `top_provider.max_completion_tokens`; levels and the default level from `reasoning.supported_efforts` and `reasoning.default_effort`, switchable off unless `reasoning.mandatory` is true |
-| Any OpenAI-compatible server | The entry itself | `name`, and the context window from `context_length`, `context_window` or `max_model_len` |
+| llama-swap model metadata | `meta.llamaswap` on each entry | `name`; `input` (a list naming `image` for a model that reads images; one without `text` marks a model that answers no chat); `type` (`embedding`, `rerank`, `asr`, `tts` and the like mark a model that answers no chat); `context`; `output`; `tools`; `reasoning` (false for a model that does not reason); `reasoning_levels` (a list, or one comma-separated string); `reasoning_default`; `reasoning_key`, the chat-template field the level goes in; `reasoning_toggle`, the chat-template field that switches reasoning on or off; `reasoning_replay` (`always`, `tool_rounds` or `never`) |
+| OpenRouter | `architecture`, `top_provider`, `supported_parameters` and `reasoning` on each entry | Images from `architecture.input_modalities`; tools from `supported_parameters` naming `tools`; context window and output limit from `top_provider.context_length` and `top_provider.max_completion_tokens`; levels and the default level from `reasoning.supported_efforts` and `reasoning.default_effort`, switchable off unless `reasoning.mandatory` is true; a model with no text among `architecture.output_modalities` (or after the `->` of `architecture.modality`) or `input_modalities` answers no chat |
+| A listing that says a model reasons and names no levels | Chutes's `supported_features` or OpenRouter's `supported_parameters` naming `reasoning`, or Phala's `reasoning.default_enabled` | That the model reasons, with a reasoning switch; where `reasoning.mandatory` is true (said with or without the other signals), no effort control, so no request switches it off. On an `openrouter` provider the switch goes in OpenRouter's own `reasoning.enabled`; on an `openai` one, which documents no such field, it is carried only once a request field for it is named, by the owner or a listing |
+| Any OpenAI-compatible server | The entry itself | `name`, the context window from `context_length`, `context_window` or `max_model_len`, and the model's kind from `type` where a server names it (`chat`, `language` or `code` answer chat; `embedding`, `rerank`, `transcribe`, `moderation`, `image` and the like do not) |
 
 Effort levels are read by Swage's names (`minimal`, `low`, `medium`,
 `high`, `xhigh`, `max`, with `none` or `off` meaning reasoning can be
@@ -733,6 +742,19 @@ Each field sits at the top level of the request body or inside its
 on or off has a switch-only control (`control = "switch"`): every level but
 `off` switches it on at the model's own depth, and `off` switches it off.
 Its turns record the control as switched on, noting that no level was sent.
+On an `openrouter` provider a switch whose model names no field of its own
+is switched on through OpenRouter's `reasoning.enabled`, and switched off
+as a level, with `none` in `reasoning_effort`.
+Since a switched-on model serves none of the named levels, Settings offers
+its default effort as **Off** or **On** (On is saved as `medium`, and a
+level saved earlier is kept and shown as On), `model_list` and
+`model_provider` give it `effort_switches_reasoning: true` beside
+`effort_levels: ["off"]`, a workflow call's attempt records no level for
+it, and a call's `minEffort` refuses it unless the floor is `off`. A
+listing's default for a switch is kept, and `model_provider` lists a
+default effort as a turn starting on the model is served it: a level the
+model lacks as its clamp, and null beside its source where no request
+carries it.
 
 These usually come from the provider's listing. To set them by hand:
 
@@ -2430,6 +2452,14 @@ workflow:
   that is not the assistant's, or beside the model's own `reasoning` on the
   same message, is refused: clear `reasoning` to supply it in its place.
   The inspector's provider request shows the reasoning as it was sent.
+  A user message, in either shape, may carry `delivered: true`: it is
+  material delivered to the agent, such as a delegated agent's result or
+  a notice, and not someone's message to it. A message the step received
+  keeps the mark when handed back as it came. A step sets it on a user
+  message it writes that nobody sent the agent, such as reference
+  material, and leaves a request unmarked. A conversation cut down to fit
+  is kept from an unmarked user message on. The mark is refused on a
+  message under another role, and no provider is sent it.
   A before step runs on every round, the first
   included, after the steps after `context_program`. On the Codex runtime
   it runs once a turn, over the context the thread is handed, because

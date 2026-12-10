@@ -1690,6 +1690,7 @@ async fn delegated_assembly_applies_call_scoped_composition_over_live_state() {
         },
         session_value_dispatcher.offered(),
         None,
+        None,
     );
 
     let thread = ThreadStore::create(

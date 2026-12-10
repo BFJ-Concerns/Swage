@@ -1176,15 +1176,15 @@ async fn check_agent_effort_floor(
         )),
         Some(requested) => {
             let resolved = crate::turn::served_effort(config, requested);
-            match resolved.control {
-                swage_core::EffortControl::Omitted => {
+            match (resolved.control, resolved.served_level()) {
+                (swage_core::EffortControl::Omitted, _) => {
                     Some(format!("model '{model}' takes no effort control"))
                 }
-                _ => {
-                    let served = resolved.clamped_to.unwrap_or(resolved.requested);
-                    (served < floor)
-                        .then(|| format!("model '{model}' would serve {requested} as {served}"))
-                }
+                (_, None) => Some(format!(
+                    "model '{model}' takes no effort level: {requested} switches its reasoning on at its own depth"
+                )),
+                (_, Some(served)) => (served < floor)
+                    .then(|| format!("model '{model}' would serve {requested} as {served}")),
             }
         }
     };

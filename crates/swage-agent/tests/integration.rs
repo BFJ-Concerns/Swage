@@ -2296,6 +2296,7 @@ async fn a_round_is_sent_the_messages_its_model_call_steps_return() {
                         role: swage_protocol::plugin::isolate::TextRole::User,
                         content: "One result was cleared.".into(),
                         supplied_reasoning: None,
+                        delivered: false,
                     });
                 }
                 3 => {

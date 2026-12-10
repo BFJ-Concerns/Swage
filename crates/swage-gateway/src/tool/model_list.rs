@@ -40,12 +40,15 @@ pub(crate) async fn models_for_session(
     let mut models = Vec::with_capacity(ids.len());
     for id in ids {
         let entry = &config.models.entries[&id];
-        let capability = crate::turn::effort_capability_for_model(&config, &id, None);
+        let choices = crate::turn::effort_capability_for_model(&config, &id, None).choices();
         let mut model = json!({
             "id": id,
             "model": entry.model_id,
-            "effort_levels": capability.levels_served_as_asked(),
+            "effort_levels": choices.levels,
         });
+        if choices.switch_on.is_some() {
+            model["effort_switches_reasoning"] = json!(true);
+        }
         if !entry.aliases.is_empty() {
             model["aliases"] = json!(entry.aliases);
         }
@@ -83,8 +86,15 @@ impl Tool for ModelListTool {
          call asking for a level not in that list is served at the nearest listed level below \
          it, or at the lowest when none is below it, and `off` never counts as either: it is \
          listed where the model can switch reasoning off, and only a call that asks for `off` \
-         is served it. A model whose list is empty takes no effort setting. A workflow call \
-         that gives `minEffort` is refused rather than served below that level. `default` is \
+         is served it. A model whose list is empty takes no effort setting. A model that \
+         takes no level, because its reasoning is only on or off, carries \
+         `effort_switches_reasoning: true`, which every other entry leaves out, and its list \
+         holds `off` alone. A call that asks it for `off` runs with reasoning off; a call \
+         that asks for any other level runs with reasoning on, at a depth the model chooses \
+         and the same whichever level was asked. A workflow call that gives `minEffort` is \
+         refused rather than served below that level; reasoning that is only switched on is \
+         served at no level, so a call to such a model that gives `minEffort` and asks for \
+         any level but `off` is refused. `default` is \
          the id a workflow call runs on when neither the call nor its script's `defaults` \
          gives a `model`, an `agent` or a `task`. The listing is read from configuration: it \
          uses no provider credential, calls no provider and changes nothing, so a listed \
@@ -185,6 +195,21 @@ mod tests {
                 ..Default::default()
             },
         );
+        // OpenRouter switches a model's reasoning through its own field.
+        config.providers.entries.insert(
+            "router".into(),
+            swage_config::ProviderEndpointConfig {
+                protocol: swage_config::Protocol::OpenRouter,
+                ..Default::default()
+            },
+        );
+        let mut switched = swage_config::ModelEndpointConfig {
+            provider_id: "router".into(),
+            model_id: "vendor/thinker".into(),
+            ..Default::default()
+        };
+        switched.capabilities.effort = Some(EffortCapability::Switch);
+        config.models.entries.insert("switched".into(), switched);
         let state = AppState::new_with_config_root(
             Arc::clone(&storage) as Arc<dyn Storage>,
             Arc::clone(&storage) as Arc<dyn TopicStore>,
@@ -276,7 +301,17 @@ model_id = "claude-opus-5"
             .iter()
             .map(|model| model["id"].as_str().expect("id"))
             .collect::<Vec<_>>();
-        assert_eq!(ids, ["doer", "extra-model", "local", "reviewer"]);
+        assert_eq!(
+            ids,
+            ["doer", "extra-model", "local", "reviewer", "switched"]
+        );
+        assert_eq!(models[4]["effort_levels"], json!(["off"]));
+        assert_eq!(models[4]["effort_switches_reasoning"], true);
+        assert!(
+            models[..4]
+                .iter()
+                .all(|model| model.get("effort_switches_reasoning").is_none())
+        );
         assert_eq!(models[0]["family"], "gpt");
         assert_eq!(models[0]["effort_levels"], json!(["off", "low", "high"]));
         assert_eq!(models[1]["family"], "gpt");
