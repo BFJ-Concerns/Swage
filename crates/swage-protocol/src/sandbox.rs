@@ -1,8 +1,13 @@
-//! Messages exchanged over the tool sandbox's host–child IPC connection.
+//! Host–child messages and launch policy for the tool sandbox.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+pub use crate::hosting::sandbox::SandboxPolicy;
+
+/// Environment variable containing a JSON-encoded [`SandboxPolicy`].
+pub const SANDBOX_CONFIG_ENV: &str = "SWAGE_SANDBOX_CONFIG_JSON";
 
 /// Category of IPC error for diagnostics and recovery routing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -10,14 +15,8 @@ use serde_json::Value;
 pub enum ErrorCategory {
     /// Malformed message or unexpected sequence.
     Protocol,
-    /// Operation exceeded its deadline.
-    Timeout,
-    /// A model request was refused.
-    Provider,
     /// Tool execution failed in the agent process.
     ToolExecution,
-    /// Transport-level failure (socket closed, broken pipe).
-    Connection,
 }
 
 // ---------------------------------------------------------------------------
@@ -51,15 +50,12 @@ pub enum IpcMessage {
         error: Option<String>,
     },
 
-    /// Host abandons an in-flight tool invocation — its turn was cancelled.
+    /// Host stops waiting for an in-flight tool invocation.
     ///
     /// The agent drops the running execution, which stops any processes it
     /// started, and answers with a `ToolCallResult` carrying an error. A
     /// cancel naming a call that already finished is ignored.
     ToolCallCancel { request_id: String },
-
-    /// Recognised so the host can reject the request by ID while a tool runs.
-    LlmRequest { request_id: String },
 
     // --- Lifecycle signals --------------------------------------------------
     /// Agent signals that it has initialised and is ready to receive requests.
@@ -72,9 +68,9 @@ pub enum IpcMessage {
     ShutdownAck,
 
     // --- Error reporting ----------------------------------------------------
-    /// Either side reports a protocol or execution error.
+    /// Reports a protocol or execution error.
     ///
-    /// `request_id` is absent for connection-level errors that cannot be
+    /// `request_id` is absent for errors that cannot be
     /// correlated with a specific in-flight request.
     ErrorMessage {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -82,4 +78,15 @@ pub enum IpcMessage {
         category: ErrorCategory,
         description: String,
     },
+}
+
+/// The sandbox boundary uses JSON messages on the IPC socket and a separate
+/// JSON policy value in `SWAGE_SANDBOX_CONFIG_JSON`.
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+pub struct SandboxSurface {
+    /// One message on the NDJSON socket.
+    ipc_message: IpcMessage,
+    /// Value decoded from the launch environment.
+    launch_policy: SandboxPolicy,
 }

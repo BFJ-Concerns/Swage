@@ -31,10 +31,7 @@ mod tests {
     fn error_category_roundtrip() {
         for (variant, expected_json) in [
             (ErrorCategory::Protocol, "\"protocol\""),
-            (ErrorCategory::Timeout, "\"timeout\""),
-            (ErrorCategory::Provider, "\"provider\""),
             (ErrorCategory::ToolExecution, "\"tool_execution\""),
-            (ErrorCategory::Connection, "\"connection\""),
         ] {
             let json = serde_json::to_string(&variant).unwrap();
             assert_eq!(json, expected_json);
@@ -150,18 +147,12 @@ mod tests {
     }
 
     #[test]
-    fn model_request_keeps_only_the_id_used_for_refusal() {
-        let message: IpcMessage = serde_json::from_value(json!({
+    fn unsupported_message_kind_fails_to_decode() {
+        let result = serde_json::from_value::<IpcMessage>(json!({
             "kind": "llm_request",
-            "request_id": "llm-1",
-            "messages": [{"role": "user"}],
-            "max_tokens": 512
-        }))
-        .unwrap();
-        assert_eq!(
-            serde_json::to_value(message).unwrap(),
-            json!({"kind": "llm_request", "request_id": "llm-1"})
-        );
+            "request_id": "llm-1"
+        }));
+        assert!(result.is_err());
     }
 
     // --- Lifecycle signals roundtrip ---
@@ -196,13 +187,13 @@ mod tests {
     fn error_message_roundtrip() {
         let msg = IpcMessage::ErrorMessage {
             request_id: Some("req-1".into()),
-            category: ErrorCategory::Provider,
-            description: "upstream timeout".into(),
+            category: ErrorCategory::ToolExecution,
+            description: "tool failed".into(),
         };
         let serialised = serde_json::to_value(&msg).unwrap();
         assert_eq!(serialised["kind"], "error_message");
-        assert_eq!(serialised["category"], "provider");
-        assert_eq!(serialised["description"], "upstream timeout");
+        assert_eq!(serialised["category"], "tool_execution");
+        assert_eq!(serialised["description"], "tool failed");
 
         let roundtripped: IpcMessage = serde_json::from_value(serialised).unwrap();
         match roundtripped {
@@ -212,7 +203,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(request_id.unwrap(), "req-1");
-                assert_eq!(description, "upstream timeout");
+                assert_eq!(description, "tool failed");
             }
             other => panic!("expected ErrorMessage, got {other:?}"),
         }
@@ -220,11 +211,11 @@ mod tests {
 
     #[test]
     fn error_message_no_request_id() {
-        // Connection-level errors that cannot be correlated with a request omit request_id.
+        // Errors that cannot be correlated with a request omit request_id.
         let msg = IpcMessage::ErrorMessage {
             request_id: None,
-            category: ErrorCategory::Connection,
-            description: "socket closed".into(),
+            category: ErrorCategory::Protocol,
+            description: "unexpected message".into(),
         };
         let serialised = serde_json::to_value(&msg).unwrap();
         // skip_serializing_if = None means the field is absent entirely.

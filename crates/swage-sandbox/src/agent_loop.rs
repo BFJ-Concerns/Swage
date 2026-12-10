@@ -21,14 +21,14 @@ use crate::ipc::transport::IpcTransport;
 /// Read the host-provided configuration used by sandbox-mode tool setup.
 pub fn child_sandbox_config_from_env() -> Result<Option<crate::config::SandboxConfig>, SandboxError>
 {
-    let Some(config_json) = std::env::var("SWAGE_SANDBOX_CONFIG_JSON").ok() else {
+    let Some(config_json) = std::env::var(crate::SANDBOX_CONFIG_ENV).ok() else {
         return Ok(None);
     };
 
     serde_json::from_str(&config_json)
         .map(Some)
         .map_err(|error| SandboxError::SpawnFailed {
-            message: format!("invalid SWAGE_SANDBOX_CONFIG_JSON: {error}"),
+            message: format!("invalid {}: {error}", crate::SANDBOX_CONFIG_ENV),
         })
 }
 
@@ -205,7 +205,7 @@ pub(crate) async fn run_loop(
             // The call it names already finished; its result is on its way.
             IpcMessage::ToolCallCancel { .. } => {}
 
-            // Any other variant (Ready, ShutdownAck, LlmRequest, etc.) is
+            // Any other variant (Ready, ShutdownAck, etc.) is
             // unexpected in the inbound direction — report it and continue.
             unexpected => {
                 conn.send_error(
