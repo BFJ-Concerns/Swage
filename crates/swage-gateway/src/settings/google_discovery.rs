@@ -63,24 +63,16 @@ impl Model {
 pub(super) async fn discover_models(
     provider: &swage_config::ProviderEndpointConfig,
     api_key: Option<&str>,
+    call: super::listing_call::ListingCall,
 ) -> Result<Vec<DiscoveredModel>, ApiError> {
     let url = super::listing_url(provider)?;
-    let endpoint = super::endpoint_origin(&url);
-    let discovery_error = |error: reqwest::Error| {
-        ApiError::validation(format!(
-            "model discovery at {endpoint} failed: {}",
-            error.without_url()
-        ))
-    };
+    let endpoint = call.endpoint();
 
     // A redirect can carry the credential header to another origin.
-    let client = swage_provider::http::build_client_for(url.as_str(), || {
+    let client = call.client(&url, || {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
-    })
-    .map_err(|reason| {
-        ApiError::validation(format!("model discovery at {endpoint} failed: {reason}"))
     })?;
     let mut models = Vec::new();
     let mut page_token: Option<String> = None;
@@ -88,19 +80,22 @@ pub(super) async fn discover_models(
     loop {
         let mut request = client.get(url.clone()).query(&[("pageSize", "1000")]);
         if let Some(key) = api_key {
-            request = request.header("x-goog-api-key", key);
+            request = request.header(
+                "x-goog-api-key",
+                super::listing_call::credential_header(key)?,
+            );
         }
         if let Some(token) = &page_token {
             request = request.query(&[("pageToken", token)]);
         }
-        let response = request.send().await.map_err(discovery_error)?;
+        let response = call.send(request).await?;
         if !response.status().is_success() {
-            return Err(ApiError::validation(format!(
-                "model discovery at {endpoint} returned HTTP {}",
-                response.status()
-            )));
+            return Err(call.failed_status(response).await);
         }
-        let page: Page = response.json().await.map_err(discovery_error)?;
+        let page: Page = response
+            .json()
+            .await
+            .map_err(|error| call.unreadable(error))?;
         models.extend(page.models.into_iter().filter_map(Model::into_discovered));
         match page.next_page_token.filter(|token| !token.is_empty()) {
             None => return Ok(models),
@@ -178,7 +173,12 @@ mod tests {
             ..swage_config::ProviderEndpointConfig::default()
         };
 
-        let models = discover_models(&provider, Some("key")).await.unwrap();
+        let call = super::super::listing_call::ListingCall::new(
+            "google",
+            &super::super::listing_url(&provider).unwrap(),
+            None,
+        );
+        let models = discover_models(&provider, Some("key"), call).await.unwrap();
         server.abort();
 
         let ids: Vec<_> = models.iter().map(|model| model.id.as_str()).collect();

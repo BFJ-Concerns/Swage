@@ -12,6 +12,7 @@ pub mod model;
 pub mod model_listing;
 mod preset_file;
 pub mod prompt_rule;
+pub mod provider_calls;
 pub mod resolve;
 pub mod skill;
 pub mod validation;
@@ -42,6 +43,7 @@ pub use model::{
 };
 
 pub use model_listing::{ListingEndpoint, ModelListings, listing_key};
+pub use provider_calls::{PROVIDER_CALLS_FILE, PlacedWrapper, ProviderCallPlacement};
 
 // Error types
 pub use error::{ConfigError, ConfigProblem, ConfigProblemKind};
