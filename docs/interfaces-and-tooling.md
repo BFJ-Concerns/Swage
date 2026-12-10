@@ -2639,6 +2639,14 @@ workflow:
   that is not the assistant's, or beside the model's own `reasoning` on the
   same message, is refused: clear `reasoning` to supply it in its place.
   The inspector's provider request shows the reasoning as it was sent.
+  A user message, in either shape, may carry `delivered: true`: it is
+  material delivered to the agent, such as a delegated agent's result or
+  a notice, and not someone's message to it. A message the step received
+  keeps the mark when handed back as it came. A step sets it on a user
+  message it writes that nobody sent the agent, such as reference
+  material, and leaves a request unmarked. A conversation cut down to fit
+  is kept from an unmarked user message on. The mark is refused on a
+  message under another role, and no provider is sent it.
   A before step runs on every round, the first
   included, after the steps after `context_program`. On the Codex runtime
   it runs once a turn, over the context the thread is handed, because

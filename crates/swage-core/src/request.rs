@@ -112,6 +112,22 @@ pub struct LlmResponse {
 }
 
 /// A chunk from a streaming LLM response.
+///
+/// A stream only adds. Each chunk gives its reader something more, and none
+/// withdraws, moves or relabels what an earlier chunk gave: text sent as
+/// `Delta` is the reply's text, in the order it was sent, and reasoning sent
+/// as `Reasoning` is reasoning. Every reader of a stream is built on that:
+/// the reply is shown as it arrives and its secrets are masked across
+/// fragments, the turn's record takes each chunk as it comes, and the retry
+/// and failover wrappers commit an attempt once output has reached the
+/// caller, because it cannot be taken back.
+///
+/// So an adapter settles what a piece of output is before it sends it.
+/// Where it cannot tell yet, it holds that piece back until it can, as a
+/// fragment that may be the start of a tag is held, and sends on everything
+/// the question does not touch. What it has sent stands, whatever the
+/// provider sends afterwards: later evidence changes how the adapter reads
+/// the rest of the stream, never what the stream has already said.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum StreamChunk {
     /// A piece of the assistant's response text.

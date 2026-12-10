@@ -425,8 +425,10 @@ impl ProviderConfig {
     /// `messages` as a request to this model may carry them: every tool
     /// round in the replay shape, reasoning a step supplied only where the
     /// model accepts supplied reasoning, images, attached or carried by tool
-    /// results, only where the model reads images, and each adapter sends
-    /// what stays in its provider's own form.
+    /// results, only where the model reads images, and no mark of which
+    /// user messages are delivered material, which says how a conversation
+    /// is cut down and is nothing a provider takes. Each adapter sends what
+    /// stays in its provider's own form.
     pub(crate) fn messages_for_model<'m>(
         &self,
         messages: &'m [ChatMessage],
@@ -443,17 +445,19 @@ impl ProviderConfig {
                 .iter()
                 .any(|message| message.supplied_reasoning().is_some());
         let drops_images = !self.reads_images && messages.iter().any(ChatMessage::carries_images);
-        if !drops_reasoning && !drops_images {
+        let drops_delivery = messages.iter().any(ChatMessage::is_delivered);
+        if !drops_reasoning && !drops_images && !drops_delivery {
             return Cow::Borrowed(messages);
         }
         Cow::Owned(
             messages
                 .iter()
                 .map(|message| {
+                    let message = message.clone().with_delivered(false);
                     let message = if drops_reasoning {
-                        message.clone().with_supplied_reasoning(None)
+                        message.with_supplied_reasoning(None)
                     } else {
-                        message.clone()
+                        message
                     };
                     if drops_images {
                         message.without_images()
@@ -584,6 +588,9 @@ pub enum CallObservation {
     },
     ResponseModel(String),
     Usage(TokenUsage),
+    /// Reasoning a whole reply carried apart from its text, where the
+    /// adapter reads it; a streamed reply sends its reasoning as chunks.
+    Reasoning(String),
 }
 
 /// Receives observations in order, including each send if a call retries.
