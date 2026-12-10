@@ -163,9 +163,17 @@ impl SqliteStorage {
     }
 
     /// The releases whose stores [`Self::open`] carries forward, oldest
-    /// first.
+    /// first: each carried release, followed by those that shipped its
+    /// schema unchanged.
     pub fn carried_releases() -> impl Iterator<Item = &'static str> {
-        release_steps::CARRIED.iter().map(|release| release.version)
+        release_steps::CARRIED.iter().flat_map(|release| {
+            std::iter::once(release.version).chain(
+                release_steps::SCHEMA_UNCHANGED
+                    .iter()
+                    .filter(move |unchanged| unchanged.schema_of == release.version)
+                    .map(|unchanged| unchanged.version),
+            )
+        })
     }
 
     /// Open an in-memory database. Primarily used in tests.
