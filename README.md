@@ -323,14 +323,37 @@ client and how the gate can be relaxed.
 
 ### Running in a container
 
-The per-turn sandbox starts bubblewrap with every namespace unshared, which
-a container commonly does not permit; the gateway then reports at start
-that the machine cannot sandbox. In a container, let the container be the
-boundary and switch the sandbox off. Four settings make that work:
+The per-turn sandbox is what keeps an agent's commands away from the
+gateway's own data root, where its secret key, store and configuration
+live: inside the sandbox the data root reads as empty. A container does not
+take its place. A container shields the host, but an agent's commands run
+as the gateway's user inside it, beside the mounted data root.
 
-- **Sandbox off.** Set `enabled = false` under `[sandbox]` in the install's
-  `config.toml`. Each turn's record then says the sandbox was switched off
-  (`sandbox_disabled`), rather than that it failed.
+The sandbox starts bubblewrap with every namespace unshared, which a
+container commonly does not permit; the gateway then reports at start that
+the machine cannot sandbox. Prefer giving the container what bubblewrap
+needs, chiefly permission to create user namespaces, which a container
+runtime's default security profile commonly withholds; the report at start
+says whether the sandbox can run.
+
+Where it cannot, `enabled = false` under `[sandbox]` switches it off, and
+each turn's record then says so (`sandbox_disabled`). Commands an agent runs
+can then read and change everything in the data root, and under the default
+grants nothing asks before they run, so content an agent reads, such as a
+web page or a repository, could steer those commands. Close that path in
+one of three ways:
+
+- make the install's default preset read-only (`permission_preset =
+  "read_only"` at the top level of `config.toml`), which refuses every
+  command;
+- deny the code tools, `shell` and `python_execute`, under
+  `[tools.permissions]`;
+- or put them under review there, as in the example below. A review
+  pauses a call only in a session someone attends, though: a turn nobody
+  attends, or one that skips questions, runs the call without asking.
+
+The rest of the setup:
+
 - **One data root on a volume.** Point `SWAGE_HOME` at a directory on a
   mounted volume. The store, `config.toml`, the log and, with `SWAGE_HOME`
   set, the runtime metadata under `run/` all live there.
@@ -351,8 +374,12 @@ host = "0.0.0.0"
 port = 3000
 access = "off"
 
+# Only where the container cannot host the sandbox:
 [sandbox]
 enabled = false
+
+[tools.permissions]
+require_approval = ["shell", "python_execute"]
 ```
 
 ### A second, isolated instance
