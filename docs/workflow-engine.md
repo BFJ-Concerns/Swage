@@ -88,9 +88,11 @@ starting a run, including inline runs, child calls and saved succession
 workflows. The engine runs the script body with the original arguments.
 
 When saving by name, a script's `meta.name` takes precedence over the name
-supplied with the draft. An update keeps the stored workflow's name. The
-header's `description` takes precedence over the supplied description in
-both cases.
+supplied with the draft, and the header's `description` over the supplied
+description. An update keeps the stored workflow's name. It reads the
+header only when it carries new source: then the header's `description`
+takes precedence over a description supplied with it; an update that
+carries a description alone sets that description.
 
 A script may open with `export const defaults = { ... };` to set default
 options (agent name, model, schema) merged into every `agent()` and
@@ -347,7 +349,8 @@ A declared fallback is checked against its provider's route. When the
 fallback succeeds, the completed call's usage includes the primary
 attempt's recorded spend. The completed call settles on the served route,
 or the shared ledger if that route has no configured budget.
-Explicit route ledgers and a capped top-level ledger refuse later new
+Once a ledger cannot account for the whole spend of a call it admitted,
+explicit route ledgers and a capped top-level ledger refuse later new
 calls. An uncapped top-level ledger can still admit them. The refusal
 throws `AgentCallError` with a message starting
 `BudgetUsageUnavailableError:`.
@@ -540,6 +543,14 @@ as cut short. If the run is still parked, the gateway writes the account,
 settles open entries and changes the state to `cancelled` in one transaction.
 An interrupted run needs to resume before it can be cancelled.
 
+To cancel a run, use **Cancel** on its row under *Fleet* in the **Operator**
+view, or send `POST /api/workflow-runs/{id}/cancel` with no body. The request
+returns the run as it stood when the cancellation was accepted; a running
+run settles a moment later. To confirm, open the run's page (the Operator
+view links it as *View account of cancelled run*) or fetch
+`GET /api/workflow-runs/{id}` until its state reads `cancelled`. Cancelling
+an interrupted run returns HTTP 409.
+
 ## Failure attribution and handover records
 
 When a run fails, a handover record preserves diagnostic context so the next
@@ -656,9 +667,9 @@ carries that termination.
 
 ### Liveness stamps
 
-Each call detail carries liveness timestamps: `started_at` marks when the
-worker's dispatch window opened (captured between requesting and entering
-provider dispatch), and `first_evidence_at` marks when the first provider
+Each call detail carries liveness timestamps: `started_at` is when the
+call's journal entry was created, before the worker started (a call run
+again after a restart keeps its entry's time), and `first_evidence_at` marks when the first provider
 evidence arrived. `first_evidence_at` is absent when the worker settled
 without producing any evidence — refused at admission, or cut short before a
 response. The stamps are persisted at settlement and appear on the live run

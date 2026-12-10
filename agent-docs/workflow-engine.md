@@ -55,10 +55,43 @@ returns `WorkflowEngineError::Terminated` and the gateway records
 A script may open with `export const meta = { ... };` to declare portable
 metadata. Fields: `name` (string), `description` (string), `task` (string —
 opaque identity grouping runs of the same task), `argumentSchema` (JSON Schema
-governing the workflow's arguments). Named starts of saved or carried workflows and the succession slot
-validate against the schema. Inline starts and children started by
-`workflow(name, args)` skip schema validation. The header is parsed at save time and
-never exposed to the caged runtime.
+governing the workflow's arguments). Every start validates its arguments
+against the schema with `check_workflow_arguments` before its call is
+journalled: named starts of saved or carried workflows, inline starts (the
+inline source's own `argumentSchema`, `workflow/start.rs`), children
+started by `workflow(name, args)` (`workflow/child_run.rs`) and the
+succession slot. On an update (`update_workflow_script`) the header is read
+only when the update carries `source`; its `description` then overrides
+the supplied one. The header is parsed at save time and never exposed to
+the caged runtime.
+
+### Worker model roles
+
+`meta.modelRoles` maps a role name to a `ModelRole` (`swage-workflow/src/model_role.rs`, unknown
+fields refused): `defaultModel` (required; Settings catalogue key or unique
+alias), `overrideFrom` (optional RFC 6901 JSON Pointer into the original
+arguments) and `when` (optional JSON Schema matched against the original
+arguments; omitted means every run).
+
+Before the script runs, `capture_models` (`workflow/staffing.rs`) skips each
+role whose `when` does not match, takes the value at `overrideFrom` when
+present (it must be a non-blank string, or the start is refused) and
+`defaultModel` otherwise, and resolves it against the catalogue
+(`resolve_requested_turn_model`; catalogue keys before unique aliases). A
+role that does not resolve refuses the start with
+"model role '<name>': <reason>". Resolved keys are stored in the run's
+`models.roles`, apart from the arguments, and reused on resume; each child
+run captures its own roles. A saved graph workflow resolves against the
+calling turn's catalogue and records the turn's selected key as
+`models.inherited`, used by calls with no model; a start whose inherited key
+is no longer configured is refused.
+
+`workerModel(role)` returns a captured key and is defined before the
+defaults header is evaluated, so the header may call it. A name that is not
+a string or not captured throws `InvalidAgentOptionError`
+("no configured worker model for '<name>' at run start"). The bindings are
+read as `run.models` in the run detail response and as `metadata.models` in
+the `workflow_run` start event.
 
 ### Defaults header
 
@@ -911,7 +944,7 @@ turn completed without token counts from the provider) and
 
 | Field | Type | Notes |
 |---|---|---|
-| `started_at` | `DateTime<Utc>` | When the worker's dispatch window opened — captured between requesting and entering provider dispatch. |
+| `started_at` | `DateTime<Utc>` | The call's journal entry's `started_at`, set when `create_workflow_journal_intent` created the entry, before the worker runs; a re-executed unfinished entry keeps its existing time. |
 | `first_evidence_at` | `Option<DateTime<Utc>>` | When the first provider evidence arrived. `None` if the worker settled without producing any evidence (e.g. refused at admission or cut short before a response). |
 
 Liveness stamps are persisted at settlement and appear on the live run
