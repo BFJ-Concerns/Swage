@@ -10,12 +10,11 @@ use async_trait::async_trait;
 use serde_json::Value;
 use swage_core::SandboxError;
 use tokio::sync::Mutex;
-use uuid::Uuid;
 
 use crate::bubblewrap::command::build_bwrap_command;
 use crate::config::SandboxConfig;
 use crate::egress::{EgressProxy, EgressSetup};
-use crate::ipc::in_flight::InFlightToolCall;
+use crate::ipc::host;
 use crate::ipc::message::IpcMessage;
 use crate::ipc::transport::IpcTransport;
 use crate::process::{ChildProcessManager, cleanup_failed_startup_process};
@@ -108,11 +107,12 @@ fn spawn_stderr_relay(stderr: tokio::process::ChildStderr) -> StderrRelay {
 // BubblewrapSandbox
 // ---------------------------------------------------------------------------
 
-/// Bubblewrap-based sandbox with full namespace isolation.
+/// Bubblewrap-based process isolation for Linux.
 ///
-/// On Linux with `bwrap` installed, agents run inside PID, network, mount,
-/// user, IPC, and UTS namespace-isolated sandboxes. Credential isolation via
-/// IPC proxying is layered on top — the agent never sees API keys.
+/// Bubblewrap isolates the PID, mount, user, IPC and UTS namespaces. It also
+/// isolates the network namespace unless the policy shares the host network.
+/// The child receives a constructed environment, which excludes inherited
+/// provider credentials by default.
 ///
 /// `execute_tool` takes `&self` to satisfy the Sandbox trait, so the
 /// transport is protected by a `Mutex` for interior mutability.
@@ -316,71 +316,13 @@ impl Sandbox for BubblewrapSandbox {
         tool_name: &str,
         params: Value,
     ) -> Result<ToolCallResult, SandboxError> {
-        let guard = Arc::clone(&self.transport).lock_owned().await;
-        if guard.is_none() {
-            return Err(SandboxError::Unavailable {
-                message: "no active agent connection — call spawn_agent first".into(),
-            });
-        }
-        // Dropping `call` before its result arrives — the turn was cancelled —
-        // tells the agent to stop the tool.
-        let mut call = InFlightToolCall::new(guard, Uuid::new_v4().to_string());
-        let request_id = call.request_id().to_owned();
-        call.transport()
-            .send(&IpcMessage::ToolCallRequest {
-                request_id: request_id.clone(),
-                tool_name: tool_name.into(),
-                parameters: params,
-            })
-            .await?;
-
-        // Wait for the tool result, handling protocol errors along the way.
-        loop {
-            let msg = call
-                .transport()
-                .receive_timeout(self.config.tool_call_timeout)
-                .await?;
-
-            match msg {
-                IpcMessage::ToolCallResult {
-                    request_id: resp_id,
-                    output,
-                    duration_ms,
-                    error,
-                } => {
-                    if resp_id != request_id {
-                        // A late answer to a call abandoned earlier, which the
-                        // agent finished before it read the cancel.
-                        if call.transport().take_abandoned_tool_call(&resp_id) {
-                            continue;
-                        }
-                        return Err(SandboxError::IpcError {
-                            message: format!(
-                                "request ID mismatch: sent {request_id}, got {resp_id}"
-                            ),
-                        });
-                    }
-                    call.settle();
-                    return Ok(ToolCallResult {
-                        output,
-                        duration_ms,
-                        error,
-                    });
-                }
-
-                IpcMessage::ErrorMessage { description, .. } => {
-                    return Err(SandboxError::IpcError {
-                        message: description,
-                    });
-                }
-
-                other => {
-                    return Err(SandboxError::IpcError {
-                        message: format!("unexpected message during tool dispatch: {other:?}"),
-                    });
-                }
-            }
-        }
+        host::execute_tool(
+            &self.transport,
+            self.config.tool_call_timeout,
+            tool_name,
+            params,
+        )
+        .await
     }
 
     /// Send a shutdown signal, wait for acknowledgement, and clean up.
@@ -390,24 +332,11 @@ impl Sandbox for BubblewrapSandbox {
     async fn shutdown(&self) -> Result<(), SandboxError> {
         let transport_opt = self.transport.lock().await.take();
 
-        if let Some(mut transport) = transport_opt {
-            // Signal the agent to shut down gracefully.
-            if let Err(e) = transport.send(&IpcMessage::Shutdown).await {
-                tracing::warn!("failed to send Shutdown: {e}");
-            } else {
-                match transport
-                    .receive_timeout(self.config.shutdown_grace_period)
-                    .await
-                {
-                    Ok(IpcMessage::ShutdownAck) => {}
-                    Ok(other) => {
-                        tracing::warn!("unexpected response to Shutdown: {other:?}");
-                    }
-                    Err(e) => {
-                        tracing::warn!("no ShutdownAck within grace period: {e}");
-                    }
-                }
-            }
+        if let Some(mut transport) = transport_opt
+            && let Err(error) =
+                host::shutdown(&mut transport, self.config.shutdown_grace_period).await
+        {
+            tracing::warn!("sandbox shutdown handshake failed: {error}");
         }
 
         // Terminate the child process (SIGTERM then SIGKILL after grace period).

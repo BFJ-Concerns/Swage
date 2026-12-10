@@ -344,7 +344,9 @@ async fn fresh_schedule_without_a_topic_stores_general_scope_and_projects_no_top
             .iter()
             .find(|entry| entry["id"] == json!(run.id))
             .unwrap();
-        assert_eq!(summary, &detail["run"]);
+        let mut detail_summary = detail["run"].clone();
+        detail_summary["kind"] = detail["kind"].clone();
+        assert_eq!(summary, &detail_summary);
 
         let session_id = run.session_id.expect("run records a session");
         let stored_session = state

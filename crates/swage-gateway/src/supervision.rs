@@ -5,12 +5,15 @@ use uuid::Uuid;
 
 use swage_core::{GatewayError, StorageError};
 use swage_protocol::hosting::{
-    RunDetail, RunDetailResponse, RunKind, RunListQuery, RunListResponse, RunStatus, RunSummary,
+    RunDetailResponse, RunKind, RunListQuery, RunListResponse, RunRecord, RunStatus, RunSummary,
     ScheduleRunDetail, TurnRunDetail,
 };
 use swage_storage::{Schedule, ScheduleRun, ScheduleRunState, SessionPolicy, Turn, TurnState};
 
-use crate::{schedule::project_session_policy, state::AppState};
+use crate::{
+    schedule::{client_topic_id, project_session_policy},
+    state::AppState,
+};
 
 const STUCK_AFTER: Duration = Duration::minutes(5);
 
@@ -20,9 +23,9 @@ pub async fn list_runs(
 ) -> Result<RunListResponse, GatewayError> {
     let mut runs = gather_runs(state).await?;
     if query.active_only.unwrap_or(false) {
-        runs.retain(|run| is_active_status(run.status));
+        runs.retain(|run| is_active_status(run.record.status));
     }
-    runs.sort_by_key(|run| std::cmp::Reverse(run.updated_at));
+    runs.sort_by_key(|run| std::cmp::Reverse(run.record.updated_at));
     if let Some(limit) = query.limit {
         runs.truncate(limit);
     }
@@ -55,7 +58,10 @@ async fn gather_runs(state: &AppState) -> Result<Vec<RunSummary>, GatewayError> 
                     if turn.branch_source_turn_id.is_some() {
                         continue;
                     }
-                    runs.push(summarise_turn(&turn, session.id, topic_id, now));
+                    runs.push(RunSummary {
+                        kind: turn_kind(&turn),
+                        record: summarise_turn(&turn, session.id, topic_id, now),
+                    });
                 }
             }
         }
@@ -69,15 +75,17 @@ async fn gather_runs(state: &AppState) -> Result<Vec<RunSummary>, GatewayError> 
         }
         let policy = project_session_policy(state, schedule.session_policy.clone()).await?;
         for run in schedule_runs {
-            let continuation_topic = schedule_run_session_id(&run, &policy)
-                .and_then(|id| session_topics.get(&id).copied().flatten());
-            runs.push(summarise_schedule_run(
-                schedule,
-                &run,
-                &policy,
-                continuation_topic,
-                now,
-            ));
+            let session_id = schedule_run_session_id(&run, &policy);
+            let topic_id = match &policy {
+                SessionPolicy::Fresh { topic_id, .. } => *topic_id,
+                SessionPolicy::Continuation { .. } => {
+                    session_id.and_then(|id| session_topics.get(&id).copied().flatten())
+                }
+            };
+            runs.push(RunSummary {
+                kind: RunKind::ScheduleRun,
+                record: summarise_schedule_run(schedule, &run, session_id, topic_id, now),
+            });
         }
     }
 
@@ -97,9 +105,8 @@ fn summarise_turn(
     session_id: Uuid,
     topic_id: Option<Uuid>,
     now: DateTime<Utc>,
-) -> RunSummary {
-    RunSummary {
-        kind: turn_kind(turn),
+) -> RunRecord {
+    RunRecord {
         id: turn.id,
         status: classify_turn_status(turn.state.clone(), turn.created_at, now),
         title: turn
@@ -137,21 +144,23 @@ async fn get_turn_detail(
         .await?
         .ok_or_else(|| not_found("session", thread.session_id))?;
     let topic_id = client_topic_id(state, session.topic_id).await?;
-    let summary = summarise_turn(&turn, session.id, topic_id, Utc::now());
-    let payload = TurnRunDetail {
+    let run = summarise_turn(&turn, session.id, topic_id, Utc::now());
+    let detail = TurnRunDetail {
         thread_id: turn.thread_id,
         agent_id: turn.agent_id,
         user_input: turn.user_input,
         assistant_response: turn.assistant_response,
+        failure_message: turn.failure_message,
         parent_turn_id: turn.parent_turn_id,
         input_tokens: turn.input_tokens,
         output_tokens: turn.output_tokens,
         cost_microcents: turn.cost_microcents,
         structured_output: turn.structured_output,
     };
-    Ok(RunDetailResponse {
-        run: summary,
-        detail: RunDetail::Turn(payload),
+    Ok(if kind == RunKind::DelegatedTurn {
+        RunDetailResponse::DelegatedTurn { run, detail }
+    } else {
+        RunDetailResponse::UserTurn { run, detail }
     })
 }
 
@@ -170,16 +179,21 @@ async fn get_schedule_run_detail(
         .await?
         .ok_or_else(|| not_found("schedule", run.schedule_id))?;
     let policy = project_session_policy(state, schedule.session_policy.clone()).await?;
-    let continuation_topic = if let SessionPolicy::Continuation { .. } = &policy
-        && let Some(session_id) = schedule_run_session_id(&run, &policy)
-        && let Some(session) = state.storage.get_session(session_id).await?
-    {
-        client_topic_id(state, session.topic_id).await?
-    } else {
-        None
+    let session_id = schedule_run_session_id(&run, &policy);
+    let topic_id = match &policy {
+        SessionPolicy::Fresh { topic_id, .. } => *topic_id,
+        SessionPolicy::Continuation { .. } => {
+            if let Some(session_id) = session_id
+                && let Some(session) = state.storage.get_session(session_id).await?
+            {
+                client_topic_id(state, session.topic_id).await?
+            } else {
+                None
+            }
+        }
     };
-    let summary = summarise_schedule_run(&schedule, &run, &policy, continuation_topic, Utc::now());
-    let detail = RunDetail::ScheduleRun(ScheduleRunDetail {
+    let record = summarise_schedule_run(&schedule, &run, session_id, topic_id, Utc::now());
+    let detail = ScheduleRunDetail {
         schedule_id: run.schedule_id,
         trigger: run.trigger,
         scheduled_for: run.scheduled_for,
@@ -191,9 +205,9 @@ async fn get_schedule_run_detail(
         error_message: run.error_message,
         expression: schedule.expression,
         session_policy: policy,
-    });
-    Ok(RunDetailResponse {
-        run: summary,
+    };
+    Ok(RunDetailResponse::ScheduleRun {
+        run: record,
         detail,
     })
 }
@@ -208,20 +222,16 @@ fn schedule_run_session_id(run: &ScheduleRun, policy: &SessionPolicy) -> Option<
 fn summarise_schedule_run(
     schedule: &Schedule,
     run: &ScheduleRun,
-    policy: &SessionPolicy,
-    continuation_topic: Option<Uuid>,
+    session_id: Option<Uuid>,
+    topic_id: Option<Uuid>,
     now: DateTime<Utc>,
-) -> RunSummary {
-    RunSummary {
-        kind: RunKind::ScheduleRun,
+) -> RunRecord {
+    RunRecord {
         id: run.id,
         status: classify_schedule_run_status(run.state, run.created_at, now),
         title: schedule.message.clone(),
-        session_id: schedule_run_session_id(run, policy),
-        topic_id: match policy {
-            SessionPolicy::Fresh { topic_id, .. } => *topic_id,
-            SessionPolicy::Continuation { .. } => continuation_topic,
-        },
+        session_id,
+        topic_id,
         started_at: run.created_at,
         updated_at: run
             .completed_at
@@ -229,14 +239,6 @@ fn summarise_schedule_run(
             .unwrap_or(run.created_at),
         completed_at: run.completed_at,
     }
-}
-
-async fn client_topic_id(state: &AppState, scope_id: Uuid) -> Result<Option<Uuid>, StorageError> {
-    Ok(state
-        .topic_store
-        .get(scope_id)
-        .await?
-        .and_then(|scope| scope.client_topic_id()))
 }
 
 fn classify_turn_status(
