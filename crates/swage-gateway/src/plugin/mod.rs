@@ -400,6 +400,7 @@ pub struct PluginService {
     /// persistent and live state move together.
     install_lock: tokio::sync::Mutex<()>,
     function_selection: tokio::sync::Mutex<()>,
+    retiring_processes: tokio_util::task::TaskTracker,
     reply_binding_key: [u8; 32],
     /// Records every process start, stop and exit; flushed at shutdown.
     observer: Arc<process::AuditingObserver>,
@@ -419,6 +420,7 @@ impl PluginService {
             installed: RwLock::new(BTreeMap::new()),
             install_lock: tokio::sync::Mutex::new(()),
             function_selection: tokio::sync::Mutex::new(()),
+            retiring_processes: tokio_util::task::TaskTracker::new(),
             reply_binding_key: rand::random(),
             observer,
             generation: std::sync::atomic::AtomicU64::new(0),
@@ -472,6 +474,9 @@ impl PluginService {
 
     /// The gateway is stopping: every process is told so and stopped.
     pub async fn shutdown(&self) {
+        let _installing = self.install_lock.lock().await;
+        self.retiring_processes.close();
+        self.retiring_processes.wait().await;
         for plugin in self.process_plugins() {
             plugin
                 .stop_all(PluginProcessStopReason::GatewayStopping)
@@ -811,7 +816,17 @@ impl PluginService {
             ..
         }) = superseded
         {
-            earlier.stop_all(PluginProcessStopReason::Superseded).await;
+            // A client disconnect can drop the install request after the
+            // revision commits. The service still owns the earlier stop.
+            if let Err(error) = self
+                .retiring_processes
+                .spawn(async move {
+                    earlier.stop_all(PluginProcessStopReason::Superseded).await;
+                })
+                .await
+            {
+                tracing::error!(plugin = name, %error, "retiring plugin processes failed");
+            }
         }
         Ok(summary)
     }
@@ -2112,6 +2127,113 @@ for line in stream:
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    fn process_strategy(
+        state: &AppState,
+        storage: &Arc<SqliteStorage>,
+    ) -> GatewayExecutionStrategy {
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        GatewayExecutionStrategy::new(
+            None,
+            ws_tx,
+            None,
+            Arc::new(crate::secret::SecretManager::new(
+                Arc::clone(storage) as Arc<dyn Storage>
+            )),
+            Arc::clone(storage) as Arc<dyn Storage>,
+            Some(state.clone()),
+        )
+        .with_process_placement(Arc::new(process::ProcessPlacement::plain()))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelling_a_reinstall_while_the_earlier_process_stops_still_reaps_it() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            Arc::new(crate::test_support::MockProvider::new(Vec::new())),
+            swage_config::ResolvedConfig::default(),
+            ToolDispatcher::allow_all(Vec::new()),
+            None,
+            dir.path().to_path_buf(),
+        );
+        let source = dir.path().join("src");
+        let stopping = dir.path().join("stopping");
+        let release = dir.path().join("release");
+        write_package(&source);
+        let script = PROCESS.replace("        sys.exit(0)", &format!(
+            "        import time\n        open({:?}, 'w').close()\n        while not os.path.exists({:?}):\n            time.sleep(0.01)\n        sys.exit(0)",
+            stopping.to_str().unwrap(), release.to_str().unwrap(),
+        ));
+        std::fs::write(source.join("counter.py"), script).unwrap();
+        state.plugins.install(&source, &[], None).await.unwrap();
+        let earlier = state.plugins.process_plugins().pop().unwrap();
+        let tool = state.plugins.tools().pop().unwrap();
+        let topic = storage.general_scope().await.unwrap();
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap()
+            .id;
+        let mut ctx = MockToolContext::new("agent-a", session.to_string());
+        ctx.call_id = Some("call-count".into());
+        let result = process_strategy(&state, &storage)
+            .execute(tool.as_ref(), "count", &serde_json::json!({}), &ctx)
+            .await
+            .unwrap();
+        let plugins = Arc::clone(&state.plugins);
+        let reinstall = tokio::spawn(async move { plugins.install(&source, &[], None).await });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !stopping.exists() {
+                assert!(
+                    !reinstall.is_finished(),
+                    "the replacement must reach the earlier child"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the earlier process receives Stop");
+        assert_eq!(state.plugins.summary("counter").unwrap().revision, 2);
+        reinstall.abort();
+        assert!(reinstall.await.unwrap_err().is_cancelled());
+        std::fs::write(&release, "").unwrap();
+
+        let retired = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if storage
+                    .list_audit_events()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|event| {
+                        event.event_kind == "plugin_process_stopped"
+                            && event.session_id == Some(session)
+                            && event.metadata["reason"] == "superseded"
+                    })
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        if retired.is_err() {
+            earlier
+                .stop_all(PluginProcessStopReason::GatewayStopping)
+                .await;
+        }
+        retired.expect("the disconnected reinstall still settles the earlier stop");
+        assert!(earlier.serving_sessions().is_empty());
+        #[cfg(target_os = "linux")]
+        assert!(!Path::new("/proc").join(result["pid"].to_string()).exists());
+        #[cfg(not(target_os = "linux"))]
+        let _ = result;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_process_plugin_stops_on_session_close_and_package_removal() {
         let dir = tempfile::tempdir().unwrap();
@@ -2139,18 +2261,7 @@ for line in stream:
         let tools = state.plugins.tools();
         assert_eq!(tools.len(), 1);
         let count = Arc::clone(&tools[0]);
-        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
-        let strategy = GatewayExecutionStrategy::new(
-            None,
-            ws_tx,
-            None,
-            Arc::new(crate::secret::SecretManager::new(
-                Arc::clone(&storage) as Arc<dyn Storage>
-            )),
-            Arc::clone(&storage) as Arc<dyn Storage>,
-            Some(state.clone()),
-        )
-        .with_process_placement(Arc::new(process::ProcessPlacement::plain()));
+        let strategy = process_strategy(&state, &storage);
         // Real sessions: the process events name the session they served.
         let topic = storage.general_scope().await.unwrap();
         let session_a = storage
