@@ -32,7 +32,7 @@ use crate::workflow::test_support::{
 };
 
 #[test]
-fn only_a_completed_wind_down_entry_names_the_closing_boundary_as_the_ending() {
+fn only_a_completed_wind_down_names_the_closing_boundary_as_the_ending() {
     fn wind_down(status: &str) -> WorkflowJournalRecord {
         WorkflowJournalRecord {
             id: Uuid::new_v4(),
@@ -80,6 +80,25 @@ fn only_a_completed_wind_down_entry_names_the_closing_boundary_as_the_ending() {
             WorkflowRunEnding::Threw { .. }
         ),
         "a wind-down intent still in flight did not close the run"
+    );
+    let snapshot = |winding_down: bool| WorkflowJournalRecord {
+        kind: "budget".into(),
+        result: Some(serde_json::json!({ "winding_down": winding_down })),
+        ..wind_down("completed")
+    };
+    assert!(
+        matches!(
+            refine_ending(threw(), &[snapshot(true)]),
+            WorkflowRunEnding::WoundDown { .. }
+        ),
+        "a snapshot that began wind-down closed the run as a wind-down entry does"
+    );
+    assert!(
+        matches!(
+            refine_ending(threw(), &[snapshot(false)]),
+            WorkflowRunEnding::Threw { .. }
+        ),
+        "a snapshot taken before wind-down did not close the run"
     );
 }
 
@@ -721,6 +740,7 @@ async fn a_failed_run_closes_started_entries_and_provider_rounds() {
         handover: None,
         error: Some("script failed".into()),
         cancellation: None,
+        events: Vec::new(),
     };
     assert!(
         super::finalise_workflow_run(&state, run.id, &budget, outcome())

@@ -370,6 +370,29 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
+- A workflow run's Stop always ends the run. A Stop that arrives while the
+  run is parking ends it rather than leaving it parked to wake later; one
+  that arrives after the script returned, while its workers finish, is
+  accepted and halts them; and an interrupted run can be stopped before it
+  resumes. A parent's Stop ends a composed child that is parked, and a
+  parent now waits for a parked child instead of failing.
+- A workflow run's ending, its terminal account, its last budget reading
+  and the audit event of what ended it are written together or not at all.
+  A stopped run whose ending could not be written is ended as cancelled the
+  next time it is taken up, never run again; open views are told when an
+  ending could not be written.
+- A workflow run whose caller goes away while it is starting, or while it
+  is being cancelled, still starts or is still cancelled in full. A launch
+  that fails before its engine starts ends the run as failed rather than
+  leaving it running.
+- A workflow script that failed on its own keeps its failure when the
+  gateway begins stopping at that moment, rather than being run again at
+  the next start.
+- Work a workflow run's script left behind — a composed child, a gate's
+  evaluation, a wait on an event or a decision — finishes before the run's
+  ending is written, so it can no longer discard that ending.
+- A workflow that throws after a budget snapshot began its wind-down is
+  recorded as wound down, as one whose wind-down a refused call began is.
 - A read of a provider's listing no longer rewrites `config.toml`: a
   comment, or an edit made by hand and not yet restarted into, is kept.
   A save that changes nothing the file holds leaves it as it is.

@@ -281,9 +281,13 @@ async fn run_host_commands_inner(
     // wake — has one owner (workflow/parking.rs). The arms that can park
     // ask it; nothing else reads those truths.
     let mut parking = RunParking::new(admission, park);
-    // The terminal handover is assembled only after every accepted agent
-    // call has settled and registered its failure reference.
-    let mut agent_tasks = tokio::task::JoinSet::new();
+    // Every spawned task that writes the journal — agent calls, child
+    // workflows, gate evaluations, the watchers of an event or a hold — is
+    // joined before the loop ends. The terminal handover is assembled only
+    // after every accepted agent call has settled and registered its failure
+    // reference, and nothing still writing can change the journal the run's
+    // ending is written against. A timer's firing writes nothing.
+    let mut host_tasks = tokio::task::JoinSet::new();
     loop {
         let command = match parking.next_deferred() {
             Some(command) => command,
@@ -1073,7 +1077,7 @@ async fn run_host_commands_inner(
                 // The channel is the deterministic boundary. Assigning sequence
                 // numbers inside spawned tasks would make scheduler timing part of
                 // the journal, which is an especially unhelpful kind of experiment.
-                agent_tasks.spawn(async move {
+                host_tasks.spawn(async move {
                     let _permit = match semaphore.acquire().await {
                         Ok(permit) => permit,
                         Err(_) => {
@@ -1371,7 +1375,7 @@ async fn run_host_commands_inner(
                 let replay_release_rank = Arc::clone(&replay_release_rank);
                 let replay_release_notify = Arc::clone(&replay_release_notify);
                 // A slow child must leave the host loop free to serve other commands.
-                tokio::spawn(async move {
+                host_tasks.spawn(async move {
                     let result = if entry.status == "completed" {
                         if let Some(rank) = replay_agent_ranks.get(&current_seq).copied() {
                             await_replay_release(
@@ -1760,7 +1764,7 @@ async fn run_host_commands_inner(
                 // watcher ends when the script stops waiting (its receiver
                 // is dropped on cancellation or engine teardown).
                 let watch_state = state.clone();
-                tokio::spawn(async move {
+                host_tasks.spawn(async move {
                     loop {
                         tokio::select! {
                             () = reply.closed() => return,
@@ -1925,7 +1929,7 @@ async fn run_host_commands_inner(
                 } else {
                     parking.try_park(&commands).ok()
                 };
-                let reply = if let Some(attempt) = admitted {
+                let mut reply = if let Some(attempt) = admitted {
                     let distant = chrono::Utc::now() + chrono::Duration::days(36500);
                     #[cfg(test)]
                     workflow_pause_test_hook::pause(PAUSE_BEFORE_HOLD_PARK, run_id).await;
@@ -1970,7 +1974,7 @@ async fn run_host_commands_inner(
                 };
                 let watch_state = state.clone();
                 let hold_id = hold.id;
-                tokio::spawn(async move {
+                host_tasks.spawn(async move {
                     loop {
                         tokio::select! {
                             () = cancellation.cancelled() => {
@@ -1979,6 +1983,8 @@ async fn run_host_commands_inner(
                                 ));
                                 return;
                             }
+                            // The script stopped waiting: its engine is gone.
+                            () = reply.closed() => return,
                             () = tokio::time::sleep(std::time::Duration::from_millis(
                                 REFUSED_PARK_WATCH_INTERVAL_MS,
                             )) => {}
@@ -2436,7 +2442,7 @@ async fn run_host_commands_inner(
                 let replay_release_notify = Arc::clone(&replay_release_notify);
                 // Spawned like agent calls: a model evaluation must not block
                 // log records and timer arms.
-                tokio::spawn(async move {
+                host_tasks.spawn(async move {
                     let result = match existing {
                         Some(entry) if entry.args_hash != hash => {
                             Err("NondeterministicReplayError".into())
@@ -2613,7 +2619,7 @@ async fn run_host_commands_inner(
             }
         }
     }
-    while agent_tasks.join_next().await.is_some() {}
+    while host_tasks.join_next().await.is_some() {}
 }
 
 async fn await_replay_release(rank: u64, next: &AtomicU64, notify: &Notify) {

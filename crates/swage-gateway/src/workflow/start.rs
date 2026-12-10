@@ -360,35 +360,43 @@ pub(super) async fn start_run(
     {
         return Err(ApiError::conflict("the turn was stopped".into()));
     }
-    let record = state
-        .storage
-        .create_workflow_run(NewWorkflowRun {
-            models,
-            topic_id,
-            parent_run_id: None,
-            parent_seq: None,
-            dispatching_session_id,
-            script_version_id,
-            inline_workflow_id: inline_identity.as_ref().map(|identity| identity.id),
-            inline_workflow_name: inline_identity
-                .as_ref()
-                .map(|identity| identity.name.clone()),
-            inline_workflow_version: inline_identity.map(|identity| identity.version),
-            carrying_skill,
-            task,
-            source: script_version_id.is_none().then(|| source.clone()),
-            source_hash: source_hash(&source),
-            args,
-            budget: serde_json::to_value(budget).map_err(internal)?,
-            engine_version: engine_version(),
-            dispatch_bound_agent_ids,
-            dispatch_bound_task_definition_ids,
-            workflow_call_tools,
-            inherited_worker_placement,
-        })
-        .await
-        .map_err(internal)?;
-    launch_existing_run_for_start(state, record, source, delivery_grant, slot_stop).await
+    let budget = serde_json::to_value(budget).map_err(internal)?;
+    // Recording the run and launching it run apart from the caller, so a
+    // caller that goes away between them cannot leave the run recorded as
+    // running with nothing to run it.
+    tokio::spawn(async move {
+        let record = state
+            .storage
+            .create_workflow_run(NewWorkflowRun {
+                models,
+                topic_id,
+                parent_run_id: None,
+                parent_seq: None,
+                dispatching_session_id,
+                script_version_id,
+                inline_workflow_id: inline_identity.as_ref().map(|identity| identity.id),
+                inline_workflow_name: inline_identity
+                    .as_ref()
+                    .map(|identity| identity.name.clone()),
+                inline_workflow_version: inline_identity.map(|identity| identity.version),
+                carrying_skill,
+                task,
+                source: script_version_id.is_none().then(|| source.clone()),
+                source_hash: source_hash(&source),
+                args,
+                budget,
+                engine_version: engine_version(),
+                dispatch_bound_agent_ids,
+                dispatch_bound_task_definition_ids,
+                workflow_call_tools,
+                inherited_worker_placement,
+            })
+            .await
+            .map_err(internal)?;
+        launch_existing_run_for_start(state, record, source, delivery_grant, slot_stop).await
+    })
+    .await
+    .map_err(internal)?
 }
 
 pub async fn start_inline_run(

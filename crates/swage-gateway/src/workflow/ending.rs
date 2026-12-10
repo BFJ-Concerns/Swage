@@ -16,7 +16,7 @@ use swage_protocol::client::workflow::{
     WorkflowWorkerTermination, WorkflowWorktreeCompletion,
 };
 use swage_storage::model::{WorkflowCutShortSettlement, WorkflowRunFinalisation};
-use swage_storage::{Storage, WorkflowJournalRecord};
+use swage_storage::{NewAuditEvent, Storage, WorkflowJournalRecord};
 use uuid::Uuid;
 
 use super::budget::{terminal_budget_intent, terminal_reading_with_settlements};
@@ -106,24 +106,32 @@ pub(super) fn ending_of_terminal_state(run_state: &str, error: Option<&str>) -> 
     }
 }
 
-/// A failed run that latched wind-down ended under its closing boundary. The
-/// latch is a completed `wind_down` journal entry — an intent alone may have
-/// failed before the closing boundary took effect. This is never inferred from
-/// the script's error text.
+/// A failed run that latched wind-down ended under its closing boundary,
+/// whatever its script then threw: the error it carries says what failed.
+/// The latch is a completed `wind_down` journal entry, or a completed budget
+/// snapshot whose reading began or reported wind-down — an intent alone may
+/// have failed before the closing boundary took effect. This is never
+/// inferred from the script's error text.
 pub(super) fn refine_ending(
     ending: WorkflowRunEnding,
     journal: &[WorkflowJournalRecord],
 ) -> WorkflowRunEnding {
     match ending {
-        WorkflowRunEnding::Threw { error }
-            if journal
-                .iter()
-                .any(|entry| entry.kind == "wind_down" && entry.status == "completed") =>
-        {
+        WorkflowRunEnding::Threw { error } if journal.iter().any(latched_wind_down) => {
             WorkflowRunEnding::WoundDown { error }
         }
         ending => ending,
     }
+}
+
+fn latched_wind_down(entry: &WorkflowJournalRecord) -> bool {
+    entry.status == "completed"
+        && (entry.kind == "wind_down"
+            || (entry.kind == "budget"
+                && entry
+                    .result
+                    .as_ref()
+                    .is_some_and(|reading| reading["winding_down"] == true)))
 }
 
 /// The directories the host provisioned for this run's workers, keyed by the
@@ -231,6 +239,22 @@ pub(super) struct WorkflowRunOutcome {
     pub handover: Option<Value>,
     pub error: Option<String>,
     pub cancellation: Option<WorkflowRunCancellation>,
+    /// Audit events that say what brought the ending about, written with it.
+    /// The event naming the ending itself is added here.
+    pub events: Vec<NewAuditEvent>,
+}
+
+/// The audit event naming a run's ending.
+fn ending_event(run_id: Uuid, state: &str) -> NewAuditEvent {
+    NewAuditEvent {
+        id: Uuid::new_v4().to_string(),
+        session_id: None,
+        entity_kind: "workflow_run".into(),
+        entity_id: run_id.to_string(),
+        event_kind: state.into(),
+        summary: format!("Workflow run {state}"),
+        metadata: serde_json::json!({}),
+    }
 }
 
 pub(super) async fn finalise_workflow_run(
@@ -246,6 +270,7 @@ pub(super) async fn finalise_workflow_run(
         &journal,
     );
     let termination = cut_short_termination(&ending);
+    let cuts_short = termination.is_some();
     let mut account = terminal_account_from_journal(&journal, ending.clone(), termination.clone())
         .map_err(StorageError::QueryFailed)?;
     if matches!(ending, WorkflowRunEnding::Cancelled) {
@@ -266,10 +291,12 @@ pub(super) async fn finalise_workflow_run(
         interrupt_cut_short_worker_rounds(storage, run_id, &journal).await;
     }
     let reading = terminal_reading_with_settlements(&journal, budget, &metadata);
+    let mut events = outcome.events;
+    events.push(ending_event(run_id, outcome.state));
     let placements = retained_placements(&account);
     let claim = state.worktree_host.retain(run_id, &placements).await;
     #[cfg(test)]
-    if outcome.expected_state == "parked" {
+    if outcome.expected_state != "running" {
         super::staged_pauses::workflow_cleanup_test_hook::pause_at(
             run_id,
             super::staged_pauses::workflow_cleanup_test_hook::Point::ParkedCancellationRetained,
@@ -297,6 +324,7 @@ pub(super) async fn finalise_workflow_run(
             .unwrap_or(0),
         budget_intent: terminal_budget_intent(run_id),
         budget_reading: reading,
+        audit_events: events,
     };
     let settled = storage
         .try_finalise_workflow_run(run_id, finalisation)
@@ -309,8 +337,9 @@ pub(super) async fn finalise_workflow_run(
             if placements.is_empty() {
                 state.worktree_host.release(run_id).await;
             }
-            if outcome.expected_state == "parked" && matches!(ending, WorkflowRunEnding::Cancelled)
-            {
+            // A run with no engine (parked or interrupted) has its cut-short
+            // workers' rounds ended once its ending is claimed, never before.
+            if outcome.expected_state != "running" && cuts_short {
                 interrupt_cut_short_worker_rounds(storage, run_id, &journal).await;
             }
             Ok(true)

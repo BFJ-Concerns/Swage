@@ -16,6 +16,9 @@ use super::start::{check_workflow_arguments, source_hash};
 
 use crate::state::AppState;
 
+/// Who a child run's cancellation names when its parent was cancelled.
+pub(super) const PARENT_CANCELLATION_SOURCE: &str = "parent run cancelled";
+
 /// Runs a parent's `workflow()` call as a real child run and journals its
 /// final output. Recovery is by parentage, not re-execution: a child the
 /// parent already started is found via (parent_run_id, parent_seq) and its
@@ -194,7 +197,9 @@ pub(super) async fn complete_workflow_call_entry(
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "child workflow run disappeared".to_string())?;
-        if record.state != "running" {
+        // A parked child, or one interrupted and owed a resume, has not
+        // ended: the parent waits for it as for a running one.
+        if !matches!(record.state.as_str(), "running" | "parked" | "interrupted") {
             break record;
         }
         tokio::select! {
@@ -206,8 +211,19 @@ pub(super) async fn complete_workflow_call_entry(
                 if state.workflow_shutdown.is_cancelled() {
                     return Err("WorkflowCancelledError: the gateway is stopping".into());
                 }
-                if let Some(token) = state.active_workflow_runs.lock().await.get(&child.id) {
-                    token.cancel();
+                // Stopped as a person's Stop would stop it, so a parked or
+                // interrupted child is ended in its record and never wakes
+                // after its parent has stopped.
+                let request = swage_protocol::client::workflow::WorkflowRunCancellation {
+                    source: PARENT_CANCELLATION_SOURCE.into(),
+                    session_id: None,
+                    actor: None,
+                    requested_at: chrono::Utc::now(),
+                };
+                if let Err(error) =
+                    super::cancellation::cancel_workflow_run(state, child.id, request).await
+                {
+                    tracing::warn!(child_run_id = %child.id, error = error.message(), "could not stop a cancelled parent's child run");
                 }
                 return Err("WorkflowCancelledError: parent run cancelled".into());
             }

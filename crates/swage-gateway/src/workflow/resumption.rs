@@ -11,6 +11,7 @@ use swage_storage::WorkflowRunRecord;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use super::cancellation::{cancel_without_engine, recorded_cancellation};
 use super::ending::{account_for_interrupted_run, record_terminal_account};
 use super::engine_supervision::launch_existing_run;
 use super::internal;
@@ -38,10 +39,46 @@ pub async fn resume_run(
 
 /// Relaunch an interrupted or due-parked run by journal replay: resolve its
 /// recorded source and grant, transition it to running, and launch.
+///
+/// A run a Stop was accepted for is never replayed: its ending was not
+/// written, a failed write or a stopping gateway having cut it off, and it
+/// is ended here as cancelled, as it was ending.
 pub(super) async fn resume_workflow_run_record(
     state: AppState,
     run: WorkflowRunRecord,
 ) -> Result<WorkflowRun, ApiError> {
+    // The ending or the transition and launch run apart from the caller, so
+    // a caller that goes away part-way cannot leave the run recorded as
+    // running with nothing to run it, or a cancellation half-written.
+    tokio::spawn(resume_detached(state, run))
+        .await
+        .map_err(internal)?
+}
+
+async fn resume_detached(state: AppState, run: WorkflowRunRecord) -> Result<WorkflowRun, ApiError> {
+    if let Some(cancellation) = recorded_cancellation(state.storage.as_ref(), run.id)
+        .await
+        .map_err(internal)?
+    {
+        let expected_state = match run.state.as_str() {
+            "interrupted" => "interrupted",
+            "parked" => "parked",
+            other => {
+                return Err(ApiError::conflict(format!(
+                    "workflow run {} is {other}; not resuming",
+                    run.id
+                )));
+            }
+        };
+        return cancel_without_engine(&state, &run, expected_state, &cancellation, false)
+            .await?
+            .ok_or_else(|| {
+                ApiError::conflict(format!(
+                    "workflow run {} is no longer {expected_state}; not ending it",
+                    run.id
+                ))
+            });
+    }
     let source = match (&run.source, run.script_version_id) {
         (Some(source), _) => source.clone(),
         (None, Some(version_id)) => {

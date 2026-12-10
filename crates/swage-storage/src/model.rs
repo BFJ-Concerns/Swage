@@ -3180,6 +3180,9 @@ pub struct WorkflowRunFinalisation {
     pub journal_last_completion: u64,
     pub budget_intent: NewWorkflowJournalIntent,
     pub budget_reading: serde_json::Value,
+    /// The audit events that say what ended the run: written in the same
+    /// transaction as its state, account and budget reading, or not at all.
+    pub audit_events: Vec<NewAuditEvent>,
 }
 
 pub struct WorkflowCutShortSettlement {
