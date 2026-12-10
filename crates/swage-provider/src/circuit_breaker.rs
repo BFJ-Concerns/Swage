@@ -255,6 +255,10 @@ impl LlmProvider for CircuitBreakerProvider {
         self.inner.model_id()
     }
 
+    fn configured_provider_id(&self) -> Option<&str> {
+        self.inner.configured_provider_id()
+    }
+
     fn provider_request_snapshot(
         &self,
         request: &CompletionRequest,

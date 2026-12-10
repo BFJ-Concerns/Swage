@@ -5851,6 +5851,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "contributed_output": {
+            "description": "Model output escaped this attempt into the turn before it ended.",
+            "type": "boolean"
+          },
           "destination": {
             "anyOf": [
               {
@@ -5888,6 +5892,13 @@
           "provider": {
             "description": "Provider adapter that opened this attempt (for example, `anthropic`).",
             "type": "string"
+          },
+          "provider_id": {
+            "description": "Swage's configured provider ID, when recorded.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "request": {
             "description": "Concrete provider-visible request for this attempt, omitted if secret\nredaction could not be completed when the attempt left."
@@ -6369,6 +6380,13 @@
           "responses": {
             "items": {
               "$ref": "#/components/schemas/ProviderResponseCapture"
+            },
+            "type": "array"
+          },
+          "runtime_serving_models": {
+            "description": "Serving identities reported by a runtime that owns its own calls.",
+            "items": {
+              "$ref": "#/components/schemas/TurnServingModel"
             },
             "type": "array"
           },
@@ -11799,6 +11817,16 @@
               "null"
             ]
           },
+          "serving_models": {
+            "description": "Distinct model and provider pairs that supplied a recorded reply or\npart of one, in order of first contribution. Present in the detail\nresponse for settled turns. An empty list means there is no serving\nevidence in the local record.",
+            "items": {
+              "$ref": "#/components/schemas/TurnServingModel"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "state": {
             "description": "The turn's recorded state; `queued` while the request awaits its\nstart; `discarded` when it was removed before it ran, with\n`failure_message` saying why.",
             "type": "string"
@@ -11812,6 +11840,30 @@
         "required": [
           "turn_id",
           "state"
+        ],
+        "type": "object"
+      },
+      "TurnServingModel": {
+        "description": "A model and provider that contributed to the turn's reply.",
+        "properties": {
+          "model_id": {
+            "type": "string"
+          },
+          "provider": {
+            "description": "The adapter, or the backend name when the runtime reports it.",
+            "type": "string"
+          },
+          "provider_id": {
+            "description": "Swage's configured provider ID, when recorded.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "model_id",
+          "provider"
         ],
         "type": "object"
       },

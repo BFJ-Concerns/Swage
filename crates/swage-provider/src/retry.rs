@@ -179,6 +179,10 @@ impl LlmProvider for RetryProvider {
         self.inner.model_id()
     }
 
+    fn configured_provider_id(&self) -> Option<&str> {
+        self.inner.configured_provider_id()
+    }
+
     fn provider_request_snapshot(
         &self,
         request: &CompletionRequest,
@@ -341,6 +345,8 @@ impl LlmProvider for RetryProvider {
                         .as_str()
                         .unwrap_or("generic")
                         .to_owned(),
+                    provider_id: inner.configured_provider_id().map(str::to_owned),
+                    contributed_output: false,
                     model_id: snapshot["body"]["model"]
                         .as_str()
                         .or(request.model.as_deref())
@@ -411,6 +417,12 @@ impl LlmProvider for RetryProvider {
                             destination,
                         } => {
                             if attempt_record.ended_at_ms.is_none() {
+                                if let Some(model) = request["body"]["model"]
+                                    .as_str()
+                                    .or_else(|| request["model_id"].as_str())
+                                {
+                                    attempt_record.model_id = model.to_owned();
+                                }
                                 attempt_record.request = Some(request);
                                 attempt_record.destination =
                                     destination.or(attempt_record.destination);
@@ -453,6 +465,13 @@ impl LlmProvider for RetryProvider {
                                 }
                             } else if contains_user_visible_content(&chunk) {
                                 output_started = true;
+                                attempt_record.contributed_output = true;
+                                if tx
+                                    .send(StreamChunk::ProviderAttempt(attempt_record.clone()))
+                                    .is_err()
+                                {
+                                    return;
+                                }
                                 if let Some(retry_attempt) = active_retry.take()
                                     && tx
                                         .send(StreamChunk::ProviderRetrySettled {

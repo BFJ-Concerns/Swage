@@ -1809,6 +1809,7 @@ async fn recorded_completion_adapter(
             Arc::clone(storage),
             secret_manager.clone(),
         )
+        .with_provider_id(provider_id)
         .refusing_supplied_reasoning(serving.refused_reasoning),
     )
 }
