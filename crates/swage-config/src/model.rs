@@ -1345,6 +1345,50 @@ pub use swage_protocol::client::settings_section::HierarchyLevel;
 mod tests {
     use super::*;
 
+    /// A listing that names a model's levels under a chat-template field
+    /// with a switch beside them is served on a Responses endpoint as the
+    /// levels and `off` alone: the Responses adapter puts effort only in
+    /// `reasoning.effort`, so the fields are dropped and `off` goes out as
+    /// that field's own `none`.
+    #[test]
+    fn a_listed_effort_field_and_switch_give_way_to_reasoning_effort_on_responses() {
+        use swage_protocol::client::settings::{ParameterPlacement, RequestParameter};
+
+        let levels = swage_core::EffortCapability::Levels {
+            levels: vec![
+                swage_core::Effort::Low,
+                swage_core::Effort::Medium,
+                swage_core::Effort::High,
+            ],
+            can_disable: true,
+        };
+        let field = |key: &str| RequestParameter {
+            key: key.into(),
+            placement: ParameterPlacement::ChatTemplateKwargs,
+        };
+        let model = ModelEndpointConfig {
+            model_id: "open-model".into(),
+            listed: ListedCapabilities {
+                effort: Some(levels.clone()),
+                effort_parameters: Some(EffortParameters {
+                    level: Some(field("reasoning_effort")),
+                    switch: Some(field("enable_thinking")),
+                    off_level: None,
+                }),
+                ..ListedCapabilities::default()
+            },
+            ..ModelEndpointConfig::default()
+        };
+        assert_eq!(model.served_effort(&Protocol::OpenAiResponses), levels);
+        assert_eq!(model.effort_parameters(&Protocol::OpenAiResponses), None);
+        let off = swage_core::resolve_effort(
+            swage_core::Effort::Off,
+            &model.served_effort(&Protocol::OpenAiResponses),
+        );
+        assert_eq!(off.control, swage_core::EffortControl::Disabled);
+        assert!(model.effort_parameters(&Protocol::OpenAi).is_some());
+    }
+
     /// Unset, a model's reasoning is sent back on every request wherever
     /// its protocol's form is known and never through a plugin's adapter; a
     /// setting of its own takes precedence on supported protocols.
