@@ -908,6 +908,18 @@ pub(crate) fn build_sandbox_config(
     if shipped_skills.is_dir() {
         builder = builder.read_only_path(sandbox_path(&shipped_skills));
     }
+    // What stands around provider calls is placed only by the person at the
+    // machine: a grant that reaches the file, the data root's included,
+    // shows it read-only.
+    let placement = swage_config::ProviderCallPlacement::path(&roots.data_root);
+    if placement.is_file()
+        && matches!(
+            authority.resolve(&placement, LocationAccess::Write),
+            LocationDecision::Granted(_)
+        )
+    {
+        builder = builder.read_only_path(sandbox_path(&placement));
+    }
     let mut policy = builder
         .build()
         .map_err(|error| swage_core::SandboxError::SpawnFailed {

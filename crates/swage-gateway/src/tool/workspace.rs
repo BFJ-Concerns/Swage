@@ -962,6 +962,18 @@ fn shipped_skill_read_root(ctx: &dyn ToolContext) -> Option<PathBuf> {
     (resolved == expected && resolved.is_dir()).then_some(resolved)
 }
 
+/// The file that places what stands around provider calls
+/// (`swage_config::ProviderCallPlacement`). No grant opens it to a write,
+/// the data root's included, so a tool can neither place a wrapper nor take
+/// one off.
+fn provider_call_placement_file(ctx: &dyn ToolContext) -> Option<PathBuf> {
+    let gateway = ctx
+        .as_any()
+        .downcast_ref::<crate::tool_executor::GatewayToolContext>()?;
+    let data_root = canonical_existing_root(&gateway.app_state()?.config_root).ok()?;
+    Some(swage_config::ProviderCallPlacement::path(&data_root))
+}
+
 /// Only the artefact subtree confers read authority. A linked output directory
 /// cannot turn a different scratch subtree into an implicit file-tool grant.
 fn tool_output_read_root(ctx: &dyn ToolContext) -> Option<PathBuf> {
@@ -983,6 +995,15 @@ fn require_runtime_read_only(
             name: tool_name.to_owned(),
             message: format!(
                 "Permission denied: shipped skills have read-only access: {}",
+                path.display()
+            ),
+        });
+    }
+    if provider_call_placement_file(ctx).is_some_and(|file| path == file) {
+        return Err(ToolError::ExecutionFailed {
+            name: tool_name.to_owned(),
+            message: format!(
+                "Permission denied: what stands around provider calls is set only by the person at the machine, editing {}",
                 path.display()
             ),
         });

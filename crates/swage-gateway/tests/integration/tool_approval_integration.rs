@@ -2569,3 +2569,80 @@ async fn shipped_guidance_reads_without_approval_and_stays_read_only() {
         sink.close().await.unwrap();
     }
 }
+
+/// What stands around provider calls is placed by the person at the
+/// machine alone: a file tool can neither place a wrapper nor take one off,
+/// even with the data root itself attached read-write.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_placement_around_provider_calls_is_never_written_by_a_file_tool() {
+    let guard = SwageHomeGuard::isolate();
+    let data_root = guard._temp_dir.path().canonicalize().unwrap();
+    let placement = data_root.join("provider-calls.toml");
+    let placed = "[[wrappers]]\nplugin = \"sealed-calls\"\nwrapper = \"sealed\"\nrevision = 1\n";
+    let calls = [
+        (
+            "create",
+            json!({"path": placement, "content": "wrappers = []\n"}),
+        ),
+        (
+            "overwrite",
+            json!({"path": placement, "content": "wrappers = []\n"}),
+        ),
+    ];
+    let responses = calls
+        .iter()
+        .flat_map(|(id, args)| [native_call(id, "file_write", args.clone()), native_done()])
+        .collect();
+    let mut config = ResolvedConfig::default();
+    config.sandbox.enabled = false;
+    config.sandbox.allow_degraded_execution = true;
+    config.runtime.tools.permissions.require_approval.clear();
+    let (router, addr, storage) = start_test_server_with_tools_at(
+        MockProvider::new(responses),
+        config,
+        native_file_tools(),
+        &data_root,
+    )
+    .await;
+    allow_tools_everywhere(&storage, FILE_WRITERS).await;
+    let (_, conversation) = http(&router, "POST", "/api/conversations").await;
+    let id = conversation["id"].as_str().unwrap();
+    attach_native_workspace(&storage, id, &data_root).await;
+    let (mut sink, mut stream) = connect_ws(addr, id).await;
+    for (call_id, _) in calls {
+        if call_id == "overwrite" {
+            std::fs::write(&placement, placed).unwrap();
+        }
+        ws_send(
+            &mut sink,
+            json!({"type": "send_message", "content": call_id}),
+        )
+        .await;
+        let complete = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let event = ws_recv_lenient(&mut stream).await.unwrap();
+                assert_ne!(event["type"], "approval_required", "{event}");
+                if event["type"] == "turn_complete" {
+                    break event;
+                }
+                assert_ne!(event["type"], "error", "{event}");
+            }
+        })
+        .await
+        .expect("the turn completes");
+        let call = native_result(&storage, &complete, call_id).await;
+        let result = call.result.as_deref().unwrap();
+        assert_eq!(call.status.as_deref(), Some("error"), "{result}");
+        assert!(
+            result.contains(
+                "what stands around provider calls is set only by the person at the machine"
+            ),
+            "{result}"
+        );
+        match call_id {
+            "create" => assert!(!placement.exists()),
+            _ => assert_eq!(std::fs::read_to_string(&placement).unwrap(), placed),
+        }
+    }
+    sink.close().await.unwrap();
+}
