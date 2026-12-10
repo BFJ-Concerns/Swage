@@ -1219,10 +1219,20 @@ pub(crate) async fn conversation_completion_provider(
     if config.default_provider_protocol() != swage_config::Protocol::Codex {
         return selected_model_provider(state, config).await;
     }
+    codex_completion_refusal(state, config.default_model_id())
+}
+
+/// What a completion asking for a Codex model is answered by: Codex's
+/// refusal, recorded like any other completion, since no other endpoint may
+/// be sent the request.
+fn codex_completion_refusal(
+    state: &crate::state::AppState,
+    model_id: &str,
+) -> Arc<dyn swage_provider::LlmProvider> {
     Arc::new(crate::completion_record::RecordingProvider::new(
         Arc::new(swage_provider::UnsupportedLlmProvider::for_model(
             CODEX_COMPLETION_UNSUPPORTED_REASON,
-            config.default_model_id(),
+            model_id,
         )),
         Arc::clone(&state.storage),
         state.secret_manager.as_ref().clone(),
@@ -1248,10 +1258,7 @@ pub(crate) async fn catalogue_entry_provider(
             .get(&model.provider_id)
             .is_some_and(|provider| provider.protocol == swage_config::Protocol::Codex)
     {
-        return Arc::new(swage_provider::UnsupportedLlmProvider::for_model(
-            CODEX_COMPLETION_UNSUPPORTED_REASON,
-            &model.model_id,
-        ));
+        return codex_completion_refusal(state, &model.model_id);
     }
     if config.models.default == entry_key {
         return selected_model_provider(state, config).await;
@@ -3195,6 +3202,26 @@ mod tests {
             "{error}"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+        // The refusal is recorded like any other completion.
+        let recorded = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let events = storage.list_audit_events().await.unwrap();
+                if let Some(event) = events
+                    .into_iter()
+                    .find(|event| event.event_kind == "completion")
+                {
+                    break event;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the refused completion is recorded");
+        assert!(
+            recorded.metadata.to_string().contains("gpt"),
+            "{}",
+            recorded.metadata
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
