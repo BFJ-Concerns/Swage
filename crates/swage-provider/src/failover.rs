@@ -1388,6 +1388,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stream_keeps_no_whitespace_from_a_provider_it_fails_over() {
+        let primary = SequencedStreamProvider {
+            name: "p1",
+            call_count: Arc::new(StdMutex::new(0)),
+            attempts: StdMutex::new(vec![vec![
+                StreamChunk::Delta {
+                    content: "\n  ".into(),
+                },
+                StreamChunk::Error {
+                    message: "connection reset".into(),
+                },
+            ]]),
+        };
+        let secondary = SequencedStreamProvider {
+            name: "p2",
+            call_count: Arc::new(StdMutex::new(0)),
+            attempts: StdMutex::new(vec![vec![
+                StreamChunk::Delta {
+                    content: "recovered".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ]]),
+        };
+        let failover =
+            FailoverProvider::with_defaults(vec![Arc::new(primary), Arc::new(secondary)]);
+
+        let chunks: Vec<_> = failover.stream(completion_req()).collect().await;
+
+        let reply: String = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                StreamChunk::Delta { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reply, "recovered");
+    }
+
+    #[tokio::test]
     async fn stream_preserves_provider_anomaly_after_output_without_failover() {
         let primary = SequencedStreamProvider {
             name: "p1",

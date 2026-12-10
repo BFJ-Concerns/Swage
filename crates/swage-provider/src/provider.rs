@@ -73,8 +73,11 @@ pub(crate) fn chain_route_id(slot: usize, inner: &str) -> String {
 /// decision deliberately.
 pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
     match chunk {
-        StreamChunk::Delta { .. }
-        | StreamChunk::Reasoning { .. }
+        // Text with something in it commits the attempt as it arrives. Text
+        // of whitespace alone waits with the attempt: one that fails is tried
+        // again, and its whitespace must not lead the next attempt's reply.
+        StreamChunk::Delta { content } => !content.trim().is_empty(),
+        StreamChunk::Reasoning { .. }
         | StreamChunk::ToolUse { .. }
         | StreamChunk::ProviderRetryStarted { .. }
         | StreamChunk::ProviderRetrySettled { .. }

@@ -1695,6 +1695,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stream_keeps_no_whitespace_from_an_attempt_it_retries() {
+        let call_count = Arc::new(Mutex::new(0));
+        let retry = RetryProvider::new(
+            SequencedStreamProvider {
+                call_count: Arc::clone(&call_count),
+                attempts: Mutex::new(vec![
+                    vec![
+                        StreamChunk::Delta {
+                            content: "\n  ".into(),
+                        },
+                        StreamChunk::Error {
+                            message: "connection reset".into(),
+                        },
+                    ],
+                    vec![
+                        StreamChunk::Delta {
+                            content: "  ".into(),
+                        },
+                        StreamChunk::Delta {
+                            content: "recovered".into(),
+                        },
+                        StreamChunk::Done {
+                            finish_reason: None,
+                        },
+                    ],
+                ]),
+            },
+            zero_backoff(),
+        );
+
+        let chunks: Vec<_> = retry.stream(completion_req()).collect().await;
+
+        assert_eq!(*call_count.lock().unwrap(), 2);
+        let reply: String = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                StreamChunk::Delta { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reply, "  recovered");
+    }
+
+    #[tokio::test]
     async fn stream_returns_error_chunk_after_retries_exhausted() {
         // All attempts fail — after max_retries, an error chunk is emitted.
         let retry = RetryProvider::new(
