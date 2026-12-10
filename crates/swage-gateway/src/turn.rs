@@ -244,36 +244,28 @@ pub(super) async fn process_turn_with_composition_and_focus(
         )
         .await;
     }
-    // A turn that ended on its own handed its session on as it finished;
-    // one that returned early, or was stopped before its agent ran, is
-    // handed on here.
-    let drain = match held {
-        Some(owner) => turn_release::hand_off(state, owner, result.as_ref().err()).await,
-        None => None,
-    };
-    if let Some(permission) = drain {
-        crate::turn_queue::spawn_drain_after(state.clone(), permission);
-    }
-
-    // A turn that returned early tells its `turn_end` hooks here, with the
-    // state it was settled in above: the hooks it resolved, or, where it
-    // ended before resolving them, the hooks resolved for it now. A turn
-    // whose end its pass holds is told by the pass; one refused because
-    // another turn holds the session is that turn's to end.
-    if let Some(turn_id) = prepared_turn_id
-        && !turn_end_held
-        && !matches!(result, Err(GatewayError::TurnInProgress { .. }))
-    {
-        match turn_end_hooks {
-            TurnEnd::Pending(hooks) => {
-                if let Some(final_state) = recorded_ending(state, turn_id).await {
-                    observe_turn_end(&hooks, session_id, turn_id, final_state).await;
-                }
+    // A pass that holds its turn's end tells its own hooks. If another
+    // turn holds the session, that turn remains responsible for its ending.
+    let end = prepared_turn_id
+        .filter(|_| !turn_end_held && !matches!(result, Err(GatewayError::TurnInProgress { .. })))
+        .map(|turn_id| EarlyTurnEnd {
+            turn_id,
+            hooks: turn_end_hooks,
+            workflow_run_id,
+        });
+    // The hand-off owns the hooks if settlement must wait for storage.
+    match held {
+        Some(owner) => {
+            if let Some(permission) =
+                turn_release::hand_off_with_hooks(state, owner, result.as_ref().err(), end).await
+            {
+                crate::turn_queue::spawn_drain_after(state.clone(), permission);
             }
-            TurnEnd::Unresolved => {
-                tell_turn_end(state, session_id, turn_id, None, workflow_run_id).await;
+        }
+        None => {
+            if let Some(end) = end {
+                end.tell(state, session_id, None).await;
             }
-            TurnEnd::Told => {}
         }
     }
     result
@@ -351,6 +343,33 @@ enum TurnEnd {
     Pending(TurnEndHooks),
     /// Told of the turn's end.
     Told,
+}
+
+/// The hooks a turn that returned before its runtime finished still owes.
+struct EarlyTurnEnd {
+    turn_id: Uuid,
+    hooks: TurnEnd,
+    workflow_run_id: Option<Uuid>,
+}
+
+impl EarlyTurnEnd {
+    async fn tell(self, state: &AppState, session_id: Uuid, recorded: Option<TurnState>) {
+        match self.hooks {
+            TurnEnd::Pending(hooks) => {
+                let final_state = match recorded {
+                    Some(ending) => Some(ending),
+                    None => recorded_ending(state, self.turn_id).await,
+                };
+                if let Some(final_state) = final_state {
+                    observe_turn_end(&hooks, session_id, self.turn_id, final_state).await;
+                }
+            }
+            TurnEnd::Unresolved => {
+                tell_turn_end(state, session_id, self.turn_id, None, self.workflow_run_id).await;
+            }
+            TurnEnd::Told => {}
+        }
+    }
 }
 
 /// The terminal state the turn can tell its end hooks.

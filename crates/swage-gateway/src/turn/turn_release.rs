@@ -13,8 +13,8 @@
 
 use super::ownership::{DrainPermission, OwnedTurn};
 use super::{
-    AppState, GatewayError, SandboxGuard, ServerEvent, TurnState, Uuid, WorkflowAttemptResolution,
-    shutdown_sandbox_guard,
+    AppState, EarlyTurnEnd, GatewayError, SandboxGuard, ServerEvent, TurnState, Uuid,
+    WorkflowAttemptResolution, shutdown_sandbox_guard,
 };
 
 /// Hand the session on from the turn `owner` holds. Settle a turn that is
@@ -35,12 +35,21 @@ pub(crate) async fn hand_off(
     owner: OwnedTurn,
     error: Option<&GatewayError>,
 ) -> Option<DrainPermission> {
+    hand_off_with_hooks(state, owner, error, None).await
+}
+
+pub(super) async fn hand_off_with_hooks(
+    state: &AppState,
+    owner: OwnedTurn,
+    error: Option<&GatewayError>,
+    end: Option<EarlyTurnEnd>,
+) -> Option<DrainPermission> {
     let reason = error.map_or_else(|| UNSETTLED_TURN_REASON.to_owned(), ToString::to_string);
     let error = error
         .filter(|error| !matches!(error, GatewayError::TurnInProgress { .. }))
         .map(crate::websocket::classify_gateway_error);
     match settle_handoff(state, &owner, &reason).await {
-        Ok(recorded) => release_recorded(state, owner, recorded, error).await,
+        Ok(recorded) => finish_handoff(state, owner, recorded, error, end).await,
         Err(storage) => {
             tracing::warn!(turn_id = %owner.id(), %storage, "retaining the turn while its ending cannot be recorded");
             let state = state.clone();
@@ -53,7 +62,7 @@ pub(crate) async fn hand_off(
                             publish_recorded_ending(&state, owner.session_id(), owner.id(), true)
                                 .await;
                             if let Some(permission) =
-                                release_recorded(&state, owner, recorded, error).await
+                                finish_handoff(&state, owner, recorded, error, end).await
                             {
                                 crate::turn_queue::spawn_drain_after(state.clone(), permission);
                             }
@@ -71,11 +80,35 @@ pub(crate) async fn hand_off(
     }
 }
 
+async fn finish_handoff(
+    state: &AppState,
+    owner: OwnedTurn,
+    recorded: Option<TurnState>,
+    error: Option<(String, String)>,
+    end: Option<EarlyTurnEnd>,
+) -> Option<DrainPermission> {
+    let session_id = owner.session_id();
+    let ending = match &recorded {
+        Some(ending) => ending.clone(),
+        None => owner.conclude(TurnState::Failed).await,
+    };
+    let permission = release_recorded(state, owner, ending, error).await;
+    if let Some(end) = end {
+        if let Some(permission) = permission {
+            crate::turn_queue::spawn_drain_after(state.clone(), permission);
+        }
+        end.tell(state, session_id, recorded).await;
+        None
+    } else {
+        permission
+    }
+}
+
 async fn settle_handoff(
     state: &AppState,
     owner: &OwnedTurn,
     reason: &str,
-) -> Result<TurnState, swage_core::StorageError> {
+) -> Result<Option<TurnState>, swage_core::StorageError> {
     let turn_id = owner.id();
     let mut recorded = state.storage.get_turn(turn_id).await?;
     if recorded
@@ -87,7 +120,7 @@ async fn settle_handoff(
         recorded = state.storage.get_turn(turn_id).await?;
     }
     let Some(turn) = recorded else {
-        return Ok(owner.conclude(TurnState::Failed).await);
+        return Ok(None);
     };
     if !turn.state.is_terminal() {
         return Err(swage_core::StorageError::QueryFailed(
@@ -109,7 +142,7 @@ async fn settle_handoff(
             .update_state(turn.thread_id, swage_storage::ThreadState::Idle)
             .await?;
     }
-    Ok(turn.state)
+    Ok(Some(turn.state))
 }
 
 async fn release_recorded(
