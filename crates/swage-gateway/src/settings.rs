@@ -434,7 +434,9 @@ fn saved_document(settings: &SettingsResponse) -> SaveSettingsRequest {
 /// provider, which only the owner sets.
 ///
 /// A default the save names is the owner's, and is kept while it is offered
-/// or merely missing from its listing. Swage chooses one instead where the
+/// or merely missing from its listing, and so is the default
+/// `config.toml` names (`file_names_default`), even where it is the one
+/// Swage settled on. Swage chooses one instead where the
 /// save names none, where it switches the default off, or where the default
 /// is one Swage chose earlier (`previous.listings.settled_default`, kept
 /// while the save leaves the default as it was) and nothing offers it any
@@ -452,6 +454,7 @@ fn settle_default_model(
     providers: &HashMap<String, swage_config::ProviderEndpointConfig>,
     listings: &mut swage_config::ModelListings,
     previous: &swage_config::ModelCatalogConfig,
+    file_names_default: bool,
 ) -> (String, String) {
     let mut offered = swage_config::ModelCatalogConfig {
         default: String::new(),
@@ -474,8 +477,9 @@ fn settle_default_model(
         entries: providers.clone(),
     });
     let unchanged = default_model == previous.default;
-    let chosen_by_swage =
-        unchanged && previous.listings.settled_default.as_deref() == Some(default_model.as_str());
+    let chosen_by_swage = unchanged
+        && !file_names_default
+        && previous.listings.settled_default.as_deref() == Some(default_model.as_str());
     let keep = if chosen_by_swage {
         offered.entries.contains_key(&default_model)
     } else {
@@ -552,6 +556,47 @@ fn toml_value(partial: &swage_config::PartialConfig) -> Result<toml::Value, ApiE
 /// `next`, where it names something other than `previous`.
 fn newly_named<'a>(next: Option<&'a String>, previous: Option<&String>) -> Option<&'a String> {
     next.filter(|name| Some(*name) != previous)
+}
+
+/// A diagnosis model this save names anew that the catalogue holds no
+/// model or alias for. Loading the configuration takes such a name as it
+/// stands, since a listing may drop the model with nobody acting and the
+/// hourly read must still be followed; a name written now is refused here.
+fn unresolved_new_diagnosis_models(
+    resolved: &swage_config::ResolvedConfig,
+    previous: &swage_config::ContextConfig,
+    path: &std::path::Path,
+) -> Vec<swage_config::ConfigProblem> {
+    let next = &resolved.runtime.context;
+    [
+        (
+            "diagnosis_reader_model",
+            &next.diagnosis_reader_model,
+            &previous.diagnosis_reader_model,
+        ),
+        (
+            "diagnosis_synthesis_model",
+            &next.diagnosis_synthesis_model,
+            &previous.diagnosis_synthesis_model,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(field, next, previous)| {
+        let name = newly_named(next.as_ref(), previous.as_ref())?;
+        let known = swage_config::validation::model_catalogue_contains(&resolved.models, name)
+            || resolved.models.withheld.contains_key(name);
+        (!known).then(|| swage_config::ConfigProblem {
+            file_path: path.to_path_buf(),
+            field_path: Some(format!("context.{field}")),
+            kind: swage_config::ConfigProblemKind::SemanticError {
+                message: format!(
+                    "context.{field} references '{name}', which is neither a model entry nor \
+                     an alias of one"
+                ),
+            },
+        })
+    })
+    .collect()
 }
 
 /// A default effort this save sets or changes on a model that is served no
@@ -792,6 +837,14 @@ pub(crate) async fn change_catalogue(
     // provider is gone or now reaches another endpoint is read afresh.
     listings.retain_current(&providers);
 
+    let path = global_config_path(&state.config_root);
+    let on_disk = read_partial_config(&path).await?;
+    // A default `config.toml` names is the owner's, whatever Swage chose.
+    let file_names_default = on_disk
+        .models
+        .as_ref()
+        .and_then(|models| models.default.as_deref())
+        .is_some_and(|default| !default.is_empty());
     let (default_model, default_provider) = settle_default_model(
         default_model,
         default_provider,
@@ -799,6 +852,7 @@ pub(crate) async fn change_catalogue(
         &providers,
         &mut listings,
         &previous_config.models,
+        file_names_default,
     );
 
     // A row the listing alone offers, saved as it was served, is the
@@ -868,8 +922,6 @@ pub(crate) async fn change_catalogue(
         })
         .collect();
 
-    let path = global_config_path(&state.config_root);
-    let on_disk = read_partial_config(&path).await?;
     // What `config.toml` held as the running configuration had it, beside
     // what it is to hold: the file is written only where they differ, so an
     // edit that changes nothing of the owner's, such as a listing read,
@@ -882,7 +934,9 @@ pub(crate) async fn change_catalogue(
             OwnerCatalogue {
                 default_provider: &previous_config.providers.default,
                 providers: &previous_config.providers.entries,
-                default_model: if previous_settled == Some(&previous_config.models.default) {
+                default_model: if !file_names_default
+                    && previous_settled == Some(&previous_config.models.default)
+                {
                     ""
                 } else {
                     &previous_config.models.default
@@ -921,6 +975,11 @@ pub(crate) async fn change_catalogue(
     problems.extend(unserved_new_default_efforts(
         &resolved,
         &previous_config.models,
+        &path,
+    ));
+    problems.extend(unresolved_new_diagnosis_models(
+        &resolved,
+        &previous_config.runtime.context,
         &path,
     ));
     if !problems.is_empty() {

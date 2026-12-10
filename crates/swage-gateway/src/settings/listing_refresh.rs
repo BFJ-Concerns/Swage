@@ -1273,6 +1273,110 @@ mod tests {
         }
     }
 
+    /// The gateway as started on `config.toml` and the saved listings in
+    /// `home`.
+    fn started_from_file(home: &SwageHomeGuard) -> AppState {
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        AppState::new_with_config_root(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            storage as Arc<dyn TopicStore>,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::load_resolved_config_from(
+                home.path(),
+                &ScopeLocation::General,
+                "default",
+            )
+            .expect("the gateway starts on the file and the saved listing"),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        )
+    }
+
+    /// A listing that stops offering the model a diagnosis setting names is
+    /// still followed: new models appear, `config.toml` keeps naming what
+    /// the owner wrote, and the gateway starts again on that file.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listing_dropping_the_diagnosis_reader_model_is_still_followed() {
+        listing_dropping_a_diagnosis_model_is_followed("diagnosis_reader_model").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listing_dropping_the_diagnosis_synthesis_model_is_still_followed() {
+        listing_dropping_a_diagnosis_model_is_followed("diagnosis_synthesis_model").await;
+    }
+
+    async fn listing_dropping_a_diagnosis_model_is_followed(field: &str) {
+        let listing = Arc::new(Mutex::new(Some(
+            json!({"data": [{"id": "gamma"}, {"id": "beta"}]}),
+        )));
+        let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+        let home = SwageHomeGuard::new();
+        write_owners_file(&home, &base_url, "");
+        read_listing_again(&started_from_file(&home)).await;
+        let owners = write_owners_file(
+            &home,
+            &base_url,
+            &format!("[context]\n{field} = \"local/gamma\"\n"),
+        );
+        let state = started_from_file(&home);
+
+        *listing.lock().unwrap() = Some(json!({"data": [{"id": "beta"}, {"id": "delta"}]}));
+        read_listing_again(&state).await;
+        let config = state.active_config();
+        assert!(
+            config.models.entries.contains_key("local/delta"),
+            "{field}: the listing was followed"
+        );
+        assert!(
+            !config.models.entries.contains_key("local/gamma"),
+            "{field}: the dropped model left the catalogue"
+        );
+        assert_eq!(read_config_file(&home), owners, "{field}");
+        started_from_file(&home);
+        server.abort();
+    }
+
+    /// A person's save that switches off the model a diagnosis setting names
+    /// is refused, naming the setting.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn switching_off_a_diagnosis_model_is_refused_by_its_setting() {
+        for field in ["diagnosis_reader_model", "diagnosis_synthesis_model"] {
+            let listing = Arc::new(Mutex::new(Some(
+                json!({"data": [{"id": "gamma"}, {"id": "beta"}]}),
+            )));
+            let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+            let home = SwageHomeGuard::new();
+            write_owners_file(&home, &base_url, "");
+            read_listing_again(&started_from_file(&home)).await;
+            let owners = write_owners_file(
+                &home,
+                &base_url,
+                &format!("[context]\n{field} = \"local/gamma\"\n"),
+            );
+            let state = started_from_file(&home);
+
+            let error = save_edit(&state, |document| {
+                let row = document
+                    .models
+                    .values_mut()
+                    .find(|row| row.model_id == "gamma")
+                    .expect("the listed model is on the page");
+                row.offered = false;
+            })
+            .await
+            .expect_err("switching the diagnosis model off is refused");
+            assert!(
+                error.message().contains(&format!("context.{field}"))
+                    && error.message().contains("switched off"),
+                "{field}: {}",
+                error.message()
+            );
+            assert_eq!(read_config_file(&home), owners, "{field}");
+            server.abort();
+        }
+    }
+
     /// A default Swage chose from a listing is chosen again from what the
     /// listing still offers once it drops that model, without writing
     /// `config.toml`; the default the owner chose stays though its listing
@@ -1330,6 +1434,41 @@ mod tests {
         let config = state.active_config();
         assert_eq!(config.models.default, "local/c");
         assert!(config.models.entries["local/c"].missing_from_listing);
+        server.abort();
+    }
+
+    /// A default the owner writes into `config.toml` is theirs even where it
+    /// is the one Swage settled on: a listing that drops its model is
+    /// followed, and the default stays, marked missing from the listing,
+    /// with the file as written.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_default_written_by_hand_stays_the_owners_when_it_matches_swages() {
+        let listing = Arc::new(Mutex::new(Some(
+            json!({"data": [{"id": "a"}, {"id": "b"}]}),
+        )));
+        let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+        let home = SwageHomeGuard::new();
+        write_owners_file(&home, &base_url, "");
+        let state = started_from_file(&home);
+        read_listing_again(&state).await;
+        assert_eq!(state.active_config().models.default, "local/a");
+        let owners = write_owners_file(&home, &base_url, "[models]\ndefault = \"local/a\"\n");
+        let state = started_from_file(&home);
+
+        *listing.lock().unwrap() = Some(json!({"data": [{"id": "b"}, {"id": "c"}]}));
+        read_listing_again(&state).await;
+        let config = state.active_config();
+        assert!(
+            config.models.entries.contains_key("local/c"),
+            "the listing was followed"
+        );
+        assert_eq!(config.models.default, "local/a");
+        assert!(config.models.entries["local/a"].missing_from_listing);
+        assert_eq!(read_config_file(&home), owners);
+        assert_eq!(
+            started_from_file(&home).active_config().models.default,
+            "local/a"
+        );
         server.abort();
     }
 

@@ -281,7 +281,9 @@ impl ModelCatalogConfig {
     /// The owner's rows are every row the catalogue holds, offered or
     /// withheld, except those a listing alone supplied; `serve` may be run
     /// again over its own result. Afterwards `entries` holds what is
-    /// offered and `withheld` the owner's rows switched off.
+    /// offered and `withheld` the owner's rows switched off. A model the
+    /// default names that its listing has dropped is still offered, marked
+    /// missing from the listing.
     pub fn serve(&mut self, providers: &ProviderCatalogConfig) {
         let rows: Vec<(String, ModelEndpointConfig)> = std::mem::take(&mut self.entries)
             .into_iter()
@@ -320,7 +322,9 @@ impl ModelCatalogConfig {
             };
             for (model_id, model) in &listing.models {
                 let key = listing_key(provider_id, model_id);
-                if model.missing
+                // The default stays served once its listing drops it, marked
+                // missing, as an owner's row for it would.
+                if (model.missing && key != self.default)
                     || named.contains(&(provider_id.clone(), model_id.clone()))
                     || entries.contains_key(&key)
                     || withheld.contains_key(&key)
@@ -333,6 +337,7 @@ impl ModelCatalogConfig {
                         provider_id: provider_id.clone(),
                         model_id: model_id.clone(),
                         listed: model.listed.clone(),
+                        missing_from_listing: model.missing,
                         from_listing: true,
                         ..ModelEndpointConfig::default()
                     },
@@ -418,6 +423,28 @@ mod tests {
         assert!(
             !models.entries.contains_key("local/alpha"),
             "a model an owner row names is offered under the owner's key alone"
+        );
+    }
+
+    #[test]
+    fn the_default_stays_offered_marked_missing_once_its_listing_drops_it() {
+        let mut listings = listed(&["alpha", "beta"]);
+        listings.follow(
+            "local",
+            &provider("http://a/v1"),
+            [("beta".to_owned(), named("BETA"))],
+        );
+        let mut models = catalogue(&[], listings);
+        models.default = "local/alpha".into();
+        models.serve(&providers("http://a/v1"));
+
+        let alpha = &models.entries["local/alpha"];
+        assert!(alpha.missing_from_listing && alpha.from_listing);
+        models.default.clear();
+        models.serve(&providers("http://a/v1"));
+        assert!(
+            !models.entries.contains_key("local/alpha"),
+            "a dropped model nothing names is no longer offered"
         );
     }
 
