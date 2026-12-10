@@ -98,7 +98,8 @@ pub trait ReplyReader: Send {
         status: reqwest::StatusCode,
         headers: &HeaderMap,
     ) -> Result<Bytes, CallStopped>;
-    /// The next bytes of the body, cut wherever the network cut them.
+    /// The next bytes of the body with known transport credentials masked.
+    /// Returning these bytes unchanged passes the original bytes through.
     async fn body(&mut self, bytes: Bytes) -> Result<Bytes, CallStopped>;
     /// The body has ended; what the reader still holds goes on from here.
     async fn end(&mut self) -> Result<Bytes, CallStopped>;
@@ -174,8 +175,8 @@ pub async fn send(
         })?),
     };
     let secrets = credential_values(&request);
-    let body = if secrets.is_empty() {
-        body
+    let masked_body = if secrets.is_empty() {
+        body.clone()
     } else {
         redact(&body, &secrets, true).0.into()
     };
@@ -185,18 +186,16 @@ pub async fn send(
             method: request.method().clone(),
             url: endpoint_origin(request.url()),
             headers: visible_headers(request.headers(), &secrets),
-            body,
+            body: masked_body.clone(),
         })
         .await
         .map_err(SendError::Stopped)?;
     for (name, value) in &admitted.headers {
         if protected_header(name)
             || value.is_sensitive()
-            || request
-                .headers()
-                .get_all(name)
-                .iter()
-                .any(HeaderValue::is_sensitive)
+            || request.headers().get_all(name).iter().any(|original| {
+                original.is_sensitive() || contains_credential(original.as_bytes(), &secrets)
+            })
         {
             return Err(stopped(
                 "the wrapper tried to set a protected request header",
@@ -204,8 +203,15 @@ pub async fn send(
         }
     }
     request.headers_mut().extend(admitted.headers);
-    if let Some(body) = admitted.body {
-        *request.body_mut() = Some(body.into());
+    if let Some(replacement) = admitted.body
+        && replacement != masked_body
+    {
+        if masked_body != body {
+            return Err(stopped(
+                "the wrapper tried to rewrite a request body containing masked credentials",
+            ));
+        }
+        *request.body_mut() = Some(replacement.into());
         request.headers_mut().remove(CONTENT_LENGTH);
     }
     let response = client
@@ -213,7 +219,7 @@ pub async fn send(
         .await
         .map_err(|error| SendError::Transport(error.without_url()))?;
     let response = match admitted.reply {
-        Some(reader) => read_ahead(response, reader, secrets)
+        Some(reader) => read_ahead(response, reader, secrets, provider.to_owned())
             .await
             .map_err(SendError::ReplyStopped)?,
         None => response,
@@ -315,6 +321,14 @@ fn credential_values(request: &reqwest::Request) -> Vec<Bytes> {
     secrets
 }
 
+fn contains_credential(bytes: &[u8], secrets: &[Bytes]) -> bool {
+    secrets.iter().any(|secret| {
+        bytes
+            .windows(secret.len())
+            .any(|window| window == secret.as_ref())
+    })
+}
+
 fn visible_headers(headers: &HeaderMap, secrets: &[Bytes]) -> HeaderMap {
     let mut visible = HeaderMap::new();
     for (name, value) in headers {
@@ -332,6 +346,12 @@ fn visible_headers(headers: &HeaderMap, secrets: &[Bytes]) -> HeaderMap {
 /// at the end of a network chunk until the next read.
 fn redact(bytes: &[u8], secrets: &[Bytes], end: bool) -> (Vec<u8>, usize) {
     let mut output = Vec::with_capacity(bytes.len());
+    let marker = b"REDACTED";
+    let marker = if contains_credential(marker, secrets) {
+        &[][..]
+    } else {
+        marker.as_slice()
+    };
     let mut consumed = 0;
     while consumed < bytes.len() {
         let remaining = &bytes[consumed..];
@@ -341,7 +361,7 @@ fn redact(bytes: &[u8], secrets: &[Bytes], end: bool) -> (Vec<u8>, usize) {
         {
             Some(secret) if remaining.len() < secret.len() => break,
             Some(secret) => {
-                output.extend_from_slice(b"REDACTED");
+                output.extend_from_slice(marker);
                 consumed += secret.len();
             }
             None => {
@@ -361,6 +381,7 @@ async fn read_ahead(
     response: reqwest::Response,
     mut reader: Box<dyn ReplyReader>,
     secrets: Vec<Bytes>,
+    provider: String,
 ) -> Result<reqwest::Response, CallStopped> {
     let status = response.status();
     let mut headers = response.headers().clone();
@@ -383,8 +404,9 @@ async fn read_ahead(
             reader,
             secrets,
             bytes::BytesMut::new(),
+            provider,
         ),
-        |(reading, mut upstream, mut reader, secrets, mut pending)| async move {
+        |(reading, mut upstream, mut reader, secrets, mut pending, provider)| async move {
             type Failure = Box<dyn std::error::Error + Send + Sync>;
             let (bytes, next) = match reading {
                 Reading::Head(first) => (first, Reading::Body),
@@ -394,29 +416,39 @@ async fn read_ahead(
                     }
                     Some(Ok(bytes)) => {
                         pending.extend_from_slice(&bytes);
-                        let (visible, consumed) = redact(&pending, &secrets, false);
-                        let _ = pending.split_to(consumed);
-                        let output = if visible.is_empty() {
-                            Bytes::new()
-                        } else {
-                            reader.body(visible.into()).await?
-                        };
+                        let output = read_body_part(
+                            reader.as_mut(),
+                            &mut pending,
+                            &secrets,
+                            false,
+                            &provider,
+                        )
+                        .await?;
                         (output, Reading::Body)
                     }
                     Some(Err(error)) => return Err(Failure::from(error)),
                     None => {
-                        let (visible, _) = redact(&pending, &secrets, true);
                         let mut tail = bytes::BytesMut::new();
-                        if !visible.is_empty() {
-                            tail.extend_from_slice(&reader.body(visible.into()).await?);
-                        }
+                        tail.extend_from_slice(
+                            &read_body_part(
+                                reader.as_mut(),
+                                &mut pending,
+                                &secrets,
+                                true,
+                                &provider,
+                            )
+                            .await?,
+                        );
                         tail.extend_from_slice(&reader.end().await?);
                         (tail.freeze(), Reading::Ended)
                     }
                 },
                 Reading::Ended => return Ok(None),
             };
-            Ok::<_, Failure>(Some((bytes, (next, upstream, reader, secrets, pending))))
+            Ok::<_, Failure>(Some((
+                bytes,
+                (next, upstream, reader, secrets, pending, provider),
+            )))
         },
     );
     let mut wrapped = http::Response::new(reqwest::Body::wrap_stream(body));
@@ -424,6 +456,34 @@ async fn read_ahead(
     *wrapped.status_mut() = status;
     *wrapped.headers_mut() = headers;
     Ok(reqwest::Response::from(wrapped))
+}
+
+/// Return the original bytes when the reader accepts its masked view.
+async fn read_body_part(
+    reader: &mut dyn ReplyReader,
+    pending: &mut bytes::BytesMut,
+    secrets: &[Bytes],
+    end: bool,
+    provider: &str,
+) -> Result<Bytes, CallStopped> {
+    let (visible, consumed) = redact(pending, secrets, end);
+    if consumed == 0 {
+        return Ok(Bytes::new());
+    }
+    let original = pending.split_to(consumed).freeze();
+    let visible = Bytes::from(visible);
+    let replacement = reader.body(visible.clone()).await?;
+    if replacement == visible {
+        return Ok(original);
+    }
+    if original != visible {
+        return Err(CallStopped {
+            provider: provider.to_owned(),
+            reason: "the wrapper tried to rewrite a reply part containing masked credentials"
+                .into(),
+        });
+    }
+    Ok(replacement)
 }
 
 #[cfg(test)]
@@ -668,19 +728,146 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_echoed_key_is_hidden_before_the_reply_reader_sees_it() {
+    async fn rewriting_a_header_with_a_masked_value_stops_before_send() {
+        let wrapper: Arc<dyn CallWrapper> = Arc::new(SetHeader("x-note"));
+        let error = send(
+            Some(&wrapper),
+            "hosted",
+            reqwest::Client::new()
+                .post("http://127.0.0.1:9")
+                .header("x-goog-api-key", "EMPTY")
+                .header("x-note", "say EMPTY"),
+        )
+        .await
+        .expect_err("stopped before transport");
+        assert!(
+            matches!(ProviderError::from(error), ProviderError::CallStopped {
+            sent: false, reason, ..
+        } if reason.contains("protected request header"))
+        );
+    }
+
+    #[derive(Debug)]
+    struct InspectMasked {
+        rewrite: bool,
+    }
+
+    #[async_trait]
+    impl CallWrapper for InspectMasked {
+        async fn before_send(&self, call: OutgoingCall) -> Result<Admitted, CallStopped> {
+            assert_eq!(call.body, "say REDACTED");
+            assert_eq!(call.headers["x-test"], "say REDACTED");
+            let body = if self.rewrite {
+                Bytes::from_static(b"please say REDACTED")
+            } else {
+                call.body
+            };
+            Ok(Admitted {
+                body: Some(body),
+                reply: Some(Box::new(EchoMasked)),
+                ..Admitted::default()
+            })
+        }
+    }
+
+    struct EchoMasked;
+
+    #[async_trait]
+    impl ReplyReader for EchoMasked {
+        async fn head(
+            &mut self,
+            _: reqwest::StatusCode,
+            _: &HeaderMap,
+        ) -> Result<Bytes, CallStopped> {
+            Ok(Bytes::new())
+        }
+        async fn body(&mut self, bytes: Bytes) -> Result<Bytes, CallStopped> {
+            assert!(!bytes.windows(b"ollama".len()).any(|part| part == b"ollama"));
+            Ok(bytes)
+        }
+        async fn end(&mut self) -> Result<Bytes, CallStopped> {
+            Ok(Bytes::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn accepting_the_masked_request_and_reply_preserves_the_original_bytes() {
+        let (base_url, received) = serve_once("echoed ollama");
+        let wrapper: Arc<dyn CallWrapper> = Arc::new(InspectMasked { rewrite: false });
+        let response = send(
+            Some(&wrapper),
+            "hosted",
+            reqwest::Client::new()
+                .post(base_url)
+                .bearer_auth("ollama")
+                .header("x-test", "say ollama")
+                .body("say ollama"),
+        )
+        .await
+        .expect("sent");
+        assert_eq!(response.text().await.expect("reply"), "echoed ollama");
+        let received = received.recv().expect("request");
+        assert!(received.contains("x-test: say ollama\r\n"));
+        assert!(received.ends_with("say ollama"));
+    }
+
+    #[tokio::test]
+    async fn a_changed_request_body_cannot_send_its_masked_view() {
+        let wrapper: Arc<dyn CallWrapper> = Arc::new(InspectMasked { rewrite: true });
+        let error = send(
+            Some(&wrapper),
+            "hosted",
+            reqwest::Client::new()
+                .post("http://127.0.0.1:9")
+                .header("x-api-key", "ollama")
+                .header("x-test", "say ollama")
+                .body("say ollama"),
+        )
+        .await
+        .expect_err("stopped before transport");
+        assert!(
+            matches!(ProviderError::from(error), ProviderError::CallStopped { sent: false, reason, .. }
+            if reason.contains("request body containing masked credentials"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_masked_reply_preserves_a_credential_split_across_reads() {
+        let secrets = [Bytes::from_static(b"ollama")];
+        let mut pending = bytes::BytesMut::from(&b"echoed olla"[..]);
+        let mut reader = EchoMasked;
+        assert_eq!(
+            read_body_part(&mut reader, &mut pending, &secrets, false, "test")
+                .await
+                .unwrap(),
+            "echoed "
+        );
+        assert_eq!(&pending[..], b"olla");
+        pending.extend_from_slice(b"ma");
+        assert_eq!(
+            read_body_part(&mut reader, &mut pending, &secrets, false, "test")
+                .await
+                .unwrap(),
+            "ollama"
+        );
+        assert!(pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_changed_reply_part_cannot_pass_on_its_masked_view() {
         let (base_url, _received) = serve_once("echoed key");
         let wrapper: Arc<dyn CallWrapper> = Arc::new(Sealing);
         let response = send(Some(&wrapper), "hosted", request(&base_url, "/"))
             .await
             .expect("sent");
-        assert_eq!(response.text().await.expect("reply"), "ECHOED REDACTED!");
-        let secrets = vec![Bytes::from_static(b"key")];
-        assert_eq!(
-            redact(b"echoed k", &secrets, false),
-            (b"echoed ".to_vec(), 7)
-        );
-        assert_eq!(redact(b"key", &secrets, false), (b"REDACTED".to_vec(), 3));
+        let error = response
+            .text()
+            .await
+            .expect_err("a masked part cannot be rewritten");
+        assert!(stopped_in(&error).is_some_and(|stop| {
+            stop.reason
+                .contains("reply part containing masked credentials")
+        }));
     }
 
     #[tokio::test]

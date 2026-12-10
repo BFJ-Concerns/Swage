@@ -50,7 +50,8 @@
       "description": "A request the gateway is about to send to a provider's endpoint: what\nthe wrapper's `request` handler receives.",
       "properties": {
         "body": {
-          "$ref": "#/$defs/CallBytes"
+          "$ref": "#/$defs/CallBytes",
+          "description": "The request body with known transport credential values masked."
         },
         "call_id": {
           "description": "Names this call. Every part of the call's reply carries the same\nvalue, so a wrapper that keeps something between the request and its\nreply keeps it under this.",
@@ -89,7 +90,7 @@
           ]
         },
         "url": {
-          "description": "Where the request is about to go: the whole URL, its query included,\nwithout a user name or password and without a fragment.",
+          "description": "The endpoint origin, consisting of the scheme, host and port.\nThe path, query, user information and fragment are withheld.",
           "type": "string"
         }
       },
@@ -108,7 +109,7 @@
       "oneOf": [
         {
           "additionalProperties": false,
-          "description": "The gateway reads the part as it arrived.",
+          "description": "The gateway reads the original part, including any masked bytes.",
           "properties": {
             "action": {
               "const": "continue",
@@ -122,7 +123,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "The gateway reads `bytes` in place of the part's own, at this point\nin the body. A wrapper that needs more of the reply before it can\nhand any on answers with empty bytes and hands on what it held when\na later part, or the end, arrives. Answered to the head, the bytes\ncome before the body's first.",
+          "description": "The gateway reads `bytes` in place of the part's own, at this point\nin the body. A wrapper that needs more of the reply before it can\nhand any on answers with empty bytes and hands on what it held when\na later part, or the end, arrives. Answered to the head, the bytes\ncome before the body's first. A change to a masked body part stops\nthe call. Returning its visible bytes unchanged passes the original.",
           "properties": {
             "action": {
               "const": "rewrite",
@@ -189,7 +190,7 @@
           "type": "object"
         },
         {
-          "description": "The next bytes of the body. A reply that streams arrives as many of\nthese, cut wherever the network cut them.",
+          "description": "The next bytes of the body. A reply that streams arrives as many of\nthese. Known transport credential values are masked, including\nacross network chunks.",
           "properties": {
             "bytes": {
               "$ref": "#/$defs/CallBytes"
@@ -254,13 +255,13 @@
                   "type": "null"
                 }
               ],
-              "description": "The bytes to send as the body; omitted, the body goes as built."
+              "description": "The bytes to send as the body. Omitting the body or returning its\nvisible bytes unchanged sends the original. A change to a masked\nbody stops the call before sending."
             },
             "headers": {
               "additionalProperties": {
                 "type": "string"
               },
-              "description": "Headers to set on the request, each replacing any the request\nalready has under that name.",
+              "description": "Headers to set on the request, each replacing any the request\nalready has under that name. Setting a credential, routing,\nconnection, framing or masked header stops the call before sending.",
               "type": "object"
             }
           },
