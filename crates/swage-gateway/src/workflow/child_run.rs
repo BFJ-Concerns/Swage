@@ -46,6 +46,26 @@ pub(super) async fn complete_workflow_call_entry(
     let child = match existing_child {
         Some(child) => match child.state.as_str() {
             "completed" => child,
+            // A child a Stop was accepted for is ended as cancelled, never
+            // replayed; the wait below then reads its ending.
+            "interrupted" | "parked"
+                if let Some((cancellation, record_request)) =
+                    super::resumption::owed_cancellation(state, &child)
+                        .await
+                        .map_err(|error| error.message().to_owned())? =>
+            {
+                if let Err(error) = super::resumption::end_owed_cancellation(
+                    state,
+                    &child,
+                    &cancellation,
+                    record_request,
+                )
+                .await
+                {
+                    tracing::warn!(child_run_id = %child.id, error = error.message(), "could not end a stopped child run");
+                }
+                child
+            }
             "interrupted" => {
                 // Resume with the child's own recorded version, not the
                 // script's current head: the record's script_version_id and
@@ -213,7 +233,10 @@ pub(super) async fn complete_workflow_call_entry(
                 }
                 // Stopped as a person's Stop would stop it, so a parked or
                 // interrupted child is ended in its record and never wakes
-                // after its parent has stopped.
+                // after its parent has stopped. Where that cannot be written,
+                // a running child's engine is still halted here, and a
+                // parked or interrupted one is ended by the wake pass, which
+                // never resumes a child whose parent has ended.
                 let request = swage_protocol::client::workflow::WorkflowRunCancellation {
                     source: PARENT_CANCELLATION_SOURCE.into(),
                     session_id: None,
@@ -223,7 +246,10 @@ pub(super) async fn complete_workflow_call_entry(
                 if let Err(error) =
                     super::cancellation::cancel_workflow_run(state, child.id, request).await
                 {
-                    tracing::warn!(child_run_id = %child.id, error = error.message(), "could not stop a cancelled parent's child run");
+                    tracing::warn!(child_run_id = %child.id, error = error.message(), "could not record the stop of a cancelled parent's child run");
+                    if let Some(generation) = state.active_workflow_runs.lock().await.get(&child.id) {
+                        generation.request_stop();
+                    }
                 }
                 return Err("WorkflowCancelledError: parent run cancelled".into());
             }

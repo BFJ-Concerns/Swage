@@ -736,6 +736,24 @@ async fn a_stopped_run_whose_ending_fails_to_write_is_ended_and_not_replayed() {
     .await;
     assert!(told.is_ok(), "open views are told the run changed");
 
+    // A wake pass that still cannot write the ending leaves the run as it
+    // was, with no account written apart from its ending.
+    resume_owed_workflow_runs(&state).await;
+    let still = storage.get_workflow_run(run.id).await.unwrap().unwrap();
+    assert_eq!(still.state, "interrupted");
+    assert!(
+        still.terminal_account.is_none(),
+        "no account without its ending"
+    );
+    assert!(
+        !storage
+            .list_workflow_journal(run.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.kind == "terminal_budget" && entry.status == "completed")
+    );
+
     storage
         .with_conn(|connection| {
             connection.execute_batch("DROP TRIGGER reject_terminal_budget_completion")
@@ -767,5 +785,87 @@ async fn a_stopped_run_whose_ending_fails_to_write_is_ended_and_not_replayed() {
             .count(),
         1,
         "the stopped run's script never ran again"
+    );
+}
+
+/// A Stop that reaches a run after its script returned, while its work
+/// drains, keeps the returned result even where the ending's write fails:
+/// the next pass replays the run to the same result rather than ending it
+/// as cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_after_return_keeps_the_result_through_a_failed_ending_write() {
+    use crate::workflow::staged_pauses::{PAUSE_BEFORE_HOST_DRAIN, workflow_pause_test_hook};
+
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.expect("topic");
+    let _skill_root = crate::skill::TestSkillRootGuard::empty(topic.id);
+    storage
+        .create_workflow_script(swage_storage::NewWorkflowScript {
+            topic_id: topic.id,
+            name: "child".into(),
+            description: String::new(),
+            source: "await wait({ timerMs: 30_000 }); return 'child';".into(),
+            delivery_grant: None,
+            captured_sources_grant: Default::default(),
+            authoring_session_id: None,
+        })
+        .await
+        .expect("child script");
+    let source = "workflow('child', {}); return 'settled output';";
+    let run = storage
+        .create_workflow_run(swage_storage::NewWorkflowRun {
+            source: Some(source.into()),
+            source_hash: crate::workflow::start::source_hash(source),
+            ..swage_storage::fixtures::new_workflow_run(topic.id)
+        })
+        .await
+        .expect("run");
+    let pause = workflow_pause_test_hook::install(PAUSE_BEFORE_HOST_DRAIN, run.id);
+    launch_existing_run(state.clone(), run.clone(), source.into(), None)
+        .await
+        .expect("launch");
+    tokio::time::timeout(std::time::Duration::from_secs(10), pause.entered.acquire())
+        .await
+        .expect("the script returned")
+        .unwrap()
+        .forget();
+    crate::workflow::cancellation::cancel_run(State(state.clone()), Path(run.id))
+        .await
+        .expect("a Stop while work drains is accepted");
+    let kinds = audit_event_kinds(&storage, run.id).await;
+    assert!(kinds.contains(&"drain_stop_requested".to_string()));
+    assert!(!kinds.contains(&"cancellation_requested".to_string()));
+    let run_id = run.id.to_string();
+    storage
+        .with_conn(move |connection| {
+            connection.execute_batch(&format!(
+                "CREATE TEMP TRIGGER reject_parent_ending
+                 BEFORE UPDATE OF status ON workflow_journal
+                 WHEN OLD.kind = 'terminal_budget' AND NEW.status = 'completed'
+                     AND OLD.run_id = '{run_id}'
+                 BEGIN SELECT RAISE(FAIL, 'injected ending write failure'); END;"
+            ))
+        })
+        .await
+        .expect("make the parent's ending write fail");
+    pause.release.add_permits(1);
+    wait_for_run_state(&storage, run.id, "interrupted").await;
+    wait_for_active_workflow_run_release(&state, run.id).await;
+
+    storage
+        .with_conn(|connection| connection.execute_batch("DROP TRIGGER reject_parent_ending"))
+        .await
+        .expect("restore durable writes");
+    resume_owed_workflow_runs(&state).await;
+    let ended = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        wait_for_run_state_in(&storage, run.id, &["completed", "cancelled", "failed"]),
+    )
+    .await
+    .expect("the run ends");
+    assert_eq!(ended.state, "completed", "{:?}", ended.error_message);
+    assert_eq!(
+        ended.final_output,
+        Some(serde_json::json!("settled output"))
     );
 }

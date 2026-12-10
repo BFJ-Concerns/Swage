@@ -6,12 +6,13 @@
 
 use axum::extract::State;
 use swage_protocol::client::error::ErrorCode;
-use swage_protocol::client::workflow::WorkflowRun;
+use swage_protocol::client::workflow::{WorkflowRun, WorkflowRunCancellation};
 use swage_storage::WorkflowRunRecord;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::cancellation::{cancel_without_engine, recorded_cancellation};
+use super::child_run::PARENT_CANCELLATION_SOURCE;
 use super::ending::{account_for_interrupted_run, record_terminal_account};
 use super::engine_supervision::launch_existing_run;
 use super::internal;
@@ -40,9 +41,8 @@ pub async fn resume_run(
 /// Relaunch an interrupted or due-parked run by journal replay: resolve its
 /// recorded source and grant, transition it to running, and launch.
 ///
-/// A run a Stop was accepted for is never replayed: its ending was not
-/// written, a failed write or a stopping gateway having cut it off, and it
-/// is ended here as cancelled, as it was ending.
+/// A run owed a cancellation (see [`owed_cancellation`]) is never replayed:
+/// it is ended here as cancelled, as it was ending.
 pub(super) async fn resume_workflow_run_record(
     state: AppState,
     run: WorkflowRunRecord,
@@ -55,29 +55,75 @@ pub(super) async fn resume_workflow_run_record(
         .map_err(internal)?
 }
 
-async fn resume_detached(state: AppState, run: WorkflowRunRecord) -> Result<WorkflowRun, ApiError> {
+/// The cancellation a run is owed in place of a resume, with whether its
+/// request still has to be recorded. A run a Stop was accepted for carries
+/// its request already: its ending was not written, a failed write or a
+/// stopping gateway having cut it off. A composed child whose parent has
+/// ended is owed one in its parent's name, so it never wakes or resumes
+/// after its parent has stopped, even where stopping it failed to write.
+pub(super) async fn owed_cancellation(
+    state: &AppState,
+    run: &WorkflowRunRecord,
+) -> Result<Option<(WorkflowRunCancellation, bool)>, ApiError> {
     if let Some(cancellation) = recorded_cancellation(state.storage.as_ref(), run.id)
         .await
         .map_err(internal)?
     {
-        let expected_state = match run.state.as_str() {
-            "interrupted" => "interrupted",
-            "parked" => "parked",
-            other => {
-                return Err(ApiError::conflict(format!(
-                    "workflow run {} is {other}; not resuming",
-                    run.id
-                )));
-            }
-        };
-        return cancel_without_engine(&state, &run, expected_state, &cancellation, false)
-            .await?
-            .ok_or_else(|| {
-                ApiError::conflict(format!(
-                    "workflow run {} is no longer {expected_state}; not ending it",
-                    run.id
-                ))
-            });
+        return Ok(Some((cancellation, false)));
+    }
+    let Some(parent_id) = run.parent_run_id else {
+        return Ok(None);
+    };
+    let parent = state
+        .storage
+        .get_workflow_run(parent_id)
+        .await
+        .map_err(internal)?;
+    Ok(parent
+        .filter(|parent| crate::tool::workflow_run_status::is_terminal_run_state(&parent.state))
+        .map(|parent| {
+            (
+                WorkflowRunCancellation {
+                    source: PARENT_CANCELLATION_SOURCE.into(),
+                    session_id: None,
+                    actor: None,
+                    requested_at: parent.completed_at.unwrap_or_else(chrono::Utc::now),
+                },
+                true,
+            )
+        }))
+}
+
+/// End a parked or interrupted run that is owed a cancellation.
+pub(super) async fn end_owed_cancellation(
+    state: &AppState,
+    run: &WorkflowRunRecord,
+    cancellation: &WorkflowRunCancellation,
+    record_request: bool,
+) -> Result<WorkflowRun, ApiError> {
+    let expected_state = match run.state.as_str() {
+        "interrupted" => "interrupted",
+        "parked" => "parked",
+        other => {
+            return Err(ApiError::conflict(format!(
+                "workflow run {} is {other}; not resuming",
+                run.id
+            )));
+        }
+    };
+    cancel_without_engine(state, run, expected_state, cancellation, record_request)
+        .await?
+        .ok_or_else(|| {
+            ApiError::conflict(format!(
+                "workflow run {} is no longer {expected_state}; not ending it",
+                run.id
+            ))
+        })
+}
+
+async fn resume_detached(state: AppState, run: WorkflowRunRecord) -> Result<WorkflowRun, ApiError> {
+    if let Some((cancellation, record_request)) = owed_cancellation(&state, &run).await? {
+        return end_owed_cancellation(&state, &run, &cancellation, record_request).await;
     }
     let source = match (&run.source, run.script_version_id) {
         (Some(source), _) => source.clone(),
@@ -160,6 +206,38 @@ pub(super) async fn resume_owed_workflow_runs(state: &AppState) -> usize {
     for run in resumable_workflow_runs(state).await {
         let run_id = run.id;
         let was = run.state.clone();
+        // A run owed a cancellation is ended, not resumed. Where its ending
+        // cannot be written yet, the run stays as it is for the next pass:
+        // it has not ended by gateway death, and no account is written
+        // apart from its ending.
+        match owed_cancellation(state, &run).await {
+            Ok(Some((cancellation, record_request))) => {
+                let ended = tokio::spawn({
+                    let state = state.clone();
+                    async move {
+                        end_owed_cancellation(&state, &run, &cancellation, record_request).await
+                    }
+                })
+                .await;
+                match ended {
+                    Ok(Ok(_)) => {
+                        tracing::info!(%run_id, from_state = %was, "ended a stopped workflow run")
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(%run_id, error = %error, "could not end a stopped workflow run; trying again next pass")
+                    }
+                    Err(error) => {
+                        tracing::warn!(%run_id, %error, "could not end a stopped workflow run; trying again next pass")
+                    }
+                }
+                continue;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%run_id, error = %error, "could not read whether a workflow run was stopped; trying again next pass");
+                continue;
+            }
+        }
         match resume_workflow_run_record(state.clone(), run).await {
             Ok(_) => {
                 resumed += 1;

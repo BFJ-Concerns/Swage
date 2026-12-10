@@ -825,3 +825,125 @@ async fn a_child_left_running_by_a_returned_parent_finishes_before_the_parent_en
     assert_eq!(call.status, "completed", "{:?}", call.error_message);
     assert_eq!(call.result, Some(serde_json::json!("child")));
 }
+
+/// A parent's Stop whose write to its parked child fails still never lets
+/// the child wake: the wake pass ends a child whose parent has ended, in
+/// the parent's name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_whose_stop_fails_to_write_is_ended_by_the_wake_pass() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let _skill_root = crate::skill::TestSkillRootGuard::empty(topic.id);
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    storage
+        .create_workflow_script(NewWorkflowScript {
+            topic_id: topic.id,
+            name: "child".into(),
+            description: String::new(),
+            source: "await wait({ timerMs: 120_000 }); log('child woke'); return 'child woke';"
+                .into(),
+            delivery_grant: None,
+            captured_sources_grant: Default::default(),
+            authoring_session_id: None,
+        })
+        .await
+        .expect("child script");
+    let (parent, _) = storage
+        .create_workflow_script(NewWorkflowScript {
+            topic_id: topic.id,
+            name: "parent".into(),
+            description: String::new(),
+            source: "return await workflow(\"child\", {});".into(),
+            delivery_grant: None,
+            captured_sources_grant: Default::default(),
+            authoring_session_id: None,
+        })
+        .await
+        .expect("parent script");
+    let Json(started) = start_saved_run(
+        State(state.clone()),
+        Path(parent.id),
+        Json(StartWorkflowRunRequest {
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("start");
+    let child = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let journal = storage.list_workflow_journal(started.id).await.unwrap();
+            if let Some(call) = journal.iter().find(|entry| entry.kind == "workflow_call")
+                && let Some(child) = storage
+                    .find_child_workflow_run(started.id, call.seq)
+                    .await
+                    .unwrap()
+                && child.state == "parked"
+            {
+                return child;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the child parks");
+    let child_id = child.id.to_string();
+    storage
+        .with_conn(move |connection| {
+            connection.execute_batch(&format!(
+                "CREATE TEMP TRIGGER reject_child_ending
+                 BEFORE UPDATE OF status ON workflow_journal
+                 WHEN OLD.kind = 'terminal_budget' AND NEW.status = 'completed'
+                     AND OLD.run_id = '{child_id}'
+                 BEGIN SELECT RAISE(FAIL, 'injected child ending failure'); END;"
+            ))
+        })
+        .await
+        .expect("make the child's ending write fail");
+
+    crate::workflow::cancellation::cancel_run(State(state.clone()), Path(started.id))
+        .await
+        .expect("stop the parent");
+    wait_for_terminal(&state, started.id).await;
+    let parked = storage.get_workflow_run(child.id).await.unwrap().unwrap();
+    assert_eq!(
+        parked.state, "parked",
+        "the child's ending could not be written"
+    );
+
+    storage
+        .with_conn(|connection| connection.execute_batch("DROP TRIGGER reject_child_ending"))
+        .await
+        .expect("restore durable writes");
+    storage
+        .set_workflow_run_parked(child.id, chrono::Utc::now() - chrono::Duration::seconds(1))
+        .await
+        .expect("make the child's wake due");
+    resume_owed_workflow_runs(&state).await;
+
+    let ended = storage.get_workflow_run(child.id).await.unwrap().unwrap();
+    assert_eq!(ended.state, "cancelled");
+    assert_eq!(ended.final_output, None);
+    let account: swage_protocol::client::workflow::WorkflowRunTerminalAccount =
+        serde_json::from_value(ended.terminal_account.expect("child account")).unwrap();
+    assert_eq!(
+        account.cancellation.map(|cancellation| cancellation.source),
+        Some(crate::workflow::child_run::PARENT_CANCELLATION_SOURCE.into())
+    );
+    assert!(
+        !storage
+            .list_workflow_journal(child.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.kind == "log"),
+        "the child never woke"
+    );
+}

@@ -66,6 +66,24 @@ fn cancellation_request_event(
     }
 }
 
+/// A Stop that reached a run after its script had returned or thrown: it
+/// halts the work still draining and leaves the ending the script's own, so
+/// it is recorded apart from a cancellation request and never makes a run
+/// whose ending was not written end as cancelled.
+fn drain_stop_event(
+    id: Uuid,
+    cancellation: &swage_protocol::client::workflow::WorkflowRunCancellation,
+) -> NewAuditEvent {
+    NewAuditEvent {
+        event_kind: "drain_stop_requested".into(),
+        summary: format!(
+            "Workflow Stop requested while its work drained ({})",
+            cancellation.source
+        ),
+        ..cancellation_request_event(id, cancellation)
+    }
+}
+
 pub(super) async fn record_cancellation_request(
     storage: &dyn Storage,
     id: Uuid,
@@ -166,8 +184,16 @@ async fn cancel_detached(
                 if let Some(generation) = active.get(&id) {
                     // A generation already stopping takes no second request.
                     if !generation.is_stopped() {
-                        record_cancellation_request(state.storage.as_ref(), id, &cancellation)
-                            .await?;
+                        let event = if generation.result_taken() {
+                            drain_stop_event(id, &cancellation)
+                        } else {
+                            cancellation_request_event(id, &cancellation)
+                        };
+                        state
+                            .storage
+                            .create_audit_event(event)
+                            .await
+                            .map_err(internal)?;
                         generation.request_stop();
                     }
                     drop(active);

@@ -6,7 +6,7 @@
 //! generation up and a resumed one starts another, so a generation removes
 //! only its own entry from the active runs.
 
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use serde_json::Value;
@@ -41,13 +41,31 @@ use super::staged_pauses::workflow_cleanup_test_hook;
 /// a child of the gateway's shutdown. A Stop cancels both together, under the
 /// active-run lock, so from the moment it is accepted the engine is halted,
 /// and a generation whose engine has not started yet never starts it.
-#[derive(Clone, Debug, PartialEq)]
+/// `result_taken` is set, under the same lock, once the supervisor has taken
+/// the engine's result: a Stop after it halts the work still draining and
+/// leaves the run's ending the engine's own.
+#[derive(Clone, Debug)]
 pub(crate) struct ActiveWorkflowRun {
     stop: CancellationToken,
     halt: CancellationToken,
+    result_taken: Arc<AtomicBool>,
+}
+
+impl PartialEq for ActiveWorkflowRun {
+    fn eq(&self, other: &Self) -> bool {
+        self.stop == other.stop
+    }
 }
 
 impl ActiveWorkflowRun {
+    fn new(halt: CancellationToken) -> Self {
+        Self {
+            stop: CancellationToken::new(),
+            halt,
+            result_taken: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     /// Stop the run: mark the Stop and halt its engine and in-flight work.
     pub(crate) fn request_stop(&self) {
         self.stop.cancel();
@@ -59,12 +77,15 @@ impl ActiveWorkflowRun {
         self.stop.is_cancelled()
     }
 
+    /// Whether the engine's result was taken before a Stop could end the run
+    /// as cancelled. Read and set under the active-run lock.
+    pub(crate) fn result_taken(&self) -> bool {
+        self.result_taken.load(Ordering::SeqCst)
+    }
+
     #[cfg(test)]
     pub(super) fn new_for_test() -> Self {
-        Self {
-            stop: CancellationToken::new(),
-            halt: CancellationToken::new(),
-        }
+        Self::new(CancellationToken::new())
     }
 }
 
@@ -251,10 +272,7 @@ async fn start_generation(
     // without marking a Stop: the park guard admits no in-flight work or
     // armed timers, so a park halts nothing else alive.
     let halt = state.workflow_shutdown.child_token();
-    let generation = ActiveWorkflowRun {
-        stop: CancellationToken::new(),
-        halt: halt.clone(),
-    };
+    let generation = ActiveWorkflowRun::new(halt.clone());
     state
         .active_workflow_runs
         .lock()
@@ -454,6 +472,7 @@ async fn supervise_generation(
     // reading it under the same lock sees a Stop whole or not at all.
     let mut stopped = {
         let _active = active.lock().await;
+        generation.result_taken.store(true, Ordering::SeqCst);
         generation.is_stopped()
     };
     // The engine drops its host sender before producing the result. Drain the

@@ -375,12 +375,16 @@ All notable changes to Swage are documented in this file.
   that arrives after the script returned, while its workers finish, is
   accepted and halts them; and an interrupted run can be stopped before it
   resumes. A parent's Stop ends a composed child that is parked, and a
-  parent now waits for a parked child instead of failing.
+  parent now waits for a parked child instead of failing. A composed child
+  whose parent has ended is never woken or resumed, even where stopping it
+  could not be written.
 - A workflow run's ending, its terminal account, its last budget reading
   and the audit event of what ended it are written together or not at all.
   A stopped run whose ending could not be written is ended as cancelled the
   next time it is taken up, never run again; open views are told when an
-  ending could not be written.
+  ending could not be written. A Stop that reached a run after its script
+  returned is recorded apart from a cancellation, so such a run keeps the
+  result it returned.
 - A workflow run whose caller goes away while it is starting, or while it
   is being cancelled, still starts or is still cancelled in full. A launch
   that fails before its engine starts ends the run as failed rather than
