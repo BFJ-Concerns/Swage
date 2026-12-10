@@ -281,9 +281,9 @@ impl ModelCatalogConfig {
     /// The owner's rows are every row the catalogue holds, offered or
     /// withheld, except those a listing alone supplied; `serve` may be run
     /// again over its own result. Afterwards `entries` holds what is
-    /// offered and `withheld` the owner's rows switched off. A model the
-    /// default names that its listing has dropped is still offered, marked
-    /// missing from the listing.
+    /// offered and `withheld` the owner's rows switched off. The model the
+    /// default names is offered whatever its listing says of it, marked
+    /// missing where no listing names it.
     pub fn serve(&mut self, providers: &ProviderCatalogConfig) {
         let rows: Vec<(String, ModelEndpointConfig)> = std::mem::take(&mut self.entries)
             .into_iter()
@@ -322,13 +322,13 @@ impl ModelCatalogConfig {
             };
             for (model_id, model) in &listing.models {
                 let key = listing_key(provider_id, model_id);
-                // The default stays served once its listing drops it, marked
-                // missing, as an owner's row for it would. A model its
-                // listing says answers no chat, an embedding or
+                // A model its listing says answers no chat, an embedding or
                 // speech-recognition model for instance, is never offered on
-                // the listing's word alone: a turn on it can only fail.
-                if (model.missing && key != self.default)
-                    || model.listed.answers_chat == Some(false)
+                // the listing's word alone: a turn on it can only fail. The
+                // default is the exception, kept served whatever its listing
+                // last said of it, as an owner's row for it would be.
+                if (key != self.default
+                    && (model.missing || model.listed.answers_chat == Some(false)))
                     || named.contains(&(provider_id.clone(), model_id.clone()))
                     || entries.contains_key(&key)
                     || withheld.contains_key(&key)
@@ -348,9 +348,86 @@ impl ModelCatalogConfig {
                 );
             }
         }
+        // A default no listing names, its listings lost or never read, is
+        // still served under its listing key, marked missing, until a
+        // listing names it again: a listing that cannot be read leaves the
+        // owner's choice standing.
+        if !self.default.is_empty()
+            && !entries.contains_key(&self.default)
+            && !withheld.contains_key(&self.default)
+            && let Some((provider_id, model_id)) = split_listing_key(&self.default, providers)
+        {
+            entries.insert(
+                self.default.clone(),
+                ModelEndpointConfig {
+                    provider_id: provider_id.to_owned(),
+                    model_id: model_id.to_owned(),
+                    missing_from_listing: true,
+                    from_listing: true,
+                    ..ModelEndpointConfig::default()
+                },
+            );
+        }
         self.entries = entries;
         self.withheld = withheld;
     }
+
+    /// Settle the default Swage chooses where the owner has chosen none,
+    /// from what `serve` left offered, and record it in the listings.
+    ///
+    /// Swage's earlier choice stands while it is offered. Otherwise the
+    /// default is the model offered under another key that is the same
+    /// upstream model as `earlier` (the default in force before, whose row
+    /// may have been removed), else the first model offered by key. With
+    /// nothing offered the default is left empty. Returns the default
+    /// settled, if any.
+    pub fn settle_automatic_default(
+        &mut self,
+        earlier: Option<&ModelEndpointConfig>,
+    ) -> Option<&str> {
+        let kept = self
+            .listings
+            .settled_default
+            .take()
+            .filter(|settled| self.entries.contains_key(settled));
+        let chosen = kept.or_else(|| {
+            let mut keys: Vec<&String> = self.entries.keys().collect();
+            keys.sort();
+            keys.iter()
+                .find(|key| {
+                    let model = &self.entries[key.as_str()];
+                    earlier.is_some_and(|earlier| {
+                        earlier.provider_id == model.provider_id
+                            && earlier.model_id == model.model_id
+                    })
+                })
+                .or(keys.first())
+                .map(|key| (*key).clone())
+        });
+        self.default = chosen.clone().unwrap_or_default();
+        self.listings.settled_default = chosen;
+        self.listings.settled_default.as_deref()
+    }
+
+    /// Whether the default in force is the one Swage chose, rather than
+    /// the owner's.
+    pub fn default_is_automatic(&self) -> bool {
+        !self.default.is_empty()
+            && self.listings.settled_default.as_deref() == Some(self.default.as_str())
+    }
+}
+
+/// The provider and model a listing key names, for a provider `providers`
+/// holds. A provider id may itself hold `/`, so each split is tried.
+fn split_listing_key<'a>(
+    key: &'a str,
+    providers: &ProviderCatalogConfig,
+) -> Option<(&'a str, &'a str)> {
+    key.match_indices('/')
+        .map(|(at, _)| (&key[..at], &key[at + 1..]))
+        .find(|(provider_id, model_id)| {
+            !model_id.is_empty() && providers.entries.contains_key(*provider_id)
+        })
 }
 
 #[cfg(test)]
@@ -412,6 +489,69 @@ mod tests {
                 .map(|id| ((*id).to_owned(), named(&id.to_uppercase()))),
         );
         listings
+    }
+
+    /// The owner's default stays offered when its listing re-types it as a
+    /// model that answers no chat, and the rest of the listing is served as
+    /// read.
+    #[test]
+    fn the_default_stays_offered_when_its_listing_says_it_answers_no_chat() {
+        let mut listings = listed(&["alpha", "beta"]);
+        listings.providers.get_mut("local").unwrap().models.insert(
+            "alpha".into(),
+            ListedModel {
+                listed: ListedCapabilities {
+                    answers_chat: Some(false),
+                    ..ListedCapabilities::default()
+                },
+                missing: false,
+            },
+        );
+        let mut models = catalogue(&[], listings);
+        models.default = "local/alpha".into();
+        models.serve(&providers("http://a/v1"));
+        assert!(models.entries.contains_key("local/alpha"));
+        assert!(models.entries.contains_key("local/beta"));
+    }
+
+    /// A default no listing names, the listings lost or unreadable, is
+    /// served under its listing key marked missing, so the configuration
+    /// still loads; one naming no configured provider is not.
+    #[test]
+    fn a_default_no_listing_names_is_served_marked_missing() {
+        let mut models = catalogue(&[], ModelListings::default());
+        models.default = "local/only-listed".into();
+        models.serve(&providers("http://a/v1"));
+        let served = &models.entries["local/only-listed"];
+        assert_eq!(
+            (served.provider_id.as_str(), served.model_id.as_str()),
+            ("local", "only-listed")
+        );
+        assert!(served.missing_from_listing && served.from_listing);
+
+        models.default = "elsewhere/model".into();
+        models.serve(&providers("http://a/v1"));
+        assert!(!models.entries.contains_key("elsewhere/model"));
+    }
+
+    /// With no default of the owner's, Swage settles one from what is
+    /// offered: its earlier choice while offered, else the first by key.
+    #[test]
+    fn an_automatic_default_is_settled_from_what_is_offered() {
+        let mut models = catalogue(&[], listed(&["beta", "alpha"]));
+        models.serve(&providers("http://a/v1"));
+        assert_eq!(models.settle_automatic_default(None), Some("local/alpha"));
+        assert!(models.default_is_automatic());
+
+        models.listings.settled_default = Some("local/beta".into());
+        assert_eq!(models.settle_automatic_default(None), Some("local/beta"));
+
+        models.listings.settled_default = Some("local/gone".into());
+        assert_eq!(models.settle_automatic_default(None), Some("local/alpha"));
+
+        let mut empty = catalogue(&[], ModelListings::default());
+        assert_eq!(empty.settle_automatic_default(None), None);
+        assert!(empty.default.is_empty() && !empty.default_is_automatic());
     }
 
     #[test]

@@ -193,7 +193,13 @@ impl From<ResolvedConfig> for PartialConfig {
                 },
             }),
             models: Some(PartialModelCatalogConfig {
-                default: Some(models.default),
+                // Swage's default is settled again from the listings, so it
+                // stays Swage's and is never taken for the owner's.
+                default: Some(if models.default_is_automatic() {
+                    String::new()
+                } else {
+                    models.default
+                }),
                 default_model_id: None,
                 entries: if models.entries.is_empty() && models.withheld.is_empty() {
                     None
@@ -491,13 +497,13 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
         model.from_listing = false;
     }
     model_catalog.serve(&provider_catalog);
-    // With no default of the owner's, the one Swage chose from the listings
-    // serves while they still offer it.
-    if model_catalog.default.is_empty()
-        && let Some(settled) = model_catalog.listings.settled_default.as_ref()
-        && model_catalog.entries.contains_key(settled)
-    {
-        model_catalog.default.clone_from(settled);
+    // The owner's default is the one in force; with none, Swage's, settled
+    // from what is offered as a save settles it. The listings then name a
+    // settled default exactly while Swage's is the one in force.
+    if model_catalog.default.is_empty() {
+        model_catalog.settle_automatic_default(None);
+    } else {
+        model_catalog.listings.settled_default = None;
     }
 
     ResolvedConfig {

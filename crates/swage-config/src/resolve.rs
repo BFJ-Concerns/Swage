@@ -369,6 +369,55 @@ mod tests {
         }
     }
 
+    /// A root whose `config.toml` names no default and whose listings
+    /// record no settled default, as after the owner cleared theirs by hand,
+    /// loads with a default Swage settles from what the listings offer; and
+    /// a root whose listings are lost loads with the owner's default naming
+    /// a model only a listing supplied.
+    #[test]
+    fn a_root_loads_whichever_default_and_listings_it_holds() {
+        let root = TempDir::new().unwrap();
+        let provider =
+            "[providers.entries.local]\nprotocol = \"openai\"\nbase_url = \"http://a/v1\"\n";
+        fs::write(root.path().join("config.toml"), provider).unwrap();
+        let mut listings = crate::model_listing::ModelListings::default();
+        listings.follow(
+            "local",
+            &crate::ProviderEndpointConfig {
+                protocol: crate::Protocol::OpenAi,
+                base_url: Some("http://a/v1".into()),
+                ..Default::default()
+            },
+            [
+                ("beta".to_owned(), crate::ListedCapabilities::default()),
+                ("alpha".to_owned(), crate::ListedCapabilities::default()),
+            ],
+        );
+        fs::write(
+            crate::model_listing::ModelListings::path(root.path()),
+            listings.to_json(),
+        )
+        .unwrap();
+        let loaded = load_running_config_from(root.path()).expect("the root loads");
+        assert_eq!(loaded.models.default, "local/alpha");
+        assert!(loaded.models.default_is_automatic());
+
+        fs::write(
+            root.path().join("config.toml"),
+            format!("[models]\ndefault = \"local/beta\"\n\n{provider}"),
+        )
+        .unwrap();
+        fs::write(
+            crate::model_listing::ModelListings::path(root.path()),
+            "not json",
+        )
+        .unwrap();
+        let loaded = load_running_config_from(root.path()).expect("the root loads");
+        assert_eq!(loaded.models.default, "local/beta");
+        assert!(loaded.models.entries["local/beta"].missing_from_listing);
+        assert!(!loaded.models.default_is_automatic());
+    }
+
     fn build_fixture(
         root: &Path,
         global_toml: Option<&str>,
