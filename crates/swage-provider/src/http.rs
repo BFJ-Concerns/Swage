@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use swage_core::{ProviderAttemptDestination, ProviderError, StreamChunk};
 
-use crate::call_wrapper::{CallWrapper, stopped_in};
+use crate::call_wrapper::{CallStopped, CallWrapper, stopped_in};
 use crate::provider::spawn_stream_forwarder;
 
 pub(crate) fn provider_client_builder(stream: bool) -> reqwest::ClientBuilder {
@@ -25,12 +25,30 @@ pub(crate) fn provider_client_builder(stream: bool) -> reqwest::ClientBuilder {
 pub(crate) fn build_provider_client(
     provider_id: &str,
     address: &str,
+    wrapper: Option<&Arc<dyn CallWrapper>>,
     builder: impl Fn() -> reqwest::ClientBuilder,
 ) -> Result<reqwest::Client, ProviderError> {
-    build_client_for(address, builder).map_err(|message| ProviderError::ClientUnavailable {
-        provider: provider_id.to_owned(),
-        message,
+    build_client_for(address, || under_wrapper(wrapper, builder())).map_err(|message| {
+        ProviderError::ClientUnavailable {
+            provider: provider_id.to_owned(),
+            message,
+        }
     })
+}
+
+/// `builder` for a client whose requests `wrapper` stands around. Such a
+/// client follows no redirect: the wrapper is asked about the address a
+/// request goes to, and a redirect would carry the request on to one it was
+/// never asked about. The redirect comes back as the reply instead, which
+/// the wrapper reads like any other.
+pub fn under_wrapper(
+    wrapper: Option<&Arc<dyn CallWrapper>>,
+    builder: reqwest::ClientBuilder,
+) -> reqwest::ClientBuilder {
+    match wrapper {
+        Some(_) => builder.redirect(reqwest::redirect::Policy::none()),
+        None => builder,
+    }
 }
 
 /// Make the client `builder` describes for requests to `address`, or say in
@@ -67,6 +85,18 @@ pub(crate) fn failure_chunk(error: ProviderError) -> StreamChunk {
         }
         ProviderError::CallStopped { .. } => StreamChunk::ProviderCallStopped { message },
         _ => StreamChunk::Error { message },
+    }
+}
+
+/// The text of a reply an endpoint answered with a failure status, read
+/// through what stands around the call: a stop while it is read is the
+/// call's outcome, so no retry repeats it and its reason is not lost behind
+/// the status. A body that cannot be read for any other reason reads as
+/// empty, since the status alone still says what failed.
+pub async fn failure_text(response: reqwest::Response) -> Result<String, CallStopped> {
+    match response.text().await {
+        Ok(text) => Ok(text),
+        Err(error) => stopped_in(&error).map_or_else(|| Ok(String::new()), Err),
     }
 }
 
@@ -142,7 +172,7 @@ impl HttpClient {
         stream: bool,
         wrapper: Option<Arc<dyn CallWrapper>>,
     ) -> Result<Self, ProviderError> {
-        let client = build_provider_client(provider_id, &base_url, || {
+        let client = build_provider_client(provider_id, &base_url, wrapper.as_ref(), || {
             provider_client_builder(stream).default_headers(default_headers.clone())
         })?;
 
@@ -172,7 +202,7 @@ impl HttpClient {
         let status = response.status().as_u16();
 
         if !response.status().is_success() {
-            let body_text = response.text().await.unwrap_or_default();
+            let body_text = failure_text(response).await?;
             return Err(map_http_error(&self.provider_id, status, body_text, None));
         }
 
@@ -214,7 +244,7 @@ impl HttpClient {
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok());
-            let body_text = response.text().await.unwrap_or_default();
+            let body_text = failure_text(response).await?;
             return Err(map_http_error(
                 &self.provider_id,
                 status,
@@ -285,7 +315,17 @@ pub(crate) fn sse_stream_from_bytes(
                 line_start = 0;
                 if let Some(event) = event {
                     // [DONE] is the standard LLM stream termination sentinel.
+                    // What follows it is read but not passed on, so that
+                    // what stands around the call reads the reply to its end.
                     if event.data == "[DONE]" {
+                        while let Some(chunk) = byte_stream.next().await {
+                            if let Err(error) = chunk {
+                                if let Some(stopped) = stopped_in(&error) {
+                                    let _ = tx.send(Err(stopped.into()));
+                                }
+                                break;
+                            }
+                        }
                         break 'outer;
                     }
                     if tx.send(Ok(event)).is_err() {
@@ -295,6 +335,21 @@ pub(crate) fn sse_stream_from_bytes(
             }
         }
     })
+}
+
+/// Read what is left of a reply's events once its terminal event has
+/// arrived, so that what stands around the call reads the reply to its end
+/// before the reply counts as finished. A stop there is the call's outcome;
+/// anything else after the terminal event changes nothing.
+pub(crate) async fn read_to_end(
+    mut events: impl Stream<Item = Result<SseEvent, ProviderError>> + Unpin,
+) -> Result<(), ProviderError> {
+    while let Some(event) = events.next().await {
+        if let Err(error @ ProviderError::CallStopped { .. }) = event {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -390,7 +445,7 @@ mod tests {
     /// the cause, which a turn reports, never a panic.
     #[test]
     fn a_client_that_cannot_be_made_is_an_error_naming_the_cause() {
-        let error = build_provider_client("example", "http://127.0.0.1:1", || {
+        let error = build_provider_client("example", "http://127.0.0.1:1", None, || {
             reqwest::Client::builder().user_agent("not\na header")
         })
         .expect_err("an invalid header cannot make a client");

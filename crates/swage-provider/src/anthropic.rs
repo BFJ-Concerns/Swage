@@ -690,6 +690,12 @@ async fn forward_anthropic_stream(
         }
     }
 
+    if stopped && let Err(error) = crate::http::read_to_end(sse_stream.as_mut()).await {
+        let _ = tx.send(witness.witness_chunk());
+        let _ = tx.send(crate::http::failure_chunk(error));
+        return;
+    }
+
     // A tool call the output limit cut off ends with its block left open, or
     // closed on arguments that do not parse; the reply reads as cut short,
     // not as a broken stream.

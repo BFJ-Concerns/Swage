@@ -109,9 +109,12 @@ impl TranslatedProvider {
         url: &str,
         body: &Value,
     ) -> Result<reqwest::RequestBuilder, ProviderError> {
-        let client = build_provider_client(config.provider_id_or(label), url, || {
-            provider_client_builder(true)
-        })?;
+        let client = build_provider_client(
+            config.provider_id_or(label),
+            url,
+            config.call_wrapper(),
+            || provider_client_builder(true),
+        )?;
         let mut post = client.post(url).json(body);
         if let Some(key) = &config.api_key
             && let Ok(value) = HeaderValue::from_str(&format!("Bearer {}", key.expose_secret()))
@@ -144,7 +147,7 @@ impl TranslatedProvider {
                 .get("retry-after")
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.parse::<u64>().ok());
-            let text = response.text().await.unwrap_or_default();
+            let text = crate::http::failure_text(response).await?;
             return Err(map_http_error(
                 config.provider_id_or(label),
                 http_status,

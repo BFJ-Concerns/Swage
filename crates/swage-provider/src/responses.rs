@@ -1110,6 +1110,12 @@ async fn forward_responses_stream(
         }
         for chunk in ResponsesProvider::parse_stream_event_chunks(&event, &mut saw_tool_call) {
             let settles = matches!(chunk, StreamChunk::Done { .. } | StreamChunk::Error { .. });
+            if matches!(chunk, StreamChunk::Done { .. })
+                && let Err(error) = crate::http::read_to_end(sse_stream.as_mut()).await
+            {
+                let _ = tx.send(crate::http::failure_chunk(error));
+                return;
+            }
             let Some(chunk) = output.observe(chunk) else {
                 let _ = tx.send(output.anomaly("Responses"));
                 return;

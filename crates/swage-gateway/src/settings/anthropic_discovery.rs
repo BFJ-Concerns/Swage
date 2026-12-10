@@ -27,16 +27,12 @@ pub(super) async fn discover_models(
     call: super::listing_call::ListingCall,
 ) -> Result<Vec<DiscoveredModel>, ApiError> {
     let url = super::listing_url(provider)?;
-    let endpoint = call.endpoint();
 
     // A redirect can carry the custom credential header to another origin.
-    let client = swage_provider::http::build_client_for(url.as_str(), || {
+    let client = call.client(&url, || {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
-    })
-    .map_err(|reason| {
-        ApiError::validation(format!("model discovery at {endpoint} failed: {reason}"))
     })?;
     let mut models = Vec::new();
     let mut cursor = None;
@@ -53,10 +49,7 @@ pub(super) async fn discover_models(
         }
         let response = call.send(request).await?;
         if !response.status().is_success() {
-            return Err(ApiError::validation(format!(
-                "model discovery at {endpoint} returned HTTP {}",
-                response.status()
-            )));
+            return Err(call.failed_status(response).await);
         }
         let page: Page = response
             .json()

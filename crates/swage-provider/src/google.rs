@@ -477,7 +477,7 @@ impl GoogleProvider {
 
         let status = response.status().as_u16();
         if !response.status().is_success() {
-            let body_text = self.redact_api_key_in_text(response.text().await.unwrap_or_default());
+            let body_text = self.redact_api_key_in_text(crate::http::failure_text(response).await?);
             return Err(crate::http::map_http_error(
                 self.config.provider_id_or(ADAPTER),
                 status,
@@ -537,7 +537,12 @@ impl GoogleProvider {
                 },
             ))
         };
-        let client = build_provider_client(self.config.provider_id_or(ADAPTER), &url, builder)?;
+        let client = build_provider_client(
+            self.config.provider_id_or(ADAPTER),
+            &url,
+            self.config.call_wrapper(),
+            builder,
+        )?;
         let mut request = client.post(url).json(body);
         if let Some(key) = self.config.api_key.as_deref() {
             let mut value =
@@ -1252,10 +1257,13 @@ impl LlmProvider for GoogleProvider {
 
             if !response.status().is_success() {
                 let status = response.status().as_u16();
-                let body_text = GoogleProvider::redact_api_key(
-                    &response.text().await.unwrap_or_default(),
-                    api_key.as_deref(),
-                );
+                let body_text = match crate::http::failure_text(response).await {
+                    Ok(text) => GoogleProvider::redact_api_key(&text, api_key.as_deref()),
+                    Err(stopped) => {
+                        let _ = tx.send(crate::http::failure_chunk(stopped.into()));
+                        return;
+                    }
+                };
                 let err = crate::http::map_http_error(&provider_id, status, body_text, None);
                 let _ = tx.send(StreamChunk::Error {
                     message: err.to_string(),

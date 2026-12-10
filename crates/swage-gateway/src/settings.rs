@@ -1638,20 +1638,14 @@ async fn discover_openai_compatible_models(
 ) -> Result<Vec<DiscoveredModel>, ApiError> {
     let url = listing_url(provider)?;
     let endpoint = call.endpoint();
-    let client = swage_provider::http::build_client_for(url.as_str(), reqwest::Client::builder)
-        .map_err(|reason| {
-            ApiError::validation(format!("model discovery at {endpoint} failed: {reason}"))
-        })?;
+    let client = call.client(&url, reqwest::Client::builder)?;
     let mut request = client.get(url).timeout(std::time::Duration::from_secs(30));
     if let Some(api_key) = api_key {
         request = request.bearer_auth(api_key);
     }
     let response = call.send(request).await?;
     if !response.status().is_success() {
-        return Err(ApiError::validation(format!(
-            "model discovery at {endpoint} returned HTTP {}",
-            response.status()
-        )));
+        return Err(call.failed_status(response).await);
     }
     let body: serde_json::Value = response
         .json()

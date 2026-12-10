@@ -190,7 +190,12 @@ impl OpenAiVoiceProvider {
     }
 
     fn http_client(&self) -> Result<reqwest::Client, ProviderError> {
-        crate::http::build_provider_client(&self.provider, &self.base_url, reqwest::Client::builder)
+        crate::http::build_provider_client(
+            &self.provider,
+            &self.base_url,
+            self.call_wrapper.as_ref(),
+            reqwest::Client::builder,
+        )
     }
 
     /// Send `request` through what stands around the provider's calls.
@@ -259,10 +264,7 @@ impl OpenAiVoiceProvider {
 
         let status = response.status();
         if !status.is_success() {
-            let body = response
-                .text()
-                .await
-                .map_err(|error| ProviderError::InvalidResponse(error.to_string()))?;
+            let body = response.text().await.map_err(read_failure)?;
             return Err(ProviderError::HttpError {
                 status: status.as_u16(),
                 body,
@@ -379,10 +381,7 @@ impl VoiceProvider for OpenAiVoiceProvider {
 
         let status = response.status();
         if !status.is_success() {
-            let body = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "<failed to read body>".to_string());
+            let body = crate::http::failure_text(response).await?;
             return Err(ProviderError::HttpError {
                 status: status.as_u16(),
                 body,
