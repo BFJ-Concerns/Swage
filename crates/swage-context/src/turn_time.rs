@@ -8,27 +8,53 @@
 use chrono::{DateTime, Utc};
 use swage_core::ChatMessage;
 
-/// The words that tell the model when a turn began.
+/// The words that tell the model when a turn began. Instruction text: the
+/// line closes the turn's opening message, a user-role message whose other
+/// text is its sender's, most often the person's, and every later request
+/// repeats it there unchanged.
+/// A model therefore reads one such line for each turn so far, all but the
+/// last of them about a moment now past, and takes the latest as the present.
+/// So the line says by its label that the platform wrote it, dates the
+/// message it sits on rather than naming "now", and is whole without any
+/// other text: it goes wherever the message goes, a summariser's transcript
+/// included. It names the weekday because a model asked about "next Friday"
+/// works a weekday out of a date unreliably. Every turn's line is among the
+/// bytes a provider caches, so a change of wording is read once uncached by
+/// every conversation under way.
 pub fn turn_time_text(began: DateTime<Utc>) -> String {
-    // Seconds-only formatting must not put the clock before its capture.
-    let shown = if began.timestamp_subsec_nanos() == 0 {
-        began
-    } else {
-        began + chrono::Duration::seconds(1)
-    };
-    format!("Current time: {}", shown.format("%Y-%m-%d %H:%M:%S UTC"))
+    format!(
+        "[Platform note: this message reached you on {}.]",
+        shown(began).format("%A %Y-%m-%d at %H:%M:%S UTC")
+    )
 }
 
+/// `began` as the words give it, to the second. A clock shown to the second
+/// must not read earlier than the instant it stands for, so a part of a
+/// second rounds up.
+fn shown(began: DateTime<Utc>) -> DateTime<Utc> {
+    let whole = began - chrono::Duration::nanoseconds(i64::from(began.timestamp_subsec_nanos()));
+    if whole == began {
+        whole
+    } else {
+        whole + chrono::Duration::seconds(1)
+    }
+}
+
+/// What sets the time apart from the message's own content: a blank line,
+/// so that the line is a paragraph of its own under whatever the person
+/// wrote, however their text ends.
+const SEPARATOR: &str = "\n\n";
+
 /// `opening`, the message a turn opened with, carrying when the turn began
-/// after its own content. The time is a part of its own, set apart from
-/// the content by a blank line wherever a provider is sent the message's
-/// text parts as one text.
+/// after its own content. The time is a part of its own, opening with
+/// [`SEPARATOR`] so that it stands apart from the content wherever a
+/// provider is sent the message's text parts as one text.
 pub fn stamped(opening: ChatMessage, began: DateTime<Utc>) -> ChatMessage {
     opening.with_text_part(stamp(began))
 }
 
 fn stamp(began: DateTime<Utc>) -> String {
-    format!("\n\n{}", turn_time_text(began))
+    format!("{SEPARATOR}{}", turn_time_text(began))
 }
 
 /// `history` with its last message, where that is a person's message that
@@ -64,13 +90,9 @@ mod tests {
             let captured = DateTime::parse_from_rfc3339(instant)
                 .unwrap()
                 .with_timezone(&Utc);
-            let text = turn_time_text(captured);
-            let rendered = chrono::NaiveDateTime::parse_from_str(
-                text.trim_start_matches("Current time: "),
-                "%Y-%m-%d %H:%M:%S UTC",
-            )
-            .unwrap()
-            .and_utc();
+            let rendered = shown(captured);
+            assert_eq!(rendered.timestamp_subsec_nanos(), 0);
+            assert!(turn_time_text(captured).contains(&rendered.format("%H:%M:%S").to_string()));
             assert!(
                 rendered >= captured,
                 "rendered clock {rendered} precedes captured instant {captured}"
@@ -92,7 +114,7 @@ mod tests {
                     text: "Hello".to_owned()
                 },
                 ContentPart::Text {
-                    text: format!("\n\n{}", turn_time_text(began))
+                    text: format!("{SEPARATOR}{}", turn_time_text(began))
                 },
             ]
         );

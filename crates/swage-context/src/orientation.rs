@@ -690,7 +690,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("Current time: 2026-10-15 13:42:57 UTC"),
+            text.contains(&crate::turn_time::turn_time_text(now)),
             "{text}"
         );
     }
