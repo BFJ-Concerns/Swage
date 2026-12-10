@@ -394,10 +394,16 @@ closing step.
   It resolves to `{ spent, remaining, working_remaining, closing_remaining,
   winding_down, usage_unavailable_calls }`, with a `per_route` map of the
   same balances when the run has budgets for separate provider routes.
+  `remaining` is everything the run may still spend, and from the reading
+  that starts the wind-down it is what is left of the closing reserve. A
+  balance is `null` when it is not known: the run has no token limit, or a
+  worker's provider reported no usage, which `usage_unavailable_calls`
+  counts. Test for `null` before comparing, because `null` compares as
+  zero.
 - **`budget.spent()`** and **`budget.remaining()`** are live readings for a
-  log line. `remaining()` is `undefined` when the run has no token limit. A
-  replay sees their final values, so a branch on one can go the other way
-  the second time.
+  log line. `remaining()` is the snapshot's `remaining` as it stands now, and
+  `undefined` where the snapshot's is `null`. A replay sees their final
+  values, so a branch on one can go the other way the second time.
 
 ### Placement, delivery and progress
 
