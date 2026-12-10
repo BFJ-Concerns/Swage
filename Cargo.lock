@@ -3438,6 +3438,7 @@ dependencies = [
 name = "swage-config"
 version = "0.0.2"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "swage-core",
