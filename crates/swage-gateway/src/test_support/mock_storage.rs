@@ -2621,15 +2621,15 @@ impl swage_storage::SurfaceAnnotationStore for MockStorage {
     }
 }
 
-#[async_trait]
-impl TurnStore for MockStorage {
-    async fn create_attributed_turn(
+impl MockStorage {
+    async fn insert_turn(
         &self,
+        id: Uuid,
         turn: NewTurn,
         attribution: swage_storage::model::TurnAttribution,
     ) -> Result<Turn, StorageError> {
         let t = Turn {
-            id: Uuid::new_v4(),
+            id,
             thread_id: turn.thread_id,
             agent_id: turn.agent_id,
             state: turn.state,
@@ -2654,6 +2654,17 @@ impl TurnStore for MockStorage {
         };
         self.db.lock().await.turns.insert(t.id, t.clone());
         Ok(t)
+    }
+}
+
+#[async_trait]
+impl TurnStore for MockStorage {
+    async fn create_attributed_turn(
+        &self,
+        turn: NewTurn,
+        attribution: swage_storage::model::TurnAttribution,
+    ) -> Result<Turn, StorageError> {
+        self.insert_turn(Uuid::new_v4(), turn, attribution).await
     }
 
     async fn update_structured_output(
@@ -4071,6 +4082,16 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         Ok(enqueue_mock_turn_input(&mut db, input))
     }
 
+    async fn is_queued_api_turn(&self, turn_id: Uuid) -> Result<bool, StorageError> {
+        Ok(self
+            .db
+            .lock()
+            .await
+            .turn_queue
+            .iter()
+            .any(|input| input.reserved_turn_id() == Some(turn_id)))
+    }
+
     async fn list_queued_turn_inputs(
         &self,
         session_id: Uuid,
@@ -4110,6 +4131,7 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
             return Ok(None);
         };
         let thread_id = first.thread_id;
+        let turn_id = first.reserved_turn_id().unwrap_or_else(Uuid::new_v4);
         let group_len = queued
             .iter()
             .take_while(|item| item.shares_turn_with(first))
@@ -4122,7 +4144,8 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
             .join("\n\n");
         let attribution = swage_storage::model::TurnAttribution::from_queue(&queued);
         let turn = self
-            .create_attributed_turn(
+            .insert_turn(
+                turn_id,
                 swage_storage::NewTurn {
                     thread_id,
                     agent_id: agent_id.to_string(),
