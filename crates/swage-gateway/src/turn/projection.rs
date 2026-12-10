@@ -179,35 +179,37 @@ pub(super) async fn project_agent_events(
             AgentEvent::TurnStarted {
                 turn_id: started_id,
             } => {
-                if let Some(model) = initial_model.filter(|_| turn_id.is_none()) {
-                    match state
+                // A first turn's model becomes the conversation's in the
+                // same write as the snapshot that records why it was chosen:
+                // a write that fails leaves neither, and the next turn pins.
+                let report = report_json.to_string();
+                let stored = match initial_model.filter(|_| turn_id.is_none()) {
+                    Some(model) => state
                         .storage
-                        .initialise_session_selected_model(session_id, model.to_owned())
+                        .store_snapshot_pinning_model(
+                            started_id,
+                            &report,
+                            session_id,
+                            model.to_owned(),
+                        )
                         .await
-                    {
-                        Ok(true) => {
-                            crate::service::announce_session_updated(&state.broadcast, session_id)
-                        }
-                        Ok(false) => {}
-                        Err(error) => {
-                            record_integrity_lost.get_or_insert(format!(
-                                "could not pin the conversation's first model: {error}"
-                            ));
-                        }
-                    }
-                }
+                        .map(|pinned| {
+                            if pinned {
+                                crate::service::announce_session_updated(
+                                    &state.broadcast,
+                                    session_id,
+                                );
+                            }
+                        }),
+                    None => state.storage.store_snapshot(started_id, &report).await,
+                };
                 turn_id = Some(started_id);
                 // Record the turn_id in the tracing span now that the agent
                 // has created the Turn record.
                 tracing::Span::current().record("turn_id", started_id.to_string());
                 tracing::debug!("processing turn (agent-delegated)");
 
-                // Persist the context snapshot now that we have a turn_id.
-                if let Err(e) = state
-                    .storage
-                    .store_snapshot(started_id, &report_json.to_string())
-                    .await
-                {
+                if let Err(e) = stored {
                     // Reconstructive record (record_durability.rs): the loss
                     // itself is recorded; only a double failure escalates.
                     tracing::warn!(error = %e, "failed to persist context snapshot");

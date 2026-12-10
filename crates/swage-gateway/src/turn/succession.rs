@@ -1348,6 +1348,15 @@ mod tests {
         async fn store_snapshot(&self, _: Uuid, _: &str) -> Result<(), swage_core::StorageError> {
             unreachable!("the test never writes")
         }
+        async fn store_snapshot_pinning_model(
+            &self,
+            _: Uuid,
+            _: &str,
+            _: Uuid,
+            _: String,
+        ) -> Result<bool, swage_core::StorageError> {
+            unreachable!("the test never writes")
+        }
         async fn get_snapshot(&self, _: Uuid) -> Result<Option<String>, swage_core::StorageError> {
             Ok(self.0.clone())
         }
