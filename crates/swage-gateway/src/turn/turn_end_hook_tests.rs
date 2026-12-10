@@ -308,17 +308,21 @@ async fn every_turn_a_queued_batch_ends_in_is_told_to_the_end_hook() {
     }
 }
 
-/// A delegated child dropped with its stopped parent's tool call is
-/// recorded cancelled by its registration, and its end hook is told so.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_delegated_child_dropped_with_its_parent_is_told_to_the_end_hook() {
-    let root = tempfile::tempdir().unwrap();
-    let (state, session_id) = gateway_with_end_hook(
-        root.path(),
-        Arc::new(crate::test_support::MockProvider::new(Vec::new())),
-    )
-    .await;
+/// Drop a registered delegated child, whose turn stands in `child_state`
+/// on a processing thread, as its stopped parent's tool call is dropped, and
+/// wait for the registration's cleanup to free its session. Returns the
+/// child's turn and thread.
+async fn drop_registered_child(
+    state: &Arc<AppState>,
+    session_id: Uuid,
+    child_state: TurnState,
+) -> (swage_storage::model::Turn, Uuid) {
     let thread_id = state.storage.list_by_session(session_id).await.unwrap()[0].id;
+    state
+        .storage
+        .update_state(thread_id, swage_storage::ThreadState::Processing)
+        .await
+        .unwrap();
     let turn = state
         .storage
         .create_turn(swage_storage::NewTurn {
@@ -330,6 +334,13 @@ async fn a_delegated_child_dropped_with_its_parent_is_told_to_the_end_hook() {
         })
         .await
         .unwrap();
+    if child_state != TurnState::Processing {
+        state
+            .storage
+            .update_turn_state(turn.id, child_state)
+            .await
+            .unwrap();
+    }
     let (started, started_rx) = tokio::sync::oneshot::channel();
     started
         .send(swage_agent::DetachedDelegation {
@@ -345,7 +356,7 @@ async fn a_delegated_child_dropped_with_its_parent_is_told_to_the_end_hook() {
         .ok()
         .unwrap();
     let tracking = {
-        let state = Arc::clone(&state);
+        let state = Arc::clone(state);
         tokio::spawn(async move {
             let execution = Box::pin(std::future::pending::<
                 Result<swage_storage::AgentMessage, swage_agent::AgentError>,
@@ -369,21 +380,76 @@ async fn a_delegated_child_dropped_with_its_parent_is_told_to_the_end_hook() {
     .expect("the child registers as running");
     tracking.abort();
     let _ = tracking.await;
-
-    let expected = format!("ended {} cancelled", turn.id);
-    let told = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            let told = told_end(&state).await;
-            if !told.is_empty() {
-                return told;
-            }
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while state.session_is_occupied(session_id).await {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the end hook is told");
+    .expect("the registration's cleanup frees the child's session");
+    (turn, thread_id)
+}
+
+/// A delegated child dropped with its stopped parent's tool call while it
+/// runs is recorded cancelled by its registration, its end hook is told so
+/// once, and its thread takes the next message.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delegated_child_dropped_with_its_parent_is_told_to_the_end_hook() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, session_id) = gateway_with_end_hook(
+        root.path(),
+        Arc::new(crate::test_support::MockProvider::new(Vec::new())),
+    )
+    .await;
+    let (turn, thread_id) = drop_registered_child(&state, session_id, TurnState::Processing).await;
+
+    let told = told_end(&state).await;
     assert_eq!(told.len(), 1, "{told:?}");
-    assert!(told[0].contains(&expected), "{told:?}");
+    assert!(
+        told[0].contains(&format!("ended {} cancelled", turn.id)),
+        "{told:?}"
+    );
+    state
+        .storage
+        .update_state(thread_id, swage_storage::ThreadState::Processing)
+        .await
+        .expect("the child's thread takes its next turn");
+}
+
+/// A delegated child that settled its own turn and was dropped before its
+/// executor told its end hook has the hook told by its registration, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settled_child_dropped_before_its_telling_is_told_to_the_end_hook() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, session_id) = gateway_with_end_hook(
+        root.path(),
+        Arc::new(crate::test_support::MockProvider::new(Vec::new())),
+    )
+    .await;
+    let (turn, thread_id) = drop_registered_child(&state, session_id, TurnState::Completed).await;
+
+    let told = told_end(&state).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].contains(&format!("ended {} completed", turn.id)),
+        "{told:?}"
+    );
+    assert_eq!(
+        state
+            .storage
+            .get_turn(turn.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        TurnState::Completed,
+        "the child's own ending stands"
+    );
+    state
+        .storage
+        .update_state(thread_id, swage_storage::ThreadState::Processing)
+        .await
+        .expect("the child's thread takes its next turn");
 }
 
 /// A configuration whose catalogue serves `first`, its default, and

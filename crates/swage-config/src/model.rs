@@ -137,6 +137,7 @@ impl ProviderCatalogConfig {
 /// model; in a served catalogue it also carries what the model's listing
 /// declares (see [`crate::model_listing`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelEndpointConfig {
     pub provider_id: String,
     pub model_id: String,
@@ -294,6 +295,7 @@ impl ModelEndpointConfig {
         self.capabilities.effort == Some(swage_core::EffortCapability::Switch)
             && self.capabilities.effort_parameters.is_none()
             && protocol.carries_effort_parameters()
+            && !protocol.carries_effort(&swage_core::EffortCapability::Switch, None)
     }
 
     /// The effort control the owner's own row gives the model on
@@ -487,7 +489,8 @@ impl Protocol {
     /// whatever its shape. A capability the adapter would drop is one the
     /// product cannot honour.
     /// A switch-only control is carried by a Chat Completions adapter
-    /// where `parameters` name the field that switches it.
+    /// where `parameters` name the field that switches it, and on
+    /// OpenRouter, whose endpoint takes `reasoning.enabled`, without one.
     pub fn carries_effort(
         &self,
         capability: &swage_core::EffortCapability,
@@ -497,7 +500,10 @@ impl Protocol {
 
         match (self, capability) {
             (_, EffortCapability::None) | (Self::Plugin, _) => true,
-            (Self::OpenAi | Self::OpenRouter, EffortCapability::Switch) => {
+            // OpenRouter switches reasoning through its own
+            // `reasoning.enabled` where the model names no field.
+            (Self::OpenRouter, EffortCapability::Switch) => true,
+            (Self::OpenAi, EffortCapability::Switch) => {
                 parameters.is_some_and(|parameters| parameters.switch.is_some())
             }
             (
@@ -515,6 +521,12 @@ impl Protocol {
     /// adapter, which also serves OpenRouter.
     pub fn carries_effort_parameters(&self) -> bool {
         matches!(self, Self::OpenAi | Self::OpenRouter)
+    }
+
+    /// Whether this protocol's adapter puts a reply-length preference in a
+    /// request: only the Responses adapter does, as low verbosity.
+    pub fn carries_short_replies(&self) -> bool {
+        matches!(self, Self::OpenAiResponses)
     }
 
     /// Whether a model this protocol serves takes tools when neither its
@@ -651,11 +663,14 @@ impl ProviderRoute<'_> {
 impl ModelEndpointConfig {
     /// Whether this model takes reasoning a plugin's step supplies on an
     /// assistant message when `protocol` serves it: the model's own
-    /// setting, or, where it sets none, the protocol's default.
+    /// setting, else no where its provider's listing says it does not
+    /// reason, else the protocol's default.
     pub fn accepts_supplied_reasoning(&self, protocol: &Protocol) -> SettledAnswer {
+        // A listing that says the model does not reason says it takes no
+        // reasoning; one that says it reasons leaves the protocol to answer.
         settled(
             self.capabilities.accepts_supplied_reasoning,
-            None,
+            self.listed.reasons.filter(|reasons| !reasons),
             protocol.accepts_supplied_reasoning(),
         )
     }
@@ -727,7 +742,7 @@ fn short_replies_default(
     provider: &ProviderEndpointConfig,
     model_id: &str,
 ) -> (bool, &'static str) {
-    if provider.protocol != Protocol::OpenAiResponses {
+    if !provider.protocol.carries_short_replies() {
         return (
             false,
             "only the OpenAI Responses API is known to take a reply-length preference",
@@ -1337,6 +1352,112 @@ pub use swage_protocol::client::settings_section::HierarchyLevel;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A switch a listing gives with no request field is served on
+    /// OpenRouter, whose endpoint takes `reasoning.enabled`, and on a plain
+    /// Chat Completions endpoint only once a field is named for it.
+    #[test]
+    fn a_listed_switch_without_a_field_is_served_where_the_endpoint_switches_itself() {
+        let mut model = ModelEndpointConfig {
+            listed: ListedCapabilities {
+                effort: Some(swage_core::EffortCapability::Switch),
+                ..ListedCapabilities::default()
+            },
+            ..ModelEndpointConfig::default()
+        };
+        assert_eq!(
+            model.served_effort(&Protocol::OpenRouter),
+            swage_core::EffortCapability::Switch
+        );
+        assert_eq!(
+            model.served_effort(&Protocol::OpenAi),
+            swage_core::EffortCapability::None
+        );
+        model.capabilities.effort_parameters = Some(EffortParameters {
+            level: None,
+            switch: Some(swage_protocol::client::settings::RequestParameter {
+                key: "enable_thinking".into(),
+                placement: swage_protocol::client::settings::ParameterPlacement::ChatTemplateKwargs,
+            }),
+            off_level: None,
+        });
+        assert_eq!(
+            model.served_effort(&Protocol::OpenAi),
+            swage_core::EffortCapability::Switch
+        );
+    }
+
+    /// A listing that says the model does not reason answers that it takes
+    /// no supplied reasoning; one that says it reasons leaves the protocol
+    /// to answer, and the owner's own setting stands over either.
+    #[test]
+    fn a_listing_that_says_a_model_does_not_reason_answers_supplied_reasoning() {
+        let protocol = Protocol::OpenAi;
+        let listed = |reasons| ModelEndpointConfig {
+            listed: ListedCapabilities {
+                reasons,
+                ..ListedCapabilities::default()
+            },
+            ..ModelEndpointConfig::default()
+        };
+        let none = listed(Some(false)).accepts_supplied_reasoning(&protocol);
+        assert!(!none.answer);
+        assert_eq!(none.source, CapabilitySource::Listing);
+        for reasons in [Some(true), None] {
+            let answer = listed(reasons).accepts_supplied_reasoning(&protocol);
+            assert_eq!(answer.source, CapabilitySource::ProtocolDefault);
+            assert_eq!(answer.answer, protocol.accepts_supplied_reasoning().0);
+        }
+        let mut own = listed(Some(false));
+        own.capabilities.accepts_supplied_reasoning = Some(true);
+        let answer = own.accepts_supplied_reasoning(&protocol);
+        assert!(answer.answer);
+        assert_eq!(answer.source, CapabilitySource::Model);
+    }
+
+    /// A listing that names a model's levels under a chat-template field
+    /// with a switch beside them is served on a Responses endpoint as the
+    /// levels and `off` alone: the Responses adapter puts effort only in
+    /// `reasoning.effort`, so the fields are dropped and `off` goes out as
+    /// that field's own `none`.
+    #[test]
+    fn a_listed_effort_field_and_switch_give_way_to_reasoning_effort_on_responses() {
+        use swage_protocol::client::settings::{ParameterPlacement, RequestParameter};
+
+        let levels = swage_core::EffortCapability::Levels {
+            levels: vec![
+                swage_core::Effort::Low,
+                swage_core::Effort::Medium,
+                swage_core::Effort::High,
+            ],
+            can_disable: true,
+        };
+        let field = |key: &str| RequestParameter {
+            key: key.into(),
+            placement: ParameterPlacement::ChatTemplateKwargs,
+        };
+        let model = ModelEndpointConfig {
+            model_id: "open-model".into(),
+            listed: ListedCapabilities {
+                effort: Some(levels.clone()),
+                effort_parameters: Some(EffortParameters {
+                    level: Some(field("reasoning_effort")),
+                    switch: Some(field("enable_thinking")),
+                    off_level: None,
+                }),
+                ..ListedCapabilities::default()
+            },
+            ..ModelEndpointConfig::default()
+        };
+        assert_eq!(model.served_effort(&Protocol::OpenAiResponses), levels);
+        assert_eq!(model.effort_parameters(&Protocol::OpenAiResponses), None);
+        let off = swage_core::resolve_effort(
+            swage_core::Effort::Off,
+            &model.served_effort(&Protocol::OpenAiResponses),
+        );
+        assert_eq!(off.control, swage_core::EffortControl::Disabled);
+        assert!(model.effort_parameters(&Protocol::OpenAi).is_some());
+    }
 
     /// Unset, a model's reasoning is sent back on every request wherever
     /// its protocol's form is known and never through a plugin's adapter; a

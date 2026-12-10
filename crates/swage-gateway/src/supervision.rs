@@ -1,46 +1,18 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Duration, Utc};
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
 use swage_core::{GatewayError, StorageError};
+use swage_protocol::hosting::{
+    RunDetailResponse, RunListQuery, RunListResponse, RunStatus, RunSummary,
+};
 use swage_storage::{ScheduleRunState, SessionPolicy, TurnState};
 
 use crate::state::AppState;
 
 const STUCK_AFTER: Duration = Duration::minutes(5);
-
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct RunListQuery {
-    pub active_only: Option<bool>,
-    pub limit: Option<usize>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct RunListResponse {
-    pub runs: Vec<RunSummary>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct RunSummary {
-    pub kind: String,
-    pub id: Uuid,
-    pub status: String,
-    pub title: String,
-    pub session_id: Option<Uuid>,
-    pub topic_id: Option<Uuid>,
-    pub started_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct RunDetailResponse {
-    pub run: RunSummary,
-    pub detail: serde_json::Value,
-}
 
 pub async fn list_runs(
     state: &AppState,
@@ -48,7 +20,7 @@ pub async fn list_runs(
 ) -> Result<RunListResponse, GatewayError> {
     let mut runs = gather_runs(state).await?;
     if query.active_only.unwrap_or(false) {
-        runs.retain(|run| is_active_status(&run.status));
+        runs.retain(|run| is_active_status(run.status));
     }
     runs.sort_by_key(|run| std::cmp::Reverse(run.updated_at));
     if let Some(limit) = query.limit {
@@ -275,24 +247,28 @@ async fn get_schedule_run_detail(
     })
 }
 
-fn classify_turn_status(state: TurnState, created_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+fn classify_turn_status(
+    state: TurnState,
+    created_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> RunStatus {
     match state {
         TurnState::Pending | TurnState::Processing => {
             if now - created_at > STUCK_AFTER {
-                "stuck".to_string()
+                RunStatus::Stuck
             } else {
-                "running".to_string()
+                RunStatus::Running
             }
         }
-        TurnState::AwaitingApproval => "awaiting_approval".to_string(),
-        TurnState::Delegating => "delegating".to_string(),
-        TurnState::Completed => "completed".to_string(),
-        TurnState::Refused => "refused".to_string(),
-        TurnState::Incomplete => "incomplete".to_string(),
-        TurnState::Failed => "failed".to_string(),
-        TurnState::Interrupted => "interrupted".to_string(),
-        TurnState::Cancelled => "cancelled".to_string(),
-        TurnState::BranchPrefix => "branch_prefix".to_string(),
+        TurnState::AwaitingApproval => RunStatus::AwaitingApproval,
+        TurnState::Delegating => RunStatus::Delegating,
+        TurnState::Completed => RunStatus::Completed,
+        TurnState::Refused => RunStatus::Refused,
+        TurnState::Incomplete => RunStatus::Incomplete,
+        TurnState::Failed => RunStatus::Failed,
+        TurnState::Interrupted => RunStatus::Interrupted,
+        TurnState::Cancelled => RunStatus::Cancelled,
+        TurnState::BranchPrefix => RunStatus::BranchPrefix,
     }
 }
 
@@ -300,25 +276,25 @@ fn classify_schedule_run_status(
     state: ScheduleRunState,
     created_at: DateTime<Utc>,
     now: DateTime<Utc>,
-) -> String {
+) -> RunStatus {
     match state {
         ScheduleRunState::Pending | ScheduleRunState::Running => {
             if now - created_at > STUCK_AFTER {
-                "stuck".to_string()
+                RunStatus::Stuck
             } else {
-                "running".to_string()
+                RunStatus::Running
             }
         }
-        ScheduleRunState::Completed | ScheduleRunState::CompletedEmpty => "completed".to_string(),
-        ScheduleRunState::Failed => "failed".to_string(),
-        ScheduleRunState::Skipped => "skipped".to_string(),
+        ScheduleRunState::Completed | ScheduleRunState::CompletedEmpty => RunStatus::Completed,
+        ScheduleRunState::Failed => RunStatus::Failed,
+        ScheduleRunState::Skipped => RunStatus::Skipped,
     }
 }
 
-fn is_active_status(status: &str) -> bool {
+fn is_active_status(status: RunStatus) -> bool {
     matches!(
         status,
-        "running" | "awaiting_approval" | "delegating" | "stuck"
+        RunStatus::Running | RunStatus::AwaitingApproval | RunStatus::Delegating | RunStatus::Stuck
     )
 }
 

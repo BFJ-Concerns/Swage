@@ -259,6 +259,58 @@ pub struct OperatorHistoryResponse {
     pub assembly_reports: Vec<AssemblyHistoryEntry>,
 }
 
+/// Filters for the operator's list of supervised runs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct RunListQuery {
+    pub active_only: Option<bool>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+pub struct RunListResponse {
+    pub runs: Vec<RunSummary>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Running,
+    Stuck,
+    AwaitingApproval,
+    Delegating,
+    Completed,
+    Refused,
+    Incomplete,
+    Failed,
+    Interrupted,
+    Cancelled,
+    BranchPrefix,
+    Skipped,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct RunSummary {
+    pub kind: String,
+    pub id: Uuid,
+    pub status: RunStatus,
+    pub title: String,
+    pub session_id: Option<Uuid>,
+    pub topic_id: Option<Uuid>,
+    pub started_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+pub struct RunDetailResponse {
+    pub run: RunSummary,
+    /// Additional fields specific to the run kind.
+    #[ts(type = "unknown")]
+    pub detail: Value,
+}
+
 /// One event of the local audit record, as recorded.
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
@@ -445,6 +497,9 @@ pub struct HostingSurface {
     approval_decision: ApprovalDecisionRequest,
     operator_overview: OperatorOverviewResponse,
     operator_history: OperatorHistoryResponse,
+    run_list_query: RunListQuery,
+    run_list: RunListResponse,
+    run_detail: RunDetailResponse,
     audit_events: AuditEventListResponse,
     agent_definition_scope: AgentDefinitionScopeQuery,
     agent_definition_list: AgentDefinitionListResponse,

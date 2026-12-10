@@ -75,7 +75,9 @@ pub use request::{
 };
 pub use scope::ScopeLocation;
 pub use secret_masking::{REDACTED_SECRET, RegisteredSecretValues};
-pub use swage_protocol::client::settings::{Effort, EffortCapability, ReasoningReplay};
+pub use swage_protocol::client::settings::{
+    Effort, EffortCapability, EffortChoices, ReasoningReplay,
+};
 pub use tool::{
     CompactToolReplay, ReplayRetrieval, ToolCall, ToolDefinition, ToolResult,
     build_tool_round_messages, build_tool_round_messages_with_reasoning,

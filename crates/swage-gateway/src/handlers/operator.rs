@@ -4,7 +4,9 @@
 use axum::extract::{Query, State};
 use uuid::Uuid;
 
-use swage_protocol::hosting::OperatorHistoryResponse;
+use swage_protocol::hosting::{
+    OperatorHistoryResponse, RunDetailResponse, RunListQuery, RunListResponse,
+};
 
 use crate::{
     audit::{
@@ -13,7 +15,6 @@ use crate::{
     error::{ApiError, Json, Path},
     operator::OperatorOverviewResponse,
     state::AppState,
-    supervision::{RunDetailResponse, RunListQuery, RunListResponse},
 };
 
 /// `GET /api/operator/overview` — inspect the canonical operator control surface.

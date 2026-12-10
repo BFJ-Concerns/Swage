@@ -324,6 +324,32 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
+- A model row in `config.toml` that sets `short_replies = true` on a
+  provider other than an OpenAI Responses one is refused when the
+  configuration loads, since no other provider's requests carry a reply
+  length. A key Swage does not know in a model's row or its capabilities,
+  such as a misspelt `offerred`, is refused too, rather than dropped with
+  the setting it meant left unset.
+- A model whose only effort control is a reasoning switch is no longer
+  counted as serving a named level. Settings offers its default effort as
+  Off or On, `model_list` and `model_provider` mark it with
+  `effort_switches_reasoning: true`, a workflow call's attempt on it
+  records no level, and a call's `minEffort` above `off` is refused with
+  the reason, since switched on it reasons at its own depth.
+- `model_provider` lists a model's default effort as a turn starting on it
+  is served it: a level the model lacks as its clamp, and null beside its
+  source where no request carries it.
+- A delegated turn whose model sets no output limit in a generation preset
+  sends the model's own limit, else its listing's, as an ordinary turn
+  does, and records it in its snapshot.
+- An entry its provider's listing marks as a model that answers no chat,
+  such as an embedding or speech-recognition model, is no longer offered
+  in the composer or as a default on the listing's word alone. A listing
+  that says a model reasons without naming levels (Chutes, Phala,
+  OpenRouter) gives it a reasoning switch, one that says its reasoning
+  is mandatory gives no request a way to switch it off, and a llama-swap listing's
+  `reasoning: false` makes `swage.model()` answer that the model takes no
+  supplied reasoning unless its own row says otherwise.
 - A conversation's later turns send what its earlier turns sent unchanged
   ahead of what they add, so a provider's prompt cache is read from one
   turn to the next. The time to the second no longer opens the request
