@@ -1834,6 +1834,14 @@ mod tests {
         let saved = crate::settings::save_settings(&state, pick).await.unwrap();
         assert!(!saved.default_model_automatic);
         assert!(read_config_file(&home).contains("default = \"local/a\""));
+        let events = state.storage.list_audit_events().await.unwrap();
+        assert!(
+            events.iter().any(|event| {
+                event.metadata["prior_state"]["default_model_automatic"] == json!(true)
+                    && event.metadata["new_state"]["default_model_automatic"] == json!(false)
+            }),
+            "the pick is recorded as the owner taking the default"
+        );
 
         *listing.lock().unwrap() = Some(json!({"data": [{"id": "b"}]}));
         read_listing_again(&state).await;

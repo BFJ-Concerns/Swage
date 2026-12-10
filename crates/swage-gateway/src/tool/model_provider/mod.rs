@@ -691,6 +691,18 @@ mod tests {
         let config = state.active_config();
         assert_eq!(config.models.default, "local:fast");
         assert!(!config.models.default_is_automatic());
+        // The change is in the audit trail, though only whose choice the
+        // default is changed.
+        let changes = provider_changes(&state).await;
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(
+            changes[0].metadata["prior_state"]["default_model_automatic"],
+            true
+        );
+        assert_eq!(
+            changes[0].metadata["new_state"]["default_model_automatic"],
+            false
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

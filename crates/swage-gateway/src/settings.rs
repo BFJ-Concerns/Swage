@@ -277,6 +277,9 @@ fn provider_snapshot(
     }
     if include_default {
         view["default_model"] = json!(settings.default_model);
+        // Whose choice the default is: making Swage's choice the owner's
+        // changes this alone.
+        view["default_model_automatic"] = json!(settings.default_model_automatic);
     }
     Some(view)
 }
@@ -303,6 +306,7 @@ fn install_snapshot(
     }
     if !include_default {
         fields.remove("default_model");
+        fields.remove("default_model_automatic");
     }
     Ok(value)
 }
@@ -348,7 +352,12 @@ impl SettingsAudit<'_> {
                     rotation.map(|pair| format!("Stored {}", pair.0.to_rfc3339())),
                 )
                 .or_else(|| {
-                    include_default.then(|| json!({ "default_model": self.before.default_model }))
+                    include_default.then(|| {
+                        json!({
+                            "default_model": self.before.default_model,
+                            "default_model_automatic": self.before.default_model_automatic,
+                        })
+                    })
                 });
                 let mut new = provider_snapshot(
                     self.after,
