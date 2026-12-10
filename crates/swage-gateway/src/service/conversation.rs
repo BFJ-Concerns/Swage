@@ -94,7 +94,8 @@ pub(crate) async fn recorded_turn_message_views(
 /// Replies record no provider round, so the order in which a call and a
 /// reply were written is the one recorded order between them. A call id can
 /// recur within a turn; each record is placed on its own, and a nested call
-/// is enclosed by the latest call of its parent's id started before it.
+/// goes with the call it was made under
+/// ([`swage_storage::model::enclosing_call`]).
 fn place_tool_calls(
     records: Vec<swage_storage::model::ToolCallRecord>,
     replies: &[&swage_storage::Message],
@@ -111,37 +112,8 @@ fn place_tool_calls(
                 .map_or(last_message, |reply| reply.id)
         })
         .collect();
-    let enclosing = |index: usize| {
-        let call = &records[index];
-        let parent = call.parent_call_id.as_deref()?;
-        let candidates: Vec<_> = records
-            .iter()
-            .enumerate()
-            .filter(|(other, record)| *other != index && record.call_id == parent)
-            .collect();
-        candidates
-            .iter()
-            .filter(|(_, record)| record.created_at <= call.created_at)
-            .max_by_key(|(_, record)| record.created_at)
-            .or_else(|| {
-                candidates
-                    .iter()
-                    .min_by_key(|(_, record)| record.created_at)
-            })
-            .map(|(other, _)| *other)
-    };
     let roots: Vec<usize> = (0..records.len())
-        .map(|index| {
-            let mut owner = index;
-            // Bound the walk even if a persisted chain contains a cycle.
-            for _ in 0..records.len() {
-                let Some(parent) = enclosing(owner) else {
-                    break;
-                };
-                owner = parent;
-            }
-            owner
-        })
+        .map(|index| swage_storage::model::outermost_call(&records, index))
         .collect();
     // Each call is followed by the calls nested under it, so a reader that
     // hangs a sub-call on the nearest earlier call of its parent's id finds

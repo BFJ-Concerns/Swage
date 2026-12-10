@@ -1095,6 +1095,47 @@ fn compact_tool_replay_messages_includes_nested_compact_rows() {
     assert_eq!(envelope.preview, r#"{"content":"workspace"}"#);
 }
 
+/// Two calls of a turn that share a call id each go back with the call
+/// nested under them, whatever round a nested call was recorded under.
+#[test]
+fn nested_calls_go_back_with_the_call_of_a_reused_id_that_made_them() {
+    let started = chrono::Utc::now();
+    let call = |call_id: &str, parent: Option<&str>, round, position, after: i64| ToolCallRecord {
+        provider_round: round,
+        position,
+        created_at: started + chrono::TimeDelta::seconds(after),
+        parent_call_id: parent.map(str::to_owned),
+        ..complete_replay_record(call_id)
+    };
+    let records = vec![
+        call("same", None, 0, 0, 0),
+        call("nested-a", Some("same"), 0, 0, 1),
+        call("same", None, 1, 1, 2),
+        call("nested-b", Some("same"), 0, 1, 3),
+    ];
+
+    let replay = compact_tool_replay_messages(&records).expect("valid replay");
+    let rounds: Vec<Vec<&str>> = replay
+        .iter()
+        .filter_map(|message| message.tool_replay())
+        .filter(|parts| {
+            parts
+                .iter()
+                .any(|part| matches!(part, swage_core::ToolReplayPart::ToolCall { .. }))
+        })
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|part| match part {
+                    swage_core::ToolReplayPart::ToolCall { call_id, .. } => Some(call_id.as_str()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect();
+    assert_eq!(rounds, [vec!["same", "nested-a"], vec!["same", "nested-b"]]);
+}
+
 fn complete_replay_record(call_id: &str) -> ToolCallRecord {
     ToolCallRecord {
         admitted_as: None,

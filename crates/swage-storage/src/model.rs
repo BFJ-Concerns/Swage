@@ -1710,6 +1710,41 @@ pub fn ending_account_start<T>(turn_rows: &[T], row: impl Fn(&T) -> TurnRow) -> 
     turn_rows.len() - notices
 }
 
+/// The call the nested call at `index` was made under: among a turn's
+/// `records`, the latest call of its parent's id started at or before it,
+/// else the earliest call of that id. A call id can recur within a turn,
+/// so the parent's id alone does not say which call it was. `None` where
+/// the call names no parent or no record carries the parent's id.
+pub fn enclosing_call(records: &[ToolCallRecord], index: usize) -> Option<usize> {
+    let call = &records[index];
+    let parent = call.parent_call_id.as_deref()?;
+    let candidates = || {
+        records
+            .iter()
+            .enumerate()
+            .filter(move |(other, record)| *other != index && record.call_id == parent)
+    };
+    candidates()
+        .filter(|(_, record)| record.created_at <= call.created_at)
+        .max_by_key(|(_, record)| record.created_at)
+        .or_else(|| candidates().min_by_key(|(_, record)| record.created_at))
+        .map(|(other, _)| other)
+}
+
+/// The outermost call the call at `index` was made under, following
+/// [`enclosing_call`] outwards; a call made under none is its own. The walk
+/// is bounded, so a persisted cycle ends where the bound stops it.
+pub fn outermost_call(records: &[ToolCallRecord], index: usize) -> usize {
+    let mut owner = index;
+    for _ in 0..records.len() {
+        let Some(parent) = enclosing_call(records, owner) else {
+            break;
+        };
+        owner = parent;
+    }
+    owner
+}
+
 /// A tool call within a turn — persisted for conversation history.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCallRecord {
