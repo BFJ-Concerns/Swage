@@ -35,14 +35,15 @@ use swage_storage::MessageOrigin;
 use swage_storage::model::{
     ApprovalState, NewAgentMessage, NewQueuedTurnInput, Session, ThreadState, Turn, TurnState,
 };
-use swage_storage::store::{
-    INTERRUPTED_TOOL_RESULT, INTERRUPTED_TOOL_STATUS, Storage, TOOL_RESULT_UNAVAILABLE,
-    TOOL_RESULT_UNAVAILABLE_STATUS, TopicStore,
-};
+use swage_storage::store::{Storage, TopicStore};
 
 use crate::state::AppState;
 
 pub(crate) const TURN_SHUTDOWN_REASON: &str = "The gateway shut down while the turn was running.";
+
+/// Why start-up recovery interrupted a turn: the gateway stopped under it
+/// without recording its ending.
+pub(crate) const TURN_RECOVERY_REASON: &str = "The gateway stopped while the turn was running, and the turn was interrupted when it started again.";
 
 pub(crate) const SCHEDULE_INTERRUPTION_REASON: &str =
     "gateway stopped while schedule run was running";
@@ -211,11 +212,12 @@ async fn recover_orphaned_turns_with_lifetime(
                     // A settlement may have failed after a turn completed;
                     // otherwise an outstanding call was cut off. Replay the
                     // explanation that matches the persisted turn state.
-                    let (result, status) = if turn.state == TurnState::Completed {
-                        (TOOL_RESULT_UNAVAILABLE, TOOL_RESULT_UNAVAILABLE_STATUS)
+                    let ending = if turn.state.is_terminal() {
+                        &turn.state
                     } else {
-                        (INTERRUPTED_TOOL_RESULT, INTERRUPTED_TOOL_STATUS)
+                        &TurnState::Interrupted
                     };
+                    let (result, status) = swage_storage::store::started_call_settlement(ending);
                     storage
                         .settle_started_tool_calls(turn.id, result, status)
                         .await?;
@@ -235,6 +237,9 @@ async fn recover_orphaned_turns_with_lifetime(
                     // recovery mark. Until then the turn remains recoverable.
                     if !delegating {
                         storage
+                            .record_turn_failure_message(turn.id, TURN_RECOVERY_REASON)
+                            .await?;
+                        storage
                             .update_turn_state(turn.id, TurnState::Interrupted)
                             .await?;
                     }
@@ -251,23 +256,30 @@ async fn recover_orphaned_turns_with_lifetime(
     Ok(recovered_turns)
 }
 
-/// Why an incomplete child stopped, as its own record says: the account
-/// the runtime left on its thread when the response was cut short, or the
-/// turn's failure message, or that it stopped short.
+/// Why an incomplete child stopped, as its own record says: the ending
+/// account the runtime left on its thread when the response was cut short,
+/// or the turn's failure message, or that it stopped short.
 async fn incomplete_account(storage: &dyn Storage, child: &Turn) -> Result<String, StorageError> {
-    let account = storage
+    let rows: Vec<_> = storage
         .list_messages_by_thread(child.thread_id)
         .await?
         .into_iter()
-        .rev()
-        .find(|message| {
-            message.turn_id == Some(child.id)
-                && message.origin == MessageOrigin::Platform
-                && message
-                    .content
-                    .starts_with(swage_agent::agent::STOPPED_EARLY_ACCOUNT_PREFIX)
-        })
-        .map(|message| message.content);
+        .filter(|message| message.turn_id == Some(child.id))
+        .collect();
+    let start = swage_storage::model::ending_account_start(&rows, |message| {
+        swage_storage::model::TurnRow {
+            reply: message.role == swage_core::Role::Assistant,
+            origin: message.origin,
+            delivered: message.delivered,
+        }
+    });
+    let account = (start < rows.len()).then(|| {
+        rows[start..]
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
     Ok(account
         .or_else(|| child.failure_message.clone())
         .unwrap_or_else(|| "the turn stopped short of completing".to_owned()))
@@ -740,7 +752,11 @@ mod tests {
         use swage_storage::model::NewToolCall;
         use swage_storage::store::ToolCallStore;
         let (storage, thread_id) = make_sqlite_with_thread().await;
-        for state in [TurnState::Completed, TurnState::Interrupted] {
+        for state in [
+            TurnState::Completed,
+            TurnState::Cancelled,
+            TurnState::Interrupted,
+        ] {
             let turn = storage
                 .create_turn(NewTurn {
                     thread_id,
@@ -791,10 +807,19 @@ mod tests {
                 .unwrap()
                 .pop()
                 .unwrap();
-            let (expected_result, expected_status) = if turn.state == TurnState::Completed {
-                (TOOL_RESULT_UNAVAILABLE, TOOL_RESULT_UNAVAILABLE_STATUS)
-            } else {
-                (INTERRUPTED_TOOL_RESULT, INTERRUPTED_TOOL_STATUS)
+            let (expected_result, expected_status) = match turn.state {
+                TurnState::Completed => (
+                    swage_storage::store::TOOL_RESULT_UNAVAILABLE,
+                    swage_storage::store::TOOL_RESULT_UNAVAILABLE_STATUS,
+                ),
+                TurnState::Cancelled => (
+                    swage_storage::store::CANCELLED_TOOL_RESULT,
+                    swage_storage::store::CANCELLED_TOOL_STATUS,
+                ),
+                _ => (
+                    swage_storage::store::INTERRUPTED_TOOL_RESULT,
+                    swage_storage::store::INTERRUPTED_TOOL_STATUS,
+                ),
             };
             assert_eq!(
                 call.status.as_deref(),
@@ -1954,6 +1979,7 @@ mod tests {
             .append_message(AppendMessage {
                 turn_id: Some(child.id),
                 origin: MessageOrigin::Platform,
+                delivered: true,
                 agent_id: "drafter".to_string(),
                 ..swage_storage::fixtures::append_message(
                     child.thread_id,
@@ -2495,6 +2521,11 @@ mod tests {
         assert_eq!(count, 1, "pending channel placeholder should be recovered");
         let recovered = storage.get_turn(pending_turn.id).await.unwrap().unwrap();
         assert_eq!(recovered.state, TurnState::Interrupted);
+        assert_eq!(
+            recovered.failure_message.as_deref(),
+            Some(TURN_RECOVERY_REASON),
+            "the record, not only the process log, says why the turn ended"
+        );
     }
 
     #[tokio::test]
