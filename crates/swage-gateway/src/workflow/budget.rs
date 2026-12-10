@@ -484,12 +484,10 @@ pub(super) fn terminal_budget_accounting_from_journal(
         if entry.status != "completed" {
             continue;
         }
-        let route = journal_entry_provider_route(entry).unwrap_or("default");
         let known_usage = entry.result.as_ref().and_then(journal_result_known_usage);
-        let ledger = if journal_entry_uses_fallback_budget(entry, budget) {
-            &mut accounting.default
-        } else {
-            accounting.ledger_mut(route)
+        let ledger = match journal_entry_provider_route(entry) {
+            Some(route) if budget.per_route.contains_key(route) => accounting.ledger_mut(route),
+            _ => &mut accounting.default,
         };
         if let Some(spent) = known_usage {
             ledger.spent = ledger.spent.saturating_add(spent);
