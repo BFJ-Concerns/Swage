@@ -1,296 +1,195 @@
 {
   "$defs": {
-    "Effort": {
-      "description": "Reasoning effort as the user means it: one provider-neutral intent,\nordered lowest to highest, resolved per model against that model's\ndeclared [`EffortCapability`] before anything reaches a provider.",
+    "ErrorCategory": {
+      "description": "Category of IPC error for diagnostics and recovery routing.",
       "oneOf": [
         {
-          "enum": [
-            "minimal",
-            "low",
-            "medium",
-            "high",
-            "xhigh",
-            "max"
-          ],
+          "const": "protocol",
+          "description": "Malformed message or unexpected sequence.",
           "type": "string"
         },
         {
-          "const": "off",
-          "description": "No reasoning at all — a true disable where the model has one.",
+          "const": "timeout",
+          "description": "Operation exceeded its deadline.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "A model request was refused.",
+          "type": "string"
+        },
+        {
+          "const": "tool_execution",
+          "description": "Tool execution failed in the agent process.",
+          "type": "string"
+        },
+        {
+          "const": "connection",
+          "description": "Transport-level failure (socket closed, broken pipe).",
           "type": "string"
         }
       ]
-    },
-    "EffortControl": {
-      "description": "The control a provider adapter puts on the wire.",
-      "oneOf": [
-        {
-          "description": "A named level the model accepts natively.",
-          "properties": {
-            "kind": {
-              "const": "level",
-              "type": "string"
-            },
-            "level": {
-              "$ref": "#/$defs/Effort"
-            }
-          },
-          "required": [
-            "kind",
-            "level"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "A numeric thinking budget, for a model whose control is a budget.",
-          "properties": {
-            "kind": {
-              "const": "budget",
-              "type": "string"
-            },
-            "tokens": {
-              "format": "uint32",
-              "minimum": 0,
-              "type": "integer"
-            }
-          },
-          "required": [
-            "kind",
-            "tokens"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Reasoning switched off through the model's own disable.",
-          "properties": {
-            "kind": {
-              "const": "disabled",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Reasoning switched on, for a model whose control is only a switch:\nit reasons at its own depth, since it takes no level.",
-          "properties": {
-            "kind": {
-              "const": "enabled",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "No control sent: the model declares none.",
-          "properties": {
-            "kind": {
-              "const": "omitted",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "type": "object"
-        }
-      ]
-    },
-    "EffortParameters": {
-      "additionalProperties": false,
-      "description": "Where a request puts a model's effort: the field its level goes in and\nthe field that switches its reasoning on or off. A model that names\nneither takes its level in its adapter's own field (`reasoning_effort`\non Chat Completions) and is switched off through that field's `none`.",
-      "properties": {
-        "level": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RequestParameter"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "The field the level's name is sent in; absent, the adapter's own."
-        },
-        "off_level": {
-          "description": "With no switch, the name the level's field is sent to switch\nreasoning off, as the model's listing spells it; absent, `none`.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "switch": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RequestParameter"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "The field sent `true` when reasoning is on and `false` when it is\noff; absent, nothing switches reasoning and `off` is sent as a level."
-        }
-      },
-      "type": "object"
-    },
-    "LlmRequest": {
-      "properties": {
-        "effort": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ResolvedEffort"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "max_tokens": {
-          "format": "uint32",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "messages": {
-          "description": "Each element is the complete serde representation of a\n`swage_core::ChatMessage`, including multimodal content and tool replay.",
-          "items": true,
-          "type": "array"
-        },
-        "metadata": true,
-        "model": {
-          "description": "The model named by the sender, if supplied.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "request_id": {
-          "type": "string"
-        },
-        "stop_sequences": {
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "temperature": {
-          "format": "double",
-          "type": [
-            "number",
-            "null"
-          ]
-        },
-        "tool_definitions": {
-          "description": "Provider tool definitions in order. An empty list exposes no tools.",
-          "items": true,
-          "type": "array"
-        }
-      },
-      "required": [
-        "request_id",
-        "messages",
-        "tool_definitions"
-      ],
-      "type": "object"
-    },
-    "ParameterPlacement": {
-      "description": "Where a request field sits.",
-      "oneOf": [
-        {
-          "const": "body",
-          "description": "At the top level of the request body.",
-          "type": "string"
-        },
-        {
-          "const": "chat_template_kwargs",
-          "description": "Inside the body's `chat_template_kwargs` object, which a server\nrunning an open model's chat template passes to the template.",
-          "type": "string"
-        }
-      ]
-    },
-    "RequestParameter": {
-      "additionalProperties": false,
-      "description": "One field of a request body, named by its key and where it sits.",
-      "properties": {
-        "key": {
-          "type": "string"
-        },
-        "placement": {
-          "$ref": "#/$defs/ParameterPlacement"
-        }
-      },
-      "required": [
-        "key",
-        "placement"
-      ],
-      "type": "object"
-    },
-    "ResolvedEffort": {
-      "description": "The outcome of resolving an intent against a capability — what was\nasked, what is sent, and whether the two differ.",
-      "properties": {
-        "clamped_to": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Effort"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "When the control expresses a different level from the request —\na clamp, or `off` on a model that cannot disable — the level the\ncontrol stands for; `None` when the request was honoured as is."
-        },
-        "control": {
-          "$ref": "#/$defs/EffortControl",
-          "description": "The control the adapter sends."
-        },
-        "note": {
-          "description": "A one-line account of any substitution, for the record.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "parameters": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/EffortParameters"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "The fields the model names for its effort, where it names any; the\ncontrol decides which of them the request writes. Absent, the\nadapter's own field carried the control."
-        },
-        "requested": {
-          "$ref": "#/$defs/Effort",
-          "description": "The intent as chosen."
-        }
-      },
-      "required": [
-        "requested",
-        "control"
-      ],
-      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "properties": {
-    "llm_request": {
-      "$ref": "#/$defs/LlmRequest"
+  "description": "All messages exchanged between the host and the sandboxed agent process.\n\nSerialised as newline-delimited JSON with a `\"kind\"` discriminator field.\nRequest-response pairs share a `request_id` for correlation across async\nboundaries. Lifecycle signals carry no `request_id`.",
+  "oneOf": [
+    {
+      "description": "Host dispatches a tool invocation to the agent.",
+      "properties": {
+        "kind": {
+          "const": "tool_call_request",
+          "type": "string"
+        },
+        "parameters": true,
+        "request_id": {
+          "type": "string"
+        },
+        "tool_name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "request_id",
+        "tool_name",
+        "parameters"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Agent returns the outcome of a tool invocation.",
+      "properties": {
+        "duration_ms": {
+          "description": "Wall-clock execution time in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "error": {
+          "description": "Present when the tool execution itself failed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "const": "tool_call_result",
+          "type": "string"
+        },
+        "output": true,
+        "request_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "request_id",
+        "output",
+        "duration_ms"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Host abandons an in-flight tool invocation — its turn was cancelled.\n\nThe agent drops the running execution, which stops any processes it\nstarted, and answers with a `ToolCallResult` carrying an error. A\ncancel naming a call that already finished is ignored.",
+      "properties": {
+        "kind": {
+          "const": "tool_call_cancel",
+          "type": "string"
+        },
+        "request_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "request_id"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Recognised so the host can reject the request by ID while a tool runs.",
+      "properties": {
+        "kind": {
+          "const": "llm_request",
+          "type": "string"
+        },
+        "request_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "request_id"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Agent signals that it has initialised and is ready to receive requests.",
+      "properties": {
+        "kind": {
+          "const": "ready",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Host requests a graceful shutdown.",
+      "properties": {
+        "kind": {
+          "const": "shutdown",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Agent acknowledges the shutdown request before exiting.",
+      "properties": {
+        "kind": {
+          "const": "shutdown_ack",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Either side reports a protocol or execution error.\n\n`request_id` is absent for connection-level errors that cannot be\ncorrelated with a specific in-flight request.",
+      "properties": {
+        "category": {
+          "$ref": "#/$defs/ErrorCategory"
+        },
+        "description": {
+          "type": "string"
+        },
+        "kind": {
+          "const": "error_message",
+          "type": "string"
+        },
+        "request_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "category",
+        "description"
+      ],
+      "type": "object"
     }
-  },
-  "required": [
-    "llm_request"
   ],
-  "title": "SandboxSurface",
-  "type": "object"
+  "title": "IpcMessage"
 }

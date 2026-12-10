@@ -1,6 +1,7 @@
 //! Child-process tool dispatch when bubblewrap is unavailable.
 //!
-//! The child receives a constructed environment and applies Landlock on Linux.
+//! The child receives a constructed environment. On Linux it applies Landlock
+//! where available. Without Landlock the fallback has no filesystem confinement.
 
 use std::sync::Arc;
 
@@ -212,7 +213,7 @@ impl Sandbox for FallbackSandbox {
     /// Dispatch a tool call to the sandboxed agent.
     ///
     /// Sends a `ToolCallRequest` and waits for the corresponding
-    /// `ToolCallResult`. Any model request receives a protocol error.
+    /// `ToolCallResult`. Any model request receives a provider error.
     async fn execute_tool(
         &self,
         tool_name: &str,
@@ -270,10 +271,10 @@ impl Sandbox for FallbackSandbox {
                     });
                 }
 
-                IpcMessage::LlmRequest(request) => {
+                IpcMessage::LlmRequest { request_id } => {
                     call.transport()
                         .send(&IpcMessage::ErrorMessage {
-                            request_id: Some(request.request_id),
+                            request_id: Some(request_id),
                             category: ErrorCategory::Provider,
                             description: "The tool sandbox does not serve model requests".into(),
                         })
@@ -569,19 +570,9 @@ mod tests {
 
         // The tool process attempts a model request.
         agent
-            .send(&IpcMessage::LlmRequest(
-                swage_protocol::sandbox::LlmRequest {
-                    request_id: "llm-1".into(),
-                    messages: vec![],
-                    model: None,
-                    effort: None,
-                    max_tokens: Some(100),
-                    temperature: None,
-                    stop_sequences: None,
-                    metadata: None,
-                    tool_definitions: vec![],
-                },
-            ))
+            .send(&IpcMessage::LlmRequest {
+                request_id: "llm-1".into(),
+            })
             .await
             .unwrap();
 

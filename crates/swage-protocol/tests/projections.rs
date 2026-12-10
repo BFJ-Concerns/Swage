@@ -626,7 +626,7 @@ fn plugin_provider_schema_is_regenerated() {
 
 #[test]
 fn sandbox_schema_is_regenerated() {
-    write_schema::<swage_protocol::sandbox::SandboxSurface>("sandbox.json");
+    write_schema::<swage_protocol::sandbox::IpcMessage>("sandbox.json");
 }
 
 fn write_schema<T: schemars::JsonSchema>(name: &str) {
