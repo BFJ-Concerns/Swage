@@ -102,12 +102,19 @@ pub(crate) async fn follow_listing(
     queried: &swage_config::ProviderEndpointConfig,
     listing: &[DiscoveredModel],
 ) -> Result<bool, ApiError> {
-    let mut unchanged = state.active_config().models.listings;
-    if unchanged
-        .follow(provider_id, queried, listing_entries(listing))
-        .is_empty()
     {
-        return Ok(false);
+        // Judged under the configuration lock, against the listing as saved:
+        // an answer that changes nothing is still the provider's latest read
+        // followed, so an older answer arriving after it is dropped.
+        let _config_update = state.config_updates.lock().await;
+        let mut unchanged = state.active_config().models.listings;
+        if unchanged
+            .follow(provider_id, queried, listing_entries(listing))
+            .is_empty()
+        {
+            state.listing_reads.follow(provider_id, read);
+            return Ok(false);
+        }
     }
     let mut superseded = false;
     let mut changed = false;
@@ -1155,6 +1162,60 @@ mod tests {
         let config = state.active_config();
         let listing = &config.models.listings.providers["local"].models;
         assert!(listing.contains_key("fresh") && !listing.contains_key("stale"));
+
+        // A newer answer that changes nothing still outranks an older one.
+        let older = state.listing_reads.begin();
+        let newer = state.listing_reads.begin();
+        let same = follow_listing(&state, &keys, newer, "local", &queried, &[named("fresh")])
+            .await
+            .unwrap();
+        assert!(!same, "the newer listing changes nothing");
+        let late = follow_listing(&state, &keys, older, "local", &queried, &[named("stale")])
+            .await
+            .unwrap();
+        assert!(!late, "the older listing, answered after it, is dropped");
+        let config = state.active_config();
+        let listing = &config.models.listings.providers["local"].models;
+        assert!(listing.contains_key("fresh") && !listing.contains_key("stale"));
+    }
+
+    /// Settings counts what each provider's saved listing names, models
+    /// that answer no chat included and dropped ones left out, as each read
+    /// changes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settings_counts_what_the_saved_listing_names() {
+        let listing = Arc::new(Mutex::new(Some(json!({"data": [
+            {"id": "a"}, {"id": "embedder", "type": "embedding"}
+        ]}))));
+        let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+        let home = SwageHomeGuard::new();
+        write_owners_file(&home, &base_url, "");
+        let state = started_from_file(&home);
+        read_listing_again(&state).await;
+        let counts = |state: &AppState| {
+            let state = state.clone();
+            async move {
+                crate::settings::load_settings(&state)
+                    .await
+                    .unwrap()
+                    .listed_model_counts
+            }
+        };
+        assert_eq!(counts(&state).await.get("local"), Some(&2));
+        assert!(
+            !state
+                .active_config()
+                .models
+                .entries
+                .contains_key("local/embedder")
+        );
+
+        *listing.lock().unwrap() = Some(json!({"data": [
+            {"id": "a"}, {"id": "b", "type": "embedding"}, {"id": "c", "type": "rerank"}
+        ]}));
+        read_listing_again(&state).await;
+        assert_eq!(counts(&state).await.get("local"), Some(&3));
+        server.abort();
     }
 
     /// A listing read from an endpoint the saved provider no longer reaches

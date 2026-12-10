@@ -158,8 +158,11 @@ function createdSchedule(topicId: string): Schedule {
 
 describe("SettingsPage", () => {
   let component: MountedComponent | undefined;
+  // What the mocked gateway's save answers of each provider's saved listing.
+  let listedCountsAfterSave: Record<string, number> = {};
 
   beforeEach(() => {
+    listedCountsAfterSave = {};
     window.localStorage.clear();
     vi.mocked(pluginsApi.listPlugins).mockReset().mockResolvedValue([]);
     vi.mocked(settingsApi.fetchProviderSecrets).mockReset().mockResolvedValue({ secrets: [], managed_backend: { status: "ready", detail: "", key_source: null } });
@@ -175,6 +178,7 @@ describe("SettingsPage", () => {
       model_effort_choices: {},
       default_model: payload.default_model,
       default_model_automatic: payload.default_model_automatic ?? false,
+      listed_model_counts: listedCountsAfterSave,
       generation_presets: payload.generation_presets,
       tools: { ...emptySettings().tools, ...payload.tools },
       hitl: payload.hitl ?? emptySettings().hitl,
@@ -369,6 +373,7 @@ describe("SettingsPage", () => {
     settings.models["proxy:MixedCase-Model"] = { provider_id: "proxy", model_id: "MixedCase-Model", aliases: [], generation_preset: null };
     settings.default_model = "proxy:MixedCase-Model";
     settings.default_provider = "proxy";
+    if (source === "stored") settings.listed_model_counts = { proxy: 1 };
     return settings;
   }
 
@@ -842,15 +847,32 @@ describe("SettingsPage", () => {
     expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].providers.proxy.adapter).toBe("ledger-provider/ledger");
   });
 
-  it("counts the models a saved provider's listing names that answer no chat", async () => {
-    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
-    vi.mocked(settingsApi.discoverModels).mockResolvedValue({
-      provider_id: "proxy",
-      models: [{ id: "MixedCase-Model" }, { id: "embedder", answers_chat: false }],
+  it("counts what a saved provider's listing names as the gateway last saved it, models that answer no chat included", async () => {
+    const settings = configuredProvider("stored");
+    settings.listed_model_counts = { proxy: 2 };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    const revision = writable(0);
+    const revisionValue = fromStore(revision);
+    component = mount(SettingsPage, {
+      target: document.body,
+      props: { tab: "providers", get settingsRevision() { return revisionValue.current; } },
     });
-    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
-    await vi.waitFor(() => expect(document.querySelector(".listing-note")?.textContent).toBe("The provider's listing names 2 models."));
+    const note = () => document.querySelector(".listing-note")?.textContent ?? null;
+    await vi.waitFor(() => expect(note()).toBe("The provider's listing names 2 models."));
+
+    // A background read adds embedding models: no row appears, the count
+    // follows the gateway's.
+    const live = configuredProvider("stored");
+    live.listed_model_counts = { proxy: 5 };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+    revision.set(1);
+    await vi.waitFor(() => expect(note()).toBe("The provider's listing names 5 models."));
+    const fewer = configuredProvider("stored");
+    fewer.listed_model_counts = { proxy: 3 };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(fewer);
+    revision.set(2);
+    await vi.waitFor(() => expect(note()).toBe("The provider's listing names 3 models."));
   });
 
   it("reads the listing again for the provider's current adapter", async () => {
@@ -920,17 +942,19 @@ describe("SettingsPage", () => {
     const note = () => document.querySelector(".listing-note")?.textContent ?? null;
     await vi.waitFor(() => expect(note()).toBe("The provider's listing names 1 model."));
 
+    listedCountsAfterSave = { proxy: 1 };
     vi.mocked(settingsApi.discoverModels).mockResolvedValue({
       provider_id: "proxy", models: [{ id: "rotated", name: "Rotated" }, { id: "other", name: "Other" }],
     });
     type(document.querySelector<HTMLInputElement>('input[type="password"]')!, "replacement");
     await flushUi();
     await vi.waitFor(() => expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("proxy", undefined, expect.objectContaining({ api_key_secret_ref: "secret:existing" })));
-    // The count follows the rows the gateway's change brings, not the
-    // answer to the read.
+    // The count follows the gateway's saved listing, which the change
+    // brings, not the answer to the read.
     await vi.waitFor(() => expect(note()).toBe("The provider's listing names 1 model."));
     const live = configuredProvider("stored");
     live.models["proxy/other"] = { provider_id: "proxy", model_id: "other", aliases: [], generation_preset: null, from_listing: true };
+    live.listed_model_counts = { proxy: 2 };
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
     revision.set(1);
     await vi.waitFor(() => expect(note()).toBe("The provider's listing names 2 models."));

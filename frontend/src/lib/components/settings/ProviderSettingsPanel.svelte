@@ -169,20 +169,12 @@
   // How many models the listing of a provider not yet saved names; nothing
   // it names becomes a row until the provider is saved.
   let unsavedListedCount = $state(0);
-  // The models the last read of the listing names that answer no chat:
-  // they are never offered, so no row counts them.
-  let listedWithoutChat = $state<string[]>([]);
-  // What a saved provider's listing names, counted from the rows the page
-  // holds, so a read that adds or drops a model is counted with its rows,
-  // and the models it names that answer no chat.
+  // What a saved provider's listing names, as the gateway last saved it,
+  // models that answer no chat included; the page takes the gateway's
+  // count again whenever a listing read changes it.
   const listedCount = $derived(discoveredFrom === discoverySource(selectedProvider) && discovered
     ? selectedProvider in savedProviders
-      ? new Set([
-        ...Object.values(settings.models)
-          .filter((model) => model.provider_id === selectedProvider && !model.missing_from_listing)
-          .map((model) => model.model_id),
-        ...listedWithoutChat,
-      ]).size
+      ? settings.listed_model_counts?.[selectedProvider] ?? null
       : unsavedListedCount
     : null);
   // Discover again after Settings accepts a changed endpoint or credential,
@@ -224,7 +216,6 @@
       const response = await discoverModels(selectedProvider, undefined, discoveryDraft);
       if (request !== discoveryRequest || source !== discoverySource(selectedProvider)) return;
       unsavedListedCount = response.models.length;
-      listedWithoutChat = response.models.filter((model) => model.answers_chat === false).map((model) => model.id);
       discovered = true;
       error = null;
     } catch (err) {

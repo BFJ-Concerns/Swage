@@ -1934,7 +1934,13 @@ Settings discovery and a plugin adapter's `models()` both return.
   `follow_model_listing`, `SettingsEntity::ModelProvider`) and writes
   nothing when nothing changed. Each read takes a `ListingRead` from
   `AppState::listing_reads` before its request; `follow_listing` drops a
-  listing older than the provider's latest followed read. Triggers: `discover_models` for
+  listing older than the provider's latest followed read, and an answer
+  that changes nothing is marked followed under the configuration lock.
+  `SettingsResponse.listed_model_counts` counts each provider's saved
+  listing (models not `missing`, non-chat included) for the provider
+  panel. A default key no listing names is served by
+  `listing_key_readings` only where one provider could have written it;
+  with two, load validation names both readings. Triggers: `discover_models` for
   a saved endpoint (no draft, or a draft naming the saved endpoint and
   credential), and `spawn_periodic_refresh` (at start, then hourly, every
   non-Codex provider; started in `startup.rs`, aborted at shutdown). A

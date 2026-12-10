@@ -129,8 +129,23 @@ fn settings_from_config(
             (id.clone(), choices)
         })
         .collect();
+    let listed_model_counts = config
+        .providers
+        .entries
+        .iter()
+        .filter_map(|(id, provider)| {
+            let listing = config.models.listings.for_provider(id, provider)?;
+            let named = listing
+                .models
+                .values()
+                .filter(|model| !model.missing)
+                .count();
+            Some((id.clone(), u32::try_from(named).unwrap_or(u32::MAX)))
+        })
+        .collect();
     Ok(SettingsResponse {
         providers,
+        listed_model_counts,
         model_effort_choices,
         default_provider: config.providers.default.clone(),
         models,
@@ -279,6 +294,7 @@ fn install_snapshot(
         "providers",
         "models",
         "model_effort_choices",
+        "listed_model_counts",
         "default_provider",
         "can_restart",
         "restart_required",
@@ -1563,6 +1579,7 @@ fn settings_response_from_saved_config(
         model_effort_choices: Default::default(),
         default_model,
         default_model_automatic: false,
+        listed_model_counts: Default::default(),
         generation_presets: wire_from_config(generation_presets),
         sandbox: wire_from_config(sandbox),
         runtime: active_config.runtime,

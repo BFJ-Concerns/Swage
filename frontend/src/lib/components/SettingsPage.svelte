@@ -353,6 +353,7 @@
       if (destroyed || revision !== settingsRevision || isPersisting || saved !== baseline || !settings) return;
       adoptCatalogue(settings, baseline, live);
       settings.providers = adoptRows(settings.providers, baseline.providers, live.providers);
+      settings.listed_model_counts = live.listed_model_counts;
       saved = {
         ...baseline,
         providers: live.providers,
@@ -362,6 +363,7 @@
         default_model: live.default_model,
         default_model_automatic: live.default_model_automatic,
         default_provider: live.default_provider,
+        listed_model_counts: live.listed_model_counts,
       };
       const previous = JSON.parse(savedRequest) as SettingsPayload;
       adoptCatalogue(previous, baseline, live);
@@ -406,6 +408,7 @@
       adoptCatalogue(settings, request, answer);
       adoptCatalogue(stored, request, answer);
       settings.restart_required = answer.restart_required;
+      settings.listed_model_counts = answer.listed_model_counts;
       settings.can_restart = answer.can_restart;
       saved = answer;
       savedRequest = requestKey(stored);

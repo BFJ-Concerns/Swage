@@ -9824,6 +9824,15 @@
           "judge": {
             "$ref": "#/components/schemas/JudgeConfig"
           },
+          "listed_model_counts": {
+            "additionalProperties": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": "How many models each provider's saved listing names as last read,\nthose that answer no chat and so are never offered included. A\nprovider whose listing has not been read from its endpoint has none.",
+            "type": "object"
+          },
           "memory": {
             "$ref": "#/components/schemas/MemoryConfig"
           },
@@ -9870,6 +9879,7 @@
         },
         "required": [
           "providers",
+          "listed_model_counts",
           "default_provider",
           "models",
           "model_effort_choices",

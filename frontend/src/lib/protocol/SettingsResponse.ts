@@ -16,7 +16,13 @@ import type { SessionsConfig } from "./SessionsConfig";
 import type { ToolConfig } from "./ToolConfig";
 import type { VoiceConfig } from "./VoiceConfig";
 
-export type SettingsResponse = { providers: { [key in string]: ProviderSettings }, default_provider: string, models: { [key in string]: ModelSettings },
+export type SettingsResponse = { providers: { [key in string]: ProviderSettings },
+/**
+ * How many models each provider's saved listing names as last read,
+ * those that answer no chat and so are never offered included. A
+ * provider whose listing has not been read from its endpoint has none.
+ */
+listed_model_counts: { [key in string]: number }, default_provider: string, models: { [key in string]: ModelSettings },
 /**
  * What each catalogue entry offers someone choosing its effort, as the
  * configured provider serves it.

@@ -894,6 +894,10 @@ pub use super::runtime_settings::{
 #[ts(optional_fields = nullable)]
 pub struct SettingsResponse {
     pub providers: BTreeMap<String, ProviderSettings>,
+    /// How many models each provider's saved listing names as last read,
+    /// those that answer no chat and so are never offered included. A
+    /// provider whose listing has not been read from its endpoint has none.
+    pub listed_model_counts: BTreeMap<String, u32>,
     pub default_provider: String,
     pub models: BTreeMap<String, ModelSettings>,
     /// What each catalogue entry offers someone choosing its effort, as the
