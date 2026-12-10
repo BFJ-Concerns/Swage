@@ -255,43 +255,80 @@ fn resolve_layers(
     Ok(resolved)
 }
 
-/// Name each catalogue refusal of an overlay against the layer file that
-/// brought it: the first file in `files` (each with the length of `chain`
-/// that ends with it) whose chain, resolved alone, already refuses it. A
-/// refusal the running base alone held keeps naming the data root.
+/// Name each catalogue refusal of an overlay against the layer files that
+/// bring it. A file brings a refusal that it makes alone, laid over the
+/// running base (`chain[0]`), so a topic file and an agent file beneath it
+/// that each break the same way are both named. A refusal no file makes
+/// alone is named against the first file whose chain makes it, and one the
+/// running base alone makes keeps naming the data root. Each of `files`
+/// carries the length of `chain` that ends with it.
 fn name_layer_files(
-    problems: &mut [ConfigProblem],
+    problems: &mut Vec<ConfigProblem>,
     chain: &[PartialConfig],
     files: &[(usize, PathBuf)],
     root: &Path,
 ) {
     let key = |problem: &ConfigProblem| (problem.field_path.clone(), problem.kind.to_string());
-    let introduced: Vec<(&PathBuf, Vec<_>)> = files
+    let refused = |layers: Vec<PartialConfig>| -> Vec<_> {
+        let resolved = merge::resolve(merge::merge_chain(layers));
+        validation::validate_resolved_catalog_references(&resolved, root)
+            .iter()
+            .map(key)
+            .collect()
+    };
+    let base = refused(chain[..1].to_vec());
+    let alone: Vec<(&PathBuf, Vec<_>)> = files
         .iter()
         .map(|(length, file)| {
-            let partial = merge::merge_chain(chain[..*length].to_vec());
-            let refused =
-                validation::validate_resolved_catalog_references(&merge::resolve(partial), root);
-            (file, refused.iter().map(key).collect())
+            (
+                file,
+                refused(vec![chain[0].clone(), chain[length - 1].clone()]),
+            )
         })
         .collect();
-    for problem in problems {
-        let problem_key = key(problem);
-        if let Some((file, _)) = introduced
+    let cumulative: Vec<(&PathBuf, Vec<_>)> = files
+        .iter()
+        .map(|(length, file)| (file, refused(chain[..*length].to_vec())))
+        .collect();
+    let mut named = Vec::new();
+    for problem in problems.drain(..) {
+        let problem_key = key(&problem);
+        if base.contains(&problem_key) {
+            named.push(problem);
+            continue;
+        }
+        let mut bringing: Vec<&PathBuf> = alone
             .iter()
-            .find(|(_, refused)| refused.contains(&problem_key))
-        {
-            problem.file_path = (*file).clone();
+            .filter(|(_, refused)| refused.contains(&problem_key))
+            .map(|(file, _)| *file)
+            .collect();
+        if bringing.is_empty() {
+            bringing.extend(
+                cumulative
+                    .iter()
+                    .find(|(_, refused)| refused.contains(&problem_key))
+                    .map(|(file, _)| *file),
+            );
+        }
+        match bringing.as_slice() {
+            [] => named.push(problem),
+            files => named.extend(files.iter().map(|file| ConfigProblem {
+                file_path: (*file).clone(),
+                ..problem.clone()
+            })),
         }
     }
+    *problems = named;
 }
 
 /// What the chain's last layer makes the declared sections refuse once
 /// merged over the layers beneath it, named against that layer's file. A
 /// topic or agent file is sparse: a field it leaves out is inherited, so its
 /// values are judged only in the configuration they produce. A refusal the
-/// layers beneath already held belongs to them, not to this file. The chain
-/// includes the overlay under test as its last element.
+/// layers beneath already held belongs to them, unless this file makes it
+/// alone over the chain's first layer, which the first layer alone does
+/// not: an agent file that breaks as its topic's does is named too. The
+/// chain includes the overlay under test as its last element.
 pub fn scoped_overlay_problems(chain: &[PartialConfig], path: &Path) -> Vec<ConfigProblem> {
     let runtime_problems = |layers: &[PartialConfig]| {
         layers
@@ -303,13 +340,23 @@ pub fn scoped_overlay_problems(chain: &[PartialConfig], path: &Path) -> Vec<Conf
             .resolve()
             .problems()
     };
-    let Some((_, ancestors)) = chain.split_last() else {
+    let Some((overlay, ancestors)) = chain.split_last() else {
         return Vec::new();
     };
     let inherited = runtime_problems(ancestors);
+    let made_alone = match ancestors {
+        [first, _, ..] => {
+            let first_alone = runtime_problems(std::slice::from_ref(first));
+            runtime_problems(&[first.clone(), overlay.clone()])
+                .into_iter()
+                .filter(|problem| !first_alone.contains(problem))
+                .collect()
+        }
+        _ => Vec::new(),
+    };
     runtime_problems(chain)
         .into_iter()
-        .filter(|problem| !inherited.contains(problem))
+        .filter(|problem| !inherited.contains(problem) || made_alone.contains(problem))
         .map(|problem| ConfigProblem {
             file_path: path.to_path_buf(),
             field_path: Some(problem.field),

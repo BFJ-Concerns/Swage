@@ -14,11 +14,46 @@ use std::path::{Path, PathBuf};
 use swage_config::{RESERVED_WORKFLOW_AGENT_ID, ResolvedConfig};
 use swage_core::scope::ScopeLocation;
 
+/// What the topic and agent files would refuse under `next` where it
+/// changes a provider's protocol or removes a provider or model of
+/// `previous` (see [`files_refused_after`]); nothing for any other change.
+pub(super) fn refusals(
+    root: &Path,
+    previous: &ResolvedConfig,
+    next: &ResolvedConfig,
+) -> Vec<String> {
+    let protocol_changed_or_removed = previous.providers.entries.iter().any(|(id, before)| {
+        next.providers
+            .entries
+            .get(id)
+            .is_none_or(|provider| before.protocol != provider.protocol)
+    });
+    let model_removed = previous
+        .models
+        .entries
+        .keys()
+        .any(|key| !next.models.entries.contains_key(key));
+    if protocol_changed_or_removed || model_removed {
+        files_refused_after(root, previous, next)
+    } else {
+        Vec::new()
+    }
+}
+
+/// The refusal a settings save gives for `refused`.
+pub(super) fn describe(refused: &[String]) -> String {
+    format!(
+        "a topic's or agent's own configuration would no longer load under this provider change; change it there first: {}",
+        refused.join("; ")
+    )
+}
+
 /// What the topic and agent files that load under `previous` would refuse
 /// under `next`, one line per refusal, each naming the file it is in. A
 /// file whose scope already refused under `previous` is not this change's
-/// doing and is left out.
-pub(super) fn files_refused_after(
+/// doing and is left out, as is a refusal of `next`'s own that names the
+/// data root rather than a file of the scope.
+fn files_refused_after(
     root: &Path,
     previous: &ResolvedConfig,
     next: &ResolvedConfig,
@@ -34,7 +69,11 @@ pub(super) fn files_refused_after(
         // Each refusal names the file that brought it, so a topic's own is
         // met again under each of its agents and is named once.
         if let Err(error) = resolve(next) {
-            for problem in error.problems {
+            for problem in error
+                .problems
+                .into_iter()
+                .filter(|problem| problem.file_path != root)
+            {
                 let refusal = problem.to_string();
                 if !refusals.contains(&refusal) {
                     refusals.push(refusal);
@@ -126,6 +165,23 @@ mod tests {
         std::fs::write(file, text).unwrap();
     }
 
+    fn two_providers() -> swage_protocol::client::settings::SaveSettingsRequest {
+        serde_json::from_value(json!({
+            "default_provider": "local",
+            "providers": {
+                "local": {"protocol": "openai", "base_url": "http://127.0.0.1:65535/v1"},
+                "spare": {"protocol": "openai", "base_url": "http://127.0.0.1:65534/v1"},
+            },
+            "default_model": "local:plain",
+            "models": {
+                "local:plain": {"provider_id": "local", "model_id": "plain", "aliases": []},
+                "spare:plain": {"provider_id": "spare", "model_id": "plain", "aliases": []},
+            },
+            "generation_presets": {},
+        }))
+        .unwrap()
+    }
+
     const SHORT_REPLIES_ROW: &str = "[models.entries.brief]\nprovider_id = \"local\"\n\
         model_id = \"plain\"\n[models.entries.brief.capabilities]\nshort_replies = true\n";
 
@@ -165,6 +221,79 @@ mod tests {
         assert!(!error.contains(&orchard.display().to_string()), "{error}");
     }
 
+    /// A topic's file and an agent's file beneath it that each break the
+    /// same way are both named: the topic's refusal does not stand for the
+    /// agent's, whether the change is a protocol's or a provider's removal.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_file_broken_as_its_topics_is_named_too() {
+        let home = SwageHomeGuard::new();
+        let state = state_at(&home);
+        crate::settings::save_settings(&state, settings("openai-responses"))
+            .await
+            .unwrap();
+        let topic = home.path().join("topics/orchard/config.toml");
+        let agent = home.path().join("topics/orchard/agents/scribe/config.toml");
+        for file in [&topic, &agent] {
+            write(file, SHORT_REPLIES_ROW);
+        }
+        let error = crate::settings::save_settings(&state, settings("openai"))
+            .await
+            .unwrap_err()
+            .to_string();
+        for file in [&topic, &agent] {
+            assert!(error.contains(&file.display().to_string()), "{error}");
+        }
+
+        for file in [&topic, &agent] {
+            std::fs::remove_file(file).unwrap();
+        }
+        crate::settings::save_settings(&state, two_providers())
+            .await
+            .unwrap();
+        let spare_default = "[models]\ndefault = \"own\"\n\
+             [models.entries.own]\nprovider_id = \"spare\"\nmodel_id = \"plain\"\n";
+        for file in [&topic, &agent] {
+            write(file, spare_default);
+        }
+        let error = crate::settings::save_settings(&state, settings("openai"))
+            .await
+            .unwrap_err()
+            .to_string();
+        for file in [&topic, &agent] {
+            assert!(error.contains(&file.display().to_string()), "{error}");
+        }
+    }
+
+    /// A save the install's own file refuses also names each topic or agent
+    /// file the change would break, so one answer says everything.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_of_the_install_file_names_the_scope_files_too() {
+        let home = SwageHomeGuard::new();
+        let state = state_at(&home);
+        let with_short_replies = |protocol: &str| {
+            let mut document = settings(protocol);
+            document
+                .models
+                .get_mut("local:plain")
+                .unwrap()
+                .capabilities
+                .short_replies = Some(true);
+            document
+        };
+        crate::settings::save_settings(&state, with_short_replies("openai-responses"))
+            .await
+            .unwrap();
+        let topic = home.path().join("topics/orchard/config.toml");
+        write(&topic, SHORT_REPLIES_ROW);
+
+        let error = crate::settings::save_settings(&state, with_short_replies("openai"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("local:plain"), "{error}");
+        assert!(error.contains(&topic.display().to_string()), "{error}");
+    }
+
     /// The guard reads the files the loader reads: a directory named for
     /// the reserved workflow identity is no agent's, so its file is not
     /// judged.
@@ -194,21 +323,7 @@ mod tests {
     async fn removing_a_provider_a_scope_file_names_is_refused() {
         let home = SwageHomeGuard::new();
         let state = state_at(&home);
-        let two: swage_protocol::client::settings::SaveSettingsRequest =
-            serde_json::from_value(json!({
-                "default_provider": "local",
-                "providers": {
-                    "local": {"protocol": "openai", "base_url": "http://127.0.0.1:65535/v1"},
-                    "spare": {"protocol": "openai", "base_url": "http://127.0.0.1:65534/v1"},
-                },
-                "default_model": "local:plain",
-                "models": {
-                    "local:plain": {"provider_id": "local", "model_id": "plain", "aliases": []},
-                    "spare:plain": {"provider_id": "spare", "model_id": "plain", "aliases": []},
-                },
-                "generation_presets": {},
-            }))
-            .unwrap();
+        let two = two_providers();
         crate::settings::save_settings(&state, two).await.unwrap();
         let file = home.path().join("topics/orchard/config.toml");
         write(

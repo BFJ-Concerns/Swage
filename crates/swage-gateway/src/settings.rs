@@ -813,7 +813,7 @@ pub(crate) async fn change_catalogue_with_keys(
     let mut partial = read_partial_config(&path).await?;
     partial.providers = Some(swage_config::merge::PartialProviderCatalogConfig {
         default: Some(default_provider.clone()),
-        entries: Some(providers),
+        entries: Some(providers.clone()),
     });
     partial.models = Some(swage_config::merge::PartialModelCatalogConfig {
         default: Some(default_model.clone()),
@@ -842,10 +842,28 @@ pub(crate) async fn change_catalogue_with_keys(
         &path,
     ));
     if !problems.is_empty() {
-        let problems: Vec<String> = problems.iter().map(ToString::to_string).collect();
+        // Everything the change would break is named at once: the
+        // install's own file, and each topic's or agent's beside it.
+        let next = next_runtime_config(
+            &previous_config,
+            NextCatalogue {
+                default_provider: default_provider.clone(),
+                providers: providers.clone(),
+                default_model: default_model.clone(),
+                models: models.clone(),
+                listings: listings.clone(),
+                generation_presets: generation_presets.clone(),
+                runtime: next_runtime.clone(),
+            },
+        );
+        let mut reasons: Vec<String> = problems.iter().map(ToString::to_string).collect();
+        let refused = scope_files::refusals(&state.config_root, &previous_config, &next);
+        if !refused.is_empty() {
+            reasons.push(scope_files::describe(&refused));
+        }
         return Err(ApiError::validation(format!(
             "invalid settings: {}",
-            problems.join("; ")
+            reasons.join("; ")
         )));
     }
     if let Some(parent) = path.parent() {
@@ -878,51 +896,26 @@ pub(crate) async fn change_catalogue_with_keys(
         .as_ref()
         .and_then(|providers| providers.entries.as_ref())
         .expect("settings save always writes provider entries");
-    let mut runtime_config = previous_config.clone();
-    runtime_config.providers.default = default_provider;
-    runtime_config.providers.entries = saved_providers.clone();
     let listings_changed = listings != previous_config.models.listings;
-    runtime_config.models = swage_config::ModelCatalogConfig {
-        default: default_model,
-        entries: models,
-        withheld: HashMap::new(),
-        listings,
-    };
-    runtime_config.models.serve(&runtime_config.providers);
-    runtime_config.generation.presets = generation_presets;
-    runtime_config.runtime = next_runtime;
+    let runtime_config = next_runtime_config(
+        &previous_config,
+        NextCatalogue {
+            default_provider,
+            providers: saved_providers.clone(),
+            default_model,
+            models,
+            listings,
+            generation_presets,
+            runtime: next_runtime,
+        },
+    );
 
-    // What a topic's or agent's own model row may set depends on its
-    // provider's protocol, and such a file may name a provider or model
-    // the install defines, so a protocol change or a removal is judged
-    // against those files too, where the catalogue validation above sees
-    // only the install's own.
-    let protocol_changed_or_removed =
-        previous_config
-            .providers
-            .entries
-            .iter()
-            .any(|(id, previous)| {
-                runtime_config
-                    .providers
-                    .entries
-                    .get(id)
-                    .is_none_or(|provider| previous.protocol != provider.protocol)
-            });
-    let model_removed = previous_config
-        .models
-        .entries
-        .keys()
-        .any(|key| !runtime_config.models.entries.contains_key(key));
-    if protocol_changed_or_removed || model_removed {
-        let refused =
-            scope_files::files_refused_after(&state.config_root, &previous_config, &runtime_config);
-        if !refused.is_empty() {
-            return Err(ApiError::validation(format!(
-                "invalid settings: a topic's or agent's own configuration would no longer load under this provider change; change it there first: {}",
-                refused.join("; ")
-            )));
-        }
+    let refused = scope_files::refusals(&state.config_root, &previous_config, &runtime_config);
+    if !refused.is_empty() {
+        return Err(ApiError::validation(format!(
+            "invalid settings: {}",
+            scope_files::describe(&refused)
+        )));
     }
 
     let response = settings_from_config(runtime_config.clone(), false, state.managed_gateway)?;
@@ -1274,6 +1267,37 @@ pub(crate) async fn list_models(
         }
     };
     named_models(models)
+}
+
+/// What a settings save makes of the catalogue and runtime settings.
+struct NextCatalogue {
+    default_provider: String,
+    providers: HashMap<String, swage_config::ProviderEndpointConfig>,
+    default_model: String,
+    models: HashMap<String, swage_config::ModelEndpointConfig>,
+    listings: swage_config::ModelListings,
+    generation_presets: HashMap<String, swage_config::GenerationPresetConfig>,
+    runtime: swage_protocol::client::runtime_settings::RuntimeSettings,
+}
+
+/// The running configuration a save of `next` over `previous` produces.
+fn next_runtime_config(
+    previous: &swage_config::ResolvedConfig,
+    next: NextCatalogue,
+) -> swage_config::ResolvedConfig {
+    let mut config = previous.clone();
+    config.providers.default = next.default_provider;
+    config.providers.entries = next.providers;
+    config.models = swage_config::ModelCatalogConfig {
+        default: next.default_model,
+        entries: next.models,
+        withheld: HashMap::new(),
+        listings: next.listings,
+    };
+    config.models.serve(&config.providers);
+    config.generation.presets = next.generation_presets;
+    config.runtime = next.runtime;
+    config
 }
 
 /// The models a listing names by an id that is not blank. A listing that
