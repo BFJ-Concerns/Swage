@@ -412,10 +412,7 @@ mod tests {
             ProviderListing {
                 endpoint,
                 models: BTreeMap::from([
-                    (
-                        "chat".to_owned(),
-                        ListedModel::default(),
-                    ),
+                    ("chat".to_owned(), ListedModel::default()),
                     (
                         "asr".to_owned(),
                         ListedModel {

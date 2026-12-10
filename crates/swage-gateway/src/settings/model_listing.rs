@@ -99,7 +99,9 @@ fn read_reasoning_without_levels(entry: &Value) -> ListedCapabilities {
     let names_reasoning = |key: &str| {
         strings(entry.get(key)).is_some_and(|names| names.iter().any(|name| name == "reasoning"))
     };
-    let reasoning = entry.get("reasoning").filter(|reasoning| reasoning.is_object());
+    let reasoning = entry
+        .get("reasoning")
+        .filter(|reasoning| reasoning.is_object());
     let reasons = names_reasoning("supported_features")
         || names_reasoning("supported_parameters")
         || reasoning.is_some_and(|reasoning| reasoning.get("default_enabled").is_some());
@@ -132,12 +134,18 @@ fn read_openrouter(entry: &Value) -> ListedCapabilities {
         .unwrap_or_default();
     // `architecture.modality` reads `<inputs>-><outputs>`, each joined by
     // `+`, where a listing gives no output list of its own.
-    let output_modalities = strings(entry.pointer("/architecture/output_modalities")).or_else(|| {
-        string(entry.pointer("/architecture/modality")).and_then(|modality| {
-            let (_, outputs) = modality.split_once("->")?;
-            Some(outputs.split('+').map(|output| output.trim().to_ascii_lowercase()).collect())
-        })
-    });
+    let output_modalities =
+        strings(entry.pointer("/architecture/output_modalities")).or_else(|| {
+            string(entry.pointer("/architecture/modality")).and_then(|modality| {
+                let (_, outputs) = modality.split_once("->")?;
+                Some(
+                    outputs
+                        .split('+')
+                        .map(|output| output.trim().to_ascii_lowercase())
+                        .collect(),
+                )
+            })
+        });
     ListedCapabilities {
         context_window: tokens(entry.pointer("/top_provider/context_length")),
         output_limit: tokens(entry.pointer("/top_provider/max_completion_tokens")),
@@ -505,7 +513,11 @@ mod tests {
             json!({"id": "o", "supported_parameters": ["tools", "reasoning"]}),
         ] {
             let model = only(json!({"data": [entry]}));
-            assert_eq!(model.listed.effort, Some(EffortCapability::Switch), "{model:?}");
+            assert_eq!(
+                model.listed.effort,
+                Some(EffortCapability::Switch),
+                "{model:?}"
+            );
             assert_eq!(model.listed.reasons, Some(true), "{model:?}");
         }
         let mandatory = only(json!({"data": [{
@@ -518,14 +530,22 @@ mod tests {
             "id": "n", "supported_parameters": ["reasoning"],
             "reasoning": {"supported_efforts": ["low", "high"]}
         }]}));
-        assert!(matches!(named.listed.effort, Some(EffortCapability::Levels { .. })));
+        assert!(matches!(
+            named.listed.effort,
+            Some(EffortCapability::Levels { .. })
+        ));
         // llama-swap's own `reasoning: false` is not overridden.
         let none = only(json!({"data": [{
             "id": "l", "supported_features": ["reasoning"], "meta": {"llamaswap": {"reasoning": false}}
         }]}));
         assert_eq!(none.listed.effort, Some(EffortCapability::None));
         assert_eq!(none.listed.reasons, Some(false));
-        assert!(only(json!({"data": [{"id": "q"}]})).listed.reasons.is_none());
+        assert!(
+            only(json!({"data": [{"id": "q"}]}))
+                .listed
+                .reasons
+                .is_none()
+        );
     }
 
     #[test]
@@ -533,25 +553,39 @@ mod tests {
         let answers = |entry: Value| only(json!({"data": [entry]})).listed.answers_chat;
         // llama-swap: a speech recogniser takes no text in.
         assert_eq!(
-            answers(json!({"id": "asr", "meta": {"llamaswap": {"input": ["audio"], "type": "model"}}})),
+            answers(
+                json!({"id": "asr", "meta": {"llamaswap": {"input": ["audio"], "type": "model"}}})
+            ),
             Some(false)
         );
         assert_eq!(
-            answers(json!({"id": "emb", "meta": {"llamaswap": {"input": ["text"], "type": "embedding"}}})),
+            answers(
+                json!({"id": "emb", "meta": {"llamaswap": {"input": ["text"], "type": "embedding"}}})
+            ),
             Some(false)
         );
         // An embedding entry that says nothing of its kind is offered as before.
         assert_eq!(
-            answers(json!({"id": "plain", "meta": {"llamaswap": {"input": ["text"], "type": "model"}}})),
+            answers(
+                json!({"id": "plain", "meta": {"llamaswap": {"input": ["text"], "type": "model"}}})
+            ),
             None
         );
         // OpenRouter's architecture, as an output list or a modality string.
         assert_eq!(
-            answers(json!({"id": "e", "architecture": {"input_modalities": ["text"], "output_modalities": ["embeddings"]}})),
+            answers(
+                json!({"id": "e", "architecture": {"input_modalities": ["text"], "output_modalities": ["embeddings"]}})
+            ),
             Some(false)
         );
-        assert_eq!(answers(json!({"id": "m", "architecture": {"modality": "text->embedding"}})), Some(false));
-        assert_eq!(answers(json!({"id": "t", "architecture": {"modality": "text+image->text"}})), None);
+        assert_eq!(
+            answers(json!({"id": "m", "architecture": {"modality": "text->embedding"}})),
+            Some(false)
+        );
+        assert_eq!(
+            answers(json!({"id": "t", "architecture": {"modality": "text+image->text"}})),
+            None
+        );
         // A server naming each model's kind under `type`.
         assert_eq!(answers(json!({"id": "r", "type": "rerank"})), Some(false));
         assert_eq!(answers(json!({"id": "c", "type": "chat"})), Some(true));

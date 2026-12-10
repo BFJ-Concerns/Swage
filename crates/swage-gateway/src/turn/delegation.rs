@@ -1498,8 +1498,11 @@ impl DelegationHandler for GatewayDelegationHandler {
         )
         .await;
         target_agent_config.model_id = Some(selection.model_id.clone());
-        let output_limit =
-            delegated_output_limit(&target_resolved, child_provider.as_ref(), &mut target_agent_config);
+        let output_limit = delegated_output_limit(
+            &target_resolved,
+            child_provider.as_ref(),
+            &mut target_agent_config,
+        );
         // The child's tool output is saved where its configuration puts it,
         // made before the child's session exists; recorded with the session,
         // a later turn in the child's conversation reads the images its tools
