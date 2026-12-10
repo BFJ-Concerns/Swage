@@ -170,6 +170,8 @@ impl swage_storage::ProviderRoundStore for MockStorage {
             .retain(|(turn, kept)| !(*turn == turn_id && kept.round == round));
         db.provider_round_text
             .push((turn_id, swage_storage::ProviderRoundText { round, text }));
+        db.provider_round_text_recorded_at
+            .insert((turn_id, round), chrono::Utc::now());
         db.provider_round_reasoning
             .retain(|(turn, kept)| !(*turn == turn_id && kept.round == round));
         db.provider_round_reasoning
@@ -606,6 +608,12 @@ pub(crate) struct InMemoryDb {
     /// When each tool call was settled, which the SQLite store keeps in a
     /// column the record does not carry; a branch cut reads it.
     pub(crate) tool_call_settled_at: HashMap<Uuid, chrono::DateTime<chrono::Utc>>,
+    /// When each provider round's reply text was recorded, by turn and
+    /// round, which SQLite keeps beside the text; a branch cut reads it.
+    pub(crate) provider_round_text_recorded_at: HashMap<(Uuid, i64), chrono::DateTime<chrono::Utc>>,
+    /// When each of a turn's step-failure notices was recorded, in the
+    /// order the turn lists them; a branch cut reads it.
+    pub(crate) step_failure_notice_recorded_at: HashMap<Uuid, Vec<chrono::DateTime<chrono::Utc>>>,
     pub(crate) snapshots: HashMap<Uuid, (String, chrono::DateTime<chrono::Utc>)>,
     pub(crate) approvals: HashMap<Uuid, ApprovalRequest>,
     pub(crate) audit_events: Vec<swage_storage::AuditEvent>,
@@ -634,10 +642,14 @@ impl InMemoryDb {
     /// Copy the parent turn `turn_id` onto the branch thread as the SQLite
     /// store does, returning the copy's id, or `None` where the store leaves
     /// the turn behind (a live request whose reply is not in the prefix).
+    ///
     /// The turn keeps its recorded outcome only when every message it wrote
-    /// is in the prefix and it recorded nothing after the cut; otherwise it
-    /// becomes a branch prefix carrying the reply the prefix holds and the
-    /// tool calls made by the cut, with results settled by then.
+    /// is in the prefix and it recorded nothing after the cut: no tool call
+    /// made or settled, no provider round text, no step-failure notice.
+    /// Otherwise it becomes a branch prefix carrying the reply the prefix
+    /// holds, the request text of the inputs the prefix holds, and the work
+    /// recorded by the cut: tool calls made by then, with results settled by
+    /// then, provider round text and reasoning, and step-failure notices.
     fn branch_turn(
         &mut self,
         turn_id: Uuid,
@@ -652,13 +664,10 @@ impl InMemoryDb {
             .filter(|message| message.turn_id == Some(turn_id))
             .collect();
         written.sort_by_key(|message| message.position);
-        let retained: Vec<&Message> = written
-            .iter()
-            .copied()
-            .filter(|message| {
+        let (retained, beyond): (Vec<&Message>, Vec<&Message>) =
+            written.iter().copied().partition(|message| {
                 message.thread_id == parent.thread_id && message.position <= last_position
-            })
-            .collect();
+            });
         let retained_reply = retained
             .iter()
             .rev()
@@ -667,7 +676,28 @@ impl InMemoryDb {
         if !parent.state.is_terminal() && retained_reply.is_none() {
             return None;
         }
-        let all_messages_retained = retained.len() == written.len();
+        let is_request = |message: &Message| message.role == Role::User && !message.delivered;
+        let omitted_input = beyond.iter().any(|message| is_request(message));
+        let (user_input, inbound_audit) = if omitted_input {
+            let inputs: Vec<(&str, bool)> = retained
+                .iter()
+                .filter(|message| is_request(message))
+                .map(|message| {
+                    (
+                        message.content.as_str(),
+                        message.origin == swage_storage::MessageOrigin::User,
+                    )
+                })
+                .collect();
+            swage_storage::branch_copy::retained_batch_input(&inputs, parent.inbound_audit.clone())
+        } else {
+            (parent.user_input.clone(), parent.inbound_audit.clone())
+        };
+        let notice_times = self
+            .step_failure_notice_recorded_at
+            .get(&turn_id)
+            .cloned()
+            .unwrap_or_default();
         let later_activity = self.tool_calls.iter().any(|call| {
             call.turn_id == turn_id
                 && (call.created_at > through
@@ -675,7 +705,11 @@ impl InMemoryDb {
                         .tool_call_settled_at
                         .get(&call.id)
                         .is_some_and(|settled| *settled > through))
-        });
+        }) || self
+            .provider_round_text_recorded_at
+            .iter()
+            .any(|((turn, _), recorded)| *turn == turn_id && *recorded > through)
+            || notice_times.iter().any(|recorded| *recorded > through);
         let ends_on_reply = retained.last().is_some_and(|message| {
             message.role == Role::Assistant
                 && parent
@@ -685,14 +719,31 @@ impl InMemoryDb {
         });
         let keeps_turn_outcome = parent.state.is_terminal()
             && parent.state != TurnState::BranchPrefix
-            && all_messages_retained
+            && beyond.is_empty()
             && !later_activity
             && (parent.completed_at.is_some_and(|ended| ended <= through) || ends_on_reply);
+        let keeps_activity = keeps_turn_outcome || retained_reply.is_some();
+        let cut = (!keeps_turn_outcome).then_some(through);
+        let within_cut =
+            |recorded: &chrono::DateTime<chrono::Utc>| cut.is_none_or(|cut| *recorded <= cut);
+        let kept_notices: Vec<(String, chrono::DateTime<chrono::Utc>)> = if keeps_activity {
+            parent
+                .step_failure_notices
+                .iter()
+                .cloned()
+                .zip(notice_times)
+                .filter(|(_, recorded)| within_cut(recorded))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let child_turn_id = Uuid::new_v4();
         let child = if keeps_turn_outcome {
             Turn {
                 id: child_turn_id,
                 thread_id: child_thread_id,
+                user_input,
+                inbound_audit,
                 branch_source_turn_id: parent.branch_source_turn_id.or(Some(turn_id)),
                 ..parent.clone()
             }
@@ -701,7 +752,9 @@ impl InMemoryDb {
                 id: child_turn_id,
                 thread_id: child_thread_id,
                 state: TurnState::BranchPrefix,
-                assistant_response: retained_reply.clone(),
+                user_input,
+                inbound_audit,
+                assistant_response: retained_reply,
                 input_tokens: None,
                 output_tokens: None,
                 cost_microcents: None,
@@ -709,55 +762,118 @@ impl InMemoryDb {
                 parent_turn_id: None,
                 failure_message: None,
                 completed_at: None,
-                step_failure_notices: Vec::new(),
+                step_failure_notices: kept_notices
+                    .iter()
+                    .map(|(notice, _)| notice.clone())
+                    .collect(),
                 branch_source_turn_id: parent.branch_source_turn_id.or(Some(turn_id)),
                 ..parent.clone()
             }
         };
         self.turns.insert(child_turn_id, child);
-        if keeps_turn_outcome || retained_reply.is_some() {
-            let cut = (!keeps_turn_outcome).then_some(through);
-            let calls: Vec<ToolCallRecord> = self
-                .tool_calls
-                .iter()
-                .filter(|call| {
-                    call.turn_id == turn_id && cut.is_none_or(|cut| call.created_at <= cut)
-                })
-                .cloned()
-                .collect();
-            for call in calls {
-                let settled_at = self.tool_call_settled_at.get(&call.id).copied();
-                let keeps_result =
-                    cut.is_none_or(|cut| settled_at.is_some_and(|settled| settled <= cut));
-                let id = Uuid::new_v4();
-                let copy = if keeps_result {
-                    ToolCallRecord {
-                        id,
-                        turn_id: child_turn_id,
-                        ..call
-                    }
-                } else {
-                    ToolCallRecord {
-                        id,
-                        turn_id: child_turn_id,
-                        result: None,
-                        model_result: None,
-                        status: None,
-                        duration_ms: None,
-                        truncated: false,
-                        total_bytes: None,
-                        execution: None,
-                        admitted_as: None,
-                        ..call
-                    }
-                };
-                if keeps_result && let Some(settled_at) = settled_at {
-                    self.tool_call_settled_at.insert(id, settled_at);
-                }
-                self.tool_calls.push(copy);
-            }
+        self.step_failure_notice_recorded_at.insert(
+            child_turn_id,
+            kept_notices
+                .into_iter()
+                .map(|(_, recorded)| recorded)
+                .collect(),
+        );
+        if keeps_activity {
+            self.copy_tool_calls_for_branch(turn_id, child_turn_id, cut);
+            self.copy_round_replies_for_branch(turn_id, child_turn_id, cut);
         }
         Some(child_turn_id)
+    }
+
+    /// The tool calls made by the cut, with the results settled by then and
+    /// each model replay pointed at the branch's copy, as SQLite copies them.
+    fn copy_tool_calls_for_branch(
+        &mut self,
+        turn_id: Uuid,
+        child_turn_id: Uuid,
+        cut: Option<chrono::DateTime<chrono::Utc>>,
+    ) {
+        let calls: Vec<ToolCallRecord> = self
+            .tool_calls
+            .iter()
+            .filter(|call| call.turn_id == turn_id && cut.is_none_or(|cut| call.created_at <= cut))
+            .cloned()
+            .collect();
+        let child = child_turn_id.to_string();
+        for call in calls {
+            let settled_at = self.tool_call_settled_at.get(&call.id).copied();
+            let keeps_result =
+                cut.is_none_or(|cut| settled_at.is_some_and(|settled| settled <= cut));
+            let id = Uuid::new_v4();
+            let copy = if keeps_result {
+                ToolCallRecord {
+                    id,
+                    turn_id: child_turn_id,
+                    model_result: call.model_result.clone().map(|stored| {
+                        swage_storage::branch_copy::branch_model_replay(
+                            stored,
+                            &child,
+                            &call.call_id,
+                        )
+                    }),
+                    ..call
+                }
+            } else {
+                ToolCallRecord {
+                    id,
+                    turn_id: child_turn_id,
+                    result: None,
+                    model_result: None,
+                    status: None,
+                    duration_ms: None,
+                    truncated: false,
+                    total_bytes: None,
+                    execution: None,
+                    admitted_as: None,
+                    ..call
+                }
+            };
+            if keeps_result && let Some(settled_at) = settled_at {
+                self.tool_call_settled_at.insert(id, settled_at);
+            }
+            self.tool_calls.push(copy);
+        }
+    }
+
+    /// The provider round text recorded by the cut, and the reasoning of
+    /// those rounds, as SQLite copies them.
+    fn copy_round_replies_for_branch(
+        &mut self,
+        turn_id: Uuid,
+        child_turn_id: Uuid,
+        cut: Option<chrono::DateTime<chrono::Utc>>,
+    ) {
+        let rounds: Vec<(i64, chrono::DateTime<chrono::Utc>)> = self
+            .provider_round_text_recorded_at
+            .iter()
+            .filter(|((turn, _), recorded)| {
+                *turn == turn_id && cut.is_none_or(|cut| **recorded <= cut)
+            })
+            .map(|((_, round), recorded)| (*round, *recorded))
+            .collect();
+        for (round, recorded) in rounds {
+            let texts: Vec<_> = self
+                .provider_round_text
+                .iter()
+                .filter(|(turn, kept)| *turn == turn_id && kept.round == round)
+                .map(|(_, kept)| (child_turn_id, kept.clone()))
+                .collect();
+            let reasoning: Vec<_> = self
+                .provider_round_reasoning
+                .iter()
+                .filter(|(turn, kept)| *turn == turn_id && kept.round == round)
+                .map(|(_, kept)| (child_turn_id, kept.clone()))
+                .collect();
+            self.provider_round_text.extend(texts);
+            self.provider_round_reasoning.extend(reasoning);
+            self.provider_round_text_recorded_at
+                .insert((child_turn_id, round), recorded);
+        }
     }
 }
 
@@ -2953,8 +3069,13 @@ impl TurnStore for MockStorage {
         id: Uuid,
         message: &str,
     ) -> Result<(), StorageError> {
-        if let Some(turn) = self.db.lock().await.turns.get_mut(&id) {
+        let mut db = self.db.lock().await;
+        if let Some(turn) = db.turns.get_mut(&id) {
             turn.step_failure_notices.push(message.to_owned());
+            db.step_failure_notice_recorded_at
+                .entry(id)
+                .or_default()
+                .push(chrono::Utc::now());
         }
         Ok(())
     }
@@ -3394,7 +3515,12 @@ impl ToolCallStore for MockStorage {
             parent_call_id: tool_call.parent_call_id,
             display_summary: None,
         };
-        self.db.lock().await.tool_calls.push(record.clone());
+        let mut db = self.db.lock().await;
+        // A call created with its result is settled as it is made.
+        if record.status.is_some() || record.result.is_some() || record.model_result.is_some() {
+            db.tool_call_settled_at.insert(record.id, record.created_at);
+        }
+        db.tool_calls.push(record.clone());
         Ok(record)
     }
 
