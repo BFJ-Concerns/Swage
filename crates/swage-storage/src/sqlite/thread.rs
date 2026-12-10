@@ -1711,11 +1711,16 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_branch_of_a_delegated_turn_is_no_child_of_its_parent() {
-        let (storage, _, session_id) = make_session().await;
+        let (storage, topic_id, session_id) = make_session().await;
         let parent_thread = ThreadStore::create(&storage, new_thread(session_id))
             .await
             .unwrap();
-        let child_thread = ThreadStore::create(&storage, new_thread(session_id))
+        // A delegated child runs in a conversation of its own.
+        let child_session = storage
+            .create_session(crate::fixtures::new_session(topic_id))
+            .await
+            .unwrap();
+        let child_thread = ThreadStore::create(&storage, new_thread(child_session.id))
             .await
             .unwrap();
         let parent_turn = storage
