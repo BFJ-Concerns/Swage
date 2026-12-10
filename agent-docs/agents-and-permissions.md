@@ -300,16 +300,20 @@ The built-in adapters declare:
 A catalogue entry's `capabilities.effort` overrides the listing's and the
 adapter's declaration for that model.
 
-Config validation (`swage-config/src/validation.rs`) refuses, at
-`models.entries.<id>.capabilities.effort`, a row's own declaration that
-`Protocol::carries_effort(effort, capabilities.effort_parameters)` rejects:
-`Levels` on `openai`, `openai-responses`, `anthropic`, `openrouter`;
-`Budget` on `google`; `Switch` on `openrouter`, or on `openai` with
-`effort_parameters.switch`; `Levels` with `can_disable: false` on `codex`;
-any shape on `plugin`; `None` everywhere. Exempt: a `Switch` row with no
-own `effort_parameters` on `openai` (`leaves_switch_field_to_listing`),
-served no control until a listing names the field. A listing's declaration
-is never refused; one the protocol cannot carry serves `None`.
+`Protocol::carries_effort(effort, capabilities.effort_parameters)`
+(`swage-config/src/model.rs`) accepts exactly these combinations of a row's
+own declaration and its provider's protocol: `None` on every protocol; any
+shape on `plugin`; `Levels` on `openai`, `openai-responses`, `anthropic`
+and `openrouter`; `Budget` on `google`; `Switch` on `openrouter`, and on
+`openai` when the row's own `effort_parameters.switch` is set; `Levels`
+with `can_disable: false` on `codex`. Config validation
+(`swage-config/src/validation.rs`) refuses every other combination at
+`models.entries.<id>.capabilities.effort`.
+
+One exception is not refused: a `Switch` row on `openai` with no own
+`effort_parameters` (`leaves_switch_field_to_listing`) is accepted and
+served no control until a listing names the field. A listing's
+declaration is never refused; one the protocol cannot carry serves `None`.
 
 ### Audit trail
 

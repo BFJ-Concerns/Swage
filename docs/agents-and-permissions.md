@@ -26,6 +26,20 @@ At each turn, the gateway overlays the session's topic and agent layers
 (their `config.toml` files and `instructions/` directories, Global → Topic →
 Agent) on the running configuration — the global layer as loaded at startup
 and replaced by Settings saves — then overlays the agent definition on top.
+Each layer's files sit in a directory under the data root (`~/.swage`, or
+`SWAGE_HOME` when set):
+
+| Layer | Directory |
+|---|---|
+| Global | the data root itself |
+| Topic | `topics/<slug>/`, where `slug` is the topic's short name, listed by `GET /api/topics` |
+| Agent in a topic | `topics/<slug>/agents/<agent_id>/` |
+| Agent outside any topic | `general/agents/<agent_id>/` |
+
+`agent_id` is the id of the agent the session runs as. Wherever this page
+says to edit a topic's or an agent's `config.toml`, it is the one in that
+directory.
+
 The overlay:
 
 - **Instructions** are appended after the configuration's own instructions
@@ -1202,7 +1216,9 @@ there its own way:
   where there is none after it.
 - **A context `budget`** too small for the whole history drops whole old
   rounds, oldest first, until what is left fits and opens on a user
-  message.
+  message, or until no droppable round is left. System messages and the
+  latest exchange are never dropped, so a context whose latest exchange
+  alone exceeds the budget stays over it.
 - **The agent's own truncation** keeps the most recent rounds and, where
   they do not open on a user message, puts the request they answer back
   in front of them, so the opening request is kept while the rounds

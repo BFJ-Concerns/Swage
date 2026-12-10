@@ -349,7 +349,8 @@ A declared fallback is checked against its provider's route. When the
 fallback succeeds, the completed call's usage includes the primary
 attempt's recorded spend. The completed call settles on the served route,
 or the shared ledger if that route has no configured budget.
-Explicit route ledgers and a capped top-level ledger refuse later new
+Once a ledger cannot account for the whole spend of a call it admitted,
+explicit route ledgers and a capped top-level ledger refuse later new
 calls. An uncapped top-level ledger can still admit them. The refusal
 throws `AgentCallError` with a message starting
 `BudgetUsageUnavailableError:`.
@@ -541,6 +542,14 @@ host call. Finalisation records the ending and settles open journal entries
 as cut short. If the run is still parked, the gateway writes the account,
 settles open entries and changes the state to `cancelled` in one transaction.
 An interrupted run needs to resume before it can be cancelled.
+
+To cancel a run, use **Cancel** on its row under *Fleet* in the **Operator**
+view, or send `POST /api/workflow-runs/{id}/cancel` with no body. The request
+returns the run as it stood when the cancellation was accepted; a running
+run settles a moment later. To confirm, open the run's page (the Operator
+view links it as *View account of cancelled run*) or fetch
+`GET /api/workflow-runs/{id}` until its state reads `cancelled`. Cancelling
+an interrupted run returns HTTP 409.
 
 ## Failure attribution and handover records
 

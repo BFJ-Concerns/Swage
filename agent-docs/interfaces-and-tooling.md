@@ -753,6 +753,12 @@ opening `<think>…</think>` block out of the reply text as reasoning
   null, `[]` or `{}`) turns the reading off: for a whole response, at
   once; in a stream, only until some inline reasoning has gone out, after
   which the reading stands and the field's reasoning is recorded too.
+- The text read out ahead of the reply (whitespace, block and the line
+  breaks after it) is kept with the reply's native reasoning as
+  `reply_opening`. Where `keep_reasoning_sent_back` keeps that reasoning,
+  `OpenAiProvider` prepends it to the assistant message's content
+  (`OpenAiContent::opened_by`), so the request carries the block as the
+  server sent it; where it is dropped, the content goes without it.
 
 ### Supplied reasoning
 
@@ -1486,13 +1492,16 @@ supplied in the request. The `queue_drained` event names that turn, and
 message ID. A request that turn refuses ends it `failed`, with
 `failure_message` saying why:
 
-- Refused at admission, or by an inbound hook that refuses: the message is
+- Refused at admission, or blocked by an inbound hook from the gateway's
+  hook registry (`InboundRefusal::Refused`, which also covers attachments the
+  turn's provider does not accept): the message is
   kept on the failed turn, and `request_recorded` carries it; read it from
   the thread `queue_drained.thread_id` names: `GET /api/threads/{id}`
   (`ConversationThreadDetail`). `GET /api/conversations/<id>`
   (`ConversationDetail.messages`) reads the root thread alone, so it holds
   a request refused on a branch only when that branch is the root.
-- Vetoed by a plugin's `message_inbound` hook: the message is deleted
+- Vetoed by a plugin hook the turn's revision attaches at `message_inbound`
+  (`InboundRefusal::Vetoed`): the message is deleted
   (`messages_removed` names its `id`), and a platform-origin message saying
   the request was refused and not kept stands for it on the failed turn.
 
