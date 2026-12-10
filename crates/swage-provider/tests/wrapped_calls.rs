@@ -622,6 +622,71 @@ fn held_open(body: String) -> String {
     base_url
 }
 
+/// An endpoint that sends each of `parts` after its pause, as one chunked
+/// event-stream reply, then holds the body open.
+fn trickled(parts: Vec<(Duration, String)>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(socket.try_clone().unwrap());
+        let mut content_length = 0;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = length.trim().parse().unwrap();
+            }
+        }
+        let mut request = vec![0; content_length];
+        let _ = reader.read_exact(&mut request);
+        let _ = write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+        );
+        for (pause, part) in parts {
+            std::thread::sleep(pause);
+            let _ = write!(socket, "{:x}\r\n{part}\r\n", part.len());
+        }
+        std::thread::sleep(Duration::from_secs(30));
+    });
+    base_url
+}
+
+/// A wrapped Chat Completions reply whose trailer comes late, after its
+/// finish event, still settles within the bound counted from that event.
+#[tokio::test]
+async fn a_late_trailer_does_not_stretch_a_finished_replys_bound() {
+    let finish = events(
+        &[
+            json!({"choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": "content_filter"}]}),
+        ],
+        false,
+    );
+    let base_url = trickled(vec![
+        (Duration::ZERO, finish),
+        (Duration::from_secs(6), "data: [DONE]\n\n".to_owned()),
+    ]);
+    let config = ProviderConfig::new("test-key", "test-model", &base_url)
+        .with_call_wrapper(Some(Arc::new(Probe::default()) as Arc<dyn CallWrapper>));
+    let started = std::time::Instant::now();
+    let chunks: Vec<_> = OpenAiProvider::from_config(config)
+        .stream(request())
+        .collect()
+        .await;
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_secs(11),
+        "settled after {took:?}: {chunks:?}"
+    );
+    assert!(
+        matches!(chunks.last(), Some(StreamChunk::Done { .. })),
+        "{chunks:?}"
+    );
+}
+
 /// A failure the adapter already knows at the reply's end is reported
 /// within the time a wrapper is given to finish a failed reply, however
 /// long the endpoint holds the body open.

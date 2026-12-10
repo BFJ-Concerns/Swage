@@ -493,6 +493,19 @@ pub(crate) async fn end_reply(
     terminal: StreamChunk,
     wrapped: bool,
 ) {
+    end_reply_by(tx, events, terminal, wrapped, None).await;
+}
+
+/// [`end_reply`] for an adapter that read on past its provider's last word
+/// and set `deadline` there: the rest is read no later than it, so reading
+/// on never stretches the bound.
+pub(crate) async fn end_reply_by(
+    tx: &tokio::sync::mpsc::UnboundedSender<StreamChunk>,
+    events: impl Stream<Item = Result<SseEvent, ProviderError>> + Unpin,
+    terminal: StreamChunk,
+    wrapped: bool,
+    deadline: Option<tokio::time::Instant>,
+) {
     let limit = match &terminal {
         StreamChunk::Done { .. } if wrapped => Some(WRAPPED_END_LIMIT),
         StreamChunk::Error { .. } | StreamChunk::ProviderAnomaly { .. } if wrapped => {
@@ -501,10 +514,14 @@ pub(crate) async fn end_reply(
         _ => None,
     };
     let terminal = match limit {
-        Some(limit) => match tokio::time::timeout(limit, stop_before_end(events)).await {
-            Ok(Some(stopped)) => failure_chunk(stopped),
-            _ => terminal,
-        },
+        Some(limit) => {
+            let bound = tokio::time::Instant::now() + limit;
+            let bound = deadline.map_or(bound, |deadline| deadline.min(bound));
+            match tokio::time::timeout_at(bound, stop_before_end(events)).await {
+                Ok(Some(stopped)) => failure_chunk(stopped),
+                _ => terminal,
+            }
+        }
         None => terminal,
     };
     let _ = tx.send(terminal);

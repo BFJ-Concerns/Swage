@@ -1687,7 +1687,14 @@ impl LlmProvider for OpenAiProvider {
                 // The rest was read for as long as a wrapped reply's end is.
                 let _ = tx.send(terminal);
             } else {
-                crate::http::end_reply(&tx, sse_stream.as_mut(), terminal, metadata.wrapped).await;
+                crate::http::end_reply_by(
+                    &tx,
+                    sse_stream.as_mut(),
+                    terminal,
+                    metadata.wrapped,
+                    settles_by,
+                )
+                .await;
             }
         })
     }
