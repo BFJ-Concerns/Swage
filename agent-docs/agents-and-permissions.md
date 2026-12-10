@@ -254,7 +254,7 @@ declares one. Four capability shapes (`control` on the wire):
 |---|---|---|
 | `Levels` | `levels: [Effort]`, `can_disable: bool` | The control takes named levels from a fixed set. `can_disable` governs whether `off` sends the model's own disable or clamps to the lowest supported level. |
 | `Budget` | `min_tokens: u32`, `max_tokens: u32`, `can_disable: bool` | The control takes a numeric thinking budget. The six non-off levels spread monotonically across the declared range. |
-| `Switch` | — | Reasoning only on or off: `off` resolves to `Disabled`, every other level to `Enabled` with a note that no level was sent. Carried by `openai`/`openrouter` only with `effort_parameters.switch` set (own, else listed), and by `plugin`, which carries every shape and hands the resolved control to the adapter; refused on the other protocols. |
+| `Switch` | — | Reasoning only on or off: `off` resolves to `Disabled`, every other level to `Enabled` with a note that no level was sent. Carried by `openrouter` always (its own `reasoning.enabled` where no field is named), by `openai` only with `effort_parameters.switch` set (own, else listed), and by `plugin`, which carries every shape and hands the resolved control to the adapter; refused on the other protocols. |
 | `None` | — | No effort control; every intent is omitted from the request. |
 
 `resolve_effort` (`swage-core/src/effort.rs`) is the single resolution
@@ -288,6 +288,17 @@ The built-in adapters declare:
 
 A catalogue entry's `capabilities.effort` overrides the listing's and the
 adapter's declaration for that model.
+
+Config validation (`swage-config/src/validation.rs`) refuses, at
+`models.entries.<id>.capabilities.effort`, a row's own declaration that
+`Protocol::carries_effort(effort, capabilities.effort_parameters)` rejects:
+`Levels` on `openai`, `openai-responses`, `anthropic`, `openrouter`;
+`Budget` on `google`; `Switch` on `openrouter`, or on `openai` with
+`effort_parameters.switch`; `Levels` with `can_disable: false` on `codex`;
+any shape on `plugin`; `None` everywhere. Exempt: a `Switch` row with no
+own `effort_parameters` on `openai` (`leaves_switch_field_to_listing`),
+served no control until a listing names the field. A listing's declaration
+is never refused; one the protocol cannot carry serves `None`.
 
 ### Audit trail
 

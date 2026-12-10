@@ -160,9 +160,11 @@ is no direct page-editing interface — every change runs through the curator.
 runs no pass over a quiet conversation; an instruction given in the Memory
 tab still runs, because the operator asked for it. Switching off the plugin
 that fills the curator slot (shipped as `memory-curator`), for the install
-or a topic, stops both there. Either switch takes effect between passes: a
-pass already running finishes, and none after it begins, on a later branch
-of the same conversation included. Beside the switch,
+or a topic, stops both there. No pass begins after either switch, on a
+later branch of the same conversation included. A pass already running
+when the curator is switched off finishes. One whose turn has not yet
+started when its plugin is switched off fails, saying the plugin is
+switched off; one whose turn has started finishes. Beside the switch,
 **Memory curation** sets how many minutes a conversation must be quiet
 before a pass.
 
@@ -1769,8 +1771,10 @@ agent in a conversation to install it (see
 [Installing from a conversation](#installing-from-a-conversation)). The manifest declares the
 tools the plugin provides, the host grants it needs (`tools`, to call the
 session's tools; `model`, to ask for a model completion with
-`swage.complete`; `context`, to compose a turn's context; `run_turn`, for a
-plugin that provides a slot, to run one agent turn with `swage.runTurn`), the secrets it
+`swage.complete`; `context`, to compose a turn's context; `run_turn`, for the
+plugin that fills the memory curator's slot, to run its pass's one agent
+turn with `swage.runTurn`, which any other slot is refused with "this host
+runs no turns"), the secrets it
 holds, optionally the function it is a variant of, and optionally where it
 attaches in the turn graph (see
 [Placements a plugin declares](#placements-a-plugin-declares)). The host for slot
@@ -2715,7 +2719,8 @@ definition's instructions for that turn alone. With none given, the turn
 runs under the definition's own, the variant drawn at
 `prompts.memory_curator` and recorded; with its own, no draw is recorded.
 The call answers the turn as recorded, `PluginTurnReply` (`{ session_id,
-turn_id, reply, tool_calls }`, each call `{ name, arguments, succeeded }`),
+turn_id, reply, tool_calls }`, each call `{ name, arguments, succeeded }`
+with its arguments as recorded, every registered secret masked),
 from which the body builds its `CuratorOutput`: `entries_written` is the
 `reference` of each `memory_write` that succeeded, in call order. The
 answer's session, turn and pages must match the host's record of the turn,

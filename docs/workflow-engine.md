@@ -88,9 +88,11 @@ starting a run, including inline runs, child calls and saved succession
 workflows. The engine runs the script body with the original arguments.
 
 When saving by name, a script's `meta.name` takes precedence over the name
-supplied with the draft. An update keeps the stored workflow's name. The
-header's `description` takes precedence over the supplied description in
-both cases.
+supplied with the draft, and the header's `description` over the supplied
+description. An update keeps the stored workflow's name. It reads the
+header only when it carries new source: then the header's `description`
+takes precedence over a description supplied with it; an update that
+carries a description alone sets that description.
 
 A script may open with `export const defaults = { ... };` to set default
 options (agent name, model, schema) merged into every `agent()` and
@@ -656,9 +658,9 @@ carries that termination.
 
 ### Liveness stamps
 
-Each call detail carries liveness timestamps: `started_at` marks when the
-worker's dispatch window opened (captured between requesting and entering
-provider dispatch), and `first_evidence_at` marks when the first provider
+Each call detail carries liveness timestamps: `started_at` is when the
+call's journal entry was created, before the worker started (a call run
+again after a restart keeps its entry's time), and `first_evidence_at` marks when the first provider
 evidence arrived. `first_evidence_at` is absent when the worker settled
 without producing any evidence — refused at admission, or cut short before a
 response. The stamps are persisted at settlement and appear on the live run

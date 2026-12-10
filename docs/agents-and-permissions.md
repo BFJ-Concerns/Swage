@@ -236,11 +236,12 @@ A control takes one of four shapes:
   or clamps to the minimum budget otherwise.
 - **Switch** — the control only switches reasoning on or off: every level
   but `off` switches it on at the model's own depth, and `off` switches it
-  off. On an OpenAI-compatible or OpenRouter provider it needs a request
-  field that carries the switch (see
+  off. On an OpenAI-compatible provider it needs a request field that
+  carries the switch (see
   [Where a request carries effort](interfaces-and-tooling.md#where-a-request-carries-effort));
-  a plugin adapter is handed the switch as it is. Other providers cannot
-  carry it.
+  OpenRouter switches it through its own `reasoning.enabled` where the
+  model names no field; a plugin adapter is handed the switch as it is.
+  Other providers cannot carry it.
 - **None** — no effort control exists; the intent is omitted.
 
 The resolution rules are:
@@ -268,6 +269,19 @@ The resolution rules are:
 A catalogue entry's `capabilities.effort` overrides both the listing's
 declaration and the adapter's for that model, so an operator can declare a
 custom capability for a self-hosted or proxied endpoint.
+
+Loading the configuration refuses a model row whose own
+`capabilities.effort` declares a shape its provider's requests cannot
+carry, naming the row. Named levels go with an Anthropic, OpenAI (Chat
+Completions or Responses) or OpenRouter provider, and a thinking budget
+with a Google one. A switch goes with OpenRouter, or with an
+OpenAI-compatible provider when the row names the request field that
+switches it; a row that declares a switch and names no field is not
+refused, and the model has no effort control until the provider's listing
+names the field. A plugin adapter's provider takes every shape, and a
+Codex provider named levels without `off`. A control the provider's listing
+declares is never refused this way: one the provider cannot carry gives
+the model no control.
 
 A default effort is refused when the configuration loads only where the
 entry's own `capabilities.effort` gives the model no control its provider's

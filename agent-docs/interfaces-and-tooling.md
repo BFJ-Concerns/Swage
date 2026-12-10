@@ -1643,7 +1643,9 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     definition (its tools and model fixed; `instructions` replace the
     definition's for that turn, and only without them is the
     `prompts.memory_curator` draw recorded) and answers `PluginTurnReply`
-    `{session_id, turn_id, reply, tool_calls[{name, arguments, succeeded}]}`.
+    `{session_id, turn_id, reply, tool_calls[{name, arguments, succeeded}]}`
+    (from `list_tool_calls_by_turn`: the stored arguments, masked against
+    registered secret values at `create_tool_call`).
     The answer's session, turn and pages must match the turn's record. A
     second call, or a turn whose path runs a hook or step of the same
     plugin, is refused; the turn is marked awaited by the plugin

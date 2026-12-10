@@ -55,10 +55,15 @@ returns `WorkflowEngineError::Terminated` and the gateway records
 A script may open with `export const meta = { ... };` to declare portable
 metadata. Fields: `name` (string), `description` (string), `task` (string —
 opaque identity grouping runs of the same task), `argumentSchema` (JSON Schema
-governing the workflow's arguments). Named starts of saved or carried workflows and the succession slot
-validate against the schema. Inline starts and children started by
-`workflow(name, args)` skip schema validation. The header is parsed at save time and
-never exposed to the caged runtime.
+governing the workflow's arguments). Every start validates its arguments
+against the schema with `check_workflow_arguments` before its call is
+journalled: named starts of saved or carried workflows, inline starts (the
+inline source's own `argumentSchema`, `workflow/start.rs`), children
+started by `workflow(name, args)` (`workflow/child_run.rs`) and the
+succession slot. On an update (`update_workflow_script`) the header is read
+only when the update carries `source`; its `description` then overrides
+the supplied one. The header is parsed at save time and never exposed to
+the caged runtime.
 
 ### Defaults header
 
@@ -911,7 +916,7 @@ turn completed without token counts from the provider) and
 
 | Field | Type | Notes |
 |---|---|---|
-| `started_at` | `DateTime<Utc>` | When the worker's dispatch window opened — captured between requesting and entering provider dispatch. |
+| `started_at` | `DateTime<Utc>` | The call's journal entry's `started_at`, set when `create_workflow_journal_intent` created the entry, before the worker runs; a re-executed unfinished entry keeps its existing time. |
 | `first_evidence_at` | `Option<DateTime<Utc>>` | When the first provider evidence arrived. `None` if the worker settled without producing any evidence (e.g. refused at admission or cut short before a response). |
 
 Liveness stamps are persisted at settlement and appear on the live run
