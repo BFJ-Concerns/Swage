@@ -1279,7 +1279,18 @@ impl OpenAiProvider {
             chunks.push(chunk);
         }
         if let Some(content) = delta.content.as_deref().filter(|c| !c.is_empty()) {
-            chunks.extend(reply_pieces(inline.push(content)));
+            let tag_open = !inline.opening().is_empty();
+            let pieces = inline.push(content);
+            // Held text this fragment shows to be a reasoning tag is let go
+            // before anything the tag opens goes out.
+            if !tag_open && !inline.opening().is_empty() {
+                chunks.extend(
+                    inline
+                        .let_go_held()
+                        .map(|content| StreamChunk::HeldReplyText { content }),
+                );
+            }
+            chunks.extend(reply_pieces(pieces));
         }
         // What the splitter holds back is said as it changes, so that a
         // reader stopping here keeps it.
@@ -1873,6 +1884,60 @@ mod tests {
             reader.follow(chunk);
         }
         assert!(reader.text().is_empty());
+    }
+
+    /// Wherever a reply opening with a reasoning tag is split into
+    /// fragments, and at whatever chunk a reader stops, the reply text it
+    /// keeps holds no part of the tag once the tag has been recognised:
+    /// the held prefix is let go before the reasoning the tag opens. Before
+    /// then, what it keeps is the text received, as nothing yet says it is
+    /// a tag.
+    #[test]
+    fn a_reader_stopping_anywhere_keeps_no_part_of_a_recognised_tag() {
+        let reply = "<think>Plan</think>\nAnswer";
+        let mut splits: Vec<Vec<&str>> = Vec::new();
+        for first in 1..reply.len() {
+            splits.push(vec![&reply[..first], &reply[first..]]);
+            for second in first + 1..reply.len() {
+                splits.push(vec![
+                    &reply[..first],
+                    &reply[first..second],
+                    &reply[second..],
+                ]);
+            }
+        }
+        // The prefixes of the tag a stream can hold, among the first
+        // fragments above.
+        for prefix in ["<", "<t", "<th", "<thi", "<thin", "<think"] {
+            assert!(splits.iter().any(|split| split[0] == prefix));
+        }
+        for split in splits {
+            let mut inline = InlineThinking::default();
+            let mut reader = swage_core::ReportedHeldText::default();
+            let mut given = String::new();
+            let mut received = String::new();
+            for fragment in &split {
+                received.push_str(fragment);
+                let delta: Delta =
+                    serde_json::from_value(serde_json::json!({ "content": fragment })).unwrap();
+                for chunk in OpenAiProvider::parse_reply_delta(&delta, &mut inline) {
+                    reader.follow(&chunk);
+                    if let StreamChunk::Delta { content } = &chunk {
+                        given.push_str(content);
+                    }
+                    let kept = format!("{given}{}", reader.text());
+                    if received.starts_with("<think>") {
+                        assert!(
+                            !kept.contains('<'),
+                            "{split:?}: stopping after {chunk:?} keeps {kept:?}"
+                        );
+                    } else {
+                        assert_eq!(kept, received, "{split:?}: after {chunk:?}");
+                    }
+                }
+            }
+            assert_eq!(given, "Answer", "{split:?}");
+        }
     }
 
     #[tokio::test]

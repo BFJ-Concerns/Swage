@@ -167,6 +167,18 @@ impl InlineThinking {
         }
     }
 
+    /// The statement that nothing is held back any more, where the stream
+    /// last said something was: sent ahead of the reasoning a recognised
+    /// tag opens, so that a reader stopping between the two keeps no part
+    /// of the tag as reply text.
+    pub(crate) fn let_go_held(&mut self) -> Option<String> {
+        if self.stated_held.is_empty() {
+            return None;
+        }
+        self.stated_held.clear();
+        Some(String::new())
+    }
+
     /// The statement of what reply text is held back, where it differs
     /// from the one the stream last made; `gave_text` says the pieces just
     /// sent gave reply text, which ends what was held before them.
