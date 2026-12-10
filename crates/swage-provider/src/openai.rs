@@ -1021,10 +1021,7 @@ impl OpenAiProvider {
             .flatten()
             .find(|text| !text.is_empty())
             .cloned();
-        let has_details = message
-            .reasoning_details
-            .as_ref()
-            .is_some_and(|details| !details.is_null());
+        let has_details = carries_details(message.reasoning_details.as_ref());
         let content = message.content.as_deref().unwrap_or_default();
         let (reasoning, content) = if given_apart.is_some() || has_details {
             (given_apart, content.to_owned())
@@ -1229,14 +1226,30 @@ impl OpenAiProvider {
                     .filter(|content| !content.is_empty())
             });
 
-        if content.is_none() && delta.reasoning_details.is_none() {
+        let details = delta
+            .reasoning_details
+            .as_ref()
+            .filter(|details| carries_details(Some(details)));
+        if content.is_none() && details.is_none() {
             return None;
         }
 
         Some(StreamChunk::Reasoning {
             content: content.unwrap_or_default().to_string(),
-            details: delta.reasoning_details.clone(),
+            details: details.cloned(),
         })
+    }
+}
+
+/// Whether a `reasoning_details` value holds any reasoning: a block, or a
+/// list or object of them; `null`, `[]` and `{}` hold none, and say nothing
+/// of whether the server separates reasoning.
+fn carries_details(details: Option<&serde_json::Value>) -> bool {
+    match details {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Array(blocks)) => !blocks.is_empty(),
+        Some(serde_json::Value::Object(block)) => !block.is_empty(),
+        Some(_) => true,
     }
 }
 
@@ -1716,6 +1729,43 @@ mod tests {
                 finish_reason: Some(FinishReason::Stop)
             })
         ));
+    }
+
+    /// An empty `reasoning_details` holds no reasoning, so the block the
+    /// reply opens with is still read as reasoning, and nothing empty is
+    /// shown as reasoning.
+    #[tokio::test]
+    async fn empty_reasoning_details_say_nothing_of_where_reasoning_goes() {
+        for empty in [
+            serde_json::json!([]),
+            serde_json::json!({}),
+            serde_json::Value::Null,
+        ] {
+            let chunks = streamed(&[
+                format!(
+                    "data: {}\n\n",
+                    serde_json::json!({"choices": [{"delta": {"content": "<think>weigh it</think>Answer", "reasoning_details": empty}, "finish_reason": null}]})
+                ),
+                STOP_FRAMES.to_owned(),
+            ])
+            .await;
+            assert_eq!(reply_of(&chunks), "Answer", "{empty}");
+            assert_eq!(reasoning_of(&chunks), "weigh it", "{empty}");
+            assert!(
+                !chunks.iter().any(|chunk| matches!(
+                    chunk,
+                    StreamChunk::Reasoning { content, details } if content.is_empty() && details.is_none()
+                )),
+                "{chunks:?}"
+            );
+            let response: ChatCompletionsResponse = serde_json::from_value(serde_json::json!({
+                "id": "r", "model": "m",
+                "choices": [{"message": {"content": "<think>weigh it</think>Answer", "reasoning_details": empty}, "finish_reason": "stop"}]
+            }))
+            .unwrap();
+            let (content, _) = OpenAiProvider::message_outcome(&response.choices[0], &|_| {});
+            assert_eq!(content, "Answer", "{empty}");
+        }
     }
 
     /// A refusal's words are the provider's, not the model's reasoning,
