@@ -381,22 +381,6 @@ impl ConversationService {
         }
     }
 
-    fn resolved_effort(
-        config: Option<&swage_config::ResolvedConfig>,
-        selected_model_id: Option<&str>,
-        requested: Option<swage_protocol::client::settings::Effort>,
-    ) -> Option<swage_protocol::client::settings::Effort> {
-        requested.or_else(|| {
-            let config = config?;
-            config
-                .models
-                .entries
-                .get(selected_model_id?)
-                .and_then(|model| config.model_default_effort(model))
-                .map(|default| default.value)
-        })
-    }
-
     fn effort_metadata(
         effort: Option<swage_protocol::client::settings::Effort>,
     ) -> Option<JsonValue> {
@@ -435,11 +419,10 @@ impl ConversationService {
             .resolved_config(topic.id, &topic.location(), &agent_id)
             .await?;
         let selected_model_id = Self::resolve_model_choice(config.as_ref(), selected_model_id)?;
-        let effort = Self::resolved_effort(
-            config.as_ref(),
-            selected_model_id.as_deref(),
-            request.effort,
-        );
+        // Only an effort the person chose is kept with the conversation; a
+        // model's default effort is read from whichever model serves each
+        // turn, so replacing the model never keeps the old one's default.
+        let effort = request.effort;
         let active_workspace_attachment_id = self.default_workspace_for_topic(topic.id).await?;
         let session = self
             .storage
@@ -695,11 +678,6 @@ impl ConversationService {
             config.as_ref(),
             normalise_selected_model_id(selected_model_id),
         )?;
-        let effort = if person_opened {
-            Self::resolved_effort(config.as_ref(), selected_model_id.as_deref(), effort)
-        } else {
-            effort
-        };
         let active_workspace_attachment_id = self.default_workspace_for_topic(topic_id).await?;
 
         let session = self
