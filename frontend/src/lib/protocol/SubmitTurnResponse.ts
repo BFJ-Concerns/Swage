@@ -3,9 +3,8 @@ import type { QueuedMessageView } from "./QueuedMessageView";
 
 export type SubmitTurnResponse = {
 /**
- * The turn the submission opened. When queued, this identifies the
- * running turn found on the requested thread, if any. To find the
- * eventual turn, match the queued message ID in `queue_drained`.
+ * The turn for this submission. Poll this ID even while the request
+ * is queued.
  */
 turn_id?: string | null,
 /**
