@@ -517,6 +517,9 @@ pub enum CallObservation {
     },
     ResponseModel(String),
     Usage(TokenUsage),
+    /// Reasoning a whole reply carried apart from its text, where the
+    /// adapter reads it; a streamed reply sends its reasoning as chunks.
+    Reasoning(String),
 }
 
 /// Receives observations in order, including each send if a call retries.

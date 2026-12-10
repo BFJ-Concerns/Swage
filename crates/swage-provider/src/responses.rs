@@ -352,16 +352,10 @@ impl ResponsesProvider {
             Role::System => "developer",
             Role::User => "user",
             Role::Assistant => "assistant",
-            // A bare tool message becomes a function-call output item below.
-            Role::Tool => {
-                if let Some(call_id) = message.tool_call_id() {
-                    return vec![ResponseItem::FunctionCallOutput {
-                        call_id: call_id.to_string(),
-                        output: FunctionOutput::Text(Self::text_content(message)),
-                    }];
-                }
-                return Vec::new();
-            }
+            // Tool rounds arrive in the replay shape, which
+            // `ProviderConfig::messages_for_model` gives every one: only a
+            // round's replay answers a call.
+            Role::Tool => return Vec::new(),
         };
 
         let content = message
@@ -382,34 +376,10 @@ impl ResponsesProvider {
             })
             .collect::<Vec<_>>();
 
-        let mut items = Vec::new();
-        if !content.is_empty() {
-            items.push(ResponseItem::Message { role, content });
+        if content.is_empty() {
+            return Vec::new();
         }
-
-        if let Some(calls) = message.tool_calls() {
-            for call in calls {
-                items.push(ResponseItem::FunctionCall {
-                    call_id: call.call_id.clone(),
-                    name: call.name.clone(),
-                    arguments: serde_json::to_string(&call.arguments).unwrap_or_default(),
-                });
-            }
-        }
-
-        items
-    }
-
-    fn text_content(message: &ChatMessage) -> String {
-        message
-            .content()
-            .iter()
-            .filter_map(|part| match part {
-                ContentPart::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("")
+        vec![ResponseItem::Message { role, content }]
     }
 
     fn convert_tool_replay_message(
@@ -1379,8 +1349,11 @@ mod tests {
     #[test]
     fn convert_tool_result_becomes_function_call_output() {
         let msg = ChatMessage::tool_result("call_abc", "result text");
-        let json =
-            serde_json::to_value(ResponsesProvider::convert_messages(&[msg], &|_| true)).unwrap();
+        let json = serde_json::to_value(ResponsesProvider::convert_messages(
+            &crate::transcript::tool_rounds_replayed(&[msg]),
+            &|_| true,
+        ))
+        .unwrap();
         assert_eq!(json[0]["type"], "function_call_output");
         assert_eq!(json[0]["call_id"], "call_abc");
         assert_eq!(json[0]["output"], "result text");
@@ -1396,8 +1369,11 @@ mod tests {
                 arguments: serde_json::json!({"query": "rust"}),
             }],
         );
-        let json =
-            serde_json::to_value(ResponsesProvider::convert_messages(&[msg], &|_| true)).unwrap();
+        let json = serde_json::to_value(ResponsesProvider::convert_messages(
+            &crate::transcript::tool_rounds_replayed(&[msg]),
+            &|_| true,
+        ))
+        .unwrap();
         assert_eq!(json[0]["type"], "function_call");
         assert_eq!(json[0]["call_id"], "call_1");
         assert_eq!(json[0]["name"], "search");

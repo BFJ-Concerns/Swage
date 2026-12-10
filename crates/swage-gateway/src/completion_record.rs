@@ -278,6 +278,7 @@ impl CompletionAccount {
                 self.input_tokens = Some(usage.input_tokens);
                 self.output_tokens = Some(usage.output_tokens);
             }
+            CallObservation::Reasoning(reasoning) => self.reasoning.push_str(reasoning),
         }
     }
 

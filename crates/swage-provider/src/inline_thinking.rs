@@ -17,12 +17,19 @@ pub(crate) enum ReplyPiece {
 
 /// Reads a streamed reply's text a fragment at a time and separates an
 /// opening `<think>` block from the reply. Text that does not open with the
-/// tag, leading whitespace aside, passes through unchanged.
+/// tag, leading whitespace aside, passes through unchanged, as does every
+/// reply once the server has given reasoning in a field of its own: a
+/// server that separates reasoning leaves none in the text, so a block
+/// there is something the model said.
 #[derive(Debug, Default)]
 pub(crate) struct InlineThinking {
     state: State,
-    /// Text held back because it may be the start of a tag.
+    /// Text held back because it may be the start of a tag, or the
+    /// whitespace between the block and the reply.
     pending: String,
+    /// The text read out of the reply ahead of its first word, block and
+    /// surrounding whitespace, exactly as it came.
+    opening: String,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -48,7 +55,9 @@ impl InlineThinking {
                 State::Opening => {
                     let trimmed = self.pending.trim_start();
                     if let Some(rest) = trimmed.strip_prefix(OPEN) {
-                        self.pending = rest.to_owned();
+                        let read = self.pending.len() - rest.len();
+                        self.opening.push_str(&self.pending[..read]);
+                        self.pending.drain(..read);
                         self.state = State::Thinking;
                     } else if OPEN.starts_with(trimmed) {
                         // All whitespace, or a prefix of the tag: wait.
@@ -60,24 +69,25 @@ impl InlineThinking {
                 State::Thinking => {
                     if let Some(end) = self.pending.find(CLOSE) {
                         let reasoning = self.pending[..end].to_owned();
-                        let after = self.pending[end + CLOSE.len()..].to_owned();
+                        self.opening.push_str(&self.pending[..end + CLOSE.len()]);
+                        self.pending.drain(..end + CLOSE.len());
                         push_piece(&mut pieces, ReplyPiece::Reasoning(reasoning));
-                        self.pending = after;
                         self.state = State::Closed;
                     } else {
                         let keep = partial_suffix(&self.pending, CLOSE);
                         let split = self.pending.len() - keep;
-                        let reasoning = self.pending[..split].to_owned();
-                        self.pending.drain(..split);
+                        let reasoning: String = self.pending.drain(..split).collect();
+                        self.opening.push_str(&reasoning);
                         push_piece(&mut pieces, ReplyPiece::Reasoning(reasoning));
                         return pieces;
                     }
                 }
                 State::Closed => {
-                    self.pending = self.pending.trim_start().to_owned();
-                    if self.pending.is_empty() {
+                    if self.pending.trim_start().is_empty() {
+                        // The reply may yet open with an indented line.
                         return pieces;
                     }
+                    self.separate_lines_after_block();
                     self.state = State::Reply;
                 }
                 State::Reply => {
@@ -89,39 +99,92 @@ impl InlineThinking {
         }
     }
 
-    /// What is still held back when the reply ends: text that only looked
-    /// like the start of a tag is the reply's, and an unclosed block is
-    /// reasoning the model never finished.
+    /// The server gave reasoning in a field of its own: what is held back
+    /// is the reply's, and so is everything after it.
+    pub(crate) fn reasoning_given_apart(&mut self) -> Vec<ReplyPiece> {
+        if self.state != State::Opening {
+            return Vec::new();
+        }
+        self.state = State::Reply;
+        let mut pieces = Vec::new();
+        push_piece(
+            &mut pieces,
+            ReplyPiece::Text(std::mem::take(&mut self.pending)),
+        );
+        pieces
+    }
+
+    /// What is still held back when the reply's text ends: text that only
+    /// looked like the start of a tag is the reply's, whitespace after a
+    /// closed block is the block's, and an unclosed block is reasoning the
+    /// model never finished.
     pub(crate) fn finish(&mut self) -> Vec<ReplyPiece> {
         let rest = std::mem::take(&mut self.pending);
         let piece = match self.state {
-            State::Thinking => ReplyPiece::Reasoning(rest),
-            State::Opening | State::Closed | State::Reply => ReplyPiece::Text(rest),
+            State::Thinking => {
+                self.opening.push_str(&rest);
+                ReplyPiece::Reasoning(rest)
+            }
+            State::Closed => {
+                self.opening.push_str(&rest);
+                ReplyPiece::Text(String::new())
+            }
+            State::Opening | State::Reply => ReplyPiece::Text(rest),
         };
         self.state = State::Reply;
         let mut pieces = Vec::new();
         push_piece(&mut pieces, piece);
         pieces
     }
+
+    /// The text read out ahead of the reply, where an opening block was:
+    /// the block as the server sent it, with the whitespace around it, so
+    /// that the reply's text sent back after it reads as it came.
+    pub(crate) fn opening(&self) -> &str {
+        &self.opening
+    }
+
+    /// Moves the line breaks between a closed block and the reply into the
+    /// opening, leaving the spaces that indent the reply's first line.
+    fn separate_lines_after_block(&mut self) {
+        let leading = self.pending.len() - self.pending.trim_start().len();
+        let breaks = self.pending[..leading].rfind('\n').map_or(0, |at| at + 1);
+        self.opening.extend(self.pending.drain(..breaks));
+    }
+}
+
+/// A whole reply's text, split as a stream of it would be.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct SplitReply {
+    /// The opening block's reasoning, where there was one.
+    pub(crate) reasoning: Option<String>,
+    /// What the model said.
+    pub(crate) reply: String,
+    /// The text read out ahead of the reply, as [`InlineThinking::opening`]
+    /// gives it.
+    pub(crate) opening: String,
 }
 
 /// A whole reply's text without its opening `<think>` block, and the
 /// block's reasoning where there was one.
-pub(crate) fn split_reply(text: &str) -> (Option<String>, String) {
+pub(crate) fn split_reply(text: &str) -> SplitReply {
     let mut splitter = InlineThinking::default();
     let mut pieces = splitter.push(text);
     pieces.extend(splitter.finish());
-    let mut reasoning: Option<String> = None;
-    let mut reply = String::new();
+    let mut split = SplitReply {
+        opening: splitter.opening().to_owned(),
+        ..SplitReply::default()
+    };
     for piece in pieces {
         match piece {
-            ReplyPiece::Reasoning(text) => {
-                reasoning.get_or_insert_with(String::new).push_str(&text)
-            }
-            ReplyPiece::Text(text) => reply.push_str(&text),
+            ReplyPiece::Reasoning(text) => split
+                .reasoning
+                .get_or_insert_with(String::new)
+                .push_str(&text),
+            ReplyPiece::Text(text) => split.reply.push_str(&text),
         }
     }
-    (reasoning, reply)
+    split
 }
 
 fn push_piece(pieces: &mut Vec<ReplyPiece>, piece: ReplyPiece) {
@@ -203,9 +266,59 @@ mod tests {
     #[test]
     fn a_whole_reply_is_split_the_same_way() {
         assert_eq!(
-            split_reply("<think>x</think>y"),
-            (Some("x".to_owned()), "y".to_owned())
+            split_reply(" <think>x</think>\n\ny"),
+            SplitReply {
+                reasoning: Some("x".to_owned()),
+                reply: "y".to_owned(),
+                opening: " <think>x</think>\n\n".to_owned(),
+            }
         );
-        assert_eq!(split_reply("plain"), (None, "plain".to_owned()));
+        assert_eq!(
+            split_reply("plain"),
+            SplitReply {
+                reply: "plain".to_owned(),
+                ..SplitReply::default()
+            }
+        );
+    }
+
+    #[test]
+    fn the_reply_keeps_the_indent_of_its_first_line() {
+        assert_eq!(
+            streamed(&["<think>a</think>\n", "\n  ", "  let x = 1;\n"]),
+            ("a".to_owned(), "    let x = 1;\n".to_owned())
+        );
+        let split = split_reply("<think>a</think>\n\n\tindented");
+        assert_eq!(split.reply, "\tindented");
+        assert_eq!(split.opening, "<think>a</think>\n\n");
+        assert_eq!(
+            split_reply("<think>a</think> on the same line").reply,
+            " on the same line"
+        );
+    }
+
+    #[test]
+    fn a_reply_whose_reasoning_came_apart_keeps_a_block_it_opens_with() {
+        let mut splitter = InlineThinking::default();
+        let mut pieces = splitter.push("  <thi");
+        pieces.extend(splitter.reasoning_given_apart());
+        pieces.extend(splitter.push("nk>an example</think> of the tags"));
+        pieces.extend(splitter.finish());
+        assert_eq!(
+            pieces,
+            [
+                ReplyPiece::Text("  <thi".to_owned()),
+                ReplyPiece::Text("nk>an example</think> of the tags".to_owned()),
+            ]
+        );
+        assert_eq!(splitter.opening(), "");
+    }
+
+    #[test]
+    fn whitespace_after_a_block_that_ends_the_reply_is_the_blocks() {
+        let split = split_reply("<think>only this</think>\n\n");
+        assert_eq!(split.reasoning.as_deref(), Some("only this"));
+        assert_eq!(split.reply, "");
+        assert_eq!(split.opening, "<think>only this</think>\n\n");
     }
 }

@@ -332,6 +332,7 @@ impl SummaryCapture {
             }
             CallObservation::ResponseModel(model) => exchange.model = Some(model),
             CallObservation::Usage(usage) => exchange.usage = Some(usage),
+            CallObservation::Reasoning(_) => {}
         }
     }
 
