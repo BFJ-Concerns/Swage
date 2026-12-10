@@ -90,34 +90,60 @@ pub(crate) async fn recorded_turn_message_views(
 /// Place each call on the first reply written after it started. The final
 /// reply also carries any calls after it, and a replyless turn puts its
 /// calls on its last message. Keep descendants beside the enclosing call.
+///
+/// Replies record no provider round, so the order in which a call and a
+/// reply were written is the one recorded order between them. A call id can
+/// recur within a turn; each record is placed on its own, and a nested call
+/// is enclosed by the latest call of its parent's id started before it.
 fn place_tool_calls(
     records: Vec<swage_storage::model::ToolCallRecord>,
     replies: &[&swage_storage::Message],
     last_message: Uuid,
     tool_calls_by_message: &mut HashMap<Uuid, Vec<ToolCallView>>,
 ) {
-    let owners: HashMap<_, _> = records
+    let placed: Vec<Uuid> = records
         .iter()
         .map(|call| {
-            let owner = replies
+            replies
                 .iter()
                 .find(|reply| reply.created_at >= call.created_at)
                 .or_else(|| replies.last())
-                .map_or(last_message, |reply| reply.id);
-            (call.call_id.clone(), (owner, call.parent_call_id.clone()))
+                .map_or(last_message, |reply| reply.id)
         })
         .collect();
-    for call in records {
-        let mut owner = owners[&call.call_id].0;
-        let mut parent = call.parent_call_id.as_ref();
-        // Bound the walk even if a persisted chain contains a cycle.
-        for _ in 0..owners.len() {
-            let Some((parent_owner, next)) = parent.and_then(|id| owners.get(id)) else {
-                break;
-            };
-            owner = *parent_owner;
-            parent = next.as_ref();
-        }
+    let enclosing = |index: usize| {
+        let call = &records[index];
+        let parent = call.parent_call_id.as_deref()?;
+        let candidates: Vec<_> = records
+            .iter()
+            .enumerate()
+            .filter(|(other, record)| *other != index && record.call_id == parent)
+            .collect();
+        candidates
+            .iter()
+            .filter(|(_, record)| record.created_at <= call.created_at)
+            .max_by_key(|(_, record)| record.created_at)
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .min_by_key(|(_, record)| record.created_at)
+            })
+            .map(|(other, _)| *other)
+    };
+    let owners: Vec<Uuid> = (0..records.len())
+        .map(|index| {
+            let mut owner = index;
+            // Bound the walk even if a persisted chain contains a cycle.
+            for _ in 0..records.len() {
+                let Some(parent) = enclosing(owner) else {
+                    break;
+                };
+                owner = parent;
+            }
+            placed[owner]
+        })
+        .collect();
+    for (call, owner) in records.into_iter().zip(owners) {
         tool_calls_by_message
             .entry(owner)
             .or_default()
@@ -1323,6 +1349,127 @@ mod branch_tests {
         .unwrap();
         assert_eq!(calls(&recorded[0]), ["first"]);
         assert_eq!(calls(&recorded[1]), ["second", "nested"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn calls_are_placed_by_when_they_started_whatever_their_ids() {
+        use swage_storage::model::{NewToolCall, NewTurn};
+        use swage_storage::store::{ToolCallStore, TurnStore};
+
+        let (service, storage, session_id) = service_with_conversation().await;
+        let root = service
+            .get_conversation(session_id)
+            .await
+            .unwrap()
+            .root_thread_id;
+        let new_turn = || NewTurn {
+            thread_id: root,
+            agent_id: "gateway".into(),
+            state: TurnState::Processing,
+            user_input: Some("investigate".into()),
+            parent_turn_id: None,
+        };
+        let call = |turn_id, id: &str, parent: Option<&str>, position| NewToolCall {
+            turn_id,
+            agent_id: "gateway".into(),
+            call_id: id.into(),
+            tool: "lookup".into(),
+            arguments: format!("{{\"n\":{position}}}"),
+            result: None,
+            model_result: None,
+            execution: None,
+            status: None,
+            duration_ms: None,
+            truncated: false,
+            total_bytes: None,
+            provider_round: 0,
+            position,
+            parent_call_id: parent.map(str::to_owned),
+            display_summary: None,
+        };
+        let message = |turn_id, role, text: &str, position| NewMessage {
+            thread_id: root,
+            attachments: vec![],
+            turn_id: Some(turn_id),
+            role,
+            origin: if role == Role::Assistant {
+                swage_storage::MessageOrigin::Assistant
+            } else {
+                swage_storage::MessageOrigin::User
+            },
+            delivered: false,
+            content: text.into(),
+            position,
+            agent_id: "gateway".into(),
+        };
+
+        // A turn that reuses a call id across two replies, nests a call
+        // under the later one, and starts a call after its last reply.
+        let turn = storage.create_turn(new_turn()).await.unwrap();
+        storage
+            .create_message(message(turn.id, Role::User, "investigate", 0))
+            .await
+            .unwrap();
+        storage
+            .create_tool_call(call(turn.id, "same", None, 0))
+            .await
+            .unwrap();
+        storage
+            .create_message(message(turn.id, Role::Assistant, "first reply", 1))
+            .await
+            .unwrap();
+        storage
+            .create_tool_call(call(turn.id, "same", None, 1))
+            .await
+            .unwrap();
+        storage
+            .create_tool_call(call(turn.id, "nested", Some("same"), 2))
+            .await
+            .unwrap();
+        storage
+            .create_message(message(turn.id, Role::Assistant, "second reply", 2))
+            .await
+            .unwrap();
+        storage
+            .create_tool_call(call(turn.id, "late", None, 3))
+            .await
+            .unwrap();
+        storage
+            .update_turn_state(turn.id, TurnState::Cancelled)
+            .await
+            .unwrap();
+        // A turn that ended with no reply.
+        let replyless = storage.create_turn(new_turn()).await.unwrap();
+        storage
+            .create_message(message(replyless.id, Role::User, "again", 3))
+            .await
+            .unwrap();
+        storage
+            .create_tool_call(call(replyless.id, "orphan", None, 0))
+            .await
+            .unwrap();
+        storage
+            .update_turn_state(replyless.id, TurnState::Failed)
+            .await
+            .unwrap();
+
+        let detail = service.get_conversation(session_id).await.unwrap();
+        let calls = |message: &MessageView| {
+            message
+                .tool_calls
+                .iter()
+                .map(|call| (call.call_id.clone(), call.arguments.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let placed = |id: &str, n: i32| (id.to_owned(), format!("{{\"n\":{n}}}"));
+        assert_eq!(detail.messages.len(), 4);
+        assert!(calls(&detail.messages[0]).is_empty());
+        assert_eq!(calls(&detail.messages[1]), [placed("same", 0)]);
+        assert_eq!(
+            calls(&detail.messages[2]),
+            [placed("same", 1), placed("nested", 2), placed("late", 3)]
+        );
+        assert_eq!(calls(&detail.messages[3]), [placed("orphan", 0)]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

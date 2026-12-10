@@ -35,10 +35,7 @@ use swage_storage::MessageOrigin;
 use swage_storage::model::{
     ApprovalState, NewAgentMessage, NewQueuedTurnInput, Session, ThreadState, Turn, TurnState,
 };
-use swage_storage::store::{
-    INTERRUPTED_TOOL_RESULT, INTERRUPTED_TOOL_STATUS, Storage, TOOL_RESULT_UNAVAILABLE,
-    TOOL_RESULT_UNAVAILABLE_STATUS, TopicStore,
-};
+use swage_storage::store::{INTERRUPTED_TOOL_RESULT, INTERRUPTED_TOOL_STATUS, Storage, TopicStore};
 
 use crate::state::AppState;
 
@@ -207,8 +204,8 @@ async fn recover_orphaned_turns_with_lifetime(
                     // A settlement may have failed after a turn completed;
                     // otherwise an outstanding call was cut off. Replay the
                     // explanation that matches the persisted turn state.
-                    let (result, status) = if turn.state == TurnState::Completed {
-                        (TOOL_RESULT_UNAVAILABLE, TOOL_RESULT_UNAVAILABLE_STATUS)
+                    let (result, status) = if turn.state.is_terminal() {
+                        swage_storage::store::started_call_settlement(&turn.state)
                     } else {
                         (INTERRUPTED_TOOL_RESULT, INTERRUPTED_TOOL_STATUS)
                     };
@@ -247,23 +244,30 @@ async fn recover_orphaned_turns_with_lifetime(
     Ok(recovered_turns)
 }
 
-/// Why an incomplete child stopped, as its own record says: the account
-/// the runtime left on its thread when the response was cut short, or the
-/// turn's failure message, or that it stopped short.
+/// Why an incomplete child stopped, as its own record says: the ending
+/// account the runtime left on its thread when the response was cut short,
+/// or the turn's failure message, or that it stopped short.
 async fn incomplete_account(storage: &dyn Storage, child: &Turn) -> Result<String, StorageError> {
-    let account = storage
+    let rows: Vec<_> = storage
         .list_messages_by_thread(child.thread_id)
         .await?
         .into_iter()
-        .rev()
-        .find(|message| {
-            message.turn_id == Some(child.id)
-                && message.origin == MessageOrigin::Platform
-                && message
-                    .content
-                    .starts_with(swage_agent::agent::STOPPED_EARLY_ACCOUNT_PREFIX)
-        })
-        .map(|message| message.content);
+        .filter(|message| message.turn_id == Some(child.id))
+        .collect();
+    let start = swage_storage::model::ending_account_start(&rows, |message| {
+        swage_storage::model::TurnRow {
+            reply: message.role == swage_core::Role::Assistant,
+            origin: message.origin,
+            delivered: message.delivered,
+        }
+    });
+    let account = (start < rows.len()).then(|| {
+        rows[start..]
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
     Ok(account
         .or_else(|| child.failure_message.clone())
         .unwrap_or_else(|| "the turn stopped short of completing".to_owned()))
@@ -736,7 +740,11 @@ mod tests {
         use swage_storage::model::NewToolCall;
         use swage_storage::store::ToolCallStore;
         let (storage, thread_id) = make_sqlite_with_thread().await;
-        for state in [TurnState::Completed, TurnState::Interrupted] {
+        for state in [
+            TurnState::Completed,
+            TurnState::Cancelled,
+            TurnState::Interrupted,
+        ] {
             let turn = storage
                 .create_turn(NewTurn {
                     thread_id,
@@ -787,10 +795,16 @@ mod tests {
                 .unwrap()
                 .pop()
                 .unwrap();
-            let (expected_result, expected_status) = if turn.state == TurnState::Completed {
-                (TOOL_RESULT_UNAVAILABLE, TOOL_RESULT_UNAVAILABLE_STATUS)
-            } else {
-                (INTERRUPTED_TOOL_RESULT, INTERRUPTED_TOOL_STATUS)
+            let (expected_result, expected_status) = match turn.state {
+                TurnState::Completed => (
+                    swage_storage::store::TOOL_RESULT_UNAVAILABLE,
+                    swage_storage::store::TOOL_RESULT_UNAVAILABLE_STATUS,
+                ),
+                TurnState::Cancelled => (
+                    swage_storage::store::CANCELLED_TOOL_RESULT,
+                    swage_storage::store::CANCELLED_TOOL_STATUS,
+                ),
+                _ => (INTERRUPTED_TOOL_RESULT, INTERRUPTED_TOOL_STATUS),
             };
             assert_eq!(
                 call.status.as_deref(),
@@ -1954,7 +1968,7 @@ mod tests {
                 turn_id: Some(child.id),
                 role: Role::User,
                 origin: MessageOrigin::Platform,
-                delivered: false,
+                delivered: true,
                 content: "The reply stopped early: output token limit reached (max_tokens)."
                     .to_string(),
                 attachments: Vec::new(),

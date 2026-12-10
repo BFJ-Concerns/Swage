@@ -130,16 +130,29 @@
    * sub-tool calls. This function groups sub-calls under their parent so
    * ToolCallDisplay can render them recursively.
    */
+  // A call id can recur within a turn, so a sub-call joins the latest call
+  // of its parent's id listed before it, else the first listed after it.
   function buildToolCallTree(calls: ToolCallView[]): ToolCallView[] {
-    const roots: ToolCallView[] = [];
-    for (const call of calls) {
-      if (!call.parent_call_id) {
-        // Top-level call — attach any matching sub-calls.
-        const subs = calls.filter((c) => c.parent_call_id === call.call_id);
-        roots.push(subs.length > 0 ? { ...call, sub_calls: subs } : call);
+    const enclosing = (index: number): number => {
+      const parent = calls[index].parent_call_id;
+      let before = -1;
+      for (let other = index - 1; other >= 0; other--) {
+        if (!calls[other].parent_call_id && calls[other].call_id === parent) { before = other; break; }
       }
-    }
-    return roots;
+      return before >= 0 ? before : calls.findIndex((call, other) =>
+        other > index && !call.parent_call_id && call.call_id === parent);
+    };
+    const subs = new Map<number, ToolCallView[]>();
+    calls.forEach((call, index) => {
+      if (!call.parent_call_id) return;
+      const owner = enclosing(index);
+      if (owner >= 0) subs.set(owner, [...(subs.get(owner) ?? []), call]);
+    });
+    return calls.flatMap((call, index) => {
+      if (call.parent_call_id) return [];
+      const nested = subs.get(index);
+      return [nested ? { ...call, sub_calls: nested } : call];
+    });
   }
 
   function renderMarkdown(content: string): string {
@@ -625,7 +638,7 @@
              persisted calls inside that turn and ahead of its content. -->
         {#if message.role === "assistant" && message.tool_calls && message.tool_calls.length > 0}
           <div class="tool-calls-history">
-            {#each buildToolCallTree(message.tool_calls) as toolCall (toolCall.call_id)}
+            {#each buildToolCallTree(message.tool_calls) as toolCall, index (`${index}:${toolCall.call_id}`)}
               <ToolCallDisplay {toolCall} isLive={false} />
             {/each}
           </div>
@@ -693,7 +706,7 @@
         {#if endedWithoutReply(message)}
           {#if message.tool_calls && message.tool_calls.length > 0}
             <div class="tool-calls-history">
-              {#each buildToolCallTree(message.tool_calls) as toolCall (toolCall.call_id)}
+              {#each buildToolCallTree(message.tool_calls) as toolCall, index (`${index}:${toolCall.call_id}`)}
                 <ToolCallDisplay {toolCall} isLive={false} />
               {/each}
             </div>
@@ -771,7 +784,7 @@
     <!-- isLive is true for calls still running (no result yet), false once done. -->
     {#if activeToolCalls.length > 0}
       <div class="tool-calls-live">
-        {#each activeToolCalls as toolCall (toolCall.call_id)}
+        {#each activeToolCalls as toolCall, index (`${index}:${toolCall.call_id}`)}
           <ToolCallDisplay {toolCall} isLive={toolCall.status === null} />
         {/each}
       </div>
