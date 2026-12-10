@@ -112,12 +112,7 @@ impl GatewayProbe {
         previous_pid: Option<u32>,
         requested_port: u16,
     ) {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success() || stderr.contains("gateway did not become ready within 5s"),
-            "gateway start failed before readiness\nstdout: {}\nstderr: {stderr}",
-            String::from_utf8_lossy(&output.stdout),
-        );
+        self.assert_success(output);
         self.wait_for_ready_process(previous_pid, requested_port)
             .await;
     }
@@ -551,7 +546,10 @@ async fn restart_preserves_running_environment_and_still_starts_when_nothing_is_
                 );
             }
             assert!(live_log.exists());
-            assert!(!invoking_metadata.exists());
+            assert_eq!(
+                RuntimeMetadata::load_from(&invoking_metadata).unwrap().pid,
+                first_pid
+            );
             assert!(!invoking_home.path().join(".swage/gateway.log").exists());
             assert!(!invoking_home.path().join(".swage/swage.db").exists());
 
@@ -616,7 +614,7 @@ async fn foreground_restart_preserves_running_environment() {
                 "foreground replacement gateway did not receive recovered {name}"
             );
         }
-        assert!(!invoking_metadata.exists());
+        assert_eq!(RuntimeMetadata::load_from(&invoking_metadata).unwrap().pid, first_pid);
 
         let stop_output = probe.run(&["gateway", "stop", "--force"]).await;
         probe.assert_success(stop_output);

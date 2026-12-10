@@ -154,6 +154,7 @@ impl Launch {
                 process: ProcessIdentity::current()?,
                 root: root.to_path_buf(),
                 began_at: chrono::Utc::now(),
+                invocation: std::env::var("INVOCATION_ID").ok(),
                 phase: Phase::Checking,
                 boundary: Boundary::Before,
             },
@@ -163,17 +164,29 @@ impl Launch {
         Ok(launch)
     }
 
+    pub(crate) fn reading_store(&mut self) {
+        self.set_phase(Phase::ReadingStore);
+    }
+
+    pub(crate) fn checking(&mut self) {
+        self.set_phase(Phase::Checking);
+    }
+
+    fn set_phase(&mut self, phase: Phase) {
+        self.record.phase = phase;
+        if let Err(error) = self.record.write(&self.directory) {
+            tracing::warn!(%error, "the launch record could not be brought up to date");
+        }
+    }
+
     /// Say that the store of release `from` is being rebuilt, as the
     /// preparing of the store says it is about to be
     /// (`SqliteStorage::prepare`). A record that cannot be written is left
     /// saying the launch is checking, and said so in the log.
     pub fn carrying(&mut self, from: &str) {
-        self.record.phase = Phase::Carrying {
+        self.set_phase(Phase::Carrying {
             from: from.to_owned(),
-        };
-        if let Err(error) = self.record.write(&self.directory) {
-            tracing::warn!(%error, "the launch record could not say the store is being carried");
-        }
+        });
     }
 
     /// End the launch before its commit, for `reason`, which the command

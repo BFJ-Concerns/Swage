@@ -33,16 +33,56 @@ pub fn directory(root: &Path) -> io::Result<PathBuf> {
 /// finds it too, and otherwise under the temporary directory. Fails where
 /// `root` is not there to be named.
 pub fn directory_in(runtime_dir: Option<&Path>, root: &Path) -> io::Result<PathBuf> {
-    let root = std::fs::metadata(root)?;
+    let canonical_root = root.canonicalize()?;
+    let identity = std::fs::metadata(&canonical_root)?;
     // SAFETY: `getuid` has no preconditions and cannot fail.
     let account = unsafe { libc::getuid() };
     let session = PathBuf::from(format!("/run/user/{account}"));
-    let launches = match runtime_dir {
-        Some(runtime_dir) => runtime_dir.join("swage-launches"),
-        None if session.is_dir() => session.join("swage-launches"),
-        None => std::env::temp_dir().join(format!("swage-launches-{account}")),
-    };
-    Ok(launches.join(format!("{:x}-{:x}", root.dev(), root.ino())))
+    let temporary = PathBuf::from(format!("/tmp/swage-launches-{account}"));
+    let explicit = runtime_dir.map(|path| path.join("swage-launches"));
+    let session = session.is_dir().then(|| session.join("swage-launches"));
+    for launches in explicit.into_iter().chain(session).chain([temporary]) {
+        let path = prospective_path(&launches)?;
+        if !path.starts_with(&canonical_root) {
+            return Ok(path.join(format!("{:x}-{:x}", identity.dev(), identity.ino())));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "no launch directory is outside the data root",
+    ))
+}
+
+/// Resolve existing ancestors even when the launch directory does not exist.
+fn prospective_path(path: &Path) -> io::Result<PathBuf> {
+    for ancestor in path.ancestors() {
+        let lookup = if ancestor.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            ancestor
+        };
+        match lookup.canonicalize() {
+            Ok(canonical) => {
+                let tail = path.strip_prefix(ancestor).expect("ancestor is a prefix");
+                if tail
+                    .components()
+                    .any(|component| component == std::path::Component::ParentDir)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid relative runtime directory",
+                    ));
+                }
+                return Ok(canonical.join(tail));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "no runtime directory ancestor exists",
+    ))
 }
 
 /// Where a detached gateway's output goes until its launch commits: a file
@@ -59,6 +99,10 @@ pub fn output_file(directory: &Path) -> PathBuf {
 /// to stop.
 pub(super) fn make_private(directory: &Path) -> io::Result<()> {
     swage_config::discovery::create_private_dir_all(directory)?;
+    check_private(directory)
+}
+
+fn check_private(directory: &Path) -> io::Result<()> {
     // SAFETY: `getuid` has no preconditions and cannot fail.
     let account = unsafe { libc::getuid() };
     for made in directory.ancestors().take(2) {
@@ -133,6 +177,9 @@ pub struct LaunchRecord {
     /// The data root as that process names it.
     pub root: PathBuf,
     pub began_at: DateTime<Utc>,
+    /// The owning service's invocation, when systemd supplied one.
+    #[serde(default)]
+    pub invocation: Option<String>,
     /// What the launch is doing, or how it ended.
     pub phase: Phase,
     /// Which side of its commit the launch is on.
@@ -143,9 +190,10 @@ pub struct LaunchRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "name", rename_all = "snake_case")]
 pub enum Phase {
-    /// Reading where the store stands and checking what else the start
-    /// needs. Soon over.
+    /// Checking the configuration, bind and other launch prerequisites.
     Checking,
+    /// Reading where the store stands, which may require a private copy.
+    ReadingStore,
     /// Rebuilding the store of release `from` in this build's form, beside
     /// it. As long as the store is large: no wait for the gateway to serve
     /// counts time spent here.
@@ -196,6 +244,11 @@ impl LaunchRecord {
     /// not read as one is another build's, and an error here: the root's
     /// hold still says whether a gateway is there.
     pub fn observe(directory: &Path) -> io::Result<Option<Observed>> {
+        match check_private(directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
         let body = match std::fs::read(directory.join(RECORD_FILE)) {
             Ok(body) => body,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),

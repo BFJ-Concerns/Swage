@@ -1,17 +1,13 @@
 //! One start, or one running gateway, holds a data root at a time.
 //!
-//! A start holds the root from the moment it first reads the store until the
-//! gateway it starts stops: a second start on the same root, of this build
-//! or another, is refused before it reads or writes anything there. So no
-//! two starts carry one store, no start carries a store a gateway is
-//! writing, and no start writes beside a store another start has changed
-//! under it.
+//! A cooperating gateway holds the directory from before its first store read
+//! until its runtime has stopped. Its launcher may take the hold and pass it
+//! to the gateway so the root stays held across exec.
 //!
-//! The hold is an advisory lock on the data root directory itself, which
-//! writes nothing under the root. `swage gateway start` takes it and hands
-//! it to the gateway process it starts, which keeps it until it exits, so
-//! the root is never free between the command's check and the gateway's
-//! opening of the store.
+//! This advisory lock writes nothing under the root. It coordinates builds
+//! that take the lock. Earlier releases and other programs that open the
+//! store directly can still do so. Any account that can open the directory
+//! can also take its advisory lock.
 
 use std::fs::File;
 use std::path::Path;
@@ -75,15 +71,6 @@ impl DataRootLock {
         }
     }
 
-    /// The hold the command that started this process passed it, where it
-    /// passed one for `root`; otherwise the root held afresh.
-    pub fn inherited_or_acquire(root: &Path) -> Result<Self, HoldRefused> {
-        match Self::inherited(root) {
-            Some(held) => Ok(held),
-            None => Self::acquire(root),
-        }
-    }
-
     /// Pass this hold to the process `command` starts, which keeps the root
     /// held after this one exits.
     #[cfg(unix)]
@@ -110,38 +97,44 @@ impl DataRootLock {
     #[cfg(not(unix))]
     pub fn pass_to(&self, _command: &mut std::process::Command) {}
 
-    /// The hold named by [`HELD_DESCRIPTOR`], where it is a directory lock on
-    /// `root`. The variable is cleared either way, and the descriptor is
-    /// closed again on exec, so nothing this process starts inherits it.
+    /// Take the inherited descriptor before constructing the runtime.
+    ///
+    /// # Safety
+    ///
+    /// Call only during process entry, before other threads exist. The
+    /// descriptor, when supplied by the launcher, must be available to own.
     #[cfg(unix)]
-    fn inherited(root: &Path) -> Option<Self> {
+    pub unsafe fn take_inherited(root: &Path) -> Option<Self> {
         use std::os::fd::{FromRawFd, RawFd};
         use std::os::unix::fs::MetadataExt;
         let named = std::env::var(HELD_DESCRIPTOR).ok()?;
-        // SAFETY: the process is still starting, before any thread that
-        // reads the environment.
+        // SAFETY: the caller keeps process entry single-threaded.
         unsafe { std::env::remove_var(HELD_DESCRIPTOR) };
         let descriptor: RawFd = named.parse().ok()?;
         // SAFETY: `fcntl` on a descriptor number only queries it.
-        if unsafe { libc::fcntl(descriptor, libc::F_GETFD) } < 0 {
+        if descriptor <= 2 || unsafe { libc::fcntl(descriptor, libc::F_GETFD) } < 0 {
             return None;
         }
         // SAFETY: the starting command passed this descriptor for this
         // process to own, and nothing else in the process uses it.
         let directory = unsafe { File::from_raw_fd(descriptor) };
         // SAFETY: as above, `fcntl` on a descriptor this process owns.
-        unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) };
+        if unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return None;
+        }
         let held = directory.metadata().ok()?;
         let wanted = std::fs::metadata(root).ok()?;
-        (held.is_dir() && held.dev() == wanted.dev() && held.ino() == wanted.ino()).then_some(
-            Self {
-                _directory: directory,
-            },
-        )
+        (held.is_dir()
+            && held.dev() == wanted.dev()
+            && held.ino() == wanted.ino()
+            && directory.try_lock().is_ok())
+        .then_some(Self {
+            _directory: directory,
+        })
     }
 
     #[cfg(not(unix))]
-    fn inherited(_root: &Path) -> Option<Self> {
+    pub unsafe fn take_inherited(_root: &Path) -> Option<Self> {
         None
     }
 }
@@ -169,7 +162,16 @@ mod tests {
         );
 
         drop(held);
-        DataRootLock::acquire(&root).expect("a released root is held again");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match DataRootLock::acquire(&root) {
+                Ok(_) => break,
+                Err(super::HoldRefused::Taken(_)) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("a released root is held again: {error}"),
+            }
+        }
     }
 
     /// A process passed the hold keeps the root held once the passing

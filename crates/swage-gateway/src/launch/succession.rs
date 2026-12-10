@@ -101,10 +101,12 @@ impl Succession {
         };
         let directory = directory(root).map_err(failed)?;
         super::record::make_private(&directory).map_err(failed)?;
-        // The reservation is a lock on the root's launch directory, as the
-        // hold is a lock on the root: nothing is written for it, and a
-        // process that dies lets go of it.
-        let reserved = File::open(&directory).map_err(failed)?;
+        // The reservation uses the account's common runtime location.
+        // A command with another XDG_RUNTIME_DIR still reserves this root
+        // before attempting its hold.
+        let reservation_directory = super::directory_in(None, root).map_err(failed)?;
+        super::record::make_private(&reservation_directory).map_err(failed)?;
+        let reserved = File::open(reservation_directory).map_err(failed)?;
         match reserved.try_lock() {
             Ok(()) => Ok(Self {
                 root: root.to_path_buf(),
