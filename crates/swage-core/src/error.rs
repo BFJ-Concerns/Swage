@@ -121,8 +121,17 @@ pub enum ProviderError {
     /// before the request was sent or while its reply was being read
     /// (permanent: the same call is stopped again). `reason` is the
     /// wrapper's own, and is what the caller shows.
-    #[error("the call to provider {provider} was stopped: {reason}")]
-    CallStopped { provider: String, reason: String },
+    #[error("the call to provider {provider} was stopped {stage}: {reason}",
+        stage = if *.sent { "while reading the reply" } else { "before sending the request" })]
+    CallStopped {
+        provider: String,
+        reason: String,
+        sent: bool,
+    },
+
+    /// A wrapped call received a redirect, which it cannot follow.
+    #[error("provider {provider} returned a redirect (HTTP {status})")]
+    Redirect { provider: String, status: u16 },
 
     /// Invalid provider configuration (permanent).
     #[error("invalid provider configuration: {message}")]

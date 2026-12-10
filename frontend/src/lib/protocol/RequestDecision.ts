@@ -6,11 +6,14 @@ import type { CallBytes } from "./CallBytes";
  */
 export type RequestDecision = { "action": "continue" } | { "action": "rewrite",
 /**
- * The bytes to send as the body; omitted, the body goes as built.
+ * The bytes to send as the body. Omitting the body or returning its
+ * visible bytes unchanged sends the original. A change to a masked
+ * body stops the call before sending.
  */
 body?: CallBytes | null,
 /**
  * Headers to set on the request, each replacing any the request
- * already has under that name.
+ * already has under that name. Setting a credential, routing,
+ * connection, framing or masked header stops the call before sending.
  */
 headers?: { [key in string]: string }, } | { "action": "veto", reason: string, };
