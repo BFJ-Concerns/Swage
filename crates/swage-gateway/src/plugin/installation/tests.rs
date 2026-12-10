@@ -431,6 +431,40 @@ async fn general_topic_enablement_overrides_the_install_only_for_that_topic() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_topic_clears_its_plugin_decision_in_memory_and_after_reload() {
+    let fixture = fixture().await;
+    let (_, installed) = fixture.install(None).await;
+    assert_eq!(installed["enabled_for_install"], true);
+    let (status, disabled) = fixture
+        .request(
+            "PUT",
+            "/api/plugins/greeter/enablement",
+            json!({"topic_id": fixture.topic, "enabled": false}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{disabled}");
+    assert_eq!(disabled["disabled_topics"], json!([fixture.topic]));
+
+    let (status, body) = fixture
+        .request(
+            "DELETE",
+            &format!("/api/topics/{}", fixture.topic),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let summary = fixture.state.plugins.summary("greeter").unwrap();
+    assert!(summary.disabled_topics.is_empty());
+    let rows = fixture.storage.list_plugin_enablement().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].topic_id, None);
+    fixture.state.plugins.load().await.unwrap();
+    let summary = fixture.state.plugins.summary("greeter").unwrap();
+    assert!(summary.disabled_topics.is_empty());
+    assert!(summary.enabled_for_install);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn plugin_routes_report_missing_installations_in_words() {
     let fixture = fixture().await;
     for (method, path, request) in [

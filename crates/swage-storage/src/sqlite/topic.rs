@@ -246,8 +246,13 @@ impl TopicStore for SqliteStorage {
 
         // Sessions cascade via the FK ON DELETE CASCADE defined in the schema.
         self.with_conn(move |conn| {
-            let affected =
-                conn.execute("DELETE FROM topics WHERE id = ?1", params![id.to_string()])?;
+            let transaction = conn.unchecked_transaction()?;
+            let id = id.to_string();
+            let affected = transaction.execute("DELETE FROM topics WHERE id = ?1", [&id])?;
+            if affected > 0 {
+                transaction.execute("DELETE FROM plugin_enablement WHERE scope = ?1", [&id])?;
+            }
+            transaction.commit()?;
             Ok(affected > 0)
         })
         .await
