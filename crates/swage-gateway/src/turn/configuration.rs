@@ -962,6 +962,13 @@ pub(crate) fn conversation_model_config(
         .as_deref()
         .filter(|key| !key.trim().is_empty());
     let config = effective_session_config(config, selected);
+    // A scope that switches off every model it had leaves no default, and a
+    // turn with none would run on the installation's provider instead.
+    if config.models.default.is_empty() && !config.models.withheld.is_empty() {
+        return Err(GatewayError::ValidationError(
+            "No model is offered for this conversation: every model it could run on is switched off in Settings. Switch one on and send the message again.".to_owned(),
+        ));
+    }
     if !config.models.default.is_empty() {
         let subject = if selected.is_some() {
             "This conversation's model".to_owned()

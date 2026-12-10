@@ -613,6 +613,34 @@ async fn an_agent_whose_chosen_model_has_gone_is_not_run_on_the_default() {
     assert!(!asked, "the default model is not asked in its place");
 }
 
+/// A conversation whose scope switched off every model it had has no
+/// default to run on, and is refused rather than sent to the installation's
+/// provider.
+#[tokio::test]
+async fn a_scope_with_every_model_switched_off_is_refused() {
+    let (storage, session_id) = make_storage_with_session().await;
+    let mut config = catalogue_with_switched_off_model();
+    let default = config.models.entries.remove("default").unwrap();
+    config.models.withheld.insert(
+        "default".into(),
+        swage_config::ModelEndpointConfig {
+            offered: false,
+            ..default
+        },
+    );
+    config.models.default = String::new();
+
+    let (outcome, asked) = send_under(storage, session_id, config).await;
+
+    let error = outcome.expect_err("the turn is refused");
+    assert!(
+        matches!(&error, GatewayError::ValidationError(reason)
+            if reason.contains("No model is offered") && reason.contains("switched off")),
+        "{error}"
+    );
+    assert!(!asked, "no provider is asked");
+}
+
 #[tokio::test]
 async fn a_withdrawn_configured_default_cannot_send_a_first_turn_to_an_alias() {
     let (storage, session_id) = make_storage_with_session().await;
