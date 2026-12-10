@@ -2161,6 +2161,13 @@
       "DiscoveredModel": {
         "description": "One model a provider's listing names, by the provider's own id for it,\nwith what the listing declares about it.",
         "properties": {
+          "answers_chat": {
+            "description": "Whether the model answers chat. An embedding, speech-recognition or\nother model a conversation cannot run on does not, and is not\noffered on its listing's word alone.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "context_window": {
             "description": "The most tokens of context the model takes.",
             "format": "uint32",
@@ -2238,6 +2245,13 @@
               }
             ],
             "description": "How far the model's earlier reasoning is sent back to it."
+          },
+          "reasons": {
+            "description": "Whether the model reasons at all. One that does not takes no\nreasoning a plugin's step supplies.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "supports_tools": {
             "type": [
@@ -2530,6 +2544,33 @@
             "type": "object"
           }
         ]
+      },
+      "EffortChoices": {
+        "description": "What a model's effort control offers someone choosing an effort for it.\nA choice is always an [`Effort`]: a model whose reasoning only switches\non or off gets no word of its own, and is told apart by `switch_on`.\nWhatever offers a model's effort, describes it, or checks a level\nagainst it reads these choices and not the capability behind them, so\nthat a switch is offered the same way wherever it is met.",
+        "properties": {
+          "levels": {
+            "description": "The levels the model is served at as asked, lowest first, `off`\namong them where its reasoning can be switched off. With\n`switch_on` unset, a level outside the list is clamped to one in\nit, and an empty list means the model takes no effort setting.",
+            "items": {
+              "$ref": "#/components/schemas/Effort"
+            },
+            "type": "array"
+          },
+          "switch_on": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Effort"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set where the model takes no level and its reasoning only switches\non or off: the level to write for \"on\" ([`Effort::SWITCH_ON`]).\n`levels` is then `off` alone. Every other level switches the\nmodel's reasoning on at a depth the model chooses, so a level read\nback means \"on\" unless it is `off`, and is shown as the level that\nwas asked for wherever a level must be shown: no level is served."
+          }
+        },
+        "required": [
+          "levels"
+        ],
+        "type": "object"
       },
       "EffortControl": {
         "description": "The control a provider adapter puts on the wire.",
@@ -3522,6 +3563,13 @@
       "ListedCapabilities": {
         "description": "What a provider's model listing declares about one model. Each value is\nunset where the listing says nothing of it; a value the model's own\nsettings give overrides the listing's, and a value neither gives takes\nthe default for its provider's protocol.",
         "properties": {
+          "answers_chat": {
+            "description": "Whether the model answers chat. An embedding, speech-recognition or\nother model a conversation cannot run on does not, and is not\noffered on its listing's word alone.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "context_window": {
             "description": "The most tokens of context the model takes.",
             "format": "uint32",
@@ -3596,6 +3644,13 @@
               }
             ],
             "description": "How far the model's earlier reasoning is sent back to it."
+          },
+          "reasons": {
+            "description": "Whether the model reasons at all. One that does not takes no\nreasoning a plugin's step supplies.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "supports_tools": {
             "type": [
@@ -5843,14 +5898,11 @@
             "$ref": "#/components/schemas/ProtocolDefault",
             "description": "Whether the provider drops reasoning from replies before the latest\nuser message, where a row sets nothing."
           },
-          "effort_levels": {
+          "effort_choices": {
             "additionalProperties": {
-              "items": {
-                "$ref": "#/components/schemas/Effort"
-              },
-              "type": "array"
+              "$ref": "#/components/schemas/EffortChoices"
             },
-            "description": "The effort levels each row's model is served at as asked, lowest\nfirst; empty where the provider's requests carry no effort for it.",
+            "description": "What each row's model offers someone choosing its effort: the\nlevels it is served at as asked, lowest first and empty where the\nprovider's requests carry no effort for it, and for a reasoning\nswitch the level that spells \"on\".",
             "type": "object"
           },
           "reads_images": {
@@ -5868,7 +5920,7 @@
         },
         "required": [
           "sends_earlier_reasoning",
-          "effort_levels",
+          "effort_choices",
           "accepts_supplied_reasoning",
           "drops_earlier_reasoning",
           "carries_images",
@@ -9763,14 +9815,11 @@
           "memory": {
             "$ref": "#/components/schemas/MemoryConfig"
           },
-          "model_effort_levels": {
+          "model_effort_choices": {
             "additionalProperties": {
-              "items": {
-                "$ref": "#/components/schemas/Effort"
-              },
-              "type": "array"
+              "$ref": "#/components/schemas/EffortChoices"
             },
-            "description": "Effort levels the configured provider serves for each catalogue entry.",
+            "description": "What each catalogue entry offers someone choosing its effort, as the\nconfigured provider serves it.",
             "type": "object"
           },
           "models": {
@@ -9811,7 +9860,7 @@
           "providers",
           "default_provider",
           "models",
-          "model_effort_levels",
+          "model_effort_choices",
           "default_model",
           "generation_presets",
           "sandbox",
