@@ -144,6 +144,22 @@ pub async fn run_gateway_holding(
     log_default_model(&config.models);
     // Validate the operator's placement before creating a key, regenerating
     // shipped files or opening a store that may need to be migrated.
+    if let Err(problem) = swage_config::ProviderCallPlacement::load(&root) {
+        eprintln!("{problem}");
+        std::process::exit(1);
+    }
+    // Reserve the address before writing anything to the data root.
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!(
+                "Failed to bind to port {} — is something already using it? ({e})",
+                addr.port()
+            );
+            std::process::exit(1);
+        }
+    };
+
     let placement = match swage_config::ProviderCallPlacement::settle(&root) {
         Ok(placement) => placement,
         Err(problem) => {
@@ -154,12 +170,6 @@ pub async fn run_gateway_holding(
     if let Err(problem) = ensure_managed_secret_key(&root) {
         eprintln!("{problem}");
         std::process::exit(1);
-    }
-    if let Err(error) = crate::shipped_skill_projection::regenerate(&root).await {
-        warn!(%error, "failed to regenerate shipped skill resources");
-    }
-    if let Err(error) = crate::shipped_plugins::regenerate(&root).await {
-        warn!(%error, "failed to regenerate shipped plugin packages");
     }
     let db_path = root.join(STORE_FILE);
 
@@ -274,53 +284,6 @@ pub async fn run_gateway_holding(
         eprintln!("Failed to load installed plugins: {error}");
         std::process::exit(1);
     }
-    // The parts the gateway ships on the plugin contracts install
-    // themselves once per shipped version, through the same path an
-    // operator's package takes, with provenance `shipped`.
-    {
-        let reserved = crate::plugin::built_in_tool_names(&state);
-        let names: Vec<&str> = crate::shipped_plugins::SHIPPED_PLUGINS
-            .iter()
-            .map(|plugin| plugin.name)
-            .collect();
-        for installed in state
-            .plugins
-            .install_shipped(
-                &crate::shipped_plugins::root(&state.config_root),
-                &names,
-                &reserved,
-            )
-            .await
-        {
-            info!(
-                "Installed shipped plugin {} revision {}",
-                installed.name, installed.revision
-            );
-        }
-    }
-    // Overrides for models a hand edit removed leave memory whatever happens;
-    // a failed discard keeps them stored until the next start or until the
-    // key is added again, which settles it first.
-    if let Err(error) = state
-        .plugins
-        .prune_model_settings(&state.active_config().models)
-        .await
-    {
-        warn!(%error, "settings for removed models could not be discarded from storage");
-    }
-    // A provider entry an installed plugin serves was built before the
-    // plugins loaded; build the chain again now that its adapter can serve.
-    if config
-        .providers
-        .entries
-        .values()
-        .any(|provider| provider.protocol == swage_config::Protocol::Plugin)
-    {
-        state.replace_provider(create_state_provider(&state, &config, &startup_keys).await);
-    }
-    // A provider whose key could not be read is built without it; the next
-    // listing sweep builds the providers again once it reads.
-    state.note_provider_keys_unread(startup_keys.any_failed().await);
     // The turn graph's revisions come up from their records; an install
     // with none starts on the shipped graph.
     if let Err(error) = state.turn_graph.load().await {
@@ -454,6 +417,61 @@ pub async fn run_gateway_holding(
         eprintln!("Failed to restore question timers: {error}");
         std::process::exit(1);
     }
+    // Publish shipped resources only once the gateway has passed its
+    // admission and recovery checks.
+    if let Err(error) = crate::shipped_plugins::regenerate(&state.config_root).await {
+        warn!(%error, "failed to regenerate shipped plugin packages");
+    }
+    // The parts the gateway ships on the plugin contracts install
+    // themselves once per shipped version, through the same path an
+    // operator's package takes, with provenance `shipped`.
+    {
+        let reserved = crate::plugin::built_in_tool_names(&state);
+        let names: Vec<&str> = crate::shipped_plugins::SHIPPED_PLUGINS
+            .iter()
+            .map(|plugin| plugin.name)
+            .collect();
+        for installed in state
+            .plugins
+            .install_shipped(
+                &crate::shipped_plugins::root(&state.config_root),
+                &names,
+                &reserved,
+            )
+            .await
+        {
+            info!(
+                "Installed shipped plugin {} revision {}",
+                installed.name, installed.revision
+            );
+        }
+    }
+    // Overrides for models a hand edit removed leave memory whatever happens;
+    // a failed discard keeps them stored until the next start or until the
+    // key is added again, which settles it first.
+    if let Err(error) = state
+        .plugins
+        .prune_model_settings(&state.active_config().models)
+        .await
+    {
+        warn!(%error, "settings for removed models could not be discarded from storage");
+    }
+    // A provider entry an installed plugin serves was built before the
+    // plugins loaded; build the chain again now that its adapter can serve.
+    if config
+        .providers
+        .entries
+        .values()
+        .any(|provider| provider.protocol == swage_config::Protocol::Plugin)
+    {
+        state.replace_provider(create_state_provider(&state, &config, &startup_keys).await);
+    }
+    // A provider whose key could not be read is built without it; the next
+    // listing sweep builds the providers again once it reads.
+    state.note_provider_keys_unread(startup_keys.any_failed().await);
+    if let Err(error) = crate::shipped_skill_projection::regenerate(&state.config_root).await {
+        warn!(%error, "failed to regenerate shipped skill resources");
+    }
     let router = crate::server::build_router(state.clone());
     let background_shutdown = CancellationToken::new();
     let schedule_handle = crate::schedule::spawn_schedule_loop_until_cancelled(
@@ -549,19 +567,7 @@ pub async fn run_gateway_holding(
         background_shutdown.clone(),
     );
 
-    // Step 10: Bind the TCP listener.
-    let listener = match tokio::net::TcpListener::bind(addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!(
-                "Failed to bind to port {} — is something already using it? ({e})",
-                addr.port()
-            );
-            std::process::exit(1);
-        }
-    };
-
-    // Step 11: Write runtime metadata so the CLI can discover this process.
+    // Write runtime metadata so the CLI can discover this process.
     //
     // Use the bound port, including an OS-assigned port, with an address
     // clients on this machine can open.
@@ -579,7 +585,7 @@ pub async fn run_gateway_holding(
         warn!("Failed to write runtime metadata: {e} — CLI discovery will not work");
     }
 
-    // Step 12: Serve until shutdown.
+    // Serve until shutdown.
     info!("Swage gateway listening on {bound_addr}");
     let state_for_shutdown = state.clone();
     axum::serve(

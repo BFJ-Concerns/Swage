@@ -683,6 +683,7 @@ impl CallWrapper for InstallCallWrapper {
             rewrites,
             reads_reply: !wrapped.readers.is_empty(),
         }));
+        wrapped.readers.reverse();
         wrapped.watched = true;
         if !wrapped.readers.is_empty() {
             admitted.reply = Some(Box::new(wrapped));

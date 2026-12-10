@@ -1324,3 +1324,57 @@ async fn the_turns_inspector_keeps_the_wrappers_outgoing_body() {
     assert_eq!(sent["headers"]["x-sealed"], "1");
     assert_eq!(sent["body"]["text"], seen.lock().unwrap().requests[0].1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reply_bytes_from_the_last_placed_wrapper_reach_the_first() {
+    let app = Router::new().route("/", post(|| async { "endpoint" }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let script = |name: &str| {
+        format!(
+            r#"
+        swage.provide.providerWrapper("{name}", {{
+            request() {{ return {{ action: "continue" }}; }},
+            reply({{ part }}) {{
+                if (part.kind === "body") {{
+                    return {{ action: "rewrite", bytes: {{ text: "<{name}>" + part.bytes.text + "</{name}>" }} }};
+                }}
+                if (part.kind === "end") {{
+                    return {{ action: "rewrite", bytes: {{ text: "{name}:end" }} }};
+                }}
+                return {{ action: "continue" }};
+            }}
+        }});
+    "#
+        )
+    };
+    let (state, _) = gateway(
+        &url,
+        &[
+            (ATTESTED.0, &script("attested")),
+            (SEALED.0, &script("sealed")),
+        ],
+        vec![
+            placed("attested-calls", "attested", 1),
+            placed("sealed-calls", "sealed", 1),
+        ],
+    )
+    .await;
+    let reply = swage_provider::call_wrapper::send(
+        state.provider_call_wrapper().as_ref(),
+        "hosted",
+        reqwest::Client::new().post(url).body("request"),
+    )
+    .await
+    .unwrap()
+    .text()
+    .await
+    .unwrap();
+    assert_eq!(
+        reply,
+        "<attested><sealed>endpoint</sealed></attested><attested>sealed:end</attested>attested:end"
+    );
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+}

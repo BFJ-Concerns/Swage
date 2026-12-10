@@ -625,8 +625,11 @@ async fn sandbox_interrupt_expiry_publishes_the_recorded_ending() {
         match event {
             ServerEvent::Cancelled { .. } => panic!("sandbox expiry published cancellation"),
             ServerEvent::TurnInterrupted {
-                turn_id, message, ..
+                turn_id,
+                code,
+                message,
             } => {
+                assert_eq!(code, "approval_timeout");
                 assert!(ending.replace((turn_id, message)).is_none());
             }
             ServerEvent::RequestRecorded { message, .. } => {
@@ -650,4 +653,63 @@ async fn sandbox_interrupt_expiry_publishes_the_recorded_ending() {
         request.failure_message.as_deref(),
         Some(explanation.as_str())
     );
+}
+
+#[tokio::test]
+async fn shutdown_during_unsandboxed_approval_reports_gateway_shutdown() {
+    let mut config = sandboxed_turn_config();
+    config.runtime.hitl.timeout = None;
+    let (state, session_id) = make_state_with_config(vec![], config).await;
+    state.fail_next_dispatcher_builds(1);
+    let (listener, mut events) = mpsc::unbounded_channel();
+    state.listen_to_session(session_id, listener).await;
+    let turn_state = state.clone();
+    let turn = tokio::spawn(async move {
+        process_person_turn(
+            &turn_state,
+            session_id,
+            None,
+            TurnInput::text("wait for sandbox approval"),
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if matches!(
+                events.recv().await.expect("session event"),
+                ServerEvent::ApprovalRequired {
+                    subject: QuestionSubject::Unsandboxed,
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the sandbox question reached the client");
+    crate::shutdown::shutdown_active_turns(&state).await;
+    turn.await.unwrap().unwrap();
+
+    let mut ending = None;
+    while let Ok(event) = events.try_recv() {
+        match event {
+            ServerEvent::TurnInterrupted {
+                turn_id,
+                code,
+                message,
+            } => {
+                assert!(ending.replace((turn_id, code, message)).is_none());
+            }
+            ServerEvent::Cancelled { .. } => panic!("shutdown published cancellation"),
+            _ => {}
+        }
+    }
+    let (turn_id, code, message) = ending.expect("shutdown ending reached the client");
+    assert_eq!(code, "gateway_shutdown");
+    assert_eq!(message, crate::shutdown::TURN_SHUTDOWN_REASON);
+    let recorded = state.storage.get_turn(turn_id).await.unwrap().unwrap();
+    assert_eq!(recorded.state, TurnState::Interrupted);
+    assert_eq!(recorded.failure_message.as_deref(), Some(message.as_str()));
 }

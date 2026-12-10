@@ -810,3 +810,43 @@ async fn malformed_provider_placement_refuses_start_before_opening_the_store_or_
     assert!(!root.join("secrets/managed-secret.key").exists());
     assert_eq!(std::fs::read_to_string(placement).unwrap(), "wrappers = [");
 }
+
+#[tokio::test]
+async fn occupied_address_refuses_start_before_regenerating_shipped_resources() {
+    let scratch = crate::support::scratch_tempdir();
+    let root = scratch.path().join("root");
+    for directory in [
+        "runtime",
+        "generated/shipped-skills",
+        "generated/shipped-plugins",
+    ] {
+        std::fs::create_dir_all(root.join(directory)).unwrap();
+    }
+    for tree in ["shipped-skills", "shipped-plugins"] {
+        std::fs::write(
+            root.join("generated").join(tree).join("sentinel"),
+            "keep this file",
+        )
+        .unwrap();
+    }
+    let before = files_below(&root);
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = occupied.local_addr().unwrap().port().to_string();
+    let output = isolated_cli(&root)
+        .args([
+            "--server-mode",
+            "gateway",
+            "start",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port,
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Failed to bind"), "{stderr}");
+    assert_eq!(before, files_below(&root));
+}
