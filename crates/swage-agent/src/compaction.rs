@@ -702,8 +702,12 @@ fn compaction_record(
 }
 
 /// Remove the oldest non-system messages, keeping the most recent ones that
-/// bring the total below the threshold. System messages are always preserved,
-/// and so is `staying`, the message a summary before it says follows it.
+/// bring the total below the threshold, and never fewer than the latest
+/// request: a cut that would leave the system messages alone keeps it and
+/// lets the next tier decide. System messages are always preserved. So is
+/// `staying`, the message a summary before it says follows it, where the
+/// cut has room for it beside the turn's own request; where it has not, the
+/// turn's own request is the one kept.
 fn truncate(
     messages: Vec<ChatMessage>,
     threshold: &CompactionThreshold,
@@ -749,17 +753,25 @@ fn truncate(
         }
     };
 
+    let target_keep = target_keep.max(1);
+    let opens = opens_conversation(&non_system);
+    let latest = non_system.iter().rposition(&opens);
+    let with_staying = staying_position(&non_system, staying).and_then(|at| {
+        let after = kept_conversation(&non_system[at + 1..], target_keep.saturating_sub(1));
+        let keeps_latest = latest.is_none_or(|latest| {
+            latest == at
+                || after
+                    .iter()
+                    .any(|message| message.id() == non_system[latest].id())
+        });
+        keeps_latest.then(|| {
+            std::iter::once(non_system[at].clone())
+                .chain(after)
+                .collect()
+        })
+    });
     let mut result = system_msgs;
-    match staying_position(&non_system, staying) {
-        Some(at) => {
-            result.push(non_system[at].clone());
-            result.extend(kept_conversation(
-                &non_system[at + 1..],
-                target_keep.saturating_sub(1),
-            ));
-        }
-        None => result.extend(kept_conversation(&non_system, target_keep)),
-    }
+    result.extend(with_staying.unwrap_or_else(|| kept_conversation(&non_system, target_keep)));
     result
 }
 
@@ -770,8 +782,8 @@ fn staying_position(messages: &[ChatMessage], staying: Option<Uuid>) -> Option<u
 }
 
 /// Keep system messages and the latest thing a person said, so the
-/// conversation still opens on a person's message; a conversation with none
-/// keeps its newest message with its tool round.
+/// conversation still opens on a person's message ([`opens_conversation`]);
+/// a conversation with none keeps its newest message with its tool round.
 ///
 /// This is the last-resort tier before declaring the context uncompactable.
 /// It keeps `staying` too, the message a summary before it says follows it.
@@ -780,7 +792,7 @@ fn aggressive_truncate(messages: Vec<ChatMessage>, staying: Option<Uuid>) -> Vec
         messages.into_iter().partition(|m| m.role() == Role::System);
 
     let staying = staying_position(&non_system, staying);
-    let kept = match non_system.iter().rposition(ChatMessage::is_from_person) {
+    let kept = match non_system.iter().rposition(opens_conversation(&non_system)) {
         Some(latest) => staying
             .filter(|&at| at < latest)
             .into_iter()
@@ -799,14 +811,15 @@ fn aggressive_truncate(messages: Vec<ChatMessage>, staying: Option<Uuid>) -> Vec
 /// to it is carried ahead of it, and the suffix gives up a message to make
 /// room when one can go without emptying it.
 fn kept_conversation(messages: &[ChatMessage], keep: usize) -> Vec<ChatMessage> {
+    let opens = opens_conversation(messages);
     let mut start = retained_start(messages, keep);
-    if keep > 1 && opening_person(messages, start).is_some() {
+    if keep > 1 && opening_person(messages, start, &opens).is_some() {
         let shorter = retained_start(messages, keep - 1);
         if shorter < messages.len() {
             start = shorter;
         }
     }
-    opening_person(messages, start)
+    opening_person(messages, start, &opens)
         .map(|index| messages[index].clone())
         .into_iter()
         .chain(messages[start..].iter().cloned())
@@ -818,13 +831,30 @@ fn kept_conversation(messages: &[ChatMessage], keep: usize) -> Vec<ChatMessage> 
 /// down to fit opens where a person spoke — a provider may refuse one that
 /// opens on the model's own turn — and a cut inside a long tool loop keeps
 /// the request that began the loop rather than refusing to cut.
-fn opening_person(messages: &[ChatMessage], start: usize) -> Option<usize> {
-    if start >= messages.len() || messages[start].is_from_person() {
+fn opening_person(
+    messages: &[ChatMessage],
+    start: usize,
+    opens: impl Fn(&ChatMessage) -> bool,
+) -> Option<usize> {
+    if start >= messages.len() || opens(&messages[start]) {
         return None;
     }
-    messages[..start]
-        .iter()
-        .rposition(ChatMessage::is_from_person)
+    messages[..start].iter().rposition(opens)
+}
+
+/// What a conversation cut down to fit opens on: a person's message, or, in
+/// a conversation where every user-role message is delivered material, the
+/// latest of those that is not a tool's result, so that what is sent still
+/// holds a user message for the model to answer.
+fn opens_conversation(messages: &[ChatMessage]) -> impl Fn(&ChatMessage) -> bool + use<> {
+    let anyone_spoke = messages.iter().any(ChatMessage::is_from_person);
+    move |message| {
+        if anyone_spoke {
+            message.is_from_person()
+        } else {
+            message.role() == Role::User && !message.carries_tool_result()
+        }
+    }
 }
 
 /// The person's message that outlives a summary of the messages before
@@ -836,7 +866,7 @@ fn opening_person(messages: &[ChatMessage], start: usize) -> Option<usize> {
 /// whole, unmarked: keeping that message would leave nothing to summarise
 /// where it is the part's only content.
 fn outliving_request(messages: &[ChatMessage], cut: usize) -> Option<usize> {
-    opening_person(messages, cut).or_else(|| {
+    opening_person(messages, cut, ChatMessage::is_from_person).or_else(|| {
         let earlier = &messages[..cut.min(messages.len())];
         let request = earlier.iter().rposition(ChatMessage::is_from_person)?;
         let round = |message: &ChatMessage| {
@@ -2041,6 +2071,93 @@ mod tests {
             let texts: Vec<String> = kept.iter().map(ChatMessage::text_content).collect();
             assert_eq!(texts[0], "Summary of earlier conversation: summary");
             assert_eq!(texts[1], "read them all", "{texts:?}");
+        }
+    }
+
+    /// A turn's own request outranks the earlier request a summary left in
+    /// place: a cut with room for only one keeps the turn's own, not the one
+    /// the summary said follows it.
+    #[tokio::test]
+    async fn the_turns_own_request_outranks_the_message_a_summary_leaves() {
+        let round = |id: &str| {
+            let call = swage_core::ToolCall {
+                call_id: id.into(),
+                name: "file_read".into(),
+                arguments: serde_json::json!({"path": id}),
+            };
+            vec![
+                ChatMessage::assistant_tool_calls("", vec![call]),
+                ChatMessage::tool_result(id, format!("contents of {id}")),
+            ]
+        };
+        let mut messages = vec![text_msg(Role::User, "read them all")];
+        for id in ["a", "b", "c", "d", "e"] {
+            messages.extend(round(id));
+        }
+        messages.push(text_msg(Role::User, "stop and summarise instead"));
+        let provider = SummaryProvider::new("summary");
+        let outcome = try_summarise(messages, provider.as_ref(), None, None, None).await;
+        let staying = outcome.staying.expect("the interrupted request stays");
+        let kept = truncate(
+            outcome.messages,
+            &CompactionThreshold::MessageCount(2),
+            Some(staying),
+        );
+        let texts: Vec<String> = kept.iter().map(ChatMessage::text_content).collect();
+        assert_eq!(
+            texts,
+            [
+                "Summary of earlier conversation: summary",
+                "stop and summarise instead"
+            ]
+        );
+    }
+
+    /// A cut that leaves no room beside the system messages still keeps the
+    /// latest request, rather than sending the system messages alone.
+    #[test]
+    fn a_cut_with_no_room_keeps_the_latest_request() {
+        let messages = vec![
+            text_msg(Role::System, "rules"),
+            text_msg(Role::User, "first"),
+            text_msg(Role::Assistant, "answer"),
+            text_msg(Role::User, "second"),
+        ];
+        let kept = truncate(messages, &CompactionThreshold::MessageCount(1), None);
+        let texts: Vec<String> = kept.iter().map(ChatMessage::text_content).collect();
+        assert_eq!(texts, ["rules", "second"]);
+    }
+
+    /// A conversation whose every user-role message is delivered material,
+    /// cut down after a summary failed, still opens on a user-role message.
+    #[test]
+    fn a_conversation_of_delivered_material_still_opens_on_a_user_message() {
+        let call = swage_core::ToolCall {
+            call_id: "a".into(),
+            name: "file_read".into(),
+            arguments: serde_json::json!({"path": "a"}),
+        };
+        let messages = vec![
+            text_msg(Role::System, "rules"),
+            text_msg(Role::User, "Delegated agent researcher completed.").with_delivered(true),
+            ChatMessage::assistant_tool_calls("", vec![call]),
+            ChatMessage::tool_result("a", "contents of a"),
+            text_msg(Role::Assistant, "the report is ready"),
+        ];
+        for kept in [
+            truncate(
+                messages.clone(),
+                &CompactionThreshold::MessageCount(3),
+                None,
+            ),
+            aggressive_truncate(messages.clone(), None),
+        ] {
+            let first = kept
+                .iter()
+                .find(|message| message.role() != Role::System)
+                .expect("a message beside the system messages");
+            assert_eq!(first.role(), Role::User, "{kept:?}");
+            assert!(!first.carries_tool_result(), "{kept:?}");
         }
     }
 
