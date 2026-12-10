@@ -2975,7 +2975,13 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     text); `swage_core::step_message` refuses it on another role or beside
     non-empty `reasoning`, and treats blank as none. Where the model does
     not accept it the adapter omits it and the messages keep it; see
-    [Supplied reasoning](#supplied-reasoning) for the record. A returned request is
+    [Supplied reasoning](#supplied-reasoning) for the record. A user
+    message may carry `delivered` (`ProviderMessage` field, or on
+    `{role, content}` text): it is material delivered to the agent, not
+    someone's message to it, so `ChatMessage::is_from_person` is false
+    for it. `step_message` takes the mark as the step gives it and
+    refuses it on another role; `ProviderConfig::messages_for_model`
+    drops it before any adapter builds its body. A returned request is
     read message by message (`accept_request_value`), so a refusal names
     its position, then as `ModelRequest` for the envelope.
     `step_message_value` names a tool result without its `id`, a

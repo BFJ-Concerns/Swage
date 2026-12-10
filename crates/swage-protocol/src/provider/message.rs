@@ -115,6 +115,16 @@ pub struct ProviderMessage {
     /// accepts supplied reasoning, and leaves it out otherwise.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub supplied_reasoning: Option<String>,
+    /// Whether this user message is material delivered to the agent — a
+    /// delegated agent's result, a notice from the platform — and not
+    /// someone's message to it. `role` cannot say so: a provider accepts
+    /// such material on no other role. The mark is read on the user role
+    /// alone, where an unmarked message is one addressed to the agent. A
+    /// plugin's step receives the mark and may set it on a message of its
+    /// own; no provider is sent it, and no adapter is handed it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[ts(optional, as = "Option<_>")]
+    pub delivered: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -217,6 +227,6 @@ pub enum NativeReasoningFormat {
     clippy::trivially_copy_pass_by_ref,
     reason = "Serde passes the field by reference"
 )]
-fn is_false(value: &bool) -> bool {
+pub(crate) fn is_false(value: &bool) -> bool {
     !*value
 }
