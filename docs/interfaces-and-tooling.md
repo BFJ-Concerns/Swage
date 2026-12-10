@@ -2191,7 +2191,8 @@ the Codex app server and pass no wrapper.
 
 The manifest declares the wrapper by name, and the script supplies its
 handlers with `swage.provide.providerWrapper(name, { request, reply })`;
-`reply` may be left out, and a wrapper without one reads no reply:
+A request-only wrapper receives no reply or terminal notice. Its request
+handler should keep call-specific state inside the invocation.
 
 ```toml
 name = "sealed-calls"
@@ -2228,10 +2229,12 @@ Bytes cross as `{ text }` where they are UTF-8 and `{ base64 }` where they
 are not; a wrapper may answer in either form. The parts of several calls
 may arrive interleaved, so a wrapper keeps what it needs between a request
 and its reply under `call_id`, and lets it go at the call's `end` or
-`unfinished`: every call whose request a wrapper with a `reply` handler let
-go ends in one of the two, whether the reply was read, the request could
-not be sent, another wrapper stopped it, the reply failed, or whoever made
-the call went away. The exact shapes are the `plugin-provider-call` schema
+`unfinished`. A live reply handler receives one of these terminal parts
+even when a request or reply is vetoed, a handler answers with an invalid
+decision, the exchange fails or the caller goes away. If the isolate has
+already ended, it releases the call state with the program. Body parts are
+the bytes the preceding wrapper passed on, in reverse placement order.
+The exact shapes are the `plugin-provider-call` schema
 under `crates/swage-protocol/schema/`.
 
 A reply is read only by the program that let its request go. The isolate
@@ -2240,7 +2243,10 @@ limit, or reads a secret, and what the script kept goes with the old
 program; a call whose reply then arrives is stopped, with a reason saying
 the wrapper started afresh, rather than read by a program that never saw
 its request. A wrapper that reads a secret in `request` therefore has no
-program left to read that call's reply: give it no `reply` handler.
+program left to read that call's reply. A request-only wrapper can put a
+granted secret in a writable request header. The transport receives the
+value, while subsequent wrappers and the audit trail receive a masked
+view. A body rewrite cannot carry a secret delivered to the invocation.
 
 A package that provides a wrapper holds no grants and provides no tools,
 adapters, slots, hooks or reply controls: its isolate is called for every
@@ -2264,14 +2270,18 @@ wrapper = "sealed"
 revision = 3
 ```
 
-A request passes the wrappers in the order listed, and its reply passes
-them in reverse, so the last listed is nearest the endpoint. The gateway
+A request passes the wrappers in the order listed and its reply passes
+them in reverse. Packages declaring the same `variant_of` location, such
+as `provider_wrappers.attested`, share one place at their first entry. The
+draw includes only the listed packages and revisions. Swage records the
+choice and reuses it for the conversation. Calls outside a conversation
+draw for each call. The first entry is the default for a new selection when experimentation
+is off. The gateway
 reads the file once as it starts, after it has accepted the data root, and
 does not start on one it cannot read, that places a wrapper twice, or that
 is anything but a regular file with no other name: a link, a directory or
 a hard link is refused rather than read. Where there is no file, it writes
-one that places nothing, with a comment saying how to place a wrapper,
-whole or not at all. A start that reads a different placement from the
+a valid empty placement in one operation. A start that reads a different placement from the
 last one records the change in the audit trail as a
 `configuration_change`, with the placement before and after.
 
@@ -2281,8 +2291,8 @@ another, even with the data root itself granted. A sandboxed command that
 is granted the data root sees the file read-only, and is not started while
 the file is missing or is anything but a regular file with one name; a
 restart writes a missing one again. To place or remove a wrapper, edit the
-file at the machine and restart Swage. **Settings → Providers** shows what
-is placed, in order, and where the file is.
+file at the machine and restart Swage. **Settings → Providers** shows the file path even when the placement is
+empty, and lists the entries in file order.
 
 Each entry names the plugin revision it places. Installing another
 revision, removing the plugin or the plugin failing to load does not take
@@ -2294,9 +2304,9 @@ bear on it.
 Whatever goes wrong stops the call; nothing is ever sent round a placed
 wrapper. A wrapped request follows no redirect: a redirect comes back as
 a reply for the wrappers to read and ends the call without replaying it.
-A successful reply counts as finished only after the body reaches its end
-and the wrapper lets it pass. A stop there fails the call even after the
-provider's final event. For a known failure, the gateway gives the wrapper
+When a wrapper reads the reply, it sees the end of the body and can stop
+the call even after the provider's final event. A request-only wrapper
+leaves the adapter to finish reading as it normally does. For a known failure, the gateway gives the wrapper
 up to two seconds to finish reading the reply. A handler that throws, is stopped at a limit or answers something
 that is not a decision stops the call with a reason that names the wrapper
 and keeps the script's own error for the gateway's log. A stopped call is
@@ -2305,26 +2315,21 @@ fails with the reason shown in the conversation — a `veto` reason as the
 wrapper wrote it — and `swage.complete` hands the plugin that asked a
 `ProviderError` carrying it.
 
-Every event of a wrapped call is recorded against the plugin with the
-call's id, the wrapper and revision, the provider, the address and the
-turn. A `provider_call_stopped` event records each stop, with whether it
-came before the request was sent or while its reply was read, and the
-reason. A request a wrapper rewrote leaves a `provider_call_rewritten`
-event with the body that wrapper passed on and the headers it set, so the
-last such event of a call holds the bytes that left the machine and its
-events together hold every header set on it; the turn's provider attempts
-record the body as the gateway built it. A request a wrapper let go
-unchanged leaves a `provider_call_admitted` event, so every call a placed
-wrapper stood around is recorded against the revision that decided it. A
-reply a wrapper rewrote leaves one `provider_call_reply_rewritten` event
-for that wrapper, listing each part it rewrote with the bytes it was
-handed and the bytes it passed on. A call that ended with nothing else
-saying how — its caller went away, its request could not be sent, or its
-reply failed — leaves a `provider_call_abandoned` event for each wrapper
-it reached, with how far the call got. A call's events are written in
-order, and a Stop, a dropped caller or a shutdown does not cut them short.
-A registered secret is masked from recorded bytes as they decode, in
-base64 or cut across two parts of a reply.
+The plugin's audit events carry the call ID, wrapper revision, provider
+and turn when available. A proposed rewrite is recorded as
+`provider_call_rewrite_proposed`. After transport validation, Swage
+commits the accepted rewrites before dispatch. If that write fails, the
+call stops. The turn inspector joins the attempt to its final request
+record using the attempt ID. A record committed before dispatch describes
+the request ready to send. The attempt outcome says whether the transport
+dispatched it.
+
+Each accepted reply rewrite is recorded before the adapter sees the
+changed bytes. An abandoned call records whether dispatch began or the
+reply arrived, and distinguishes a transport failure from a released
+call. A stopped call records its reason. The record masks registered
+secret values in headers and decoded bytes, including possible matches
+at reply part boundaries.
 
 #### Reply controls and settings sections
 

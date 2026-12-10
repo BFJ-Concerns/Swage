@@ -86,6 +86,36 @@ pub(crate) async fn apply_provider_snapshot_event(
     };
     match event {
         AgentEvent::ProviderAttempt { mut record, .. } => {
+            // Adapter previews precede wrapper admission. The transport's
+            // pre-dispatch record is joined by the attempt's own ID.
+            if state.provider_calls.is_some()
+                && record.outcome
+                    != swage_protocol::client::context::ProviderAttemptOutcome::NotSent
+            {
+                match crate::plugin::provider_wrapper::leaving_request(
+                    state.storage.as_ref(),
+                    &record.id,
+                )
+                .await
+                {
+                    Ok(Some(leaving)) => {
+                        let mut request = record
+                            .request
+                            .take()
+                            .filter(serde_json::Value::is_object)
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        request["body"] = leaving["body"].clone();
+                        request["headers"] = leaving["headers"].clone();
+                        record.request = Some(request);
+                    }
+                    Ok(None) => record.request = None,
+                    Err(error) => {
+                        tracing::warn!(%error, attempt_id = %record.id, "wrapped provider request capture could not be loaded");
+                        record.request = None;
+                        append_provider_visible_capture_error(report_json, record.round);
+                    }
+                }
+            }
             let secrets = if record.request.is_some()
                 || record.destination.is_some()
                 || record.error.is_some()

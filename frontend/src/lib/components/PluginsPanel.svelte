@@ -253,7 +253,7 @@
       />
     </label>
     <label class="field scope">
-      <span class="key">Enable it for</span>
+      <span class="key">Enable turn functions for</span>
       <select bind:value={enableIn}>
         <option value="install">The whole install</option>
         {#if topicId}<option value="topic">This topic</option>{/if}
@@ -303,6 +303,7 @@
             </div>
           </header>
 
+          {#if !selected.provides.provider_wrappers?.length}
           <div class="enablement" aria-label="Where the plugin is enabled">
             <label class="opt">
               <input
@@ -326,6 +327,7 @@
             {/if}
           </div>
 
+          {/if}
           {#each selected.provides.settings_sections ?? [] as section (`${selected.name}:${selected.revision}:${section.name}`)}
             {#if section.varies_by === "model"}
               <ScopedPluginSettings plugin={selected.name} {section} keys={Object.keys(models).sort()} />

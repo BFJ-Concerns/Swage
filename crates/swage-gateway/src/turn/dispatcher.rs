@@ -920,10 +920,7 @@ pub(crate) fn build_sandbox_config(
     // a regular file with one name — a command the grant would let make or
     // reach it is not started.
     let placement = swage_config::ProviderCallPlacement::path(&roots.data_root);
-    if matches!(
-        authority.resolve(&placement, LocationAccess::Write),
-        LocationDecision::Granted(_)
-    ) {
+    if authority.sandbox_access(&placement, preset) == Some(LocationAccess::Write) {
         if let Err(reason) = swage_config::ProviderCallPlacement::holdable(&roots.data_root) {
             return Err(swage_core::SandboxError::SpawnFailed {
                 message: format!(

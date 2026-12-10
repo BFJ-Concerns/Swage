@@ -777,3 +777,36 @@ async fn a_refused_restart_leaves_the_gateway_running_and_its_metadata_as_it_was
         String::from_utf8_lossy(&stop.stderr)
     );
 }
+
+#[tokio::test]
+async fn malformed_provider_placement_refuses_start_before_opening_the_store_or_making_a_key() {
+    let scratch = crate::support::scratch_tempdir();
+    let root = scratch.path().join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(root.join("runtime")).unwrap();
+    let placement = root.join("provider-calls.toml");
+    std::fs::write(&placement, "wrappers = [").unwrap();
+    let output = isolated_cli(&root)
+        .env_remove(swage_storage::MANAGED_SECRET_KEY_ENV)
+        .args([
+            "gateway",
+            "start",
+            "--foreground",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("what stands around provider calls could not be read"),
+        "{stderr}"
+    );
+    assert!(!root.join("swage.db").exists());
+    assert!(!root.join("secrets/managed-secret.key").exists());
+    assert_eq!(std::fs::read_to_string(placement).unwrap(), "wrappers = [");
+}

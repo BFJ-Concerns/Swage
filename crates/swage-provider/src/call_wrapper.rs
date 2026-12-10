@@ -62,7 +62,7 @@ use reqwest::header::{CONTENT_LENGTH, HeaderMap, HeaderName, HeaderValue};
 use swage_core::ProviderError;
 
 use attempt::Watched;
-pub use attempt::{AttemptEnd, AttemptWatch, EndCause, LeavingRequest, Reached};
+pub use attempt::{AttemptEnd, AttemptWatch, EndCause, LeavingRequest, Reached, RewriteTarget};
 
 use crate::attribution::AttemptId;
 
@@ -129,6 +129,12 @@ pub trait ReplyReader: Send {
     async fn body(&mut self, bytes: Bytes) -> Result<Bytes, CallStopped>;
     /// The body has ended; what the reader still holds goes on from here.
     async fn end(&mut self) -> Result<Bytes, CallStopped>;
+
+    /// Record the last part after transport validation and before exposing it
+    /// to the adapter. A stop here withholds the part.
+    async fn part_accepted(&mut self) -> Result<(), CallStopped> {
+        Ok(())
+    }
 }
 
 /// A call a wrapper stopped, with the wrapper's reason.
@@ -225,21 +231,32 @@ pub async fn send(
     // From here the attempt has a watch to tell, whichever way it ends.
     let mut watched = Watched::new(watch);
     let replacement = replacement.filter(|replacement| *replacement != masked_body);
-    let refused = if set.iter().any(|(name, value)| {
+    let refused = if let Some((name, _)) = set.iter().find(|(name, value)| {
         protected_header(name)
             || value.is_sensitive()
-            || request.headers().get_all(name).iter().any(|original| {
+            || request.headers().get_all(*name).iter().any(|original| {
                 original.is_sensitive() || contains_credential(original.as_bytes(), &secrets)
             })
     }) {
-        Some("the wrapper tried to set a protected request header")
+        Some((
+            "the wrapper tried to set a protected request header",
+            RewriteTarget::RequestHeader(name.clone()),
+        ))
     } else if replacement.is_some() && masked_body != body {
-        Some("the wrapper tried to rewrite a request body containing masked credentials")
+        Some((
+            "the wrapper tried to rewrite a request body containing masked credentials",
+            RewriteTarget::RequestBody,
+        ))
     } else {
         None
     };
-    if let Some(reason) = refused {
-        watched.over(EndCause::Refused(reason.to_owned())).await;
+    if let Some((reason, target)) = refused {
+        watched
+            .over(EndCause::Refused {
+                reason: reason.to_owned(),
+                target,
+            })
+            .await;
         return Err(stopped(reason));
     }
     request.headers_mut().extend(set);
@@ -442,7 +459,13 @@ async fn read_ahead(
             .head(status, &visible_headers(&headers, &secrets))
             .await
         {
-            Ok(first) => first,
+            Ok(first) => match reader.part_accepted().await {
+                Ok(()) => first,
+                Err(stop) => {
+                    watched.over(EndCause::Stopped(stop.reason.clone())).await;
+                    return Err(stop);
+                }
+            },
             Err(stop) => {
                 watched.over(EndCause::Stopped(stop.reason.clone())).await;
                 return Err(stop);
@@ -543,7 +566,9 @@ impl ReplyBody {
             return Ok(bytes);
         };
         if self.secrets.is_empty() {
-            return reader.body(bytes).await.map_err(Halt::Stopped);
+            let passed = reader.body(bytes).await.map_err(Halt::Stopped)?;
+            reader.part_accepted().await.map_err(Halt::Stopped)?;
+            return Ok(passed);
         }
         self.pending.extend_from_slice(&bytes);
         read_body_part(
@@ -569,6 +594,7 @@ impl ReplyBody {
         }
         if let Some(reader) = &mut self.reader {
             tail.extend_from_slice(&reader.end().await.map_err(Halt::Stopped)?);
+            reader.part_accepted().await.map_err(Halt::Stopped)?;
         }
         Ok(tail.freeze())
     }
@@ -576,7 +602,13 @@ impl ReplyBody {
     async fn halted(&mut self, halt: Halt) -> Failure {
         let (cause, stop) = match halt {
             Halt::Stopped(stop) => (EndCause::Stopped(stop.reason.clone()), stop),
-            Halt::Refused(stop) => (EndCause::Refused(stop.reason.clone()), stop),
+            Halt::Refused(stop) => (
+                EndCause::Refused {
+                    reason: stop.reason.clone(),
+                    target: RewriteTarget::ReplyBody,
+                },
+                stop,
+            ),
         };
         self.watched.over(cause).await;
         Failure::from(stop)
@@ -607,17 +639,19 @@ async fn read_body_part(
     let original = pending.split_to(consumed).freeze();
     let visible = Bytes::from(visible);
     let replacement = reader.body(visible.clone()).await.map_err(Halt::Stopped)?;
-    if replacement == visible {
-        return Ok(original);
-    }
-    if original != visible {
+    if replacement != visible && original != visible {
         return Err(Halt::Refused(CallStopped {
             provider: provider.to_owned(),
             reason: "the wrapper tried to rewrite a reply part containing masked credentials"
                 .into(),
         }));
     }
-    Ok(replacement)
+    reader.part_accepted().await.map_err(Halt::Stopped)?;
+    Ok(if replacement == visible {
+        original
+    } else {
+        replacement
+    })
 }
 
 #[cfg(test)]

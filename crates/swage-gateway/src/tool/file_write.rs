@@ -116,25 +116,33 @@ impl Tool for FileWriteTool {
 
         let byte_count = content.len();
 
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .append(append)
-            .truncate(false)
-            .open(&resolved.path)
-            .await
-            .map_err(|e| ToolError::ExecutionFailed {
-                name: self.name().into(),
-                message: format!("Failed to open {path_str}: {e}"),
-            })?;
-        let prior_bytes = file
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create(true).append(append);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NOFOLLOW);
+        let mut file =
+            options
+                .open(&resolved.path)
+                .await
+                .map_err(|e| ToolError::ExecutionFailed {
+                    name: self.name().into(),
+                    message: format!("Failed to open {path_str}: {e}"),
+                })?;
+        let metadata = file
             .metadata()
             .await
             .map_err(|e| ToolError::ExecutionFailed {
                 name: self.name().into(),
                 message: format!("Failed to inspect {path_str}: {e}"),
-            })?
-            .len();
+            })?;
+        #[cfg(unix)]
+        super::workspace::require_open_file_not_placement(ctx, &metadata).map_err(|error| {
+            ToolError::ExecutionFailed {
+                name: self.name().into(),
+                message: format!("{path_str}: {error}"),
+            }
+        })?;
+        let prior_bytes = metadata.len();
         if !append {
             file.set_len(0)
                 .await

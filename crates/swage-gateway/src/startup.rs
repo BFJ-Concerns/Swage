@@ -142,6 +142,15 @@ pub async fn run_gateway_holding(
         warn!(%problem, "the saved model listings could not be read");
     }
     log_default_model(&config.models);
+    // Validate the operator's placement before creating a key, regenerating
+    // shipped files or opening a store that may need to be migrated.
+    let placement = match swage_config::ProviderCallPlacement::settle(&root) {
+        Ok(placement) => placement,
+        Err(problem) => {
+            eprintln!("{problem}");
+            std::process::exit(1);
+        }
+    };
     if let Err(problem) = ensure_managed_secret_key(&root) {
         eprintln!("{problem}");
         std::process::exit(1);
@@ -157,17 +166,6 @@ pub async fn run_gateway_holding(
     // Step 4: Open persistent storage.
     let raw_storage = open_storage(&db_path);
 
-    // What stands around every provider call is read once the store has
-    // accepted the root, and before anything that sends to a provider is
-    // built; a placement that cannot be read stops the start, since the
-    // gateway could not say what its calls pass.
-    let placement = match swage_config::ProviderCallPlacement::settle(&root) {
-        Ok(placement) => placement,
-        Err(problem) => {
-            eprintln!("{problem}");
-            std::process::exit(1);
-        }
-    };
     crate::plugin::provider_wrapper::record_placement_read_at_start(
         raw_storage.as_ref(),
         &placement,
@@ -599,11 +597,16 @@ pub async fn run_gateway_holding(
     })
     .await
     .expect("server error");
+    // Drop in-flight background requests before waiting for their wrapper
+    // audit and cleanup tasks. The listing loop owns those request futures.
+    background_shutdown.cancel();
+    if let Err(error) = model_listing_handle.await {
+        warn!(%error, "background model listing loop did not shut down cleanly");
+    }
     state.plugin_invocations.drained().await;
 
     {
         state.stop_agent_message_expiry();
-        background_shutdown.cancel();
         for (name, handle) in [
             ("schedule", schedule_handle),
             ("workflow wake", workflow_wake_handle),
@@ -626,9 +629,6 @@ pub async fn run_gateway_holding(
         }
     }
 
-    if let Err(error) = model_listing_handle.await {
-        warn!(%error, "background model listing loop did not shut down cleanly");
-    }
     if let Err(error) = plugin_idle_handle.await {
         warn!(%error, "background plugin idle loop did not shut down cleanly");
     }

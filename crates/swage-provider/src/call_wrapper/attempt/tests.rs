@@ -13,7 +13,7 @@ use super::super::tests::{request, serve_once};
 use super::super::{
     Admitted, CallStopped, CallWrapper, OutgoingCall, ReplyReader, SendError, send, stopped_in,
 };
-use super::{AttemptEnd, AttemptWatch, EndCause, LeavingRequest, Reached};
+use super::{AttemptEnd, AttemptWatch, EndCause, LeavingRequest, Reached, RewriteTarget};
 use crate::attribution::{AttemptId, during_attempt};
 
 /// What a wrapper and its watch were told of one attempt, in order.
@@ -242,7 +242,10 @@ async fn a_rewrite_the_transport_refuses_never_leaves_and_its_watch_is_told_why(
             Told::Asked(None),
             over(
                 Reached::Admission,
-                EndCause::Refused("the wrapper tried to set a protected request header".to_owned())
+                EndCause::Refused {
+                    reason: "the wrapper tried to set a protected request header".to_owned(),
+                    target: RewriteTarget::RequestHeader(reqwest::header::AUTHORIZATION),
+                }
             ),
         ],
         "a refused rewrite is never handed over as leaving"

@@ -570,11 +570,7 @@ impl AppState {
         &mut self,
         wrapper: Arc<crate::plugin::provider_wrapper::InstallCallWrapper>,
     ) {
-        wrapper.serve_from(
-            Arc::clone(&self.plugins),
-            Arc::clone(&self.storage),
-            self.plugin_invocations.clone(),
-        );
+        wrapper.serve_from(self);
         self.provider_calls = Some(wrapper);
     }
 

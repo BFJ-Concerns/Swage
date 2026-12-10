@@ -36,21 +36,16 @@
 //!
 //! # How a call is recorded and shown
 //!
-//! Every wrapper a request reaches leaves exactly one of a stop
-//! ([`STOPPED_EVENT`]), a rewrite ([`REWRITTEN_EVENT`], the body as that
-//! wrapper passed it on and the headers it set) or an admission
-//! ([`ADMITTED_EVENT`]), with the revision that decided; a reply a wrapper
-//! rewrote leaves one [`REPLY_REWRITTEN_EVENT`] for that wrapper, each part
-//! with the bytes it was handed and the bytes it passed on. A call that
-//! ends with no stop and no end of its reply — its caller went away, its
-//! request could not be sent, its reply failed — leaves one
-//! [`ABANDONED_EVENT`] for each wrapper it reached. A call's records are
-//! written in order on a task that holds the gateway's drain at shutdown
-//! open ([`CallRecord`]), so neither a Stop nor a dropped caller nor a
-//! shutdown cuts them short, and a stop's records are written before the
-//! call's error is returned. Every `reply` handler that read part of a
-//! call is handed its last part: `end`, or `unfinished` however else the
-//! call ended.
+//! A wrapper's request decision is committed before the next wrapper runs.
+//! The transport watch commits validated rewrites and the attempt's request
+//! capture before dispatch. On replies the transport commits each accepted
+//! rewrite before handing it to the adapter. A call that fails or is
+//! released is recorded with the stage it reached.
+//!
+//! The watch holds the call's drain ticket even when there is no reply
+//! reader. Audit tasks keep their own tickets through cancellation. Live
+//! reply handlers receive `end` or `unfinished`, including when another
+//! wrapper or the transport stops the call.
 //!
 //! The completion a stop ended is recorded as any failed completion is,
 //! with the same reason as its error. The caller is given
@@ -62,23 +57,28 @@
 //! and plugin it is and what is wrong, since the person who placed it is
 //! the one to mend it.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use async_trait::async_trait;
 use base64::Engine as _;
 use bytes::Bytes;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::json;
-use swage_config::{PlacedWrapper, ProviderCallPlacement};
-use swage_plugin::{PluginError, PluginHost, PluginRuntime, ProgramId};
+use swage_config::{PlacedWrapper, ProviderCallPlacement, ResolvedConfig};
+use swage_plugin::{PluginError, PluginHost, PluginRuntime};
 use swage_protocol::plugin::provider_call::{
     CallBytes, ProviderCallReply, ProviderCallRequest, ReplyDecision, ReplyPart, RequestDecision,
 };
-use swage_provider::{Admitted, CallStopped, CallWrapper, OutgoingCall, ReplyReader};
+use swage_provider::{
+    Admitted, AttemptEnd, AttemptWatch, CallStopped, CallWrapper, EndCause, LeavingRequest,
+    OutgoingCall, Reached, ReplyReader, RewriteTarget,
+};
 use swage_storage::Storage;
 use swage_storage::model::NewAuditEvent;
 use tokio::sync::oneshot;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 use uuid::Uuid;
 
 use super::{Execution, PluginService, invocation::PluginInvocations, secrets::SecretOnlyHost};
@@ -92,6 +92,9 @@ pub(crate) const ADMITTED_EVENT: &str = "provider_call_admitted";
 
 /// The audit event kind of a provider request a placed wrapper rewrote.
 pub(crate) const REWRITTEN_EVENT: &str = "provider_call_rewritten";
+
+const PROPOSED_EVENT: &str = "provider_call_rewrite_proposed";
+const LEAVING_EVENT: &str = "provider_call_leaving";
 
 /// The audit event kind of a provider reply a placed wrapper rewrote.
 pub(crate) const REPLY_REWRITTEN_EVENT: &str = "provider_call_reply_rewritten";
@@ -118,6 +121,9 @@ struct WrapperServing {
     plugins: Arc<PluginService>,
     storage: Arc<dyn Storage>,
     invocations: PluginInvocations,
+    config: Arc<RwLock<ResolvedConfig>>,
+    root: PathBuf,
+    topics: Arc<dyn swage_storage::TopicStore>,
 }
 
 impl std::fmt::Debug for InstallCallWrapper {
@@ -145,16 +151,14 @@ impl InstallCallWrapper {
     /// Serve the placed wrappers from the gateway's installed plugins. The
     /// first call settles it; the gateway makes it once, as its state is
     /// assembled.
-    pub(crate) fn serve_from(
-        &self,
-        plugins: Arc<PluginService>,
-        storage: Arc<dyn Storage>,
-        invocations: PluginInvocations,
-    ) {
+    pub(crate) fn serve_from(&self, state: &crate::state::AppState) {
         let _ = self.serving.set(WrapperServing {
-            plugins,
-            storage,
-            invocations,
+            plugins: Arc::clone(&state.plugins),
+            storage: Arc::clone(&state.storage),
+            invocations: state.plugin_invocations.clone(),
+            config: Arc::clone(&state.runtime_config),
+            root: state.config_root.clone(),
+            topics: Arc::clone(&state.topic_store),
         });
     }
 
@@ -221,17 +225,21 @@ pub(crate) async fn record_placement_read_at_start(
 }
 
 /// One placed wrapper as it serves a call.
+#[derive(Clone)]
 struct ServingWrapper {
     placed: PlacedWrapper,
     runtime: Arc<PluginRuntime>,
+    function: Option<String>,
 }
 
 impl PluginService {
     /// The placed wrapper's serving isolate, or why the placement cannot be
     /// met, in words for the person who placed it. Enablement does not bear
     /// on it: the placement alone governs what stands around providers.
-    fn placed_wrapper(&self, placed: &PlacedWrapper) -> Result<ServingWrapper, String> {
-        let installed = self.read();
+    fn placed_wrapper(
+        installed: &std::collections::BTreeMap<String, super::InstalledPlugin>,
+        placed: &PlacedWrapper,
+    ) -> Result<ServingWrapper, String> {
         let unmet = |what: String| {
             format!(
                 "the wrapper '{}' of plugin '{}' placed around provider calls in {} {what}",
@@ -266,6 +274,14 @@ impl PluginService {
             Ok(Execution::Isolate(runtime)) => Ok(ServingWrapper {
                 placed: placed.clone(),
                 runtime: Arc::clone(runtime),
+                function: {
+                    let location =
+                        format!("{}{}", super::function::WRAPPER_LOCATION, placed.wrapper);
+                    active
+                        .manifest
+                        .shares_location(&location)
+                        .then_some(location)
+                },
             }),
             Ok(Execution::Process(_)) | Err(_) => Err(unmet("did not load".to_owned())),
         }
@@ -273,7 +289,122 @@ impl PluginService {
 
     /// Whether `placed` can be met now, and why not where it cannot.
     pub(crate) fn placement_problem(&self, placed: &PlacedWrapper) -> Option<String> {
-        self.placed_wrapper(placed).err()
+        Self::placed_wrapper(&self.read(), placed).err()
+    }
+}
+
+impl WrapperServing {
+    fn placed_groups<'a>(
+        &self,
+        placement: &'a [PlacedWrapper],
+    ) -> Result<Vec<Vec<ServingWrapper>>, (&'a PlacedWrapper, String)> {
+        let installed = self.plugins.read();
+        let mut positions = std::collections::BTreeMap::new();
+        let mut groups: Vec<Vec<ServingWrapper>> = Vec::new();
+        for placed in placement {
+            let wrapper = PluginService::placed_wrapper(&installed, placed)
+                .map_err(|reason| (placed, reason))?;
+            if let Some(location) = &wrapper.function {
+                let position = *positions.entry(location.clone()).or_insert(groups.len());
+                if let Some(group) = groups.get_mut(position) {
+                    group.push(wrapper);
+                    continue;
+                }
+            }
+            groups.push(vec![wrapper]);
+        }
+        Ok(groups)
+    }
+
+    async fn select(
+        &self,
+        group: Vec<ServingWrapper>,
+        scope: &CallScope,
+    ) -> Result<ServingWrapper, String> {
+        use crate::experimentation::{
+            record_selection_in, select_stored_session_variant, select_variant,
+        };
+
+        let Some(location) = group[0].function.as_deref() else {
+            return Ok(group
+                .into_iter()
+                .next()
+                .expect("a placed group has a member"));
+        };
+        let session_id = scope.session_id;
+        let install = self
+            .config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let config = if let Some(session_id) = session_id {
+            let unavailable = || {
+                "the conversation's wrapper experimentation settings could not be read".to_owned()
+            };
+            let session = self
+                .storage
+                .get_session(session_id)
+                .await
+                .map_err(|_| unavailable())?;
+            if let Some(session) = session {
+                let topic = self
+                    .topics
+                    .get(session.topic_id)
+                    .await
+                    .map_err(|_| unavailable())?
+                    .ok_or_else(unavailable)?;
+                crate::turn::load_session_config_from_root(
+                    &self.root,
+                    install,
+                    &topic.location(),
+                    &session.agent_id,
+                )
+                .map_err(|_| unavailable())?
+                .experimentation
+            } else {
+                install.experimentation
+            }
+        } else {
+            install.experimentation
+        };
+        let candidates: Vec<_> = group
+            .iter()
+            .map(|wrapper| wrapper.placed.plugin.as_str())
+            .collect();
+        let default = candidates[0];
+        let decision = if let Some(session_id) = session_id {
+            let _selection = self.plugins.function_selection.lock().await;
+            select_stored_session_variant(
+                self.storage.as_ref(),
+                &config,
+                location,
+                &candidates,
+                default,
+                session_id,
+                scope.turn_id,
+            )
+            .await
+            .map_err(|error| error.to_string())?
+        } else {
+            let decision = select_variant(&config, location, &candidates, default, scope.call_id)
+                .map_err(|error| error.to_string())?;
+            if record_selection_in(self.storage.as_ref(), location, &decision, None, None)
+                .await
+                .is_err()
+            {
+                return Ok(group
+                    .into_iter()
+                    .next()
+                    .expect("a placed group has a member"));
+            }
+            decision
+        };
+        group
+            .into_iter()
+            .find(|wrapper| wrapper.placed.plugin == decision.variant)
+            .ok_or_else(|| {
+                "the recorded variant of the placed provider wrapper is unavailable".to_owned()
+            })
     }
 }
 
@@ -281,6 +412,7 @@ impl PluginService {
 #[derive(Clone)]
 struct CallScope {
     call_id: Uuid,
+    attempt_id: Option<String>,
     provider: String,
     url: String,
     session_id: Option<Uuid>,
@@ -293,6 +425,10 @@ struct CallRecord {
     scope: CallScope,
     storage: Arc<dyn Storage>,
     invocations: PluginInvocations,
+    _ticket: TaskTrackerToken,
+    admitted_secrets: Arc<Vec<String>>,
+    delivered_secrets: Arc<Mutex<Vec<String>>>,
+    reply_actor: Mutex<Option<PlacedWrapper>>,
     /// Set once a record of the call's end — a stop or an abandonment —
     /// is written, or the reply was read to its end.
     settled: AtomicBool,
@@ -305,7 +441,28 @@ struct CallRecord {
 
 impl CallRecord {
     fn secret_values(&self) -> Arc<Vec<String>> {
-        self.storage.registered_secret_values().current()
+        let current = self.storage.registered_secret_values().current();
+        let mut values = (*self.admitted_secrets).clone();
+        values.extend(current.iter().cloned());
+        values.extend(
+            self.delivered_secrets
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .cloned(),
+        );
+        let escaped = values
+            .iter()
+            .filter_map(|secret| {
+                let encoded = serde_json::to_string(secret).ok()?;
+                let escaped = &encoded[1..encoded.len() - 1];
+                (escaped != secret).then(|| escaped.to_owned())
+            })
+            .collect::<Vec<_>>();
+        values.extend(escaped);
+        values.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        values.dedup();
+        Arc::new(values)
     }
 
     fn of<'a>(&'a self, placed: &'a PlacedWrapper) -> WrappedCall<'a> {
@@ -320,7 +477,7 @@ impl CallRecord {
     /// shutdown open, so that a caller going away — a Stop, a dropped reply,
     /// a shutdown — cannot cut them short. The task is returned for a caller
     /// that waits for it.
-    fn spawn_write(&self, events: Vec<NewAuditEvent>) -> Option<tokio::task::JoinHandle<()>> {
+    fn spawn_write(&self, events: Vec<NewAuditEvent>) -> Option<tokio::task::JoinHandle<bool>> {
         if events.is_empty() {
             return None;
         }
@@ -346,17 +503,23 @@ impl CallRecord {
             if let Some(earlier) = earlier {
                 let _ = earlier.await;
             }
+            let mut committed = true;
             for event in events {
-                record(storage.as_ref(), event).await;
+                committed &= record(storage.as_ref(), event).await;
             }
+            committed
         }))
     }
 
     /// [`Self::spawn_write`], waiting for the write where the caller still
     /// waits.
-    async fn write(&self, events: Vec<NewAuditEvent>) {
-        if let Some(task) = self.spawn_write(events) {
-            let _ = task.await;
+    async fn write(&self, events: Vec<NewAuditEvent>) -> bool {
+        if events.is_empty() {
+            return true;
+        }
+        match self.spawn_write(events) {
+            Some(task) => task.await.unwrap_or(false),
+            None => false,
         }
     }
 
@@ -367,9 +530,11 @@ impl CallRecord {
         mut events: Vec<NewAuditEvent>,
         placed: &PlacedWrapper,
         at: StoppedAt,
-        reason: String,
+        mut reason: String,
     ) -> CallStopped {
-        events.push(self.of(placed).stopped(at, &reason, &self.secret_values()));
+        let secrets = self.secret_values();
+        swage_core::secret_masking::mask_record_text(&mut reason, &secrets);
+        events.push(self.of(placed).stopped(at, &reason, &secrets));
         self.settled.store(true, Ordering::SeqCst);
         self.write(events).await;
         CallStopped {
@@ -385,6 +550,7 @@ impl CallWrapper for InstallCallWrapper {
         let attribution = swage_provider::attribution::current_attribution();
         let scope = CallScope {
             call_id: Uuid::new_v4(),
+            attempt_id: call.attempt.map(|id| id.0),
             provider: call.provider.clone(),
             url: call.url.to_string(),
             session_id: attribution.map(|scope| scope.session_id),
@@ -415,76 +581,112 @@ impl CallWrapper for InstallCallWrapper {
                 scope,
                 storage: Arc::clone(&serving.storage),
                 invocations: serving.invocations.clone(),
+                _ticket: serving.invocations.account_ticket(),
+                admitted_secrets: serving.storage.registered_secret_values().current(),
+                delivered_secrets: Arc::default(),
+                reply_actor: Mutex::new(None),
                 settled: AtomicBool::new(false),
                 last_write: Mutex::new(None),
             }),
             decided: Vec::new(),
             deciding: None,
+            watched: false,
             handed: Vec::new(),
             readers: Vec::new(),
-            head_read: false,
-            ended: false,
         };
         let record = Arc::clone(&wrapped.record);
-        for placed in &self.placement {
-            wrapped.deciding = Some(placed.clone());
-            let wrapper = match serving.plugins.placed_wrapper(placed) {
+        let mut rewrites = Vec::new();
+        let groups = match serving.placed_groups(&self.placement) {
+            Ok(groups) => groups,
+            Err((placed, reason)) => return Err(wrapped.stop_request(placed, reason).await),
+        };
+        for group in groups {
+            let fallback = group[0].placed.clone();
+            let wrapper = match serving.select(group, &record.scope).await {
                 Ok(wrapper) => wrapper,
-                Err(reason) => return Err(wrapped.stop_request(placed, reason).await),
+                Err(reason) => return Err(wrapped.stop_request(&fallback, reason).await),
             };
+            let placed = &wrapper.placed;
+            wrapped.deciding = Some(placed.clone());
             let host = match wrapper_host(&record, &wrapper) {
                 Ok(host) => host,
                 Err(reason) => return Err(wrapped.stop_request(placed, reason).await),
             };
-            let decision = wrapper
-                .runtime
-                .wrapper_request(&placed.wrapper, &request, Some(host))
-                .await;
-            let program = match decision {
-                Ok((RequestDecision::Continue, program)) => {
-                    let event = record.of(placed).admitted(&record.secret_values());
-                    wrapped.decided.push(event);
-                    program
-                }
-                Ok((RequestDecision::Veto { reason }, _)) => {
-                    return Err(wrapped.stop_request(placed, reason).await);
-                }
-                Ok((RequestDecision::Rewrite { body, headers }, program)) => {
-                    let set = headers.clone();
-                    if let Err(what) = rewrite(&mut request, &mut admitted, body, headers) {
-                        return Err(wrapped.stop_request(placed, answered(placed, what)).await);
-                    }
-                    let event =
-                        record
-                            .of(placed)
-                            .rewritten(&request.body, &set, &record.secret_values());
-                    wrapped.decided.push(event);
-                    program
-                }
-                Err(error) => {
-                    let (reason, termination) =
-                        handler_failed(&record.scope, &wrapper, "decide on the request", error);
-                    wrapped.decided.extend(termination);
-                    return Err(wrapped.stop_request(placed, reason).await);
-                }
-            };
-            wrapped.deciding = None;
-            wrapped.handed.push(placed.clone());
+            let entered = Arc::new(AtomicU64::new(0));
             if wrapper.runtime.wrapper_reads_replies(&placed.wrapper) {
                 wrapped.readers.push(PluginReplyReader {
-                    wrapper,
-                    program,
+                    wrapper: wrapper.clone(),
+                    entered: Arc::clone(&entered),
                     open: true,
                     rewrites: Vec::new(),
                 });
             }
+            let decision = wrapper
+                .runtime
+                .wrapper_request_entering(&placed.wrapper, &request, Some(host), entered)
+                .await;
+            match decision {
+                Ok((RequestDecision::Continue, _)) => {
+                    let event = record.of(placed).admitted(&record.secret_values());
+                    wrapped.decided.push(event);
+                }
+                Ok((RequestDecision::Veto { reason }, _)) => {
+                    return Err(wrapped.stop_request(placed, reason).await);
+                }
+                Ok((RequestDecision::Rewrite { body, headers }, _)) => {
+                    let set = headers.clone();
+                    let replaces_body = body.is_some();
+                    if let Err(what) = rewrite(&mut request, &mut admitted, body, headers) {
+                        return Err(wrapped.stop_request(placed, answered(placed, what)).await);
+                    }
+                    let mut event = record.of(placed).rewritten(
+                        replaces_body.then_some(&request.body),
+                        &set,
+                        &record.secret_values(),
+                    );
+                    rewrites.push(RequestRewrite {
+                        placed: placed.clone(),
+                        event: event.clone(),
+                        headers: set.keys().map(|name| name.to_ascii_lowercase()).collect(),
+                        replaces_body,
+                    });
+                    event.id = Uuid::new_v4().to_string();
+                    event.event_kind = PROPOSED_EVENT.to_owned();
+                    event.summary = format!(
+                        "A wrapper proposed a rewrite to provider {}",
+                        record.scope.provider
+                    );
+                    wrapped.decided.push(event);
+                }
+                Err(error) => {
+                    let (reason, termination) =
+                        handler_failed(&record, &wrapper, "decide on the request", error);
+                    wrapped.decided.extend(termination);
+                    return Err(wrapped.stop_request(placed, reason).await);
+                }
+            }
+            wrapped.deciding = None;
+            wrapped.handed.push(placed.clone());
+            let decided = std::mem::take(&mut wrapped.decided);
+            if !record.write(decided).await {
+                return Err(wrapped.stop_request(placed, audit_failure()).await);
+            }
+            // Only the transport sees the full outgoing header values.
+            let secrets = record.secret_values();
+            for value in request.headers.values_mut() {
+                swage_core::secret_masking::mask_record_text(value, &secrets);
+            }
         }
-        let decided = std::mem::take(&mut wrapped.decided);
-        record.write(decided).await;
-        // The reply passes the wrappers in reverse: the last placed, nearest
-        // the endpoint, reads it first.
-        wrapped.readers.reverse();
-        admitted.reply = Some(Box::new(wrapped));
+        admitted.watch = Some(Box::new(CallWatch {
+            record,
+            handed: std::mem::take(&mut wrapped.handed),
+            rewrites,
+            reads_reply: !wrapped.readers.is_empty(),
+        }));
+        wrapped.watched = true;
+        if !wrapped.readers.is_empty() {
+            admitted.reply = Some(Box::new(wrapped));
+        }
         Ok(admitted)
     }
 }
@@ -507,8 +709,9 @@ fn rewrite(
         admitted.headers.insert(name, value);
     }
     if let Some(body) = body {
-        admitted.body = Some(bytes_of(&body).ok_or("a body that is not valid base64")?);
-        request.body = body;
+        let bytes = bytes_of(&body).ok_or("a body that is not valid base64")?;
+        request.body = call_bytes(&bytes);
+        admitted.body = Some(bytes);
     }
     request.headers.extend(
         headers
@@ -542,6 +745,7 @@ fn wrapper_host(
         )
         .map_err(|failure| failure.message)?;
     Ok(Arc::new(SecretOnlyHost {
+        delivered_values: Some(Arc::clone(&record.delivered_secrets)),
         storage: Arc::clone(&record.storage),
         lifetime,
     }))
@@ -551,26 +755,29 @@ fn wrapper_host(
 /// words for the person with the script's own error kept to the log, and
 /// the record of the isolate's termination where it was terminated.
 fn handler_failed(
-    scope: &CallScope,
+    record: &CallRecord,
     wrapper: &ServingWrapper,
     step: &str,
     error: PluginError,
 ) -> (String, Option<NewAuditEvent>) {
     let placed = &wrapper.placed;
+    let scope = &record.scope;
+    let mut detail = error.to_string();
+    swage_core::secret_masking::mask_record_text(&mut detail, &record.secret_values());
     let termination = match &error {
         PluginError::Terminated(termination) => Some(super::termination_event(
             scope.session_id,
             &placed.plugin,
             &placed.wrapper,
             termination.reason(),
-            json!({ "provider_wrapper": placed.wrapper, "step": step }),
+            json!({ "provider_wrapper": placed.wrapper, "step": step, "call_id": scope.call_id, "turn_id": scope.turn_id }),
         )),
         _ => None,
     };
     tracing::warn!(
         plugin = %placed.plugin,
         wrapper = %placed.wrapper,
-        %error,
+        error = %detail,
         step,
         "provider wrapper failed"
     );
@@ -587,18 +794,160 @@ fn handler_failed(
     (reason, termination)
 }
 
-async fn record(storage: &dyn Storage, event: NewAuditEvent) {
+async fn record(storage: &dyn Storage, event: NewAuditEvent) -> bool {
     let kind = event.event_kind.clone();
-    if let Err(error) = storage.create_audit_event(event).await {
-        tracing::warn!(%error, kind, "a wrapped provider call could not be recorded");
+    match storage.create_audit_event(event).await {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(%error, kind, "a wrapped provider call could not be recorded");
+            false
+        }
     }
+}
+
+fn audit_failure() -> String {
+    "the provider wrapper decision could not be recorded".to_owned()
+}
+
+struct RequestRewrite {
+    placed: PlacedWrapper,
+    event: NewAuditEvent,
+    headers: Vec<String>,
+    replaces_body: bool,
+}
+
+struct CallWatch {
+    record: Arc<CallRecord>,
+    handed: Vec<PlacedWrapper>,
+    rewrites: Vec<RequestRewrite>,
+    reads_reply: bool,
+}
+
+#[async_trait]
+impl AttemptWatch for CallWatch {
+    async fn leaving(&mut self, request: &LeavingRequest) -> Result<(), CallStopped> {
+        let mut events: Vec<_> = self
+            .rewrites
+            .iter()
+            .map(|rewrite| rewrite.event.clone())
+            .collect();
+        if let Some(attempt) = &self.record.scope.attempt_id {
+            let secrets = self.record.secret_values();
+            let body = masked_run(std::slice::from_ref(&request.body), &secrets).concat();
+            let body = serde_json::from_slice::<serde_json::Value>(&body)
+                .unwrap_or_else(|_| json!(call_bytes(&body)));
+            let mut metadata = json!({
+                "call_id": self.record.scope.call_id,
+                "body": body,
+                "headers": text_headers(&request.headers),
+            });
+            swage_core::secret_masking::mask_json_strings(&mut metadata, &secrets);
+            events.push(NewAuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id: self.record.scope.session_id,
+                entity_kind: "provider_attempt".to_owned(),
+                entity_id: attempt.clone(),
+                event_kind: LEAVING_EVENT.to_owned(),
+                summary: "A wrapped provider request was ready for dispatch".to_owned(),
+                metadata,
+            });
+        }
+        if self.record.write(events).await {
+            Ok(())
+        } else {
+            Err(CallStopped {
+                provider: self.record.scope.provider.clone(),
+                reason: audit_failure(),
+            })
+        }
+    }
+
+    async fn over(self: Box<Self>, end: AttemptEnd) {
+        let at = match end.reached {
+            Reached::Admission => StoppedAt::Request,
+            Reached::Dispatch => StoppedAt::Dispatch,
+            Reached::Reply => StoppedAt::Reply,
+        };
+        if !self.record.settled.swap(true, Ordering::SeqCst) {
+            let secrets = self.record.secret_values();
+            let events = match end.cause {
+                EndCause::ReplyEnded => Vec::new(),
+                EndCause::Released if end.reached == Reached::Reply && !self.reads_reply => {
+                    Vec::new()
+                }
+                EndCause::Refused { reason, target } => {
+                    let reply_actor = self
+                        .record
+                        .reply_actor
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let request_actor = self
+                        .rewrites
+                        .iter()
+                        .rev()
+                        .find(|rewrite| match &target {
+                            RewriteTarget::RequestHeader(name) => {
+                                rewrite.headers.iter().any(|key| key == name.as_str())
+                            }
+                            RewriteTarget::RequestBody => rewrite.replaces_body,
+                            RewriteTarget::ReplyBody => false,
+                        })
+                        .map(|rewrite| &rewrite.placed);
+                    request_actor
+                        .or(reply_actor.as_ref())
+                        .or_else(|| self.handed.last())
+                        .map(|placed| self.record.of(placed).stopped(at, &reason, &secrets))
+                        .into_iter()
+                        .collect()
+                }
+                EndCause::Stopped(reason) => self
+                    .handed
+                    .last()
+                    .map(|placed| self.record.of(placed).stopped(at, &reason, &secrets))
+                    .into_iter()
+                    .collect(),
+                EndCause::Failed(_) | EndCause::Released => {
+                    let cause = if matches!(end.cause, EndCause::Released) {
+                        "released"
+                    } else {
+                        "transport_failure"
+                    };
+                    self.handed
+                        .iter()
+                        .map(|placed| {
+                            self.record
+                                .of(placed)
+                                .abandoned_because(at, cause, &secrets)
+                        })
+                        .collect()
+                }
+            };
+            self.record.write(events).await;
+        }
+    }
+}
+
+pub(crate) async fn leaving_request(
+    storage: &dyn Storage,
+    attempt: &str,
+) -> Result<Option<serde_json::Value>, swage_core::StorageError> {
+    storage
+        .list_audit_events_filtered(swage_storage::model::AuditEventFilter {
+            entity_kind: Some("provider_attempt".to_owned()),
+            entity_id: Some(attempt.to_owned()),
+            event_kind: Some(LEAVING_EVENT.to_owned()),
+            limit: 1,
+            ..Default::default()
+        })
+        .await
+        .map(|events| events.into_iter().next().map(|event| event.metadata))
 }
 
 /// One placed wrapper's `reply` handler, handed the reply part by part in
 /// the program that decided the call's request.
 struct PluginReplyReader {
     wrapper: ServingWrapper,
-    program: ProgramId,
+    entered: Arc<AtomicU64>,
     /// Whether the wrapper is still to be told the call is over: it has not
     /// been handed the end, stopped the reply itself, or lost its program.
     open: bool,
@@ -641,7 +990,13 @@ impl PluginReplyReader {
         let decision = self
             .wrapper
             .runtime
-            .wrapper_reply(&placed.wrapper, &reply, self.program, Some(host))
+            .wrapper_reply(
+                &placed.wrapper,
+                &reply,
+                PluginRuntime::entered_wrapper_program(&self.entered)
+                    .expect("a reply follows an answered request"),
+                Some(host),
+            )
             .await;
         match decision {
             Ok(ReplyDecision::Continue) => {
@@ -665,15 +1020,16 @@ impl PluginReplyReader {
                 None => Err(failed(answered(placed, "a reply that is not valid base64"))),
             },
             Ok(ReplyDecision::Veto { reason }) => {
-                self.open = false;
+                self.open = kind != ReplyPartKind::End;
                 Err(failed(reason))
             }
             Err(error) => {
                 // A handler that failed ended its program, and with it all
                 // the wrapper kept of the call.
-                self.open = false;
+                self.open =
+                    matches!(error, PluginError::UnreadableResult(_)) && kind != ReplyPartKind::End;
                 let (reason, termination) =
-                    handler_failed(&record.scope, &self.wrapper, "read the reply", error);
+                    handler_failed(record, &self.wrapper, "read the reply", error);
                 Err(ReadFailure {
                     reason,
                     termination: termination.map(Box::new),
@@ -740,13 +1096,11 @@ struct WrappedCallState {
     decided: Vec<NewAuditEvent>,
     /// The wrapper deciding the request now, if one is.
     deciding: Option<PlacedWrapper>,
+    /// The transport owns final accounting once it has the watch.
+    watched: bool,
     /// The wrappers that let the request go, in the order placed.
     handed: Vec<PlacedWrapper>,
     readers: Vec<PluginReplyReader>,
-    /// Whether any of the reply reached the wrappers.
-    head_read: bool,
-    /// Whether the reply was read to its end by every wrapper.
-    ended: bool,
 }
 
 impl WrappedCallState {
@@ -766,14 +1120,26 @@ impl WrappedCallState {
     async fn read(&mut self, index: usize, part: ReplyPart) -> Result<Bytes, CallStopped> {
         let record = Arc::clone(&self.record);
         match self.readers[index].decide(&record, part).await {
-            Ok(bytes) => Ok(bytes),
+            Ok(bytes) => {
+                if self.readers[index].rewrites.last().is_some_and(|part| {
+                    part.handed
+                        .as_ref()
+                        .is_none_or(|handed| handed != &part.passed)
+                }) {
+                    *record
+                        .reply_actor
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) =
+                        Some(self.readers[index].wrapper.placed.clone());
+                }
+                Ok(bytes)
+            }
             Err(failure) => {
-                let mut events: Vec<_> = failure
+                let events: Vec<_> = failure
                     .termination
                     .into_iter()
                     .map(|event| *event)
                     .collect();
-                events.extend(self.take_rewrites());
                 let placed = self.readers[index].wrapper.placed.clone();
                 Err(record
                     .stop(events, &placed, StoppedAt::Reply, failure.reason)
@@ -794,23 +1160,20 @@ impl WrappedCallState {
 impl Drop for WrappedCallState {
     fn drop(&mut self) {
         let mut events = std::mem::take(&mut self.decided);
-        events.extend(self.take_rewrites());
         let record = Arc::clone(&self.record);
-        if !self.ended && !record.settled.swap(true, Ordering::SeqCst) {
+        if !self.watched && !record.settled.swap(true, Ordering::SeqCst) {
             let secrets = record.secret_values();
             if let Some(placed) = self.deciding.take() {
                 events.push(record.of(&placed).abandoned(StoppedAt::Request, &secrets));
             }
-            let at = if self.head_read {
-                StoppedAt::Reply
-            } else {
-                StoppedAt::Request
-            };
             for placed in &self.handed {
-                events.push(record.of(placed).abandoned(at, &secrets));
+                events.push(record.of(placed).abandoned(StoppedAt::Request, &secrets));
             }
         }
         record.spawn_write(events);
+        if !self.watched {
+            self.readers.reverse();
+        }
         let open: Vec<_> = std::mem::take(&mut self.readers)
             .into_iter()
             .filter(|reader| reader.open)
@@ -833,27 +1196,30 @@ fn tell_unfinished(record: Arc<CallRecord>, readers: Vec<PluginReplyReader>) {
     runtime.spawn(async move {
         let _ticket = ticket;
         for reader in readers {
+            let Some(program) = PluginRuntime::entered_wrapper_program(&reader.entered) else {
+                continue;
+            };
             let Ok(host) = wrapper_host(&record, &reader.wrapper) else {
                 continue;
             };
             let told = reader
                 .wrapper
                 .runtime
-                .wrapper_reply(
+                .wrapper_unfinished(
                     &reader.wrapper.placed.wrapper,
                     &ProviderCallReply {
                         call_id: record.scope.call_id,
                         part: ReplyPart::Unfinished,
                     },
-                    reader.program,
+                    program,
                     Some(host),
                 )
                 .await;
             if let Err(error) = told {
                 let (_, termination) =
-                    handler_failed(&record.scope, &reader.wrapper, "close the call", error);
+                    handler_failed(&record, &reader.wrapper, "close the call", error);
                 if let Some(termination) = termination {
-                    record.write(vec![termination]).await;
+                    record.spawn_write(vec![termination]);
                 }
             }
         }
@@ -867,7 +1233,6 @@ impl ReplyReader for WrappedCallState {
         status: reqwest::StatusCode,
         headers: &HeaderMap,
     ) -> Result<Bytes, CallStopped> {
-        self.head_read = true;
         let mut carried = Bytes::new();
         for index in 0..self.readers.len() {
             let mut passed = self
@@ -911,11 +1276,19 @@ impl ReplyReader for WrappedCallState {
             passed.extend_from_slice(&self.read(index, ReplyPart::End).await?);
             carried = passed.into();
         }
-        let rewrites = self.take_rewrites();
-        self.ended = true;
-        self.record.settled.store(true, Ordering::SeqCst);
-        self.record.write(rewrites).await;
         Ok(carried)
+    }
+
+    async fn part_accepted(&mut self) -> Result<(), CallStopped> {
+        let rewrites = self.take_rewrites();
+        if self.record.write(rewrites).await {
+            Ok(())
+        } else {
+            Err(CallStopped {
+                provider: self.record.scope.provider.clone(),
+                reason: audit_failure(),
+            })
+        }
     }
 }
 
@@ -1018,11 +1391,55 @@ fn masked_run(parts: &[Bytes], values: &[String]) -> Vec<Vec<u8>> {
     masked
 }
 
+fn mask_reply_part(part: &Bytes, values: &[String]) -> Vec<u8> {
+    let mut prefix = 0;
+    let mut suffix = 0;
+    for value in values.iter().map(String::as_bytes) {
+        if !part.is_empty()
+            && value
+                .windows(part.len())
+                .any(|window| window == part.as_ref())
+        {
+            return swage_core::secret_masking::REDACTED_SECRET
+                .as_bytes()
+                .to_vec();
+        }
+        let limit = value.len().saturating_sub(1).min(part.len());
+        if let Some(length) = (prefix + 1..=limit)
+            .rev()
+            .find(|&length| part.starts_with(&value[value.len() - length..]))
+        {
+            prefix = length;
+        }
+        if let Some(length) = (suffix + 1..=limit)
+            .rev()
+            .find(|&length| part.ends_with(&value[..length]))
+        {
+            suffix = length;
+        }
+    }
+    // One or both boundaries may cover the entire part.
+    let end = (part.len() - suffix).max(prefix);
+    let masked = masked_run(&[part.slice(prefix..end)], values);
+    let marker = swage_core::secret_masking::REDACTED_SECRET.as_bytes();
+    let mut output = Vec::new();
+    if prefix != 0 {
+        output.extend_from_slice(marker);
+    }
+    output.extend_from_slice(&masked[0]);
+    if suffix != 0 && end == part.len() - suffix {
+        output.extend_from_slice(marker);
+    }
+    output
+}
+
 /// Where in a call a wrapper stopped it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StoppedAt {
     /// Before the request was sent: nothing left the machine.
     Request,
+    /// The transport began dispatch but did not receive a reply head.
+    Dispatch,
     /// While the reply was being read: the request had been sent.
     Reply,
 }
@@ -1031,6 +1448,7 @@ impl StoppedAt {
     fn name(self) -> &'static str {
         match self {
             Self::Request => "request",
+            Self::Dispatch => "dispatch",
             Self::Reply => "reply",
         }
     }
@@ -1058,13 +1476,22 @@ impl WrappedCall<'_> {
     /// The call ended with nothing recorded of how: its caller went away,
     /// the request could not be sent, or its reply failed.
     fn abandoned(&self, at: StoppedAt, secret_values: &[String]) -> NewAuditEvent {
+        self.abandoned_because(at, "released", secret_values)
+    }
+
+    fn abandoned_because(
+        &self,
+        at: StoppedAt,
+        cause: &str,
+        secret_values: &[String],
+    ) -> NewAuditEvent {
         self.event(
             ABANDONED_EVENT,
             format!(
                 "A call to provider {} ended before its reply was read to the end",
                 self.scope.provider
             ),
-            json!({ "stopped_at": at.name() }),
+            json!({ "stopped_at": at.name(), "cause": cause }),
             secret_values,
         )
     }
@@ -1085,14 +1512,14 @@ impl WrappedCall<'_> {
     /// The rewrite, with the body as passed on and the headers set.
     fn rewritten(
         &self,
-        body: &CallBytes,
+        body: Option<&CallBytes>,
         headers: &std::collections::BTreeMap<String, String>,
         secret_values: &[String],
     ) -> NewAuditEvent {
-        let body = match bytes_of(body) {
+        let body = body.map(|body| match bytes_of(body) {
             Some(bytes) => call_bytes(&masked_run(&[bytes], secret_values).concat()),
             None => body.clone(),
-        };
+        });
         self.event(
             REWRITTEN_EVENT,
             format!(
@@ -1104,9 +1531,8 @@ impl WrappedCall<'_> {
         )
     }
 
-    /// The parts of a reply rewritten, each with what was handed and what
-    /// was passed on. The bytes handed and the bytes passed on are each
-    /// masked as one run, so a value cut across two parts is masked too.
+    /// One transport part's rewrites, with credential fragments masked
+    /// independently at each boundary before the part can be passed on.
     fn reply_rewritten(
         &self,
         parts: Vec<RewrittenPart>,
@@ -1117,8 +1543,14 @@ impl WrappedCall<'_> {
             .filter_map(|part| part.handed.clone())
             .collect();
         let passed: Vec<Bytes> = parts.iter().map(|part| part.passed.clone()).collect();
-        let mut handed = masked_run(&handed, secret_values).into_iter();
-        let passed = masked_run(&passed, secret_values);
+        let redact = |parts: Vec<Bytes>| {
+            parts
+                .iter()
+                .map(|part| mask_reply_part(part, secret_values))
+                .collect::<Vec<_>>()
+        };
+        let mut handed = redact(handed).into_iter();
+        let passed = redact(passed);
         let parts: Vec<_> = parts
             .iter()
             .zip(passed)
@@ -1153,6 +1585,7 @@ impl WrappedCall<'_> {
     ) -> NewAuditEvent {
         let mut metadata = json!({
             "call_id": self.scope.call_id,
+            "attempt_id": self.scope.attempt_id,
             "wrapper": self.placed.wrapper,
             "revision": self.placed.revision,
             "provider": self.scope.provider,

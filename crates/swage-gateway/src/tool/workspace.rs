@@ -996,6 +996,28 @@ fn is_provider_call_placement(placement: &Path, path: &Path) -> bool {
     false
 }
 
+/// Check the descriptor that will be changed. A path can name a different
+/// file by the time the tool opens it.
+#[cfg(unix)]
+pub(super) fn require_open_file_not_placement(
+    ctx: &dyn ToolContext,
+    metadata: &std::fs::Metadata,
+) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    if let Some(path) = provider_call_placement_file(ctx)
+        && let Ok(placed) = std::fs::metadata(path)
+        && placed.dev() == metadata.dev()
+        && placed.ino() == metadata.ino()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "what stands around provider calls is set only by the person at the machine",
+        ));
+    }
+    Ok(())
+}
+
 /// Only the artefact subtree confers read authority. A linked output directory
 /// cannot turn a different scratch subtree into an implicit file-tool grant.
 fn tool_output_read_root(ctx: &dyn ToolContext) -> Option<PathBuf> {

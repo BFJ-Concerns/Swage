@@ -35,7 +35,7 @@ use tokio::sync::{RwLock, RwLockReadGuard};
 
 use super::dispatcher::{
     PolicyRoots, SandboxBackend, apply_worker_placement_permission, build_sandbox_config,
-    build_turn_sandbox, grant_remembered_locations,
+    build_turn_sandbox, grant_remembered_locations, sandbox_path,
 };
 use super::{
     AgentConfig, AppState, Arc, ExecutionIsolation, Sandbox, TrustedWorkspacePolicy, Uuid,
@@ -159,6 +159,7 @@ impl PolicySource {
             None => None,
         };
         let mut sandbox = reach.clone();
+        let placement = PlacementIdentity::for_policy(&self.state.config_root, &reach)?;
         self.credentials.configure(&mut sandbox)?;
         if let Some(signer) = &signer {
             signer.configure(&mut sandbox)?;
@@ -166,6 +167,7 @@ impl PolicySource {
         Ok(TurnPolicy {
             reach,
             sandbox,
+            placement,
             _signer: signer,
         })
     }
@@ -177,6 +179,7 @@ impl PolicySource {
 pub(crate) struct TurnPolicy {
     reach: swage_sandbox::SandboxConfig,
     sandbox: swage_sandbox::SandboxConfig,
+    placement: Option<PlacementIdentity>,
     _signer: Option<Arc<crate::git_signer::SignerServer>>,
 }
 
@@ -190,6 +193,70 @@ impl TurnPolicy {
     /// The policy a command is started under.
     pub(crate) fn sandbox(&self) -> &swage_sandbox::SandboxConfig {
         &self.sandbox
+    }
+}
+
+/// The placement entry a writable data-root mount was built to protect.
+struct PlacementIdentity {
+    root: std::path::PathBuf,
+    #[cfg(unix)]
+    file: std::fs::File,
+}
+
+impl PlacementIdentity {
+    fn for_policy(
+        root: &std::path::Path,
+        reach: &swage_sandbox::SandboxConfig,
+    ) -> Result<Option<Self>, swage_core::SandboxError> {
+        let placement = swage_config::ProviderCallPlacement::path(&sandbox_path(root));
+        if !reach.read_only_paths.contains(&placement) {
+            return Ok(None);
+        }
+        let identity = Self {
+            root: root.to_path_buf(),
+            #[cfg(unix)]
+            file: Self::open(&swage_config::ProviderCallPlacement::path(root))?,
+        };
+        identity.check()?;
+        Ok(Some(identity))
+    }
+
+    #[cfg(unix)]
+    fn open(path: &std::path::Path) -> Result<std::fs::File, swage_core::SandboxError> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|error| swage_core::SandboxError::Unavailable {
+                message: format!("{} could not be held: {error}", path.display()),
+            })
+    }
+
+    #[cfg(unix)]
+    fn same_file(&self) -> std::io::Result<bool> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let original = self.file.metadata()?;
+        let current =
+            std::fs::symlink_metadata(swage_config::ProviderCallPlacement::path(&self.root))?;
+        Ok(original.is_file()
+            && original.nlink() == 1
+            && original.dev() == current.dev()
+            && original.ino() == current.ino())
+    }
+
+    fn check(&self) -> Result<(), swage_core::SandboxError> {
+        swage_config::ProviderCallPlacement::holdable(&self.root)
+            .map_err(|message| swage_core::SandboxError::Unavailable { message })?;
+        #[cfg(unix)]
+        if !self.same_file().unwrap_or(false) {
+            return Err(swage_core::SandboxError::Unavailable {
+                message: "The provider call placement file was replaced. Restart Swage before starting another command here.".to_owned(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -326,6 +393,9 @@ impl TurnSandbox {
         {
             let current = live.read().await;
             if current.revision == self.grants.revision() {
+                if let Some(placement) = &current.policy.placement {
+                    placement.check()?;
+                }
                 return Ok(Some(current));
             }
         }
@@ -333,6 +403,9 @@ impl TurnSandbox {
         let revision = self.grants.revision();
         if current.revision != revision {
             self.derive_again(&mut current, revision).await?;
+        }
+        if let Some(placement) = &current.policy.placement {
+            placement.check()?;
         }
         Ok(Some(current.downgrade()))
     }

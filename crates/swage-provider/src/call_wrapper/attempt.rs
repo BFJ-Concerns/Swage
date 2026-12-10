@@ -35,7 +35,7 @@
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, HeaderName};
 
 use super::CallStopped;
 
@@ -113,7 +113,10 @@ pub enum EndCause {
     /// The transport refused what a wrapper answered — a protected header
     /// set, a change to bytes that hold a masked credential — and stopped
     /// the call with this reason.
-    Refused(String),
+    Refused {
+        reason: String,
+        target: RewriteTarget,
+    },
     /// A wrapper stopped the call with this reason: its watch as the
     /// request was leaving, or its reader at some part of the reply.
     Stopped(String),
@@ -125,6 +128,15 @@ pub enum EndCause {
     /// the reply ahead of the adapter, the adapter had what it needed
     /// before the body's end.
     Released,
+}
+
+/// The change the transport refused. A wrapper chain can use this to find
+/// the revision that supplied the rejected value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RewriteTarget {
+    RequestHeader(HeaderName),
+    RequestBody,
+    ReplyBody,
 }
 
 /// A watch with how far its attempt has got. It tells the watch the

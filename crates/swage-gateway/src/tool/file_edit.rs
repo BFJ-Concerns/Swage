@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_protocol::client::question::LocationAccess;
 use swage_tool::context::ToolContext;
+use tokio::io::AsyncWriteExt;
 
 use crate::tool::Tool;
 use crate::tool::exact_text_replacement::{ReplacementError, replace_exact_text};
@@ -163,9 +164,24 @@ impl Tool for FileEditTool {
         }
 
         for file in &prepared {
-            tokio::fs::write(&file.resolved_path, file.content.as_bytes())
+            let failed = |error| write_error(self.name(), &file.requested_path, error);
+            let mut options = tokio::fs::OpenOptions::new();
+            options.write(true);
+            #[cfg(unix)]
+            options.custom_flags(libc::O_NOFOLLOW);
+            let mut opened = options.open(&file.resolved_path).await.map_err(failed)?;
+            #[cfg(unix)]
+            super::workspace::require_open_file_not_placement(
+                ctx,
+                &opened.metadata().await.map_err(failed)?,
+            )
+            .map_err(failed)?;
+            opened.set_len(0).await.map_err(failed)?;
+            opened
+                .write_all(file.content.as_bytes())
                 .await
-                .map_err(|error| write_error(self.name(), &file.requested_path, error))?;
+                .map_err(failed)?;
+            opened.flush().await.map_err(failed)?;
         }
 
         let files = prepared

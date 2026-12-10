@@ -454,10 +454,10 @@
 </script>
 
 <div class="provider-settings-surface">
+  <ProviderDefaultModel models={settings.models} providerName={providerDisplayName} {modelIds} defaultModel={settings.default_model} automatic={!!settings.default_model_automatic} onselect={setDefaultModel} />
   {#if providerCalls}
     <ProviderCallWrappers placement={providerCalls} />
   {/if}
-  <ProviderDefaultModel models={settings.models} providerName={providerDisplayName} {modelIds} defaultModel={settings.default_model} automatic={!!settings.default_model_automatic} onselect={setDefaultModel} />
   <ProviderCreation kinds={offeredKinds} {adapters} onpick={pickProviderKind} onconnect={commitEndpointProvider} onclearerror={() => error = null} />
   {#if adapterListing === "failed"}
     <p role="status">Could not list installed plugins or what stands around provider calls. <button type="button" class="opt" onclick={() => void loadPluginListing()}>Retry</button></p>

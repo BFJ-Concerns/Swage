@@ -2,9 +2,9 @@
 import type { CallBytes } from "./CallBytes";
 
 /**
- * One part of a reply, in the order the parts arrive: the head once, then
- * the body in as many parts as the endpoint sends it in, then the end. A
- * call that ends any other way ends in `unfinished` instead, wherever it
- * had reached.
+ * One part of a reply in reading order. The head comes first, followed
+ * by body parts from the endpoint or preceding wrapper, then the end.
+ * A call that ends early delivers `unfinished` to any live handler
+ * that still needs its terminal part.
  */
 export type ReplyPart = { "kind": "head", status: number, headers: { [key in string]: string }, } | { "kind": "body", bytes: CallBytes, } | { "kind": "end" } | { "kind": "unfinished" };

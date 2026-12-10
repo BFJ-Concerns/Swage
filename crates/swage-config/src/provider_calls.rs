@@ -157,9 +157,9 @@ impl ProviderCallPlacement {
     /// writing one that places nothing where there is no file. The file is
     /// written whole or not at all: its text goes to a file of its own
     /// beside it, which takes the path only if nothing has meanwhile, so a
-    /// start that fails or is killed part-way leaves no file, or an empty
-    /// half-written one, to be read as the operator's. Where something has
-    /// taken the path first, that is read under the same rule as any file.
+    /// start that is killed part-way leaves either no placement or a valid
+    /// empty placement. Where something has taken the path first, that is
+    /// read under the same rule as any file.
     pub fn settle(root: &Path) -> Result<Self, ConfigProblem> {
         let path = Self::path(root);
         if std::fs::symlink_metadata(&path)
@@ -174,7 +174,7 @@ impl ProviderCallPlacement {
                     file.as_file().sync_all()?;
                     Ok(file)
                 })
-                .and_then(|file| file.persist_noclobber(&path).map_err(|error| error.error));
+                .and_then(|file| publish_empty_placement(file, &path));
             match written {
                 Ok(_) => {}
                 // Something took the path first: read it as any file is read.
@@ -194,6 +194,55 @@ impl ProviderCallPlacement {
         }
         Self::load(root)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn publish_empty_placement(file: tempfile::NamedTempFile, path: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::io;
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+
+    let source = CString::new(file.path().as_os_str().as_bytes()).map_err(io::Error::other)?;
+    let target = CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    // SAFETY: both paths are NUL-terminated and valid for the call.
+    let renamed = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            target.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if renamed == 0 {
+        // The temporary name no longer exists and need not be unlinked.
+        let _published = file.into_parts().1.keep();
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+    ) {
+        // An empty TOML document is a valid empty placement. Create it in
+        // one step on filesystems that lack a no-clobber rename, so a crash
+        // still cannot leave the placement with two names.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map(drop)
+    } else {
+        Err(error)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn publish_empty_placement(file: tempfile::NamedTempFile, path: &Path) -> std::io::Result<()> {
+    file.persist_noclobber(path)
+        .map(drop)
+        .map_err(|error| error.error)
 }
 
 /// The placement written where none exists: no wrappers, and how to add one.

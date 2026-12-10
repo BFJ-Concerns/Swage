@@ -817,14 +817,17 @@ fn host_shim(manifest: &PluginManifest) -> String {
     Object.defineProperty(globalThis, "swage", {
         value: Object.freeze(swage), configurable: false, enumerable: false, writable: false,
     });
-    const run = async (table, what, name, inputJson, contextJson) => {
+    const run = async (table, what, name, inputJson, contextJson, ignoreReply = false) => {
         const handler = table[name];
         if (typeof handler !== "function") {
             const error = new Error(`the plugin provides no ${what} named '${name}'`);
             error.name = "PluginHandlerError";
             throw error;
         }
-        const result = await handler(JSON.parse(inputJson), JSON.parse(contextJson));
+        const input = JSON.parse(inputJson);
+        const unfinished = ignoreReply && input.part.kind === "unfinished";
+        const result = await handler(input, JSON.parse(contextJson));
+        if (unfinished) return "null";
         return JSON.stringify(result === undefined ? null : result);
     };
     Object.defineProperty(globalThis, "__swagePlugin", {
@@ -845,7 +848,7 @@ fn host_shim(manifest: &PluginManifest) -> String {
             providerRequest(name, input, context) { return run(requests, "provider", name, input, context); },
             providerReply(name, input, context) { return run(replies, "provider", name, input, context); },
             wrapperRequest(name, input, context) { return run(wrapperRequests, "provider wrapper", name, input, context); },
-            wrapperReply(name, input, context) { return run(wrapperReplies, "provider wrapper", name, input, context); },
+            wrapperReply(name, input, context) { return run(wrapperReplies, "provider wrapper", name, input, context, true); },
             provided() {
                 return JSON.stringify({
                     providers: Object.keys(models), provider_wrappers: Object.keys(wrapperRequests),
@@ -1011,7 +1014,53 @@ fn settle_secret_result(
                     ));
                     return;
                 }
-                if mask_json_strings(&mut document, values) {
+                // On a request rewrite, the transport validates these header values
+                // and uses them for the outgoing request. The gateway masks its records
+                // and the header view it passes to any subsequent wrapper.
+                let headers = (kind == InvocationKind::WrapperRequest
+                    && document["action"] == "rewrite")
+                    .then(|| document.as_object_mut()?.remove("headers"))
+                    .flatten();
+                if matches!(
+                    kind,
+                    InvocationKind::WrapperRequest | InvocationKind::WrapperReply
+                ) {
+                    let field = if kind == InvocationKind::WrapperRequest {
+                        "body"
+                    } else {
+                        "bytes"
+                    };
+                    if let Some(encoded) = document[field]["base64"].as_str() {
+                        use base64::Engine as _;
+                        let codec = base64::engine::general_purpose::STANDARD;
+                        if let Ok(bytes) = codec.decode(encoded)
+                            && values.iter().any(|value| {
+                                fn contains(bytes: &[u8], value: &str) -> bool {
+                                    !value.is_empty()
+                                        && bytes
+                                            .windows(value.len())
+                                            .any(|bytes| bytes == value.as_bytes())
+                                }
+                                let encoded =
+                                    serde_json::to_string(value).expect("a string serialises");
+                                contains(&bytes, value)
+                                    || contains(&bytes, &encoded[1..encoded.len() - 1])
+                            })
+                        {
+                            *result = Err(PluginError::Script(
+                                "A wrapper cannot include a secret it read in a body rewrite."
+                                    .into(),
+                            ));
+                            return;
+                        }
+                    }
+                }
+                let masked = mask_json_strings(&mut document, values);
+                let rewrite_headers = headers.is_some();
+                if let Some(headers) = headers {
+                    document["headers"] = headers;
+                }
+                if masked || rewrite_headers {
                     *output = document.to_string();
                 }
             } else {

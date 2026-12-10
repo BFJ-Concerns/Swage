@@ -2343,14 +2343,13 @@ turn rounds, summaries, `swage.complete`, pinned routes, voice, and every
 model listing (`settings/listing_call.rs`, `plugin::provider::discover_models`).
 Codex App Server turns pass none. `provider-calls.toml` in the data root
 (`swage_config::ProviderCallPlacement`: `[[wrappers]]` of `plugin`,
-`wrapper`, `revision`) places them, read once at start, after the store
-has accepted the root (`ProviderCallPlacement::settle`). One rule, kept in
+`wrapper`, `revision`) places them. Startup validates the file before
+opening or migrating the store or creating a managed-secret key. One rule, kept in
 `provider_calls.rs`, says what the file may be: a regular file with no
 other name, opened without following a link or waiting on a pipe
 (`load`, `holdable`); an unreadable file, a wrapper placed twice, or
-anything else at the path stops the start. An absent file is written whole
-as an empty placement (a temporary file beside it, linked into place only
-if the path is still free). A start whose placement differs from the last
+anything else at the path stops the start. Startup publishes an empty
+placement only while the path is still free. A start whose placement differs from the last
 recorded one records a `configuration_change` under
 `provider_call_placement` with the prior and new state
 (`record_placement_read_at_start`).
@@ -2360,7 +2359,9 @@ sets it on every `ProviderConfig` (`with_call_wrapper`) and on
 exists; a call before that is stopped.
 
 A request passes the wrappers in file order and its reply in reverse
-(`WrappedCallState`). Handlers get the `plugin-provider-call` schema's
+(`WrappedCallState`). Placed revisions declaring one
+`provider_wrappers.<name>` location form a variant group at its first
+entry. Handlers get the `plugin-provider-call` schema's
 `ProviderCallRequest` and `ProviderCallReply` (head, body parts, then
 `end`, or `unfinished` for a call that ended any other way, under one
 `call_id`) and answer `continue`, `rewrite` or `veto`; bytes are
@@ -2380,43 +2381,19 @@ dropped caller or a shutdown stops it.
 A reply part runs only in the program that decided the call's request
 (`PluginRuntime::wrapper_request` returns its `ProgramId`, `wrapper_reply`
 takes it); an isolate that has since started afresh answers
-`PluginError::ProgramEnded` and the call is stopped. A wrapper whose script
-registered no `reply` reads no reply (`wrapper_reads_replies`).
+`PluginError::ProgramEnded` and the call stops. The transport owns an
+`AttemptWatch` separately from the optional reply reader, so a request-only wrapper can hold the gateway drain without
+changing how the adapter reads the reply. A live reply handler receives
+`unfinished` when a call ends without its `end`. The isolate discards
+the value that the handler returns to `unfinished`.
 
-Any failure stops the call (`ProviderError::CallStopped`, stream chunk
-`ProviderCallStopped`: not retried, not failed over, not counted by the
-circuit breaker): a placement that cannot be met (`placement_problem`:
-not installed, another revision serving, wrapper not declared, did not
-load; enablement is ignored), a handler that throws or answers no decision
-(script error to the log only), or a `veto`. A turn fails with the reason
-as its failure message; at shutdown the turns are recorded interrupted
-before plugin invocations stop. Each stop records `provider_call_stopped`
-(`stopped_at` `request` or `reply`, `reason`), each request let go
-unchanged `provider_call_admitted`, each request rewrite
-`provider_call_rewritten` (`body` as passed on, `headers` set) and each
-wrapper's reply rewrites one `provider_call_reply_rewritten` (`parts`:
-`part`, `handed`, `passed`); a call that ended with none of these saying
-how — its caller went away, the request could not be sent, the reply
-failed — records `provider_call_abandoned` (`stopped_at`) for each wrapper
-it reached. All are against the plugin, with `call_id`, `wrapper`,
-`revision`, `provider`, `url`, `turn_id` and the session, and a call's
-records are written in order on a task holding the gateway's drain open
-(`CallRecord::spawn_write`). Recorded bytes are masked as one run after
-decoding (`masked_run`), so a secret in base64 or cut across two reply
-parts is masked. A client built under a
-wrapper follows no redirect (`http::under_wrapper`, applied by
-`build_provider_client` and `ListingCall::client`). A failure reply's body
-is read through the wrappers within a two-second deadline
-(`http::failure_text`). An adapter gives a wrapper the same time to finish
-a stream whose failure is already known. A successful wrapped stream waits
-for EOF, including after `[DONE]`, and a stop while draining replaces the
-outcome. `GET /api/plugins` carries `provider_calls` (file path, each
-placed wrapper with `problem`) for Settings → Providers, read-only.
-`require_runtime_read_only` refuses file-tool writes to the file's path
-under any grant, whether or not it exists, and to the same file under
-another name. The sandbox binds it read-only where a write grant reaches
-it, and refuses to start a command so granted while the path holds nothing
-it can bind (`ProviderCallPlacement::holdable`).
+The gateway records proposed decisions as the wrappers answer. The
+transport's `leaving` callback commits validated request rewrites and
+the credential-masked request that the inspector joins by attempt ID.
+Failure to commit stops the call before dispatch. Accepted reply rewrites
+are committed before the changed bytes reach the adapter. The watch
+records transport refusals and abandonment with the stage reached.
+Audit tasks retain the gateway drain ticket across caller cancellation.
 
 ### Plugin conversation position
 

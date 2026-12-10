@@ -238,10 +238,15 @@ impl CompletionAccount {
             StreamChunk::Done { finish_reason } => {
                 self.finish_reason = Some(finish_reason.clone().unwrap_or(FinishReason::Unknown));
             }
+            StreamChunk::ProviderCallStopped { message, sent } => {
+                if !sent {
+                    self.sent_request = None;
+                }
+                self.error = Some(message.clone());
+            }
             StreamChunk::Error { message }
             | StreamChunk::ProviderClientUnavailable { message }
-            | StreamChunk::ProviderRedirected { message }
-            | StreamChunk::ProviderCallStopped { message, .. } => {
+            | StreamChunk::ProviderRedirected { message } => {
                 self.error = Some(message.clone());
             }
             StreamChunk::ProviderAnomaly { message } => {
@@ -561,7 +566,12 @@ impl LlmProvider for RecordingProvider {
                     account.take_response(response);
                     response.model.get_or_insert_with(|| account.model.clone());
                 }
-                Err(error) => account.error = Some(error.to_string()),
+                Err(error) => {
+                    if matches!(error, ProviderError::CallStopped { sent: false, .. }) {
+                        account.sent_request = None;
+                    }
+                    account.error = Some(error.to_string());
+                }
             }
         }
         pending.finish();
@@ -608,7 +618,12 @@ impl LlmProvider for RecordingProvider {
                     account.take_tool_response(response);
                     response.model.get_or_insert_with(|| account.model.clone());
                 }
-                Err(error) => account.error = Some(error.to_string()),
+                Err(error) => {
+                    if matches!(error, ProviderError::CallStopped { sent: false, .. }) {
+                        account.sent_request = None;
+                    }
+                    account.error = Some(error.to_string());
+                }
             }
         }
         pending.finish();

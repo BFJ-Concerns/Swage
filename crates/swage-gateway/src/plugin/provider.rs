@@ -314,6 +314,7 @@ impl ServingAdapter {
             .begin(&self.owner, self.revision, self.session_id)
             .map_err(|error| ProviderError::ProviderAnomaly(error.message))?;
         Ok(Some(Arc::new(SecretOnlyHost {
+            delivered_values: None,
             storage: self.storage.clone(),
             lifetime,
         })))
