@@ -1061,15 +1061,13 @@ pub(super) async fn resolve_agent_admission(
         Ok(Some(key.to_owned()))
     } else if let Some(model) = request.model.as_deref() {
         resolve_call_model(&config, model, request.worker.is_some()).map(Some)
+    } else if !config.models.default.is_empty() && config.models.default_model().is_none() {
+        let model = &config.models.default;
+        let reason = crate::turn::model_unavailable_reason(&config.models, model);
+        Err(GatewayError::ValidationError(format!(
+            "unknown model '{model}': the workflow call's configured model is {reason}. Name an offered model on the call or update the agent's model."
+        )))
     } else {
-        if !config.models.default.is_empty() {
-            crate::turn::ensure_model_offered(
-                &config.models,
-                &config.models.default,
-                "The workflow call's configured model",
-                "Name an offered model on the call or update the agent's model.",
-            )?;
-        }
         Ok(None)
     };
     let (choice, primary_model, refusal) = match primary {
@@ -1088,7 +1086,7 @@ pub(super) async fn resolve_agent_admission(
         }
         Err(error) => {
             let Some(fallback) = declared_fallback_model(request)
-                .filter(|_| pinned_model.is_none())
+                .filter(|_| pinned_model.is_none() && fallback_failure(&error).is_some())
                 .and_then(|model| {
                     resolve_call_model(&config, model, request.worker.is_some()).ok()
                 })

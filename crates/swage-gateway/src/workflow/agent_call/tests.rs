@@ -2953,9 +2953,9 @@ async fn continuation_ignores_declared_fallback_and_keeps_its_creation_model() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_workflow_refuses_a_withdrawn_agent_model_before_creating_a_worker() {
+async fn a_workflow_with_a_withdrawn_agent_model_uses_only_a_declared_fallback() {
     let (state, storage, provider, topic_id) =
-        fallback_test_state(vec![scripted_text_output("unexpected default")]).await;
+        fallback_test_state(vec![scripted_text_output("fallback answer")]).await;
     storage
         .upsert_agent_definition(swage_storage::NewAgentDefinition {
             id: "reviewer".into(),
@@ -3007,6 +3007,26 @@ async fn a_workflow_refuses_a_withdrawn_agent_model_before_creating_a_worker() {
             .is_empty()
     );
     assert!(provider.requests.lock().unwrap().is_empty());
+
+    let Json(started) = start_inline_run(
+        State(state.clone()),
+        Path(topic_id),
+        Json(StartInlineWorkflowRunRequest {
+            source:
+                r#"return await agent("answer", {agent: "reviewer", fallbackModel: "fallback"});"#
+                    .into(),
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .unwrap();
+    wait_for_terminal(&state, started.id).await;
+    let run = storage.get_workflow_run(started.id).await.unwrap().unwrap();
+    assert_eq!(run.state, "completed", "{:?}", run.error_message);
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].model.as_deref(), Some("fallback-wire"));
 }
 
 #[test]
