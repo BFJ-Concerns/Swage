@@ -131,11 +131,13 @@ impl swage_storage::ProviderRoundStore for MockStorage {
             ));
         }
         let mut db = self.db.lock().await;
+        let now = chrono::Utc::now();
         for record in db
             .provider_rounds
             .iter_mut()
             .filter(|record| record.turn_id == turn_id && record.completed_at.is_none())
         {
+            record.completed_at = Some(now);
             record.outcome = outcome.clone();
         }
         Ok(())
@@ -3291,16 +3293,19 @@ impl ToolCallStore for MockStorage {
             ));
         }
         let mut db = self.db.lock().await;
-        if let Some(tc) = db.tool_calls.iter_mut().find(|tc| tc.id == id) {
-            tc.result = Some(result.to_string());
-            tc.model_result = Some(model_result.to_string());
-            tc.status = Some(status.to_string());
-            tc.duration_ms = Some(duration_ms);
-            tc.truncated = truncated;
-            tc.total_bytes = total_bytes;
-            tc.execution = execution;
-            tc.admitted_as = admitted_as;
-        }
+        let tc = db
+            .tool_calls
+            .iter_mut()
+            .find(|tc| tc.id == id)
+            .ok_or_else(|| StorageError::QueryFailed(format!("no tool call with id {id}")))?;
+        tc.result = Some(result.to_string());
+        tc.model_result = Some(model_result.to_string());
+        tc.status = Some(status.to_string());
+        tc.duration_ms = Some(duration_ms);
+        tc.truncated = truncated;
+        tc.total_bytes = total_bytes;
+        tc.execution = execution;
+        tc.admitted_as = admitted_as;
         Ok(())
     }
 

@@ -630,7 +630,7 @@ impl GoogleProvider {
         sends_back: &dyn Fn(&NativeReasoning) -> bool,
     ) -> Vec<GeminiContent> {
         let mut call_names = HashMap::new();
-        messages
+        let contents = messages
             .iter()
             .map(|msg| {
                 let signatures = ThoughtSignatures::from_kept(
@@ -685,25 +685,58 @@ impl GoogleProvider {
                     }
                 }
 
-                // Ensure at least one part — Gemini rejects empty content.
-                if parts.is_empty() {
-                    parts.push(GeminiPart {
-                        text: Some(String::new()),
-                        inline_data: None,
-                        file_data: None,
-                        function_call: None,
-                        function_response: None,
-                        thought_signature: None,
-                        thought: None,
-                    });
-                }
-
                 GeminiContent {
                     role: Some(role.to_string()),
                     parts,
                 }
             })
-            .collect()
+            .collect::<Vec<_>>();
+        Self::one_content_per_turn(contents)
+    }
+
+    /// `contents` as Gemini takes them: no part that carries nothing, and
+    /// no content left with no parts, which it refuses and which a message
+    /// holding only another provider's reasoning leaves once that is taken
+    /// out; and one content for each run of contents of one role, which
+    /// interrupted tool rounds, notices and deliveries put side by side. A
+    /// joined user content opens with its function responses and a joined
+    /// model content with its thoughts.
+    fn one_content_per_turn(contents: Vec<GeminiContent>) -> Vec<GeminiContent> {
+        let carries_something = |part: &GeminiPart| {
+            part.text.as_deref().is_some_and(|text| !text.is_empty())
+                || part.inline_data.is_some()
+                || part.file_data.is_some()
+                || part.function_call.is_some()
+                || part.function_response.is_some()
+                || part.thought_signature.is_some()
+        };
+        let mut joined: Vec<GeminiContent> = Vec::with_capacity(contents.len());
+        for content in contents {
+            let parts: Vec<GeminiPart> = content
+                .parts
+                .into_iter()
+                .filter(carries_something)
+                .collect();
+            if parts.is_empty() {
+                continue;
+            }
+            match joined.last_mut() {
+                Some(previous) if previous.role == content.role => {
+                    previous.parts.extend(parts);
+                    let (leading, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut previous.parts)
+                        .into_iter()
+                        .partition(|part| {
+                            part.function_response.is_some() || part.thought == Some(true)
+                        });
+                    previous.parts = leading.into_iter().chain(rest).collect();
+                }
+                _ => joined.push(GeminiContent {
+                    role: content.role,
+                    parts,
+                }),
+            }
+        }
+        joined
     }
 
     fn convert_tool_replay_parts<'a>(
@@ -1330,6 +1363,31 @@ mod tests {
     use swage_core::{ChatMessage, ReasoningReplay, Role};
 
     // --- System message extraction ---
+
+    /// Another provider's conversation reaches Gemini as it takes one: the
+    /// empty reply left out, each run of one role one content, and the tool
+    /// result as a function response naming its call, not as plain text.
+    #[test]
+    fn another_providers_conversation_is_sent_as_gemini_takes_it() {
+        let provider = GoogleProvider::from_config(crate::test_support::local_provider_config());
+        let body = provider.provider_request_snapshot(
+            &crate::test_support::another_providers_conversation(),
+            false,
+        )["body"]
+            .clone();
+        let contents = body["contents"].as_array().unwrap();
+        let roles: Vec<&str> = contents
+            .iter()
+            .map(|c| c["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["user", "model", "user"], "{body:#}");
+        assert_eq!(contents[0]["parts"].as_array().unwrap().len(), 3);
+        assert_eq!(contents[1]["parts"][0]["functionCall"]["name"], "file_read");
+        let answer = &contents[2]["parts"];
+        assert_eq!(answer[0]["functionResponse"]["name"], "file_read");
+        assert_eq!(answer[0]["functionResponse"]["response"]["result"], "alpha");
+        assert_eq!(answer[1]["text"], "A notice.");
+    }
 
     #[test]
     fn extract_system_separates_system_messages() {

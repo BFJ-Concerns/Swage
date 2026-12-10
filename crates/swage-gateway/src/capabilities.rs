@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use swage_protocol::client::host::WorkflowCapabilitiesResponse;
+
 use crate::state::AppState;
 
 /// The image references an adapter can put on its provider's wire. An
@@ -113,16 +115,6 @@ fn is_inline_image_data_url(url: &str) -> bool {
             (!mime_type.is_empty() && !data.is_empty()).then_some(())
         })
         .is_some()
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct WorkflowCapabilitiesResponse {
-    pub text: bool,
-    pub vision: bool,
-    pub embeddings: bool,
-    pub image_generation: bool,
-    pub tts: bool,
-    pub transcription: bool,
 }
 
 pub async fn workflow_capabilities(state: &AppState) -> WorkflowCapabilitiesResponse {

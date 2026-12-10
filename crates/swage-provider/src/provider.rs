@@ -280,6 +280,10 @@ pub struct ProviderConfig {
     /// Whether requests ask the model for short replies, as the model's
     /// configuration answers it.
     pub(crate) asks_for_short_replies: bool,
+    /// Whether the endpoint switches reasoning on through its own
+    /// `reasoning.enabled` field (OpenRouter), where the model names no
+    /// switch field of its own.
+    pub(crate) switches_reasoning_itself: bool,
 }
 
 impl ProviderConfig {
@@ -298,6 +302,7 @@ impl ProviderConfig {
             accepts_supplied_reasoning: false,
             reads_images: false,
             asks_for_short_replies: false,
+            switches_reasoning_itself: false,
         }
     }
 
@@ -312,6 +317,7 @@ impl ProviderConfig {
             accepts_supplied_reasoning: false,
             reads_images: false,
             asks_for_short_replies: false,
+            switches_reasoning_itself: false,
         }
     }
 
@@ -357,14 +363,30 @@ impl ProviderConfig {
         self
     }
 
-    /// `messages` as a request to this model may carry them: reasoning a
-    /// step supplied stays only where the model accepts supplied reasoning,
-    /// images, attached or carried by tool results, stay only where the
-    /// model reads images, and each adapter sends what stays in its provider's own form.
+    /// Set whether the endpoint switches reasoning on through its own
+    /// `reasoning.enabled` field, as OpenRouter's does.
+    #[must_use]
+    pub fn with_own_reasoning_switch(mut self, switches: bool) -> Self {
+        self.switches_reasoning_itself = switches;
+        self
+    }
+
+    /// `messages` as a request to this model may carry them: every tool
+    /// round in the replay shape, reasoning a step supplied only where the
+    /// model accepts supplied reasoning, images, attached or carried by tool
+    /// results, only where the model reads images, and each adapter sends
+    /// what stays in its provider's own form.
     pub(crate) fn messages_for_model<'m>(
         &self,
         messages: &'m [ChatMessage],
     ) -> Cow<'m, [ChatMessage]> {
+        match crate::transcript::tool_rounds_replayed(messages) {
+            Cow::Borrowed(messages) => self.content_for_model(messages),
+            Cow::Owned(messages) => Cow::Owned(self.content_for_model(&messages).into_owned()),
+        }
+    }
+
+    fn content_for_model<'m>(&self, messages: &'m [ChatMessage]) -> Cow<'m, [ChatMessage]> {
         let drops_reasoning = !self.accepts_supplied_reasoning
             && messages
                 .iter()
@@ -492,6 +514,7 @@ impl
             accepts_supplied_reasoning: model.accepts_supplied_reasoning(&provider.protocol).answer,
             reads_images: model.reads_images(&provider.protocol).answer,
             asks_for_short_replies: model.asks_for_short_replies(provider).answer,
+            switches_reasoning_itself: provider.protocol == swage_config::Protocol::OpenRouter,
         })
     }
 }

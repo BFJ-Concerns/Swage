@@ -784,9 +784,25 @@ impl PluginSlot {
     /// `plugin_hook_skipped` with why it did not; and wherever it is
     /// attached, `plugin_hook_failed` with why when the handler could not be
     /// reached, threw, was terminated or was stopped with its turn, and
-    /// `plugin_hook_answer_unused` when its answer could not be used. Every
-    /// one of these leaves the event as it was.
+    /// `plugin_hook_answer_unused` when its answer could not be used. A hook
+    /// with no location that was stopped before its handler started leaves
+    /// `plugin_hook_failed` saying so. Every one of these but
+    /// `plugin_hook_admitted` leaves the event as it was; an answer given as
+    /// the turn was stopped is not applied. A hook dropped before it came to
+    /// an outcome — its caller gone, as a tool call's dispatch goes at a
+    /// Stop — leaves `plugin_hook_failed` saying so.
     pub async fn hook(&self, point: &str, mode: HookMode, event: Value) -> HookAction {
+        let mut unsettled = UnsettledHook {
+            slot: self,
+            point,
+            settled: false,
+        };
+        let action = self.hook_outcome(point, mode, event).await;
+        unsettled.settled = true;
+        action
+    }
+
+    async fn hook_outcome(&self, point: &str, mode: HookMode, event: Value) -> HookAction {
         let result = match &self.host {
             SlotHostSource::Gateway { state, provider } => {
                 if let Some(hook) = &self.turn_scope {
@@ -813,8 +829,7 @@ impl PluginSlot {
                 // A hook on a turn already stopped is not run, so it is not
                 // admitted either.
                 if stop.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
-                    self.record_admission(state, Err("the turn was stopped"))
-                        .await;
+                    self.record_stopped_before_start(state, point).await;
                     return HookAction::Continue;
                 }
                 let host = match self.gateway_host(state, provider, "hook", self.hook_label(point))
@@ -847,8 +862,7 @@ impl PluginSlot {
                 if !invocation.handler_ran {
                     match &invocation.result {
                         Err(PluginError::CancelledBeforeStart) => {
-                            self.record_admission(state, Err("the turn was stopped"))
-                                .await;
+                            self.record_stopped_before_start(state, point).await;
                         }
                         Err(error) => {
                             let reason = format!("the handler could not start: {error}");
@@ -869,6 +883,18 @@ impl PluginSlot {
                         self.record_hook_failure(
                             point,
                             &format!("the turn was stopped while the handler ran: {error}"),
+                        )
+                        .await;
+                        return HookAction::Continue;
+                    }
+                    // An answer the handler gave as its turn was stopped
+                    // would act on a turn that is no longer going on: a veto
+                    // or rewrite of a queued message would take it from the
+                    // queue a stop leaves standing.
+                    Ok(_) if stopped => {
+                        self.record_hook_failure(
+                            point,
+                            "the turn was stopped as the handler answered, so its answer was not applied",
                         )
                         .await;
                         return HookAction::Continue;
@@ -898,6 +924,23 @@ impl PluginSlot {
                 self.record_unused_answer(point, &problem).await;
                 HookAction::Continue
             }
+        }
+    }
+
+    /// Record that the hook's turn was stopped before its handler started:
+    /// at its variant location where it has one, otherwise as a failed hook,
+    /// so a hook attached directly leaves a record of it too.
+    async fn record_stopped_before_start(&self, state: &AppState, point: &str) {
+        let located = self
+            .turn_scope
+            .as_ref()
+            .is_some_and(|scope| scope.location.is_some());
+        if located {
+            self.record_admission(state, Err("the turn was stopped"))
+                .await;
+        } else {
+            self.record_hook_failure(point, "the turn was stopped before the handler started")
+                .await;
         }
     }
 
@@ -993,6 +1036,45 @@ impl PluginSlot {
         {
             tracing::warn!(plugin = %self.plugin, %error, event_kind, "a hook's outcome could not be recorded");
         }
+    }
+}
+
+/// A hook on its way to an outcome. Dropped before it settles, it records
+/// the hook as failed, so a hook whose caller went has an outcome too.
+struct UnsettledHook<'a> {
+    slot: &'a PluginSlot,
+    point: &'a str,
+    settled: bool,
+}
+
+impl Drop for UnsettledHook<'_> {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!(plugin = %self.slot.plugin, point = self.point, "a dropped hook's outcome could not be recorded outside a runtime");
+            return;
+        };
+        let (slot, point) = (self.slot.clone(), self.point.to_owned());
+        // The gateway's shutdown drains plugin invocations; the record of a
+        // hook dropped as it stops is part of that drain.
+        let ticket = match &slot.host {
+            SlotHostSource::Gateway { state, .. } => {
+                Some(state.plugin_invocations.account_ticket())
+            }
+            #[cfg(test)]
+            SlotHostSource::Test(_) => None,
+        };
+        // Drop is synchronous; the record awaits storage.
+        std::mem::drop(runtime.spawn(async move {
+            let _ticket = ticket;
+            slot.record_hook_failure(
+                &point,
+                "the call it served was stopped before the hook came to an outcome",
+            )
+            .await;
+        }));
     }
 }
 
@@ -1372,58 +1454,63 @@ pub(crate) async fn hooks_for_turn(
     for attachment in graph.graph.hooks_at(point) {
         let location = attachment.variant_location();
         let binding = match location.as_deref() {
-            Some(location) => {
-                state
-                    .plugins
-                    .select_hook(
-                        state.storage.as_ref(),
-                        &config.experimentation,
-                        &attachment,
-                        location,
-                        topic_id,
-                        attribution,
-                    )
-                    .await
-            }
-            None => state
+            Some(location) => state
                 .plugins
-                .resolve_hook(&attachment, topic_id, &attachment.plugin),
-        };
-        if let Some(binding) = binding {
-            let mut slot = isolate_slot(
-                state,
-                &binding.owner,
-                binding.revision,
-                context,
-                binding.runtime,
-            );
-            slot.use_provider(state, provider);
-            slot.turn_scope = Some(Arc::new(TurnScope {
-                location,
-                topic_id,
-                turn_id,
-                graph_revision: graph.revision,
-                config: Arc::clone(&config),
-                stop: stop.cloned(),
-            }));
-            hooks.attached.push((attachment.mode, slot));
-            hooks.serving.push(HookAttachment {
-                plugin: binding.owner,
-                ..attachment
-            });
-        } else {
-            if let Some(location) = location {
-                record_hook_admission(
-                    state,
-                    &location,
-                    session_id,
-                    turn_id,
-                    graph.revision,
-                    Err("no installed package serves it in the topic"),
+                .select_hook(
+                    state.storage.as_ref(),
+                    &config.experimentation,
+                    &attachment,
+                    location,
+                    topic_id,
+                    attribution,
                 )
-                .await;
+                .await
+                .map_err(|error| format!("the session's variant could not be chosen: {error}")),
+            None => Ok(state
+                .plugins
+                .resolve_hook(&attachment, topic_id, &attachment.plugin)),
+        };
+        let binding = binding.and_then(|binding| {
+            binding.ok_or_else(|| "no installed package serves it in the topic".to_owned())
+        });
+        match binding {
+            Ok(binding) => {
+                let mut slot = isolate_slot(
+                    state,
+                    &binding.owner,
+                    binding.revision,
+                    context,
+                    binding.runtime,
+                );
+                slot.use_provider(state, provider);
+                slot.turn_scope = Some(Arc::new(TurnScope {
+                    location,
+                    topic_id,
+                    turn_id,
+                    graph_revision: graph.revision,
+                    config: Arc::clone(&config),
+                    stop: stop.cloned(),
+                }));
+                hooks.attached.push((attachment.mode, slot));
+                hooks.serving.push(HookAttachment {
+                    plugin: binding.owner,
+                    ..attachment
+                });
             }
-            hooks.skipped.push(attachment);
+            Err(reason) => {
+                if let Some(location) = location {
+                    record_hook_admission(
+                        state,
+                        &location,
+                        session_id,
+                        turn_id,
+                        graph.revision,
+                        Err(&reason),
+                    )
+                    .await;
+                }
+                hooks.skipped.push(attachment);
+            }
         }
     }
     hooks

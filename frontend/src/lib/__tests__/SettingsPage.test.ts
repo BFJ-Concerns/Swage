@@ -36,7 +36,7 @@ const protocolDefaults = {
 vi.mock("../api/settings", () => ({
   describeProviderCapabilities: vi.fn(async (request: { protocol: string }) => ({
     sends_earlier_reasoning: request.protocol !== "plugin" && request.protocol !== "codex",
-    effort_levels: {},
+    effort_choices: {},
     accepts_supplied_reasoning: { answer: request.protocol === "openai", grounds: "the protocol's grounds for supplied reasoning" },
     drops_earlier_reasoning: { answer: request.protocol !== "anthropic", grounds: "the protocol's grounds for earlier reasoning" },
     carries_images: request.protocol !== "plugin" && request.protocol !== "codex",
@@ -172,7 +172,7 @@ describe("SettingsPage", () => {
       }])),
       default_provider: payload.default_provider,
       models: payload.models,
-      model_effort_levels: {},
+      model_effort_choices: {},
       default_model: payload.default_model,
       generation_presets: payload.generation_presets,
       tools: { ...emptySettings().tools, ...payload.tools },
@@ -401,7 +401,7 @@ describe("SettingsPage", () => {
   it("offers the model's reported effort levels and saves the selected level", async () => {
     const settings = configuredProvider();
     const model = "proxy:MixedCase-Model";
-    settings.model_effort_levels[model] = ["low", "high", "xhigh"];
+    settings.model_effort_choices[model] = { levels: ["low", "high", "xhigh"] };
     settings.models[model].default_effort = "max";
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
@@ -414,7 +414,35 @@ describe("SettingsPage", () => {
     await waitForSaveCall();
     const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0];
     expect(sent.models[model].default_effort).toBe("xhigh");
-    expect(sent).not.toHaveProperty("model_effort_levels");
+    expect(sent).not.toHaveProperty("model_effort_choices");
+  });
+
+  it("offers a reasoning switch as off and on, and keeps a level saved for on", async () => {
+    const settings = configuredProvider();
+    const model = "proxy:MixedCase-Model";
+    settings.model_effort_choices[model] = { levels: ["off"], switch_on: "medium" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const select = () => document.querySelector<HTMLSelectElement>(`select[aria-label="Default effort for ${model}"]`)!;
+    expect(Array.from(select().options).map(option => option.textContent)).toEqual(["No effort", "Off", "On"]);
+    choose(select(), "medium");
+    await waitForSaveCall();
+    expect(vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0].models[model].default_effort).toBe("medium");
+  });
+
+  it("shows a level saved on a reasoning switch as on, not unavailable", async () => {
+    const settings = configuredProvider();
+    const model = "proxy:MixedCase-Model";
+    settings.model_effort_choices[model] = { levels: ["off"], switch_on: "medium" };
+    settings.models[model].default_effort = "high";
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const select = document.querySelector<HTMLSelectElement>(`select[aria-label="Default effort for ${model}"]`)!;
+    expect(Array.from(select.options).map(option => option.textContent)).toEqual(["No effort", "Off", "On"]);
+    expect(select.value).toBe("high");
+    expect(select.selectedOptions[0].textContent).toBe("On");
   });
 
   it("shows and saves whether a model's earlier reasoning is sent back", async () => {
@@ -649,8 +677,8 @@ describe("SettingsPage", () => {
     vi.mocked(settingsApi.describeProviderCapabilities).mockImplementation(async (request) => ({
       ...protocolDefaults,
       sends_earlier_reasoning: true,
-      effort_levels: Object.fromEntries(Object.entries(request.models)
-        .map(([key, model]) => [key, model.model_id === "added-model" ? ["low", "xhigh"] : []])),
+      effort_choices: Object.fromEntries(Object.entries(request.models)
+        .map(([key, model]) => [key, { levels: model.model_id === "added-model" ? ["low", "xhigh"] : [] }])),
     }));
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
@@ -676,7 +704,7 @@ describe("SettingsPage", () => {
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     expect(document.querySelector('select[aria-label^="Earlier reasoning for"]')).not.toBeNull();
-    vi.mocked(settingsApi.describeProviderCapabilities).mockResolvedValue({ ...protocolDefaults, sends_earlier_reasoning: false, effort_levels: {} });
+    vi.mocked(settingsApi.describeProviderCapabilities).mockResolvedValue({ ...protocolDefaults, sends_earlier_reasoning: false, effort_choices: {} });
     flushSync(() => {
       const input = document.querySelector<HTMLInputElement>('input[placeholder="model-id"]')!;
       input.value = "second-model";

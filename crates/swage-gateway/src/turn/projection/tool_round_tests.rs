@@ -319,16 +319,15 @@ async fn second_tool_round_request_keeps_structured_tool_messages() {
     assert_eq!(requests.len(), 2, "expected two provider requests");
 
     let second = &requests[1];
-    // Orientation, working norms, the clock and the memory index stand
-    // before the user's turn, the tool call, and its result.
-    assert_eq!(second.messages.len(), 7);
+    // Orientation, working norms and the memory index stand before the
+    // user's turn, the tool call, and its result.
+    assert_eq!(second.messages.len(), 6);
     assert_eq!(second.messages[0].role(), Role::System);
     assert_eq!(second.messages[1].role(), Role::System);
     assert_eq!(second.messages[2].role(), Role::System);
-    assert_eq!(second.messages[3].role(), Role::System);
-    assert_eq!(second.messages[4].role(), Role::User);
-    assert_eq!(second.messages[5].role(), Role::Assistant);
-    assert_eq!(second.messages[6].role(), Role::User);
+    assert_eq!(second.messages[3].role(), Role::User);
+    assert_eq!(second.messages[4].role(), Role::Assistant);
+    assert_eq!(second.messages[5].role(), Role::User);
     assert!(
         second.messages.iter().any(|message| {
             message.role() == Role::System

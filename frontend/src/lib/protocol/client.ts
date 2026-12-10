@@ -87,6 +87,7 @@ import type { TurnGraphRevision } from "./TurnGraphRevision";
 import type { TurnListResponse } from "./TurnListResponse";
 import type { UpdateSurfaceAnnotationRequest } from "./UpdateSurfaceAnnotationRequest";
 import type { UpdateTopicRequest } from "./UpdateTopicRequest";
+import type { WorkflowCapabilitiesResponse } from "./WorkflowCapabilitiesResponse";
 import type { WorkflowRun } from "./WorkflowRun";
 import type { WorkflowRunDetailResponse } from "./WorkflowRunDetailResponse";
 import type { WorkflowRunListResponse } from "./WorkflowRunListResponse";
@@ -625,18 +626,23 @@ export async function getDocument(name: string): Promise<DocumentResponse> {
   return request<DocumentResponse>("GET", `/api/docs/${encodeURIComponent(name)}`);
 }
 
+/** Read the capabilities of the gateway's configured defaults. */
+export async function getWorkflowCapabilities(): Promise<WorkflowCapabilitiesResponse> {
+  return request<WorkflowCapabilitiesResponse>("GET", `/api/capabilities`);
+}
+
 /** Discover models for a configured provider. */
-export async function discoverProviderModels(id: string, q?: string): Promise<ModelDiscoveryResponse> {
+export async function discoverProviderModels(id: string, q?: string | null): Promise<ModelDiscoveryResponse> {
   const query = new URLSearchParams();
-  if (q !== undefined) query.set("q", q);
+  if (q != null) query.set("q", q);
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<ModelDiscoveryResponse>("GET", `/api/settings/providers/${encodeURIComponent(id)}/models${suffix}`);
 }
 
 /** Discover models for draft provider settings. */
-export async function discoverDraftProviderModels(id: string, body: SaveProviderSettings, q?: string): Promise<ModelDiscoveryResponse> {
+export async function discoverDraftProviderModels(id: string, body: SaveProviderSettings, q?: string | null): Promise<ModelDiscoveryResponse> {
   const query = new URLSearchParams();
-  if (q !== undefined) query.set("q", q);
+  if (q != null) query.set("q", q);
   const suffix = query.size === 0 ? "" : `?${query}`;
   return request<ModelDiscoveryResponse>("POST", `/api/settings/providers/${encodeURIComponent(id)}/models${suffix}`, body);
 }

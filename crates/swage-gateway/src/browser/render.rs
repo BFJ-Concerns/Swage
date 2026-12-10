@@ -6,6 +6,8 @@ use chromiumoxide::cdp::browser_protocol::accessibility::{
 };
 use chromiumoxide::cdp::browser_protocol::dom::BackendNodeId;
 
+use swage_core::secret_masking::mask_record_text;
+
 use super::mask_browser_text;
 
 pub type RefTable = HashMap<String, RefEntry>;
@@ -263,6 +265,7 @@ impl<'a> Renderer<'a> {
             );
         }
         let line_index = self.lines.len();
+        mask_record_text(&mut line, self.secrets);
         self.lines.push(RenderLine {
             text: line,
             depth,

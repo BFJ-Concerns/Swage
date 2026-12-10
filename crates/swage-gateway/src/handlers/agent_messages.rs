@@ -297,6 +297,11 @@ async fn execute_external_delegate_message(
     // model id on two providers.
     let provider = crate::startup::selected_model_provider(&state, &target_resolved).await;
     let effort = crate::turn::default_delegated_effort(&target_resolved, provider.as_ref());
+    let output_limit = crate::turn::delegated_output_limit(
+        &target_resolved,
+        provider.as_ref(),
+        &mut target_agent_config,
+    );
 
     let executor = DelegationExecutor {
         admission: Some(crate::turn::admit_delegation(state.clone())),
@@ -328,6 +333,7 @@ async fn execute_external_delegate_message(
             composition,
             dispatcher_build.dispatcher.offered(),
             dispatcher_build.delegated_tools,
+            output_limit,
         ),
         snapshot_recorder: Some(crate::turn::delegation_snapshot_recorder_for_state(
             state.clone(),
