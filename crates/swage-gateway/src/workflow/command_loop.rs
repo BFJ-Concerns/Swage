@@ -781,6 +781,8 @@ async fn run_host_commands_inner(
                             );
                             accounting.replayed_working_credit = 0;
                         }
+                        *live_budget.lock().expect("live budget reading") =
+                            accounting.live_reading(&budget);
                         Err("BudgetWindDownError: working token allowance exhausted".into())
                     } else if entry.status == "failed" {
                         Err(entry
@@ -807,6 +809,8 @@ async fn run_host_commands_inner(
                                 accounting.closing_limit =
                                     Some(transition_spent.saturating_add(reserve));
                                 accounting.replayed_working_credit = 0;
+                                *live_budget.lock().expect("live budget reading") =
+                                    accounting.live_reading(&budget);
                                 Err("BudgetWindDownError: working token allowance exhausted".into())
                             }
                             Err(error) => Err(error.to_string()),
@@ -995,6 +999,8 @@ async fn run_host_commands_inner(
                                     accounting.closing_limit =
                                         Some(transition_spent.saturating_add(reserve));
                                     accounting.replayed_working_credit = 0;
+                                    *live_budget.lock().expect("live budget reading") =
+                                        accounting.live_reading(&budget);
                                 }
                                 drop(accounting);
                                 let result = recorded.and(Err(
@@ -2327,6 +2333,8 @@ async fn run_host_commands_inner(
                                         .saturating_add(accounting.replayed_working_credit),
                                 );
                                 accounting.replayed_working_credit = 0;
+                                *live_budget.lock().expect("live budget reading") =
+                                    accounting.live_reading(&budget);
                             }
                         }
                         reading
@@ -2368,29 +2376,15 @@ async fn run_host_commands_inner(
                         let proposed_closing_limit = snapshot_starts_wind_down.then(|| {
                             spent.saturating_add(budget.reserved_closing_tokens.unwrap_or(0))
                         });
-                        let remaining = if !usage_complete {
-                            None
-                        } else if reading_winding_down {
-                            if snapshot_starts_wind_down {
-                                working_remaining
-                            } else {
-                                Some(accounting.closing_limit.unwrap_or(0).saturating_sub(spent))
-                            }
-                        } else {
-                            budget
-                                .max_total_tokens
-                                .map(|limit| limit.saturating_sub(spent))
-                        };
+                        let closing_limit = proposed_closing_limit.or(accounting.closing_limit);
+                        let remaining =
+                            accounting.remaining(budget.max_total_tokens, closing_limit);
                         let closing_remaining = usage_complete
                             .then(|| {
                                 closing_partition_remaining(
                                     budget.max_total_tokens,
                                     budget.reserved_closing_tokens,
-                                    reading_winding_down
-                                        .then(|| {
-                                            proposed_closing_limit.or(accounting.closing_limit)
-                                        })
-                                        .flatten(),
+                                    closing_limit,
                                     spent,
                                 )
                             })
@@ -2439,6 +2433,8 @@ async fn run_host_commands_inner(
                                         winding_down = true;
                                         accounting.closing_limit = proposed_closing_limit;
                                         accounting.replayed_working_credit = 0;
+                                        *live_budget.lock().expect("live budget reading") =
+                                            accounting.live_reading(&budget);
                                     }
                                     Ok(reading)
                                 }

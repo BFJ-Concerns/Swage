@@ -2262,6 +2262,7 @@ async fn attempt_five_snapshot_enters_wind_down_through_the_consumer_expression(
             closing_report: closingReport,
             beyond_closing: beyondClosing,
             snapshot,
+            live_after_closing: budget.remaining(),
             after_closing: await budgetSnapshot(),
         };
     "#;
@@ -2295,10 +2296,14 @@ async fn attempt_five_snapshot_enters_wind_down_through_the_consumer_expression(
     assert_eq!(output["closing_report"], "the real closing report");
     assert_eq!(output["beyond_closing"], "BudgetExceededError");
     assert_eq!(output["snapshot"]["spent"], 12_164);
-    assert_eq!(output["snapshot"]["remaining"], 836);
+    assert_eq!(output["snapshot"]["remaining"], 5_000);
     assert_eq!(output["snapshot"]["working_remaining"], 0);
     assert_eq!(output["snapshot"]["closing_remaining"], 5_000);
     assert_eq!(output["after_closing"]["remaining"], 2_500);
+    assert_eq!(
+        output["live_after_closing"],
+        output["after_closing"]["remaining"]
+    );
     assert_eq!(output["after_closing"]["working_remaining"], 0);
     assert_eq!(output["after_closing"]["closing_remaining"], 2_500);
     assert_eq!(provider.requests.lock().expect("requests").len(), 2);
@@ -2330,11 +2335,16 @@ async fn snapshot_led_closing_calls_remain_bounded_by_the_closing_partition() {
         await agent("work two", {agent: "gateway"});
         await agent("work three", {agent: "gateway"});
         const snapshot = await budgetSnapshot();
+        const liveAtWindDown = budget.remaining();
         const closingReport = await agent("closing lead segment", {agent: "gateway"});
         let beyondClosing = null;
         try { await agent("past closing capacity", {agent: "gateway"}); }
         catch (error) { beyondClosing = error.name; }
-        return {snapshot, closingReport, beyondClosing, finalSnapshot: await budgetSnapshot()};
+        return {
+            snapshot, liveAtWindDown, closingReport, beyondClosing,
+            liveAfterClosing: budget.remaining(),
+            finalSnapshot: await budgetSnapshot()
+        };
     "#;
     let Json(started) = start_inline_run(
         State(state.clone()),
@@ -2364,7 +2374,8 @@ async fn snapshot_led_closing_calls_remain_bounded_by_the_closing_partition() {
     let output = run.final_output.expect("output");
     assert_eq!(output["snapshot"]["winding_down"], true);
     assert_eq!(output["snapshot"]["spent"], 7);
-    assert_eq!(output["snapshot"]["remaining"], 0);
+    assert_eq!(output["snapshot"]["remaining"], 3);
+    assert_eq!(output["liveAtWindDown"], output["snapshot"]["remaining"]);
     assert_eq!(output["snapshot"]["working_remaining"], 0);
     assert_eq!(output["snapshot"]["closing_remaining"], 3);
     assert_eq!(output["closingReport"], "closing report");
@@ -2372,6 +2383,10 @@ async fn snapshot_led_closing_calls_remain_bounded_by_the_closing_partition() {
     assert_eq!(output["finalSnapshot"]["winding_down"], true);
     assert_eq!(output["finalSnapshot"]["spent"], 9);
     assert_eq!(output["finalSnapshot"]["remaining"], 1);
+    assert_eq!(
+        output["liveAfterClosing"],
+        output["finalSnapshot"]["remaining"]
+    );
     assert_eq!(output["finalSnapshot"]["working_remaining"], 0);
     assert_eq!(output["finalSnapshot"]["closing_remaining"], 1);
     assert_eq!(provider.requests.lock().expect("requests").len(), 4);
@@ -4628,7 +4643,10 @@ async fn unavailable_usage_closes_the_token_gate_and_marks_budget_readings_incom
         } catch (error) {
             refusal = String(error);
         }
-        return {first, refusal, snapshot: await budgetSnapshot()};
+        return {
+            first, refusal, liveUnknown: budget.remaining() === undefined,
+            snapshot: await budgetSnapshot()
+        };
     "#;
 
     let Json(started) = start_inline_run(
@@ -4666,6 +4684,7 @@ async fn unavailable_usage_closes_the_token_gate_and_marks_budget_readings_incom
     );
     assert_eq!(output["snapshot"]["spent"], 0);
     assert_eq!(output["snapshot"]["remaining"], Value::Null);
+    assert_eq!(output["liveUnknown"], true);
     assert_eq!(output["snapshot"]["working_remaining"], Value::Null);
     assert_eq!(output["snapshot"]["closing_remaining"], Value::Null);
     assert_eq!(output["snapshot"]["usage_unavailable_calls"], 1);

@@ -41,6 +41,12 @@ pub(super) struct TokenBudgetState {
 }
 
 impl TokenBudgetState {
+    pub(super) fn remaining(&self, limit: Option<u64>, closing_limit: Option<u64>) -> Option<u64> {
+        limit
+            .filter(|_| self.usage_unavailable_calls == 0)
+            .map(|limit| closing_limit.unwrap_or(limit).saturating_sub(self.spent))
+    }
+
     pub(super) fn note_unavailable_usage(&mut self) {
         self.usage_unavailable_calls = self.usage_unavailable_calls.saturating_add(1);
     }
@@ -86,10 +92,9 @@ impl RouteTokenBudgetState {
             .fold(self.default.spent, |spent, ledger| {
                 spent.saturating_add(ledger.spent)
             });
-        let remaining = budget
-            .max_total_tokens
-            .filter(|_| self.default.usage_unavailable_calls == 0)
-            .map(|limit| limit.saturating_sub(self.default.spent));
+        let remaining = self
+            .default
+            .remaining(budget.max_total_tokens, self.default.closing_limit);
         LiveBudgetReading { spent, remaining }
     }
 }
