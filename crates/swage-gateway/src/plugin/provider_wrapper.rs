@@ -462,6 +462,9 @@ impl CallWrapper for InstallCallWrapper {
                     }
                     let set = headers.clone();
                     let replaces_body = body.is_some();
+                    let changes_body = body
+                        .as_ref()
+                        .is_some_and(|body| bytes_of(body) != bytes_of(&request.body));
                     if let Err(what) = rewrite(&mut request, &mut admitted, body, headers) {
                         return Err(wrapped.stop_request(placed, answered(placed, what)).await);
                     }
@@ -471,7 +474,7 @@ impl CallWrapper for InstallCallWrapper {
                         &record.secret_values(),
                     );
                     wrapped.decided.push(event);
-                    if replaces_body {
+                    if changes_body {
                         wrapped.body_rewriter = Some(placed.clone());
                     }
                     program
@@ -761,10 +764,10 @@ struct WrappedCallState {
     /// The wrapper whose value of each request header, by lower-case name,
     /// went on to be sent: the last to set it.
     header_setters: std::collections::BTreeMap<String, PlacedWrapper>,
-    /// The last wrapper to replace the request body.
+    /// The last wrapper to change the request body.
     body_rewriter: Option<PlacedWrapper>,
-    /// The first wrapper to rewrite the reply part being read, nearest the
-    /// endpoint.
+    /// The first wrapper to change the bytes of the reply part being read,
+    /// nearest the endpoint.
     reply_rewriter: Option<PlacedWrapper>,
     /// Whether any of the reply reached the wrappers.
     head_read: bool,
@@ -788,10 +791,15 @@ impl WrappedCallState {
     /// gives no bytes for it.
     async fn read(&mut self, index: usize, part: ReplyPart) -> Result<Bytes, CallStopped> {
         let record = Arc::clone(&self.record);
-        let rewrites = self.readers[index].rewrites.len();
+        let handed = match &part {
+            ReplyPart::Body { bytes } => bytes_of(bytes),
+            _ => None,
+        };
         match self.readers[index].decide(&record, part).await {
             Ok(bytes) => {
-                if self.readers[index].rewrites.len() > rewrites && self.reply_rewriter.is_none() {
+                // A rewrite that passes on the bytes it was handed changes
+                // nothing, and is not what a refusal of the part answers.
+                if handed.is_some_and(|handed| handed != bytes) && self.reply_rewriter.is_none() {
                     self.reply_rewriter = Some(self.readers[index].wrapper.placed.clone());
                 }
                 Ok(bytes)
@@ -950,8 +958,9 @@ impl ReplyReader for WrappedCallState {
 
     /// A rewrite the transport refused stops the call: the stop is recorded
     /// against the wrapper that made the refused change — the last to set
-    /// the refused header, the last to replace the body, the first to
-    /// rewrite the refused reply part — after the rewrites themselves.
+    /// the refused header, the last to change the body, the first to
+    /// change the bytes of the refused reply part — after the rewrites
+    /// themselves.
     async fn refused(&mut self, rewrite: &RefusedRewrite, stopped: &CallStopped) {
         let (at, rewriter) = match rewrite {
             RefusedRewrite::RequestHeader(name) => (

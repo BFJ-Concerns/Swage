@@ -2383,8 +2383,9 @@ the original. A change to a masked body or reply part stops the call. Such a ref
 is told to the call's reader with what was refused
 (`ReplyReader::refused`, `RefusedRewrite`), which records
 `provider_call_stopped` against the wrapper that made the refused change —
-the last to set the refused header, the last to replace the body, or the
-first to rewrite the refused reply part — after the rewrite records. An adapter reports the request it sent
+the last to set the refused header, the last to change the body, or the
+first to change the bytes of the refused reply part (a rewrite that passes
+on what it was handed changes nothing) — after the rewrite records. An adapter reports the request it sent
 (`CallObservation::RequestSent`, and for a stream
 `StreamChunk::ProviderRequestSent` where a wrapper replaced the body) once
 the transport has begun writing it to a connection to its endpoint

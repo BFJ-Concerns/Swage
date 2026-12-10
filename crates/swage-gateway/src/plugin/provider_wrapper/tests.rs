@@ -1135,3 +1135,92 @@ async fn a_refused_header_is_recorded_against_the_wrapper_that_set_it() {
     assert_eq!(stopped.len(), 1, "{stopped:?}");
     assert_eq!(stopped[0].entity_id, "key-setting-calls");
 }
+
+/// Answers each reply part with a rewrite that passes on the bytes it was
+/// handed.
+const PASSING_ON: (&str, &str) = (
+    r#"
+    name = "passing-on-calls"
+    version = "1"
+    description = "Rewrites each reply part as it was."
+    script = "plugin.js"
+    [[provides.provider_wrappers]]
+    name = "passing-on"
+    "#,
+    r#"swage.provide.providerWrapper("passing-on", {
+        request() { return { action: "continue" }; },
+        reply({ part }) {
+            if (part.kind === "body") return { action: "rewrite", bytes: part.bytes };
+            return { action: "continue" };
+        },
+    });"#,
+);
+
+/// Changes each reply part it reads.
+const MARKING: (&str, &str) = (
+    r#"
+    name = "marking-calls"
+    version = "1"
+    description = "Marks each reply part."
+    script = "plugin.js"
+    [[provides.provider_wrappers]]
+    name = "marking"
+    "#,
+    r#"swage.provide.providerWrapper("marking", {
+        request() { return { action: "continue" }; },
+        reply({ part }) {
+            if (part.kind === "body") return { action: "rewrite", bytes: { text: `${part.bytes.text}!` } };
+            return { action: "continue" };
+        },
+    });"#,
+);
+
+/// A refused reply part is laid to the wrapper that changed it, not to one
+/// before it that passed on the bytes it was handed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_reply_part_is_recorded_against_the_wrapper_that_changed_it() {
+    const KEY: &str = "notarealkeyatall";
+    let endpoint = Router::new().route(
+        &format!("/proxy/{KEY}/v1/chat/completions"),
+        post(|| async {
+            json!({
+                "id": "echo-1",
+                "model": "sealed-model",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": format!("no such key {KEY}") },
+                    "finish_reason": "stop"
+                }]
+            })
+            .to_string()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+    let (state, storage) = gateway(
+        &format!("http://{address}/proxy/{KEY}/v1"),
+        &[PASSING_ON, MARKING],
+        // Replies reach the wrappers innermost first: passing-on reads each
+        // part before marking does.
+        vec![
+            placed("marking-calls", "marking", 1),
+            placed("passing-on-calls", "passing-on", 1),
+        ],
+    )
+    .await;
+    let error = state
+        .active_provider()
+        .complete(request("hi"))
+        .await
+        .expect_err("the changed part is refused");
+    assert!(
+        matches!(&error, ProviderError::CallStopped { reason, .. }
+            if reason.contains("masked credentials")),
+        "{error}"
+    );
+    let stopped = events(&storage, STOPPED_EVENT).await;
+    assert_eq!(stopped.len(), 1, "{stopped:?}");
+    assert_eq!(stopped[0].entity_id, "marking-calls");
+    assert_eq!(stopped[0].metadata["stopped_at"], "reply");
+}
