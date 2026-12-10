@@ -244,22 +244,35 @@ mod action_validation_tests {
             missing_scope.contains("missing required field 'scope'"),
             "{missing_scope}"
         );
-        let settings = [
+        let settings: [(&dyn Tool, Value, &[&str]); 3] = [
             (
-                &tool as &dyn Tool,
+                &tool,
                 json!({"action": "save", "scope": "install"}),
+                &["sandbox_enabled", "permission_preset"],
             ),
-            (browser_act.as_ref(), json!({"action": "scroll"})),
+            (
+                browser_act.as_ref(),
+                json!({"action": "scroll"}),
+                &["direction", "ref"],
+            ),
             (
                 &model_provider::ModelProviderTool,
                 json!({"action": "update", "provider": "demo", "model": "demo"}),
+                &["default_effort", "reasoning_replay"],
             ),
         ];
-        for (tool, args) in settings {
+        for (tool, args, alternatives) in settings {
             let error = validate_tool_schema(tool.name(), &tool.parameters(), &args)
                 .expect_err("the branch needs one of several arguments")
                 .to_string();
-            assert!(error.contains("'anyOf'"), "{} {args}: {error}", tool.name());
+            for field in alternatives {
+                assert!(
+                    error.contains(&format!("\"{field}\"")),
+                    "{} {args}: {error}",
+                    tool.name()
+                );
+            }
+            assert!(error.contains(" or "), "{error}");
         }
         validate_tool_schema(
             tool.name(),

@@ -1184,8 +1184,9 @@ pub trait SkillActivationStore: Send + Sync {
 pub trait PluginStore: Send + Sync {
     /// Record an installed revision as the plugin's active one; the plugin's
     /// earlier revisions become inactive in the same write. A revision number
-    /// already recorded for the plugin is refused. Commit any requested
-    /// enablement and both audit records with the revision.
+    /// already recorded for the plugin is refused. Commit the install audit
+    /// event with the revision. If the install chooses an enablement scope,
+    /// commit that decision and its audit event in the same transaction.
     async fn record_plugin_revision(
         &self,
         revision: NewPluginRevision,

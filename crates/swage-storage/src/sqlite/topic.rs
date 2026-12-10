@@ -254,6 +254,9 @@ impl TopicStore for SqliteStorage {
             )?;
             let affected =
                 tx.execute("DELETE FROM topics WHERE id = ?1", params![id.to_string()])?;
+            if affected > 0 {
+                super::plugin::clear_topic_enablement(&tx, id)?;
+            }
             tx.commit()?;
             Ok(affected > 0)
         })
