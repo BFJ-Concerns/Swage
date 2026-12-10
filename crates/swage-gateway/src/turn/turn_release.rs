@@ -151,11 +151,13 @@ async fn release_recorded(
         }
     }
     let permission = owner
-        .release(if recorded == TurnState::Interrupted {
-            recorded
-        } else {
-            handoff
-        })
+        .release(
+            if matches!(recorded, TurnState::Cancelled | TurnState::Interrupted) {
+                recorded
+            } else {
+                handoff
+            },
+        )
         .await;
     if matches!(state.storage.get_session(session_id).await, Ok(None)) {
         state.turn_ownership.forget_stopped(session_id);

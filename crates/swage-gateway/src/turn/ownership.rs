@@ -237,8 +237,9 @@ impl SessionTurns {
     }
 
     /// Choose and retain the terminal state while the turn holds the session.
-    /// An acknowledged Stop wins over the proposed ending. Further Stops
-    /// are refused, and a retry uses the same choice.
+    /// An acknowledged Stop wins over the proposed ending. A cancelled token
+    /// also stops the turn unless shutdown is recording an interruption.
+    /// Further Stops are refused, and a retry uses the same choice.
     pub async fn conclude(&self, turn_id: Uuid, proposed: TurnState) -> TurnState {
         self.choose_ending(turn_id, proposed, None).await
     }
@@ -291,7 +292,8 @@ impl SessionTurns {
                 token,
                 stop_requested,
             } if *running == turn_id => {
-                let state = if *stop_requested {
+                let cancelled = token.is_cancelled() && proposed != TurnState::Interrupted;
+                let state = if *stop_requested || cancelled {
                     TurnState::Cancelled
                 } else {
                     proposed
