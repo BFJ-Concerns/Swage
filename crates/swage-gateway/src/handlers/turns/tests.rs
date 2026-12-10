@@ -7,6 +7,7 @@ use axum::{
 use tower::ServiceExt;
 use uuid::Uuid;
 
+use swage_protocol::client::turn::TurnStateView;
 use swage_provider::LlmProvider;
 use swage_storage::store::{SessionStore, Storage, TopicStore, TurnStore};
 
@@ -139,7 +140,7 @@ async fn async_turn_focus_reaches_compaction_prompt_and_snapshot() {
     loop {
         let turn = client.poll_turn(turn_id).await.expect("poll focused turn");
         if matches!(turn.state.as_str(), "completed" | "failed" | "interrupted") {
-            assert_eq!(turn.state, "completed");
+            assert_eq!(turn.state.as_str(), "completed");
             break;
         }
         assert!(
@@ -312,7 +313,7 @@ async fn queued_api_turn_can_be_polled_before_and_after_a_sibling_finishes() {
 
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
     let body: SubmitTurnResponse = serde_json::from_value(body_json(resp).await).unwrap();
-    assert_eq!(body.status, "queued");
+    assert_eq!(body.status, TurnStateView::Queued);
     let turn_id = body.turn_id;
     assert_ne!(turn_id, first.id);
     let queued = storage
@@ -347,7 +348,7 @@ async fn queued_api_turn_can_be_polled_before_and_after_a_sibling_finishes() {
 
     let waiting = poll(&router, turn_id).await;
     assert_eq!(waiting.turn_id, turn_id);
-    assert_eq!(waiting.state, "queued");
+    assert_eq!(waiting.state, TurnStateView::Queued);
     storage
         .update_turn_state(first.id, TurnState::Completed)
         .await
@@ -362,7 +363,7 @@ async fn queued_api_turn_can_be_polled_before_and_after_a_sibling_finishes() {
 
     let completed = poll(&router, turn_id).await;
     assert_eq!(completed.turn_id, turn_id);
-    assert_eq!(completed.state, "completed");
+    assert_eq!(completed.state, TurnStateView::Completed);
     assert_eq!(
         completed.structured_output,
         Some(serde_json::json!({"answer":"queued"}))

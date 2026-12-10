@@ -13,7 +13,7 @@ CREATE TABLE turn_queue (
     delivery_targets TEXT NOT NULL DEFAULT '[]',
     schedule_run_id TEXT REFERENCES schedule_runs(id) ON DELETE CASCADE,
     attended    INTEGER NOT NULL CHECK (attended IN (0, 1)),
-    unattended_only INTEGER NOT NULL CHECK (unattended_only IN (0, 1) AND NOT (unattended_only AND attended)),
+    own_turn INTEGER NOT NULL CHECK (own_turn IN (0, 1)),
     client_id   TEXT,
     requested_model TEXT,
     turn_options TEXT,
@@ -27,7 +27,7 @@ CREATE TABLE turn_input_accounts (
     seq            INTEGER NOT NULL,
     source         TEXT NOT NULL,
     turn_id        TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
-    outcome        TEXT NOT NULL CHECK (outcome IN ('awaiting', 'admitted', 'refused')),
+    outcome        TEXT NOT NULL CHECK (outcome IN ('awaiting', 'admitted', 'refused', 'requeued')),
     UNIQUE (batch_turn_id, seq)
 );
 

@@ -32,6 +32,7 @@ use uuid::Uuid;
 pub(crate) struct MockStorage {
     pub(crate) db: Mutex<InMemoryDb>,
     remove_completed_turn_on_read: AtomicBool,
+    fail_next_turn_read: AtomicBool,
     fail_turn_state_writes: AtomicBool,
     fail_failure_message_writes: AtomicBool,
     turn_state_write_calls: AtomicUsize,
@@ -954,6 +955,7 @@ impl MockStorage {
         Self {
             db: Mutex::new(InMemoryDb::default()),
             remove_completed_turn_on_read: AtomicBool::new(false),
+            fail_next_turn_read: AtomicBool::new(false),
             fail_turn_state_writes: AtomicBool::new(false),
             fail_failure_message_writes: AtomicBool::new(false),
             turn_state_write_calls: AtomicUsize::new(0),
@@ -992,6 +994,10 @@ impl MockStorage {
         }
     }
 
+    pub(crate) fn fail_next_turn_read(&self) {
+        self.fail_next_turn_read.store(true, Ordering::SeqCst);
+    }
+
     /// Lose a real completed row when its state is reconstructed.
     pub(crate) fn remove_completed_turn_on_read(&self) {
         self.remove_completed_turn_on_read
@@ -1006,8 +1012,11 @@ impl MockStorage {
         self.fail_turn_state_writes.store(true, Ordering::SeqCst);
     }
 
-    /// Refuse every write of a turn's failure message, as a store that
-    /// cannot keep the reason would.
+    pub(crate) fn allow_turn_state_writes(&self) {
+        self.fail_turn_state_writes.store(false, Ordering::SeqCst);
+    }
+
+    /// Refuse writes of a turn’s failure message.
     pub(crate) fn fail_failure_message_writes(&self) {
         self.fail_failure_message_writes
             .store(true, Ordering::SeqCst);
@@ -3064,6 +3073,16 @@ impl TurnStore for MockStorage {
         turn: NewTurn,
         attribution: swage_storage::model::TurnAttribution,
     ) -> Result<Turn, StorageError> {
+        self.create_reserved_turn(Uuid::new_v4(), turn, attribution)
+            .await
+    }
+
+    async fn create_reserved_turn(
+        &self,
+        id: Uuid,
+        turn: NewTurn,
+        attribution: swage_storage::model::TurnAttribution,
+    ) -> Result<Turn, StorageError> {
         // As the store does, a live turn is not registered while messages
         // wait in its session's queue.
         if !turn.state.is_terminal() {
@@ -3082,7 +3101,7 @@ impl TurnStore for MockStorage {
                 ));
             }
         }
-        self.insert_turn(Uuid::new_v4(), turn, attribution).await
+        self.insert_turn(id, turn, attribution).await
     }
 
     async fn update_structured_output(
@@ -3101,6 +3120,11 @@ impl TurnStore for MockStorage {
     }
 
     async fn get_turn(&self, id: Uuid) -> Result<Option<Turn>, StorageError> {
+        if self.fail_next_turn_read.swap(false, Ordering::SeqCst) {
+            return Err(StorageError::QueryFailed(
+                "injected turn read failure".into(),
+            ));
+        }
         let mut db = self.db.lock().await;
         if db
             .turns
@@ -4465,6 +4489,7 @@ impl swage_storage::store::AuditStore for MockStorage {
 fn enqueue_mock_turn_input(
     db: &mut InMemoryDb,
     input: swage_storage::NewQueuedTurnInput,
+    id: Uuid,
 ) -> swage_storage::QueuedTurnInput {
     let seq = db
         .turn_queue
@@ -4480,7 +4505,7 @@ fn enqueue_mock_turn_input(
         attended: input.attended,
         own_turn: input.own_turn,
         client_id: input.client_id,
-        id: Uuid::new_v4(),
+        id,
         session_id: input.session_id,
         thread_id: input.thread_id,
         seq,
@@ -4512,12 +4537,24 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         &self,
         input: swage_storage::NewQueuedTurnInput,
     ) -> Result<swage_storage::QueuedTurnInput, StorageError> {
-        let queued = enqueue_mock_turn_input(&mut *self.db.lock().await, input);
+        let queued = enqueue_mock_turn_input(&mut *self.db.lock().await, input, Uuid::new_v4());
         if self.pause_after_enqueue.swap(false, Ordering::SeqCst) {
             self.enqueue_committed.notify_one();
             self.enqueue_release.notified().await;
         }
         Ok(queued)
+    }
+
+    async fn enqueue_reserved_turn_input(
+        &self,
+        id: Uuid,
+        input: swage_storage::NewQueuedTurnInput,
+    ) -> Result<swage_storage::QueuedTurnInput, StorageError> {
+        Ok(enqueue_mock_turn_input(
+            &mut *self.db.lock().await,
+            input,
+            id,
+        ))
     }
 
     async fn enqueue_delegation_continuation(
@@ -4565,7 +4602,7 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         parent.state = TurnState::Interrupted;
         parent.resume_delegation = false;
         parent.completed_at = Some(chrono::Utc::now());
-        Ok(enqueue_mock_turn_input(&mut db, input))
+        Ok(enqueue_mock_turn_input(&mut db, input, Uuid::new_v4()))
     }
 
     async fn queued_api_request(

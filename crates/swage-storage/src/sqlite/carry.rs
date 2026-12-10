@@ -1030,7 +1030,7 @@ mod tests {
     // A release whose form is this build's but for one table, as a store a
     // schema change would meet, carried through the store's own opening.
     const RELEASE_FORM: &str = concat!(
-        include_str!("release_steps/0.0.2.sql"),
+        include_str!("schema.sql"),
         "CREATE TABLE retired_notes (id TEXT NOT NULL PRIMARY KEY, topic_id TEXT REFERENCES topics(id));"
     );
     const RELEASE_ROWS: &str = "

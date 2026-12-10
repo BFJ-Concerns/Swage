@@ -202,12 +202,21 @@ fn session_is_taken(session: &str) -> String {
 impl TurnStore for SqliteStorage {
     async fn create_attributed_turn(
         &self,
+        turn: NewTurn,
+        attribution: TurnAttribution,
+    ) -> Result<Turn, StorageError> {
+        self.create_reserved_turn(Uuid::new_v4(), turn, attribution)
+            .await
+    }
+
+    async fn create_reserved_turn(
+        &self,
+        id: Uuid,
         mut turn: NewTurn,
         attribution: TurnAttribution,
     ) -> Result<Turn, StorageError> {
         self.mask_option(&mut turn.user_input);
-        self.with_conn(|conn| {
-            let id = Uuid::new_v4();
+        self.with_conn(move |conn| {
             let now = Utc::now();
             let now_str = now.to_rfc3339();
             let state_str = turn.state.to_string();

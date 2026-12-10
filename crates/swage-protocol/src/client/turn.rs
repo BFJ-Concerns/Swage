@@ -48,7 +48,7 @@ pub struct SubmitTurnResponse {
     pub turn_id: Uuid,
     /// `pending` for a turn that opened; `queued` for a message held for the
     /// next turn.
-    pub status: String,
+    pub status: TurnStateView,
     /// The held message, present only when `status` is `queued`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
@@ -58,13 +58,16 @@ pub struct SubmitTurnResponse {
 /// What has become of a submitted request, as the gateway's record holds it:
 /// where it waits, how its turn is running, or how it ended. The wire names
 /// are the values `TurnPollResponse.state` carries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnStateView {
     /// Held behind a running turn or earlier messages; no turn has opened
     /// for it yet.
     Queued,
     /// Its turn has opened and the model has not been called.
+    #[default]
     Pending,
     /// The model call is in progress.
     Processing,
@@ -146,7 +149,7 @@ pub struct TurnPollResponse {
     /// The turn's recorded state; `queued` while the request awaits its
     /// start; `discarded` when it was removed before it ran, with
     /// `failure_message` saying why. The values are [`TurnStateView`]'s.
-    pub state: String,
+    pub state: TurnStateView,
     pub assistant_response: Option<String>,
     #[ts(optional, type = "unknown")]
     pub structured_output: Option<serde_json::Value>,

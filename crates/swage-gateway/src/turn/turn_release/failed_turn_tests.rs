@@ -421,10 +421,10 @@ async fn blocked_inbound_hook_marks_turn_failed_and_clears_active_turn() {
 }
 
 #[tokio::test]
-async fn terminal_state_write_failure_still_clears_active_turn() {
+async fn terminal_write_failure_retains_ownership_until_settlement() {
     let storage = Arc::new(MockStorage::new());
     storage.fail_turn_state_writes();
-    let (mut state, session_id) = make_state_with_storage(vec![], storage).await;
+    let (mut state, session_id) = make_state_with_storage(vec![], storage.clone()).await;
     let mut hook_registry = HookRegistry::new();
     hook_registry.register(HookRegistration::new(Arc::new(BlockInboundHook)));
     state.hook_registry = Some(Arc::new(hook_registry));
@@ -447,9 +447,32 @@ async fn terminal_state_write_failure_still_clears_active_turn() {
             .to_string()
             .contains("injected turn state write failure")
     );
+    assert!(state.session_is_occupied(session_id).await);
+    storage.allow_turn_state_writes();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while state.session_is_occupied(session_id).await {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("settlement should release the restored store's turn");
+    let thread = state
+        .storage
+        .list_by_session(session_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let turn = state
+        .storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(turn.state, TurnState::Failed);
     assert!(
-        !state.session_is_occupied(session_id).await,
-        "terminal-state persistence failure must release the turn guard"
+        turn.failure_message
+            .unwrap()
+            .contains("BeforeInbound hook blocked")
     );
 }
 

@@ -85,23 +85,36 @@ pub async fn shutdown_active_turns(state: &AppState) {
     state.turn_shutdown_started.store(true, Ordering::Release);
     let turns = state.turn_ownership.held().await;
     let count = turns.len();
-    for session_id in turns.iter().map(|held| &held.session_id) {
-        // Shutdown owns interruption; a person's Stop owns cancellation.
-        // Record that distinction before waking the execution token, so a
-        // cooperative cancellation cannot win the terminal-state write.
-        let interrupted: Result<(), StorageError> = async {
-            for thread in state.storage.list_by_session(*session_id).await? {
-                for turn in state.storage.list_turns_by_thread(thread.id).await? {
-                    if !turn.state.is_terminal() {
-                        state.storage.interrupt_turn_for_shutdown(turn.id).await?;
-                    }
-                }
+    for held in &turns {
+        let session_id = held.session_id;
+        let turn_id = held.turn_id;
+        // Seal this turn's ending before writing it. A Stop already
+        // acknowledged keeps its cancellation and cannot resume delegation.
+        let ending = state
+            .turn_ownership
+            .session(session_id)
+            .conclude(turn_id, swage_storage::TurnState::Interrupted)
+            .await;
+        let result = match ending {
+            swage_storage::TurnState::Interrupted => state
+                .storage
+                .interrupt_turn_for_shutdown(turn_id)
+                .await
+                .map_err(swage_core::GatewayError::from),
+            swage_storage::TurnState::Cancelled => {
+                crate::turn::turn_release::record_terminal_state(
+                    state,
+                    session_id,
+                    turn_id,
+                    swage_storage::TurnState::Cancelled,
+                )
+                .await
+                .map(|_| ())
             }
-            Ok(())
-        }
-        .await;
-        if let Err(error) = interrupted {
-            warn!(%session_id, %error, "failed to record shutdown interruption");
+            _ => Ok(()),
+        };
+        if let Err(error) = result {
+            warn!(%session_id, %turn_id, %error, "failed to record shutdown ending");
         }
     }
     // Parent cancellation also wakes children, so record their interruptions

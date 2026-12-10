@@ -69,60 +69,58 @@ fn skill_root_for_session(_session_id: Uuid) -> Option<std::path::PathBuf> {
 /// Run a person's message as a turn on its own task. A message that finds a
 /// turn already running is not an error to the person: it is queued for the
 /// next turn and announced as queued.
-fn spawn_person_turn(
+async fn submit_person_turn(
     state: &AppState,
     session_id: Uuid,
     thread_id: Option<Uuid>,
     input: turn::TurnInput,
     tx: mpsc::UnboundedSender<ServerEvent>,
 ) {
-    let state = state.clone();
-    tokio::spawn(async move {
-        // A send that fails before it has a turn is that send's failure: it
-        // goes to the client that sent it, and any running turn carries on.
-        let send_failed = |error: GatewayError| {
-            let _ = tx.send(ServerEvent::Error {
-                code: error_codes::REQUEST_FAILED.to_string(),
-                message: error.to_string(),
+    // A send that fails before it has a turn is that send's failure: it
+    // goes to the client that sent it, and any running turn carries on.
+    let send_failed = |error: GatewayError| {
+        let _ = tx.send(ServerEvent::Error {
+            code: error_codes::REQUEST_FAILED.to_string(),
+            message: error.to_string(),
+        });
+    };
+    let found_holding = match turn::claim_person_turn(state, session_id, thread_id, &input).await {
+        Ok((turn, owner)) => {
+            // How the turn ends reaches the views open on the session
+            // as the turn hands the session on.
+            let state = state.clone();
+            tokio::spawn(async move {
+                let _ = turn::run_person_turn(
+                    &state,
+                    session_id,
+                    turn,
+                    owner,
+                    input,
+                    Arc::new(Mutex::new(SubscriptionState::for_session_relay())),
+                )
+                .await;
             });
-        };
-        let found_holding =
-            match turn::claim_person_turn(&state, session_id, thread_id, &input).await {
-                Ok((turn, owner)) => {
-                    // How the turn ends reaches the views open on the session
-                    // as the turn hands the session on.
-                    let _ = turn::run_person_turn(
-                        &state,
-                        session_id,
-                        turn,
-                        owner,
-                        input,
-                        Arc::new(Mutex::new(SubscriptionState::for_session_relay())),
-                    )
-                    .await;
-                    return;
-                }
-                Err(turn::PersonTurnRefusal::Held { turn_id }) => Some(turn_id),
-                Err(turn::PersonTurnRefusal::Queued) => None,
-                Err(turn::PersonTurnRefusal::Failed(error)) => return send_failed(error),
-            };
-        let thread = match crate::thread_selection::resolve_thread_for_session(
-            state.storage.as_ref(),
-            session_id,
-            thread_id,
-        )
-        .await
-        {
-            Ok(thread) => thread,
-            Err(error) => return send_failed(error),
-        };
-        if let Err(error) =
-            crate::turn_queue::queue_input(&state, session_id, thread.id, input, found_holding)
-                .await
-        {
-            send_failed(error);
+            return;
         }
-    });
+        Err(turn::PersonTurnRefusal::Held { turn_id }) => Some(turn_id),
+        Err(turn::PersonTurnRefusal::Queued) => None,
+        Err(turn::PersonTurnRefusal::Failed(error)) => return send_failed(error),
+    };
+    let thread = match crate::thread_selection::resolve_thread_for_session(
+        state.storage.as_ref(),
+        session_id,
+        thread_id,
+    )
+    .await
+    {
+        Ok(thread) => thread,
+        Err(error) => return send_failed(error),
+    };
+    if let Err(error) =
+        crate::turn_queue::queue_input(state, session_id, thread.id, input, found_holding).await
+    {
+        send_failed(error);
+    }
 }
 
 pub(crate) async fn dispatch_client_message(
@@ -248,36 +246,39 @@ pub(crate) async fn dispatch_client_message(
                         // a bare command is itself the message so it is persisted and settles
                         // through the same terminal event path as every other submission.
                         let turn_content = remaining_text.unwrap_or(content);
-                        spawn_person_turn(
+                        submit_person_turn(
                             state,
                             session_id,
                             thread_id,
                             turn::TurnInput::with_attachments(turn_content, attachments)
                                 .with_client_id(client_id),
                             tx.clone(),
-                        );
+                        )
+                        .await;
                     } else {
                         // Unknown skill — pass the original message through unchanged.
-                        spawn_person_turn(
+                        submit_person_turn(
                             state,
                             session_id,
                             thread_id,
                             turn::TurnInput::with_attachments(content, attachments)
                                 .with_client_id(client_id),
                             tx.clone(),
-                        );
+                        )
+                        .await;
                     }
                 }
                 SlashCommandResult::NotACommand => {
                     // Regular message — spawn the turn as normal.
-                    spawn_person_turn(
+                    submit_person_turn(
                         state,
                         session_id,
                         thread_id,
                         turn::TurnInput::with_attachments(content, attachments)
                             .with_client_id(client_id),
                         tx.clone(),
-                    );
+                    )
+                    .await;
                 }
             }
         }

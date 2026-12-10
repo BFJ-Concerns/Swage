@@ -17,7 +17,7 @@ use crate::sqlite::message::encode_attachments;
 use crate::store::TurnQueueStore;
 use swage_core::Role;
 
-const COLUMNS: &str = "id, session_id, thread_id, seq, origin, content, attachments, created_at, schedule_run_id, attended, client_id, delivery_targets, requested_model, unattended_only, turn_options";
+const COLUMNS: &str = "id, session_id, thread_id, seq, origin, content, attachments, created_at, schedule_run_id, attended, client_id, delivery_targets, requested_model, own_turn, turn_options";
 
 /// The audit event recording an API request removed from its queue before
 /// it ran. It belongs to no conversation, so it outlives the one deleted.
@@ -64,8 +64,17 @@ pub(super) fn record_discarded_api_requests(
 ) -> rusqlite::Result<()> {
     let discarded = {
         let mut stmt = tx.prepare(&format!(
-            "SELECT id FROM turn_queue WHERE unattended_only = 1 AND {}",
-            removal.rows()
+            "WITH claiming AS (
+                 SELECT a.batch_turn_id AS id, t.thread_id, h.session_id
+                 FROM turn_input_accounts a JOIN turns t ON t.id = a.batch_turn_id
+                 JOIN threads h ON h.id = t.thread_id
+                 WHERE t.state = 'pending' AND a.outcome = 'awaiting'
+                   AND json_extract(a.source, '$.queued_id') = a.batch_turn_id
+             )
+             SELECT id FROM turn_queue WHERE own_turn = 1 AND {condition}
+             UNION
+             SELECT id FROM claiming WHERE {condition}",
+            condition = removal.rows(),
         ))?;
         let rows = stmt.query_map(params![id.to_string()], |row| row.get::<_, String>(0))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -85,6 +94,10 @@ pub(super) fn record_discarded_api_requests(
         )?;
     }
     Ok(())
+}
+
+fn json_write_error(error: serde_json::Error) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(Box::new(error))
 }
 
 fn parse_uuid(value: &str) -> rusqlite::Result<Uuid> {
@@ -180,10 +193,11 @@ fn channel_message_ids(
 fn enqueue_inputs(
     tx: &rusqlite::Transaction<'_>,
     inputs: Vec<NewQueuedTurnInput>,
+    mut reserved_id: Option<Uuid>,
 ) -> rusqlite::Result<Vec<QueuedTurnInput>> {
     let mut queued = Vec::with_capacity(inputs.len());
     for input in inputs {
-        let id = Uuid::new_v4();
+        let id = reserved_id.take().unwrap_or_else(Uuid::new_v4);
         let created_at = Utc::now();
         let attachments = serde_json::to_string(&input.attachments)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
@@ -194,7 +208,14 @@ fn enqueue_inputs(
             .transpose()
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         let seq: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(seq) + 1, 0) FROM turn_queue WHERE session_id = ?1",
+            "SELECT COALESCE(MAX(seq) + 1, 0) FROM (
+                SELECT seq FROM turn_queue WHERE session_id = ?1
+                UNION ALL
+                SELECT a.seq FROM turn_input_accounts a
+                JOIN turns t ON t.id = a.batch_turn_id
+                JOIN threads th ON th.id = t.thread_id
+                WHERE th.session_id = ?1 AND a.outcome = 'awaiting'
+            )",
             params![input.session_id.to_string()],
             |row| row.get(0),
         )?;
@@ -273,7 +294,24 @@ impl TurnQueueStore for SqliteStorage {
         }
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
-            let queued = enqueue_inputs(&tx, inputs)?;
+            let queued = enqueue_inputs(&tx, inputs, None)?;
+            tx.commit()?;
+            Ok(queued)
+        })
+        .await
+    }
+
+    async fn enqueue_reserved_turn_input(
+        &self,
+        id: Uuid,
+        mut input: NewQueuedTurnInput,
+    ) -> Result<QueuedTurnInput, StorageError> {
+        self.mask(&mut input.content);
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let queued = enqueue_inputs(&tx, vec![input], Some(id))?
+                .pop()
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             tx.commit()?;
             Ok(queued)
         })
@@ -313,7 +351,7 @@ impl TurnQueueStore for SqliteStorage {
                     return Err(rusqlite::Error::QueryReturnedNoRows);
                 }
             }
-            let queued = enqueue_inputs(&tx, vec![input])?
+            let queued = enqueue_inputs(&tx, vec![input], None)?
                 .pop().ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             tx.commit()?;
             Ok(queued)
@@ -327,7 +365,7 @@ impl TurnQueueStore for SqliteStorage {
         self.with_conn(move |conn| {
             let id = turn_id.to_string();
             let waiting: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM turn_queue WHERE id = ?1 AND unattended_only = 1)",
+                "SELECT EXISTS(SELECT 1 FROM turn_queue WHERE id = ?1 AND own_turn = 1)",
                 params![id],
                 |row| row.get(0),
             )?;
@@ -370,8 +408,21 @@ impl TurnQueueStore for SqliteStorage {
         session_id: Uuid,
         agent_id: &str,
     ) -> Result<Option<DrainedTurnQueue>, StorageError> {
+        self.drain_queued_turn_inputs_before_shutdown(session_id, agent_id, None)
+            .await
+    }
+
+    async fn drain_queued_turn_inputs_before_shutdown(
+        &self,
+        session_id: Uuid,
+        agent_id: &str,
+        shutdown: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Option<DrainedTurnQueue>, StorageError> {
         let agent_id = agent_id.to_owned();
         self.with_conn(move |conn| {
+            if shutdown.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                return Ok(None);
+            }
             let tx = conn.unchecked_transaction()?;
             let mut queued = {
                 let mut stmt = tx.prepare(&format!(
@@ -521,6 +572,9 @@ impl TurnQueueStore for SqliteStorage {
             for item in &queued {
                 tx.execute("DELETE FROM turn_queue WHERE id = ?1", params![item.id.to_string()])?;
             }
+            if shutdown.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                return Ok(None);
+            }
             tx.commit()?;
             Ok(Some(DrainedTurnQueue {
                 delivery_targets: attribution.delivery_targets.clone(),
@@ -558,6 +612,101 @@ impl TurnQueueStore for SqliteStorage {
         .await
     }
 
+    async fn restore_unadmitted_queue(
+        &self,
+        turn_id: Uuid,
+    ) -> Result<Option<crate::model::RestoredTurnQueue>, StorageError> {
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let id = turn_id.to_string();
+            let Some(session_id) = tx.query_row(
+                "SELECT h.session_id FROM threads h JOIN turns t ON t.thread_id = h.id
+                 WHERE t.id = ?1 AND t.state = 'pending'",
+                params![id], |row| parse_uuid(&row.get::<_, String>(0)?),
+            ).optional()? else { return Ok(None) };
+            let inputs = {
+                let mut stmt = tx.prepare(
+                    "SELECT a.seq, a.source, m.id, m.thread_id, m.content, m.attachments
+                     FROM turn_input_accounts a JOIN messages m ON m.id = a.message_id
+                     WHERE a.batch_turn_id = ?1 AND a.outcome = 'awaiting'
+                     ORDER BY a.seq",
+                )?;
+                stmt.query_map(params![id], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?))
+                })?.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let mut restored = Vec::new();
+            let mut removed_messages = Vec::new();
+            for (seq, source, message_id, thread, content, attachments) in inputs {
+                let source: crate::turn_input_account::QueuedInputSource = serde_json::from_str(&source)
+                    .map_err(|error| rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(error)))?;
+                let Some(queue) = source.queue else { continue };
+                let queued_id = source.queued_id.to_string();
+                tx.execute(
+                    &format!("INSERT INTO turn_queue ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"),
+                    params![
+                        queued_id, session_id.to_string(), thread, seq, source.origin.as_str(), content,
+                        attachments, queue.created_at.to_rfc3339(), source.schedule_run_id.map(|id| id.to_string()),
+                        source.attended, source.client_id.map(|id| id.to_string()),
+                        serde_json::to_string(&source.delivery_targets).map_err(json_write_error)?,
+                        queue.requested_model, queue.own_turn,
+                        queue.turn_options.as_ref().map(serde_json::to_string).transpose().map_err(json_write_error)?,
+                    ],
+                )?;
+                if let Some(run_id) = source.schedule_run_id {
+                    tx.execute(
+                        "UPDATE schedule_runs SET state = 'pending', turn_id = NULL, started_at = NULL
+                         WHERE id = ?1 AND turn_id = ?2 AND state = 'running'",
+                        params![run_id.to_string(), id],
+                    )?;
+                }
+                for channel in &source.channel_message_ids {
+                    tx.execute(
+                        "UPDATE channel_inbound_messages SET state = 'pending', turn_id = NULL, presented_at = NULL
+                         WHERE id = ?1 AND turn_id = ?2 AND state = 'presented'",
+                        params![channel.to_string(), id],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO turn_queue_channel_messages (queued_id, message_id) VALUES (?1, ?2)",
+                        params![queued_id, channel.to_string()],
+                    )?;
+                }
+                tx.execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
+                tx.execute("UPDATE turn_input_accounts SET outcome = 'requeued' WHERE message_id = ?1", params![message_id])?;
+                let mut input = tx.query_row(&format!("SELECT {COLUMNS} FROM turn_queue WHERE id = ?1"),
+                    params![queued_id], row_to_queued)?;
+                input.channel_message_ids = source.channel_message_ids;
+                restored.push(input);
+                removed_messages.push(parse_uuid(&message_id)?);
+            }
+            if restored.is_empty() {
+                // A direct request has no queue row. Its initial turn field
+                // is provisional until a message passes admission.
+                tx.execute(
+                    "UPDATE turns SET user_input = NULL, inbound_audit = NULL WHERE id = ?1
+                     AND NOT EXISTS (SELECT 1 FROM messages WHERE turn_id = ?1 AND role = 'user' AND transcript_only = 0)",
+                    params![id],
+                )?;
+                tx.commit()?;
+                return Ok(None);
+            }
+            if restored.iter().any(|input| input.reserved_turn_id() == Some(turn_id)) {
+                tx.execute("DELETE FROM turns WHERE id = ?1", params![id])?;
+            } else {
+                tx.execute(
+                    "UPDATE turns SET state = 'cancelled', completed_at = ?2,
+                     inbound_audit = NULL, user_input = (SELECT GROUP_CONCAT(content, char(10) || char(10)) FROM
+                        (SELECT content FROM messages WHERE turn_id = ?1 AND role = 'user' ORDER BY position))
+                     WHERE id = ?1",
+                    params![id, Utc::now().to_rfc3339()],
+                )?;
+            }
+            tx.commit()?;
+            Ok(Some(crate::model::RestoredTurnQueue { session_id, inputs: restored, removed_messages }))
+        }).await
+    }
+
     async fn turn_input_accounts(
         &self,
         batch_turn_id: Uuid,
@@ -582,6 +731,7 @@ impl TurnQueueStore for SqliteStorage {
                         "awaiting" => InputOutcome::AwaitingAdmission,
                         "admitted" => InputOutcome::Admitted,
                         "refused" => InputOutcome::Refused,
+                        "requeued" => InputOutcome::Requeued,
                         other => {
                             return Err(rusqlite::Error::FromSqlConversionFailure(
                                 3,

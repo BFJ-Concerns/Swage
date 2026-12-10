@@ -91,6 +91,9 @@ pub struct AppState {
     /// Resolved configuration (server, provider, workspace, etc.).
     pub config: ResolvedConfig,
     /// Drained-turn relays keyed by turn, settled before releasing their session.
+    /// Orders queue writes and their announcements against the durable take.
+    pub(crate) queue_arrivals: Arc<AsyncMutex<()>>,
+    pub(crate) turn_followers: Arc<crate::websocket::turn_follow::TurnFollowers>,
     pub(crate) turn_event_deliveries: Arc<AsyncMutex<crate::turn_queue::TurnEventDeliveries>>,
     /// The session claim held from the pending turn's creation through terminal delivery.
     pub(crate) turn_ownership: Arc<crate::turn::ownership::TurnOwnership>,
@@ -377,6 +380,8 @@ impl AppState {
                 "voice is unavailable for the configured runtime",
             )))),
             config: config.clone(),
+            queue_arrivals: Arc::default(),
+            turn_followers: Arc::default(),
             turn_event_deliveries: Arc::new(AsyncMutex::new(HashMap::new())),
             turn_ownership: Arc::default(),
             child_turn_ends: Arc::default(),

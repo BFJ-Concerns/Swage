@@ -522,6 +522,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         // Programmatic interface — async turn submission and polling.
         .route("/api/turns", post(handlers::turns::submit_turn))
+        .route(
+            swage_protocol::client::turn_follow::TURN_FOLLOW_PATH,
+            get(websocket::turn_follow::follow_turn),
+        )
         .route("/api/turns/{id}", get(handlers::turns::get_turn))
         // Turn listing per conversation.
         .route(

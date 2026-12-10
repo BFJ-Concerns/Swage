@@ -359,6 +359,16 @@ pub trait TurnQueueStore: Send + Sync {
         &self,
         input: NewQueuedTurnInput,
     ) -> Result<QueuedTurnInput, StorageError>;
+    /// Queue an input under the ID reserved for its submission.
+    async fn enqueue_reserved_turn_input(
+        &self,
+        _id: Uuid,
+        _input: NewQueuedTurnInput,
+    ) -> Result<QueuedTurnInput, StorageError> {
+        Err(StorageError::QueryFailed(
+            "reserved queue IDs are unsupported".into(),
+        ))
+    }
     /// Atomically interrupt a delegating parent and enqueue its continuation,
     /// transferring only its named presented inbox rows back to pending and
     /// claiming them for the queued input. A failed claim changes nothing.
@@ -391,6 +401,28 @@ pub trait TurnQueueStore: Send + Sync {
         session_id: Uuid,
         agent_id: &str,
     ) -> Result<Option<DrainedTurnQueue>, StorageError>;
+    /// Take a batch only while the gateway can still start work.
+    async fn drain_queued_turn_inputs_before_shutdown(
+        &self,
+        session_id: Uuid,
+        agent_id: &str,
+        shutdown: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Option<DrainedTurnQueue>, StorageError> {
+        if shutdown.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+            return Ok(None);
+        }
+        self.drain_queued_turn_inputs(session_id, agent_id).await
+    }
+    /// Cancel a turn before admission and restore the inputs it took.
+    ///
+    /// A separately submitted request keeps its reserved ID in the queue.
+    /// Its provisional turn is removed so the next drain can use that ID.
+    async fn restore_unadmitted_queue(
+        &self,
+        _turn_id: Uuid,
+    ) -> Result<Option<crate::model::RestoredTurnQueue>, StorageError> {
+        Ok(None)
+    }
     /// Sources and admission decisions in queue order, including vetoed rows.
     async fn turn_input_accounts(
         &self,
@@ -685,6 +717,18 @@ pub trait TurnStore: Send + Sync {
         turn: NewTurn,
         attribution: TurnAttribution,
     ) -> Result<Turn, StorageError>;
+
+    /// Open a turn under the ID reserved for its submission.
+    async fn create_reserved_turn(
+        &self,
+        _id: Uuid,
+        _turn: NewTurn,
+        _attribution: TurnAttribution,
+    ) -> Result<Turn, StorageError> {
+        Err(StorageError::QueryFailed(
+            "reserved turn IDs are unsupported".into(),
+        ))
+    }
 
     async fn get_turn(&self, id: Uuid) -> Result<Option<Turn>, StorageError>;
     /// Interrupt a live turn while retaining any delegation it was waiting on.

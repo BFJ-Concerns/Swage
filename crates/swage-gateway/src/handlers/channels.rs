@@ -27,7 +27,11 @@ pub async fn channel_dev_dm_inbound(
     Json(req): Json<DevDmInboundRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let response: ChannelInboundResponse =
-        crate::channel_gateway::handle_dev_dm_inbound(&state, req).await?;
+        tokio::spawn(
+            async move { crate::channel_gateway::handle_dev_dm_inbound(&state, req).await },
+        )
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))??;
     Ok((StatusCode::ACCEPTED, Json(response)))
 }
 
@@ -36,8 +40,11 @@ pub async fn channel_dev_thread_inbound(
     State(state): State<AppState>,
     Json(req): Json<DevThreadInboundRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let response: ChannelInboundResponse =
-        crate::channel_gateway::handle_dev_thread_inbound(&state, req).await?;
+    let response: ChannelInboundResponse = tokio::spawn(async move {
+        crate::channel_gateway::handle_dev_thread_inbound(&state, req).await
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))??;
     Ok((StatusCode::ACCEPTED, Json(response)))
 }
 

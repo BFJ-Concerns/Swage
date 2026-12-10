@@ -8974,6 +8974,31 @@
           "type": "object"
         },
         {
+          "description": "A Stop put inputs back at the front of their conversation's queue\nbefore they passed admission.",
+          "properties": {
+            "inputs": {
+              "items": {
+                "$ref": "#/$defs/QueuedMessageView"
+              },
+              "type": "array"
+            },
+            "session_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "const": "queue_restored",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "session_id",
+            "inputs"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Context assembly completed for a turn.\n\nContains the full assembly report for diagnostics and token budget\ninspection. Only delivered to connections subscribed to the `\"context\"`\nchannel unless the report contains errors, in which case it is always\nsent so the client can surface assembly failures to the user.",
           "properties": {
             "report": {
@@ -10489,8 +10514,8 @@
           "description": "The held message, present only when `status` is `queued`."
         },
         "status": {
-          "description": "`pending` for a turn that opened; `queued` for a message held for the\nnext turn.",
-          "type": "string"
+          "$ref": "#/$defs/TurnStateView",
+          "description": "`pending` for a turn that opened; `queued` for a message held for the\nnext turn."
         },
         "turn_id": {
           "description": "The turn for this submission. Poll this ID even while the request\nis queued: it answers with what became of the request.",
@@ -12049,8 +12074,8 @@
           ]
         },
         "state": {
-          "description": "The turn's recorded state; `queued` while the request awaits its\nstart; `discarded` when it was removed before it ran, with\n`failure_message` saying why. The values are [`TurnStateView`]'s.",
-          "type": "string"
+          "$ref": "#/$defs/TurnStateView",
+          "description": "The turn's recorded state; `queued` while the request awaits its\nstart; `discarded` when it was removed before it ran, with\n`failure_message` saying why. The values are [`TurnStateView`]'s."
         },
         "structured_output": true,
         "turn_id": {

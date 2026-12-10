@@ -4,6 +4,11 @@ All notable changes to Swage are documented in this file.
 
 ## Unreleased
 
+- `swage run` follows its submission without holding the conversation's
+  browser view. An approval link opens the conversation while the turn waits.
+- Stopping a turn during inbound admission returns the untouched inputs to
+  the front of the queue. The open conversation shows them waiting again.
+
 ### Added
 
 - A model takes its capabilities from what its provider's model listing

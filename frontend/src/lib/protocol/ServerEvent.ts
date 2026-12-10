@@ -49,7 +49,7 @@ module_id?: string | null, } | { "type": "library_updated", entry_id: string, } 
 /**
  * Correlates a WebSocket submission with its local request.
  */
-client_id?: string | null, } | { "type": "queue_drained", session_id: string, turn_id: string, thread_id: string, queued_ids: Array<string>, } | { "type": "context_assembled", turn_id: string, report: AssemblyReport, } | { "type": "turn_complete", turn_id: string,
+client_id?: string | null, } | { "type": "queue_drained", session_id: string, turn_id: string, thread_id: string, queued_ids: Array<string>, } | { "type": "queue_restored", session_id: string, inputs: Array<QueuedMessageView>, } | { "type": "context_assembled", turn_id: string, report: AssemblyReport, } | { "type": "turn_complete", turn_id: string,
 /**
  * Output-limit cause when the reply is incomplete.
  */
