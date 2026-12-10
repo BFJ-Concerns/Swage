@@ -2936,6 +2936,9 @@ impl Agent {
             .as_ref()
             .filter(|steps| steps.serves_after());
         let mut held = steps_after.map(|_| String::new());
+        // The reply text the stream says it is holding back, which a Stop
+        // keeps as the end of the partial reply.
+        let mut held_by_stream = swage_core::ReportedHeldText::default();
         let mut finish_reason = swage_core::FinishReason::Unknown;
         let mut tool_calls = Vec::new();
         let mut native_reasoning = Vec::new();
@@ -2968,10 +2971,13 @@ impl Agent {
                         record.outcome = swage_core::ProviderAttemptOutcome::Interrupted;
                         let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record });
                     }
+                    // Where steps after the model call hold the round's
+                    // text, none of it is kept, held text included.
+                    let held_text = if held.is_none() { held_by_stream.text() } else { "" };
                     let stopped = self.settle_stopped_turn(
                         execution.thread_id,
                         execution.turn_id,
-                        &format!("{accumulated_prefix}{text}"),
+                        &format!("{accumulated_prefix}{text}{held_text}"),
                         reply_events,
                     ).await;
                     let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
@@ -2982,6 +2988,9 @@ impl Agent {
                     return Err(stopped);
                 }
                 chunk = stream.next() => {
+                    if let Some(chunk) = &chunk {
+                        held_by_stream.follow(chunk);
+                    }
                     match chunk {
                         Some(StreamChunk::Done { finish_reason: Some(swage_core::FinishReason::Refusal) }) => {
                             record_witness(&mut latest_witness);
@@ -3016,7 +3025,8 @@ impl Agent {
                             }
                         },
                         // Held text is never shown: it may yet turn out
-                        // not to be the reply's.
+                        // not to be the reply's. `held_by_stream` keeps it
+                        // for a Stop.
                         Some(StreamChunk::HeldReplyText { .. }) => {}
                         Some(StreamChunk::Reasoning { content, details }) => {
                             let _ = event_tx.send(AgentEvent::ProviderReasoningCaptured {

@@ -435,7 +435,9 @@ All notable changes to Swage are documented in this file.
   the block had gone out as reasoning. Where a turn sends its model's
   reasoning back on every request, the block goes back at the head of its
   reply, as the server sent it, to the same model on the same provider, and
-  to no other; a reply's first line keeps its indent.
+  to no other; a reply's first line keeps its indent. A reply stopped
+  while the opening of its text was still being read keeps that text,
+  where it was left out.
 - A summary of earlier tool rounds is written by a model that has read the
   person's request those rounds answer. The summariser is told which of the
   messages it reads stays after the summary, and is no longer told that a
