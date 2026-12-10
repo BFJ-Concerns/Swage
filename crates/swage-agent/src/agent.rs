@@ -3015,6 +3015,9 @@ impl Agent {
                                 reply_events.push(&content);
                             }
                         },
+                        // Held text is never shown: it may yet turn out
+                        // not to be the reply's.
+                        Some(StreamChunk::HeldReplyText { .. }) => {}
                         Some(StreamChunk::Reasoning { content, details }) => {
                             let _ = event_tx.send(AgentEvent::ProviderReasoningCaptured {
                                 turn_id: execution.turn_id,
