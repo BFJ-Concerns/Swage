@@ -2929,6 +2929,10 @@ impl Agent {
             tokio::select! {
                 biased;
                 _ = cancel_token.cancelled() => {
+                    // A stopped turn sends nothing more: dropping the
+                    // stream ends its attempt and any retry it would start,
+                    // before the stop's settlement is written.
+                    drop(stream);
                     record_witness(&mut latest_witness);
                     if let Some(mut record) = active_attempt.take() {
                         record.ended_at_ms = Some(chrono::Utc::now().timestamp_millis().try_into().unwrap_or_default());
