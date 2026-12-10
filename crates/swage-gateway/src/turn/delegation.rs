@@ -210,6 +210,9 @@ struct GatewayDelegatedContextAssembler {
     /// text follows them.
     offered_tools: swage_tool::registry::OfferedTools,
     delegated_tools: Option<super::dispatcher::DelegatedTools>,
+    /// The output limit the child's requests carry, recorded in its turn's
+    /// snapshot as an ordinary turn's is.
+    output_limit: Option<swage_core::ResolvedOutputLimit>,
 }
 
 pub(crate) fn delegated_context_assembler(
@@ -223,6 +226,7 @@ pub(crate) fn delegated_context_assembler(
     composition: DispatchContextComposition,
     offered_tools: swage_tool::registry::OfferedTools,
     delegated_tools: Option<super::dispatcher::DelegatedTools>,
+    output_limit: Option<swage_core::ResolvedOutputLimit>,
 ) -> Arc<dyn DelegationContextAssembler> {
     let swage_root = resolve_swage_root(&state).to_path_buf();
     Arc::new(GatewayDelegatedContextAssembler {
@@ -237,6 +241,7 @@ pub(crate) fn delegated_context_assembler(
         composition,
         offered_tools,
         delegated_tools,
+        output_limit,
     })
 }
 
@@ -638,6 +643,9 @@ impl GatewayDelegatedContextAssembler {
         });
         if let Some(supports_tools) = &tools_withheld {
             super::record_tools_withheld_snapshot(&mut report, supports_tools);
+        }
+        if let Some(limit) = self.output_limit {
+            super::record_output_limit_snapshot(&mut report, limit);
         }
         if let Some(selection) = &session.delegated_selection {
             report["selection"] = serde_json::to_value(selection)
@@ -1155,6 +1163,25 @@ pub(crate) fn default_delegated_effort(
     ))
 }
 
+/// The output limit a delegated child's requests carry, resolved as an
+/// ordinary turn's is: its generation preset's `max_tokens`, else its
+/// model's own limit, else its listing's, else the adapter's account of the
+/// model. Set on `agent_config`, which the child's requests are built from.
+pub(crate) fn delegated_output_limit(
+    resolved: &swage_config::ResolvedConfig,
+    provider: &dyn swage_provider::LlmProvider,
+    agent_config: &mut swage_agent::AgentConfig,
+) -> Option<swage_core::ResolvedOutputLimit> {
+    let limit = super::runtime_launch::output_limit_for_model(
+        agent_config.max_tokens,
+        resolved,
+        &resolved.models.default,
+        provider,
+    )?;
+    agent_config.max_tokens = Some(limit.tokens);
+    Some(limit)
+}
+
 pub(crate) fn admit_delegation(state: AppState) -> swage_agent::delegation::AdmitDelegation {
     Arc::new(move |session_id, preset, stop| {
         let state = state.clone();
@@ -1471,6 +1498,8 @@ impl DelegationHandler for GatewayDelegationHandler {
         )
         .await;
         target_agent_config.model_id = Some(selection.model_id.clone());
+        let output_limit =
+            delegated_output_limit(&target_resolved, child_provider.as_ref(), &mut target_agent_config);
         // The child's tool output is saved where its configuration puts it,
         // made before the child's session exists; recorded with the session,
         // a later turn in the child's conversation reads the images its tools
@@ -1681,6 +1710,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                 composition.clone(),
                 target_dispatcher.offered(),
                 target_dispatcher_build.delegated_tools,
+                output_limit,
             ),
             snapshot_recorder: Some(delegation_snapshot_recorder_for_state(self.state.clone())),
         };

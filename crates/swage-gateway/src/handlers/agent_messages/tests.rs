@@ -949,6 +949,24 @@ async fn external_delegate_served_by(
     }
     config.providers.default = "first".into();
     config.models.default = "first-entry".into();
+    // The second provider's listing declares the shared model's output.
+    let mut listings = swage_config::ModelListings::default();
+    listings.providers.insert(
+        "second".into(),
+        swage_config::model_listing::ProviderListing {
+            endpoint: swage_config::ListingEndpoint::of(&config.providers.entries["second"]),
+            models: std::collections::BTreeMap::from([(
+                "shared-model".into(),
+                swage_config::model_listing::ListedModel {
+                    listed: swage_config::ListedCapabilities {
+                        output_limit: Some(4_096),
+                        ..Default::default()
+                    },
+                    missing: false,
+                },
+            )]),
+        },
+    );
 
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
     let topic = storage.general_scope().await.expect("get default topic");
@@ -981,6 +999,13 @@ async fn external_delegate_served_by(
                 .expect("store the agent's definition");
         }
     }
+    std::fs::write(
+        swage_config::ModelListings::path(swage_home.path()),
+        listings.to_json(),
+    )
+    .expect("write the providers' listings");
+    config.models.listings = listings;
+    config.models.serve(&config.providers.clone());
     let secret_manager =
         crate::secret::SecretManager::new(Arc::clone(&storage) as Arc<dyn Storage>);
     let runtime_provider = crate::startup::create_provider(
@@ -1065,6 +1090,19 @@ async fn external_delegate_asks_for_its_selected_models_default_effort() {
             "the delegated turn asks for the effort its selected entry defaults to"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_delegate_sends_its_selected_models_listed_output_limit() {
+    let (_, second) = external_delegate_served_by(SecondEntrySelection::AgentConfigFile).await;
+    assert_eq!(
+        second
+            .iter()
+            .map(|request| request["max_tokens"].clone())
+            .collect::<Vec<_>>(),
+        vec![serde_json::json!(4_096)],
+        "a delegated turn whose model sets no limit in a preset sends its listed limit"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
