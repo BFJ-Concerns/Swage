@@ -1882,9 +1882,11 @@ Settings discovery and a plugin adapter's `models()` both return.
   listing key, marked `missing_from_listing`, where its key splits into a
   configured provider and a model id. `merge::resolve` then keeps an
   owner's `default` and clears `listings.settled_default`, or with none
-  calls `ModelCatalogConfig::settle_automatic_default` (Swage's earlier
-  choice while offered, else the same upstream model, else the first key)
-  and records it there; `default_is_automatic()` reads which.
+  takes `settled_default` while it is offered; a full load
+  (`resolve_layers` with no running base) with still no default calls
+  `ModelCatalogConfig::settle_automatic_default` (Swage's earlier choice
+  while offered, else the same upstream model, else the first key), which
+  records it there. `default_is_automatic()` reads which.
   `PartialConfig::from(ResolvedConfig)` writes an automatic default as
   empty so overlays settle it again. `every_row()` is
   `entries` then `withheld`. Everything that chooses or resolves a model

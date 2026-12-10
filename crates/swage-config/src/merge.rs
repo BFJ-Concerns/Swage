@@ -497,11 +497,21 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
         model.from_listing = false;
     }
     model_catalog.serve(&provider_catalog);
-    // The owner's default is the one in force; with none, Swage's, settled
-    // from what is offered as a save settles it. The listings then name a
-    // settled default exactly while Swage's is the one in force.
+    // The owner's default is the one in force; with none, the one Swage
+    // chose from the listings serves while they still offer it. The
+    // listings then name a settled default exactly while Swage's is the
+    // one in force. A full load settles one afresh where none is saved
+    // (`resolve::resolve_layers`).
     if model_catalog.default.is_empty() {
-        model_catalog.settle_automatic_default(None);
+        if let Some(settled) = model_catalog
+            .listings
+            .settled_default
+            .take()
+            .filter(|settled| model_catalog.entries.contains_key(settled))
+        {
+            model_catalog.default.clone_from(&settled);
+            model_catalog.listings.settled_default = Some(settled);
+        }
     } else {
         model_catalog.listings.settled_default = None;
     }

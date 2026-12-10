@@ -209,6 +209,13 @@ fn resolve_layers(
     }
 
     let mut resolved = merge::resolve(merge::merge_chain(config_chain));
+    // A full load starts with a default whatever the files hold: with none
+    // the owner chose and no choice of Swage's still offered, Swage settles
+    // one from what is offered, as a save does. An overlay keeps the
+    // running configuration's.
+    if !has_base && resolved.models.default.is_empty() {
+        resolved.models.settle_automatic_default(None);
+    }
     // A running base is already resolved, and can also be supplied directly
     // by an in-process caller. Only a configuration file can change its
     // catalogue: instruction-only overlays must take that base as given.
