@@ -1056,6 +1056,7 @@ async fn forward_responses_stream(
                 )
                 .await;
             }
+            Ok(event) if event.data == crate::http::END_OF_EVENTS => break,
             Ok(mut event) => {
                 if event
                     .event_type

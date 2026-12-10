@@ -599,7 +599,7 @@ impl AnthropicStreamWitness {
         (self.witness, empty)
     }
 
-    fn terminal_chunks(self) -> impl IntoIterator<Item = StreamChunk> {
+    fn terminal_chunks(self) -> [StreamChunk; 2] {
         let (witness, empty) = self.finish();
         let finish_reason = map_stop_reason(witness.stop_reason.as_deref());
         let terminal = if empty
@@ -694,6 +694,9 @@ async fn forward_anthropic_stream(
             stopped = true;
             break;
         }
+        if event.data == crate::http::END_OF_EVENTS {
+            break;
+        }
 
         if let Some(chunk) = AnthropicProvider::parse_sse_event(&event) {
             if matches!(chunk, StreamChunk::Error { .. }) {
@@ -709,15 +712,8 @@ async fn forward_anthropic_stream(
         }
     }
 
-    if stopped
-        && metadata.wrapped
-        && let Err(error) = crate::http::read_to_end(sse_stream.as_mut()).await
-    {
-        let _ = tx.send(witness.witness_chunk());
-        let _ = tx.send(crate::http::failure_chunk(error));
-        return;
-    }
-
+    // What the reply comes to is known here; a wrapped reply's rest is read
+    // in settling it, within the bound for what it came to.
     // A tool call the output limit cut off ends with its block left open, or
     // closed on arguments that do not parse; the reply reads as cut short,
     // not as a broken stream.
@@ -727,26 +723,27 @@ async fn forward_anthropic_stream(
             .is_some()
             .then(|| "Anthropic stream ended before its tool call finished".to_owned())
     });
-    if let Some(message) = unfinished
+    let terminal = if let Some(message) = unfinished
         && witness.witness.stop_reason.as_deref() != Some("max_tokens")
     {
-        let _ = tx.send(witness.witness_chunk());
-        let _ = tx.send(StreamChunk::Error { message });
-        return;
-    }
-
-    if !stopped {
-        let saw_output = witness.visible_text_bytes > 0 || witness.tool_outputs > 0;
-        let _ = tx.send(witness.witness_chunk());
-        let _ = tx.send(stream_ended_early("Anthropic", saw_output));
-        return;
-    }
-
-    for chunk in witness.terminal_chunks() {
-        if tx.send(chunk).is_err() {
+        if tx.send(witness.witness_chunk()).is_err() {
             return;
         }
-    }
+        StreamChunk::Error { message }
+    } else if !stopped {
+        let saw_output = witness.visible_text_bytes > 0 || witness.tool_outputs > 0;
+        if tx.send(witness.witness_chunk()).is_err() {
+            return;
+        }
+        stream_ended_early("Anthropic", saw_output)
+    } else {
+        let [witness, terminal] = witness.terminal_chunks();
+        if tx.send(witness).is_err() {
+            return;
+        }
+        terminal
+    };
+    crate::http::end_reply(&tx, sse_stream.as_mut(), terminal, metadata.wrapped).await;
 }
 
 // ---------------------------------------------------------------------------

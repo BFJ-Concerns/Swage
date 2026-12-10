@@ -2294,10 +2294,14 @@ bear on it.
 Whatever goes wrong stops the call; nothing is ever sent round a placed
 wrapper. A wrapped request follows no redirect: a redirect comes back as
 a reply for the wrappers to read and ends the call without replaying it.
-A successful reply counts as finished only after the body reaches its end
-and the wrapper lets it pass. A stop there fails the call even after the
-provider's final event. For a known failure, the gateway gives the wrapper
-up to two seconds to finish reading the reply. A handler that throws, is stopped at a limit or answers something
+Once the provider has given its last word — its final event, or a
+failure the gateway already knows — the gateway reads on to the body's end
+so that each wrapper reads the whole reply: up to ten seconds after a
+finished reply, and up to two seconds after a failed one or a failure
+reply's body. A wrapper's stop in that time fails the call even after the
+provider's final event. Nothing else read there changes the outcome: a
+body that breaks off or stays open after the final event leaves the reply
+as the provider gave it, and it is not sent again. A handler that throws, is stopped at a limit or answers something
 that is not a decision stops the call with a reason that names the wrapper
 and keeps the script's own error for the gateway's log. A stopped call is
 not retried and no other provider is tried in its place. A turn it stops

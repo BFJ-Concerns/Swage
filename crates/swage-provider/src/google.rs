@@ -1329,6 +1329,9 @@ impl LlmProvider for GoogleProvider {
             let mut saw_output = false;
 
             while let Some(event) = events.next().await {
+                if matches!(&event, Ok(event) if event.data == crate::http::END_OF_EVENTS) {
+                    break;
+                }
                 let chunks = match event.and_then(|event| stream.parse_event(&event.data)) {
                     Ok(chunks) => chunks,
                     Err(error @ ProviderError::CallStopped { .. }) => {
@@ -1358,6 +1361,11 @@ impl LlmProvider for GoogleProvider {
                     && tx.send(StreamChunk::Usage(growth)).is_err()
                 {
                     return;
+                }
+                // A finish reason is the provider's last word: the reply is
+                // settled on it, not on the body's end.
+                if stream.finish_reason.is_some() {
+                    break;
                 }
             }
 
@@ -1393,9 +1401,15 @@ impl LlmProvider for GoogleProvider {
                     },
                 ));
             }
-            let _ = tx.send(StreamChunk::Done {
-                finish_reason: Some(finish_reason),
-            });
+            crate::http::end_reply(
+                &tx,
+                events.as_mut(),
+                StreamChunk::Done {
+                    finish_reason: Some(finish_reason),
+                },
+                wrapped,
+            )
+            .await;
         })
     }
 }

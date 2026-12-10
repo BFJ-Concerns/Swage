@@ -309,9 +309,15 @@ impl HttpClient {
 // SSE stream adapter
 // ---------------------------------------------------------------------------
 
+/// The data of the event that ends an LLM event stream.
+pub(crate) const END_OF_EVENTS: &str = "[DONE]";
+
 /// Convert a raw byte stream into a stream of parsed SSE events.
 ///
 /// Frame events before decoding UTF-8, since network chunks can end anywhere.
+/// The [`END_OF_EVENTS`] event is passed on as the last event; after it, an
+/// unwrapped stream ends and a wrapped one goes on only to carry an error
+/// that keeps the body from its end, a wrapper's stop among them.
 pub(crate) fn sse_stream_from_bytes(
     byte_stream: impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
     wrapped: bool,
@@ -358,9 +364,13 @@ pub(crate) fn sse_stream_from_bytes(
                 line_start = 0;
                 if let Some(event) = event {
                     // [DONE] is the standard LLM stream termination sentinel.
-                    // What follows it is read but not passed on, so that
-                    // what stands around the call reads the reply to its end.
-                    if event.data == "[DONE]" {
+                    // Nothing after it is passed on. A wrapped reply's bytes
+                    // are still read to their end, so that what stands
+                    // around the call reads the whole reply.
+                    if event.data == END_OF_EVENTS {
+                        if tx.send(Ok(event)).is_err() {
+                            break 'outer;
+                        }
                         if wrapped {
                             read_bytes_to_end(&mut byte_stream, &tx).await;
                         }
@@ -397,38 +407,53 @@ pub fn reply_is_wrapped(response: &reqwest::Response) -> bool {
     response.extensions().get::<WrappedReply>().is_some()
 }
 
-/// Settle a successful wrapped reply at EOF. Give a wrapped failure a bounded
-/// drain so a reader can reach its end or stop the call.
+/// Settle a reply whose provider has given its last word as `terminal`.
+///
+/// An unwrapped reply settles at once. A wrapped one is read on so that its
+/// wrappers read the rest and may stop the call at the body's end: up to
+/// [`WRAPPED_END_LIMIT`] after a completed reply and [`FAILURE_DRAIN_LIMIT`]
+/// after a known failure. Only a wrapper's stop takes the place of
+/// `terminal`, wherever in the rest it comes; a read that fails or runs out
+/// of time leaves the provider's word as it was, so a reply the endpoint
+/// finished is never sent again for what followed it.
 pub(crate) async fn end_reply(
     tx: &tokio::sync::mpsc::UnboundedSender<StreamChunk>,
     events: impl Stream<Item = Result<SseEvent, ProviderError>> + Unpin,
     terminal: StreamChunk,
     wrapped: bool,
 ) {
-    let terminal = match &terminal {
-        StreamChunk::Done { .. } if wrapped => match read_to_end(events).await {
-            Err(error) => failure_chunk(error),
-            Ok(()) => terminal,
-        },
+    let limit = match &terminal {
+        StreamChunk::Done { .. } if wrapped => Some(WRAPPED_END_LIMIT),
         StreamChunk::Error { .. } | StreamChunk::ProviderAnomaly { .. } if wrapped => {
-            match tokio::time::timeout(FAILURE_DRAIN_LIMIT, read_to_end(events)).await {
-                Ok(Err(error @ ProviderError::CallStopped { .. })) => failure_chunk(error),
-                _ => terminal,
-            }
+            Some(FAILURE_DRAIN_LIMIT)
         }
-        _ => terminal,
+        _ => None,
+    };
+    let terminal = match limit {
+        Some(limit) => match tokio::time::timeout(limit, stop_before_end(events)).await {
+            Ok(Some(stopped)) => failure_chunk(stopped),
+            _ => terminal,
+        },
+        None => terminal,
     };
     let _ = tx.send(terminal);
 }
 
-/// Read a reply until EOF or until an error prevents completion.
-pub(crate) async fn read_to_end(
+/// How long a wrapped reply is read on after the provider's final event,
+/// for its wrappers to reach the body's end.
+pub(crate) const WRAPPED_END_LIMIT: Duration = Duration::from_secs(10);
+
+/// The wrapper's stop in what is left of a reply, read to its end past any
+/// other error.
+async fn stop_before_end(
     mut events: impl Stream<Item = Result<SseEvent, ProviderError>> + Unpin,
-) -> Result<(), ProviderError> {
+) -> Option<ProviderError> {
     while let Some(event) = events.next().await {
-        event?;
+        if let Err(stopped @ ProviderError::CallStopped { .. }) = event {
+            return Some(stopped);
+        }
     }
-    Ok(())
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -686,6 +711,7 @@ mod tests {
             let stream = sse_stream_from_bytes(body, wrapped);
             tokio::pin!(stream);
             assert_eq!(stream.next().await.unwrap().unwrap().data, "reply");
+            assert_eq!(stream.next().await.unwrap().unwrap().data, END_OF_EVENTS);
             let next = tokio::time::timeout(Duration::from_secs(1), stream.next()).await;
             if wrapped {
                 assert!(next.is_err());
@@ -784,6 +810,77 @@ mod tests {
             matches!(result, Ok(Some(Err(ProviderError::StreamError(_))))),
             "{result:?}"
         );
+    }
+
+    fn done() -> StreamChunk {
+        StreamChunk::Done {
+            finish_reason: None,
+        }
+    }
+
+    fn stop() -> ProviderError {
+        ProviderError::CallStopped {
+            provider: "hosted".into(),
+            reason: "The reply was not sealed.".into(),
+            sent: true,
+        }
+    }
+
+    async fn settled(
+        events: Vec<Result<SseEvent, ProviderError>>,
+        terminal: StreamChunk,
+    ) -> StreamChunk {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        end_reply(&tx, futures::stream::iter(events), terminal, true).await;
+        rx.try_recv().expect("settled")
+    }
+
+    /// A reply the endpoint finished is not undone by a failure to read
+    /// what followed its last event, so nothing sends it again.
+    #[tokio::test]
+    async fn a_finished_reply_stays_finished_through_a_later_read_failure() {
+        let terminal = settled(
+            vec![Err(ProviderError::StreamError("connection reset".into()))],
+            done(),
+        )
+        .await;
+        assert!(matches!(terminal, StreamChunk::Done { .. }), "{terminal:?}");
+    }
+
+    /// A wrapper's stop at the reply's end is seen past an error read
+    /// before it, after a finished reply and after a known failure alike.
+    #[tokio::test]
+    async fn a_stop_at_the_end_is_seen_through_an_earlier_read_error() {
+        for terminal in [
+            done(),
+            StreamChunk::Error {
+                message: "response.failed".into(),
+            },
+        ] {
+            let settled = settled(
+                vec![
+                    Err(ProviderError::StreamError("invalid UTF-8 in stream".into())),
+                    Err(stop()),
+                ],
+                terminal,
+            )
+            .await;
+            assert!(
+                matches!(settled, StreamChunk::ProviderCallStopped { sent: true, .. }),
+                "{settled:?}"
+            );
+        }
+    }
+
+    /// The rest of a finished wrapped reply is read within a bound: a body
+    /// left open settles the reply as finished when the bound runs out.
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_wrapped_reply_is_read_on_within_a_bound() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let started = tokio::time::Instant::now();
+        end_reply(&tx, futures::stream::pending(), done(), true).await;
+        assert_eq!(started.elapsed(), WRAPPED_END_LIMIT);
+        assert!(matches!(rx.try_recv(), Ok(StreamChunk::Done { .. })));
     }
 
     #[tokio::test(start_paused = true)]

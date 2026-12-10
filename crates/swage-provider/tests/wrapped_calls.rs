@@ -445,7 +445,7 @@ async fn a_stop_at_a_finished_replys_end_fails_the_reply() {
             .await;
         assert!(ends_on_stop(&chunks, END_STOP), "{name}: {chunks:?}");
 
-        let (base_url, _) = endpoint(move |path| {
+        let base_url = endpoint(move |path| {
             let complete = answer(path);
             let (_, body) = complete.split_once("\r\n\r\n").unwrap();
             format!(
@@ -453,21 +453,54 @@ async fn a_stop_at_a_finished_replys_end_fails_the_reply() {
                 body.len() + 10
             )
         });
-        let chunks: Vec<_> = build(config(&base_url, &Arc::new(Probe::default())))
-            .stream(request())
-            .collect()
-            .await;
+        // A body cut short after the provider's last word leaves the reply
+        // as the provider gave it, and nothing sends it again.
+        let (base_url, paths) = base_url;
+        let chunks: Vec<_> = swage_provider::retry::RetryProvider::new_erased(
+            build(config(&base_url, &Arc::new(Probe::default()))),
+            Default::default(),
+        )
+        .stream(request())
+        .collect()
+        .await;
         assert!(
-            matches!(chunks.last(), Some(StreamChunk::Error { .. })),
+            matches!(chunks.last(), Some(StreamChunk::Done { .. })),
             "{name}: {chunks:?}"
         );
-        assert!(
-            !chunks
-                .iter()
-                .any(|chunk| matches!(chunk, StreamChunk::Done { .. })),
-            "{name}: {chunks:?}"
-        );
+        assert_eq!(paths.lock().unwrap().len(), 1, "{name}");
     }
+}
+
+/// A reply the endpoint finished with nothing shown yet is the provider's
+/// last word too: a content filter's incomplete response is not sent again
+/// because the body after it could not be read.
+#[tokio::test]
+async fn a_filtered_reply_cut_short_after_its_end_is_not_sent_again() {
+    let body = events(
+        &[json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"}}})],
+        true,
+    );
+    let (base_url, paths) = endpoint(move |_| {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len() + 10
+        )
+    });
+    let chunks: Vec<_> = swage_provider::retry::RetryProvider::new_erased(
+        Box::new(ResponsesProvider::from_config(config(
+            &base_url,
+            &Arc::new(Probe::default()),
+        ))),
+        Default::default(),
+    )
+    .stream(request())
+    .collect()
+    .await;
+    assert_eq!(paths.lock().unwrap().len(), 1, "{chunks:?}");
+    assert!(
+        !chunks.iter().any(|chunk| matches!(chunk, StreamChunk::Error { .. })),
+        "{chunks:?}"
+    );
 }
 
 #[tokio::test]
@@ -553,4 +586,85 @@ async fn a_stop_at_the_end_of_a_reply_that_failed_part_way_is_the_calls_outcome(
             .await;
         assert!(ends_on_stop(&chunks, END_STOP), "{name}: {chunks:?}");
     }
+}
+
+/// An endpoint that answers one request with `body` as the start of an
+/// event stream and then holds the body open.
+fn held_open(body: String) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(socket.try_clone().unwrap());
+        let mut content_length = 0;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = length.trim().parse().unwrap();
+            }
+        }
+        let mut request = vec![0; content_length];
+        let _ = reader.read_exact(&mut request);
+        let _ = write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n",
+            body.len()
+        );
+        std::thread::sleep(Duration::from_secs(30));
+    });
+    base_url
+}
+
+/// A failure the adapter already knows at the reply's end is reported
+/// within the time a wrapper is given to finish a failed reply, however
+/// long the endpoint holds the body open.
+#[tokio::test]
+async fn a_known_failure_is_reported_while_the_body_is_held_open() {
+    let base_url = held_open(events(
+        &[
+            json!({"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_1","name":"read","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{not json"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":1}}),
+            json!({"type":"message_stop"}),
+        ],
+        true,
+    ));
+    let provider = AnthropicProvider::from_config(config(&base_url, &Arc::new(Probe::default())));
+    let chunks: Vec<_> = tokio::time::timeout(
+        Duration::from_secs(6),
+        provider.stream(request()).collect(),
+    )
+    .await
+    .expect("the known failure is reported within its bound");
+    assert!(
+        matches!(chunks.last(), Some(StreamChunk::Error { .. })),
+        "{chunks:?}"
+    );
+}
+
+/// A Gemini reply whose last candidate carries a finish reason is finished
+/// there, whether or not the endpoint closes the body after it.
+#[tokio::test]
+async fn a_gemini_finish_reason_settles_a_reply_held_open() {
+    let base_url = held_open(events(
+        &[json!({"candidates":[{"content":{"parts":[{"text":"hello"}]},"finishReason":"STOP"}]})],
+        false,
+    ));
+    let provider =
+        GoogleProvider::from_config(ProviderConfig::new("test-key", "test-model", &base_url));
+    let chunks: Vec<_> = tokio::time::timeout(
+        Duration::from_secs(6),
+        provider.stream(request()).collect(),
+    )
+    .await
+    .expect("the finish reason settles the reply");
+    assert!(
+        matches!(chunks.last(), Some(StreamChunk::Done { .. })),
+        "{chunks:?}"
+    );
 }

@@ -2406,11 +2406,16 @@ decoding (`masked_run`), so a secret in base64 or cut across two reply
 parts is masked. A client built under a
 wrapper follows no redirect (`http::under_wrapper`, applied by
 `build_provider_client` and `ListingCall::client`). A failure reply's body
-is read through the wrappers within a two-second deadline
-(`http::failure_text`). An adapter gives a wrapper the same time to finish
-a stream whose failure is already known. A successful wrapped stream waits
-for EOF, including after `[DONE]`, and a stop while draining replaces the
-outcome. `GET /api/plugins` carries `provider_calls` (file path, each
+is read within a two-second deadline (`http::failure_text`), wrapped or
+not. Once a stream's provider has given its last word (`[DONE]`,
+`message_stop`, `response.completed`/`incomplete`/`failed`, a Gemini
+finish reason), `http::end_reply` settles it: unwrapped at once; wrapped,
+after reading the rest of the body for up to `WRAPPED_END_LIMIT` (ten
+seconds) when the reply finished, or `FAILURE_DRAIN_LIMIT` (two seconds)
+when the adapter already knows it failed. Only a wrapper's stop met in
+that rest, past any other read error, replaces the outcome; a read that
+fails or runs out of time leaves the provider's word, so a finished reply
+is never retried or failed over for what followed it. `GET /api/plugins` carries `provider_calls` (file path, each
 placed wrapper with `problem`) for Settings → Providers, read-only.
 `require_runtime_read_only` refuses file-tool writes to the file's path
 under any grant, whether or not it exists, and to the same file under

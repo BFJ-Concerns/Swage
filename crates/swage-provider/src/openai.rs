@@ -1556,6 +1556,20 @@ impl LlmProvider for OpenAiProvider {
             let mut ended = false;
             let terminal = 'events: loop {
                 let chunks = match sse_stream.next().await {
+                    // The provider's last word: the rest of the body is
+                    // read in settling the reply, and a later failure to
+                    // read it does not undo the reply.
+                    Some(Ok(event)) if event.data == crate::http::END_OF_EVENTS => {
+                        ended = true;
+                        reply_pieces(inline_thinking.finish()).collect()
+                    }
+                    Some(Err(error))
+                        if finish.is_some()
+                            && !matches!(error, ProviderError::CallStopped { .. }) =>
+                    {
+                        ended = true;
+                        reply_pieces(inline_thinking.finish()).collect()
+                    }
                     Some(Ok(event)) => OpenAiProvider::parse_stream_event_chunks(
                         &event,
                         &mut tool_acc,
