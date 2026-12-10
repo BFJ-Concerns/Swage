@@ -4,6 +4,7 @@ pub mod approval;
 pub mod attachment;
 pub mod audit;
 mod audit_payloads;
+mod carry;
 pub mod channel_link;
 pub mod channel_queue;
 pub mod citation;
@@ -18,6 +19,7 @@ pub mod orientation_card;
 pub mod plugin;
 pub mod provider_round;
 mod record_masking;
+mod release_steps;
 pub mod schedule;
 mod schema;
 pub mod secret;
@@ -25,6 +27,7 @@ pub mod session;
 pub(super) mod session_question;
 pub mod session_variable;
 pub mod skill_activation;
+mod standing;
 pub mod surface;
 pub mod surface_annotation;
 pub mod task_definition;
@@ -44,6 +47,7 @@ use swage_core::StorageError;
 use tokio::sync::Mutex;
 
 use schema::ensure_schema;
+use standing::Standing;
 
 /// SQLite-backed storage with WAL mode and async-safe connection access.
 pub struct SqliteStorage {
@@ -76,14 +80,30 @@ fn create_private_file(_path: &Path) -> std::io::Result<()> {
 }
 
 impl SqliteStorage {
-    /// Open a file-backed database, creating a fresh schema or refusing an incompatible one.
+    /// Open a file-backed database: build the schema into a new one, carry
+    /// forward one a carried release made, and refuse any other that this
+    /// build's schema did not build, before a byte of it is written.
     /// A database this creates is readable by the account alone; SQLite
     /// gives its journal files the database's permissions.
     pub fn open(path: &Path) -> Result<Self, StorageError> {
-        create_private_file(path).map_err(|e| StorageError::ConnectionFailed(e.to_string()))?;
+        match standing::read(path)? {
+            Standing::Empty => create_private_file(path)
+                .map_err(|e| StorageError::ConnectionFailed(e.to_string()))?,
+            Standing::Current => {}
+            Standing::MadeBy(release) => carry::forward(path, release)?,
+        }
         let conn =
             Connection::open(path).map_err(|e| StorageError::ConnectionFailed(e.to_string()))?;
         Self::configure_and_open(conn)
+    }
+
+    /// Whether [`Self::open`] would take the store at `path`, read without
+    /// writing to it: the refusal `open` would give for a store that neither
+    /// this build nor a release it carries from made. A caller that writes
+    /// beside the store before opening it asks this first, so a refused data
+    /// root is left as it was.
+    pub fn check_known(path: &Path) -> Result<(), StorageError> {
+        standing::read(path).map(|_| ())
     }
 
     /// Open an in-memory database. Primarily used in tests.
