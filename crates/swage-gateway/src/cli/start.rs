@@ -21,12 +21,16 @@ use crate::cli::StartArgs;
 /// either runs the gateway in the foreground or spawns it as a detached
 /// background daemon and polls until it is ready.
 pub async fn run(args: &StartArgs) -> Result<(), ClientError> {
-    run_with_environment(args, None).await
+    run_with_environment(args, None, None).await
 }
 
+/// Start on the data root `environment` names, or this command's own where
+/// it names none. A restart passes the root the gateway it stopped was
+/// holding as `stopped`, and the start is on that directory.
 pub(super) async fn run_with_environment(
     args: &StartArgs,
     environment: Option<&super::recovery::GatewayLifecycleEnvironment>,
+    stopped: Option<crate::data_root_lock::RunningRoot>,
 ) -> Result<(), ClientError> {
     // The data root is held from here until the gateway this starts stops,
     // so no other start reads or changes its store meanwhile. Before this
@@ -36,15 +40,20 @@ pub(super) async fn run_with_environment(
         swage_config::discovery::effective_root_path,
         |environment| environment.swage_home().to_path_buf(),
     );
-    let hold =
-        crate::data_root_lock::DataRootLock::acquire(&root).map_err(|refused| match refused {
-            crate::data_root_lock::HoldRefused::Taken(reason) => {
-                ClientError::GatewayAlreadyRunning { reason }
-            }
-            crate::data_root_lock::HoldRefused::Failed(reason) => {
-                ClientError::GatewayStartFailed { reason }
-            }
-        })?;
+    let hold = match stopped {
+        Some(stopped) => stopped.hold(),
+        None => crate::data_root_lock::DataRootLock::acquire(&root),
+    }
+    .map_err(|refused| match refused {
+        crate::data_root_lock::HoldRefused::Taken(reason) => {
+            ClientError::GatewayAlreadyRunning { reason }
+        }
+        crate::data_root_lock::HoldRefused::Moved(reason)
+        | crate::data_root_lock::HoldRefused::NotHeld(reason)
+        | crate::data_root_lock::HoldRefused::Failed(reason) => {
+            ClientError::GatewayStartFailed { reason }
+        }
+    })?;
     let carry_owed = crate::startup::check_data_root_store(&root)
         .map_err(|reason| ClientError::GatewayStartFailed { reason })?;
     let installed = match environment {

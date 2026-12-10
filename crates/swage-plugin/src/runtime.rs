@@ -33,8 +33,9 @@ use crate::manifest::{HostGrant, PluginManifest};
 pub mod reply_control;
 mod settings;
 
-use settings::InvocationSettings;
+pub use provider::AdapterRound;
 pub use settings::SavedPluginSettings;
+use settings::{InvocationSettings, SettingsModel};
 
 /// Where a tool call comes from, as the handler sees it (`sessionId`,
 /// `agentId`, `callId`, `workingDirectory`): the plugin-process contract's
@@ -545,13 +546,45 @@ impl PluginRuntime {
 
     /// Invoke `name` in the program `pinned` names where it names one,
     /// setting `entered` to the program that runs the handler as the
-    /// isolate enters it.
+    /// isolate enters it. A call for a session is given that session's
+    /// model's settings, and any other call the shared ones.
     async fn invoke_entering<T: DeserializeOwned>(
         &self,
         kind: InvocationKind,
         name: &str,
         input: &impl Serialize,
         context: Option<&InvocationContext>,
+        host: Option<Arc<dyn PluginHost>>,
+        entered: Arc<std::sync::atomic::AtomicU64>,
+        pinned: Option<ProgramId>,
+    ) -> Result<T, PluginError> {
+        let settings_model = match context {
+            Some(_) => SettingsModel::OfSession,
+            None => SettingsModel::Unselected,
+        };
+        self.invoke_with_settings(
+            kind,
+            name,
+            input,
+            context,
+            settings_model,
+            host,
+            entered,
+            pinned,
+        )
+        .await
+    }
+
+    /// [`Self::invoke_entering`], with the settings of `settings_model` in
+    /// the sections that vary by model.
+    #[allow(clippy::too_many_arguments)]
+    async fn invoke_with_settings<T: DeserializeOwned>(
+        &self,
+        kind: InvocationKind,
+        name: &str,
+        input: &impl Serialize,
+        context: Option<&InvocationContext>,
+        settings_model: SettingsModel<'_>,
         host: Option<Arc<dyn PluginHost>>,
         entered: Arc<std::sync::atomic::AtomicU64>,
         pinned: Option<ProgramId>,
@@ -567,20 +600,19 @@ impl PluginRuntime {
             .and_then(|host| host.invocation_stop())
             .map(|stop| stop.child_token());
         let _stop_on_drop = stop.clone().map(CancellationToken::drop_guard);
-        let model = match &host {
-            Some(host) if context.is_some() && self.settings.varies_by_model() => {
-                host.model().await.ok()
+        let model = match (settings_model, &host) {
+            (SettingsModel::Selected(key), _) => Some(key.to_owned()),
+            (SettingsModel::OfSession, Some(host)) if self.settings.varies_by_model() => {
+                host.model().await.ok().map(|model| model.model)
             }
-            _ => None,
+            (SettingsModel::OfSession | SettingsModel::Unselected, _) => None,
         };
         let request = Invocation {
             kind,
             name: name.to_owned(),
             params_json: serde_json::to_string(input)
                 .map_err(|error| PluginError::Engine(error.to_string()))?,
-            context_json: self
-                .settings
-                .context_json(context, model.as_ref().map(|model| model.model.as_str())),
+            context_json: self.settings.context_json(context, model.as_deref()),
             serving: host.map(|host| Serving {
                 host,
                 caller: tokio::runtime::Handle::current(),
@@ -1479,7 +1511,10 @@ mod tests {
         for (read, tool) in [(false, true), (true, false), (true, true)] {
             let reply = runtime
                 .provider_reply(
-                    "probe",
+                    AdapterRound {
+                        provider: "probe",
+                        catalogue_key: "probe-model",
+                    },
                     &json!({ "read": read, "tool": tool }),
                     Some(host.clone()),
                 )
@@ -1842,9 +1877,11 @@ mod tests {
     }
 
     /// A provider adapter has no session, and still reads its plugin's
-    /// saved settings from its context.
+    /// saved settings from its context: the shared values while it lists
+    /// an endpoint's models, and the selected model's in both translations
+    /// of a completion round.
     #[tokio::test]
-    async fn a_provider_adapter_reads_the_saved_settings_without_a_session() {
+    async fn an_adapter_translates_under_the_selected_models_settings_and_lists_under_the_shared() {
         let manifest = PluginManifest::parse(
             r#"
             name = "probe"
@@ -1872,7 +1909,10 @@ mod tests {
                     id, name: id + settings.catalogue.suffix, context_window: null,
                 })),
                 request: (input, context) => ({ input, context }),
-                reply: () => ({}),
+                reply: (body, { settings }) => ({
+                    output: [{ kind: "text", content: body.text + settings.catalogue.suffix }],
+                    finish_reason: "stop", provider_stop_reason: null, usage: null,
+                }),
             });"#
                 .to_owned(),
         )
@@ -1889,7 +1929,7 @@ mod tests {
             overrides: std::collections::BTreeMap::from([(
                 swage_protocol::client::plugin::PluginSettingsDimension::Model,
                 std::collections::BTreeMap::from([(
-                    "m1".into(),
+                    "fast".into(),
                     std::collections::BTreeMap::from([(
                         "catalogue".into(),
                         std::collections::BTreeMap::from([(
@@ -1949,15 +1989,37 @@ mod tests {
             metadata: None,
             tool_definitions: Vec::new(),
         };
+        // The catalogue key selects the values, not the endpoint's own name
+        // for the model, and both translations of a round are given the
+        // same ones.
+        let round = |catalogue_key| AdapterRound {
+            provider: "probe",
+            catalogue_key,
+        };
         let answer = runtime
-            .provider_request("probe", "m1", &request, None)
+            .provider_request(round("fast"), "m1", &request, None)
             .await
             .unwrap();
         assert_eq!(answer["input"]["messages"], json!(request.messages));
+        assert_eq!(answer["input"]["model"], "m1");
         assert_eq!(
             answer["context"],
-            json!({"settings": {"catalogue": {"suffix": "-saved"}}})
+            json!({"settings": {"catalogue": {"suffix": "-override"}}})
         );
+        let text = |reply: swage_protocol::plugin::provider::ProviderReply| {
+            serde_json::to_value(&reply.output[0]).unwrap()["content"].clone()
+        };
+        let reply = runtime
+            .provider_reply(round("fast"), &json!({ "text": "read" }), None)
+            .await
+            .unwrap();
+        assert_eq!(text(reply), "read-override");
+        // A key nobody saved values under is given the shared ones.
+        let reply = runtime
+            .provider_reply(round("m1"), &json!({ "text": "read" }), None)
+            .await
+            .unwrap();
+        assert_eq!(text(reply), "read-saved");
     }
 
     #[tokio::test]

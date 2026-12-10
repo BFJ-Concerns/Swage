@@ -275,6 +275,16 @@ All notable changes to Swage are documented in this file.
   failure. A restart through a systemd service waits for a gateway still
   rebuilding its store, however long that takes, rather than report a
   failure while it goes on.
+- The data root a gateway holds is the directory a start opened, not
+  whatever its path later names. `swage gateway start` resolves the links
+  in the path once and holds that directory; `swage gateway restart` of a
+  standalone gateway starts the next gateway on the directory the running
+  one holds, and is refused, with the gateway left running, where no
+  gateway holds the directory the path names. A gateway from 0.0.2 or
+  earlier holds nothing: stop it and start it again rather than restart it.
+- A plugin's provider adapter is given the settings saved for the model a
+  round is for in both `request` and `reply`, where a settings section
+  varies by model; `models` is still given the section defaults.
 - A conversation whose model has left the catalogue, because its
   provider's listing dropped it or it was switched off, is no longer sent
   on to the default model. The composer says the model is no longer

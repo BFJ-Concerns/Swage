@@ -1793,6 +1793,7 @@ async fn recorded_completion_adapter(
     .await
     {
         Ok(()) => concrete_provider(
+            model_key,
             endpoint,
             provider_config
                 .with_provider_id(provider_id)
@@ -1837,9 +1838,12 @@ fn ordered_runtime_model_ids(config: &swage_config::ResolvedConfig) -> Vec<Strin
     ordered
 }
 
-/// The adapter for `endpoint`'s protocol. A `plugin` entry resolves its
-/// adapter from the gateway's installed functions when a round starts.
+/// The adapter for `endpoint`'s protocol, serving the catalogue model
+/// `model_key`. A `plugin` entry resolves its adapter from the gateway's
+/// installed functions when a round starts, and translates under the
+/// settings saved for that key.
 fn concrete_provider(
+    model_key: &str,
     endpoint: &swage_config::ProviderEndpointConfig,
     provider_config: swage_provider::ProviderConfig,
     plugin_host: Option<(&crate::state::AppState, bool)>,
@@ -1892,6 +1896,7 @@ fn concrete_provider(
                 Arc::new(crate::plugin::provider::PluginEndpointTranslator::new(
                     state,
                     adapter,
+                    model_key,
                     config,
                     resolve_topic,
                 )),
