@@ -228,7 +228,7 @@ fn read_regular_file(path: &Path) -> Result<String, Unread> {
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let kind_at = || match std::fs::symlink_metadata(path) {
-        Ok(metadata) => Some(entry_kind(&metadata.file_type())),
+        Ok(metadata) => Some(entry_kind(metadata.file_type())),
         Err(_) => None,
     };
     let mut file = match options.open(path) {
@@ -258,7 +258,7 @@ const REGULAR: &str = "a regular file";
 /// with one name.
 fn unholdable(metadata: &std::fs::Metadata) -> Option<&'static str> {
     if !metadata.is_file() {
-        return Some(entry_kind(&metadata.file_type()));
+        return Some(entry_kind(metadata.file_type()));
     }
     #[cfg(unix)]
     {
@@ -270,7 +270,7 @@ fn unholdable(metadata: &std::fs::Metadata) -> Option<&'static str> {
     None
 }
 
-fn entry_kind(file_type: &std::fs::FileType) -> &'static str {
+fn entry_kind(file_type: std::fs::FileType) -> &'static str {
     if file_type.is_file() {
         return REGULAR;
     }

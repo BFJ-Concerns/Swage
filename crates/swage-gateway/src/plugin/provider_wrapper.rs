@@ -16,53 +16,51 @@
 //! handler as a `ProviderCallRequest` and the reply to its `reply` handler
 //! part by part (`PluginRuntime::wrapper_request`, `wrapper_reply`), under
 //! one `call_id` and with the session and turn the call serves, read from
-//! the completion attribution. The handlers are given a host that delivers
-//! the package's secrets and nothing else, as a provider adapter's
-//! translations are.
+//! the completion attribution. Each reply part runs in the program that
+//! decided the request; where the isolate has since started afresh, the
+//! call is stopped. A wrapper whose script gave no `reply` reads no reply.
+//! Every handler is given a host that delivers the package's secrets and
+//! nothing else, and carries the stop of an invocation the gateway owns, so
+//! a caller going away or a shutdown ends a running handler.
 //!
 //! # Whatever goes wrong, the call is stopped
 //!
 //! A placement that cannot be met — the plugin is not installed, serves
 //! another revision than the one placed, did not load, or declares no such
 //! wrapper — stops the call, and so does a handler that throws, is
-//! terminated at a limit, or answers something that is not a decision. No
-//! failure sends a request unwrapped or hands on a reply unread. The
-//! reason then says what was wrong in words for the person, without the
-//! script's own error text, which goes to the log.
+//! terminated at a limit, answers something that is not a decision, or
+//! has lost the program that decided the request. No failure sends a
+//! request unwrapped or hands on a reply unread. The reason then says what
+//! was wrong in words for the person, without the script's own error text,
+//! which goes to the log.
 //!
-//! # How a stopped call is recorded and shown
+//! # How a call is recorded and shown
 //!
-//! A stopped call leaves one [`STOPPED_EVENT`] in the audit record
-//! ([`WrappedCall::stopped`]), written before the call's error is returned.
-//! The completion it ended is recorded as any failed completion is, with
-//! the same reason as its error. The caller is given
+//! Every wrapper a request reaches leaves exactly one of a stop
+//! ([`STOPPED_EVENT`]), a rewrite ([`REWRITTEN_EVENT`], the body as that
+//! wrapper passed it on and the headers it set) or an admission
+//! ([`ADMITTED_EVENT`]), with the revision that decided; a reply a wrapper
+//! rewrote leaves one [`REPLY_REWRITTEN_EVENT`] for that wrapper, each part
+//! with the bytes it was handed and the bytes it passed on. A call that
+//! ends with no stop and no end of its reply — its caller went away, its
+//! request could not be sent, its reply failed — leaves one
+//! [`ABANDONED_EVENT`] for each wrapper it reached. A call's records are
+//! written in order on a task that holds the gateway's drain at shutdown
+//! open ([`CallRecord`]), so neither a Stop nor a dropped caller nor a
+//! shutdown cuts them short, and a stop's records are written before the
+//! call's error is returned. Every `reply` handler that read part of a
+//! call is handed its last part: `end`, or `unfinished` however else the
+//! call ended.
+//!
+//! The completion a stop ended is recorded as any failed completion is,
+//! with the same reason as its error. The caller is given
 //! `ProviderError::CallStopped`, whose text is the reason: a turn ends on
 //! it as it ends on a provider failure, with the reason shown in the
 //! conversation; `swage.complete` hands it to the plugin that asked as a
-//! `ProviderError`. The reason is the wrapper's own words and names no
-//! plugin.
-//!
-//! A request a wrapper rewrote leaves one [`REWRITTEN_EVENT`] under the
-//! same fields ([`WrappedCall::rewritten`]), with the body as that wrapper
-//! passed it on and the headers it set in place of the reason, so the
-//! record of a turn's provider request still says what left the machine:
-//! the last such event of a call holds the body sent, and the call's events
-//! in order hold every header set on it.
-//!
-//! A request a wrapper let go unchanged leaves one [`ADMITTED_EVENT`]
-//! under the same fields ([`WrappedCall::admitted`]), so every call a
-//! placed wrapper stood around is recorded against it, with the revision
-//! that decided, whatever it decided: each wrapper leaves exactly one of a
-//! stop, a rewrite or an admission for each request it is handed.
-//!
-//! A reply a wrapper rewrote leaves one [`REPLY_REWRITTEN_EVENT`] for that
-//! wrapper ([`WrappedCall::reply_rewritten`]), written when the reply ends,
-//! is stopped, or is dropped unread: each part it rewrote, in order, with
-//! the bytes it was handed and the bytes it passed on in their place.
-//!
-//! A placement that cannot be met says which wrapper and plugin it is and
-//! what is wrong, since the person who placed it is the one to mend it;
-//! the reason a wrapper gives for a stop is its own.
+//! `ProviderError`. The reason a wrapper gives for a stop is its own words
+//! and names no plugin; a placement that cannot be met says which wrapper
+//! and plugin it is and what is wrong, since the person who placed it is
+//! the one to mend it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -600,7 +598,7 @@ struct RewrittenPart {
 /// with, and a termination to record with it.
 struct ReadFailure {
     reason: String,
-    termination: Option<NewAuditEvent>,
+    termination: Option<Box<NewAuditEvent>>,
 }
 
 impl PluginReplyReader {
@@ -659,7 +657,7 @@ impl PluginReplyReader {
                     handler_failed(&record.scope, &self.wrapper, "read the reply", error);
                 Err(ReadFailure {
                     reason,
-                    termination,
+                    termination: termination.map(Box::new),
                 })
             }
         }
@@ -751,7 +749,11 @@ impl WrappedCallState {
         match self.readers[index].decide(&record, part).await {
             Ok(bytes) => Ok(bytes),
             Err(failure) => {
-                let mut events: Vec<_> = failure.termination.into_iter().collect();
+                let mut events: Vec<_> = failure
+                    .termination
+                    .into_iter()
+                    .map(|event| *event)
+                    .collect();
                 events.extend(self.take_rewrites());
                 let placed = self.readers[index].wrapper.placed.clone();
                 Err(record
