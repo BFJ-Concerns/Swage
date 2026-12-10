@@ -326,21 +326,35 @@ All notable changes to Swage are documented in this file.
 
 - A conversation's later turns send what its earlier turns sent unchanged
   ahead of what they add, so a provider's prompt cache is read from one
-  turn to the next. The time to the second no longer opens the request
-  each turn: each turn's first message carries the time the turn began.
+  turn to the next, except where a message the later turn adds is joined
+  to the last message the earlier request sent (see below), which then
+  differs. The time to the second no longer opens the request each turn:
+  each message a turn was sent carries the time the turn began, so the
+  date survives compaction and trimming, and a workflow call retried on
+  its fallback model sends its own time. A platform notice, such as the
+  one a vetoed message leaves, carries none.
 - A conversation carried on by another model sends a transcript that
   model's provider accepts. A tool call's id another provider would refuse
   is sent in a form it takes; a tool result reaches Anthropic and Gemini as
   a tool result rather than in a role they refuse or as plain text; a
   message left empty once another provider's reasoning is taken out is
-  left out; and messages of one role side by side go as one message to
-  Anthropic, Gemini and Chat Completions servers.
+  left out; and user or assistant messages side by side — a person's
+  messages queued into one turn, a notice or delivered result after a
+  person's message, an interrupted tool round's text before the next
+  reply — go as one message to Anthropic, Gemini and Chat Completions
+  servers. On Chat Completions, text joined to text stays one string,
+  the two a blank line apart. An image attached by web address on another
+  provider's turn reaches Gemini as a note that it was attached.
 - A local model's `<think>…</think>` block at the start of a reply is shown
-  and kept as its reasoning, and no longer sent on as what it said.
+  and kept as its reasoning, and no longer sent on as what it said, unless
+  the server gave the reply's reasoning in a field of its own. The block
+  goes back to the model that wrote it at the head of its reply, as the
+  server sent it, and a reply's first line keeps its indent.
 - A summary of earlier tool rounds is written by a model that has read the
   person's request those rounds answer. The summariser is told which of the
   messages it reads stays after the summary, and is no longer told that a
-  message it replaces stays.
+  message it replaces stays; that message is kept by any later cut, and
+  a message that spells the summary request's tags marks nothing.
 - On a busy machine, a plugin's hook or added step is no longer cancelled
   by the stop of the entry the same plugin ran before it. Such a hook's
   rewrite was skipped, or a tool call was refused with "the plugin's
