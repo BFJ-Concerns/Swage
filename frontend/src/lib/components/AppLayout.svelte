@@ -71,6 +71,8 @@
     displayPreferences?: DisplayPreferences;
     onSelectTheme?: (mode: ThemeMode) => void;
     modelOptions?: string[];
+    /** The name each model's listing gives it, by catalogue key. */
+    modelNames?: Record<string, string>;
     modelCatalogueReady?: boolean;
     topicConfigurationError?: string | null;
     defaultModelId?: string | null;
@@ -102,6 +104,7 @@
     displayPreferences,
     onSelectTheme,
     modelOptions = [],
+    modelNames = {},
     modelCatalogueReady = false,
     topicConfigurationError = null,
     defaultModelId = null,
@@ -443,12 +446,12 @@
         <p class="no-session">Surfaces belong to a session: send the first message to start one, then its surfaces open here.</p>
       {/if}
     </div>
-    <ConversationChannel {conversationStore} {connectionStore} {streamingStore} {onRetry} {displayPreferences} {modelOptions} {modelCatalogueReady} {topicConfigurationError} {defaultModelId} {agentDefinitions} bind:selectedAgentId {onNavigate} {onNewConversation} />
+    <ConversationChannel {conversationStore} {connectionStore} {streamingStore} {onRetry} {displayPreferences} {modelOptions} {modelNames} {modelCatalogueReady} {topicConfigurationError} {defaultModelId} {agentDefinitions} bind:selectedAgentId {onNavigate} {onNewConversation} />
   </main>
 {:else}
   <main class="conversation">
     <aside><ConversationList store={conversationStore} {onNewConversation} /></aside>
-    <ConversationChannel {conversationStore} {connectionStore} {streamingStore} {onRetry} {displayPreferences} {modelOptions} {modelCatalogueReady} {topicConfigurationError} {defaultModelId} {agentDefinitions} bind:selectedAgentId {onNavigate} {onNewConversation} />
+    <ConversationChannel {conversationStore} {connectionStore} {streamingStore} {onRetry} {displayPreferences} {modelOptions} {modelNames} {modelCatalogueReady} {topicConfigurationError} {defaultModelId} {agentDefinitions} bind:selectedAgentId {onNavigate} {onNewConversation} />
   </main>
 {/if}
 {/if}

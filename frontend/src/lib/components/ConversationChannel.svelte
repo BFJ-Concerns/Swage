@@ -30,6 +30,8 @@
     onRetry: () => void;
     displayPreferences?: DisplayPreferences;
     modelOptions?: string[];
+    /** The name each model's listing gives it, by catalogue key. */
+    modelNames?: Record<string, string>;
     modelCatalogueReady?: boolean;
     topicConfigurationError?: string | null;
     defaultModelId?: string | null;
@@ -46,6 +48,7 @@
     onRetry,
     displayPreferences,
     modelOptions = [],
+    modelNames = {},
     modelCatalogueReady = false,
     topicConfigurationError = null,
     defaultModelId = null,
@@ -132,6 +135,12 @@
   const composerModel = $derived(
     sessionModel && modelOptions.includes(sessionModel) ? sessionModel : defaultModelId,
   );
+  // The conversation's own model, once the catalogue no longer offers it:
+  // the composer asks for another rather than send to the default.
+  const unavailableModel = $derived(
+    activeConversation && modelCatalogueReady && sessionModel && !modelOptions.includes(sessionModel)
+      ? sessionModel : null,
+  );
 
   let composer: MessageInput | undefined = $state();
 
@@ -216,7 +225,7 @@
     {#if activeBranchAbandoned}
       <p class="thread-notice" role="status">This branch is abandoned — it takes no further messages. Switch to the main thread or another branch to continue.</p>
     {:else}
-      <MessageInput bind:this={composer} store={streamingStore} {modelOptions} {modelCatalogueReady} {topicConfigurationError} selectedModelId={composerModel} sessionId={activeConversation?.id ?? null} {agentDefinitions} canSelectAgent={!activeConversation} bind:selectedAgentId {onNavigate} />
+      <MessageInput bind:this={composer} store={streamingStore} {modelOptions} {modelNames} {modelCatalogueReady} {topicConfigurationError} selectedModelId={composerModel} {unavailableModel} sessionId={activeConversation?.id ?? null} {agentDefinitions} canSelectAgent={!activeConversation} bind:selectedAgentId {onNavigate} />
     {/if}
   </div>
 </section>

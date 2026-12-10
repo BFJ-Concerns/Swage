@@ -516,6 +516,8 @@
   let activeSurface = $state<Surface>("conversation");
   let currentRoute = $state<Route>(router.currentRoute);
   let globalModelOptions = $state<string[]>([]);
+  // The name each offered model's listing gives it, by catalogue key.
+  let modelNames = $state<Record<string, string>>({});
   let modelCatalogueReady = $state(false);
   let globalDefaultModelId = $state<string | null>(null);
   const topicConfigurationError = $derived(topicStore.currentTopic?.configuration_error ?? null);
@@ -541,6 +543,10 @@
     if (request !== catalogueRequest) return;
     // A model switched off in Settings is offered nowhere a model is chosen.
     globalModelOptions = Object.keys(settings.models).filter((id) => settings.models[id].offered !== false);
+    modelNames = Object.fromEntries(globalModelOptions.flatMap((id) => {
+      const name = settings.models[id].listed?.name;
+      return name ? [[id, name]] : [];
+    }));
     globalDefaultModelId = settings.default_model;
     modelCatalogueReady = true;
   }
@@ -864,6 +870,7 @@
     {displayPreferences}
     onSelectTheme={setThemeMode}
     {modelOptions}
+    {modelNames}
     {modelCatalogueReady}
     {topicConfigurationError}
     {defaultModelId}

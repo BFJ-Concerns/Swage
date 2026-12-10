@@ -18,6 +18,10 @@
     store?: StreamingStore;
     selectedModelId?: string | null;
     modelOptions?: string[];
+    /** The name each model's listing gives it, by catalogue key; a model without one is shown by its key. */
+    modelNames?: Record<string, string>;
+    /** The conversation's own model where the catalogue no longer offers it. */
+    unavailableModel?: string | null;
     modelCatalogueReady?: boolean;
     topicConfigurationError?: string | null;
     onNavigate?: (path: string) => void;
@@ -31,6 +35,8 @@
     store,
     selectedModelId = null,
     modelOptions = [],
+    modelNames = {},
+    unavailableModel = null,
     modelCatalogueReady = false,
     topicConfigurationError = null,
     onNavigate,
@@ -40,19 +46,31 @@
     sessionId = null,
   }: Props = $props();
 
+  let modelOverride = $state("");
   const hasNoConfiguredModels = $derived(modelCatalogueReady && modelOptions.length === 0);
-  const modelUnavailable = $derived(topicConfigurationError !== null || hasNoConfiguredModels);
+  // A conversation whose model has gone sends nothing until another is chosen.
+  const modelChoiceNeeded = $derived(unavailableModel !== null && !modelOverride);
+  const modelUnavailable = $derived(topicConfigurationError !== null || hasNoConfiguredModels || modelChoiceNeeded);
+
+  /** Each model by its listing's name, with its key beside a name two models share. */
+  const modelLabels = $derived.by(() => {
+    const named = modelOptions.map((id) => modelNames[id]).filter(Boolean);
+    return Object.fromEntries(modelOptions.map((id) => {
+      const name = modelNames[id];
+      if (!name) return [id, id];
+      return [id, named.filter((other) => other === name).length > 1 ? `${name} (${id})` : name];
+    })) as Record<string, string>;
+  });
   const stream = $derived(store?.streamFor?.(sessionId));
   const isStreamingHere = $derived(stream?.isStreaming ?? store?.isStreaming ?? false);
   const stopping = $derived(stream?.stopRequested ?? false);
 
   // Local draft content — cleared after every successful send.
   let content = $state("");
-  let modelOverride = $state("");
   const preferredModel = $derived(canSelectAgent
     ? agentDefinitions.find((definition) => definition.id === selectedAgentId)?.model_id
     : undefined);
-  const modelFallback = $derived(preferredModel && modelOptions.includes(preferredModel)
+  const modelFallback = $derived(unavailableModel ? "" : preferredModel && modelOptions.includes(preferredModel)
     ? preferredModel
     : selectedModelId ?? modelOptions[0] ?? "");
   const selectedModel = $derived(modelOverride || modelFallback);
@@ -491,8 +509,9 @@
               aria-label="Model"
               disabled={!store || isStreamingHere}
             >
+              {#if modelChoiceNeeded}<option value="" disabled>Choose a model</option>{/if}
               {#each modelOptions as modelId (modelId)}
-                <option value={modelId}>{modelId}</option>
+                <option value={modelId}>{modelLabels[modelId] ?? modelId}</option>
               {/each}
             </select>
           </label>
@@ -504,6 +523,10 @@
     {/if}
     {#if topicConfigurationError !== null}
       <p class="model-guidance configuration-error" role="alert">{topicConfigurationError}</p>
+    {:else if modelChoiceNeeded}
+      <p class="model-guidance configuration-error" role="alert">
+        This conversation's model, {unavailableModel}, is no longer offered. Choose another model to send your message.
+      </p>
     {:else if hasNoConfiguredModels}
       <p class="model-guidance">
         No models are configured. Add a provider in
