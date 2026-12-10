@@ -255,8 +255,10 @@ All notable changes to Swage are documented in this file.
   this release's form with every row, rows a killed gateway left only in
   its write-ahead log included. The new store is built beside the 0.0.2 one,
   which is only read, and then replaces its rows in one transaction, so a
-  rebuild that fails leaves every byte of the 0.0.2 store and one cut off
-  leaves its rows as 0.0.2 wrote them. A store whose schema is 0.0.1's, or one
+  rebuild that fails leaves every byte of the 0.0.2 store, and a
+  replacement that fails or is cut off leaves every row 0.0.2 committed,
+  its log included. A release that ships 0.0.2's schema unchanged has its
+  stores carried the same way. A store whose schema is 0.0.1's, or one
   no release shipped, as a build of main between releases or a later build
   may write, is still refused, now before anything under the data root is
   written: `swage gateway start` and `swage gateway restart` write no log
@@ -320,7 +322,7 @@ All notable changes to Swage are documented in this file.
 
 - Every scope follows one configuration reload policy. The global layer is the running configuration — loaded when the gateway starts, with its command-line overrides, and replaced by Settings saves — so a hand edit to the global `config.toml` applies at the next start in every session. A topic's or agent's `config.toml` and `instructions/` are read at each turn and overlaid on it, so an edit there applies to the next turn under that scope. Sessions whose topic or agent had a file of its own no longer re-read the global file live, and no longer lose command-line overrides when they do.
 - In attended sessions, `shell`, `file_edit`, `file_write` and `python_execute` ask for approval before each call by default; a `require_approval` list in configuration replaces that default. Unattended sessions still run on their grants alone.
-- Swage refuses to open a database whose schema is neither its own nor that of a release it carries forward from, including an older store it previously upgraded in place, and says what to do; it never alters a store in place.
+- Swage refuses to open a database whose schema is neither its own nor that of a release it carries forward from, including an older store it previously upgraded in place, and says what to do; it writes nothing to a store it refuses.
 
 - The shipped development-process pipelines now hold their workers across turns: build-verify and estate-unit keep one builder from restatement through build, fix rounds and a warm landing, docs-update keeps its writer likewise, and each keeps its cross-family verifier for every re-verification, so a fix round returns to the worker that holds what it built and a re-verification to the reader that derived the claims; a held worker's effort is fixed at creation, so fix rounds run at the build pin and escalation is a park and a re-brief. Every dispatch in every shipped workflow — the assembly pipelines, the commission and shakedown waves, the research sweep and the teardown audit — now writes a `[dispatch]` line to the run journal saying whether it continued a held worker or re-briefed a fresh one and why, with the staleness reading where the choice turned on it. The workflow-authoring skill documents the held-worker surface and the continue-or-re-brief rule.
 - The `workspace.path` key is removed; workspace attachments and managed scratch roots define tool scope, and local execution is no longer listed as an attached device.

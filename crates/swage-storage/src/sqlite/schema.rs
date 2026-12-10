@@ -1,9 +1,10 @@
 //! The store's schema as one definition: `schema.sql` holds every table,
 //! index, trigger and virtual table, built whole into an empty store and
 //! fingerprinted against an existing one. A store whose fingerprint is
-//! another's is never altered in place: one a carried release made is rebuilt
-//! from this definition with its rows (`release_steps`, `carry`), and any
-//! other is refused (`standing`).
+//! another's is never migrated statement by statement: one a carried
+//! release made is rebuilt from this definition with its rows, and the
+//! rebuilt store replaces its rows in one transaction (`release_steps`,
+//! `carry`); any other is refused with nothing written (`standing`).
 
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};

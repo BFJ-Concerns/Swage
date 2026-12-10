@@ -5,11 +5,11 @@
 //! built whole into a new file beside the store, every table takes the rows
 //! of its namesake by column name, and the release's [`Step`] decides what
 //! names alone cannot. A store more than one release behind is rebuilt once
-//! for each step, each rebuild reading the one before, and the store itself
-//! is only ever read: through its own file where it is whole, or through a
-//! copy of it and its write-ahead log where a killed gateway left rows in
-//! the log. So a carry that fails at any step, or is cut off while it
-//! builds, leaves every byte the release wrote.
+//! for each step, each rebuild reading the one before, and while they run
+//! the store itself is only read: through its own file where it is whole,
+//! or through a copy of it and its write-ahead log where a killed gateway
+//! left rows in the log. So a carry that fails at any step, or is cut off
+//! while it builds, leaves every byte the release wrote.
 //!
 //! The finished store then replaces the release's in one SQLite
 //! transaction: it is copied into the store page by page through SQLite's
@@ -128,7 +128,7 @@ fn build_all(
         tracing::info!(
             store = %path.display(),
             release = release.version,
-            "carrying the store forward from the release that made it"
+            "carrying the store forward from the schema this release shipped"
         );
         let target = transient(path, &index.to_string());
         build(&source, &target, next, release.step)?;
@@ -291,9 +291,11 @@ fn transient(path: &Path, which: &str) -> PathBuf {
     suffixed(path, &format!(".carrying.{which}"))
 }
 
-/// Whether a carry of the store at `path` is running: the files it builds
-/// are there. Opening a store removes any a carry cut off left, so under a
-/// gateway that has opened its store they mean a carry under way.
+/// Whether a file named as a carry names the files it builds is beside the
+/// store at `path`: a carry is running, or one was cut off, or failed and
+/// could not remove them, and no opening of the store has removed them
+/// since. Only the names are read, so this says a carry may be under way,
+/// never that one is.
 pub(super) fn in_progress(path: &Path) -> bool {
     transient_files(path).is_ok_and(|files| !files.is_empty())
 }

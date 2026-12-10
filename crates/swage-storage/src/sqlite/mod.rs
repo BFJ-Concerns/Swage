@@ -156,8 +156,9 @@ impl SqliteStorage {
         })
     }
 
-    /// Whether a carry of the store at `path` is under way, read from the
-    /// files it builds beside the store.
+    /// Whether a carry of the store at `path` may be under way: a file is
+    /// beside it under a name a carry gives the files it builds. One a carry
+    /// cut off left reads the same until the store is next opened.
     pub fn carry_in_progress(path: &Path) -> bool {
         carry::in_progress(path)
     }

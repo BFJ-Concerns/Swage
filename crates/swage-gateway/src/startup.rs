@@ -929,8 +929,10 @@ pub(crate) fn carry_data_root_store(root: &std::path::Path) -> Result<(), String
         .map_err(|error| storage_open_error(&store, &error))
 }
 
-/// Whether the store under the data root `root` is being carried forward by
-/// a gateway that holds the root.
+/// Whether the store under the data root `root` may be being carried
+/// forward: a file named as a carry names its files is beside it, which a
+/// carry under way leaves there, and so does one cut off until the store is
+/// next opened.
 pub(crate) fn data_root_carry_in_progress(root: &std::path::Path) -> bool {
     swage_storage::SqliteStorage::carry_in_progress(&root.join(STORE_FILE))
 }
