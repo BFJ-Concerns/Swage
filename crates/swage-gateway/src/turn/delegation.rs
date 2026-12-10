@@ -1326,6 +1326,7 @@ impl DelegationHandler for GatewayDelegationHandler {
             (target_resolved, browser)
         };
         let mut prompt_decision = None;
+        let mut task_names_model = false;
         let mut target_resolved = match task_definition.as_deref() {
             Some(id) => {
                 let mut definition =
@@ -1347,6 +1348,10 @@ impl DelegationHandler for GatewayDelegationHandler {
                     .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
                     prompt_decision = Some(decision);
                 }
+                task_names_model = definition
+                    .model_id
+                    .as_deref()
+                    .is_some_and(|model| !model.trim().is_empty());
                 super::apply_task_definition(target_resolved, &definition)
                     .map_err(|error| AgentError::InvalidConfig(error.to_string()))?
             }
@@ -1368,6 +1373,20 @@ impl DelegationHandler for GatewayDelegationHandler {
         let mut selection = match fixed_selection {
             Some(selection) => selection,
             None => {
+                // A new child takes its agent's chosen model; one the
+                // catalogue no longer offers refuses the delegation rather
+                // than run it on the default model.
+                if !task_names_model
+                    && let Some(refusal) = super::unavailable_definition_model(
+                        &self.state,
+                        target_agent_id,
+                        topic_id,
+                        &target_resolved.models,
+                    )
+                    .await
+                {
+                    return Err(AgentError::InvalidConfig(refusal));
+                }
                 let model = target_resolved
                     .models
                     .default_model()

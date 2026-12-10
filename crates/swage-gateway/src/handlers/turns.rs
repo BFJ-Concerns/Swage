@@ -136,8 +136,7 @@ pub async fn submit_turn(
         &state,
         config,
         req.model.as_deref(),
-        session.selected_model_id.as_deref(),
-        session.id,
+        &session,
         &req.attachments,
     )
     .await

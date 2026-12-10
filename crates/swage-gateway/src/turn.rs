@@ -666,8 +666,7 @@ async fn coordinate_turn(
         state,
         config,
         model_key.as_deref(),
-        session.selected_model_id.as_deref(),
-        session_id,
+        &session,
         &attachments,
     )
     .await?;

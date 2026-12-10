@@ -972,7 +972,56 @@ pub(super) fn ensure_selected_model_available(
         )));
     }
 
-    Ok(())
+    // The conversation's model is not sent on to another one nobody chose.
+    Err(GatewayError::ValidationError(format!(
+        "This conversation's model '{selected_model_id}' is {}. Choose another model for the \
+         conversation and send the message again.",
+        model_unavailable_reason(&config.models, selected_model_id)
+    )))
+}
+
+/// The refusal owed where `agent_id`'s definition chooses a model the
+/// catalogue no longer offers, so that its turn is not served by the
+/// default model in its place. A definition that cannot be read is judged
+/// where the turn's configuration is loaded.
+pub(crate) async fn unavailable_definition_model(
+    state: &AppState,
+    agent_id: &str,
+    topic_id: Uuid,
+    models: &swage_config::ModelCatalogConfig,
+) -> Option<String> {
+    let definition = crate::service::resolve_effective_agent_definition(
+        state.storage.as_ref(),
+        agent_id,
+        topic_id,
+    )
+    .await
+    .ok()
+    .flatten()?;
+    let model = definition
+        .definition
+        .model_id
+        .filter(|model| !model.trim().is_empty())?;
+    (!models.entries.contains_key(&model)).then(|| {
+        format!(
+            "Agent '{agent_id}' is set to use model '{model}', which is {}. Choose another \
+             model for the agent, or for this conversation, and send the message again.",
+            model_unavailable_reason(models, &model)
+        )
+    })
+}
+
+/// Why the catalogue does not offer `model_key`, in words that end a
+/// sentence naming the model.
+pub(crate) fn model_unavailable_reason(
+    models: &swage_config::ModelCatalogConfig,
+    model_key: &str,
+) -> &'static str {
+    if models.withheld.contains_key(model_key) {
+        "switched off in Settings"
+    } else {
+        "no longer offered: its provider's listing no longer names it, or it was removed"
+    }
 }
 
 #[cfg(test)]

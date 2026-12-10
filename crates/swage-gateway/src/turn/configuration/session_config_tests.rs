@@ -5,7 +5,7 @@ use swage_provider::LlmProvider;
 use swage_storage::fixtures::new_session;
 use swage_storage::model::NewThread;
 use swage_storage::store::{
-    ContextSnapshotStore, SessionStore, ThreadStore, TopicStore, TurnStore,
+    AgentDefinitionStore, ContextSnapshotStore, SessionStore, ThreadStore, TopicStore, TurnStore,
 };
 use swage_tool::session_policy::TurnAttendance;
 use tokio::sync::{Mutex, mpsc};
@@ -454,7 +454,7 @@ async fn turn_model_snapshot_records_the_effective_model_and_its_source() {
         .set_session_selected_model(session_id, Some("removed-model".to_string()))
         .await
         .expect("record stale conversation model");
-    process_turn_with_existing_turn_and_focus_and_model(
+    let error = process_turn_with_existing_turn_and_focus_and_model(
         &state,
         session_id,
         None,
@@ -470,27 +470,154 @@ async fn turn_model_snapshot_records_the_effective_model_and_its_source() {
         None,
     )
     .await
-    .expect("stale conversation-model turn should use the configured default");
-
-    let turns = storage
+    .expect_err("a conversation whose model has left the catalogue is refused");
+    assert!(
+        matches!(&error, GatewayError::ValidationError(reason)
+            if reason.contains("'removed-model'") && reason.contains("Choose another model")),
+        "{error}"
+    );
+    let turns_after = storage
         .list_turns_by_thread(thread.id)
         .await
         .expect("turns");
-    let stale_model_turn = turns.last().expect("stale conversation-model turn");
-    let stale_model_snapshot: serde_json::Value = serde_json::from_str(
-        &storage
-            .get_snapshot(stale_model_turn.id)
-            .await
-            .expect("read stale conversation-model snapshot")
-            .expect("stale conversation-model turn snapshot"),
+    assert_eq!(
+        turns_after.len(),
+        turns.len(),
+        "the refused message starts no turn on another model"
+    );
+}
+
+/// Run one message on a session of `storage` under `config`, returning the
+/// outcome and whether the provider was asked anything.
+async fn send_under<S>(
+    storage: Arc<S>,
+    session_id: uuid::Uuid,
+    config: swage_config::ResolvedConfig,
+) -> (Result<(), GatewayError>, bool)
+where
+    S: swage_storage::store::Storage + swage_storage::store::TopicStore + 'static,
+{
+    let (provider, captured_request) = CapturingProvider::new(vec![StreamChunk::Done {
+        finish_reason: None,
+    }]);
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        storage as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        crate::test_support::with_mock_provider_entries(config),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let outcome = process_turn(
+        &state,
+        session_id,
+        None,
+        TurnInput::from("hello"),
+        mpsc::unbounded_channel().0,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
     )
-    .expect("stale conversation-model snapshot json");
-    assert_eq!(
-        stale_model_snapshot["provider_visible"]["effective_model"]["catalogue_entry"],
-        "default"
+    .await
+    .map(|_| ());
+    let asked = captured_request.lock().expect("capture lock").is_some();
+    (outcome, asked)
+}
+
+fn catalogue_with_switched_off_model() -> swage_config::ResolvedConfig {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.models.default = "default".to_string();
+    config.models.entries.insert(
+        "default".to_string(),
+        swage_config::ModelEndpointConfig {
+            model_id: "default-wire".to_string(),
+            ..Default::default()
+        },
     );
-    assert_eq!(
-        stale_model_snapshot["provider_visible"]["effective_model"]["source"],
-        "configured_default"
+    config.models.withheld.insert(
+        "switched-off".to_string(),
+        swage_config::ModelEndpointConfig {
+            model_id: "switched-off-wire".to_string(),
+            offered: false,
+            ..Default::default()
+        },
     );
+    config
+}
+
+/// A conversation whose model the owner switched off is told so, and its
+/// message reaches no other model.
+#[tokio::test]
+async fn a_conversation_on_a_switched_off_model_is_told_so() {
+    let (storage, session_id) = make_storage_with_session().await;
+    storage
+        .set_session_selected_model(session_id, Some("switched-off".to_string()))
+        .await
+        .expect("select the conversation's model");
+
+    let (outcome, asked) =
+        send_under(storage, session_id, catalogue_with_switched_off_model()).await;
+
+    let error = outcome.expect_err("the turn is refused");
+    assert!(
+        matches!(&error, GatewayError::ValidationError(reason)
+            if reason.contains("'switched-off'") && reason.contains("switched off in Settings")),
+        "{error}"
+    );
+    assert!(!asked, "no provider is asked in its place");
+}
+
+/// A conversation with no model of its own, whose agent's definition
+/// chooses one the catalogue no longer offers, is refused in words naming
+/// the agent and the model rather than run on the default.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_whose_chosen_model_has_gone_is_not_run_on_the_default() {
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("general scope");
+    let session = storage
+        .create_session(swage_storage::NewSession {
+            topic_id: topic.id,
+            agent_id: "reviewer".into(),
+            origin: swage_storage::SessionOrigin::Direct,
+            metadata: None,
+            active_workspace_attachment_id: None,
+        })
+        .await
+        .expect("create session");
+    let session_id = session.id;
+    ThreadStore::create(
+        storage.as_ref(),
+        NewThread {
+            session_id,
+            agent_id: "reviewer".into(),
+        },
+    )
+    .await
+    .expect("create thread");
+    storage
+        .upsert_agent_definition(swage_storage::NewAgentDefinition {
+            id: session.agent_id.clone(),
+            topic_id: None,
+            display_name: "Agent".into(),
+            description: String::new(),
+            instructions: String::new(),
+            model_id: Some("gone".into()),
+            tool_permissions: None,
+            skills: vec![],
+            output_schema: None,
+            output_max_retries: None,
+        })
+        .await
+        .expect("store the definition");
+
+    let (outcome, asked) =
+        send_under(storage, session_id, catalogue_with_switched_off_model()).await;
+
+    let error = outcome.expect_err("the turn is refused");
+    assert!(
+        matches!(&error, GatewayError::ValidationError(reason)
+            if reason.contains("'gone'") && reason.contains(&session.agent_id)
+                && reason.contains("no longer offered")),
+        "{error}"
+    );
+    assert!(!asked, "the default model is not asked in its place");
 }
