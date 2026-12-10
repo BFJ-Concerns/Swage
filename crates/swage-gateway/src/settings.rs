@@ -687,7 +687,8 @@ pub(crate) async fn change_catalogue(
 
 /// [`change_catalogue`] within an operation that has already read provider
 /// keys, such as a listing read, so applying the change reads none of them
-/// again. A change that writes a provider credential reads afresh.
+/// again. A change that writes a provider credential, or that finds a
+/// credential the keys read rotated since, reads afresh.
 pub(crate) async fn change_catalogue_with_keys(
     state: &AppState,
     keys: &crate::provider_keys::ProviderKeys,
@@ -930,7 +931,9 @@ pub(crate) async fn change_catalogue_with_keys(
     };
     // An existing credential is rotated only once the configuration naming
     // it is written; a failed write leaves it as it was.
-    let keys = if credentials.is_empty() {
+    // Keys read before this change waited for the lock are reused only if
+    // no credential they read has changed since, here or anywhere else.
+    let keys = if credentials.is_empty() && keys.still_current().await {
         keys.clone()
     } else {
         crate::provider_keys::ProviderKeys::new(&state.secret_manager)

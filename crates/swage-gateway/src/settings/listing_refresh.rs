@@ -394,6 +394,35 @@ mod tests {
             1,
             "a save of the display name alone"
         );
+
+        // A listing read whose key was read before the credential rotated
+        // reads it again for the rebuild, so the old value is not built in.
+        let in_flight = ProviderKeys::new(&state.secret_manager);
+        in_flight
+            .key(&state.active_config().providers.entries["local"])
+            .await
+            .unwrap();
+        state
+            .secret_manager
+            .rotate_secret(
+                secret.id,
+                crate::secret::RotateSecretRequest {
+                    value: None,
+                    external_reference: Some("SWAGE_LISTING_KEY_READ_ONCE_TEST".into()),
+                    metadata: None,
+                },
+            )
+            .await
+            .unwrap();
+        *listing.lock().unwrap() = Some(models(45));
+        let before = key_reads(&state).await;
+        refresh_every_listing(&state, &in_flight, &CancellationToken::new()).await;
+        assert_eq!(state.active_config().models.entries.len(), 45);
+        assert_eq!(
+            key_reads(&state).await - before,
+            1,
+            "the rebuild after a rotation reads the key afresh"
+        );
     }
 
     fn read_config_file(home: &SwageHomeGuard) -> String {

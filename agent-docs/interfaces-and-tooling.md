@@ -720,7 +720,11 @@ through a `ProviderKeys` (`swage-gateway/src/provider_keys.rs`) the
 operation holds: every model's adapter, the voice provider and the listing
 request share that read, so a listing of hundreds of models makes one secret
 access per operation. A save that writes a provider credential reads afresh
-after the write, and each operation's keys are dropped with it.
+after the write. A listing read whose catalogue change waited behind another
+change reuses its keys for the rebuild only if no governed secret they read
+has been rotated, revoked or restored since (`ProviderKeys::still_current`,
+which reads the secret's record and not its value). Each operation's keys
+are dropped with it.
 
 For credentials sent over `http://` to a non-loopback address,
 `plaintext_credentials` applies to provider requests and model discovery.
