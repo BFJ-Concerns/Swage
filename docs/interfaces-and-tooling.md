@@ -2219,7 +2219,8 @@ headers such as `connection`, `transfer-encoding` and `content-length`,
 and headers whose original value is sensitive or masked.
 
 Known transport credential values are masked in the wrapper's view,
-including matches split across network chunks: the provider's key, the
+including matches split across network chunks and ones a JSON string
+writes with escapes: the provider's key, the
 user and password in its address, and in the address you configured each
 query value and each path segment other than the words providers' APIs
 route by (`deployments`, `completions` and the like), which are also masked wherever the address is

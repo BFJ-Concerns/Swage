@@ -3817,7 +3817,8 @@ A request passes the wrappers in file order and its reply in reverse
 header's values are joined with `, `. The URL carries the endpoint origin
 alone. Credential headers and sensitive values are withheld. Other
 headers and body bytes are shown with known transport credential values
-masked (`call_wrapper::credential_values`): credential headers, the
+masked, as written or with JSON escapes standing for their characters
+(`call_wrapper::credential_values`, `redact`): credential headers, the
 address's user and password as written and decoded, and
 `address_credentials` of the configured address `send` is given — each
 query value, and each path segment that is not one of the providers' route

@@ -1251,3 +1251,92 @@ async fn a_gemini_call_is_not_redirected_to_another_origin() {
         assert!(reached.lock().unwrap().is_empty(), "{status}");
     }
 }
+
+/// Each streaming adapter's reply carrying `text` as its content, whole and
+/// as an event stream.
+fn content_replies(text: &str) -> [(&'static str, Build, String, String); 4] {
+    [
+        (
+            "chat completions",
+            adapters()[0].1,
+            json!({"choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}]}).to_string(),
+            events(
+                &[json!({"choices": [{"index": 0, "delta": {"content": text}, "finish_reason": "stop"}]})],
+                false,
+            ),
+        ),
+        (
+            "responses",
+            adapters()[1].1,
+            json!({"status": "completed", "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}]}).to_string(),
+            events(
+                &[
+                    json!({"type": "response.output_text.delta", "delta": text}),
+                    json!({"type": "response.completed", "response": {"status": "completed"}}),
+                ],
+                true,
+            ),
+        ),
+        (
+            "anthropic",
+            adapters()[2].1,
+            json!({"type": "message", "role": "assistant", "content": [{"type": "text", "text": text}], "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1}}).to_string(),
+            events(
+                &[
+                    json!({"type": "message_start", "message": {"usage": {"input_tokens": 1, "output_tokens": 1}}}),
+                    json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                    json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+                    json!({"type": "content_block_stop", "index": 0}),
+                    json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}}),
+                    json!({"type": "message_stop"}),
+                ],
+                true,
+            ),
+        ),
+        (
+            "google",
+            adapters()[3].1,
+            json!({"candidates": [{"content": {"role": "model", "parts": [{"text": text}]}, "finishReason": "STOP"}]}).to_string(),
+            events(
+                &[json!({"candidates": [{"content": {"role": "model", "parts": [{"text": text}]}, "finishReason": "STOP"}]})],
+                false,
+            ),
+        ),
+    ]
+}
+
+/// A reply whose content repeats the address's key — as written, or with
+/// JSON escapes standing for its characters — hands on no key, streamed or
+/// not, wrapped or not.
+#[tokio::test]
+async fn reply_content_repeating_the_address_hands_on_no_key() {
+    let escaped = format!("\\u{:04x}{}", ADDRESS_KEY.as_bytes()[0], &ADDRESS_KEY[1..]);
+    for written in [ADDRESS_KEY.to_owned(), escaped] {
+        for (name, build, whole, stream) in content_replies(&format!("bad key {ADDRESS_KEY}")) {
+            let whole = whole.replace(ADDRESS_KEY, &written);
+            let stream = stream.replace(ADDRESS_KEY, &written);
+            // Each call is made unstreamed, then streamed.
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let (base_url, _paths) = endpoint(move |_| {
+                if calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    .is_multiple_of(2)
+                {
+                    response("200 OK", "application/json", &whole)
+                } else {
+                    streamed(stream.clone())
+                }
+            });
+            for wrapped in [false, true] {
+                let (_, outcome, chunks) = keyed_call(build, &base_url, wrapped).await;
+                let chunks = format!("{chunks:?}");
+                for seen in [&outcome, &chunks] {
+                    assert!(
+                        !seen.contains(ADDRESS_KEY) && seen.contains("bad key REDACTED"),
+                        "{name} {written} wrapped {wrapped}: {seen}"
+                    );
+                }
+            }
+        }
+    }
+}

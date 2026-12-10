@@ -720,13 +720,27 @@ pub fn address_masked(error: reqwest::Error, address: &str) -> reqwest::Error {
     }
 }
 
-/// `text` with every key [`address_credentials`] finds in `address` masked.
+/// `text` with every key [`address_credentials`] finds in `address`
+/// masked, as written or JSON-escaped ([`redact`]).
 pub fn mask_address_credentials(text: &str, address: &str) -> String {
+    mask_text(text, &address_secrets(address))
+}
+
+/// The keys [`address_credentials`] finds in `address`, as [`mask_text`]
+/// looks for them.
+pub(crate) fn address_secrets(address: &str) -> Vec<Bytes> {
     address_credentials(address)
-        .iter()
-        .fold(text.to_owned(), |text, part| {
-            text.replace(part.as_str(), "REDACTED")
-        })
+        .into_iter()
+        .map(Bytes::from)
+        .collect()
+}
+
+/// `text` with each of `secrets` masked, as written or JSON-escaped.
+pub(crate) fn mask_text(text: &str, secrets: &[Bytes]) -> String {
+    if secrets.is_empty() {
+        return text.to_owned();
+    }
+    String::from_utf8_lossy(&redact(text.as_bytes(), secrets, true).0).into_owned()
 }
 
 fn credential_values(request: &reqwest::Request, address: &str) -> Vec<Bytes> {
@@ -756,11 +770,61 @@ fn credential_values(request: &reqwest::Request, address: &str) -> Vec<Bytes> {
 }
 
 fn contains_credential(bytes: &[u8], secrets: &[Bytes]) -> bool {
-    secrets.iter().any(|secret| {
-        bytes
-            .windows(secret.len())
-            .any(|window| window == secret.as_ref())
+    (0..bytes.len()).any(|at| {
+        secrets
+            .iter()
+            .any(|secret| matches!(match_at(&bytes[at..], secret), Matched::Whole(_)))
     })
+}
+
+/// How far `secret` matches at the start of `bytes`.
+enum Matched {
+    /// The whole secret, in this many bytes of `bytes`.
+    Whole(usize),
+    /// `bytes` ran out partway through a match.
+    Partial,
+    No,
+}
+
+/// Match `secret` at the start of `bytes`, each of its bytes as written or,
+/// for an ASCII byte, as JSON escapes it (`\u002d`, `\/`, `\"`, `\\`),
+/// since a reply may carry a key as a JSON string escapes it.
+fn match_at(bytes: &[u8], secret: &[u8]) -> Matched {
+    let mut at = 0;
+    for &wanted in secret {
+        let Some(&next) = bytes.get(at) else {
+            return Matched::Partial;
+        };
+        if next == wanted {
+            at += 1;
+            continue;
+        }
+        if next != b'\\' || !wanted.is_ascii() {
+            return Matched::No;
+        }
+        let Some(&kind) = bytes.get(at + 1) else {
+            return Matched::Partial;
+        };
+        match kind {
+            b'u' => {
+                let Some(hex) = bytes.get(at + 2..at + 6) else {
+                    let seen = &bytes[at + 2..];
+                    let fits = seen.iter().all(u8::is_ascii_hexdigit);
+                    return if fits { Matched::Partial } else { Matched::No };
+                };
+                let value = std::str::from_utf8(hex)
+                    .ok()
+                    .and_then(|hex| u16::from_str_radix(hex, 16).ok());
+                if value != Some(u16::from(wanted)) {
+                    return Matched::No;
+                }
+                at += 6;
+            }
+            b'/' | b'"' | b'\\' if kind == wanted => at += 2,
+            _ => return Matched::No,
+        }
+    }
+    Matched::Whole(at)
 }
 
 fn visible_headers(headers: &HeaderMap, secrets: &[Bytes]) -> HeaderMap {
@@ -776,8 +840,9 @@ fn visible_headers(headers: &HeaderMap, secrets: &[Bytes]) -> HeaderMap {
     visible
 }
 
-/// Replace complete credential matches and retain a possible partial match
-/// at the end of a network chunk until the next read.
+/// Replace complete credential matches, as written or JSON-escaped
+/// ([`match_at`]), and retain a possible partial match at the end of a
+/// network chunk until the next read.
 fn redact(bytes: &[u8], secrets: &[Bytes], end: bool) -> (Vec<u8>, usize) {
     let mut output = Vec::with_capacity(bytes.len());
     let marker = b"REDACTED";
@@ -787,22 +852,21 @@ fn redact(bytes: &[u8], secrets: &[Bytes], end: bool) -> (Vec<u8>, usize) {
         marker.as_slice()
     };
     let mut consumed = 0;
-    while consumed < bytes.len() {
+    'bytes: while consumed < bytes.len() {
         let remaining = &bytes[consumed..];
-        match secrets
-            .iter()
-            .find(|secret| remaining.starts_with(secret) || (!end && secret.starts_with(remaining)))
-        {
-            Some(secret) if remaining.len() < secret.len() => break,
-            Some(secret) => {
-                output.extend_from_slice(marker);
-                consumed += secret.len();
-            }
-            None => {
-                output.push(bytes[consumed]);
-                consumed += 1;
+        for secret in secrets {
+            match match_at(remaining, secret) {
+                Matched::Whole(length) => {
+                    output.extend_from_slice(marker);
+                    consumed += length;
+                    continue 'bytes;
+                }
+                Matched::Partial if !end => break 'bytes,
+                Matched::Partial | Matched::No => {}
             }
         }
+        output.push(bytes[consumed]);
+        consumed += 1;
     }
     (output, consumed)
 }
@@ -1782,5 +1846,32 @@ mod tests {
         )
         .await;
         assert_eq!(sent.into_inner().unwrap(), 1);
+    }
+
+    /// A credential is masked in what a wrapper reads however a JSON string
+    /// escapes its characters, including an escape cut across two network
+    /// chunks.
+    #[test]
+    fn a_json_escaped_credential_is_masked() {
+        let secrets = [Bytes::from_static(b"sk-address-abcdefghijk")];
+        for written in [
+            r#"{"text":"key sk\u002daddress-abcdefghijk"}"#,
+            r#"{"text":"key \u0073\u006B-address-abcdefghijk"}"#,
+            r#"{"text":"key sk-address-abcdefghijk"}"#,
+        ] {
+            let (masked, consumed) = redact(written.as_bytes(), &secrets, true);
+            assert_eq!(consumed, written.len());
+            assert_eq!(masked, br#"{"text":"key REDACTED"}"#, "{written}");
+        }
+        let (masked, consumed) = redact(br#"key sk\u00"#, &secrets, false);
+        assert_eq!((masked.as_slice(), consumed), (&b"key "[..], 4));
+        assert_eq!(
+            redact(br#"sk\u002daddress-abcdefghijk"#, &secrets, true).0,
+            b"REDACTED"
+        );
+        assert_eq!(
+            redact(br#"sk\u002eaddress"#, &secrets, true).0,
+            br#"sk\u002eaddress"#
+        );
     }
 }

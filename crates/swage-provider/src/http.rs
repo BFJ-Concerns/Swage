@@ -385,7 +385,7 @@ pub(crate) fn sse_stream_from_bytes(
     wrapped: bool,
     address: &str,
 ) -> impl Stream<Item = Result<SseEvent, ProviderError>> + Send + 'static {
-    let credentials = crate::call_wrapper::address_credentials(address);
+    let credentials = crate::call_wrapper::address_secrets(address);
     let address = address.to_owned();
     spawn_stream_forwarder(move |tx| async move {
         let mut buffer = Vec::new();
@@ -428,11 +428,7 @@ pub(crate) fn sse_stream_from_bytes(
                     }
                 };
                 let event = parse_sse_block(block).map(|mut event| {
-                    for credential in &credentials {
-                        if event.data.contains(credential.as_str()) {
-                            event.data = event.data.replace(credential.as_str(), "REDACTED");
-                        }
-                    }
+                    event.data = crate::call_wrapper::mask_text(&event.data, &credentials);
                     event
                 });
                 buffer.clear();
