@@ -1715,8 +1715,8 @@ pub fn ending_account_start<T>(turn_rows: &[T], row: impl Fn(&T) -> TurnRow) -> 
 }
 
 /// The call the nested call at `index` was made under: among a turn's
-/// `records`, the latest call of its parent's id started at or before it,
-/// else the earliest call of that id. A call id can recur within a turn,
+/// `records`, in the order a turn lists them, the latest call of its
+/// parent's id started at or before it, else the earliest call of that id. A call id can recur within a turn,
 /// so the parent's id alone does not say which call it was. `None` where
 /// the call names no parent or no record carries the parent's id.
 pub fn enclosing_call(records: &[ToolCallRecord], index: usize) -> Option<usize> {
@@ -1728,9 +1728,16 @@ pub fn enclosing_call(records: &[ToolCallRecord], index: usize) -> Option<usize>
             .enumerate()
             .filter(move |(other, record)| *other != index && record.call_id == parent)
     };
+    // Of calls started at one instant, the one listed first: a later call
+    // of the parent's id starts only after the parent's round has ended,
+    // so where clocks tie, the parent is the earlier.
     candidates()
         .filter(|(_, record)| record.created_at <= call.created_at)
-        .max_by_key(|(_, record)| record.created_at)
+        .max_by(|(left, a), (right, b)| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| right.cmp(left))
+        })
         .or_else(|| candidates().min_by_key(|(_, record)| record.created_at))
         .map(|(other, _)| other)
 }
@@ -1747,6 +1754,25 @@ pub fn outermost_call(records: &[ToolCallRecord], index: usize) -> usize {
         owner = parent;
     }
     owner
+}
+
+/// Where the call at `index` comes in its round: the positions of the calls
+/// it was made under, outermost first, then its own. A nested call's
+/// position counts among the calls of the call that made it, so ordering by
+/// this places every call after the call that made it and before that
+/// call's next sibling. The walk is bounded as [`outermost_call`]'s is.
+pub fn call_order(records: &[ToolCallRecord], index: usize) -> Vec<i32> {
+    let mut order = vec![records[index].position];
+    let mut owner = index;
+    for _ in 0..records.len() {
+        let Some(parent) = enclosing_call(records, owner) else {
+            break;
+        };
+        order.push(records[parent].position);
+        owner = parent;
+    }
+    order.reverse();
+    order
 }
 
 /// A tool call within a turn — persisted for conversation history.

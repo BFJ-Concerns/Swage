@@ -2471,8 +2471,9 @@ impl Agent {
                         }
                     }
 
+                    // By the result's place: calls of a round can share an id.
                     if !result_images.is_empty() {
-                        round_result_images.push((call.call_id.clone(), result_images));
+                        round_result_images.push((tool_results.len(), result_images));
                     }
                     tool_results.push(ToolResult {
                         call_id: call.call_id.clone(),
@@ -2573,8 +2574,8 @@ impl Agent {
                 native_replay,
             );
             if let Some(results) = tool_messages.last_mut() {
-                for (call_id, images) in round_result_images {
-                    *results = results.clone().with_result_images(&call_id, images);
+                for (position, images) in round_result_images {
+                    *results = results.clone().with_images_at_result(position, images);
                 }
             }
             let mut updated_messages = llm_request.messages.clone();

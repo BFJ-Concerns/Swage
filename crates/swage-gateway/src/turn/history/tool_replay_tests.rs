@@ -1128,6 +1128,81 @@ fn nested_calls_go_back_with_the_call_of_a_reused_id_that_made_them() {
     assert_eq!(rounds, [vec!["same", "nested-a"], vec!["same", "nested-b"]]);
 }
 
+fn replayed_round_calls(replay: &[swage_core::ChatMessage]) -> Vec<Vec<String>> {
+    replay
+        .iter()
+        .filter_map(|message| message.tool_replay())
+        .filter(|parts| {
+            parts
+                .iter()
+                .any(|part| matches!(part, swage_core::ToolReplayPart::ToolCall { .. }))
+        })
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|part| match part {
+                    swage_core::ToolReplayPart::ToolCall { call_id, .. } => Some(call_id.clone()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// A nested call's position counts among the calls of the call that made
+/// it, so it goes back after that call and before the next call of the
+/// round, however its position compares with theirs.
+#[test]
+fn a_nested_call_goes_back_after_the_call_that_made_it() {
+    let started = chrono::Utc::now();
+    let call = |call_id: &str, parent: Option<&str>, round, position, after: i64| ToolCallRecord {
+        provider_round: round,
+        position,
+        created_at: started + chrono::TimeDelta::seconds(after),
+        parent_call_id: parent.map(str::to_owned),
+        ..complete_replay_record(call_id)
+    };
+    let records = vec![
+        call("read", None, 1, 0, 0),
+        call("python", None, 1, 1, 1),
+        call("nested-0", Some("python"), 0, 0, 2),
+        call("nested-1", Some("python"), 0, 1, 3),
+        call("after", None, 1, 2, 4),
+    ];
+
+    let replay = compact_tool_replay_messages(&records).expect("valid replay");
+    assert_eq!(
+        replayed_round_calls(&replay),
+        [vec!["read", "python", "nested-0", "nested-1", "after"]]
+    );
+}
+
+/// Where a nested call, its parent and a later call reusing the parent's
+/// id were stored with one timestamp, the nested call goes back with its
+/// parent, which started first.
+#[test]
+fn a_nested_call_stored_at_its_parents_instant_stays_with_its_parent() {
+    let at = chrono::Utc::now();
+    let call = |call_id: &str, parent: Option<&str>, round, position| ToolCallRecord {
+        provider_round: round,
+        position,
+        created_at: at,
+        parent_call_id: parent.map(str::to_owned),
+        ..complete_replay_record(call_id)
+    };
+    let records = vec![
+        call("nested", Some("same"), 0, 0),
+        call("same", None, 1, 0),
+        call("same", None, 2, 0),
+    ];
+
+    let replay = compact_tool_replay_messages(&records).expect("valid replay");
+    assert_eq!(
+        replayed_round_calls(&replay),
+        [vec!["same", "nested"], vec!["same"]]
+    );
+}
+
 fn complete_replay_record(call_id: &str) -> ToolCallRecord {
     ToolCallRecord {
         admitted_as: None,
