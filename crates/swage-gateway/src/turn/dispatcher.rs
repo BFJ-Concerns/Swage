@@ -2683,10 +2683,16 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let workspace = root.path().join("workspace");
             std::fs::create_dir(&workspace).unwrap();
+            // A data root holds its placement file from the gateway's start.
+            // Where `TMPDIR` is anywhere but `/tmp` the command is granted
+            // it, and the data root beneath it, so the file must be there.
+            let data_root = root.path().join("config");
+            std::fs::create_dir(&data_root).unwrap();
+            swage_config::ProviderCallPlacement::settle(&data_root).unwrap();
             let (state, session_id) = crate::test_support::make_state_with_storage_and_root(
                 Vec::new(),
                 Arc::new(MockStorage::new()),
-                Some(root.path().join("config")),
+                Some(data_root),
             )
             .await;
             let mut config = swage_config::ResolvedConfig::default();
