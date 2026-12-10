@@ -355,7 +355,8 @@ async fn turn_model_snapshot_records_the_effective_model_and_its_source() {
         crate::turn::TurnAuthority::New(None),
         TurnAttendance::Attended,
         None,
-        Some("fast".to_string()),
+        // A request reaches the turn by the key its name resolved to.
+        Some("alternate".to_string()),
     )
     .await
     .expect("selected turn should complete");
@@ -497,6 +498,19 @@ async fn send_under<S>(
 where
     S: swage_storage::store::Storage + swage_storage::store::TopicStore + 'static,
 {
+    send_input_under(storage, session_id, config, TurnInput::from("hello")).await
+}
+
+/// Run `input` on a session of `storage` under `config`, as [`send_under`].
+async fn send_input_under<S>(
+    storage: Arc<S>,
+    session_id: uuid::Uuid,
+    config: swage_config::ResolvedConfig,
+    input: TurnInput,
+) -> (Result<(), GatewayError>, bool)
+where
+    S: swage_storage::store::Storage + swage_storage::store::TopicStore + 'static,
+{
     let (provider, captured_request) = CapturingProvider::new(vec![StreamChunk::Done {
         finish_reason: None,
     }]);
@@ -512,7 +526,7 @@ where
         &state,
         session_id,
         None,
-        TurnInput::from("hello"),
+        input,
         mpsc::unbounded_channel().0,
         Arc::new(Mutex::new(SubscriptionState::new(true))),
         None,
@@ -768,4 +782,171 @@ async fn a_conversation_without_a_chosen_model_keeps_the_one_it_started_on() {
         "{error}"
     );
     assert!(!asked, "the new default is not asked in its place");
+}
+
+/// A model chosen with a message becomes the conversation's as its turn
+/// runs, and the turn runs on it.
+#[tokio::test]
+async fn a_model_chosen_with_a_message_serves_it_and_stays() {
+    let (storage, session_id) = make_storage_with_session().await;
+    let mut config = catalogue_with_switched_off_model();
+    config.models.entries.insert(
+        "chosen".to_string(),
+        swage_config::ModelEndpointConfig {
+            model_id: "chosen-wire".to_string(),
+            ..Default::default()
+        },
+    );
+
+    let (outcome, asked) = send_input_under(
+        Arc::clone(&storage),
+        session_id,
+        config,
+        TurnInput::from("hello").with_model_choice(Some("chosen".into())),
+    )
+    .await;
+
+    outcome.expect("the turn runs on the chosen model");
+    assert!(asked);
+    let session = storage.get_session(session_id).await.unwrap().unwrap();
+    assert_eq!(session.selected_model_id.as_deref(), Some("chosen"));
+}
+
+/// A key chosen for the conversation names the model it named when it was
+/// chosen: once that model has gone and another answers to the key as an
+/// alias, the message is refused rather than sent to the other model.
+#[tokio::test]
+async fn a_chosen_key_that_became_an_alias_reaches_no_other_model() {
+    let (storage, session_id) = make_storage_with_session().await;
+    let mut config = catalogue_with_switched_off_model();
+    config.models.entries.get_mut("default").unwrap().aliases = vec!["chosen".into()];
+
+    let (outcome, asked) = send_input_under(
+        Arc::clone(&storage),
+        session_id,
+        config,
+        TurnInput::from("hello").with_model_choice(Some("chosen".into())),
+    )
+    .await;
+
+    let error = outcome.expect_err("the choice is refused");
+    assert!(
+        matches!(&error, GatewayError::ValidationError(reason)
+            if reason.contains("'chosen'") && reason.contains("alias")),
+        "{error}"
+    );
+    assert!(!asked, "the aliased model is not asked in its place");
+    let session = storage.get_session(session_id).await.unwrap().unwrap();
+    assert_eq!(session.selected_model_id, None);
+}
+
+/// A first turn whose record cannot be written leaves the conversation's
+/// model unset with it, and ends as it ended rather than as a failure; the
+/// next turn sets the model with its record.
+#[tokio::test]
+async fn a_first_turn_sets_its_model_only_with_its_record() {
+    let (storage, session_id) = make_storage_with_session().await;
+    storage.fail_snapshot_writes();
+
+    let (outcome, asked) = send_under(
+        Arc::clone(&storage),
+        session_id,
+        catalogue_with_switched_off_model(),
+    )
+    .await;
+    outcome.expect("the turn ends as it ended");
+    assert!(asked);
+    let session = storage.get_session(session_id).await.unwrap().unwrap();
+    assert_eq!(session.selected_model_id, None);
+    let thread = ThreadStore::list_by_session(storage.as_ref(), session_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let turns = storage.list_turns_by_thread(thread.id).await.unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_ne!(turns[0].state, swage_storage::TurnState::Failed);
+    assert!(storage.get_snapshot(turns[0].id).await.unwrap().is_none());
+}
+
+#[test]
+fn a_key_resolves_by_itself_and_a_name_by_key_or_alias() {
+    let mut config = catalogue_with_switched_off_model();
+    config.models.entries.get_mut("default").unwrap().aliases = vec!["friendly".into()];
+
+    assert_eq!(
+        resolve_offered_model_key(&config, "default").unwrap(),
+        "default"
+    );
+    for (key, expected) in [
+        ("friendly", "only an alias"),
+        ("switched-off", "switched off in Settings"),
+        ("gone", "is not offered"),
+    ] {
+        let error = resolve_offered_model_key(&config, key).unwrap_err();
+        assert!(error.to_string().contains(expected), "{key}: {error}");
+    }
+    assert_eq!(
+        resolve_requested_turn_model(&config, "friendly").unwrap(),
+        "default"
+    );
+}
+
+/// The refusal of a conversation whose model has gone tells the person what
+/// to do in words true of what they tried.
+#[test]
+fn a_model_refusal_names_a_remedy_for_what_was_tried() {
+    let config = catalogue_with_switched_off_model();
+    let session = swage_storage::Session {
+        selected_model_id: Some("gone".into()),
+        ..swage_storage::fixtures::session(uuid::Uuid::new_v4())
+    };
+    for (model_use, remedy) in [
+        (ModelUse::Message, "send the message again"),
+        (ModelUse::Image, "then attach the image again"),
+        (ModelUse::ReplyControl, "then use the control again"),
+    ] {
+        let error = conversation_model_config(config.clone(), &session, model_use).unwrap_err();
+        assert!(error.to_string().contains(remedy), "{error}");
+    }
+}
+
+/// A request that waited for its turn runs on the key it was admitted with:
+/// when that model has gone and another answers to the key as an alias,
+/// the turn is refused rather than run on the other model.
+#[tokio::test]
+async fn a_waiting_request_runs_on_its_admitted_key_or_not_at_all() {
+    let (provider, captured_request) = CapturingProvider::new(vec![StreamChunk::Done {
+        finish_reason: None,
+    }]);
+    let (storage, session_id) = make_storage_with_session().await;
+    let mut config = catalogue_with_switched_off_model();
+    config.models.entries.get_mut("default").unwrap().aliases = vec!["admitted".into()];
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        crate::test_support::with_mock_provider_entries(config),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+
+    let error = process_turn_with_existing_turn_and_focus_and_model(
+        &state,
+        session_id,
+        None,
+        "queued".to_string(),
+        mpsc::unbounded_channel().0,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+        None,
+        None,
+        crate::turn::TurnAuthority::New(None),
+        TurnAttendance::Unattended,
+        None,
+        Some("admitted".to_string()),
+    )
+    .await
+    .expect_err("the request is refused");
+    assert!(error.to_string().contains("'admitted'"), "{error}");
+    assert!(captured_request.lock().expect("capture lock").is_none());
 }

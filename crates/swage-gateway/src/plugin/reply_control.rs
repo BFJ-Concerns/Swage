@@ -1820,6 +1820,46 @@ mod tests {
         .expect("runs");
         assert_eq!(counted.message, "12");
     }
+
+    /// A conversation whose model has gone still offers and runs a control
+    /// that calls no model.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_control_that_calls_no_model_runs_after_the_model_has_gone() {
+        let fixture = fixture().await;
+        fixture
+            .storage
+            .set_session_selected_model(fixture.session_id, Some("gone".into()))
+            .await
+            .unwrap();
+
+        let offered = list_offered(&fixture.state, fixture.session_id)
+            .await
+            .expect("controls are offered");
+        assert!(!offered.controls.is_empty());
+        let counted = invoke(
+            &fixture.state,
+            call(&fixture, fixture.reply_id, "count", 1, None),
+        )
+        .await
+        .expect("runs without the model");
+        assert_eq!(counted.message, "12");
+    }
+
+    #[test]
+    fn a_configuration_the_person_can_mend_is_a_refusal() {
+        assert!(matches!(
+            configuration_error(GatewayError::ValidationError("model".into())),
+            ReplyControlError::Refused(_)
+        ));
+        assert!(matches!(
+            configuration_error(GatewayError::ConfigError("scope file".into())),
+            ReplyControlError::Refused(_)
+        ));
+        assert!(matches!(
+            configuration_error(GatewayError::RuntimeError("store".into())),
+            ReplyControlError::Internal(_)
+        ));
+    }
 }
 
 #[cfg(test)]

@@ -375,3 +375,68 @@ async fn a_reply_control_reads_the_conversation_s_model() {
     .unwrap();
     assert_eq!(result.message, "session true");
 }
+
+/// A control on a conversation whose model has gone asks no other model in
+/// its place: a completion naming no model is refused in words that say
+/// what to do, and nothing reaches a provider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_completion_on_a_gone_model_is_refused_not_redirected() {
+    let (install_url, install_seen) = endpoint("installation").await;
+    let mut config = ResolvedConfig::default();
+    config.models.default = "install".into();
+    config.providers.entries.insert(
+        "install".into(),
+        swage_config::ProviderEndpointConfig {
+            protocol: swage_config::Protocol::OpenAi,
+            base_url: Some(install_url),
+            ..Default::default()
+        },
+    );
+    config.models.entries.insert(
+        "install".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: "install".into(),
+            model_id: "shared-upstream".into(),
+            aliases: vec!["writer".into()],
+            ..Default::default()
+        },
+    );
+    let fixture = fixture(config.clone()).await;
+    let state = &fixture.state;
+    state.replace_provider(
+        crate::startup::create_state_provider(
+            state,
+            &config,
+            &crate::provider_keys::ProviderKeys::new(&state.secret_manager),
+        )
+        .await,
+    );
+    fixture
+        .storage
+        .set_session_selected_model(fixture.session_id, Some("gone".into()))
+        .await
+        .unwrap();
+
+    let offer = list_offered(state, fixture.session_id)
+        .await
+        .unwrap()
+        .controls
+        .remove(0);
+    let error = invoke_offered(
+        state,
+        fixture.session_id,
+        fixture.reply_id,
+        &offer.function,
+        InvokeOfferedReplyControlRequest {
+            binding: offer.binding,
+            text: None,
+        },
+    )
+    .await
+    .expect_err("the completion is refused");
+    assert!(
+        error.to_string().contains("then use the control again"),
+        "{error}"
+    );
+    assert!(install_seen.lock().unwrap().is_empty());
+}
