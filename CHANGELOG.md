@@ -338,7 +338,9 @@ All notable changes to Swage are documented in this file.
 - A local model's `<think>…</think>` block at the start of a reply is shown
   and kept as its reasoning, and no longer sent on as what it said.
 - A summary of earlier tool rounds is written by a model that has read the
-  person's request those rounds answer.
+  person's request those rounds answer. The summariser is told which of the
+  messages it reads stays after the summary, and is no longer told that a
+  message it replaces stays.
 - On a busy machine, a plugin's hook or added step is no longer cancelled
   by the stop of the entry the same plugin ran before it. Such a hook's
   rewrite was skipped, or a tool call was refused with "the plugin's

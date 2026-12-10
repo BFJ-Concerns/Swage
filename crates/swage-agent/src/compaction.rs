@@ -476,8 +476,23 @@ async fn try_summarise(
     let removed = read.len() - usize::from(carried.is_some());
 
     // Each message opens with who it is from, so that the summariser can
-    // tell a rule the user set from a remark of the assistant's.
-    let old_text = transcript_for_model_context(&read);
+    // tell a rule the user set from a remark of the assistant's. The message
+    // that outlives the summary is marked where it stands, and only it: the
+    // mark is all that tells the summariser a message stays.
+    let old_text = messages[..cut]
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.role() != Role::System)
+        .map(|(index, message)| {
+            let entry = transcript_for_model_context(std::slice::from_ref(message));
+            if Some(index) == carried {
+                format!("<message_that_stays>\n{entry}\n</message_that_stays>")
+            } else {
+                entry
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
 
     // Each part sits in the tags the instruction names, so that nothing in
     // the conversation is read as the summariser's own instruction. The
@@ -749,11 +764,10 @@ fn opening_person(messages: &[ChatMessage], start: usize) -> Option<usize> {
 /// `cut`: the one the kept messages must open with ([`opening_person`]), or
 /// else the last the earlier part holds where only tool rounds follow it
 /// there, as when a turn stopped mid-loop and the person wrote again. The
-/// summariser is told that a part ending on a request's rounds leaves the
-/// request in the conversation, so the cut keeps it in either case. A part
-/// ending on a person's message with nothing after it is summarised whole:
-/// keeping that message would leave nothing to summarise where it is the
-/// part's only content.
+/// request marks this message for the summariser as the one that stays. A
+/// part ending on a person's message with nothing after it is summarised
+/// whole, unmarked: keeping that message would leave nothing to summarise
+/// where it is the part's only content.
 fn outliving_request(messages: &[ChatMessage], cut: usize) -> Option<usize> {
     opening_person(messages, cut).or_else(|| {
         let earlier = &messages[..cut.min(messages.len())];
@@ -1735,13 +1749,16 @@ mod tests {
             .split("<conversation_to_summarise>")
             .nth(1)
             .expect("the conversation is in its tags");
+        // The request is marked as the message that stays, where it stands,
+        // ahead of the rounds the summary replaces.
         let asked = transcript
-            .find("read the fixtures and compare them")
-            .expect("the summariser reads the request the rounds answer");
+            .find("<message_that_stays>\n[user] read the fixtures and compare them\n</message_that_stays>")
+            .expect("the summariser reads the request the rounds answer, marked as staying");
         assert!(
             asked < transcript.find("contents of first").unwrap(),
             "the request comes before its rounds: {transcript}"
         );
+        assert_eq!(transcript.matches("<message_that_stays>").count(), 1);
         // The request is kept in the conversation, so the summary replaces
         // only the rounds it summarises.
         let kept_request = outcome
@@ -1793,7 +1810,37 @@ mod tests {
         assert_eq!(texts[2], "second request", "{texts:?}");
         assert_eq!(outcome.removed, 2);
         let request = provider.requests.lock().unwrap()[0].messages[0].text_content();
-        assert!(request.contains("first request"), "{request}");
+        assert!(
+            request.contains("<message_that_stays>\n[user] first request\n</message_that_stays>"),
+            "{request}"
+        );
+    }
+
+    /// A part ending on a person's message with nothing after it is
+    /// replaced whole, so the request marks no message as staying.
+    #[tokio::test]
+    async fn a_part_replaced_whole_marks_no_message_as_staying() {
+        let messages = vec![
+            text_msg(Role::User, "first"),
+            text_msg(Role::User, "a notice"),
+            text_msg(Role::User, "second"),
+            text_msg(Role::Assistant, "answer"),
+        ];
+        let provider = SummaryProvider::new("summary");
+        let outcome = try_summarise(messages.clone(), provider.as_ref(), None, None, None).await;
+        let request = provider.requests.lock().unwrap()[0].messages[0].text_content();
+        let transcript = request
+            .split("<conversation_to_summarise>")
+            .nth(1)
+            .expect("the conversation is in its tags");
+        assert!(!transcript.contains("<message_that_stays>"), "{transcript}");
+        assert!(
+            outcome
+                .messages
+                .iter()
+                .all(|message| message.text_content() != "a notice"),
+            "the unmarked message is replaced"
+        );
     }
 
     #[tokio::test]
@@ -2065,7 +2112,11 @@ mod tests {
             ),
             "{prompt}"
         );
-        for tag in ["conversation_to_summarise", "requested_focus"] {
+        for tag in [
+            "conversation_to_summarise",
+            "message_that_stays",
+            "requested_focus",
+        ] {
             assert!(SUMMARY_INSTRUCTIONS.contains(&format!("`{tag}`")), "{tag}");
         }
         assert_eq!(
