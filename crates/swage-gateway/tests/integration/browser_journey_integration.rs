@@ -529,6 +529,102 @@ async fn a_page_going_on_to_another_site_waits_for_its_decision() {
     host.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_browser_call_keeps_the_action_that_landed_on_the_page() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().expect("temporary browser root");
+    let mut config = browser_config(&binary, temp.path(), "127.0.0.1".into());
+    config.allow_hosts.push("localhost".into());
+    let host = FixtureBrowser::new(config);
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let scope = storage.general_scope().await.unwrap();
+    let session = swage_storage::SessionStore::create_session(
+        storage.as_ref(),
+        swage_storage::fixtures::new_session(scope.id),
+    )
+    .await
+    .unwrap();
+    let turn = Arc::new(host.turn(&session.id.to_string()));
+    let form = turn.navigate(&fixture.url("/form")).await.unwrap();
+    let send = extract_ref_for_name(&form.output, "Send").unwrap();
+    let tools = swage_gateway::tool::browser::browser_tools(Some(turn));
+    let act = tools
+        .iter()
+        .find(|tool| tool.name() == "browser_act")
+        .unwrap();
+    let mut base = swage_tool::context::MockToolContext::new("agent", session.id.to_string());
+    base.working_directory = temp.path().to_owned();
+    base.call_id = Some("submit-form".into());
+    base.turn_id = Some(uuid::Uuid::new_v4());
+    let (ws, _) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = swage_gateway::tool_executor::GatewayToolContext::new(&base, ws, storage.clone());
+
+    {
+        let call = act.execute(json!({"action": "click", "ref": send}), &ctx);
+        tokio::pin!(call);
+        let request_landed = async {
+            while fixture.landed() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            // Keep polling through delivery of Chromium's input reply,
+            // during the page-settling pause that follows it.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        tokio::select! {
+            biased;
+            result = &mut call => panic!("call ended before cancellation: {result:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(10), request_landed) => {
+                result.expect("form submission reached its server");
+            }
+        }
+    }
+
+    let event = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let mut events = storage
+                .list_audit_events_by_session(session.id)
+                .await
+                .unwrap();
+            if !events.is_empty() {
+                assert_eq!(events.len(), 1);
+                break events.pop().unwrap();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the cancelled call's landed action is recorded");
+    assert_eq!(event.event_kind, "browser_click");
+    assert_eq!(event.metadata["call_id"], "submit-form");
+    assert_eq!(event.metadata["turn_id"], base.turn_id.unwrap().to_string());
+    assert_eq!(event.metadata["target_name"], "Send");
+    assert!(event.metadata["url_after"].is_null());
+    assert!(event.metadata["artifacts"]["full_snapshot"].is_null());
+    assert_eq!(fixture.landed(), 1);
+
+    act.execute(json!({"action": "scroll", "direction": "down"}), &ctx)
+        .await
+        .unwrap();
+    let events = storage
+        .list_audit_events_by_session(session.id)
+        .await
+        .unwrap();
+    let scroll = events
+        .iter()
+        .find(|event| event.event_kind == "browser_scroll")
+        .unwrap();
+    assert!(
+        scroll.summary.starts_with("scrolled "),
+        "{}",
+        scroll.summary
+    );
+    host.shutdown().await;
+}
+
 /// A site refused, or left unanswered, leaves the page on the document it
 /// had: a navigation's redirect, a form's submission and a navigation the
 /// page starts by itself once no call is running all fail without
