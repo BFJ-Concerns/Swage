@@ -309,6 +309,11 @@ impl GatewayDelegatedContextAssembler {
         let turn = self.state.storage.get_turn(turn_id).await?.ok_or_else(|| {
             AgentError::InvalidConfig(format!("delegated turn {turn_id} is missing"))
         })?;
+        // The brief that opens the child's turn is not yet among its
+        // thread's stored messages, so it takes the time the turn began
+        // here; its earlier turns carry theirs from the history rebuild.
+        let delegated_history =
+            swage_context::turn_time::opening_stamped(delegated_history, turn.created_at);
         let conversation_position = crate::plugin::conversation_position::for_turn(
             self.state.storage.as_ref(),
             session,

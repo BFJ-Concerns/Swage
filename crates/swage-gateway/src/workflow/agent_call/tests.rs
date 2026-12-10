@@ -747,15 +747,20 @@ async fn workflow_journal_preserves_and_recomposes_call_scoped_context() {
                 1,
             )),
         );
-        // Each call reads the clock when it is composed, so the two calls'
-        // times may differ by a second.
-        if let Some(current_time) = report["elements"].as_array_mut().and_then(|elements| {
-            elements
-                .iter_mut()
-                .find(|element| element["name"] == "current_time")
-        }) {
-            current_time["full_text"] = Value::String("<call time>".to_owned());
-        }
+        // Each call's turn begins at its own time, which its opening
+        // message carries, so the two calls' times may differ by a second.
+        let history = report["elements"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|element| element["name"] == "history")
+            .expect("history element");
+        let text = history["full_text"].as_str().expect("history text");
+        let (before, after) = text
+            .split_once("Current time: ")
+            .expect("the call's opening carries its time");
+        let after = &after["2026-01-01 00:00:00 UTC".len()..];
+        history["full_text"] = Value::String(format!("{before}Current time: <call time>{after}"));
         reports.push(report);
     }
     assert_ne!(
@@ -2276,7 +2281,9 @@ async fn declared_fallback_model_retries_only_before_output_and_records_the_serv
             requests[0]
                 .messages
                 .iter()
-                .filter(|message| message.text_content() == "answer")
+                .filter(|message| {
+                    message.text_content().split("\n\nCurrent time: ").next() == Some("answer")
+                })
                 .count(),
             1,
             "an unknown primary must pass the original prompt to its fallback exactly once"
@@ -2369,7 +2376,9 @@ async fn declared_fallback_model_retries_only_before_output_and_records_the_serv
             requests[1]
                 .messages
                 .iter()
-                .filter(|message| message.text_content() == "answer")
+                .filter(|message| {
+                    message.text_content().split("\n\nCurrent time: ").next() == Some("answer")
+                })
                 .count(),
             1,
             "the fallback must reuse the primary prompt rather than append it again"

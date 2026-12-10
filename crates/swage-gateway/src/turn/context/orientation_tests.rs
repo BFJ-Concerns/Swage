@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use swage_core::StreamChunk;
+use swage_core::{Role, StreamChunk};
 use swage_storage::fixtures::new_session;
 use swage_storage::model::NewWorkspaceAttachment;
 use swage_storage::store::{SessionStore, TopicStore, WorkspaceAttachmentStore};
@@ -124,8 +124,12 @@ async fn orientation_environment_includes_subdirectory_placement_with_its_write_
     }
 }
 
+/// Each turn's opening message carries the time the turn began, to the
+/// second, and a later turn sends what the earlier one sent, its time
+/// included, unchanged ahead of what it adds: a provider's prompt cache
+/// holds the whole of the earlier request.
 #[tokio::test]
-async fn orientation_each_turn_carries_current_seconds_and_keeps_orientation_identical() {
+async fn each_turn_carries_its_time_and_a_later_turn_repeats_the_earlier_request() {
     let reply = vec![
         StreamChunk::Delta {
             content: "done".into(),
@@ -138,7 +142,6 @@ async fn orientation_each_turn_carries_current_seconds_and_keeps_orientation_ide
     let (state, session_id, _) =
         make_state_with_tool_provider_and_storage(Arc::new(provider)).await;
     let mut times = Vec::new();
-    let mut orientations = Vec::new();
     for index in 0..2 {
         if index > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
@@ -158,41 +161,38 @@ async fn orientation_each_turn_carries_current_seconds_and_keeps_orientation_ide
         .unwrap();
         let after = chrono::Utc::now();
         let requests = captured.lock().unwrap();
-        let request = requests.last().unwrap();
-        let texts = request
-            .messages
-            .iter()
-            .map(ChatMessage::text_content)
-            .collect::<Vec<_>>();
-        let text = texts.iter().find(|text| text.starts_with("Current time: "));
-        assert!(
-            text.is_some(),
-            "provider context has no current time: {texts:?}"
-        );
-        let time = chrono::NaiveDateTime::parse_from_str(
-            text.unwrap().trim_start_matches("Current time: "),
-            "%Y-%m-%d %H:%M:%S UTC",
-        )
-        .expect("UTC time to the second")
-        .and_utc();
+        let opening = requests.last().unwrap().messages.last().unwrap().clone();
+        assert_eq!(opening.role(), Role::User);
+        let text = opening.text_content();
+        let (asked, stamp) = text
+            .split_once("\n\nCurrent time: ")
+            .unwrap_or_else(|| panic!("the opening message carries no time: {text:?}"));
+        assert_eq!(asked, "What time is it?");
+        let time = chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S UTC")
+            .expect("UTC time to the second")
+            .and_utc();
         assert!(
             time >= before && time < after + chrono::Duration::seconds(1),
             "{time} must be at or after {before} and less than one second after {after}"
         );
         times.push(time);
-        orientations.push(
-            texts
-                .into_iter()
-                .find(|text| text.contains("## Where you are"))
-                .expect("orientation"),
-        );
     }
     assert!(
         times[1] > times[0],
         "a later turn must refresh the clock: {times:?}"
     );
+    let requests = captured.lock().unwrap();
+    let sent = |request: &swage_core::CompletionRequest| {
+        request
+            .messages
+            .iter()
+            .map(|message| (message.role(), message.content().to_vec()))
+            .collect::<Vec<_>>()
+    };
+    let (first, second) = (sent(&requests[0]), sent(&requests[1]));
     assert_eq!(
-        orientations[0], orientations[1],
-        "orientation must remain byte-identical"
+        second[..first.len()],
+        first[..],
+        "the later turn must send the earlier request unchanged ahead of what it adds"
     );
 }

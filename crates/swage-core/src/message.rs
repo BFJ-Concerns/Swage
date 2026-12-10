@@ -252,6 +252,12 @@ impl ChatMessage {
         })
     }
 
+    /// This message with `text` as a further part after its content.
+    pub fn with_text_part(mut self, text: impl Into<String>) -> Self {
+        self.0.content.push(ContentPart::Text { text: text.into() });
+        self
+    }
+
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.0.name = Some(name.into());
         self

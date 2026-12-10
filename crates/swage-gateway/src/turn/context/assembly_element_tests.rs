@@ -171,8 +171,8 @@ fn named_assembly_elements_include_prompts_skills_memory_and_history() {
         None,
     );
 
-    // Baseline, clock, prompts, skills, memory, and history.
-    assert_eq!(elements.len(), 7);
+    // Baseline, working norms, prompts, skills, memory, and history.
+    assert_eq!(elements.len(), 6);
     let names: Vec<&str> = elements.iter().map(|e| e.name()).collect();
     assert!(
         names.contains(&"orientation"),
@@ -209,7 +209,7 @@ fn elements_built_without_memory_omit_the_memory_element() {
         None,
     );
 
-    assert_eq!(elements.len(), 6);
+    assert_eq!(elements.len(), 5);
     // PromptsElement with empty rules produces no messages; the orientation
     // baseline is what keeps an unconfigured session's context non-empty.
     let orientation = elements.iter().find(|e| e.name() == "orientation").unwrap();

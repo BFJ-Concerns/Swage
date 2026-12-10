@@ -670,7 +670,9 @@ mod tests {
                 BTreeSet::new(),
                 BTreeMap::new(),
             )),
-            Box::new(crate::current_time::CurrentTimeElement::new(now)),
+            Box::new(crate::history::HistoryElement::new(vec![
+                crate::turn_time::stamped(ChatMessage::new(swage_core::Role::User, "Hello"), now),
+            ])),
         ];
         let output = crate::assembly::assemble(
             &elements,

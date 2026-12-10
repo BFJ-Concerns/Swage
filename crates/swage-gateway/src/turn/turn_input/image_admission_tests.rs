@@ -141,8 +141,17 @@ async fn an_image_attachment_is_recorded_and_reaches_the_provider_as_a_content_p
                 && message.text_content().contains("What is in this picture?")
         })
         .expect("user message reached the provider");
+    // The time the turn began follows the person's own parts.
+    let (stamp, sent) = user_message
+        .content()
+        .split_last()
+        .expect("the message carries parts");
+    assert!(
+        matches!(stamp, ContentPart::Text { text } if text.starts_with("\n\nCurrent time: ")),
+        "{stamp:?}"
+    );
     assert_eq!(
-        user_message.content(),
+        sent,
         &[
             ContentPart::Text {
                 text: "What is in this picture?".into()
