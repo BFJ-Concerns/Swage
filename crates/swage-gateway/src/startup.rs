@@ -1453,6 +1453,9 @@ async fn create_provider_with_retry(
     let mut providers = Vec::new();
     // Warned about once each, however many of their models are built.
     let mut warned_providers = BTreeSet::new();
+    // Each provider's key as this build read it.
+    let mut build_keys: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
     for model_id in ordered_runtime_model_ids(config) {
         let Some(model_endpoint) = config.models.entries.get(&model_id) else {
             continue;
@@ -1487,19 +1490,28 @@ async fn create_provider_with_retry(
                 model_endpoint.provider_id
             );
         }
-        // Read once for the operation however many of the provider's
-        // models are built (`ProviderKeys`).
-        let api_key = keys.key(provider_endpoint).await.unwrap_or_else(|e| {
-            if first_of_provider {
-                tracing::warn!(
-                    provider_id = %model_endpoint.provider_id,
-                    "Provider not fully configured: {e}. \
-                     The server will start, but this provider's models \
-                     will fail until its API key is set."
-                );
+        // Read once for the build however many of the provider's models are
+        // built, so every one of them carries the same key: a key that
+        // reads again partway through is left to the rebuild the failure
+        // schedules (`ProviderKeys::any_failed`).
+        let api_key = match build_keys.get(&model_endpoint.provider_id) {
+            Some(api_key) => api_key.clone(),
+            None => {
+                let api_key = keys.key(provider_endpoint).await.unwrap_or_else(|e| {
+                    if first_of_provider {
+                        tracing::warn!(
+                            provider_id = %model_endpoint.provider_id,
+                            "Provider not fully configured: {e}. \
+                             The server will start, but this provider's models \
+                             will fail until its API key is set."
+                        );
+                    }
+                    None
+                });
+                build_keys.insert(model_endpoint.provider_id.clone(), api_key.clone());
+                api_key
             }
-            None
-        });
+        };
         let provider_config = model_provider_config(provider_endpoint, model_endpoint, api_key);
         providers.push(
             recorded_completion_adapter(

@@ -23,7 +23,7 @@
 //! made while a key could not be read is built again by the next listing
 //! sweep ([`rebuild_if_a_key_was_unread`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
@@ -69,8 +69,10 @@ struct Known {
 #[derive(Default)]
 struct Reads {
     known: HashMap<KeySource, Known>,
-    /// The sources whose latest read failed.
-    failed: HashSet<KeySource>,
+    /// Whether any read made for the operation failed. Kept once set: a
+    /// part built from the failed read went without its key, whatever a
+    /// later read gives.
+    failed: bool,
 }
 
 /// Reads each provider key at most once for the operation that holds it.
@@ -111,7 +113,6 @@ impl ProviderKeys {
                 key,
                 secret_changed_at,
             }) => {
-                read.failed.remove(&source);
                 read.known.insert(
                     source,
                     Known {
@@ -122,16 +123,17 @@ impl ProviderKeys {
                 Ok(key)
             }
             Err(error) => {
-                read.failed.insert(source);
+                read.failed = true;
                 Err(error)
             }
         }
     }
 
-    /// Whether the latest read of some source failed, so what was built
-    /// from these keys went without its key.
+    /// Whether any read made through these keys failed, so something built
+    /// from them may have gone without its key, even where a later read of
+    /// the same source succeeded.
     pub(crate) async fn any_failed(&self) -> bool {
-        !self.read.lock().await.failed.is_empty()
+        self.read.lock().await.failed
     }
 
     /// Drop every governed secret's key that has been rotated, revoked or
@@ -320,7 +322,7 @@ mod tests {
     }
 
     /// A read that failed is not kept: the next ask reads again and, once
-    /// the key reads, gives it.
+    /// the key reads, gives it; the keys still say a read failed.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_read_is_read_again_by_the_next_ask() {
         let (_storage, secret_manager) = secret_manager();
@@ -332,7 +334,8 @@ mod tests {
         assert!(keys.any_failed().await);
         unsafe { std::env::set_var("SWAGE_PROVIDER_KEYS_LATE", "sk-late") };
         assert_eq!(keys.key(&late).await.unwrap().as_deref(), Some("sk-late"));
-        assert!(!keys.any_failed().await);
+        // What was built from the failed read still went without the key.
+        assert!(keys.any_failed().await);
     }
 
     /// A key whose secret rotated after it was read is read again, alone:
@@ -473,6 +476,39 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(!state.provider_keys_unread());
+    }
+
+    /// A change whose keys failed to read a provider's key once and read it
+    /// later leaves the providers marked for rebuilding: what was built from
+    /// the failed read went without it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_that_reads_after_failing_still_marks_the_build() {
+        let (state, _home) = gateway();
+        let late = env_secret(&state.secret_manager, "SWAGE_PROVIDER_KEYS_FLICKER", None).await;
+        save_provider_sending(&state, &late.reference).await;
+
+        let keys = ProviderKeys::new(&state.secret_manager);
+        let provider = state.active_config().providers.entries["local"].clone();
+        assert!(keys.key(&provider).await.is_err());
+        unsafe { std::env::set_var("SWAGE_PROVIDER_KEYS_FLICKER", "sk-flicker") };
+        crate::settings::change_catalogue_with_keys(
+            &state,
+            &keys,
+            crate::config_change::ConfigChangeCaller::MODEL_LISTING,
+            crate::settings::SettingsEntity::ModelProvider("local"),
+            |_, _| {
+                Ok(crate::settings::SettingsEdit {
+                    action: "test_rebuild",
+                    summary: "rebuild".into(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert!(state.provider_keys_unread());
+
+        rebuild_if_a_key_was_unread(&state).await;
         assert!(!state.provider_keys_unread());
     }
 
