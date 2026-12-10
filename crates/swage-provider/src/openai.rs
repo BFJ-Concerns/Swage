@@ -1129,10 +1129,9 @@ impl OpenAiProvider {
 
         // An error frame ends the stream with the provider's reason, whatever
         // else it carries: a choice beside it finishes as an error, not a reply.
-        // Text the splitter still holds goes out first, as on any other end.
         if let Some(error) = chunk.error.as_ref().filter(|error| !error.is_null()) {
-            return reply_pieces(inline.finish())
-                .chain(usage)
+            return usage
+                .into_iter()
                 .chain([StreamChunk::Error {
                     message: stream_error_message(error),
                 }])
@@ -1534,13 +1533,9 @@ impl LlmProvider for OpenAiProvider {
                         &mut reasoning,
                         &mut inline_thinking,
                     ),
-                    // Text the splitter still holds is the reply's or its
-                    // reasoning's, however the stream ended.
-                    Some(Err(error)) => reply_pieces(inline_thinking.finish())
-                        .chain([StreamChunk::Error {
-                            message: error.to_string(),
-                        }])
-                        .collect(),
+                    Some(Err(error)) => vec![StreamChunk::Error {
+                        message: error.to_string(),
+                    }],
                     None => {
                         ended = true;
                         reply_pieces(inline_thinking.finish()).collect()
@@ -1557,7 +1552,18 @@ impl LlmProvider for OpenAiProvider {
                                 return;
                             }
                         }
-                        StreamChunk::Error { .. } => break 'events chunk,
+                        // Text the splitter still holds is the reply's or
+                        // its reasoning's, however the stream ends.
+                        StreamChunk::Error { .. } => {
+                            for held in reply_pieces(inline_thinking.finish()) {
+                                if let Some(held) = output.observe(held)
+                                    && tx.send(held).is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            break 'events chunk;
+                        }
                         _ => {
                             if let Some(chunk) = output.observe(chunk)
                                 && tx.send(chunk).is_err()
@@ -1729,6 +1735,33 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Text the splitter holds when an error ends the stream goes out ahead
+    /// of the error, whatever the error: a frame naming one, a frame that is
+    /// not JSON, or one whose fields are not the shape expected.
+    #[tokio::test]
+    async fn an_error_ending_the_stream_sends_held_text_first() {
+        let endings = [
+            "data: {\"error\":{\"message\":\"gone\",\"code\":500}}\n\n",
+            "data: {oops}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":42},\"finish_reason\":null}]}\n\n",
+        ];
+        for ending in endings {
+            let chunks = streamed(&[content_frame("<th"), ending.to_owned()]).await;
+            assert_eq!(reply_of(&chunks), "<th", "{ending}: {chunks:?}");
+            assert!(
+                matches!(chunks.last(), Some(StreamChunk::Error { .. })),
+                "{ending}: {chunks:?}"
+            );
+
+            let chunks = streamed(&[content_frame("<think>Weigh</thi"), ending.to_owned()]).await;
+            assert_eq!(reasoning_of(&chunks), "Weigh</thi", "{ending}: {chunks:?}");
+            assert!(
+                matches!(chunks.last(), Some(StreamChunk::Error { .. })),
+                "{ending}: {chunks:?}"
+            );
+        }
     }
 
     /// A server that gives reasoning in a field of its own leaves none in
@@ -3393,33 +3426,6 @@ mod tests {
             matches!(
                 chunks.as_slice(),
                 [StreamChunk::Error { message }] if message == "the serving machine went away"
-            ),
-            "{chunks:?}"
-        );
-    }
-
-    /// Text held as a possible tag is the reply's when an error frame ends
-    /// the stream, and goes out ahead of the error.
-    #[test]
-    fn an_error_frame_sends_held_text_before_the_error() {
-        let mut inline = InlineThinking::default();
-        assert!(inline.push("<thi").is_empty());
-        let event = SseEvent {
-            event_type: None,
-            data: r#"{"error":{"message":"gone","code":500}}"#.into(),
-        };
-        let chunks = OpenAiProvider::parse_stream_event_chunks(
-            &event,
-            &mut ToolCallAccumulator::new(),
-            &mut false,
-            &mut ChatReasoning::default(),
-            &mut inline,
-        );
-        assert!(
-            matches!(
-                chunks.as_slice(),
-                [StreamChunk::Delta { content }, StreamChunk::Error { message }]
-                    if content == "<thi" && message == "gone"
             ),
             "{chunks:?}"
         );
