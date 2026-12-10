@@ -130,7 +130,7 @@ fn place_tool_calls(
             })
             .map(|(other, _)| *other)
     };
-    let owners: Vec<Uuid> = (0..records.len())
+    let roots: Vec<usize> = (0..records.len())
         .map(|index| {
             let mut owner = index;
             // Bound the walk even if a persisted chain contains a cycle.
@@ -140,14 +140,35 @@ fn place_tool_calls(
                 };
                 owner = parent;
             }
-            placed[owner]
+            owner
         })
         .collect();
-    for (call, owner) in records.into_iter().zip(owners) {
-        tool_calls_by_message
-            .entry(owner)
-            .or_default()
-            .push(tool_call_record_to_view(call));
+    // Each call is followed by the calls nested under it, so a reader that
+    // hangs a sub-call on the nearest earlier call of its parent's id finds
+    // the call that made it, whatever ids repeat and whatever round the
+    // nested call was recorded under.
+    let mut records: Vec<Option<_>> = records.into_iter().map(Some).collect();
+    for root in (0..records.len()).filter(|index| roots[*index] == *index) {
+        let owner = placed[root];
+        let enclosed = std::iter::once(root)
+            .chain((0..records.len()).filter(|index| *index != root && roots[*index] == root));
+        for index in enclosed.collect::<Vec<_>>() {
+            if let Some(call) = records[index].take() {
+                tool_calls_by_message
+                    .entry(owner)
+                    .or_default()
+                    .push(tool_call_record_to_view(call));
+            }
+        }
+    }
+    // A persisted cycle has no root to follow; its calls keep their place.
+    for (index, call) in records.into_iter().enumerate() {
+        if let Some(call) = call {
+            tool_calls_by_message
+                .entry(placed[roots[index]])
+                .or_default()
+                .push(tool_call_record_to_view(call));
+        }
     }
 }
 
@@ -1475,12 +1496,15 @@ mod branch_tests {
             user_input: Some("investigate".into()),
             parent_turn_id: None,
         };
-        let call = |turn_id, id: &str, parent: Option<&str>, position| NewToolCall {
+        // Calls are recorded by provider round and position; a nested call is
+        // recorded under round 0 by its own counter, whatever round its
+        // parent ran in.
+        let call = |turn_id, id: &str, parent: Option<&str>, n: i32, provider_round| NewToolCall {
             turn_id,
             agent_id: "gateway".into(),
             call_id: id.into(),
             tool: "lookup".into(),
-            arguments: format!("{{\"n\":{position}}}"),
+            arguments: format!("{{\"n\":{n}}}"),
             result: None,
             model_result: None,
             execution: None,
@@ -1488,8 +1512,8 @@ mod branch_tests {
             duration_ms: None,
             truncated: false,
             total_bytes: None,
-            provider_round: 0,
-            position,
+            provider_round,
+            position: if parent.is_some() { 0 } else { n },
             parent_call_id: parent.map(str::to_owned),
             display_summary: None,
         };
@@ -1517,7 +1541,7 @@ mod branch_tests {
             .await
             .unwrap();
         storage
-            .create_tool_call(call(turn.id, "same", None, 0))
+            .create_tool_call(call(turn.id, "same", None, 0, 0))
             .await
             .unwrap();
         storage
@@ -1525,11 +1549,11 @@ mod branch_tests {
             .await
             .unwrap();
         storage
-            .create_tool_call(call(turn.id, "same", None, 1))
+            .create_tool_call(call(turn.id, "same", None, 1, 1))
             .await
             .unwrap();
         storage
-            .create_tool_call(call(turn.id, "nested", Some("same"), 2))
+            .create_tool_call(call(turn.id, "nested", Some("same"), 2, 0))
             .await
             .unwrap();
         storage
@@ -1537,7 +1561,7 @@ mod branch_tests {
             .await
             .unwrap();
         storage
-            .create_tool_call(call(turn.id, "late", None, 3))
+            .create_tool_call(call(turn.id, "late", None, 3, 2))
             .await
             .unwrap();
         storage
@@ -1551,7 +1575,7 @@ mod branch_tests {
             .await
             .unwrap();
         storage
-            .create_tool_call(call(replyless.id, "orphan", None, 0))
+            .create_tool_call(call(replyless.id, "orphan", None, 0, 0))
             .await
             .unwrap();
         storage
