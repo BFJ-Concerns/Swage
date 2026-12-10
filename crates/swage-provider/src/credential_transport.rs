@@ -81,13 +81,17 @@ impl ProviderConfig {
 
 impl PlaintextExposure {
     /// The exposure of a request to `base_url`: a credential travels with it
-    /// — `carries_key`, or a user name or password in the base URL itself,
-    /// which the HTTP client sends as basic authentication — and the URL is
-    /// `http://` to a host that is not loopback. A base URL that does not
-    /// parse names no host a request could reach, so it exposes nothing.
+    /// — `carries_key`, a user name or password in the base URL itself,
+    /// which the HTTP client sends as basic authentication, or a key in its
+    /// path or query as `call_wrapper::address_credentials` finds one — and
+    /// the URL is `http://` to a host that is not loopback. A base URL that
+    /// does not parse names no host a request could reach, so it exposes
+    /// nothing.
     pub fn of_request(base_url: &str, carries_key: bool) -> Option<Self> {
         let url = Url::parse(base_url).ok()?;
-        let url_credential = !url.username().is_empty() || url.password().is_some();
+        let url_credential = !url.username().is_empty()
+            || url.password().is_some()
+            || !crate::call_wrapper::address_credentials(base_url).is_empty();
         if !(carries_key || url_credential) || url.scheme() != "http" {
             return None;
         }
@@ -190,6 +194,30 @@ mod tests {
                 "{base_url}"
             );
         }
+    }
+
+    /// A key written into the address's path or query travels with every
+    /// request as surely as a header does.
+    #[test]
+    fn a_key_in_the_address_over_http_is_exposed_without_a_configured_key() {
+        for base_url in [
+            "http://models.example.com/v1?key=not-a-real-key-at-all",
+            "http://models.example.com/proxy/not-a-real-key-at-all/v1",
+        ] {
+            assert_eq!(
+                ProviderConfig::keyless("model", base_url).plaintext_exposure(),
+                Some(PlaintextExposure {
+                    host: "models.example.com".into(),
+                    origin: "http://models.example.com".into(),
+                }),
+                "{base_url}"
+            );
+        }
+        assert_eq!(
+            ProviderConfig::keyless("model", "http://models.example.com/openai/v1?api-version=1")
+                .plaintext_exposure(),
+            None
+        );
     }
 
     #[test]
