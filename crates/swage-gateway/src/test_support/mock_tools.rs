@@ -39,33 +39,6 @@ impl Tool for SandboxedFileTool {
     }
 }
 
-pub(crate) struct EchoMockTool;
-
-#[async_trait::async_trait]
-impl crate::tool::Tool for EchoMockTool {
-    fn name(&self) -> &str {
-        "echo"
-    }
-    fn description(&self) -> &str {
-        "Echo the input back"
-    }
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": { "text": { "type": "string" } },
-            "required": ["text"]
-        })
-    }
-    async fn execute(
-        &self,
-        arguments: serde_json::Value,
-        _ctx: &dyn swage_tool::context::ToolContext,
-    ) -> Result<serde_json::Value, swage_core::ToolError> {
-        let text = arguments["text"].as_str().unwrap_or("").to_string();
-        Ok(serde_json::json!({"output": text}))
-    }
-}
-
 pub(crate) struct WorkingDirReadTool;
 
 #[async_trait::async_trait]
@@ -87,4 +60,8 @@ impl crate::tool::Tool for WorkingDirReadTool {
         let path = ctx.working_directory().to_string_lossy().into_owned();
         Ok(serde_json::json!({"output": path}))
     }
+}
+
+pub(crate) fn echo_tool() -> swage_tool::fixtures::EchoTool {
+    swage_tool::fixtures::EchoTool::requiring_text().returning_text_under("output")
 }

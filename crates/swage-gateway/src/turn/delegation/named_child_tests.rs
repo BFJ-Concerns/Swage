@@ -13,7 +13,7 @@ use super::test_support::{DelegationBoundsFixture, delegation_answer, delegation
 use super::*;
 
 use crate::test_support::{
-    CapturingMultiRoundProvider, EchoMockTool, SwageHomeGuard, make_state_with_session,
+    CapturingMultiRoundProvider, SwageHomeGuard, echo_tool, make_state_with_session,
 };
 use crate::turn::test_support::{location_question, remember_for_test};
 
@@ -90,7 +90,7 @@ async fn assert_named_child_replay_accounts_for_reads(offered: bool) {
         Arc::new(provider),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn Tool>,
+            Arc::new(echo_tool()) as Arc<dyn Tool>,
             Arc::new(crate::tool::tool_result_read::ToolResultReadTool {
                 max_output_bytes: 65536,
             }),

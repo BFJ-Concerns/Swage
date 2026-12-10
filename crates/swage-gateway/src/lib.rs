@@ -78,6 +78,7 @@ mod permission_preset;
 pub mod plugin;
 pub mod presence;
 pub mod provider_credential_exposure;
+pub(crate) mod provider_keys;
 mod question;
 pub mod recent_sessions;
 pub mod record_durability;
@@ -137,12 +138,14 @@ pub(crate) mod test_support {
     mod mock_providers;
     mod mock_storage;
     mod mock_tools;
+    mod process_env;
     mod waiting;
 
     pub(crate) use gateway_state::*;
     pub(crate) use mock_providers::*;
     pub(crate) use mock_storage::*;
     pub(crate) use mock_tools::*;
+    pub(crate) use process_env::ProcessEnvGuard;
     pub(crate) use waiting::*;
 
     /// What `message` says, without the time its turn began that a turn's

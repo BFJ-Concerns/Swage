@@ -62,8 +62,8 @@ mod tests {
     use std::sync::Arc;
 
     use swage_core::Role;
+    use swage_storage::NewMessage;
     use swage_storage::store::{AuditStore, MessageStore, SessionStore, ThreadStore};
-    use swage_storage::{MessageOrigin, NewMessage};
 
     use super::*;
     use crate::test_support::{MockStorage, make_state_with_storage};
@@ -114,15 +114,14 @@ mod tests {
         let turn_id = Uuid::new_v4();
         storage
             .create_message(NewMessage {
-                thread_id,
-                attachments: Vec::new(),
                 turn_id: Some(Uuid::new_v4()),
-                role: Role::Assistant,
-                origin: MessageOrigin::Assistant,
-                delivered: false,
-                content: "An earlier reply.".to_owned(),
-                position: 0,
                 agent_id: session.agent_id.clone(),
+                ..swage_storage::fixtures::new_message(
+                    thread_id,
+                    Role::Assistant,
+                    "An earlier reply.",
+                    0,
+                )
             })
             .await
             .unwrap();

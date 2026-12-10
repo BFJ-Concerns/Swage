@@ -1,8 +1,6 @@
-//! Fallback sandbox — child process with IPC but no isolation.
+//! Child-process tool dispatch when bubblewrap is unavailable.
 //!
-//! On platforms without bubblewrap (macOS, Windows, or Linux without bwrap),
-//! agents run as regular child processes. IPC proxying still provides
-//! credential isolation — credentials remain in the host process.
+//! The child receives a constructed environment and applies Landlock on Linux.
 
 use std::sync::Arc;
 
@@ -26,11 +24,7 @@ use crate::socket::SocketManager;
 // FallbackSandbox
 // ---------------------------------------------------------------------------
 
-/// Fallback sandbox with IPC proxying but no namespace isolation.
-///
-/// Agents spawn as regular child processes. Credential isolation via IPC
-/// proxying still applies — the agent never sees API keys. For development,
-/// testing, and unsupported platforms.
+/// Runs tools in a child process without bubblewrap's namespaces.
 ///
 /// `execute_tool` takes `&self` to satisfy the Sandbox trait, so the
 /// transport is protected by a `Mutex` for interior mutability.
@@ -90,7 +84,7 @@ impl FallbackSandbox {
 
 #[async_trait]
 impl Sandbox for FallbackSandbox {
-    /// Spawn a regular (non-isolated) child process connected over IPC.
+    /// Spawn a child process connected over IPC.
     ///
     /// Creates the Unix socket, spawns the agent binary with `--sandbox-mode`
     /// in the constructed environment, accepts the connection, and waits for the
@@ -374,7 +368,6 @@ mod tests {
             .working_directory(std::env::temp_dir())
             .tool_call_timeout(Duration::from_secs(5))
             .shutdown_grace_period(Duration::from_secs(2))
-            .llm_request_timeout(Duration::from_secs(5))
             .build()
             .unwrap()
     }
@@ -384,7 +377,6 @@ mod tests {
             .working_directory(std::env::temp_dir())
             .tool_call_timeout(Duration::from_millis(50))
             .shutdown_grace_period(Duration::from_millis(250))
-            .llm_request_timeout(Duration::from_secs(5))
             .build()
             .unwrap()
     }
@@ -559,7 +551,7 @@ mod tests {
 
     #[tokio::test]
     async fn execute_tool_rejects_model_requests_and_keeps_the_tool_call() {
-        // Verify the dispatch loop routes an LlmRequest before the ToolCallResult.
+        // The dispatch loop rejects the request and keeps waiting for the tool result.
         let (sandbox, mut agent) = sandbox_with_mock_agent();
 
         let sandbox_handle = tokio::spawn(async move {
@@ -787,7 +779,6 @@ mod tests {
             .working_directory(std::env::temp_dir())
             .shutdown_grace_period(Duration::from_millis(50))
             .tool_call_timeout(Duration::from_secs(5))
-            .llm_request_timeout(Duration::from_secs(5))
             .build()
             .unwrap();
 

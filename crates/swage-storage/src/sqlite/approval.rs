@@ -219,6 +219,18 @@ impl ApprovalStore for SqliteStorage {
         mut approval: NewApprovalRequest,
     ) -> Result<ApprovalRequest, StorageError> {
         self.mask(&mut approval.prompt);
+        if let QuestionSubject::ToolCall {
+            action: Some(action),
+            ..
+        } = &mut approval.subject
+        {
+            let original = action.clone();
+            self.mask(action);
+            // A masked or missing action cannot identify a reusable grant.
+            if *action != original || action.is_empty() {
+                approval.offered.retain(|scope| scope.is_once());
+            }
+        }
         if let Some(arguments) = approval.tool_arguments.as_mut() {
             self.mask_json(arguments);
         }
@@ -636,6 +648,40 @@ mod tests {
     // -----------------------------------------------------------------------
     // Tests
     // -----------------------------------------------------------------------
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tool_action_subjects_do_not_retain_registered_secret_material() {
+        use crate::store::SecretStore;
+
+        let storage = SqliteStorage::in_memory().unwrap();
+        let turn_id = make_turn(&storage).await;
+        let secret = "test-registered-action";
+        storage
+            .registered_secret_values()
+            .replace(vec![secret.into()]);
+        let mut request = tool_request(turn_id);
+        request.subject = QuestionSubject::ToolCall {
+            tool: "shell".into(),
+            action: Some(secret.into()),
+        };
+        request.tool_arguments = Some(serde_json::json!({"action": secret}));
+
+        let created = storage.create_approval(request).await.unwrap();
+        let stored = storage.get_approval(created.id).await.unwrap().unwrap();
+        assert_eq!(
+            stored.subject,
+            QuestionSubject::ToolCall {
+                tool: "shell".into(),
+                action: Some(swage_core::secret_masking::REDACTED_SECRET.into()),
+            }
+        );
+        assert_eq!(created.subject, stored.subject);
+        assert_eq!(stored.offered, vec![AnswerScope::Once]);
+        assert_eq!(
+            stored.tool_arguments.unwrap()["action"],
+            swage_core::secret_masking::REDACTED_SECRET
+        );
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn create_and_get_approval() {

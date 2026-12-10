@@ -19,8 +19,22 @@
 //!
 //! ```rust,ignore
 //! // the tool's `Tool` implementation
-//! fn approval_action_argument(&self) -> Option<&'static str> {
+//! fn approval_action_argument(&self) -> Option<&str> {
 //!     Some("action")
+//! }
+//! ```
+//!
+//! A tool built from a declaration read at run time makes the same
+//! declaration from what it was built from. A plugin's manifest names the
+//! argument beside the tool's parameters (`action_argument`, in
+//! `swage_plugin::manifest::ToolDeclaration`), and the tool the gateway
+//! wraps it in returns the manifest's own string, which is why the name is
+//! borrowed from the tool:
+//!
+//! ```rust,ignore
+//! // the wrapper's `Tool` implementation
+//! fn approval_action_argument(&self) -> Option<&str> {
+//!     self.declaration.action_argument.as_deref()
 //! }
 //! ```
 //!
@@ -59,6 +73,10 @@
 //! [`without_ignored_arguments`](crate::normalisation::without_ignored_arguments)
 //! takes as `action_argument`. The value is compared exactly, so a tool
 //! whose schema lists its actions asks about exactly those.
+//! `swage_core::action_argument::listed_actions` reads that list from a
+//! tool's schema, and says what a schema must hold to list its actions. A
+//! plugin's manifest is refused unless its tool's schema does; a built-in's
+//! declaration is its author's to keep true of its schema.
 
 use serde_json::Value;
 use swage_protocol::client::question::QuestionSubject;
@@ -72,7 +90,7 @@ use crate::tool::Tool;
 /// A tool that declares no action argument is asked about as a whole. A
 /// tool that declares one is asked about the action that argument names. A
 /// call of such a tool that names no action, or names it with something
-/// other than a string, is asked about as the empty action: its schema
+/// other than a listed string, is asked about as the empty action: its schema
 /// decides whether it runs, and an answer to it covers no call that names
 /// an action.
 pub fn approval_subject(tool: &dyn Tool, params: &Value) -> QuestionSubject {
@@ -80,6 +98,10 @@ pub fn approval_subject(tool: &dyn Tool, params: &Value) -> QuestionSubject {
         params
             .get(argument)
             .and_then(Value::as_str)
+            .filter(|action| {
+                swage_core::action_argument::listed_actions(&tool.parameters(), argument)
+                    .is_ok_and(|listed| listed.contains(action))
+            })
             .unwrap_or_default()
             .to_owned()
     });
@@ -117,7 +139,7 @@ mod tests {
         fn description(&self) -> &str {
             "Acts on the page."
         }
-        fn approval_action_argument(&self) -> Option<&'static str> {
+        fn approval_action_argument(&self) -> Option<&str> {
             Some("action")
         }
         fn parameters(&self) -> Value {
@@ -290,6 +312,10 @@ mod tests {
         let unnamed = approval_subject(&PageAct, &json!({"ref": "e4"}));
         assert_eq!(unnamed, action(""));
         assert_eq!(approval_subject(&PageAct, &json!({"action": 3})), unnamed);
+        assert_eq!(
+            approval_subject(&PageAct, &json!({"action": "unlisted input"})),
+            unnamed
+        );
         assert!(!unnamed.covers(&action("click")));
     }
 }

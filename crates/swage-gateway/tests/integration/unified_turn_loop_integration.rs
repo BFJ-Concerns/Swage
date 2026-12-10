@@ -190,34 +190,6 @@ impl swage_gateway::tool::Tool for MockFileReadTool {
     }
 }
 
-/// Echoes its "text" argument back. Used to verify tool dispatch works.
-struct EchoTool;
-
-#[async_trait]
-impl swage_gateway::tool::Tool for EchoTool {
-    fn name(&self) -> &str {
-        "echo"
-    }
-    fn description(&self) -> &str {
-        "Echo the input back"
-    }
-    fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": { "text": { "type": "string" } },
-            "required": ["text"]
-        })
-    }
-    async fn execute(
-        &self,
-        arguments: Value,
-        _ctx: &dyn swage_tool::context::ToolContext,
-    ) -> Result<Value, swage_core::ToolError> {
-        let text = arguments["text"].as_str().unwrap_or("").to_string();
-        Ok(json!({"output": text}))
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Test helpers
 // ---------------------------------------------------------------------------
@@ -261,9 +233,10 @@ async fn start_test_server_with_echo(
     provider: impl LlmProvider + 'static,
     config: ResolvedConfig,
 ) -> (LiveTestGateway, Arc<SqliteStorage>) {
-    let dispatcher = swage_gateway::tool::ToolDispatcher::allow_all(vec![
-        Arc::new(EchoTool) as Arc<dyn swage_gateway::tool::Tool>
-    ]);
+    let dispatcher = swage_gateway::tool::ToolDispatcher::allow_all(vec![Arc::new(
+        swage_tool::fixtures::EchoTool::requiring_text().returning_text_under("output"),
+    )
+        as Arc<dyn swage_gateway::tool::Tool>]);
     start_test_server_with_config(provider, config, dispatcher).await
 }
 

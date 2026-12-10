@@ -154,13 +154,6 @@ fn map_service_error(error: PluginServiceError) -> ToolError {
         | PluginServiceError::NotFound(_)
         | PluginServiceError::TopicNotFound(_)
         | PluginServiceError::Stale(_) => invalid(error.to_string()),
-        PluginServiceError::Unrecorded(_) | PluginServiceError::Incomplete(_) => {
-            ToolError::ExecutionFailed {
-                name: PLUGIN_SETTINGS.into(),
-                message: error.to_string(),
-            }
-            .after_execution()
-        }
         PluginServiceError::Storage(_) => ToolError::ExecutionFailed {
             name: PLUGIN_SETTINGS.into(),
             message:

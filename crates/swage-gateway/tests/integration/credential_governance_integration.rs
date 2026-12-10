@@ -116,6 +116,27 @@ async fn get_json(router: &Router, path: &str) -> (StatusCode, serde_json::Value
     (status, json_response(response).await)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generated_password_honours_the_requested_length() {
+    let _guard = with_secret_env();
+    let router = build_router(test_state());
+    let (status, secret) = post_json(
+        &router,
+        "/api/secrets/generate",
+        serde_json::json!({
+            "name": "Generated password",
+            "material_kind": "password",
+            "owner_kind": "user",
+            "scope_kind": "account",
+            "scope_id": "alice",
+            "length": 80
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(secret["revealed_value"].as_str().unwrap().len(), 80);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn secret_management_surface_covers_types_rotation_validation_and_audit() {
     let mut env_guard = with_secret_env();

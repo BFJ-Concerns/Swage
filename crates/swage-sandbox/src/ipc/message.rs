@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-pub use swage_protocol::sandbox::{LlmRequest, LlmResponse};
+use swage_protocol::sandbox::LlmRequest;
 
 // ---------------------------------------------------------------------------
 // Supporting types
@@ -19,7 +19,7 @@ pub enum ErrorCategory {
     Protocol,
     /// Operation exceeded its deadline.
     Timeout,
-    /// Upstream LLM provider returned an error.
+    /// A model request was refused.
     Provider,
     /// Tool execution failed in the agent process.
     ToolExecution,
@@ -65,15 +65,8 @@ pub enum IpcMessage {
     /// cancel naming a call that already finished is ignored.
     ToolCallCancel { request_id: String },
 
-    // --- LLM proxying (agent → host → agent) --------------------------------
-    /// Agent requests an LLM completion through the host (credentials stay
-    /// in the host process; the agent never sees API keys). The payload is
-    /// the sandbox surface's canonical request.
+    /// Recognised so the host can reject the request by ID while a tool runs.
     LlmRequest(LlmRequest),
-
-    /// Host returns the provider's completion to the agent, carrying the
-    /// agent's `request_id`.
-    LlmResponse(LlmResponse),
 
     // --- Lifecycle signals --------------------------------------------------
     /// Agent signals that it has initialised and is ready to receive requests.
@@ -103,7 +96,7 @@ pub enum IpcMessage {
 //
 // These carry the data extracted from IpcMessage variants. Using dedicated
 // structs (rather than matching on the enum everywhere) gives the host,
-// agent, and LLM handler a stable, typed API independent of wire framing.
+// and agent a typed API independent of wire framing.
 // ---------------------------------------------------------------------------
 
 /// Return value of `HostConnection::send_tool_call` and the corresponding
@@ -126,7 +119,7 @@ pub struct ToolCallResult {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{ErrorCategory, IpcMessage, LlmRequest, LlmResponse};
+    use super::{ErrorCategory, IpcMessage, LlmRequest};
 
     // --- ErrorCategory roundtrip ---
 
@@ -281,40 +274,6 @@ mod tests {
                 assert_eq!(request.tool_definitions, vec![json!({"name": "read_file"})]);
             }
             other => panic!("expected LlmRequest, got {other:?}"),
-        }
-    }
-
-    // --- LlmResponse roundtrip ---
-
-    #[test]
-    fn llm_response_roundtrip() {
-        let msg = IpcMessage::LlmResponse(LlmResponse {
-            request_id: "llm-1".into(),
-            model: Some("served-model".into()),
-            content: "The answer is 42.".into(),
-            tool_calls: vec![],
-            finish_reason: swage_core::FinishReason::Stop,
-            provider_stop_reason: None,
-            usage: Some(swage_core::TokenUsage {
-                input_tokens: 10,
-                output_tokens: 5,
-            }),
-            cost: None,
-        });
-        let serialised = serde_json::to_value(&msg).unwrap();
-        assert_eq!(serialised["kind"], "llm_response");
-        assert_eq!(serialised["model"], "served-model");
-        assert_eq!(serialised["usage"]["input_tokens"], 10);
-        assert_eq!(serialised["finish_reason"], "stop");
-
-        let roundtripped: IpcMessage = serde_json::from_value(serialised).unwrap();
-        match roundtripped {
-            IpcMessage::LlmResponse(response) => {
-                assert_eq!(response.content, "The answer is 42.");
-                assert_eq!(response.model.as_deref(), Some("served-model"));
-                assert_eq!(response.usage.unwrap().output_tokens, 5);
-            }
-            other => panic!("expected LlmResponse, got {other:?}"),
         }
     }
 

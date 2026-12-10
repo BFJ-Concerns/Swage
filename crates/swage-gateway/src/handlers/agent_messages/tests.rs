@@ -1010,7 +1010,7 @@ async fn external_delegate_served_by(
         crate::secret::SecretManager::new(Arc::clone(&storage) as Arc<dyn Storage>);
     let runtime_provider = crate::startup::create_provider(
         &config,
-        &secret_manager,
+        &crate::provider_keys::ProviderKeys::new(&secret_manager),
         &(Arc::clone(&storage) as Arc<dyn Storage>),
     )
     .await;

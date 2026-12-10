@@ -189,6 +189,11 @@ async fn recover_orphaned_turns_with_lifetime(
                     if !seen_turn_ids.insert(turn.id) {
                         continue;
                     }
+                    // Copied turns are snapshots. Any unfinished calls in them
+                    // describe the branch point and have no execution to recover.
+                    if turn.branch_source_turn_id.is_some() {
+                        continue;
+                    }
                     // A delegating turn that is itself a child — a middle tier
                     // of a nested delegation — is its own parent's to return
                     // to: that parent is told it was cut off, and resuming it
@@ -802,6 +807,109 @@ mod tests {
                 turn.state
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recovery_leaves_a_branchs_unfinished_call_at_the_cut() {
+        use swage_core::Role;
+        use swage_storage::model::{NewMessage, NewToolCall};
+        use swage_storage::store::{MessageStore, ToolCallStore};
+
+        let (storage, thread_id) = make_sqlite_with_thread().await;
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id,
+                agent_id: "gateway".into(),
+                state: TurnState::Processing,
+                user_input: None,
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let call = storage
+            .create_tool_call(NewToolCall {
+                turn_id: turn.id,
+                agent_id: "gateway".into(),
+                call_id: "unfinished".into(),
+                tool: "echo".into(),
+                arguments: "{}".into(),
+                result: None,
+                model_result: None,
+                execution: None,
+                status: None,
+                duration_ms: None,
+                truncated: false,
+                total_bytes: None,
+                provider_round: 0,
+                position: 0,
+                parent_call_id: None,
+                display_summary: None,
+            })
+            .await
+            .unwrap();
+        let reply = storage
+            .create_message(NewMessage {
+                thread_id,
+                attachments: vec![],
+                turn_id: Some(turn.id),
+                role: Role::Assistant,
+                origin: MessageOrigin::Assistant,
+                delivered: false,
+                content: "Still working".into(),
+                position: 0,
+                agent_id: "gateway".into(),
+            })
+            .await
+            .unwrap();
+        let branch = storage
+            .create_branch(thread_id, reply.id, false)
+            .await
+            .unwrap();
+
+        storage
+            .update_tool_call_result(
+                call.id,
+                "successfully finished",
+                "successfully finished",
+                "success",
+                1,
+                false,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        storage
+            .update_turn_state(turn.id, TurnState::Completed)
+            .await
+            .unwrap();
+        let copied = storage
+            .list_turns_by_thread(branch.child_thread_id)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(copied.state, TurnState::BranchPrefix);
+
+        recover_orphaned_turns(
+            storage.as_ref(),
+            storage.as_ref(),
+            &MessageRouter::new(storage.clone(), None),
+        )
+        .await
+        .unwrap();
+
+        let calls = storage.list_tool_calls_by_turn(copied.id).await.unwrap();
+        let [call] = calls.as_slice() else {
+            panic!("expected one copied call")
+        };
+        assert_eq!(call.call_id, "unfinished");
+        assert!(call.status.is_none());
+        assert!(call.result.is_none());
+        assert!(call.model_result.is_none());
+        let source = storage.list_tool_calls_by_turn(turn.id).await.unwrap();
+        assert_eq!(source[0].status.as_deref(), Some("success"));
     }
 
     #[tokio::test]
@@ -1495,10 +1603,21 @@ mod tests {
             .update_turn_state(original.turn.id, TurnState::Delegating)
             .await
             .unwrap();
+        let parent_session = storage.get_session(session_id).await.unwrap().unwrap();
+        let child_session = storage
+            .create_session(NewSession {
+                agent_id: "worker".into(),
+                origin: swage_storage::SessionOrigin::Delegation {
+                    parent_session_id: session_id,
+                },
+                ..swage_storage::fixtures::new_session(parent_session.topic_id)
+            })
+            .await
+            .unwrap();
         let child_thread = ThreadStore::create(
             &*storage,
             NewThread {
-                session_id,
+                session_id: child_session.id,
                 agent_id: "worker".into(),
             },
         )
@@ -1679,15 +1798,14 @@ mod tests {
                     // a schedule's or workflow's turn into a person's turn.
                     storage
                         .append_message(swage_storage::model::AppendMessage {
-                            client_id: None,
-                            thread_id: thread.id,
                             turn_id: Some(parent.id),
-                            role: Role::User,
                             origin: MessageOrigin::Delegation,
-                            delivered: false,
-                            content: "A detached child's result.".into(),
-                            attachments: Vec::new(),
                             agent_id: "lead".into(),
+                            ..swage_storage::fixtures::append_message(
+                                thread.id,
+                                Role::User,
+                                "A detached child's result.",
+                            )
                         })
                         .await
                         .unwrap();
@@ -1830,16 +1948,14 @@ mod tests {
         .await;
         storage
             .append_message(AppendMessage {
-                client_id: None,
-                thread_id: child.thread_id,
                 turn_id: Some(child.id),
-                role: Role::User,
                 origin: MessageOrigin::Platform,
-                delivered: false,
-                content: "The reply stopped early: output token limit reached (max_tokens)."
-                    .to_string(),
-                attachments: Vec::new(),
                 agent_id: "drafter".to_string(),
+                ..swage_storage::fixtures::append_message(
+                    child.thread_id,
+                    Role::User,
+                    "The reply stopped early: output token limit reached (max_tokens).".to_string(),
+                )
             })
             .await
             .unwrap();
@@ -2046,10 +2162,20 @@ mod tests {
             )
             .await
             .unwrap();
+        let child_session = storage
+            .create_session(NewSession {
+                agent_id: "worker".into(),
+                origin: swage_storage::SessionOrigin::Delegation {
+                    parent_session_id: session.id,
+                },
+                ..swage_storage::fixtures::new_session(topic.id)
+            })
+            .await
+            .unwrap();
         let child_thread = ThreadStore::create(
             &*storage,
             NewThread {
-                session_id: session.id,
+                session_id: child_session.id,
                 agent_id: "worker".to_string(),
             },
         )
@@ -2267,10 +2393,20 @@ mod tests {
             })
             .await
             .unwrap();
+        let child_session = storage
+            .create_session(NewSession {
+                agent_id: "worker".into(),
+                origin: swage_storage::SessionOrigin::Delegation {
+                    parent_session_id: session.id,
+                },
+                ..swage_storage::fixtures::new_session(topic.id)
+            })
+            .await
+            .unwrap();
         let child_thread = ThreadStore::create(
             &*storage,
             NewThread {
-                session_id: session.id,
+                session_id: child_session.id,
                 agent_id: "worker".to_string(),
             },
         )

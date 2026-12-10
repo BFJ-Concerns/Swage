@@ -9,7 +9,7 @@ use swage_core::SandboxError;
 use uuid::Uuid;
 
 use crate::config::SandboxConfig;
-use crate::ipc::message::{ErrorCategory, IpcMessage, LlmRequest, LlmResponse, ToolCallResult};
+use crate::ipc::message::{ErrorCategory, IpcMessage, ToolCallResult};
 use crate::ipc::transport::IpcTransport;
 
 // ---------------------------------------------------------------------------
@@ -131,43 +131,10 @@ impl HostConnection {
         }
     }
 
-    /// Receive the next `LlmRequest` from the agent.
-    ///
-    /// The agent sends this when it needs an LLM completion proxied through
-    /// the host (credentials never enter the sandbox). The returned
-    /// `LlmRequest` includes the `request_id` for correlation.
-    pub async fn receive_llm_request(&mut self) -> Result<LlmRequest, SandboxError> {
-        let msg = self
-            .transport
-            .receive_timeout(self.config.llm_request_timeout)
-            .await?;
-
-        match msg {
-            IpcMessage::LlmRequest(request) => Ok(request),
-            IpcMessage::ErrorMessage { description, .. } => Err(SandboxError::IpcError {
-                message: description,
-            }),
-            other => Err(SandboxError::IpcError {
-                message: format!("expected LlmRequest, got: {other:?}"),
-            }),
-        }
-    }
-
-    /// Send an `LlmResponse` back to the agent.
-    ///
-    /// The `response.request_id` must match the `request_id` from the
-    /// corresponding `LlmRequest` for the agent to correlate them.
-    pub async fn send_llm_response(&mut self, response: LlmResponse) -> Result<(), SandboxError> {
-        self.transport
-            .send(&IpcMessage::LlmResponse(response))
-            .await
-    }
-
     /// Send a `ToolCallRequest` and return the generated `request_id`.
     ///
     /// Lower-level variant of `send_tool_call` for callers that need to
-    /// implement their own response loop (e.g. to handle interleaved LLM
-    /// proxy requests). Use with `receive_any` to build dispatch loops.
+    /// implement their own response loop with `receive_any`.
     pub async fn begin_tool_call(
         &mut self,
         tool_name: &str,
@@ -186,9 +153,8 @@ impl HostConnection {
 
     /// Receive the next message from the agent, using `tool_call_timeout`.
     ///
-    /// Intended for sandbox implementations that need to dispatch interleaved
-    /// `LlmRequest` messages while waiting for a `ToolCallResult`. Called in
-    /// a loop after `begin_tool_call` to drive the dispatch protocol.
+    /// Call in a loop after `begin_tool_call` to wait for the result and
+    /// handle other messages received during the call.
     pub async fn receive_any(&mut self) -> Result<IpcMessage, SandboxError> {
         self.transport
             .receive_timeout(self.config.tool_call_timeout)
@@ -197,9 +163,7 @@ impl HostConnection {
 
     /// Send an `ErrorMessage` to the agent.
     ///
-    /// Used when a host-side error (e.g. LLM provider failure) must be
-    /// surfaced to the agent for a specific in-flight request. The agent
-    /// can then return an error from `send_llm_request` to its caller.
+    /// Used when the host needs to report an error for an in-flight request.
     pub async fn send_error_response(
         &mut self,
         request_id: Option<String>,
@@ -253,7 +217,7 @@ mod tests {
 
     use super::HostConnection;
     use crate::config::SandboxConfig;
-    use crate::ipc::message::{ErrorCategory, IpcMessage, LlmRequest, LlmResponse};
+    use crate::ipc::message::{ErrorCategory, IpcMessage};
     use crate::ipc::transport::IpcTransport;
 
     fn default_config() -> SandboxConfig {
@@ -261,7 +225,6 @@ mod tests {
             .working_directory(std::env::temp_dir())
             .tool_call_timeout(Duration::from_secs(5))
             .shutdown_grace_period(Duration::from_secs(2))
-            .llm_request_timeout(Duration::from_secs(5))
             .build()
             .unwrap()
     }
@@ -289,7 +252,6 @@ mod tests {
             // Very short startup timeout so the test runs quickly.
             .tool_call_timeout(Duration::from_millis(80))
             .shutdown_grace_period(Duration::from_secs(2))
-            .llm_request_timeout(Duration::from_secs(5))
             .build()
             .unwrap();
         let mut host = HostConnection::new(IpcTransport::new(host_stream), &config);
@@ -399,62 +361,6 @@ mod tests {
         }
     }
 
-    // --- receive_llm_request / send_llm_response ---
-
-    #[tokio::test]
-    async fn llm_request_receive_and_response_send() {
-        use swage_core::FinishReason;
-
-        let (host_stream, agent_stream) = UnixStream::pair().unwrap();
-        let config = default_config();
-        let mut host = HostConnection::new(IpcTransport::new(host_stream), &config);
-        let mut agent_transport = IpcTransport::new(agent_stream);
-
-        // Agent sends an LlmRequest.
-        agent_transport
-            .send(&IpcMessage::LlmRequest(LlmRequest {
-                request_id: "llm-42".into(),
-                messages: vec![],
-                model: Some("claude-3".into()),
-                effort: None,
-                max_tokens: Some(256),
-                temperature: None,
-                stop_sequences: None,
-                metadata: None,
-                tool_definitions: vec![],
-            }))
-            .await
-            .unwrap();
-
-        // Host receives it.
-        let req: LlmRequest = host.receive_llm_request().await.unwrap();
-        assert_eq!(req.request_id, "llm-42");
-        assert_eq!(req.max_tokens, Some(256));
-
-        // Host sends a response, preserving the request_id.
-        host.send_llm_response(LlmResponse {
-            request_id: req.request_id.clone(),
-            model: Some("claude-3".into()),
-            content: "Answer here.".into(),
-            tool_calls: vec![],
-            finish_reason: FinishReason::Stop,
-            provider_stop_reason: None,
-            usage: None,
-            cost: None,
-        })
-        .await
-        .unwrap();
-
-        // Agent receives the response.
-        match agent_transport.receive().await.unwrap() {
-            IpcMessage::LlmResponse(response) => {
-                assert_eq!(response.request_id, "llm-42");
-                assert_eq!(response.content, "Answer here.");
-            }
-            other => panic!("expected LlmResponse, got {other:?}"),
-        }
-    }
-
     // --- send_shutdown: lifecycle handshake ---
 
     #[tokio::test]
@@ -484,7 +390,6 @@ mod tests {
             .working_directory(std::env::temp_dir())
             .tool_call_timeout(Duration::from_secs(5))
             .shutdown_grace_period(Duration::from_millis(80))
-            .llm_request_timeout(Duration::from_secs(5))
             .build()
             .unwrap();
         let mut host = HostConnection::new(IpcTransport::new(host_stream), &config);
@@ -553,7 +458,6 @@ mod tests {
             .working_directory(std::env::temp_dir())
             .tool_call_timeout(Duration::from_millis(80)) // very short for test speed
             .shutdown_grace_period(Duration::from_secs(2))
-            .llm_request_timeout(Duration::from_secs(5))
             .build()
             .unwrap();
         let mut host = HostConnection::new(IpcTransport::new(host_stream), &config);
@@ -576,8 +480,8 @@ mod tests {
 
         host.send_error_response(
             Some("req-77".into()),
-            ErrorCategory::Provider,
-            "provider rate-limited".into(),
+            ErrorCategory::Protocol,
+            "unexpected message".into(),
         )
         .await
         .unwrap();
@@ -590,8 +494,8 @@ mod tests {
                 description,
             } => {
                 assert_eq!(request_id, Some("req-77".into()));
-                assert_eq!(category, ErrorCategory::Provider);
-                assert!(description.contains("rate-limited"));
+                assert_eq!(category, ErrorCategory::Protocol);
+                assert_eq!(description, "unexpected message");
             }
             other => panic!("expected ErrorMessage, got {other:?}"),
         }

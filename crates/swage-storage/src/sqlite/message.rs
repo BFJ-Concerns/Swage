@@ -548,38 +548,15 @@ mod tests {
 
     fn new_msg(thread_id: Uuid, role: Role, content: &str, position: i32) -> NewMessage {
         NewMessage {
-            thread_id,
-            attachments: Vec::new(),
-            turn_id: None,
-            role,
-            origin: origin_for(role),
-            delivered: false,
-            content: content.into(),
-            position,
-            agent_id: "test-agent".to_string(),
+            agent_id: "test-agent".into(),
+            ..crate::fixtures::new_message(thread_id, role, content, position)
         }
     }
 
     fn append_msg(thread_id: Uuid, role: Role, content: &str) -> AppendMessage {
         AppendMessage {
-            client_id: None,
-            thread_id,
-            attachments: Vec::new(),
-            turn_id: None,
-            role,
-            origin: origin_for(role),
-            delivered: false,
-            content: content.into(),
-            agent_id: "test-agent".to_string(),
-        }
-    }
-
-    /// The origin a person-or-model row carries by default in these tests.
-    fn origin_for(role: Role) -> MessageOrigin {
-        match role {
-            Role::Assistant => MessageOrigin::Assistant,
-            Role::Tool => MessageOrigin::Tool,
-            Role::User | Role::System => MessageOrigin::User,
+            agent_id: "test-agent".into(),
+            ..crate::fixtures::append_message(thread_id, role, content)
         }
     }
 

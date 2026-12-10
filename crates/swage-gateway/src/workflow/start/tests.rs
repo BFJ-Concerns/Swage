@@ -1099,7 +1099,7 @@ async fn stopping_a_step_on_either_side_of_run_creation() {
         let staged = workflow_pause_test_hook::install(pause_point, session.id);
         let settled = workflow_pause_test_hook::install(PAUSE_AFTER_SLOT_START, session.id);
         let stop = CancellationToken::new();
-        let run = Box::pin(super::run_saved_workflow_for_slot(
+        let mut run = Box::pin(super::run_saved_workflow_for_slot(
             state.clone(),
             "quick",
             serde_json::Value::Null,
@@ -1110,27 +1110,25 @@ async fn stopping_a_step_on_either_side_of_run_creation() {
             Some("quick_step"),
             Some(&stop),
         ));
-        let cancelled_step = async {
+        let runs = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             tokio::select! {
-                () = stop.cancelled() => {},
-                result = run => panic!("step settled before Stop: {result:?}"),
+                biased;
+                result = &mut run => panic!("step settled before Stop: {result:?}"),
+                permit = staged.entered.acquire() => permit.unwrap().forget(),
             }
-        };
-        let stop_at_boundary = async {
-            staged.entered.acquire().await.unwrap().forget();
             let runs = storage.list_workflow_runs(topic.id).await.unwrap();
             assert_eq!(
                 runs.len(),
                 usize::from(pause_point == PAUSE_BEFORE_SLOT_ENGINE_START)
             );
             stop.cancel();
+            // The turn drops its step at Stop. Do that before releasing the
+            // starter, which may immediately return its own stopped error.
+            drop(run);
             staged.release.add_permits(1);
             settled.entered.acquire().await.unwrap().forget();
             settled.release.add_permits(1);
             runs
-        };
-        let ((), runs) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            tokio::join!(cancelled_step, stop_at_boundary)
         })
         .await
         .expect("step and starter settle");

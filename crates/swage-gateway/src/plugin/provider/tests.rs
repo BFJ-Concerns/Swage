@@ -31,32 +31,6 @@ const KEY_VARIABLE: &str = "SWAGE_PLUGIN_PROVIDER_TEST_KEY";
 const KEY: &str = "catalogue-key-5f1e";
 
 /// Echoes its `text`, so the endpoint's second round can see the result.
-struct EchoTool;
-
-#[async_trait::async_trait]
-impl crate::tool::Tool for EchoTool {
-    fn name(&self) -> &str {
-        "echo"
-    }
-    fn description(&self) -> &str {
-        "Echo the input back"
-    }
-    fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": { "text": { "type": "string" } },
-            "required": ["text"]
-        })
-    }
-    async fn execute(
-        &self,
-        arguments: Value,
-        _ctx: &dyn swage_tool::context::ToolContext,
-    ) -> Result<Value, swage_core::ToolError> {
-        Ok(json!({ "output": arguments["text"] }))
-    }
-}
-
 /// What the endpoint saw: each generation body and the credential each
 /// request carried.
 #[derive(Clone, Default)]
@@ -249,12 +223,16 @@ async fn gateway_with_package_config(
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
         Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
-        crate::startup::create_provider(&config, &secret_manager, &(Arc::clone(&storage) as _))
-            .await,
+        crate::startup::create_provider(
+            &config,
+            &crate::provider_keys::ProviderKeys::new(&secret_manager),
+            &(Arc::clone(&storage) as _),
+        )
+        .await,
         config.clone(),
-        crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoTool) as Arc<dyn crate::tool::Tool>
-        ]),
+        crate::tool::ToolDispatcher::allow_all(vec![Arc::new(
+            swage_tool::fixtures::EchoTool::requiring_text().returning_text_under("output"),
+        ) as Arc<dyn crate::tool::Tool>]),
         None,
     );
 
@@ -266,7 +244,14 @@ async fn gateway_with_package_config(
         .set_enablement("catalogue-provider", None, true, None)
         .await
         .unwrap();
-    state.replace_provider(crate::startup::create_state_provider(&state, &config).await);
+    state.replace_provider(
+        crate::startup::create_state_provider(
+            &state,
+            &config,
+            &crate::provider_keys::ProviderKeys::new(&state.secret_manager),
+        )
+        .await,
+    );
     (state, storage, session_id)
 }
 
@@ -1296,7 +1281,14 @@ deny = ["variant_hidden"]
         .experimentation
         .enabled = false;
     let config = state.active_config();
-    state.replace_provider(crate::startup::create_state_provider(&state, &config).await);
+    state.replace_provider(
+        crate::startup::create_state_provider(
+            &state,
+            &config,
+            &crate::provider_keys::ProviderKeys::new(&state.secret_manager),
+        )
+        .await,
+    );
     // Disable the selected tool in its topic. Its recorded owner is
     // unavailable even though the alternative remains enabled.
     state

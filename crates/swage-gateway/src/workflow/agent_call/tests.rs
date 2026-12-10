@@ -33,6 +33,7 @@ use crate::workflow::host::HostCommand;
 use crate::workflow::journal::journal_wire;
 use crate::workflow::resumption::resume_run;
 use crate::workflow::run_projection::get_run;
+use crate::workflow::staged_pauses::{PAUSE_BEFORE_AGENT_CALL_DEADLINE, workflow_pause_test_hook};
 use crate::workflow::start::{source_hash, start_inline_run};
 use crate::workflow::test_support::{
     ScriptedRecordingProvider, WorkflowTestApi, fallback_test_config, fallback_test_state,
@@ -1698,9 +1699,14 @@ async fn timed_out_agent_call_is_cancelled_journalled_and_replayed_without_reinv
         None,
     );
 
+    // Let the worker reach the provider before starting its real deadline.
+    // The provider holds the request open until the call is cancelled.
+    let deadline = workflow_pause_test_hook::install(PAUSE_BEFORE_AGENT_CALL_DEADLINE, run.id);
     launch_existing_run(state.clone(), run.clone(), source.into(), None)
         .await
         .expect("launch timed workflow run");
+    wait_for_provider_requests(&provider, 1).await;
+    deadline.release.add_permits(1);
     wait_for_terminal(&state, run.id).await;
 
     let failed_run = storage
@@ -1842,9 +1848,11 @@ async fn parent_cancellation_wins_over_a_configured_agent_call_timeout() {
         .find(|entry| entry.kind == "terminal_budget")
         .expect("terminal budget entry");
     assert_eq!(terminal.status, "completed");
-    assert_eq!(terminal.result.as_ref().unwrap()["spent"], 0);
-    assert_eq!(terminal.result.as_ref().unwrap()["remaining"], 10);
-    assert_eq!(terminal.result.as_ref().unwrap()["closing_remaining"], 4);
+    let reading = terminal.result.as_ref().expect("terminal budget reading");
+    assert_eq!(reading["spent"], 0);
+    assert_eq!(reading["usage_unavailable_calls"], 1);
+    assert_eq!(reading["remaining"], Value::Null);
+    assert_eq!(reading["closing_remaining"], Value::Null);
     assert_eq!(
         journal
             .iter()
