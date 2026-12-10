@@ -4205,7 +4205,7 @@ mod tests {
             &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
         )
         .await;
-        let _voice = create_voice_provider(&config, &keys, storage.as_ref()).await;
+        let _voice = create_voice_provider(&config, &keys, storage.as_ref(), None).await;
 
         assert_eq!(provider.model_id(), "wire-a");
         let accesses = storage

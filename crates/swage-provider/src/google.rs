@@ -1305,6 +1305,7 @@ impl LlmProvider for GoogleProvider {
             }
 
             let http_status = response.status().as_u16();
+            let wrapped = crate::http::reply_is_wrapped(&response);
             let events = sse_stream_from_bytes(response.bytes_stream());
             tokio::pin!(events);
             let mut stream = GeminiStream {
@@ -1328,7 +1329,7 @@ impl LlmProvider for GoogleProvider {
                                 api_key.as_deref(),
                             ),
                         };
-                        return crate::http::end_reply(&tx, events.as_mut(), error).await;
+                        return crate::http::end_reply(&tx, events.as_mut(), error, wrapped).await;
                     }
                 };
                 for chunk in chunks {
@@ -2022,7 +2023,7 @@ mod tests {
         );
         let chunks: Vec<_> = provider.stream(request).collect().await;
         assert!(
-            matches!(chunks.last(), Some(StreamChunk::ProviderCallStopped { message })
+            matches!(chunks.last(), Some(StreamChunk::ProviderCallStopped { message, sent: false })
                 if message.contains("No evidence for this endpoint.")),
             "{chunks:?}"
         );

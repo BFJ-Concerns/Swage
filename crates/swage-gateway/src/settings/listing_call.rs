@@ -60,7 +60,13 @@ impl ListingCall {
         swage_provider::call_wrapper::send(self.wrapper.as_ref(), &self.provider_id, request)
             .await
             .map_err(|error| match error {
-                SendError::Stopped(stopped) => self.stopped(&stopped.reason),
+                SendError::Stopped(stopped) | SendError::ReplyStopped(stopped) => {
+                    self.stopped(&stopped.reason)
+                }
+                SendError::Redirect { status, .. } => ApiError::validation(format!(
+                    "model discovery at {} returned a redirect (HTTP {status})",
+                    self.endpoint
+                )),
                 SendError::Transport(error) => self.failed(error),
             })
     }
@@ -81,13 +87,15 @@ impl ListingCall {
     /// stands around the call reads it whole, and may stop the call there.
     pub(super) async fn failed_status(&self, response: reqwest::Response) -> ApiError {
         let status = response.status();
-        match swage_provider::http::failure_text(response).await {
-            Err(stopped) => self.stopped(&stopped.reason),
-            Ok(_) => ApiError::validation(format!(
-                "model discovery at {} returned HTTP {status}",
-                self.endpoint
-            )),
+        if swage_provider::http::reply_is_wrapped(&response)
+            && let Err(stopped) = swage_provider::http::failure_text(response).await
+        {
+            return self.stopped(&stopped.reason);
         }
+        ApiError::validation(format!(
+            "model discovery at {} returned HTTP {status}",
+            self.endpoint
+        ))
     }
 
     fn failed(&self, error: reqwest::Error) -> ApiError {
@@ -211,9 +219,45 @@ mod tests {
         let moved = reqwest::Url::parse(&format!("{base_url}/moved")).unwrap();
         let call = ListingCall::new("hosted", &moved, Some(wrapper));
         let client = call.client(&moved, reqwest::Client::builder).unwrap();
-        let response = call.send(client.get(moved)).await.unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        let error = call.send(client.get(moved)).await.unwrap_err();
+        assert!(error.to_string().contains("returned a redirect (HTTP 307)"));
         assert_eq!(*redirected.lock().unwrap(), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_unwrapped_listing_failure_does_not_drain_the_body() {
+        use futures::StreamExt;
+
+        let endpoint = axum::Router::new().route(
+            "/",
+            axum::routing::get(|| async {
+                let chunks = futures::stream::iter([Ok::<_, std::convert::Infallible>(
+                    Bytes::from_static(b"endpoint failure"),
+                )])
+                .chain(futures::stream::pending());
+                (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::body::Body::from_stream(chunks),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url =
+            reqwest::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+        let call = ListingCall::new("hosted", &url, None);
+        let client = call.client(&url, reqwest::Client::builder).unwrap();
+        let response = call.send(client.get(url)).await.unwrap();
+        let error = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            call.failed_status(response),
+        )
+        .await
+        .expect("listing failure settles before the body ends");
+        assert!(error.to_string().contains("HTTP 500"));
         server.abort();
     }
 }

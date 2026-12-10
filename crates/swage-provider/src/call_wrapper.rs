@@ -19,18 +19,9 @@
 //!
 //! # What a wrapper is handed
 //!
-//! The address without a user name, password or fragment, the method, the
-//! body, and the headers the request itself carries, without the
-//! provider's credential:
-//!
-//! - a credential an adapter sets as a default header of its client
-//!   (`HttpClient`) is added as the request is executed and is never part
-//!   of the request [`send`] reads;
-//! - a credential an adapter sets on the request is withheld where it is an
-//!   `Authorization`, `Proxy-Authorization` or `Cookie` header, or its value
-//!   is marked sensitive (`HeaderValue::set_sensitive`). An adapter that
-//!   carries its credential under any other name marks the value, as the
-//!   Google adapter does.
+//! The endpoint's origin, the method, the body and the explicitly built
+//! headers are visible. The path and query can contain credentials and are
+//! withheld along with user information and credential headers.
 //!
 //! A wrapper cannot change where a request goes or its method. A request
 //! whose body is not held in memory cannot be handed over, so under a
@@ -53,7 +44,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt;
-use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, COOKIE, HeaderMap, PROXY_AUTHORIZATION};
+use reqwest::header::{CONTENT_LENGTH, HeaderMap, HeaderName, HeaderValue};
 use swage_core::ProviderError;
 
 /// What stands around every call to a provider's endpoint.
@@ -75,7 +66,7 @@ pub struct OutgoingCall {
     /// own name where the configuration gives none.
     pub provider: String,
     pub method: reqwest::Method,
-    /// Where the request goes, without a user name, password or fragment.
+    /// The endpoint origin.
     pub url: reqwest::Url,
     /// The request's own headers, without the provider's credential.
     pub headers: HeaderMap,
@@ -126,6 +117,7 @@ impl From<CallStopped> for ProviderError {
         Self::CallStopped {
             provider: stopped.provider,
             reason: stopped.reason,
+            sent: true,
         }
     }
 }
@@ -135,6 +127,10 @@ impl From<CallStopped> for ProviderError {
 pub enum SendError {
     /// A wrapper stopped the call.
     Stopped(CallStopped),
+    /// The wrapper stopped the reply at its head.
+    ReplyStopped(CallStopped),
+    /// The endpoint replied with a redirect that the wrapped call cannot follow.
+    Redirect { provider: String, status: u16 },
     /// The request could not be built or sent.
     Transport(reqwest::Error),
 }
@@ -142,7 +138,13 @@ pub enum SendError {
 impl From<SendError> for ProviderError {
     fn from(error: SendError) -> Self {
         match error {
-            SendError::Stopped(stopped) => stopped.into(),
+            SendError::Stopped(stopped) => Self::CallStopped {
+                provider: stopped.provider,
+                reason: stopped.reason,
+                sent: false,
+            },
+            SendError::ReplyStopped(stopped) => stopped.into(),
+            SendError::Redirect { provider, status } => Self::Redirect { provider, status },
             SendError::Transport(error) => Self::StreamError(error.to_string()),
         }
     }
@@ -171,37 +173,64 @@ pub async fn send(
             stopped("the request's body is not held in memory, so it cannot be handed to what stands around this provider's calls")
         })?),
     };
+    let secrets = credential_values(&request);
+    let body = if secrets.is_empty() {
+        body
+    } else {
+        redact(&body, &secrets, true).0.into()
+    };
     let admitted = wrapper
         .before_send(OutgoingCall {
             provider: provider.to_owned(),
             method: request.method().clone(),
-            url: without_credentials(request.url()),
-            headers: without_credential_headers(request.headers()),
+            url: endpoint_origin(request.url()),
+            headers: visible_headers(request.headers(), &secrets),
             body,
         })
         .await
         .map_err(SendError::Stopped)?;
+    for (name, value) in &admitted.headers {
+        if protected_header(name)
+            || value.is_sensitive()
+            || request
+                .headers()
+                .get_all(name)
+                .iter()
+                .any(HeaderValue::is_sensitive)
+        {
+            return Err(stopped(
+                "the wrapper tried to set a protected request header",
+            ));
+        }
+    }
+    request.headers_mut().extend(admitted.headers);
     if let Some(body) = admitted.body {
         *request.body_mut() = Some(body.into());
-    }
-    let mut name = None;
-    for (next, value) in admitted.headers {
-        // A repeated value of one name arrives without the name.
-        name = next.or(name);
-        if let Some(name) = &name {
-            request.headers_mut().insert(name, value);
-        }
+        request.headers_mut().remove(CONTENT_LENGTH);
     }
     let response = client
         .execute(request)
         .await
-        .map_err(SendError::Transport)?;
-    match admitted.reply {
-        None => Ok(response),
-        Some(reader) => read_ahead(response, reader)
+        .map_err(|error| SendError::Transport(error.without_url()))?;
+    let response = match admitted.reply {
+        Some(reader) => read_ahead(response, reader, secrets)
             .await
-            .map_err(SendError::Stopped),
+            .map_err(SendError::ReplyStopped)?,
+        None => response,
+    };
+    if response.status().is_redirection() {
+        let status = response.status().as_u16();
+        if response.extensions().get::<WrappedReply>().is_some() {
+            crate::http::failure_text(response)
+                .await
+                .map_err(SendError::ReplyStopped)?;
+        }
+        return Err(SendError::Redirect {
+            provider: provider.to_owned(),
+            status,
+        });
     }
+    Ok(response)
 }
 
 /// The wrapper's stop behind an error an adapter met reading a reply, where
@@ -217,32 +246,127 @@ pub fn stopped_in(error: &reqwest::Error) -> Option<CallStopped> {
     None
 }
 
-fn without_credentials(url: &reqwest::Url) -> reqwest::Url {
+fn endpoint_origin(url: &reqwest::Url) -> reqwest::Url {
     let mut url = url.clone();
     let _ = url.set_username("");
     let _ = url.set_password(None);
+    url.set_path("/");
+    url.set_query(None);
     url.set_fragment(None);
     url
 }
 
-fn without_credential_headers(headers: &HeaderMap) -> HeaderMap {
-    headers
-        .iter()
-        .filter(|(name, value)| {
-            !value.is_sensitive() && ![AUTHORIZATION, PROXY_AUTHORIZATION, COOKIE].contains(*name)
-        })
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect()
+fn credential_header(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-api-key"
+            | "x-goog-api-key"
+            | "api-key"
+    )
 }
+
+fn protected_header(name: &HeaderName) -> bool {
+    credential_header(name)
+        || matches!(
+            name.as_str(),
+            "host"
+                | "forwarded"
+                | "connection"
+                | "content-length"
+                | "transfer-encoding"
+                | "upgrade"
+                | "te"
+                | "trailer"
+                | "proxy-connection"
+                | "expect"
+                | "x-original-url"
+                | "x-original-host"
+                | "x-rewrite-url"
+                | "x-http-method-override"
+        )
+        || name.as_str().starts_with("x-forwarded-")
+}
+
+fn credential_values(request: &reqwest::Request) -> Vec<Bytes> {
+    let mut secrets = Vec::new();
+    for (name, value) in request.headers() {
+        if value.is_sensitive() || credential_header(name) {
+            let value = value.as_bytes();
+            secrets.push(Bytes::copy_from_slice(value));
+            if name == reqwest::header::AUTHORIZATION
+                && let Some(token) = value.splitn(2, |byte| *byte == b' ').nth(1)
+            {
+                secrets.push(Bytes::copy_from_slice(token));
+            }
+        }
+    }
+    for part in [Some(request.url().username()), request.url().password()]
+        .into_iter()
+        .flatten()
+    {
+        secrets.push(Bytes::copy_from_slice(part.as_bytes()));
+    }
+    secrets.retain(|secret| !secret.is_empty());
+    secrets.sort_unstable_by_key(|secret| std::cmp::Reverse(secret.len()));
+    secrets
+}
+
+fn visible_headers(headers: &HeaderMap, secrets: &[Bytes]) -> HeaderMap {
+    let mut visible = HeaderMap::new();
+    for (name, value) in headers {
+        if !value.is_sensitive()
+            && !credential_header(name)
+            && let Ok(value) = HeaderValue::from_bytes(&redact(value.as_bytes(), secrets, true).0)
+        {
+            visible.append(name, value);
+        }
+    }
+    visible
+}
+
+/// Replace complete credential matches and retain a possible partial match
+/// at the end of a network chunk until the next read.
+fn redact(bytes: &[u8], secrets: &[Bytes], end: bool) -> (Vec<u8>, usize) {
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut consumed = 0;
+    while consumed < bytes.len() {
+        let remaining = &bytes[consumed..];
+        match secrets
+            .iter()
+            .find(|secret| remaining.starts_with(secret) || (!end && secret.starts_with(remaining)))
+        {
+            Some(secret) if remaining.len() < secret.len() => break,
+            Some(secret) => {
+                output.extend_from_slice(b"REDACTED");
+                consumed += secret.len();
+            }
+            None => {
+                output.push(bytes[consumed]);
+                consumed += 1;
+            }
+        }
+    }
+    (output, consumed)
+}
+
+#[derive(Clone)]
+pub(crate) struct WrappedReply;
 
 /// `response` with `reader` between the endpoint and whoever reads it.
 async fn read_ahead(
     response: reqwest::Response,
     mut reader: Box<dyn ReplyReader>,
+    secrets: Vec<Bytes>,
 ) -> Result<reqwest::Response, CallStopped> {
     let status = response.status();
     let mut headers = response.headers().clone();
-    let first = reader.head(status, &headers).await?;
+    let first = reader
+        .head(status, &visible_headers(&headers, &secrets))
+        .await?;
     // The body's length is the reader's to decide from here.
     headers.remove(CONTENT_LENGTH);
 
@@ -253,22 +377,50 @@ async fn read_ahead(
     }
     let upstream = response.bytes_stream().boxed();
     let body = futures::stream::try_unfold(
-        (Reading::Head(first), upstream, reader),
-        |(reading, mut upstream, mut reader)| async move {
+        (
+            Reading::Head(first),
+            upstream,
+            reader,
+            secrets,
+            bytes::BytesMut::new(),
+        ),
+        |(reading, mut upstream, mut reader, secrets, mut pending)| async move {
             type Failure = Box<dyn std::error::Error + Send + Sync>;
             let (bytes, next) = match reading {
                 Reading::Head(first) => (first, Reading::Body),
                 Reading::Body => match upstream.next().await {
-                    Some(Ok(bytes)) => (reader.body(bytes).await?, Reading::Body),
+                    Some(Ok(bytes)) if secrets.is_empty() => {
+                        (reader.body(bytes).await?, Reading::Body)
+                    }
+                    Some(Ok(bytes)) => {
+                        pending.extend_from_slice(&bytes);
+                        let (visible, consumed) = redact(&pending, &secrets, false);
+                        let _ = pending.split_to(consumed);
+                        let output = if visible.is_empty() {
+                            Bytes::new()
+                        } else {
+                            reader.body(visible.into()).await?
+                        };
+                        (output, Reading::Body)
+                    }
                     Some(Err(error)) => return Err(Failure::from(error)),
-                    None => (reader.end().await?, Reading::Ended),
+                    None => {
+                        let (visible, _) = redact(&pending, &secrets, true);
+                        let mut tail = bytes::BytesMut::new();
+                        if !visible.is_empty() {
+                            tail.extend_from_slice(&reader.body(visible.into()).await?);
+                        }
+                        tail.extend_from_slice(&reader.end().await?);
+                        (tail.freeze(), Reading::Ended)
+                    }
                 },
                 Reading::Ended => return Ok(None),
             };
-            Ok::<_, Failure>(Some((bytes, (next, upstream, reader))))
+            Ok::<_, Failure>(Some((bytes, (next, upstream, reader, secrets, pending))))
         },
     );
     let mut wrapped = http::Response::new(reqwest::Body::wrap_stream(body));
+    wrapped.extensions_mut().insert(WrappedReply);
     *wrapped.status_mut() = status;
     *wrapped.headers_mut() = headers;
     Ok(reqwest::Response::from(wrapped))
@@ -318,7 +470,7 @@ mod tests {
         (base_url, request)
     }
 
-    /// Stops a request to anything but `/sealed`; otherwise sends its body
+    /// Stops a request bearing `x-stop`; otherwise sends its body
     /// reversed under a header of its own and upper-cases the reply.
     #[derive(Debug)]
     struct Sealing;
@@ -328,13 +480,18 @@ mod tests {
     #[async_trait]
     impl CallWrapper for Sealing {
         async fn before_send(&self, call: OutgoingCall) -> Result<Admitted, CallStopped> {
-            assert!(!call.headers.contains_key(AUTHORIZATION), "{call:?}");
+            assert!(
+                !call.headers.contains_key(reqwest::header::AUTHORIZATION),
+                "{call:?}"
+            );
             assert!(!call.headers.contains_key("x-goog-api-key"), "{call:?}");
             assert!(call.url.username().is_empty() && call.url.password().is_none());
-            if call.url.path() != "/sealed" {
+            assert_eq!(call.url.path(), "/");
+            assert!(call.url.query().is_none());
+            if call.headers.contains_key("x-stop") {
                 return Err(CallStopped {
                     provider: call.provider,
-                    reason: "This address is not one requests are sealed for.".to_owned(),
+                    reason: "The request asked to stop.".to_owned(),
                 });
             }
             let mut headers = HeaderMap::new();
@@ -380,12 +537,17 @@ mod tests {
         let (base_url, received) = serve_once("hello");
         let wrapper: Arc<dyn CallWrapper> = Arc::new(Sealing);
 
-        let response = send(Some(&wrapper), "hosted", request(&base_url, "/sealed"))
-            .await
-            .expect("sent");
+        let response = send(
+            Some(&wrapper),
+            "hosted",
+            request(&base_url, "/path-key?token=query-key"),
+        )
+        .await
+        .expect("sent");
         assert_eq!(response.text().await.expect("reply"), "HELLO!");
 
         let received = received.recv().expect("request");
+        assert!(received.starts_with("POST /path-key?token=query-key "));
         assert!(received.ends_with("cba"), "{received}");
         assert!(received.contains("x-sealed: 1\r\n"), "{received}");
         assert!(
@@ -454,16 +616,113 @@ mod tests {
         let error = send(
             Some(&wrapper),
             "hosted",
-            request("http://user:pass@127.0.0.1:9", "/open"),
+            request("http://user:pass@127.0.0.1:9", "/open").header("x-stop", "1"),
         )
         .await
         .expect_err("stopped");
         let error = ProviderError::from(error);
         assert!(
-            matches!(&error, ProviderError::CallStopped { provider, reason }
-                if provider == "hosted" && reason.contains("not one requests are sealed for")),
+            matches!(&error, ProviderError::CallStopped { provider, reason, sent: false }
+                if provider == "hosted" && reason == "The request asked to stop."),
             "{error}"
         );
         assert!(!error.is_retriable());
+    }
+
+    #[derive(Debug)]
+    struct SetHeader(&'static str);
+
+    #[async_trait]
+    impl CallWrapper for SetHeader {
+        async fn before_send(&self, _call: OutgoingCall) -> Result<Admitted, CallStopped> {
+            let mut headers = HeaderMap::new();
+            headers.insert(self.0, HeaderValue::from_static("replacement"));
+            Ok(Admitted {
+                headers,
+                ..Admitted::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_and_authority_headers_cannot_be_rewritten() {
+        for header in [
+            "authorization",
+            "x-api-key",
+            "x-goog-api-key",
+            "host",
+            "x-forwarded-host",
+        ] {
+            let wrapper: Arc<dyn CallWrapper> = Arc::new(SetHeader(header));
+            let error = send(Some(&wrapper), "hosted", request("http://127.0.0.1:9", "/"))
+                .await
+                .expect_err("a protected rewrite stops before transport");
+            assert!(
+                matches!(
+                    ProviderError::from(error),
+                    ProviderError::CallStopped { sent: false, .. }
+                ),
+                "{header}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_echoed_key_is_hidden_before_the_reply_reader_sees_it() {
+        let (base_url, _received) = serve_once("echoed key");
+        let wrapper: Arc<dyn CallWrapper> = Arc::new(Sealing);
+        let response = send(Some(&wrapper), "hosted", request(&base_url, "/"))
+            .await
+            .expect("sent");
+        assert_eq!(response.text().await.expect("reply"), "ECHOED REDACTED!");
+        let secrets = vec![Bytes::from_static(b"key")];
+        assert_eq!(
+            redact(b"echoed k", &secrets, false),
+            (b"echoed ".to_vec(), 7)
+        );
+        assert_eq!(redact(b"key", &secrets, false), (b"REDACTED".to_vec(), 3));
+    }
+
+    #[tokio::test]
+    async fn provider_headers_are_visible_before_the_request_leaves() {
+        #[derive(Debug)]
+        struct CheckHeaders;
+        #[async_trait]
+        impl CallWrapper for CheckHeaders {
+            async fn before_send(&self, call: OutgoingCall) -> Result<Admitted, CallStopped> {
+                assert_eq!(call.headers["anthropic-version"], "2023-06-01");
+                assert!(!call.headers.contains_key("x-api-key"));
+                Ok(Admitted::default())
+            }
+        }
+
+        let (base_url, received) = serve_once("{}");
+        let headers = [
+            (
+                HeaderName::from_static("anthropic-version"),
+                HeaderValue::from_static("2023-06-01"),
+            ),
+            (
+                HeaderName::from_static("x-api-key"),
+                HeaderValue::from_static("key"),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let client = crate::http::HttpClient::new(
+            "hosted",
+            base_url,
+            headers,
+            false,
+            Some(Arc::new(CheckHeaders)),
+        )
+        .expect("client");
+        let _: serde_json::Value = client
+            .post_json("/", &serde_json::json!({}))
+            .await
+            .expect("sent");
+        let received = received.recv().expect("request");
+        assert!(received.contains("anthropic-version: 2023-06-01\r\n"));
+        assert!(received.contains("x-api-key: key\r\n"));
     }
 }

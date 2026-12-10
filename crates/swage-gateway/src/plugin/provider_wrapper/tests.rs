@@ -210,7 +210,8 @@ async fn gateway(
         })
         .expect("a placement"),
     );
-    state.replace_provider(crate::startup::create_state_provider(&state, &config).await);
+    let keys = crate::provider_keys::ProviderKeys::new(&state.secret_manager);
+    state.replace_provider(crate::startup::create_state_provider(&state, &config, &keys).await);
     (state, storage)
 }
 
@@ -296,10 +297,11 @@ async fn a_request_passes_the_placed_wrappers_in_order_and_its_reply_in_reverse(
     assert_eq!(rewritten[0].metadata["headers"]["X-Attested"], "hosted");
     assert_eq!(rewritten[1].metadata["headers"]["x-sealed"], "1");
     assert_eq!(rewritten[0].metadata["provider"], "hosted");
-    assert_eq!(
-        rewritten[0].metadata["url"],
-        format!("{base_url}/chat/completions")
-    );
+    let origin = reqwest::Url::parse(&base_url)
+        .unwrap()
+        .origin()
+        .ascii_serialization();
+    assert_eq!(rewritten[0].metadata["url"], format!("{origin}/"));
 
     // Each wrapper's rewrites of each reply are recorded once, part by
     // part, with what it was handed and what it passed on.
@@ -351,7 +353,7 @@ async fn a_wrapper_that_stops_a_request_sends_nothing_and_its_reason_is_the_erro
         .await
         .expect_err("stopped");
     assert!(
-        matches!(&error, ProviderError::CallStopped { provider, reason }
+        matches!(&error, ProviderError::CallStopped { provider, reason, sent: false }
             if provider == "hosted" && reason == "The endpoint's evidence is stale."),
         "{error:?}"
     );
