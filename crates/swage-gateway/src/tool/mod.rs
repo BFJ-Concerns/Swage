@@ -146,3 +146,126 @@ fn configuration_call_error(name: &str, error: crate::error::ApiError) -> swage_
         },
     }
 }
+
+#[cfg(test)]
+mod action_validation_tests {
+    use serde_json::{Value, json};
+    use swage_tool::validation::validate_tool_schema;
+
+    use super::*;
+
+    #[test]
+    fn builtin_action_schemas_report_the_selected_branch_failure() {
+        let browser_act = browser::browser_tools(None)
+            .into_iter()
+            .find(|tool| tool.name() == "browser_act")
+            .expect("browser_act is registered");
+        let cases: &[(&dyn Tool, Value, &str)] = &[
+            (&topic::TopicTool, json!({"action": "update"}), "topic_id"),
+            (
+                &plugin_package::PluginPackageTool,
+                json!({"action": "install"}),
+                "source_path",
+            ),
+            (
+                &plugin_package::PluginPackageTool,
+                json!({"action": "enable"}),
+                "plugin",
+            ),
+            (
+                &plugin_package::PluginPackageTool,
+                json!({"action": "disable", "scope": "topic"}),
+                "plugin",
+            ),
+            (
+                &plugin_settings::PluginSettingsTool,
+                json!({"action": "read"}),
+                "plugin",
+            ),
+            (
+                &plugin_settings::PluginSettingsTool,
+                json!({"action": "read", "plugin": "demo"}),
+                "section",
+            ),
+            (
+                &plugin_settings::PluginSettingsTool,
+                json!({"action": "save", "plugin": "demo", "section": "format"}),
+                "revision",
+            ),
+            (
+                &plugin_settings::PluginSettingsTool,
+                json!({"action": "save", "plugin": "demo", "section": "format", "revision": 1}),
+                "values",
+            ),
+            (
+                &model_provider::ModelProviderTool,
+                json!({"action": "update", "model": "demo"}),
+                "provider",
+            ),
+            (
+                &model_provider::ModelProviderTool,
+                json!({"action": "update", "provider": "demo"}),
+                "model",
+            ),
+            (
+                &session_permission_preset::SessionPermissionPresetTool,
+                json!({"action": "switch"}),
+                "preset",
+            ),
+            (browser_act.as_ref(), json!({"action": "click"}), "ref"),
+            (
+                browser_act.as_ref(),
+                json!({"action": "type", "ref": "s1e1"}),
+                "text",
+            ),
+            (
+                browser_act.as_ref(),
+                json!({"action": "select", "ref": "s1e1"}),
+                "option",
+            ),
+        ];
+        for (tool, args, field) in cases {
+            let error = validate_tool_schema(tool.name(), &tool.parameters(), args)
+                .expect_err("missing argument")
+                .to_string();
+            assert!(
+                error.contains(&format!("\"{field}\" is a required property")),
+                "{} {args}: {error}",
+                tool.name()
+            );
+        }
+
+        let tool = security_settings::SecuritySettingsTool;
+        let schema = tool.parameters();
+        let missing_scope = validate_tool_schema(tool.name(), &schema, &json!({"action": "save"}))
+            .expect_err("save needs a scope")
+            .to_string();
+        assert!(
+            missing_scope.contains("missing required field 'scope'"),
+            "{missing_scope}"
+        );
+        let settings = [
+            (
+                &tool as &dyn Tool,
+                json!({"action": "save", "scope": "install"}),
+            ),
+            (browser_act.as_ref(), json!({"action": "scroll"})),
+            (
+                &model_provider::ModelProviderTool,
+                json!({"action": "update", "provider": "demo", "model": "demo"}),
+            ),
+        ];
+        for (tool, args) in settings {
+            let error = validate_tool_schema(tool.name(), &tool.parameters(), &args)
+                .expect_err("the branch needs one of several arguments")
+                .to_string();
+            assert!(error.contains("'anyOf'"), "{} {args}: {error}", tool.name());
+        }
+        validate_tool_schema(
+            tool.name(),
+            &schema,
+            &json!({"action": "save", "scope": "install", "sandbox_enabled": true}),
+        )
+        .expect("a single setting is enough");
+    }
+}

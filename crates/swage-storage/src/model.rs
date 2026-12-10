@@ -1974,6 +1974,42 @@ pub struct PluginSettingsRecord {
     pub changed_at: DateTime<Utc>,
 }
 
+/// The labelled settings state recorded when a section is saved or removed.
+pub fn plugin_settings_audit_state(
+    section: &str,
+    declaration: Option<&swage_protocol::client::plugin::PluginSettingsSection>,
+    values: &serde_json::Value,
+    revision: u32,
+    target: Option<(&str, &str)>,
+    origin: &str,
+) -> serde_json::Value {
+    let fields: serde_json::Map<_, _> = values
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(name, value)| {
+            let label = declaration
+                .and_then(|section| section.fields.get(name))
+                .map_or(name, |field| &field.label);
+            (
+                name.clone(),
+                serde_json::json!({ "label": label, "value": value }),
+            )
+        })
+        .collect();
+    let mut state = serde_json::json!({
+        "revision": revision,
+        "section": section,
+        "label": declaration.map_or(section, |declaration| &declaration.label),
+        "values": origin,
+        "fields": fields,
+    });
+    if let Some((dimension, key)) = target {
+        state["target"] = serde_json::json!({ "dimension": dimension, "key": key });
+    }
+    state
+}
+
 // Wire-visible schedule types come from the protocol crate — one
 // definition, stored as TEXT columns via their string forms.
 pub use swage_protocol::client::schedule::{
