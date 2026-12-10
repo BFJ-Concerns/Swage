@@ -115,12 +115,6 @@ impl SqliteStorage {
         path: &Path,
         carried: &'a [release_steps::Release],
     ) -> Result<Option<&'a str>, StorageError> {
-        // What an earlier read was cut off before removing.
-        standing::discard_reading_copies(path).map_err(|error| {
-            StorageError::ConnectionFailed(format!(
-                "an earlier read's copy of the store could not be removed: {error}"
-            ))
-        })?;
         match standing::read(path, carried)? {
             standing @ (Standing::Empty | Standing::Current) => {
                 // What a carry cut off left is no use, and would read as a

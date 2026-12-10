@@ -43,6 +43,11 @@ const SETTLING: Duration = Duration::from_secs(5);
 /// connection still closing removes, the index first: a read that fails, or
 /// that finds them changed once it is done, is made again until they have
 /// stopped changing.
+///
+/// Every read first removes the copies an earlier read of the store was
+/// cut off before removing, whether it then opens the store or refuses
+/// it. A read another process makes at the same time may lose its copy,
+/// and reads again.
 pub(super) fn read(path: &Path, carried: &[Release]) -> Result<Standing, StorageError> {
     read_settling(path, carried, || {})
 }
@@ -54,6 +59,12 @@ fn read_settling(
     carried: &[Release],
     mut after_look: impl FnMut(),
 ) -> Result<Standing, StorageError> {
+    discard_reading_copies(path).map_err(|error| {
+        StorageError::ConnectionFailed(format!(
+            "an earlier read's copy of the store at {} could not be removed: {error}",
+            path.display()
+        ))
+    })?;
     let deadline = Instant::now() + SETTLING;
     let mut after_look = Some(&mut after_look);
     loop {
@@ -170,8 +181,8 @@ fn of(conn: &Connection, carried: &[Release]) -> Result<Standing, StorageError> 
 
 /// A copy of a store and its log in a directory beside it that only this
 /// account can read, under the data root's protections. It is removed when
-/// dropped, and one a read cut off left is removed by the next opening of
-/// the store ([`discard_reading_copies`]).
+/// dropped, and one a read cut off left is removed by the next read of the
+/// store ([`discard_reading_copies`]).
 struct ReadingCopy {
     directory: PathBuf,
 }
@@ -227,9 +238,8 @@ impl Drop for ReadingCopy {
 const READING_COPY: &str = ".reading-";
 
 /// Remove every copy a read of the store at `path` made and was cut off
-/// before removing. The caller holds the store's data root; a read another
-/// process makes at the same time loses its copy and reads again.
-pub(super) fn discard_reading_copies(path: &Path) -> std::io::Result<()> {
+/// before removing.
+fn discard_reading_copies(path: &Path) -> std::io::Result<()> {
     let directory = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
@@ -450,38 +460,56 @@ mod tests {
         assert!(files(root) == before, "reading changes no file");
     }
 
+    fn reading_copies(root: &Path) -> Vec<String> {
+        std::fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".reading-"))
+            .collect()
+    }
+
     /// The copy a read makes of a store and its log is beside the store,
     /// under the data root's protections, and one a read was cut off before
-    /// removing goes at the next opening of the store.
+    /// removing goes at the next read, whether that opens the store, only
+    /// checks it, or refuses it.
     #[test]
-    fn a_reading_copy_is_made_beside_the_store_and_cleared_by_the_next_opening() {
-        let (_directory, path) = store(schema::SCHEMA, true);
-        let root = path.parent().unwrap();
-        std::fs::remove_file(root.join("swage.db-shm")).unwrap();
-        let copy = super::ReadingCopy::make(&path).unwrap();
-        assert_eq!(copy.directory.parent(), Some(root));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&copy.directory)
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o700, "readable by the account alone");
+    fn a_reading_copy_is_made_beside_the_store_and_cleared_by_the_next_read() {
+        for (definitions, opening) in [
+            (schema::SCHEMA, true),
+            (schema::SCHEMA, false),
+            (ANOTHER_BUILDS, true),
+            (ANOTHER_BUILDS, false),
+        ] {
+            let (_directory, path) = store(definitions, true);
+            let root = path.parent().unwrap();
+            std::fs::remove_file(root.join("swage.db-shm")).unwrap();
+            let copy = super::ReadingCopy::make(&path).unwrap();
+            assert_eq!(copy.directory.parent(), Some(root));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&copy.directory)
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, 0o700, "readable by the account alone");
+            }
+            // As a read cut off leaves it.
+            std::mem::forget(copy);
+            assert_eq!(reading_copies(root).len(), 1);
+
+            let refused = definitions == ANOTHER_BUILDS;
+            if opening {
+                assert_eq!(SqliteStorage::open(&path).is_err(), refused);
+            } else {
+                assert_eq!(SqliteStorage::check_known(&path).is_err(), refused);
+            }
+
+            assert!(
+                reading_copies(root).is_empty(),
+                "the copy is gone (refused: {refused}, opening: {opening})"
+            );
         }
-        // As a read cut off leaves it.
-        std::mem::forget(copy);
-
-        drop(SqliteStorage::open(&path).unwrap());
-
-        assert!(
-            !std::fs::read_dir(root).unwrap().any(|entry| entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .contains(".reading-")),
-            "the copy is gone"
-        );
     }
 
     #[test]
