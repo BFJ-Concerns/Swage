@@ -1188,3 +1188,47 @@ async fn an_unreachable_attempt_is_recorded_as_not_sent() {
         }
     }
 }
+
+/// A Chat Completions reply that finishes twice keeps its first finish:
+/// the reply is not sent again, and its outcome is the first.
+#[tokio::test]
+async fn a_second_finish_event_does_not_undo_the_first() {
+    let frames = events(
+        &[
+            json!({"choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": "content_filter"}]}),
+            json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+        ],
+        false,
+    ) + "data: [DONE]\n\n";
+    for wrapped in [false, true] {
+        let body = frames.clone();
+        let (base_url, paths) = endpoint(move |_| streamed(body.clone()));
+        let mut config = ProviderConfig::new("test-key", "test-model", &base_url);
+        if wrapped {
+            config =
+                config.with_call_wrapper(Some(Arc::new(Probe::default()) as Arc<dyn CallWrapper>));
+        }
+        let provider = swage_provider::retry::RetryProvider::new_erased(
+            Box::new(OpenAiProvider::from_config(config)),
+            swage_provider::retry::RetryConfig {
+                max_retries: 1,
+                ..Default::default()
+            },
+        );
+        let chunks: Vec<_> = provider.stream(request()).collect().await;
+        assert_eq!(
+            paths.lock().unwrap().len(),
+            1,
+            "wrapped {wrapped}: {chunks:?}"
+        );
+        assert!(
+            chunks.iter().any(|chunk| matches!(
+                chunk,
+                StreamChunk::Done {
+                    finish_reason: Some(swage_core::FinishReason::ContentFilter)
+                }
+            )),
+            "wrapped {wrapped}: {chunks:?}"
+        );
+    }
+}

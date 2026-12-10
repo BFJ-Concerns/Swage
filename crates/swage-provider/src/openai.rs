@@ -1610,6 +1610,16 @@ impl LlmProvider for OpenAiProvider {
 
                 for chunk in chunks {
                     match chunk {
+                        // The provider's last word is in: only usage, or a
+                        // failure that ends the read, counts after it.
+                        ref later
+                            if finish.is_some()
+                                && !matches!(
+                                    later,
+                                    StreamChunk::Usage(_)
+                                        | StreamChunk::Error { .. }
+                                        | StreamChunk::ProviderCallStopped { .. }
+                                ) => {}
                         StreamChunk::Done { .. } => {
                             finish = Some(chunk);
                             settles_by.get_or_insert_with(|| {
