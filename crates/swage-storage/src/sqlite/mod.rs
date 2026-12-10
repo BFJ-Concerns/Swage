@@ -46,6 +46,7 @@ use rusqlite::{Connection, ErrorCode};
 use swage_core::StorageError;
 use tokio::sync::Mutex;
 
+pub use release_steps::DataRoot;
 use schema::ensure_schema;
 use standing::Standing;
 
@@ -80,17 +81,29 @@ fn create_private_file(_path: &Path) -> std::io::Result<()> {
 }
 
 impl SqliteStorage {
-    /// Open a file-backed database: build the schema into a new one, carry
-    /// forward one a carried release made, and refuse any other that this
-    /// build's schema did not build, before a byte of it is written.
+    /// Open a file-backed database that stands on its own, with no data
+    /// root about it: build the schema into a new one, carry forward one a
+    /// carried release made, and refuse any other that this build's schema
+    /// did not build, before a byte of it is written. A store whose carrying
+    /// asks something of its data root is refused, and left as it was, with
+    /// the question it could not answer.
     /// A database this creates is readable by the account alone; SQLite
     /// gives its journal files the database's permissions.
     pub fn open(path: &Path) -> Result<Self, StorageError> {
+        Self::open_in_data_root(path, &release_steps::NoDataRoot)
+    }
+
+    /// [`Self::open`] for the store of a data root, where `data_root`
+    /// answers what carrying a release's store asks of the files that
+    /// release kept beside it. It is asked only while a store is carried,
+    /// and must answer from the data root as that release left it: open the
+    /// store before this build writes any configuration there.
+    pub fn open_in_data_root(path: &Path, data_root: &dyn DataRoot) -> Result<Self, StorageError> {
         match standing::read(path)? {
             Standing::Empty => create_private_file(path)
                 .map_err(|e| StorageError::ConnectionFailed(e.to_string()))?,
             Standing::Current => {}
-            Standing::MadeBy(release) => carry::forward(path, release)?,
+            Standing::MadeBy(release) => carry::forward(path, release, data_root)?,
         }
         let conn =
             Connection::open(path).map_err(|e| StorageError::ConnectionFailed(e.to_string()))?;

@@ -22,7 +22,25 @@
 //! - a table or column of the previous form with no namesake to copy into
 //!   ([`Step::left_behind`]);
 //! - rows the next form builds from several of the previous one's
-//!   ([`Step::afterwards`]).
+//!   ([`Step::afterwards`]);
+//! - rows whose next form depends on what the release kept beside the store,
+//!   in the data root's configuration ([`Step::from_data_root`], which reads
+//!   it through [`DataRoot`]).
+//!
+//! A store reaches a step by its schema and by nothing else, so a step runs
+//! once for a store and only where the two forms' schemas differ. A change
+//! to what a stored value means is a change of form like any other and is
+//! said in `schema.sql`, in the column's name, a constraint on it, or the
+//! column that holds what the new meaning cannot: a step that decides
+//! anything between two forms of one schema is refused by this module's
+//! tests, because no store would reach it or a store already in the next
+//! form would be put through it again.
+//!
+//! A step never writes to the store it carries from, nor to the data root.
+//! Whatever stops it — an undecided difference, a row that fits nowhere, a
+//! question the data root cannot answer — leaves the release's store in
+//! place, and the next open carries it again from the rows the release
+//! wrote.
 //!
 //! Each release has one step, from the release before it, in the module
 //! `from_<that release>`. The step from the latest release reaches this
@@ -44,8 +62,11 @@ mod from_0_0_2;
 
 use std::sync::OnceLock;
 
-use swage_core::StorageError;
+use rusqlite::Connection;
+use swage_config::ModelCatalogConfig;
+use swage_core::{ScopeLocation, StorageError};
 
+use super::carry::Failure;
 use super::schema;
 
 /// A release whose stores this build carries forward.
@@ -75,6 +96,52 @@ pub(super) struct Step {
     /// builds from several of the previous one's. The store being carried is
     /// the schema `previous`; unqualified names are the next form's.
     pub afterwards: &'static str,
+    /// Run after `afterwards`, on the same connection with the same names
+    /// in reach, for rows whose next form depends on what the release kept
+    /// beside the store. It records each row it rewrites in `audit_events`:
+    /// the store it reads is not kept, so the audit trail is where what it
+    /// decided, and from what, can be read afterwards.
+    pub from_data_root: Option<FromDataRoot>,
+}
+
+/// A step's conversion over the store being built and the data root it lies
+/// in. A failure stops the carry and leaves the release's store in place.
+pub(super) type FromDataRoot = fn(&Connection, &dyn DataRoot) -> Result<(), Failure>;
+
+/// What a release kept beside its store, under the data root, as a step
+/// reads it: configuration the store's rows were written against and do not
+/// hold themselves.
+///
+/// Whoever opens the store answers from the data root as the release left
+/// it, which is how it stands until this build first writes there; the
+/// store is opened, and so carried, before that
+/// ([`SqliteStorage::open_in_data_root`](super::SqliteStorage::open_in_data_root)).
+/// Each method is one thing a carried release's step asks, added with the
+/// step that first asks it and removed when no step in [`CARRIED`] does. An
+/// `Err` says why the data root cannot be asked at all; it stops the carry,
+/// and the store is carried again at the next open. A file there that does
+/// not load is answered for, as each method says, and is no `Err`: one
+/// broken file does not keep the whole store from opening.
+pub trait DataRoot {
+    /// The models a session of `agent` in `scope` is offered: the
+    /// installation's catalogue with the scope's and the agent's own
+    /// configuration over it. A scope or agent whose configuration does not
+    /// load offers none.
+    fn models(&self, scope: &ScopeLocation, agent: &str) -> Result<ModelCatalogConfig, String>;
+}
+
+/// The answer for a store opened on its own
+/// ([`SqliteStorage::open`](super::SqliteStorage::open)): no question can be
+/// answered, so a store whose step asks one is not carried this way.
+pub(super) struct NoDataRoot;
+
+impl DataRoot for NoDataRoot {
+    fn models(&self, _: &ScopeLocation, _: &str) -> Result<ModelCatalogConfig, String> {
+        Err(
+            "carrying it asks which models the data root's configuration offered, and the store was opened on its own, with no data root to read: start the gateway on its data root, which carries it"
+                .into(),
+        )
+    }
 }
 
 impl Step {
@@ -85,6 +152,7 @@ impl Step {
         values: &[],
         left_behind: &[],
         afterwards: "",
+        from_data_root: None,
     };
 }
 
@@ -213,7 +281,7 @@ mod tests {
     use rusqlite::Connection;
 
     use super::super::{carry, schema};
-    use super::{CARRIED, NOT_CARRIED, fingerprints, made_by_release, not_carried};
+    use super::{CARRIED, NOT_CARRIED, NoDataRoot, fingerprints, made_by_release, not_carried};
 
     /// A release a refusal names is told apart from every form this build
     /// opens, and found by the fingerprint its entry gives.
@@ -242,17 +310,51 @@ mod tests {
 
     /// The check a schema change meets first: it fails, naming each
     /// difference, until the latest release's step says what copying by name
-    /// cannot decide.
+    /// cannot decide. The stores hold no rows, so no step has a question for
+    /// the data root.
     #[test]
     fn a_store_each_carried_release_made_reaches_this_builds_schema() {
         for (index, release) in CARRIED.iter().enumerate() {
             let (_directory, path) = made_by_release::store(release.version, "");
-            carry::forward(&path, index)
+            carry::forward(&path, index, &NoDataRoot)
                 .unwrap_or_else(|error| panic!("from release {}: {error}", release.version));
             let carried = Connection::open(&path).unwrap();
             assert!(
                 schema::fingerprint(&carried).unwrap() == *schema::expected_fingerprint().unwrap(),
                 "a store carried from release {} has this build's schema",
+                release.version
+            );
+        }
+    }
+
+    /// A store reaches a step by its schema alone. Between two forms of one
+    /// schema a step would never run where the next form is this build's,
+    /// and would run again on a store the next release made otherwise, so
+    /// such a step decides nothing: what it would convert is said in
+    /// `schema.sql` first.
+    #[test]
+    fn a_step_that_decides_anything_has_a_schema_change_to_run_under() {
+        let made = fingerprints().unwrap();
+        for (index, release) in CARRIED.iter().enumerate() {
+            let next = made
+                .get(index + 1)
+                .unwrap_or_else(|| schema::expected_fingerprint().unwrap());
+            if made[index] != *next {
+                continue;
+            }
+            let step = release.step;
+            assert!(
+                step.renamed_tables.is_empty()
+                    && step.renamed_columns.is_empty()
+                    && step.values.is_empty()
+                    && step.left_behind.is_empty()
+                    && step.afterwards.trim().is_empty()
+                    && step.from_data_root.is_none(),
+                "the step from release {} converts stored rows between two forms of one \
+                 schema, and a store reaches a step by its schema alone: say what the \
+                 conversion changes in schema.sql, in the name of the column whose meaning \
+                 changes, a constraint on it, or the column that holds what the new \
+                 meaning cannot",
                 release.version
             );
         }

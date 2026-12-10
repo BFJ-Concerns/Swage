@@ -12,18 +12,28 @@
 //! trigger runs on a carried row, and a full-text index is rebuilt from the
 //! table it indexes. Nothing of the previous store is kept once it is
 //! replaced.
+//!
+//! A step may read what the release kept beside the store ([`DataRoot`]),
+//! and writes nothing there. The store the release made is untouched until
+//! the rename, so a carry that stops for any reason is run again at the next
+//! open from the same rows and the same data root.
 
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
 use swage_core::StorageError;
 
-use super::release_steps::{CARRIED, Step};
+use super::release_steps::{CARRIED, DataRoot, Step};
 use super::schema;
 
 /// Carry the store at `path`, made by the release at `from` in [`CARRIED`],
-/// through each later release's form to this build's.
-pub(super) fn forward(path: &Path, from: usize) -> Result<(), StorageError> {
+/// through each later release's form to this build's. `data_root` answers
+/// what a step asks of the data root the store lies in.
+pub(super) fn forward(
+    path: &Path,
+    from: usize,
+    data_root: &dyn DataRoot,
+) -> Result<(), StorageError> {
     for (index, release) in CARRIED.iter().enumerate().skip(from) {
         let next = CARRIED
             .get(index + 1)
@@ -33,7 +43,7 @@ pub(super) fn forward(path: &Path, from: usize) -> Result<(), StorageError> {
             release = release.version,
             "carrying the store forward from the release that made it"
         );
-        rebuild(path, next, release.step).map_err(|Failure(reason)| {
+        rebuild(path, next, release.step, data_root).map_err(|Failure(reason)| {
             StorageError::SchemaFailed(format!(
                 "the store could not be carried forward from release {}, and is as that release left it: {reason}",
                 release.version
@@ -52,7 +62,7 @@ pub(super) fn forward(path: &Path, from: usize) -> Result<(), StorageError> {
 }
 
 /// Why a rebuild did not finish.
-struct Failure(String);
+pub(super) struct Failure(pub(super) String);
 
 impl From<rusqlite::Error> for Failure {
     fn from(error: rusqlite::Error) -> Self {
@@ -68,11 +78,16 @@ impl From<std::io::Error> for Failure {
 
 /// Replace the store at `path` with one built from `definitions` that holds
 /// its rows.
-fn rebuild(path: &Path, definitions: &str, step: &Step) -> Result<(), Failure> {
+fn rebuild(
+    path: &Path,
+    definitions: &str,
+    step: &Step,
+    data_root: &dyn DataRoot,
+) -> Result<(), Failure> {
     let beside = beside(path);
     // A rebuild cut off before its rename left its file behind.
     discard(&beside)?;
-    if let Err(failure) = build_beside(path, &beside, definitions, step) {
+    if let Err(failure) = build_beside(path, &beside, definitions, step, data_root) {
         discard(&beside)?;
         return Err(failure);
     }
@@ -107,7 +122,13 @@ fn discard(beside: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-fn build_beside(path: &Path, beside: &Path, definitions: &str, step: &Step) -> Result<(), Failure> {
+fn build_beside(
+    path: &Path,
+    beside: &Path,
+    definitions: &str,
+    step: &Step,
+    data_root: &dyn DataRoot,
+) -> Result<(), Failure> {
     let previous = path
         .to_str()
         .ok_or_else(|| Failure("the store's path is not UTF-8".into()))?;
@@ -129,6 +150,9 @@ fn build_beside(path: &Path, beside: &Path, definitions: &str, step: &Step) -> R
         transaction.execute_batch(copy)?;
     }
     transaction.execute_batch(step.afterwards)?;
+    if let Some(from_data_root) = step.from_data_root {
+        from_data_root(&transaction, data_root)?;
+    }
     rebuild_text_indexes(&transaction)?;
     for trigger in &triggers {
         transaction.execute_batch(trigger)?;
@@ -437,7 +461,12 @@ mod tests {
 
     use rusqlite::Connection;
 
-    use super::super::release_steps::{ColumnValue, LeftBehind, RenamedColumn, RenamedTable, Step};
+    use swage_config::ModelCatalogConfig;
+    use swage_core::ScopeLocation;
+
+    use super::super::release_steps::{
+        ColumnValue, DataRoot, LeftBehind, NoDataRoot, RenamedColumn, RenamedTable, Step,
+    };
     use super::{Failure, rebuild};
 
     // A small store in two forms, differing in each way a step decides.
@@ -509,7 +538,36 @@ mod tests {
         ],
         afterwards: "INSERT INTO tags (note_id, label)
                      SELECT id, 'draft' FROM previous.notes WHERE draft = 1;",
+        from_data_root: None,
     };
+
+    /// [`STEP`], which then tags every note with the model the data root
+    /// offers by default.
+    const STEP_FROM_DATA_ROOT: Step = Step {
+        from_data_root: Some(|conn, data_root| {
+            let models = data_root
+                .models(&ScopeLocation::General, "writer")
+                .map_err(Failure)?;
+            conn.execute(
+                "INSERT INTO tags (note_id, label) SELECT id, ?1 FROM notes",
+                [models.default],
+            )?;
+            Ok(())
+        }),
+        ..STEP
+    };
+
+    /// A data root whose configuration offers one default model.
+    struct Offers(&'static str);
+
+    impl DataRoot for Offers {
+        fn models(&self, _: &ScopeLocation, _: &str) -> Result<ModelCatalogConfig, String> {
+            Ok(ModelCatalogConfig {
+                default: self.0.into(),
+                ..Default::default()
+            })
+        }
+    }
 
     fn previous_store() -> (tempfile::TempDir, PathBuf) {
         let directory = tempfile::tempdir().unwrap();
@@ -552,7 +610,7 @@ mod tests {
     fn a_rebuilt_store_holds_the_rows_in_the_next_form() {
         let (directory, path) = previous_store();
 
-        rebuild(&path, NEXT, &STEP)
+        rebuild(&path, NEXT, &STEP, &NoDataRoot)
             .map_err(|Failure(reason)| reason)
             .expect("the step decides every difference");
 
@@ -604,8 +662,8 @@ mod tests {
         drop(Connection::open(&path).unwrap());
         let before = std::fs::read(&path).unwrap();
 
-        let Failure(reason) =
-            rebuild(&path, NEXT, &Step::BY_NAME).expect_err("names alone do not decide it");
+        let Failure(reason) = rebuild(&path, NEXT, &Step::BY_NAME, &NoDataRoot)
+            .expect_err("names alone do not decide it");
 
         for undecided in [
             "notes.text is NOT NULL with no default",
@@ -632,12 +690,46 @@ mod tests {
             ..STEP
         };
 
-        let Failure(reason) = rebuild(&path, NEXT, &step).expect_err("an entry is wrong");
+        let Failure(reason) =
+            rebuild(&path, NEXT, &step, &NoDataRoot).expect_err("an entry is wrong");
 
         assert!(
             reason.contains("`left_behind` names notes.colour"),
             "{reason}"
         );
         assert!(reason.contains("notes.draft of the previous form is carried nowhere"));
+    }
+
+    /// A step that reads the data root is stopped by a question the data
+    /// root cannot answer, with the release's store in place, and carries
+    /// the same rows once it can.
+    #[test]
+    fn a_step_the_data_root_cannot_answer_leaves_the_store_to_be_carried_again() {
+        let (directory, path) = previous_store();
+        drop(Connection::open(&path).unwrap());
+        let before = std::fs::read(&path).unwrap();
+
+        let Failure(reason) = rebuild(&path, NEXT, &STEP_FROM_DATA_ROOT, &NoDataRoot)
+            .expect_err("nothing answers the step");
+
+        assert!(reason.contains("no data root to read"), "{reason}");
+        assert_eq!(file_names(directory.path()), ["swage.db"]);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        rebuild(&path, NEXT, &STEP_FROM_DATA_ROOT, &Offers("house-model"))
+            .map_err(|Failure(reason)| reason)
+            .expect("the data root answers");
+
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(
+            column::<String>(&conn, "SELECT note_id || ' ' || label FROM tags ORDER BY 1"),
+            [
+                "first house-model",
+                "first shopping",
+                "third draft",
+                "third house-model",
+            ],
+            "the rows `afterwards` left, and the rows built from the data root's answer"
+        );
     }
 }
