@@ -107,6 +107,26 @@ pub struct ProviderDeclaration {
     pub completion_path: String,
 }
 
+/// A wrapper the package can stand around the calls the embedder makes to
+/// its model providers' endpoints. The script supplies its two handlers
+/// under the same name, with
+/// `swage.provide.providerWrapper(name, { request, reply })`.
+///
+/// ```toml
+/// [[provides.provider_wrappers]]
+/// name = "sealed"
+/// ```
+///
+/// Declaring a wrapper makes it available; it stands around nothing until
+/// the install places it, which is neither the manifest's to do nor the
+/// turn graph's: a wrapper stands around calls no turn makes, so it has no
+/// place in `[graph]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderWrapperDeclaration {
+    pub name: String,
+}
+
 /// A named step of the turn the plugin fills: the embedder names the
 /// slots it has, and refuses a plugin that fills one it does not.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -132,6 +152,7 @@ pub struct HookDeclaration {
 pub struct Provides {
     pub tools: Vec<ToolDeclaration>,
     pub providers: Vec<ProviderDeclaration>,
+    pub provider_wrappers: Vec<ProviderWrapperDeclaration>,
     /// Turn slots the script fills with `swage.provide.slot(name, handler)`.
     pub slots: Vec<SlotDeclaration>,
     /// Hook points the script attaches to with
@@ -381,13 +402,14 @@ impl PluginManifest {
         }
         if self.process.is_some()
             && !(self.provides.providers.is_empty()
+                && self.provides.provider_wrappers.is_empty()
                 && self.provides.slots.is_empty()
                 && self.provides.hooks.is_empty()
                 && self.provides.reply_controls.is_empty()
                 && self.provides.settings_sections.is_empty())
         {
             return Err(ManifestError::Invalid(
-                "a process plugin provides tools only; providers, slots, hooks, reply controls and settings sections run in an isolate".into(),
+                "a process plugin provides tools only; providers, provider wrappers, slots, hooks, reply controls and settings sections run in an isolate".into(),
             ));
         }
         if self.grants(HostGrant::RunTurn) && self.provides.slots.is_empty() {
@@ -419,6 +441,7 @@ impl PluginManifest {
                 }
             }
         }
+        self.validate_provider_wrappers()?;
         let mut seen_slots = std::collections::HashSet::new();
         for slot in &self.provides.slots {
             validate_tool_name(&slot.name).map_err(|_| {
@@ -585,6 +608,42 @@ impl PluginManifest {
 }
 
 impl PluginManifest {
+    /// A package that provides a provider wrapper provides nothing else an
+    /// isolate serves and holds no host grant. An isolate serves one call at
+    /// a time, and a placed wrapper is called for every request to every
+    /// provider: were the same isolate also serving a tool, a slot or a hook,
+    /// each model call of the install would wait behind that handler, and a
+    /// handler that asked for a completion or a turn would wait for ever on
+    /// the wrapper it was itself holding. Its secrets and its settings
+    /// sections are served outside any handler, so it keeps those.
+    fn validate_provider_wrappers(&self) -> Result<(), ManifestError> {
+        let mut seen = std::collections::HashSet::new();
+        for wrapper in &self.provides.provider_wrappers {
+            validate_plugin_name(&wrapper.name)?;
+            if !seen.insert(&wrapper.name) {
+                return Err(ManifestError::Invalid(format!(
+                    "provider wrapper '{}' is declared twice",
+                    wrapper.name
+                )));
+            }
+        }
+        if self.provides.provider_wrappers.is_empty() {
+            return Ok(());
+        }
+        if !(self.grants.is_empty()
+            && self.provides.tools.is_empty()
+            && self.provides.providers.is_empty()
+            && self.provides.slots.is_empty()
+            && self.provides.hooks.is_empty()
+            && self.provides.reply_controls.is_empty())
+        {
+            return Err(ManifestError::Invalid(
+                "a package that provides a provider wrapper holds no grants and provides no tools, providers, slots, hooks or reply controls: its isolate is called for every request to a provider and must be serving nothing else; put the rest in a package of its own".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Each `[graph]` placement names something the package provides: a
     /// step's ID is a slot it registers, and a hook's point one it provides
     /// a hook at, in a mode its declaration covers. A slot's body is the turn
@@ -757,6 +816,41 @@ mod tests {
         )
         .expect_err("unknown dimensions cannot address settings");
         assert!(error.to_string().contains("unknown variant"), "{error}");
+    }
+
+    const WRAPPER: &str = r#"
+        name = "sealed-calls"
+        version = "1"
+        description = "Seals each request to a provider."
+        script = "plugin.js"
+        secrets = [{ name = "sealing_key", description = "The key requests are sealed to." }]
+
+        [[provides.provider_wrappers]]
+        name = "sealed"
+    "#;
+
+    #[test]
+    fn a_provider_wrapper_is_declared_by_name_in_a_package_that_serves_nothing_else() {
+        let manifest = PluginManifest::parse(WRAPPER).expect("parses");
+        assert_eq!(manifest.provides.provider_wrappers[0].name, "sealed");
+
+        let granted = WRAPPER.replace("secrets =", "grants = [\"model\"]\n        secrets =");
+        assert_ne!(granted, WRAPPER);
+        let with_tool = format!(
+            "{WRAPPER}\n[[provides.tools]]\nname = \"probe\"\ndescription = \"Probes.\"\nparameters = {{ type = \"object\" }}\n"
+        );
+        for refused in [granted, with_tool] {
+            let error = PluginManifest::parse(&refused).expect_err("refused");
+            assert!(
+                error.to_string().contains("must be serving nothing else"),
+                "{error}"
+            );
+        }
+        let twice = PluginManifest::parse(&format!(
+            "{WRAPPER}\n[[provides.provider_wrappers]]\nname = \"sealed\"\n"
+        ))
+        .expect_err("refused");
+        assert!(twice.to_string().contains("declared twice"), "{twice}");
     }
 
     #[test]
