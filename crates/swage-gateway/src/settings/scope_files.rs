@@ -292,6 +292,27 @@ mod tests {
             .to_string();
         assert!(error.contains("local:plain"), "{error}");
         assert!(error.contains(&topic.display().to_string()), "{error}");
+
+        // Files that set the very row the install's file breaks are named
+        // beside it, not hidden behind it.
+        let same_row = "[models.entries.\"local:plain\"]\nprovider_id = \"local\"\n\
+            model_id = \"plain\"\n[models.entries.\"local:plain\".capabilities]\n\
+            short_replies = true\n";
+        let files = [
+            topic.clone(),
+            home.path().join("topics/orchard/agents/scribe/config.toml"),
+            home.path().join("general/agents/scribe/config.toml"),
+        ];
+        for file in &files {
+            write(file, same_row);
+        }
+        let error = crate::settings::save_settings(&state, with_short_replies("openai"))
+            .await
+            .unwrap_err()
+            .to_string();
+        for file in &files {
+            assert!(error.contains(&file.display().to_string()), "{error}");
+        }
     }
 
     /// The guard reads the files the loader reads: a directory named for
