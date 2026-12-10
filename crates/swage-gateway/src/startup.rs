@@ -324,6 +324,9 @@ pub async fn run_gateway_holding(
     {
         state.replace_provider(create_state_provider(&state, &config, &startup_keys).await);
     }
+    // A provider whose key could not be read is built without it; the next
+    // listing sweep builds the providers again once it reads.
+    state.note_provider_keys_unread(startup_keys.any_failed().await);
     // The turn graph's revisions come up from their records; an install
     // with none starts on the shipped graph.
     if let Err(error) = state.turn_graph.load().await {
@@ -737,13 +740,22 @@ fn model_provider_config(
     }
 }
 
+/// A provider key as read, with when its governed secret had last changed
+/// as the read began; `None` where the key comes from no governed secret.
+pub(crate) struct ProviderKeyRead {
+    pub(crate) key: Option<String>,
+    pub(crate) secret_changed_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 /// The key sent to `provider`'s endpoint, by turns and model discovery
 /// alike: its governed credential, which must be stored as a provider key,
-/// else the environment variable it names, else none.
-pub(crate) async fn provider_api_key(
+/// else the environment variable it names, else none. Read through
+/// [`crate::provider_keys::ProviderKeys`], which shares one read across an
+/// operation.
+pub(crate) async fn read_provider_api_key(
     provider: &swage_config::ProviderEndpointConfig,
     secret_manager: &crate::secret::SecretManager,
-) -> Result<Option<String>, swage_core::ProviderError> {
+) -> Result<ProviderKeyRead, swage_core::ProviderError> {
     if let Some(reference) = provider.api_key_secret_ref.as_deref() {
         let resolved = secret_manager.resolve(reference).await.map_err(|error| {
             swage_core::ProviderError::Auth {
@@ -758,16 +770,27 @@ pub(crate) async fn provider_api_key(
                 ),
             });
         }
-        return Ok(Some(resolved.value));
+        // The record is read before the value, so a rotation landing
+        // between the two shows as a change.
+        return Ok(ProviderKeyRead {
+            key: Some(resolved.value),
+            secret_changed_at: Some(resolved.record.updated_at),
+        });
     }
-    if let Some(api_key_env) = provider.api_key_env.as_deref() {
-        return std::env::var(api_key_env)
-            .map(Some)
-            .map_err(|_| swage_core::ProviderError::Auth {
-                provider: format!("environment variable '{api_key_env}' is not set"),
-            });
-    }
-    Ok(None)
+    let key = match provider.api_key_env.as_deref() {
+        Some(api_key_env) => {
+            Some(
+                std::env::var(api_key_env).map_err(|_| swage_core::ProviderError::Auth {
+                    provider: format!("environment variable '{api_key_env}' is not set"),
+                })?,
+            )
+        }
+        None => None,
+    };
+    Ok(ProviderKeyRead {
+        key,
+        secret_changed_at: None,
+    })
 }
 
 async fn create_telegram_client(
@@ -1430,10 +1453,20 @@ pub(crate) async fn conversation_completion_provider(
     if config.default_provider_protocol() != swage_config::Protocol::Codex {
         return selected_model_provider(state, config).await;
     }
+    codex_completion_refusal(state, config.default_model_id())
+}
+
+/// What a completion asking for a Codex model is answered by: Codex's
+/// refusal, recorded like any other completion, since no other endpoint may
+/// be sent the request.
+fn codex_completion_refusal(
+    state: &crate::state::AppState,
+    model_id: &str,
+) -> Arc<dyn swage_provider::LlmProvider> {
     Arc::new(crate::completion_record::RecordingProvider::new(
         Arc::new(swage_provider::UnsupportedLlmProvider::for_model(
             CODEX_COMPLETION_UNSUPPORTED_REASON,
-            config.default_model_id(),
+            model_id,
         )),
         Arc::clone(&state.storage),
         state.secret_manager.as_ref().clone(),
@@ -1450,6 +1483,17 @@ pub(crate) async fn catalogue_entry_provider(
     config: &swage_config::ResolvedConfig,
     entry_key: &str,
 ) -> Arc<dyn swage_provider::LlmProvider> {
+    // A Codex entry has no completion adapter; built as the selected entry
+    // it would leave the request to another provider's, under Codex's id.
+    if let Some(model) = config.models.entries.get(entry_key)
+        && config
+            .providers
+            .entries
+            .get(&model.provider_id)
+            .is_some_and(|provider| provider.protocol == swage_config::Protocol::Codex)
+    {
+        return codex_completion_refusal(state, &model.model_id);
+    }
     if config.models.default == entry_key {
         return selected_model_provider(state, config).await;
     }
@@ -1687,6 +1731,9 @@ async fn create_provider_with_retry(
     let mut providers = Vec::new();
     // Warned about once each, however many of their models are built.
     let mut warned_providers = BTreeSet::new();
+    // Each provider's key as this build read it.
+    let mut build_keys: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
     for model_id in ordered_runtime_model_ids(config) {
         let Some(model_endpoint) = config.models.entries.get(&model_id) else {
             continue;
@@ -1721,19 +1768,28 @@ async fn create_provider_with_retry(
                 model_endpoint.provider_id
             );
         }
-        // Read once for the operation however many of the provider's
-        // models are built (`ProviderKeys`).
-        let api_key = keys.key(provider_endpoint).await.unwrap_or_else(|e| {
-            if first_of_provider {
-                tracing::warn!(
-                    provider_id = %model_endpoint.provider_id,
-                    "Provider not fully configured: {e}. \
-                     The server will start, but this provider's models \
-                     will fail until its API key is set."
-                );
+        // Read once for the build however many of the provider's models are
+        // built, so every one of them carries the same key: a key that
+        // reads again partway through is left to the rebuild the failure
+        // schedules (`ProviderKeys::any_failed`).
+        let api_key = match build_keys.get(&model_endpoint.provider_id) {
+            Some(api_key) => api_key.clone(),
+            None => {
+                let api_key = keys.key(provider_endpoint).await.unwrap_or_else(|e| {
+                    if first_of_provider {
+                        tracing::warn!(
+                            provider_id = %model_endpoint.provider_id,
+                            "Provider not fully configured: {e}. \
+                             The server will start, but this provider's models \
+                             will fail until its API key is set."
+                        );
+                    }
+                    None
+                });
+                build_keys.insert(model_endpoint.provider_id.clone(), api_key.clone());
+                api_key
             }
-            None
-        });
+        };
         let provider_config = model_provider_config(provider_endpoint, model_endpoint, api_key);
         providers.push(
             recorded_completion_adapter(
@@ -1894,8 +1950,9 @@ fn concrete_provider(
 
 /// One provider handle over the models' adapters, the first leading, each
 /// retried on its own. A request is answered by the adapter for the model
-/// it names, or by the lead, and by no other: there is no fallback to a model
-/// the request did not name.
+/// it names, or by the lead where it names none, and by no other: there is
+/// no fallback to a model the request did not name, and a request naming a
+/// model no adapter serves is refused.
 pub(crate) fn build_provider_chain(
     providers: Vec<Box<dyn swage_provider::LlmProvider>>,
     retry: swage_provider::retry::RetryConfig,
@@ -1913,14 +1970,9 @@ pub(crate) fn build_provider_chain(
     let lead = retried
         .next()
         .expect("provider chain is non-empty after default provider validation");
-    let others: Vec<_> = retried.collect();
-    if others.is_empty() {
-        lead
-    } else {
-        Arc::new(swage_provider::model_router::ModelRouterProvider::new(
-            lead, others,
-        ))
-    }
+    Arc::new(swage_provider::model_router::ModelRouterProvider::new(
+        lead, retried,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -3260,7 +3312,7 @@ mod tests {
         )
         .await;
         let response = provider
-            .complete(selected_model_request("lan-model"))
+            .complete(selected_model_request("lan-wire"))
             .await
             .expect("a loopback endpoint is never plaintext, whatever the policy");
 
@@ -3299,7 +3351,7 @@ mod tests {
             )
             .await;
             let error = provider
-                .complete(selected_model_request("lan-model"))
+                .complete(selected_model_request("lan-wire"))
                 .await
                 .expect_err("the refuse policy sends nothing");
             assert!(
@@ -3358,7 +3410,7 @@ mod tests {
             )
             .await;
             let response = provider
-                .complete(selected_model_request("lan-model"))
+                .complete(selected_model_request("lan-wire"))
                 .await
                 .expect("the warn policy sends");
             assert_eq!(response.content, "remote reply");
@@ -3393,7 +3445,7 @@ mod tests {
         )
         .await;
         provider
-            .complete(selected_model_request("lan-model"))
+            .complete(selected_model_request("lan-wire"))
             .await
             .expect("the allow policy sends");
         assert_eq!(calls.load(Ordering::SeqCst), 3);
@@ -3666,6 +3718,95 @@ mod tests {
         assert_eq!(reply.content, "subscription reply");
         assert_eq!(subscription_calls.load(Ordering::SeqCst), 1);
         assert_eq!(key_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// A completion asking for a Codex entry, such as a gate's or a
+    /// judge's, is refused: no other provider is sent it under Codex's id.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_codex_entry_asked_for_a_completion_reaches_no_other_provider() {
+        let storage =
+            Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+        let secret_manager = crate::secret::SecretManager::new(
+            Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let url =
+            spawn_openai_compatible_server(Arc::clone(&calls), StatusCode::OK, "local reply").await;
+        let config = swage_config::ResolvedConfig {
+            providers: ProviderCatalogConfig {
+                default: "local".to_string(),
+                entries: [
+                    ("local".to_string(), endpoint(Protocol::OpenAi, url)),
+                    (
+                        "codex".to_string(),
+                        endpoint(Protocol::Codex, "http://127.0.0.1:9".into()),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            },
+            models: ModelCatalogConfig {
+                default: "local:m".to_string(),
+                entries: [
+                    ("local:m".to_string(), model("local", "m")),
+                    ("codex:gpt".to_string(), model("codex", "gpt")),
+                ]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let runtime = create_provider_with_retry(
+            &config,
+            &crate::provider_keys::ProviderKeys::new(&secret_manager),
+            &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
+            None,
+            None,
+            no_retry(),
+        )
+        .await;
+        let state = crate::state::AppState::for_test(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            runtime,
+            config.clone(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+
+        let error = catalogue_entry_provider(&state, &config, "codex:gpt")
+            .await
+            .complete(selected_model_request("gpt"))
+            .await
+            .expect_err("a Codex entry serves no completion");
+        assert!(
+            error
+                .to_string()
+                .contains(CODEX_COMPLETION_UNSUPPORTED_REASON),
+            "{error}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        // The refusal is recorded like any other completion.
+        let recorded = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let events = storage.list_audit_events().await.unwrap();
+                if let Some(event) = events
+                    .into_iter()
+                    .find(|event| event.event_kind == "completion")
+                {
+                    break event;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the refused completion is recorded");
+        assert!(
+            recorded.metadata.to_string().contains("gpt"),
+            "{}",
+            recorded.metadata
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

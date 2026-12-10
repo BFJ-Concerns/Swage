@@ -179,7 +179,8 @@ pub(crate) async fn follow_listing(
 
 /// Read every provider's listing, and follow each one that could be read,
 /// reading each provider's key once through `keys` for the listing request
-/// and the rebuild alike. `shutdown` abandons a listing still being read,
+/// and the rebuild alike; then build the running providers again where they
+/// were built while a key could not be read. `shutdown` abandons a listing still being read,
 /// and the providers not yet reached; a listing already being written is
 /// finished and recorded first.
 pub(crate) async fn refresh_every_listing(
@@ -216,6 +217,7 @@ pub(crate) async fn refresh_every_listing(
             );
         }
     }
+    crate::provider_keys::rebuild_if_a_key_was_unread(state).await;
 }
 
 async fn fetch_listing(

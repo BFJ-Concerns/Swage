@@ -76,6 +76,10 @@ pub struct AppState {
     pub(crate) config_updates: Arc<AsyncMutex<()>>,
     /// The order in which providers' model listings were asked for.
     pub(crate) listing_reads: Arc<crate::settings::listing_refresh::ListingReads>,
+    /// Whether the running providers were built while a provider's key
+    /// could not be read (`provider_keys`), so they are built again once it
+    /// reads.
+    provider_keys_unread: Arc<AtomicBool>,
     /// Persistent storage backend (sessions, threads, turns, messages, tool calls).
     pub storage: Arc<dyn Storage>,
     /// Topic storage backend. Separate from `storage` because `TopicStore` is
@@ -366,6 +370,7 @@ impl AppState {
             config_root,
             config_updates: Arc::new(AsyncMutex::new(())),
             listing_reads: Arc::default(),
+            provider_keys_unread: Arc::default(),
             storage: storage.clone(),
             topic_store,
             voice_provider: Arc::new(RwLock::new(Arc::new(UnsupportedVoiceProvider::new(
@@ -623,6 +628,18 @@ impl AppState {
             .unwrap_or_else(|error| error.into_inner()) = Arc::new(tool_dispatcher);
         self.reschedule_agent_message_expiry_if_needed(previous_communication, next_communication);
         self.clear_restart_required();
+    }
+
+    /// Record whether the providers just installed were built while a
+    /// provider's key could not be read.
+    pub(crate) fn note_provider_keys_unread(&self, unread: bool) {
+        self.provider_keys_unread.store(unread, Ordering::Release);
+    }
+
+    /// Whether the running providers were built while a provider's key
+    /// could not be read.
+    pub(crate) fn provider_keys_unread(&self) -> bool {
+        self.provider_keys_unread.load(Ordering::Acquire)
     }
 
     /// Swap the live provider alone — once installed plugins have loaded

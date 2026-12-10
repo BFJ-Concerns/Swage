@@ -848,8 +848,8 @@ pub(crate) async fn change_catalogue(
 
 /// [`change_catalogue`] within an operation that has already read provider
 /// keys, such as a listing read, so applying the change reads none of them
-/// again. A change that writes a provider credential, or that finds a
-/// credential the keys read rotated since, reads afresh.
+/// again. A credential the change writes, or that the keys read and has
+/// changed since, is read afresh.
 pub(crate) async fn change_catalogue_with_keys(
     state: &AppState,
     keys: &crate::provider_keys::ProviderKeys,
@@ -1233,13 +1233,6 @@ pub(crate) async fn change_catalogue_with_keys(
     };
     // An existing credential is rotated only once the configuration naming
     // it is written; a failed write leaves it as it was.
-    // Keys read before this change waited for the lock are reused only if
-    // no credential they read has changed since, here or anywhere else.
-    let keys = if credentials.is_empty() && keys.still_current().await {
-        keys.clone()
-    } else {
-        crate::provider_keys::ProviderKeys::new(&state.secret_manager)
-    };
     let mut failed_credentials = Vec::new();
     let mut rotations = HashMap::new();
     for (provider_id, write) in credentials {
@@ -1254,13 +1247,21 @@ pub(crate) async fn change_catalogue_with_keys(
             )),
         }
     }
-    let provider = crate::startup::create_state_provider(state, &runtime_config, &keys).await;
+    // Keys read before this change waited for the lock, or before the
+    // credentials above were written, are read again where their secret has
+    // changed since, here or anywhere else; the rest are reused, by this
+    // change and by the operation that holds them.
+    keys.forget_changed().await;
+    let provider = crate::startup::create_state_provider(state, &runtime_config, keys).await;
     let tool_dispatcher =
         crate::startup::build_tool_dispatcher(&runtime_config, state.storage.clone());
     // Keep observed speech failures until the voice configuration changes or a
     // speech retry succeeds; an unrelated settings save is not a voice check.
-    let voice_provider = if crate::startup::voice_route(&runtime_config)
-        == crate::startup::voice_route(&previous_config)
+    // A voice provider built while a key could not be read is built again,
+    // since installing this change clears the mark that would rebuild it.
+    let voice_provider = if !state.provider_keys_unread()
+        && crate::startup::voice_route(&runtime_config)
+            == crate::startup::voice_route(&previous_config)
         && requested_providers
             .values()
             .all(|provider| provider.api_key.as_deref().is_none_or(str::is_empty))
@@ -1269,7 +1270,7 @@ pub(crate) async fn change_catalogue_with_keys(
     } else {
         crate::startup::create_voice_provider(
             &runtime_config,
-            &keys,
+            keys,
             state.storage.as_ref(),
             state.provider_call_wrapper(),
         )
@@ -1284,6 +1285,7 @@ pub(crate) async fn change_catalogue_with_keys(
         .await;
     state.replace_runtime(runtime_config, provider, tool_dispatcher);
     state.replace_voice_provider(voice_provider);
+    state.note_provider_keys_unread(keys.any_failed().await);
 
     let audit = SettingsAudit {
         before: &prior_settings,
