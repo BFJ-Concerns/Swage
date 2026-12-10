@@ -696,7 +696,11 @@ choice. A default you chose is written to `config.toml` and stays offered
 whatever its listing later says of it: dropped, described as a model that
 answers no chat, or not read at all because `model-listings.json` is lost
 or unreadable. It is then marked missing from the listing until a listing
-names it again or you choose another.
+names it again or you choose another. A default whose key two providers could
+have written, such as `local/sub/alpha` with providers `local` and
+`local/sub`, is not guessed at when no listing names it: the start refuses
+it, naming both, until a `[models.entries]` row says which provider and
+model it is. Choosing a default in Settings writes that row.
 
 An install whose default you have not chosen takes one Swage chooses: the
 first model offered, by key. That choice is kept in `model-listings.json`,
