@@ -1985,11 +1985,7 @@ fn listing_call(
     provider_id: &str,
     provider: &swage_config::ProviderEndpointConfig,
 ) -> Result<listing_call::ListingCall, ApiError> {
-    Ok(listing_call::ListingCall::new(
-        provider_id,
-        &listing_url(provider)?,
-        state.provider_call_wrapper(),
-    ))
+    listing_call::ListingCall::for_provider(provider_id, provider, state.provider_call_wrapper())
 }
 
 async fn discover_openai_compatible_models(

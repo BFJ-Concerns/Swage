@@ -14,22 +14,40 @@ pub(super) struct ListingCall {
     provider_id: String,
     /// The endpoint by its origin alone, as an error names it.
     endpoint: String,
-    /// The listing's whole address, whose keys are masked in what a
+    /// The provider's configured address, whose keys are masked in what a
     /// wrapper reads and in what a failure reply says.
     address: String,
     wrapper: Option<Arc<dyn CallWrapper>>,
 }
 
 impl ListingCall {
+    /// The listing of `provider`'s models, read from the address its
+    /// configured one gives for its protocol.
+    pub(super) fn for_provider(
+        provider_id: &str,
+        provider: &swage_config::ProviderEndpointConfig,
+        wrapper: Option<Arc<dyn CallWrapper>>,
+    ) -> Result<Self, ApiError> {
+        Ok(Self::new(
+            provider_id,
+            &super::listing_url(provider)?,
+            provider.request_base_url(),
+            wrapper,
+        ))
+    }
+
+    /// The listing read from `url`, built from the provider's configured
+    /// `address`.
     pub(super) fn new(
         provider_id: &str,
         url: &reqwest::Url,
+        address: &str,
         wrapper: Option<Arc<dyn CallWrapper>>,
     ) -> Self {
         Self {
             provider_id: provider_id.to_owned(),
             endpoint: super::endpoint_origin(url),
-            address: url.to_string(),
+            address: address.to_owned(),
             wrapper,
         }
     }
@@ -220,7 +238,12 @@ mod tests {
         let wrapper: Arc<dyn CallWrapper> = Arc::new(Probe);
 
         let failing = reqwest::Url::parse(&format!("{base_url}/fail")).unwrap();
-        let call = ListingCall::new("hosted", &failing, Some(Arc::clone(&wrapper)));
+        let call = ListingCall::new(
+            "hosted",
+            &failing,
+            failing.as_str(),
+            Some(Arc::clone(&wrapper)),
+        );
         let client = call.client(&failing, reqwest::Client::builder).unwrap();
         let response = call.send(client.get(failing)).await.unwrap();
         let error = call.failed_status(response).await;
@@ -230,7 +253,7 @@ mod tests {
         );
 
         let moved = reqwest::Url::parse(&format!("{base_url}/moved")).unwrap();
-        let call = ListingCall::new("hosted", &moved, Some(wrapper));
+        let call = ListingCall::new("hosted", &moved, moved.as_str(), Some(wrapper));
         let client = call.client(&moved, reqwest::Client::builder).unwrap();
         let error = call.send(client.get(moved)).await.unwrap_err();
         assert!(error.to_string().contains("returned a redirect (HTTP 307)"));
@@ -261,7 +284,7 @@ mod tests {
         let url =
             reqwest::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
-        let call = ListingCall::new("hosted", &url, None);
+        let call = ListingCall::new("hosted", &url, url.as_str(), None);
         let client = call.client(&url, reqwest::Client::builder).unwrap();
         let response = call.send(client.get(url)).await.unwrap();
         let error = tokio::time::timeout(
@@ -311,38 +334,55 @@ mod tests {
         }
     }
 
-    /// A key in the path of the address a listing is read from reaches no
-    /// wrapper, though the endpoint's failure reply repeats the address.
+    /// A key in the path or query of a provider's configured address
+    /// reaches no wrapper, whichever listing its protocol reads, though the
+    /// endpoint's failure reply repeats the address it was sent to and the
+    /// key alone.
     #[tokio::test]
     async fn a_key_in_a_listings_address_reaches_no_wrapper() {
         const KEY: &str = "sk-discovery-0123456789abcdef";
-        let endpoint = axum::Router::new().route(
-            "/proxy/{key}/v1/models",
-            axum::routing::get(
-                |axum::extract::Path(key): axum::extract::Path<String>| async move {
-                    (
-                        axum::http::StatusCode::BAD_REQUEST,
-                        format!("no listing at /proxy/{key}/v1/models"),
-                    )
-                },
-            ),
-        );
+        let endpoint = axum::Router::new().fallback(|uri: axum::http::Uri| async move {
+            (
+                axum::http::StatusCode::BAD_REQUEST,
+                format!("no listing at {uri} for key {KEY}"),
+            )
+        });
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let origin = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
-        let wrapper = Reading::default();
-        let seen = Arc::clone(&wrapper.0);
-        let url = reqwest::Url::parse(&format!("{base_url}/proxy/{KEY}/v1/models")).unwrap();
-        let call = ListingCall::new("hosted", &url, Some(Arc::new(wrapper)));
-        let client = call.client(&url, reqwest::Client::builder).unwrap();
-        let response = call.send(client.get(url)).await.unwrap();
-        let error = call.failed_status(response).await;
-        let seen = seen.lock().unwrap().join("");
-        assert!(seen.contains("no listing at /proxy/"), "{seen}");
-        assert!(!seen.contains(KEY), "{seen}");
-        assert!(!error.to_string().contains(KEY), "{error}");
+        for protocol in [
+            swage_config::Protocol::OpenAi,
+            swage_config::Protocol::Anthropic,
+            swage_config::Protocol::Google,
+        ] {
+            for address in [
+                format!("{origin}/proxy/{KEY}/v1"),
+                format!("{origin}/v1?api_key={KEY}"),
+            ] {
+                let provider = swage_config::ProviderEndpointConfig {
+                    protocol: protocol.clone(),
+                    base_url: Some(address.clone()),
+                    ..swage_config::ProviderEndpointConfig::default()
+                };
+                let wrapper = Reading::default();
+                let seen = Arc::clone(&wrapper.0);
+                let call = ListingCall::for_provider("hosted", &provider, Some(Arc::new(wrapper)))
+                    .unwrap();
+                let url = super::super::listing_url(&provider).unwrap();
+                let client = call.client(&url, reqwest::Client::builder).unwrap();
+                let response = call.send(client.get(url)).await.unwrap();
+                let error = call.failed_status(response).await;
+                let seen = seen.lock().unwrap().join("");
+                assert!(
+                    seen.contains("no listing at /"),
+                    "{protocol:?} {address}: {seen}"
+                );
+                assert!(!seen.contains(KEY), "{protocol:?} {address}: {seen}");
+                assert!(!error.to_string().contains(KEY), "{error}");
+            }
+        }
         server.abort();
     }
 }

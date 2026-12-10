@@ -173,11 +173,8 @@ mod tests {
             ..swage_config::ProviderEndpointConfig::default()
         };
 
-        let call = super::super::listing_call::ListingCall::new(
-            "google",
-            &super::super::listing_url(&provider).unwrap(),
-            None,
-        );
+        let call = super::super::listing_call::ListingCall::for_provider("google", &provider, None)
+            .unwrap();
         let models = discover_models(&provider, Some("key"), call).await.unwrap();
         server.abort();
 
