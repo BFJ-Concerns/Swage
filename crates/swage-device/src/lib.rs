@@ -369,24 +369,6 @@ mod tests {
     use swage_tool::tool::Tool;
     use tokio::net::TcpListener;
 
-    struct EchoTool;
-
-    #[async_trait]
-    impl Tool for EchoTool {
-        fn name(&self) -> &str {
-            "echo"
-        }
-        fn description(&self) -> &str {
-            "Returns its parameters."
-        }
-        fn parameters(&self) -> Value {
-            json!({ "type": "object", "properties": { "text": { "type": "string" } } })
-        }
-        async fn execute(&self, params: Value, _ctx: &dyn ToolContext) -> Result<Value, ToolError> {
-            Ok(json!({ "echoed": params["text"] }))
-        }
-    }
-
     struct PanickingTool;
 
     #[async_trait]
@@ -439,7 +421,10 @@ mod tests {
             shared_token: "token-a".into(),
             label: Some("Device A".into()),
             dispatcher: Arc::new(ToolDispatcher::allow_all(vec![
-                Arc::new(EchoTool) as Arc<dyn Tool>,
+                Arc::new(
+                    swage_tool::fixtures::EchoTool::with_optional_text()
+                        .returning_text_under("echoed"),
+                ) as Arc<dyn Tool>,
                 Arc::new(SlowTool) as Arc<dyn Tool>,
                 Arc::new(PanickingTool) as Arc<dyn Tool>,
             ])),

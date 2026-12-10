@@ -76,9 +76,14 @@ async fn read_message(args: &RunArgs, client: &GatewayClient) -> Result<String, 
 
 /// Run one prompt through the gateway and stream the reply to stdout.
 pub async fn run(args: &RunArgs) -> Result<(), ClientError> {
+    run_with_pairings(args, &swage_client::pairing::token_path()).await
+}
+
+/// `run`, keeping this client's pairings in the file at `pairings`.
+async fn run_with_pairings(args: &RunArgs, pairings: &Path) -> Result<(), ClientError> {
     let url = resolve_gateway_url(args);
-    let path = swage_client::pairing::token_path();
-    let mut client = GatewayClient::with_saved_pairing(&url, &path)?;
+    let path = pairings;
+    let mut client = GatewayClient::with_saved_pairing(&url, path)?;
     let access = client.access_status().await?;
     // A code given on the command line pairs whenever the gate applies, so
     // the client stays paired when warn is tightened back to token; only
@@ -115,7 +120,7 @@ pub async fn run(args: &RunArgs) -> Result<(), ClientError> {
             })?
             .map_err(|source| ClientError::MetadataIo { source })?
         };
-        client.pair_and_remember(code.trim(), &path).await?;
+        client.pair_and_remember(code.trim(), path).await?;
     }
     let message = read_message(args, &client).await?;
     let conversation = client
@@ -164,10 +169,16 @@ pub async fn run(args: &RunArgs) -> Result<(), ClientError> {
             ) => {
                 return Err(ClientError::RunFailed { reason: message });
             }
-            Some(ServerEvent::ApprovalRequired { prompt, .. }) => {
+            Some(ServerEvent::ApprovalRequired {
+                prompt,
+                tool_name,
+                tool_arguments,
+                ..
+            }) => {
                 return Err(ClientError::RunFailed {
                     reason: format!(
-                        "Approval required: {prompt}\nOpen {}/conversations/{} in Swage to review and answer.",
+                        "{}\nOpen {}/conversations/{} in Swage to review and answer.",
+                        approval_question(&prompt, tool_name.as_deref(), tool_arguments.as_ref()),
                         url.trim_end_matches('/'),
                         conversation.id
                     ),
@@ -192,6 +203,24 @@ pub async fn run(args: &RunArgs) -> Result<(), ClientError> {
             }
         }
     }
+}
+
+/// The question a person at the terminal is asked: the gateway's prompt, and
+/// the call it is about with the arguments it was made with, so the person
+/// can tell which command or request waits on them.
+fn approval_question(
+    prompt: &str,
+    tool_name: Option<&str>,
+    tool_arguments: Option<&serde_json::Value>,
+) -> String {
+    let mut question = format!("Approval required: {prompt}");
+    if let Some(tool) = tool_name {
+        question.push_str(&format!("\n  Call: {tool}"));
+        if let Some(arguments) = tool_arguments {
+            question.push_str(&format!(" {arguments}"));
+        }
+    }
+    question
 }
 
 async fn write_audio_output(
@@ -262,7 +291,7 @@ mod tests {
             store::{ThreadStore, TurnStore},
         };
 
-        use crate::test_support::{CapturingMultiRoundProvider, EchoMockTool};
+        use crate::test_support::{CapturingMultiRoundProvider, echo_tool};
 
         let (provider, captured) = CapturingMultiRoundProvider::new(vec![
             vec![
@@ -304,7 +333,7 @@ mod tests {
             Arc::new(provider),
             config,
             crate::tool::ToolDispatcher::allow_all(vec![
-                Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+                Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
             ]),
             None,
         );
@@ -326,10 +355,14 @@ mod tests {
             audio_format: "wav".into(),
             message: Some("Use echo".into()),
         };
-        let failure = tokio::time::timeout(Duration::from_secs(10), run(&args))
-            .await
-            .expect("the CLI reports a question without reading stdin")
-            .unwrap_err();
+        // A home of the test's own: the runner's pairings stay unread.
+        let home = tempfile::tempdir().unwrap();
+        let pairings = home.path().join("client-pairings.json");
+        let failure =
+            tokio::time::timeout(Duration::from_secs(10), run_with_pairings(&args, &pairings))
+                .await
+                .expect("the CLI reports a question without reading stdin")
+                .unwrap_err();
         let ClientError::RunFailed { reason } = failure else {
             panic!("expected an approval failure, got {failure}");
         };
@@ -337,7 +370,10 @@ mod tests {
             .split_once(&format!("\nOpen {url}/conversations/"))
             .unwrap();
         assert!(question.starts_with("Approval required: "));
-        assert!(question.contains("echo"));
+        assert!(
+            question.ends_with(r#"Call: echo {"text":"hello"}"#),
+            "{question}"
+        );
         let id = conversation
             .split_whitespace()
             .next()
@@ -346,17 +382,26 @@ mod tests {
             .unwrap();
 
         tokio::time::timeout(Duration::from_secs(10), async {
-            let mut socket = GatewayWebSocket::connect_with_token(&url, id, None)
-                .await
-                .unwrap();
-            let (approval_id, first_turn) = loop {
-                if let ServerEvent::ApprovalRequired {
-                    approval_id,
-                    owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
-                    ..
-                } = socket.next_event().await.unwrap().unwrap()
-                {
-                    break (approval_id, turn_id);
+            // The CLI's connection is released once the gateway hears it
+            // close, which can follow `run`'s return; reopen until it has.
+            let (mut socket, approval_id, first_turn) = 'open: loop {
+                let mut socket = GatewayWebSocket::connect_with_token(&url, id, None)
+                    .await
+                    .unwrap();
+                loop {
+                    match socket.next_event().await.unwrap() {
+                        Some(ServerEvent::ApprovalRequired {
+                            approval_id,
+                            owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
+                            ..
+                        }) => break 'open (socket, approval_id, turn_id),
+                        Some(ServerEvent::Error { code, .. }) if code == "already_connected" => {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            continue 'open;
+                        }
+                        Some(_) => {}
+                        None => continue 'open,
+                    }
                 }
             };
             let sibling = ThreadStore::create(
@@ -441,5 +486,22 @@ mod tests {
         assert!(image_reached_provider);
         server.abort();
         let _ = server.await;
+    }
+
+    #[test]
+    fn a_question_names_the_call_and_its_arguments() {
+        let arguments = serde_json::json!({"command": "rm -rf build"});
+        assert_eq!(
+            approval_question(
+                "Run without the sandbox: shell",
+                Some("shell"),
+                Some(&arguments)
+            ),
+            "Approval required: Run without the sandbox: shell\n  Call: shell {\"command\":\"rm -rf build\"}"
+        );
+        assert_eq!(
+            approval_question("Allow writing to /srv/data?", None, None),
+            "Approval required: Allow writing to /srv/data?"
+        );
     }
 }

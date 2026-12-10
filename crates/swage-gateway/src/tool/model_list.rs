@@ -93,8 +93,8 @@ impl Tool for ModelListTool {
          that asks for any other level runs with reasoning on, at a depth the model chooses \
          and the same whichever level was asked. A workflow call that gives `minEffort` is \
          refused rather than served below that level; reasoning that is only switched on is \
-         served at no level, so a call to such a model that gives `minEffort` and asks for \
-         any level but `off` is refused. `default` is \
+         served at no level, so a call to such a model that asks for any level but `off` is \
+         refused by every `minEffort` but `off`. `default` is \
          the id a workflow call runs on when neither the call nor its script's `defaults` \
          gives a `model`, an `agent` or a `task`. The listing is read from configuration: it \
          uses no provider credential, calls no provider and changes nothing, so a listed \

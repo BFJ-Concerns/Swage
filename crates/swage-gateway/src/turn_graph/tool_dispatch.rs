@@ -393,28 +393,6 @@ mod tests {
 
     use crate::state::AppState;
 
-    struct Echo;
-
-    #[async_trait]
-    impl swage_tool::tool::Tool for Echo {
-        fn name(&self) -> &str {
-            "echo"
-        }
-        fn description(&self) -> &str {
-            "Echo the text back."
-        }
-        fn parameters(&self) -> Value {
-            json!({ "type": "object", "properties": { "text": { "type": "string" } } })
-        }
-        async fn execute(
-            &self,
-            arguments: Value,
-            _: &dyn ToolContext,
-        ) -> Result<Value, swage_core::ToolError> {
-            Ok(json!({ "echoed": arguments["text"] }))
-        }
-    }
-
     fn added(id: &str, position: StepPosition) -> TurnStep {
         TurnStep {
             id: id.into(),
@@ -546,8 +524,10 @@ mod tests {
             );
             let hook = ToolDispatchSite::for_turn(None, graph, runner)
                 .expect("the revision adds steps at tool dispatch");
-            ToolDispatcher::allow_all(vec![Arc::new(Echo) as Arc<dyn swage_tool::tool::Tool>])
-                .with_call_hook(hook)
+            ToolDispatcher::allow_all(vec![Arc::new(
+                swage_tool::fixtures::EchoTool::with_optional_text().returning_text_under("echoed"),
+            ) as Arc<dyn swage_tool::tool::Tool>])
+            .with_call_hook(hook)
         };
         let mut ctx = swage_tool::context::MockToolContext::new("gateway", "session");
         ctx.call_id = Some("call-1".into());

@@ -1,8 +1,9 @@
 //! Sandbox policy projected from the shared wire contract.
 
 pub use swage_protocol::hosting::sandbox::{
-    SandboxPolicy as SandboxConfig, SandboxPolicyError as SandboxConfigError, SubstitutedFile,
+    SandboxPolicyError as SandboxConfigError, SubstitutedFile,
 };
+pub use swage_protocol::sandbox::SandboxPolicy as SandboxConfig;
 
 #[cfg(test)]
 mod tests {

@@ -137,6 +137,56 @@ async fn generated_password_honours_the_requested_length() {
     assert_eq!(secret["revealed_value"].as_str().unwrap().len(), 80);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generated_secrets_enforce_random_character_floors_and_a_length_ceiling() {
+    let _guard = with_secret_env();
+    let state = test_state();
+    let router = build_router(state.clone());
+    let max = swage_protocol::hosting::MAX_GENERATED_SECRET_LENGTH;
+
+    for (name, kind, length, prefix, expected_random) in [
+        ("short password", "password", 1, "Pw!", 16),
+        ("short token", "token", 1, "swg-", 16),
+        ("short TOTP", "totp_secret", 1, "", 20),
+        ("long password", "password", max, "Pw!", max - 3),
+    ] {
+        let (status, secret) = post_json(
+            &router,
+            "/api/secrets/generate",
+            serde_json::json!({
+                "name": name,
+                "material_kind": kind,
+                "owner_kind": "user",
+                "scope_kind": "account",
+                "scope_id": "alice",
+                "length": length,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let value = secret["revealed_value"].as_str().unwrap();
+        assert_eq!(value.strip_prefix(prefix).unwrap().len(), expected_random);
+    }
+
+    let (status, _) = post_json(
+        &router,
+        "/api/secrets/generate",
+        serde_json::json!({
+            "name": "too long",
+            "material_kind": "password",
+            "owner_kind": "user",
+            "scope_kind": "account",
+            "scope_id": "alice",
+            "length": max + 1,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, list) = get_json(&router, "/api/secrets").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["secrets"].as_array().unwrap().len(), 4);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn secret_management_surface_covers_types_rotation_validation_and_audit() {
     let mut env_guard = with_secret_env();

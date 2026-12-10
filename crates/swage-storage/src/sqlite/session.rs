@@ -370,6 +370,11 @@ impl SessionStore for SqliteStorage {
     async fn delete_session(&self, id: Uuid) -> Result<bool, StorageError> {
         self.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
+            crate::sqlite::turn_queue::record_discarded_api_requests(
+                &tx,
+                crate::sqlite::turn_queue::QueueRemoval::Conversation,
+                id,
+            )?;
             tx.execute("UPDATE schedule_runs SET state = 'failed', error_message = 'target session deleted', completed_at = ?2 WHERE session_id = ?1 AND state IN ('pending', 'running')", params![id.to_string(), Utc::now().to_rfc3339()])?;
             let affected = tx.execute(
                 "DELETE FROM sessions WHERE id = ?1",
@@ -765,15 +770,9 @@ mod tests {
             .len() as i32;
         storage
             .create_message(NewMessage {
-                thread_id: thread.id,
-                turn_id: None,
-                role,
                 origin: crate::model::MessageOrigin::User,
-                delivered: false,
-                content: content.to_string(),
-                attachments: Vec::new(),
-                position,
                 agent_id: "test-agent".to_string(),
+                ..crate::fixtures::new_message(thread.id, role, content, position)
             })
             .await
             .unwrap()

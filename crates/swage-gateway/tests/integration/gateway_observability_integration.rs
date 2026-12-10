@@ -168,33 +168,6 @@ impl LlmProvider for ToolCallingProvider {
 // Mock tool
 // ---------------------------------------------------------------------------
 
-struct EchoTool;
-
-#[async_trait]
-impl swage_gateway::tool::Tool for EchoTool {
-    fn name(&self) -> &str {
-        "echo"
-    }
-    fn description(&self) -> &str {
-        "Echo the input back"
-    }
-    fn parameters(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": { "text": { "type": "string" } },
-            "required": ["text"]
-        })
-    }
-    async fn execute(
-        &self,
-        arguments: serde_json::Value,
-        _ctx: &dyn swage_tool::context::ToolContext,
-    ) -> Result<serde_json::Value, swage_core::ToolError> {
-        let text = arguments["text"].as_str().unwrap_or("").to_string();
-        Ok(json!({"output": text}))
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Test helpers
 // ---------------------------------------------------------------------------
@@ -380,7 +353,8 @@ async fn uncorrelated_socket_turn_is_announced_before_its_output() {
 /// and error events reach the client.
 #[tokio::test(flavor = "multi_thread")]
 async fn unsubscribed_client_receives_no_observability_events() {
-    let echo_tool: Arc<dyn swage_gateway::tool::Tool> = Arc::new(EchoTool);
+    let echo_tool: Arc<dyn swage_gateway::tool::Tool> =
+        Arc::new(swage_tool::fixtures::EchoTool::requiring_text().returning_text_under("output"));
     let dispatcher = swage_gateway::tool::ToolDispatcher::allow_all(vec![echo_tool]);
     let (_router, addr, _storage) =
         start_test_server_with_dispatcher(ToolCallingProvider::new(), dispatcher).await;

@@ -622,7 +622,7 @@ impl NestedToolRuntime {
         let model_result = swage_core::compact_tool_result_for_model_with_reference(
             &safe_result,
             status != "success",
-            swage_core::tool_result_reference(&self.turn_id.to_string(), call_id),
+            swage_core::tool_result_reference(&self.turn_id.to_string(), call_id, Some(record_id)),
         );
         let metadata = extract_tool_result_metadata(result);
         let event_total_bytes = metadata

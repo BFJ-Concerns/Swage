@@ -2,4 +2,4 @@
 import type { ScheduleRunDetail } from "./ScheduleRunDetail";
 import type { TurnRunDetail } from "./TurnRunDetail";
 
-export type RunDetail = { "kind": "user_turn" } & TurnRunDetail | { "kind": "delegated_turn" } & TurnRunDetail | { "kind": "schedule_run" } & ScheduleRunDetail;
+export type RunDetail = TurnRunDetail | ScheduleRunDetail;

@@ -937,12 +937,9 @@ mod tests {
     /// secret store's key stays with the gateway, the SSH agent is reached.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_operator_program_gets_the_operator_environment() {
-        // SAFETY: the variables are this test's own, and nextest runs each
-        // test in a process of its own.
-        unsafe {
-            std::env::set_var(swage_storage::MANAGED_SECRET_KEY_ENV, "store-key-kept-out");
-            std::env::set_var("SSH_AUTH_SOCK", "/run/test-agent.sock");
-        }
+        let mut environment = crate::test_support::ProcessEnvGuard::lock().await;
+        environment.set_var(swage_storage::MANAGED_SECRET_KEY_ENV, "store-key-kept-out");
+        environment.set_var("SSH_AUTH_SOCK", "/run/test-agent.sock");
         let output = operator_command("env").output().await.unwrap();
         let environment = String::from_utf8_lossy(&output.stdout);
         assert!(!environment.contains("store-key-kept-out"), "{environment}");

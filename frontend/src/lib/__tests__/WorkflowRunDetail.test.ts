@@ -300,13 +300,14 @@ describe("WorkflowRunDetail", () => {
   });
 
   it.each([
-    [false, "10 tokens"],
-    [true, "10 tokens recorded (total unknown)"],
-  ])("shows the recorded spend of a failed worker (incomplete: %s)", async (incomplete, wording) => {
+    [false, 0n, "0 tokens"],
+    [false, 10n, "10 tokens"],
+    [true, 10n, "At least 10 tokens (partial usage)"],
+  ])("shows the recorded spend of a failed worker (incomplete: %s)", async (incomplete, tokens, wording) => {
     await render(
       runWith({
         ...baseCall,
-        usage: { availability: "recorded_spend", tokens: 10n, incomplete },
+        usage: { availability: "recorded_spend", tokens, incomplete },
         termination: { termination: "failed", message: "SchemaExhaustedError" },
       }),
     );

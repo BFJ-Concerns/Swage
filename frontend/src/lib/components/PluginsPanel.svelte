@@ -381,6 +381,19 @@
                 {/if}
               </dd>
             </div>
+            {#if selected.provides.provider_wrappers?.length}
+              <div>
+                <dt>Provider call wrappers</dt>
+                <dd>
+                  <ul class="plain" aria-label="Provider call wrappers">
+                    {#each selected.provides.provider_wrappers as wrapper (wrapper)}
+                      <li><code>{wrapper}</code></li>
+                    {/each}
+                  </ul>
+                  <span class="meta">Stands around provider calls only where provider-calls.toml in the data root places it.</span>
+                </dd>
+              </div>
+            {/if}
             <div>
               <dt>Places in the turn</dt>
               <dd>

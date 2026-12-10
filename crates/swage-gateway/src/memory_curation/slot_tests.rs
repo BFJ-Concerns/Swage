@@ -646,17 +646,11 @@ async fn a_curator_plugin_switched_off_during_a_pass_begins_no_pass_on_a_later_b
             .await
             .unwrap();
         storage
-            .append_message(swage_storage::model::AppendMessage {
-                client_id: None,
-                thread_id: branch.child_thread_id,
-                turn_id: None,
-                role: Role::User,
-                origin: MessageOrigin::User,
-                delivered: false,
-                content: "My cat is called Tom.".into(),
-                attachments: Vec::new(),
-                agent_id: "gateway".into(),
-            })
+            .append_message(swage_storage::fixtures::append_message(
+                branch.child_thread_id,
+                Role::User,
+                "My cat is called Tom.",
+            ))
             .await
             .unwrap();
         let switching = state.clone();

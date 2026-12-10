@@ -56,6 +56,7 @@ pub mod codex;
 pub mod completion_record;
 pub mod config_change;
 pub mod context;
+pub mod data_root_lock;
 pub mod device;
 pub mod egress;
 pub mod error;
@@ -137,12 +138,14 @@ pub(crate) mod test_support {
     mod mock_providers;
     mod mock_storage;
     mod mock_tools;
+    mod process_env;
     mod waiting;
 
     pub(crate) use gateway_state::*;
     pub(crate) use mock_providers::*;
     pub(crate) use mock_storage::*;
     pub(crate) use mock_tools::*;
+    pub(crate) use process_env::ProcessEnvGuard;
     pub(crate) use waiting::*;
 
     /// What `message` says, without the time its turn began that a turn's

@@ -652,7 +652,7 @@ mod approval_tests {
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
-            records_failure_explanation: false,
+            failure_explanation: None,
         };
         let execution = TurnExecutionContext {
             session_id: session.id,
@@ -946,7 +946,7 @@ mod approval_tests {
         let model_result = compact_tool_result_for_model_with_reference(
             &feedback,
             true,
-            tool_result_reference(&execution.turn_id.to_string(), "call-1"),
+            tool_result_reference(&execution.turn_id.to_string(), "call-1", None),
         );
         assert!(model_result.contains("The user denied this tool call"));
         assert!(!model_result.contains("approval card"));
@@ -1208,7 +1208,7 @@ mod approval_tests {
                 delegation_handler: Some(Arc::new(ErroredDelegation(child_error.to_owned()))),
                 context_transfer_config: swage_config::ContextTransferConfig::default(),
                 compaction_summariser: None,
-                records_failure_explanation: false,
+                failure_explanation: None,
             };
             let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
             let running = agent.process_turn_streaming(
@@ -1270,35 +1270,12 @@ mod approval_tests {
         }
     }
 
-    struct EchoTool;
-
-    #[async_trait::async_trait]
-    impl swage_tool::tool::Tool for EchoTool {
-        fn name(&self) -> &str {
-            "echo"
-        }
-
-        fn description(&self) -> &str {
-            "Echoes input."
-        }
-
-        fn parameters(&self) -> Value {
-            serde_json::json!({ "type": "object", "properties": { "text": { "type": "string" } } })
-        }
-
-        async fn execute(
-            &self,
-            params: Value,
-            _ctx: &dyn swage_tool::context::ToolContext,
-        ) -> Result<Value, swage_core::ToolError> {
-            Ok(params)
-        }
-    }
-
     fn approval_required_echo_dispatcher() -> ToolDispatcher {
         let mut registry = swage_tool::registry::ToolRegistry::new();
         registry
-            .register(Arc::new(EchoTool))
+            .register(Arc::new(
+                swage_tool::fixtures::EchoTool::with_optional_text(),
+            ))
             .expect("registration should succeed");
         ToolDispatcher::new(
             Arc::new(registry),
@@ -1531,7 +1508,7 @@ mod compaction_caller_tests {
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
-            records_failure_explanation: false,
+            failure_explanation: None,
         };
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
 
@@ -1818,11 +1795,9 @@ pub struct Agent {
     /// the embedder serves summaries through its own step; otherwise the
     /// turn's provider writes it.
     pub(crate) compaction_summariser: Option<Arc<dyn crate::compaction::CompactionSummariser>>,
-    /// Whether this agent records why its turn failed. A delegated child
-    /// does: nothing else settles its turn. A conversation's turn does not:
-    /// the gateway records the explanation it shows the person, and a turn
-    /// keeps the first explanation recorded.
-    pub(crate) records_failure_explanation: bool,
+    /// How a failed turn's explanation is worded where the embedder shows
+    /// the person its own wording; otherwise the agent's own is recorded.
+    pub(crate) failure_explanation: Option<Arc<dyn crate::failure_explanation::FailureExplanation>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1996,12 +1971,13 @@ impl Agent {
                     context
                 }
                 Err(error) => {
-                    self.fail_turn_and_idle(turn.id, thread_id, &error.to_string())
-                        .await;
-                    let _ = event_tx.send(AgentEvent::Error {
+                    let failed = AgentEvent::Error {
                         message: error.to_string(),
                         provider_failure: false,
-                    });
+                    };
+                    self.fail_turn_and_idle(turn.id, thread_id, &error.to_string(), &failed)
+                        .await;
+                    let _ = event_tx.send(failed);
                     return Err(error);
                 }
             }
@@ -2393,7 +2369,8 @@ impl Agent {
 
                     // Leak detection on tool result before feeding back to the model.
                     let scanned_result = self.scan_output(result_content);
-                    let reference = tool_result_reference(&turn.id.to_string(), &call.call_id);
+                    let reference =
+                        tool_result_reference(&turn.id.to_string(), &call.call_id, Some(record.id));
                     // Delivered material is compacted bare, so the replay's
                     // preview and digest match the stored result, and carries
                     // the flag that has every reader frame the whole of it;
@@ -2532,14 +2509,12 @@ impl Agent {
                     )
                     .await;
                     // Settle every started row without a recorded result as
-                    // cancelled. Completion certainty remains separate.
+                    // the turn's ending settles it. Completion certainty
+                    // remains separate.
+                    let (result, status) = self.stopped_call_settlement(turn.id).await;
                     if let Err(error) = self
                         .storage
-                        .settle_started_tool_calls(
-                            turn.id,
-                            swage_storage::store::CANCELLED_TOOL_RESULT,
-                            swage_storage::store::CANCELLED_TOOL_STATUS,
-                        )
+                        .settle_started_tool_calls(turn.id, result, status)
                         .await
                     {
                         tracing::error!(turn_id = %turn.id, %error,
@@ -2555,6 +2530,16 @@ impl Agent {
                             provider_failure: false,
                         });
                     }
+                    // The turn ends once its reply and its calls are in
+                    // the record, so nothing reads it as ended without them.
+                    let _ = self
+                        .storage
+                        .update_turn_state(turn.id, TurnState::Cancelled)
+                        .await;
+                    let _ = self
+                        .storage
+                        .update_state(thread_id, ThreadState::Idle)
+                        .await;
                     return Err(AgentError::Cancelled);
                 }
                 Err(error) => {
@@ -2826,9 +2811,28 @@ impl Agent {
             None
         };
 
-        // 11. Store the response and the terminal state. Usage was stored as
-        // each round reported it.
+        // 11. Store the response, the structured result it was asked for and
+        // then the terminal state, so no reader finds the turn completed
+        // without them. Usage was stored as each round reported it.
         self.storage.update_response(turn.id, &safe_content).await?;
+        // The structured result is the work asked for: a turn that cannot
+        // keep it fails, saying so.
+        if let Some(structured) = structured_output.as_ref()
+            && let Err(error) = self
+                .storage
+                .update_structured_output(turn.id, structured)
+                .await
+        {
+            let message = format!("structured output could not be persisted: {error}");
+            let failed = AgentEvent::Error {
+                message: message.clone(),
+                provider_failure: false,
+            };
+            self.fail_turn_and_idle(turn.id, thread_id, &message, &failed)
+                .await;
+            let _ = event_tx.send(failed);
+            return Err(AgentError::StorageFailed(error));
+        }
         self.storage
             .update_turn_state(
                 turn.id,
@@ -3069,7 +3073,11 @@ impl Agent {
                                 success,
                             });
                         }
-                        Some(StreamChunk::Error { message } | StreamChunk::ProviderClientUnavailable { message }) => {
+                        Some(
+                            StreamChunk::Error { message }
+                            | StreamChunk::ProviderClientUnavailable { message }
+                            | StreamChunk::ProviderCallStopped { message },
+                        ) => {
                             record_witness(&mut latest_witness);
                             let persisted = self.persist_terminal_response(
                                 execution,
@@ -3079,7 +3087,11 @@ impl Agent {
                             let failure = AgentError::ProviderFailed(
                                 swage_core::ProviderError::StreamError(message.clone()),
                             );
-                            self.fail_turn_and_idle(execution.turn_id, execution.thread_id, &failure.to_string()).await;
+                            let failed = AgentEvent::Error {
+                                message: message.clone(),
+                                provider_failure: true,
+                            };
+                            self.fail_turn_and_idle(execution.turn_id, execution.thread_id, &failure.to_string(), &failed).await;
                             let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                                 turn_id: execution.turn_id,
                                 round,
@@ -3087,10 +3099,7 @@ impl Agent {
                                     message: message.clone(),
                                 },
                             });
-                            let _ = event_tx.send(AgentEvent::Error {
-                                message: message.clone(),
-                                provider_failure: true,
-                            });
+                            let _ = event_tx.send(failed);
                             if let Err(error) = persisted {
                                 let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
                                     turn_id: execution.turn_id,
@@ -3105,7 +3114,11 @@ impl Agent {
                             let failure = AgentError::ProviderFailed(
                                 swage_core::ProviderError::ProviderAnomaly(message.clone()),
                             );
-                            self.fail_turn_and_idle(execution.turn_id, execution.thread_id, &failure.to_string()).await;
+                            let failed = AgentEvent::Error {
+                                message: message.clone(),
+                                provider_failure: true,
+                            };
+                            self.fail_turn_and_idle(execution.turn_id, execution.thread_id, &failure.to_string(), &failed).await;
                             let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                                 turn_id: execution.turn_id,
                                 round,
@@ -3113,10 +3126,7 @@ impl Agent {
                                     message: format!("provider response anomaly: {message}"),
                                 },
                             });
-                            let _ = event_tx.send(AgentEvent::Error {
-                                message: message.clone(),
-                                provider_failure: true,
-                            });
+                            let _ = event_tx.send(failed);
                             return Err(failure);
                         }
                         Some(StreamChunk::ToolUse { call_id, name, arguments }) if collect_tool_calls => {
@@ -3532,9 +3542,8 @@ pub fn format_tool_error_for_model(error: &swage_core::ToolError) -> String {
 pub const MAX_MODEL_TOOL_ERROR_DETAIL_CHARS: usize = 320;
 
 /// How the account a reply cut short leaves on its thread begins. The reply
-/// itself is marked incomplete, so the account says only why it stopped;
-/// recovery finds the account by this opening.
-pub const STOPPED_EARLY_ACCOUNT_PREFIX: &str = "The reply stopped early:";
+/// itself is marked incomplete, so the account says only why it stopped.
+const STOPPED_EARLY_ACCOUNT_PREFIX: &str = "The reply stopped early:";
 
 fn compact_tool_error_detail(message: &str) -> String {
     let lines = message
@@ -3618,14 +3627,8 @@ impl Agent {
                 }
             }
         }
-        let _ = self
-            .storage
-            .update_turn_state(execution.turn_id, TurnState::Cancelled)
-            .await;
-        let _ = self
-            .storage
-            .update_state(execution.thread_id, ThreadState::Idle)
-            .await;
+        // The turn's ending is recorded by whoever holds its partial reply,
+        // once that reply is saved (`process_turn_streaming`'s stop arm).
         let execution_outcome = swage_protocol::client::conversation::ToolExecution::cancelled(
             ctx.execution_started
                 .load(std::sync::atomic::Ordering::SeqCst),
@@ -3636,19 +3639,24 @@ impl Agent {
             &call.arguments,
             &execution_outcome,
         ));
+        let (result, status) = self.stopped_call_settlement(execution.turn_id).await;
         if let Some(record_id) = ctx.tool_call_record_id {
             let model_result = swage_core::compact_tool_result_for_model_with_reference(
-                swage_storage::store::CANCELLED_TOOL_RESULT,
+                result,
                 true,
-                swage_core::tool_result_reference(&execution.turn_id.to_string(), &call.call_id),
+                swage_core::tool_result_reference(
+                    &execution.turn_id.to_string(),
+                    &call.call_id,
+                    Some(record_id),
+                ),
             );
             if let Err(error) = self
                 .storage
                 .update_tool_call_result(
                     record_id,
-                    swage_storage::store::CANCELLED_TOOL_RESULT,
+                    result,
                     &model_result,
-                    swage_storage::store::CANCELLED_TOOL_STATUS,
+                    status,
                     duration_ms as i64,
                     false,
                     None,
@@ -3671,11 +3679,28 @@ impl Agent {
             execution: Some(execution_outcome),
             call_id: call.call_id.clone(),
             tool_name: call.name.clone(),
-            result: Value::String(swage_storage::store::CANCELLED_TOOL_RESULT.to_string()),
-            status: "cancelled".to_string(),
+            result: Value::String(result.to_string()),
+            status: status.to_string(),
             duration_ms: Some(duration_ms),
         });
         Err(AgentError::Cancelled)
+    }
+
+    /// How a call the cancel token cut off settles. The gateway's shutdown
+    /// records the turn interrupted before it wakes the token Stop uses, so
+    /// a call it cut off is interrupted with its turn; any other wake is a
+    /// stop, which cancels the call.
+    async fn stopped_call_settlement(&self, turn_id: Uuid) -> (&'static str, &'static str) {
+        let interrupted = self
+            .storage
+            .get_turn(turn_id)
+            .await
+            .is_ok_and(|turn| turn.is_some_and(|turn| turn.state == TurnState::Interrupted));
+        swage_storage::store::started_call_settlement(if interrupted {
+            &TurnState::Interrupted
+        } else {
+            &TurnState::Cancelled
+        })
     }
 
     fn mask_admitted_invocation(
@@ -4827,12 +4852,12 @@ impl Agent {
                 owner: swage_protocol::client::question::QuestionOwner::Turn(execution.turn_id),
                 agent_id: self.config.agent_id.clone(),
                 subject: subject.clone(),
-                offered: offered.clone(),
-                tool_name: tool_name.clone(),
-                tool_arguments: tool_arguments.clone(),
-                hook_name: hook_name.clone(),
-                prompt: prompt.clone(),
-                context: context.clone(),
+                offered,
+                tool_name,
+                tool_arguments,
+                hook_name,
+                prompt,
+                context,
                 timeout_at,
                 timeout_policy: timeout_policy.clone(),
             })
@@ -4872,13 +4897,13 @@ impl Agent {
             approval_id: approval.id,
             turn_id: execution.turn_id,
             agent_id: self.config.agent_id.clone(),
-            subject: subject.clone(),
-            offered,
-            tool_name: tool_name.clone(),
-            tool_arguments: tool_arguments.clone(),
-            hook_name: hook_name.clone(),
-            prompt: prompt.clone(),
-            context: context.clone(),
+            subject: approval.subject.clone(),
+            offered: approval.offered.clone(),
+            tool_name: approval.tool_name.clone(),
+            tool_arguments: approval.tool_arguments.clone(),
+            hook_name: approval.hook_name.clone(),
+            prompt: approval.prompt.clone(),
+            context: approval.context.clone(),
             timeout_at: timeout_at.map(|at| at.to_rfc3339()),
             timeout_policy: timeout_policy.clone(),
         });
@@ -4974,7 +4999,7 @@ impl Agent {
                 {
                     return Ok(ApprovalGateOutcome::Interrupted);
                 }
-                if !d.scope.is_once() {
+                if !d.scope.is_once() && approval.subject == subject {
                     approval_scope.remember(subject);
                 }
                 let _ = event_tx.send(AgentEvent::ApprovalConfirmed {
@@ -5070,22 +5095,24 @@ impl Agent {
     /// returns an [`OutboundMessage`] with token counts.
     ///
     /// Mark turn as Failed and thread as Idle — used on error recovery paths.
-    /// Where this agent answers for its turn's explanation
-    /// (`records_failure_explanation`), `explanation` is recorded first, so
-    /// no reader finds the turn failed without why.
-    async fn fail_turn_and_idle(&self, turn_id: Uuid, thread_id: Uuid, explanation: &str) {
-        if self.records_failure_explanation
-            && let Err(error) = self
-                .storage
-                .record_turn_failure_message(turn_id, explanation)
-                .await
-        {
-            tracing::warn!(%turn_id, %error, "failed to record the turn's failure");
+    /// Why it failed is recorded first, so no reader finds the turn failed
+    /// without why: in the embedder's words for `failure`, the event that
+    /// tells it of the failure, or else as `explanation`.
+    async fn fail_turn_and_idle(
+        &self,
+        turn_id: Uuid,
+        thread_id: Uuid,
+        explanation: &str,
+        failure: &AgentEvent,
+    ) {
+        let explanation = self
+            .failure_explanation
+            .as_ref()
+            .and_then(|wording| wording.explain(failure))
+            .unwrap_or_else(|| explanation.to_owned());
+        if let Err(error) = self.storage.fail_turn(turn_id, &explanation).await {
+            tracing::warn!(%turn_id, %error, "failed to mark the turn failed with its reason");
         }
-        let _ = self
-            .storage
-            .update_turn_state(turn_id, TurnState::Failed)
-            .await;
         let _ = self
             .storage
             .update_state(thread_id, ThreadState::Idle)
@@ -5211,8 +5238,13 @@ impl Agent {
         let persisted = self
             .persist_terminal_response(execution, text, reply_events)
             .await;
-        self.fail_turn_and_idle(execution.turn_id, execution.thread_id, explanation)
-            .await;
+        self.fail_turn_and_idle(
+            execution.turn_id,
+            execution.thread_id,
+            explanation,
+            &failure,
+        )
+        .await;
         let _ = event_tx.send(failure);
         if let Err(error) = persisted {
             let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
@@ -5562,7 +5594,7 @@ mod judge_seam_tests {
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
-            records_failure_explanation: false,
+            failure_explanation: None,
         };
         let execution = TurnExecutionContext {
             session_id: session.id,

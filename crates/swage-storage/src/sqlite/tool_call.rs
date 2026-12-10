@@ -187,7 +187,8 @@ impl ToolCallStore for SqliteStorage {
                         result, model_result, status, duration_ms, truncated, total_bytes,
                         provider_round, position, created_at, parent_call_id,
                         display_summary, execution, admitted_tool, admitted_arguments
-                 FROM tool_calls WHERE turn_id = ?1 AND call_id = ?2",
+                 FROM tool_calls WHERE turn_id = ?1 AND call_id = ?2
+                 ORDER BY created_at ASC, rowid ASC LIMIT 1",
                 params![turn_id.to_string(), call_id],
                 row_to_tool_call,
             )
@@ -440,7 +441,7 @@ mod tests {
         let scanned = compact_tool_result_for_model_with_reference(
             "file1\n[REDACTED]",
             false,
-            tool_result_reference(&turn_id.to_string(), &record.call_id),
+            tool_result_reference(&turn_id.to_string(), &record.call_id, None),
         );
         storage
             .update_tool_call_result(
@@ -479,7 +480,7 @@ mod tests {
                 .expect("model_result should be a compact replay envelope");
         assert_eq!(
             envelope.full_result_ref.as_deref(),
-            Some(tool_result_reference(&turn_id.to_string(), &record.call_id).as_str())
+            Some(tool_result_reference(&turn_id.to_string(), &record.call_id, None).as_str())
         );
     }
 

@@ -50,7 +50,8 @@ pub(crate) fn openai_reasoning_effort(control: EffortControl) -> Option<String> 
     match control {
         EffortControl::Level { level } => Some(level.as_str().to_string()),
         EffortControl::Disabled => Some("none".to_string()),
-        // A switch is carried only in a field the model names
+        // A switch goes in a field the model names, else in an endpoint's
+        // own switch such as OpenRouter's `reasoning.enabled`
         // (`chat_effort_fields`); there is no level to send.
         EffortControl::Budget { .. } | EffortControl::Enabled | EffortControl::Omitted => None,
     }
@@ -616,6 +617,7 @@ impl OpenAiProvider {
             self.config.base_url.clone(),
             self.build_headers(),
             stream,
+            self.config.call_wrapper().cloned(),
         )
     }
 
@@ -734,32 +736,25 @@ impl OpenAiProvider {
     /// an image part switches the message to the typed-parts array, every
     /// part in its original order. Empty content is omitted.
     fn convert_content(parts: &[ContentPart]) -> Option<OpenAiContent> {
-        let has_image = parts
-            .iter()
-            .any(|part| matches!(part, ContentPart::ImageUrl { .. }));
-        if has_image {
-            return Some(OpenAiContent::Parts(
-                parts
-                    .iter()
-                    .map(|part| match part {
-                        ContentPart::Text { text } => {
-                            OpenAiContentPart::Text { text: text.clone() }
-                        }
-                        ContentPart::ImageUrl { url } => OpenAiContentPart::ImageUrl {
-                            image_url: OpenAiImageUrl { url: url.clone() },
-                        },
-                    })
-                    .collect(),
-            ));
+        let mut text = String::new();
+        for part in parts {
+            let ContentPart::Text { text: part } = part else {
+                return Some(OpenAiContent::Parts(
+                    parts
+                        .iter()
+                        .map(|part| match part {
+                            ContentPart::Text { text } => {
+                                OpenAiContentPart::Text { text: text.clone() }
+                            }
+                            ContentPart::ImageUrl { url } => OpenAiContentPart::ImageUrl {
+                                image_url: OpenAiImageUrl { url: url.clone() },
+                            },
+                        })
+                        .collect(),
+                ));
+            };
+            text.push_str(part);
         }
-        let text: String = parts
-            .iter()
-            .filter_map(|part| match part {
-                ContentPart::Text { text } => Some(text.as_str()),
-                ContentPart::ImageUrl { .. } => None,
-            })
-            .collect::<Vec<_>>()
-            .join("");
         (!text.is_empty()).then_some(OpenAiContent::Text(text))
     }
 
@@ -1476,7 +1471,7 @@ impl LlmProvider for OpenAiProvider {
             let client = match client {
                 Ok(client) => client,
                 Err(error) => {
-                    let _ = tx.send(crate::http::client_build_failure(error));
+                    let _ = tx.send(crate::http::failure_chunk(error));
                     return;
                 }
             };
@@ -1486,9 +1481,7 @@ impl LlmProvider for OpenAiProvider {
             {
                 Ok(s) => s,
                 Err(e) => {
-                    let _ = tx.send(StreamChunk::Error {
-                        message: e.to_string(),
-                    });
+                    let _ = tx.send(crate::http::failure_chunk(e));
                     return;
                 }
             };
@@ -1506,11 +1499,7 @@ impl LlmProvider for OpenAiProvider {
             let terminal = 'events: loop {
                 let event = match sse_stream.next().await {
                     Some(Ok(event)) => event,
-                    Some(Err(error)) => {
-                        break StreamChunk::Error {
-                            message: error.to_string(),
-                        };
-                    }
+                    Some(Err(error)) => break crate::http::failure_chunk(error),
                     None => {
                         break finish
                             .and_then(|chunk| output.observe(chunk))
@@ -1560,7 +1549,7 @@ impl LlmProvider for OpenAiProvider {
             {
                 return;
             }
-            let _ = tx.send(terminal);
+            crate::http::end_reply(&tx, sse_stream.as_mut(), terminal).await;
         })
     }
 }

@@ -150,6 +150,11 @@ pub struct AppState {
     pub(crate) plugin_invocations: crate::plugin::invocation::PluginInvocations,
     /// The installed plugins: their isolates, tools and enablement.
     pub plugins: Arc<crate::plugin::PluginService>,
+    /// What the install stands around every call to a provider, read from
+    /// `provider-calls.toml` as the gateway starts; none where it places
+    /// nothing. Every adapter and model listing the gateway builds is given
+    /// it ([`Self::provider_call_wrapper`]).
+    pub(crate) provider_calls: Option<Arc<crate::plugin::provider_wrapper::InstallCallWrapper>>,
     /// The turn graph's revisions and the one that serves.
     pub turn_graph: Arc<crate::turn_graph::TurnGraphService>,
     /// The count of changes to what sandbox policies are derived from.
@@ -387,6 +392,7 @@ impl AppState {
             hook_registry,
             plugin_invocations: Default::default(),
             plugins,
+            provider_calls: None,
             turn_graph,
             sandbox_grants: crate::turn::SandboxGrants::default(),
             channel_routes: Arc::new(AsyncMutex::new(HashMap::new())),
@@ -544,6 +550,29 @@ impl AppState {
     /// outright. Read afresh, so a settings save is followed at once.
     pub fn default_workflow_capabilities(&self) -> WorkflowCapabilities {
         WorkflowCapabilities::for_protocol(self.active_config().default_provider_protocol())
+    }
+
+    /// What stands around this install's provider calls, as the adapters
+    /// take it.
+    pub(crate) fn provider_call_wrapper(&self) -> Option<Arc<dyn swage_provider::CallWrapper>> {
+        self.provider_calls
+            .clone()
+            .map(|wrapper| wrapper as Arc<dyn swage_provider::CallWrapper>)
+    }
+
+    /// Stand `wrapper` around this install's provider calls, served from its
+    /// installed plugins. Startup does this once, before any provider is
+    /// built from the state.
+    pub(crate) fn place_provider_wrappers(
+        &mut self,
+        wrapper: Arc<crate::plugin::provider_wrapper::InstallCallWrapper>,
+    ) {
+        wrapper.serve_from(
+            Arc::clone(&self.plugins),
+            Arc::clone(&self.storage),
+            self.plugin_invocations.clone(),
+        );
+        self.provider_calls = Some(wrapper);
     }
 
     pub fn active_provider(&self) -> Arc<dyn LlmProvider> {

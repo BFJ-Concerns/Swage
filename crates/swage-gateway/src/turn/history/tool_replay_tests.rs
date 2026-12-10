@@ -15,12 +15,12 @@ use tokio::sync::{Mutex, mpsc};
 use super::*;
 
 use crate::subscription::SubscriptionState;
-use crate::test_support::{CapturingProvider, EchoMockTool, MultiRoundMockProvider};
+use crate::test_support::{CapturingProvider, MultiRoundMockProvider, echo_tool};
 use crate::turn::process_turn;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn later_turn_rebuilds_tool_replay_from_persisted_compact_rows() {
-    let (state, session_id) = start_result_turn("first".into(), Arc::new(EchoMockTool)).await;
+    let (state, session_id) = start_result_turn("first".into(), Arc::new(echo_tool())).await;
 
     let (second_provider, captured) = CapturingProvider::new(vec![
         StreamChunk::Delta {
@@ -34,7 +34,7 @@ async fn later_turn_rebuilds_tool_replay_from_persisted_compact_rows() {
         state.active_config(),
         Arc::new(second_provider) as Arc<dyn LlmProvider>,
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
         ]),
     );
 
@@ -117,7 +117,8 @@ async fn later_turn_rebuilds_tool_replay_from_persisted_compact_rows() {
         envelope
             .full_result_ref
             .as_deref()
-            .is_some_and(|reference| reference.ends_with(":c1:result")),
+            .and_then(swage_core::parse_tool_result_reference)
+            .is_some_and(|reference| reference.call_id == "c1" && reference.record_id.is_some()),
         "persisted replay should include a durable full-result reference"
     );
     assert_eq!(envelope.is_error, Some(false));
@@ -366,7 +367,7 @@ async fn later_snapshot_masks_registered_secret_before_tool_replay_compaction() 
     let _guard = crate::secret::tests::with_secret_env().await;
     let secret = "unique-long-fixture-material-\n".repeat(110);
     let text = format!("prefix {secret}");
-    let (state, session_id) = start_result_turn(text, Arc::new(EchoMockTool)).await;
+    let (state, session_id) = start_result_turn(text, Arc::new(echo_tool())).await;
     state
         .secret_manager
         .create_secret(crate::secret::CreateSecretRequest {
@@ -455,7 +456,7 @@ async fn later_snapshot_masks_registered_secret_before_tool_replay_compaction() 
     state.replace_runtime(
         state.active_config(),
         Arc::new(provider),
-        crate::tool::ToolDispatcher::allow_all(vec![Arc::new(EchoMockTool) as Arc<dyn Tool>]),
+        crate::tool::ToolDispatcher::allow_all(vec![Arc::new(echo_tool()) as Arc<dyn Tool>]),
     );
     let (tx, _rx) = mpsc::unbounded_channel();
     process_turn(
@@ -569,7 +570,7 @@ async fn later_turn_rebuilds_multi_round_tool_replay_as_separate_pairs() {
         first_provider as Arc<dyn LlmProvider>,
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
         ]),
         None,
     );
@@ -619,7 +620,7 @@ async fn later_turn_rebuilds_multi_round_tool_replay_as_separate_pairs() {
         state.active_config(),
         Arc::new(second_provider) as Arc<dyn LlmProvider>,
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
         ]),
     );
 
@@ -696,15 +697,8 @@ async fn branch_turn_rebuilds_tool_replay_from_copied_history() {
         .expect("create parent turn");
     storage
         .create_message(NewMessage {
-            thread_id: parent_thread.id,
-            attachments: Vec::new(),
             turn_id: Some(parent_turn.id),
-            role: Role::User,
-            origin: swage_storage::MessageOrigin::User,
-            delivered: false,
-            content: "Use echo".to_string(),
-            position: 0,
-            agent_id: "gateway".to_string(),
+            ..swage_storage::fixtures::new_message(parent_thread.id, Role::User, "Use echo", 0)
         })
         .await
         .expect("create parent user message");
@@ -735,15 +729,13 @@ async fn branch_turn_rebuilds_tool_replay_from_copied_history() {
         .expect("create parent tool call");
     let assistant_message = storage
         .create_message(NewMessage {
-            thread_id: parent_thread.id,
-            attachments: Vec::new(),
             turn_id: Some(parent_turn.id),
-            role: Role::Assistant,
-            origin: swage_storage::MessageOrigin::Assistant,
-            delivered: false,
-            content: "Echo complete".to_string(),
-            position: 1,
-            agent_id: "gateway".to_string(),
+            ..swage_storage::fixtures::new_message(
+                parent_thread.id,
+                Role::Assistant,
+                "Echo complete",
+                1,
+            )
         })
         .await
         .expect("create parent assistant message");
@@ -773,7 +765,7 @@ async fn branch_turn_rebuilds_tool_replay_from_copied_history() {
         Arc::new(provider) as Arc<dyn LlmProvider>,
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
         ]),
         None,
     );
@@ -842,7 +834,16 @@ async fn branch_turn_rebuilds_tool_replay_from_copied_history() {
     let envelope: swage_core::CompactToolReplay =
         serde_json::from_str(result_content).expect("tool result replay should stay compact");
     assert_eq!(envelope.preview, r#"{"output":"first"}"#);
-    let expected_ref = swage_core::tool_result_reference(&child_turn.id.to_string(), "call_1");
+    let copied_call = storage
+        .list_tool_calls_by_turn(child_turn.id)
+        .await
+        .unwrap()
+        .remove(0);
+    let expected_ref = swage_core::tool_result_reference(
+        &child_turn.id.to_string(),
+        "call_1",
+        Some(copied_call.id),
+    );
     assert_eq!(
         envelope.full_result_ref.as_deref(),
         Some(expected_ref.as_str())
@@ -880,29 +881,20 @@ async fn later_turn_rebuilds_failed_tool_replay_as_error() {
         .expect("create failed-call turn");
     storage
         .create_message(NewMessage {
-            thread_id: thread.id,
-            attachments: Vec::new(),
             turn_id: Some(failed_turn.id),
-            role: Role::User,
-            origin: swage_storage::MessageOrigin::User,
-            delivered: false,
-            content: "Run the command".to_string(),
-            position: 0,
-            agent_id: "gateway".to_string(),
+            ..swage_storage::fixtures::new_message(thread.id, Role::User, "Run the command", 0)
         })
         .await
         .expect("create user message");
     storage
         .create_message(NewMessage {
-            thread_id: thread.id,
-            attachments: Vec::new(),
             turn_id: Some(failed_turn.id),
-            role: Role::Assistant,
-            origin: swage_storage::MessageOrigin::Assistant,
-            delivered: false,
-            content: "Trying the command".to_string(),
-            position: 1,
-            agent_id: "gateway".to_string(),
+            ..swage_storage::fixtures::new_message(
+                thread.id,
+                Role::Assistant,
+                "Trying the command",
+                1,
+            )
         })
         .await
         .expect("create assistant message");
@@ -946,7 +938,7 @@ async fn later_turn_rebuilds_failed_tool_replay_as_error() {
         Arc::new(provider) as Arc<dyn LlmProvider>,
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
         ]),
         None,
     );
@@ -1093,6 +1085,47 @@ fn compact_tool_replay_messages_includes_nested_compact_rows() {
     let envelope: swage_core::CompactToolReplay = serde_json::from_str(nested_result)
         .expect("nested result should contain compact replay JSON");
     assert_eq!(envelope.preview, r#"{"content":"workspace"}"#);
+}
+
+/// Two calls of a turn that share a call id each go back with the call
+/// nested under them, whatever round a nested call was recorded under.
+#[test]
+fn nested_calls_go_back_with_the_call_of_a_reused_id_that_made_them() {
+    let started = chrono::Utc::now();
+    let call = |call_id: &str, parent: Option<&str>, round, position, after: i64| ToolCallRecord {
+        provider_round: round,
+        position,
+        created_at: started + chrono::TimeDelta::seconds(after),
+        parent_call_id: parent.map(str::to_owned),
+        ..complete_replay_record(call_id)
+    };
+    let records = vec![
+        call("same", None, 0, 0, 0),
+        call("nested-a", Some("same"), 0, 0, 1),
+        call("same", None, 1, 1, 2),
+        call("nested-b", Some("same"), 0, 1, 3),
+    ];
+
+    let replay = compact_tool_replay_messages(&records).expect("valid replay");
+    let rounds: Vec<Vec<&str>> = replay
+        .iter()
+        .filter_map(|message| message.tool_replay())
+        .filter(|parts| {
+            parts
+                .iter()
+                .any(|part| matches!(part, swage_core::ToolReplayPart::ToolCall { .. }))
+        })
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|part| match part {
+                    swage_core::ToolReplayPart::ToolCall { call_id, .. } => Some(call_id.as_str()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect();
+    assert_eq!(rounds, [vec!["same", "nested-a"], vec!["same", "nested-b"]]);
 }
 
 fn complete_replay_record(call_id: &str) -> ToolCallRecord {
@@ -1331,7 +1364,7 @@ async fn start_long_result_turn(tool: Arc<dyn crate::tool::Tool>) -> (AppState, 
 }
 
 async fn assert_later_replay_accounts_for_reads(offered: bool) {
-    let (state, session_id) = start_long_result_turn(Arc::new(EchoMockTool)).await;
+    let (state, session_id) = start_long_result_turn(Arc::new(echo_tool())).await;
     let (second_provider, captured) = CapturingProvider::new(vec![
         StreamChunk::Delta {
             content: "second complete".into(),
@@ -1350,7 +1383,7 @@ async fn assert_later_replay_accounts_for_reads(offered: bool) {
         config,
         Arc::new(second_provider) as Arc<dyn LlmProvider>,
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>,
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>,
             Arc::new(crate::tool::tool_result_read::ToolResultReadTool {
                 max_output_bytes: 65536,
             }),
@@ -1479,10 +1512,10 @@ async fn later_replay_accounts_for_reads_without_retrieval() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn later_replay_keeps_recovered_content() {
-    let (state, session_id) = start_long_result_turn(Arc::new(EchoMockTool)).await;
+    let (state, session_id) = start_long_result_turn(Arc::new(echo_tool())).await;
     let thread_id = state.storage.list_by_session(session_id).await.unwrap()[0].id;
     let turn_id = state.storage.list_turns_by_thread(thread_id).await.unwrap()[0].id;
-    let reference = swage_core::tool_result_reference(&turn_id.to_string(), "c1");
+    let reference = swage_core::tool_result_reference(&turn_id.to_string(), "c1", None);
     let read_provider = MultiRoundMockProvider::new(vec![
         vec![
             StreamChunk::ToolUse {
@@ -1604,7 +1637,7 @@ async fn later_replay_keeps_recovered_content() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn conversation_evidence_marks_a_replayed_preview() {
-    let (state, session_id) = start_long_result_turn(Arc::new(EchoMockTool)).await;
+    let (state, session_id) = start_long_result_turn(Arc::new(echo_tool())).await;
     let service =
         crate::service::ConversationService::new(state.storage.clone(), state.topic_store.clone());
     let detail = serde_json::to_value(service.get_conversation(session_id).await.unwrap()).unwrap();

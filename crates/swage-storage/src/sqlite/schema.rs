@@ -1,8 +1,9 @@
 //! The store's schema as one definition: `schema.sql` holds every table,
 //! index, trigger and virtual table, built whole into an empty store and
-//! fingerprinted against an existing one. There is no upgrade path during
-//! the private alpha: a store built from an earlier definition is refused
-//! on open and rebuilt (AGENTS.md, Status).
+//! fingerprinted against an existing one. A store whose fingerprint is
+//! another's is never altered in place: one a carried release made is rebuilt
+//! from this definition with its rows (`release_steps`, `carry`), and any
+//! other is refused (`standing`).
 
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
@@ -11,30 +12,41 @@ use swage_core::StorageError;
 
 /// The DDL that creates every object in the store, in the order a fresh
 /// store creates them.
-/// Editing it is the whole of a schema change: there is nothing to add
-/// elsewhere, and the fingerprint check below refuses stores built from the
-/// previous text.
-const SCHEMA: &str = include_str!("schema.sql");
+/// Editing it is the whole of a schema change for a new store. What the
+/// change owes a store the latest release made is said in that release's
+/// step (`release_steps`), and only where copying rows by name does not
+/// already carry them.
+pub(super) const SCHEMA: &str = include_str!("schema.sql");
 
 /// Build the schema into an empty store, or check that a populated store was
 /// built from this definition.
 pub fn ensure_schema(conn: &Connection) -> Result<(), StorageError> {
-    let populated: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE substr(name, 1, 7) <> 'sqlite_')",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(schema_failed)?;
-    if !populated {
+    if is_empty(conn)? {
         return build_schema(conn);
     }
-    if schema_fingerprint(conn)? != *expected_fingerprint()? {
-        return Err(StorageError::UnknownSchema {
-            message: "the store schema does not match this build; rebuild this data root".into(),
-        });
+    if fingerprint(conn)? != *expected_fingerprint()? {
+        return Err(unknown_schema(None));
     }
     Ok(())
+}
+
+/// Whether the store holds no object yet.
+pub(super) fn is_empty(conn: &Connection) -> Result<bool, StorageError> {
+    conn.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE substr(name, 1, 7) <> 'sqlite_')",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(schema_failed)
+}
+
+/// The refusal of a store whose schema is neither this definition nor a
+/// carried release's, naming the past release whose schema it has where it
+/// is one.
+pub(super) fn unknown_schema(release_schema: Option<&str>) -> StorageError {
+    StorageError::UnknownSchema {
+        release_schema: release_schema.map(str::to_owned),
+    }
 }
 
 /// Construct the whole schema and its seed rows in one transaction, so a
@@ -48,18 +60,24 @@ fn build_schema(conn: &Connection) -> Result<(), StorageError> {
 }
 
 /// The fingerprint a store built from this definition carries, computed once
-/// per process from a fresh in-memory build. A failure is returned as it
-/// is and not kept, so the next open computes again.
-fn expected_fingerprint() -> Result<&'static Vec<u8>, StorageError> {
+/// per process. A failure is returned as it is and not kept, so the next
+/// open computes again.
+pub(super) fn expected_fingerprint() -> Result<&'static Vec<u8>, StorageError> {
     static EXPECTED: OnceLock<Vec<u8>> = OnceLock::new();
     if let Some(fingerprint) = EXPECTED.get() {
         return Ok(fingerprint);
     }
+    let fingerprint = fingerprint_of(SCHEMA)?;
+    Ok(EXPECTED.get_or_init(|| fingerprint))
+}
+
+/// The fingerprint of a store built from `definitions`, from a fresh
+/// in-memory build of them.
+pub(super) fn fingerprint_of(definitions: &str) -> Result<Vec<u8>, StorageError> {
     let fresh =
         Connection::open_in_memory().map_err(|e| StorageError::ConnectionFailed(e.to_string()))?;
-    build_schema(&fresh)?;
-    let fingerprint = schema_fingerprint(&fresh)?;
-    Ok(EXPECTED.get_or_init(|| fingerprint))
+    fresh.execute_batch(definitions).map_err(schema_failed)?;
+    fingerprint(&fresh)
 }
 
 /// A digest of every object definition the store holds, as SQLite stores
@@ -67,7 +85,7 @@ fn expected_fingerprint() -> Result<&'static Vec<u8>, StorageError> {
 /// difference in a definition — a column, a constraint, an index — refuses.
 /// Only SQLite's own `sqlite_` objects are left out, by their exact prefix:
 /// `LIKE` would read the underscore as a wildcard.
-fn schema_fingerprint(conn: &Connection) -> Result<Vec<u8>, StorageError> {
+pub(super) fn fingerprint(conn: &Connection) -> Result<Vec<u8>, StorageError> {
     let mut statement = conn
         .prepare(
             "SELECT type, name, tbl_name, sql FROM sqlite_schema
@@ -107,7 +125,7 @@ fn seed_general_scope(conn: &Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn schema_failed(error: impl std::fmt::Display) -> StorageError {
+pub(super) fn schema_failed(error: impl std::fmt::Display) -> StorageError {
     StorageError::SchemaFailed(error.to_string())
 }
 
@@ -280,13 +298,15 @@ mod tests {
         let error = open_store(&path)
             .err()
             .expect("the store lacks a table this build reads");
-        match error {
-            StorageError::UnknownSchema { message } => {
-                assert!(message.contains("does not match this build"), "{message}");
-                assert!(message.contains("rebuild this data root"), "{message}");
-            }
-            other => panic!("expected UnknownSchema, got {other:?}"),
-        }
+        assert!(
+            matches!(
+                error,
+                StorageError::UnknownSchema {
+                    release_schema: None
+                }
+            ),
+            "a store in no release's form is refused without naming one: {error:?}"
+        );
     }
 
     #[test]
@@ -751,7 +771,7 @@ mod tests {
         let result = swage_core::compact_tool_result_for_model_with_reference(
             "command not found",
             true,
-            swage_core::tool_result_reference(&turn_id, call_id),
+            swage_core::tool_result_reference(&turn_id, call_id, None),
         );
         conn.execute(
             "INSERT INTO tool_calls
@@ -784,7 +804,7 @@ mod tests {
         assert_eq!(result.kind, "tool_result");
         assert_eq!(result.preview, "command not found");
         assert_eq!(result.is_error, Some(true));
-        let expected_ref = swage_core::tool_result_reference(&turn_id, call_id);
+        let expected_ref = swage_core::tool_result_reference(&turn_id, call_id, None);
         assert_eq!(
             result.full_result_ref.as_deref(),
             Some(expected_ref.as_str())

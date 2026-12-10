@@ -256,7 +256,9 @@ impl MessageStore for SqliteStorage {
             let turn_id = turn_id.to_string();
             let refused = matches!(
                 admission,
-                QueuedInputAdmission::Refused | QueuedInputAdmission::Discarded
+                QueuedInputAdmission::Refused
+                    | QueuedInputAdmission::Discarded
+                    | QueuedInputAdmission::Unreached
             );
             match admission {
                 QueuedInputAdmission::Admitted(rows) => {
@@ -300,6 +302,7 @@ impl MessageStore for SqliteStorage {
                         params![turn_id],
                     )?;
                 }
+                QueuedInputAdmission::Unreached => {}
             }
             if refused {
                 tx.execute(
@@ -317,7 +320,10 @@ impl MessageStore for SqliteStorage {
         &self,
         message_id: Uuid,
         refusal: QueuedMessageRefusal,
+        explanation: &str,
     ) -> Result<Option<Uuid>, StorageError> {
+        let mut explanation = explanation.to_owned();
+        self.mask(&mut explanation);
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
             let awaiting = tx
@@ -371,8 +377,8 @@ impl MessageStore for SqliteStorage {
             .to_rfc3339();
             let now = Utc::now().to_rfc3339();
             tx.execute(
-                "INSERT INTO turns (id, thread_id, agent_id, user_input, state, created_at, completed_at, parent_turn_id, attended, delivery_targets, automation_owned)
-                 VALUES (?1, ?2, ?3, ?4, 'failed', ?5, ?6, NULL, ?7, '[]', ?8)",
+                "INSERT INTO turns (id, thread_id, agent_id, user_input, state, created_at, completed_at, parent_turn_id, attended, delivery_targets, automation_owned, failure_message)
+                 VALUES (?1, ?2, ?3, ?4, 'failed', ?5, ?6, NULL, ?7, '[]', ?8, ?9)",
                 params![
                     refused_turn_id.to_string(),
                     thread_id,
@@ -382,6 +388,7 @@ impl MessageStore for SqliteStorage {
                     now,
                     attended,
                     automation_owned,
+                    explanation,
                 ],
             )?;
             tx.execute(
@@ -548,38 +555,15 @@ mod tests {
 
     fn new_msg(thread_id: Uuid, role: Role, content: &str, position: i32) -> NewMessage {
         NewMessage {
-            thread_id,
-            attachments: Vec::new(),
-            turn_id: None,
-            role,
-            origin: origin_for(role),
-            delivered: false,
-            content: content.into(),
-            position,
-            agent_id: "test-agent".to_string(),
+            agent_id: "test-agent".into(),
+            ..crate::fixtures::new_message(thread_id, role, content, position)
         }
     }
 
     fn append_msg(thread_id: Uuid, role: Role, content: &str) -> AppendMessage {
         AppendMessage {
-            client_id: None,
-            thread_id,
-            attachments: Vec::new(),
-            turn_id: None,
-            role,
-            origin: origin_for(role),
-            delivered: false,
-            content: content.into(),
-            agent_id: "test-agent".to_string(),
-        }
-    }
-
-    /// The origin a person-or-model row carries by default in these tests.
-    fn origin_for(role: Role) -> MessageOrigin {
-        match role {
-            Role::Assistant => MessageOrigin::Assistant,
-            Role::Tool => MessageOrigin::Tool,
-            Role::User | Role::System => MessageOrigin::User,
+            agent_id: "test-agent".into(),
+            ..crate::fixtures::append_message(thread_id, role, content)
         }
     }
 

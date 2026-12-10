@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use swage_config::ResolvedConfig;
+use swage_config::{ResolvedConfig, model::RequireApprovalEntry};
 use swage_core::{
     CompletionRequest, CompletionResponse, ProviderError, StreamChunk, ToolCompletionRequest,
     ToolCompletionResponse,
@@ -16,6 +16,21 @@ use swage_storage::{Storage, TopicStore};
 use tokio::sync::mpsc;
 
 use crate::{state::AppState, tool::ToolDispatcher};
+
+/// A sandboxed turn, with no degraded fallback, and only the named tools
+/// requiring a call approval.
+pub fn sandboxed_config_with_approvals(
+    require_approval: Vec<RequireApprovalEntry>,
+) -> ResolvedConfig {
+    let mut config = ResolvedConfig {
+        dangerously_skip_permissions: false,
+        ..Default::default()
+    };
+    config.sandbox.enabled = true;
+    config.sandbox.allow_degraded_execution = false;
+    config.runtime.tools.permissions.require_approval = require_approval;
+    config
+}
 
 impl AppState {
     /// Retain an isolated root until the last clone of this state is dropped.

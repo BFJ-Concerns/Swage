@@ -166,6 +166,34 @@ fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
     })
 }
 
+/// The states in which a turn is live: running, or recorded and about to.
+pub(crate) const LIVE_TURN_STATES: &str =
+    "('pending', 'processing', 'awaiting_approval', 'delegating')";
+
+/// The session of the thread a new turn names, as an SQL expression over its
+/// `?2` parameter.
+const TARGET_SESSION: &str = "(SELECT session_id FROM threads WHERE id = ?2)";
+
+/// The conversation-wide live-turn rule, as an SQL condition: `session` (an
+/// SQL expression) has a live turn on any of its threads. A session runs one
+/// turn at a time; the per-thread unique index only backs this for a single
+/// thread.
+pub(crate) fn session_has_live_turn(session: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM turns JOIN threads ON threads.id = turns.thread_id
+                 WHERE threads.session_id = {session} AND turns.state IN {LIVE_TURN_STATES})"
+    )
+}
+
+/// Whether `session` cannot take a turn registered directly: a turn is live
+/// there, or messages wait in its queue for the turn the queue's drain starts.
+fn session_is_taken(session: &str) -> String {
+    format!(
+        "({} OR EXISTS (SELECT 1 FROM turn_queue WHERE session_id = {session}))",
+        session_has_live_turn(session)
+    )
+}
+
 // ---------------------------------------------------------------------------
 // TurnStore
 // ---------------------------------------------------------------------------
@@ -188,16 +216,14 @@ impl TurnStore for SqliteStorage {
 
             let targets = serde_json::to_string(&attribution.delivery_targets)
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+            // A live turn is registered only where the session is free: no
+            // turn live on any of its threads and no message waiting in its
+            // queue, which the session's next turn takes first.
             let inserted = conn.execute(
-                "INSERT INTO turns (id, thread_id, agent_id, user_input, state, created_at,
+                &format!("INSERT INTO turns (id, thread_id, agent_id, user_input, state, created_at,
                                     parent_turn_id, attended, delivery_targets, automation_owned, client_id)
                  SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
-                 WHERE ?12 OR NOT EXISTS (
-                    SELECT 1 FROM turns
-                    JOIN threads AS active ON active.id = turns.thread_id
-                    JOIN threads AS target ON target.id = ?2 AND target.session_id = active.session_id
-                    WHERE turns.state IN ('pending', 'processing', 'awaiting_approval', 'delegating')
-                 )",
+                 WHERE ?12 OR NOT {}", session_is_taken(TARGET_SESSION)),
                 params![
                     id.to_string(),
                     turn.thread_id.to_string(),
@@ -244,7 +270,9 @@ impl TurnStore for SqliteStorage {
             }))
         })
         .await?
-        .ok_or_else(|| StorageError::ConstraintViolation("conversation already has a live turn".into()))
+        .ok_or_else(|| StorageError::ConstraintViolation(
+                "conversation already has a live turn or messages waiting for its next".into(),
+            ))
     }
 
     async fn get_turn(&self, id: Uuid) -> Result<Option<Turn>, StorageError> {
@@ -351,7 +379,28 @@ impl TurnStore for SqliteStorage {
         .await
     }
 
-    async fn force_turn_failure(&self, id: Uuid) -> Result<(), StorageError> {
+    async fn fail_turn(&self, id: Uuid, reason: &str) -> Result<(), StorageError> {
+        self.get_turn(id)
+            .await?
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "turn".into(),
+                id: id.to_string(),
+            })?;
+        let mut reason = reason.to_owned();
+        self.mask(&mut reason);
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE turns SET state = 'failed', completed_at = ?1,
+                                  failure_message = COALESCE(failure_message, ?2)
+                 WHERE id = ?3 AND state NOT IN ('completed', 'refused', 'incomplete', 'failed', 'interrupted', 'cancelled', 'branch_prefix')",
+                params![Utc::now().to_rfc3339(), reason, id.to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn force_turn_failure(&self, id: Uuid, reason: &str) -> Result<(), StorageError> {
         let _current = self
             .get_turn(id)
             .await?
@@ -363,12 +412,15 @@ impl TurnStore for SqliteStorage {
         // Deliberately no terminal guard: the record durability escalation
         // must be able to fail a turn the agent already marked Completed —
         // a known-incomplete record must not stand as a completed turn.
+        let mut reason = reason.to_owned();
+        self.mask(&mut reason);
         self.with_conn(move |conn| {
             let now_str = Utc::now().to_rfc3339();
             conn.execute(
-                "UPDATE turns SET state = 'failed', completed_at = COALESCE(completed_at, ?1)
+                "UPDATE turns SET state = 'failed', completed_at = COALESCE(completed_at, ?1),
+                                  failure_message = COALESCE(failure_message, ?3)
                  WHERE id = ?2",
-                params![&now_str, id.to_string()],
+                params![&now_str, id.to_string(), reason],
             )?;
             Ok(())
         })
@@ -636,6 +688,59 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_turn_carries_its_reason_and_an_ended_turn_keeps_its_ending() {
+        let (storage, thread_id) = make_thread().await;
+        let open = storage.create_turn(new_turn(thread_id)).await.unwrap();
+        storage
+            .fail_turn(open.id, "the provider refused")
+            .await
+            .unwrap();
+        let failed = storage.get_turn(open.id).await.unwrap().unwrap();
+        assert_eq!(failed.state, TurnState::Failed);
+        assert_eq!(
+            failed.failure_message.as_deref(),
+            Some("the provider refused")
+        );
+        assert!(failed.completed_at.is_some());
+
+        let ended = storage.create_turn(new_turn(thread_id)).await.unwrap();
+        storage
+            .update_turn_state(ended.id, TurnState::Cancelled)
+            .await
+            .unwrap();
+        storage.fail_turn(ended.id, "too late").await.unwrap();
+        let kept = storage.get_turn(ended.id).await.unwrap().unwrap();
+        assert_eq!(kept.state, TurnState::Cancelled);
+        assert_eq!(kept.failure_message, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_whose_reason_cannot_be_kept_is_not_failed() {
+        let (storage, thread_id) = make_thread().await;
+        let turn = storage.create_turn(new_turn(thread_id)).await.unwrap();
+        storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER reject_reason BEFORE UPDATE OF failure_message ON turns
+                     BEGIN SELECT RAISE(FAIL, 'injected explanation-write failure'); END;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        storage
+            .fail_turn(turn.id, "the provider refused")
+            .await
+            .expect_err("the reason cannot be written");
+        let open = storage.get_turn(turn.id).await.unwrap().unwrap();
+        assert_eq!(
+            open.state,
+            TurnState::Pending,
+            "the turn is not failed without why"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn force_turn_failure_overrides_a_completed_state() {
         let (storage, thread_id) = make_thread().await;
         let turn = storage.create_turn(new_turn(thread_id)).await.unwrap();
@@ -653,9 +758,16 @@ mod tests {
         assert_eq!(unchanged.state, TurnState::Completed);
 
         // …which is exactly why the durability escalation has its own write.
-        storage.force_turn_failure(turn.id).await.unwrap();
+        storage
+            .force_turn_failure(turn.id, "the record is incomplete")
+            .await
+            .unwrap();
         let forced = storage.get_turn(turn.id).await.unwrap().unwrap();
         assert_eq!(forced.state, TurnState::Failed);
+        assert_eq!(
+            forced.failure_message.as_deref(),
+            Some("the record is incomplete")
+        );
         assert!(forced.completed_at.is_some());
     }
 

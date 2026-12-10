@@ -1277,8 +1277,11 @@ async fn run_body(
         )
         .await?;
 
-    // A session with queued input takes the brief behind it, as a busy one does.
-    let claim = if crate::turn_queue::has_queued_input(state, session_id).await? {
+    // A busy session takes the brief behind its turn; a session with queued
+    // input, behind that input, as the store records no turn of the brief's
+    // own while messages wait.
+    let found_holding = state.turn_ownership.session(session_id).holder().await;
+    let claim = if found_holding.is_some() {
         Err(GatewayError::TurnInProgress { session_id })
     } else {
         crate::automated_turn::create_placeholder_turn(state, session_id, &agent_id, &input).await
@@ -1308,6 +1311,7 @@ async fn run_body(
                 Vec::new(),
                 crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
                 Vec::new(),
+                found_holding,
             )
             .await?;
             return Ok(RunOutcome::Queued);
@@ -2329,21 +2333,7 @@ async fn map_schedule(
     state: &AppState,
     schedule: Schedule,
 ) -> Result<wire::Schedule, GatewayError> {
-    let session = match schedule.session_policy {
-        SessionPolicy::Fresh { topic_id, agent_id } => {
-            let scope_id = topic_id.expect("stored fresh policy has a scope id");
-            let scope = state
-                .topic_store
-                .get(scope_id)
-                .await?
-                .ok_or(GatewayError::TopicNotFound { id: scope_id })?;
-            SessionPolicy::Fresh {
-                topic_id: scope.client_topic_id(),
-                agent_id,
-            }
-        }
-        continuation => continuation,
-    };
+    let session = project_session_policy(state, schedule.session_policy).await?;
     Ok(wire::Schedule {
         id: schedule.id,
         message: schedule.message,
@@ -2365,6 +2355,30 @@ async fn map_schedule(
         created_at: schedule.created_at,
         updated_at: schedule.updated_at,
     })
+}
+
+/// Project a stored schedule policy into the public topic namespace.
+pub(crate) async fn project_session_policy(
+    state: &AppState,
+    policy: SessionPolicy,
+) -> Result<SessionPolicy, GatewayError> {
+    match policy {
+        SessionPolicy::Fresh {
+            topic_id: Some(scope_id),
+            agent_id,
+        } => {
+            let scope = state
+                .topic_store
+                .get(scope_id)
+                .await?
+                .ok_or(GatewayError::TopicNotFound { id: scope_id })?;
+            Ok(SessionPolicy::Fresh {
+                topic_id: scope.client_topic_id(),
+                agent_id,
+            })
+        }
+        policy => Ok(policy),
+    }
 }
 
 /// The flags a gate declaration raises, derived from the gate as stored so
@@ -2533,8 +2547,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn gate_state_digest_is_read_from_the_store_and_rendered_as_data() {
         use swage_storage::{
-            MessageStore, NewMessage, NewSession, NewThread, ScheduleStore, SessionStore,
-            SqliteStorage, ThreadStore,
+            MessageStore, NewSession, NewThread, ScheduleStore, SessionStore, SqliteStorage,
+            ThreadStore,
         };
 
         let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
@@ -2557,17 +2571,12 @@ mod tests {
             .await
             .expect("thread");
         storage
-            .create_message(NewMessage {
-                thread_id: thread.id,
-                attachments: Vec::new(),
-                turn_id: None,
-                role: Role::Assistant,
-                origin: swage_storage::MessageOrigin::Assistant,
-                delivered: false,
-                content: "The queue was empty at last check. ".repeat(20),
-                position: 0,
-                agent_id: "gateway".into(),
-            })
+            .create_message(swage_storage::fixtures::new_message(
+                thread.id,
+                Role::Assistant,
+                "The queue was empty at last check. ".repeat(20),
+                0,
+            ))
             .await
             .expect("message");
 

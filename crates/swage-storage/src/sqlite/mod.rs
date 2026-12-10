@@ -4,6 +4,7 @@ pub mod approval;
 pub mod attachment;
 pub mod audit;
 mod audit_payloads;
+mod carry;
 pub mod channel_link;
 pub mod channel_queue;
 pub mod citation;
@@ -18,6 +19,7 @@ pub mod orientation_card;
 pub mod plugin;
 pub mod provider_round;
 mod record_masking;
+mod release_steps;
 pub mod schedule;
 mod schema;
 pub mod secret;
@@ -25,6 +27,7 @@ pub mod session;
 pub(super) mod session_question;
 pub mod session_variable;
 pub mod skill_activation;
+mod standing;
 pub mod surface;
 pub mod surface_annotation;
 pub mod task_definition;
@@ -44,6 +47,7 @@ use swage_core::StorageError;
 use tokio::sync::Mutex;
 
 use schema::ensure_schema;
+use standing::Standing;
 
 /// SQLite-backed storage with WAL mode and async-safe connection access.
 pub struct SqliteStorage {
@@ -76,14 +80,86 @@ fn create_private_file(_path: &Path) -> std::io::Result<()> {
 }
 
 impl SqliteStorage {
-    /// Open a file-backed database, creating a fresh schema or refusing an incompatible one.
+    /// Open a file-backed database: build the schema into a new one, carry
+    /// forward one with the schema of a release this build carries from, and
+    /// refuse any other whose schema is not this build's, before a byte of it
+    /// is written.
     /// A database this creates is readable by the account alone; SQLite
     /// gives its journal files the database's permissions.
+    ///
+    /// The caller holds the store's data root: no other process opens or
+    /// carries the store while this runs.
     pub fn open(path: &Path) -> Result<Self, StorageError> {
-        create_private_file(path).map_err(|e| StorageError::ConnectionFailed(e.to_string()))?;
+        Self::open_among(path, release_steps::CARRIED)
+    }
+
+    /// [`Self::open`], carrying forward from the releases `carried`.
+    fn open_among(path: &Path, carried: &[release_steps::Release]) -> Result<Self, StorageError> {
+        Self::carry_among(path, carried)?;
         let conn =
             Connection::open(path).map_err(|e| StorageError::ConnectionFailed(e.to_string()))?;
         Self::configure_and_open(conn)
+    }
+
+    /// Bring the store at `path` to this build's form without opening it for
+    /// use: carry it forward where its schema is a carried release's, and
+    /// return that release. A new store is created empty, and a store whose
+    /// schema is neither this build's nor a carried release's is refused
+    /// with no byte written, as [`Self::open`] refuses it. The caller holds
+    /// the store's data root, as for [`Self::open`].
+    pub fn carry_forward(path: &Path) -> Result<Option<&'static str>, StorageError> {
+        Self::carry_among(path, release_steps::CARRIED)
+    }
+
+    fn carry_among<'a>(
+        path: &Path,
+        carried: &'a [release_steps::Release],
+    ) -> Result<Option<&'a str>, StorageError> {
+        match standing::read(path, carried)? {
+            standing @ (Standing::Empty | Standing::Current) => {
+                // What a carry cut off left is no use, and would read as a
+                // carry under way.
+                carry::discard_transient(path).map_err(|carry::Failure(reason)| {
+                    StorageError::ConnectionFailed(format!(
+                        "an earlier carry's files beside the store could not be removed: {reason}"
+                    ))
+                })?;
+                if standing == Standing::Empty {
+                    create_private_file(path)
+                        .map_err(|e| StorageError::ConnectionFailed(e.to_string()))?;
+                }
+                Ok(None)
+            }
+            Standing::ReleaseSchema(release) => {
+                carry::forward(path, carried, release)?;
+                Ok(Some(carried[release].version))
+            }
+        }
+    }
+
+    /// Whether [`Self::open`] would take the store at `path`, read without
+    /// writing to it: the refusal `open` would give for a store whose schema
+    /// is neither this build's nor that of a release it carries from, and
+    /// otherwise the release whose schema the store has where opening it
+    /// carries it forward. A caller that writes beside the store before
+    /// opening it asks this first, so a refused data root is left as it was.
+    pub fn check_known(path: &Path) -> Result<Option<&'static str>, StorageError> {
+        Ok(match standing::read(path, release_steps::CARRIED)? {
+            Standing::ReleaseSchema(release) => Some(release_steps::CARRIED[release].version),
+            Standing::Empty | Standing::Current => None,
+        })
+    }
+
+    /// Whether a carry of the store at `path` is under way, read from the
+    /// files it builds beside the store.
+    pub fn carry_in_progress(path: &Path) -> bool {
+        carry::in_progress(path)
+    }
+
+    /// The releases whose stores [`Self::open`] carries forward, oldest
+    /// first.
+    pub fn carried_releases() -> impl Iterator<Item = &'static str> {
+        release_steps::CARRIED.iter().map(|release| release.version)
     }
 
     /// Open an in-memory database. Primarily used in tests.
@@ -347,15 +423,9 @@ mod tests {
         );
         storage
             .append_message(AppendMessage {
-                client_id: None,
-                thread_id: thread.id,
-                attachments: Vec::new(),
                 turn_id: Some(turn.id),
-                role: swage_core::Role::User,
-                origin: MessageOrigin::User,
-                content: text.clone(),
                 agent_id: crate::fixtures::FIXTURE_AGENT_ID.into(),
-                delivered: false,
+                ..crate::fixtures::append_message(thread.id, swage_core::Role::User, text.clone())
             })
             .await
             .unwrap();
@@ -428,7 +498,7 @@ mod tests {
             .unwrap();
         storage
             .enqueue_turn_input(NewQueuedTurnInput {
-                unattended_only: false,
+                own_turn: false,
                 requested_model: None,
                 turn_options: None,
                 delivery_targets: Vec::new(),
@@ -539,15 +609,13 @@ mod tests {
             .unwrap();
         storage
             .append_message(AppendMessage {
-                client_id: None,
-                thread_id: thread.id,
-                attachments: Vec::new(),
                 turn_id: Some(turn.id),
-                role: swage_core::Role::User,
-                origin: MessageOrigin::User,
-                content: "user completed".into(),
                 agent_id: session.agent_id,
-                delivered: false,
+                ..crate::fixtures::append_message(
+                    thread.id,
+                    swage_core::Role::User,
+                    "user completed",
+                )
             })
             .await
             .unwrap();

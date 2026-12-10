@@ -31,32 +31,6 @@ const KEY_VARIABLE: &str = "SWAGE_PLUGIN_PROVIDER_TEST_KEY";
 const KEY: &str = "catalogue-key-5f1e";
 
 /// Echoes its `text`, so the endpoint's second round can see the result.
-struct EchoTool;
-
-#[async_trait::async_trait]
-impl crate::tool::Tool for EchoTool {
-    fn name(&self) -> &str {
-        "echo"
-    }
-    fn description(&self) -> &str {
-        "Echo the input back"
-    }
-    fn parameters(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": { "text": { "type": "string" } },
-            "required": ["text"]
-        })
-    }
-    async fn execute(
-        &self,
-        arguments: Value,
-        _ctx: &dyn swage_tool::context::ToolContext,
-    ) -> Result<Value, swage_core::ToolError> {
-        Ok(json!({ "output": arguments["text"] }))
-    }
-}
-
 /// What the endpoint saw: each generation body and the credential each
 /// request carried.
 #[derive(Clone, Default)]
@@ -256,9 +230,9 @@ async fn gateway_with_package_config(
         )
         .await,
         config.clone(),
-        crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoTool) as Arc<dyn crate::tool::Tool>
-        ]),
+        crate::tool::ToolDispatcher::allow_all(vec![Arc::new(
+            swage_tool::fixtures::EchoTool::requiring_text().returning_text_under("output"),
+        ) as Arc<dyn crate::tool::Tool>]),
         None,
     );
 

@@ -1368,6 +1368,7 @@ async fn a_send_to_an_idle_session_runs_behind_input_a_stop_left_queued() {
         session_id,
         thread.id,
         crate::turn::TurnInput::text("left standing"),
+        None,
     )
     .await
     .unwrap();

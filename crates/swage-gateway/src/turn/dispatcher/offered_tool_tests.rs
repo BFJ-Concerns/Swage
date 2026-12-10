@@ -69,6 +69,133 @@ async fn an_approval_gated_tool_is_offered_only_where_the_runtime_offers_it() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_plugin_tool_discloses_its_action_scope_before_it_is_offered() {
+    use swage_storage::store::Storage;
+
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::sqlite::SqliteStorage::in_memory().unwrap());
+    let topic = TopicStore::create(
+        storage.as_ref(),
+        NewTopic {
+            name: "Tool tests".into(),
+            slug: "tool-tests".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::new(MockProvider::new(Vec::new())),
+        swage_config::ResolvedConfig::default(),
+        ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    let package = root.path().join("fixture");
+    std::fs::create_dir(&package).unwrap();
+    std::fs::write(package.join("plugin.toml"), r#"
+name = "fixture"
+version = "1"
+description = "Tool approval fixture."
+script = "plugin.js"
+variant_of = ["tools.scoped_demo", "tools.whole_demo"]
+
+[[provides.tools]]
+name = "scoped_demo"
+description = "Acts on an item."
+action_argument = "operation"
+parameters = { type = "object", required = ["operation"], properties = { operation = { enum = ["read", "clear"] } } }
+
+[[provides.tools]]
+name = "whole_demo"
+description = "Reads an item."
+parameters = { type = "object" }
+"#).unwrap();
+    std::fs::write(
+        package.join("plugin.js"),
+        r#"
+swage.provide.tool("scoped_demo", () => null);
+swage.provide.tool("whole_demo", () => null);
+"#,
+    )
+    .unwrap();
+
+    state.plugins.install(&package, &[], None).await.unwrap();
+    state
+        .plugins
+        .set_enablement("fixture", None, true, None)
+        .await
+        .unwrap();
+    let place = QuestionPlace {
+        session_id: session.id,
+        topic_id: Some(topic.id),
+    };
+    let answers = crate::question::SessionAnswers::applying(
+        ["scoped_demo", "whole_demo"].map(|name| {
+            swage_protocol::client::question::RememberedAnswer {
+                subject: tool_question(name),
+                remembered_for: RememberedFor::Session {
+                    session_id: session.id,
+                },
+            }
+        }),
+        &place,
+    );
+    let mut config = codex_turn_config();
+    config.runtime.tools.permissions.allow = vec!["*".into()];
+    config.runtime.tools.permissions.require_approval = ["scoped_demo", "whole_demo"]
+        .map(|name| swage_config::model::RequireApprovalEntry::Simple(name.into()))
+        .into();
+    let surface = session_tool_surface(
+        &state,
+        &config,
+        "gateway",
+        None,
+        Some(topic.id),
+        Some(CompletionAttribution {
+            session_id: session.id,
+            turn_id: None,
+        }),
+        None,
+        &answers,
+        None,
+    )
+    .await;
+    assert!(surface.registry.get("scoped_demo").is_none());
+    assert!(surface.registry.get("whole_demo").is_some());
+
+    let mut agent_config = swage_config::ResolvedConfig::default();
+    agent_config.runtime.tools.permissions = config.runtime.tools.permissions;
+    let surface = session_tool_surface(
+        &state,
+        &agent_config,
+        "gateway",
+        None,
+        Some(topic.id),
+        Some(CompletionAttribution {
+            session_id: session.id,
+            turn_id: None,
+        }),
+        None,
+        &answers,
+        None,
+    )
+    .await;
+    let tool = surface.registry.get("scoped_demo").unwrap();
+    let subject = |operation: &str| {
+        swage_tool::approval_subject::approval_subject(
+            tool.as_ref(),
+            &serde_json::json!({"operation": operation}),
+        )
+    };
+    assert!(!answers.cover(&subject("read")));
+    assert!(subject("read").covers(&subject("read")));
+    assert!(!subject("read").covers(&subject("clear")));
+}
+
 /// A turn on a model that takes no tools is offered none, so the context
 /// it assembles names none either.
 #[tokio::test]
