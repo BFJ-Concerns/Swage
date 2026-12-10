@@ -17,6 +17,7 @@ mod anthropic_discovery;
 mod google_discovery;
 pub(crate) mod listing_refresh;
 mod model_listing;
+mod scope_files;
 
 pub use swage_protocol::client::settings::{
     DiscoveredModel, ListedCapabilities, ModelCapabilitiesConfig, ModelDiscoveryResponse,
@@ -867,6 +868,32 @@ pub(crate) async fn change_catalogue(
     runtime_config.models.serve(&runtime_config.providers);
     runtime_config.generation.presets = generation_presets;
     runtime_config.runtime = next_runtime;
+
+    // What a topic's or agent's own model row may set depends on its
+    // provider's protocol, so a protocol change is judged against those
+    // files too, where the catalogue validation above sees only the
+    // install's own.
+    let protocol_changed = runtime_config
+        .providers
+        .entries
+        .iter()
+        .any(|(id, provider)| {
+            previous_config
+                .providers
+                .entries
+                .get(id)
+                .is_some_and(|previous| previous.protocol != provider.protocol)
+        });
+    if protocol_changed {
+        let refused =
+            scope_files::files_refused_after(&state.config_root, &previous_config, &runtime_config);
+        if !refused.is_empty() {
+            return Err(ApiError::validation(format!(
+                "invalid settings: a topic's or agent's own configuration would no longer load under this provider change; change it there first: {}",
+                refused.join("; ")
+            )));
+        }
+    }
 
     let response = settings_from_config(runtime_config.clone(), false, state.managed_gateway)?;
     // Settle any earlier cleanup failure before admitting a key again.
