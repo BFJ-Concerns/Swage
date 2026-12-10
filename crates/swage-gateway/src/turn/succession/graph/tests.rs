@@ -26,7 +26,7 @@ use swage_provider::LlmProvider;
 use swage_storage::{
     AgentDefinitionStore, AgentMessageStore, AuditStore, ContextSnapshotStore, MessageStore,
     SessionStore, ThreadStore, TopicStore, TurnStore,
-    model::{AppendMessage, MessageOrigin, NewThread},
+    model::{AppendMessage, NewThread},
 };
 use tokio::sync::{Mutex, Notify, mpsc};
 use tower::ServiceExt;
@@ -667,19 +667,8 @@ async fn a_successor_still_over_the_threshold_is_compacted_by_the_captured_step(
     for (role, content) in &history {
         storage
             .append_message(AppendMessage {
-                thread_id: thread.id,
-                attachments: vec![],
-                turn_id: None,
-                client_id: None,
-                role: *role,
-                origin: if *role == Role::User {
-                    MessageOrigin::User
-                } else {
-                    MessageOrigin::Assistant
-                },
-                delivered: false,
-                content: content.clone(),
                 agent_id: session.agent_id.clone(),
+                ..swage_storage::fixtures::append_message(thread.id, *role, content.clone())
             })
             .await
             .unwrap();

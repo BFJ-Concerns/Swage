@@ -740,15 +740,13 @@ async fn a_reply_that_answers_no_persons_request_has_nothing_to_ask_again() {
     let reply = conversation
         .storage
         .create_message(swage_storage::model::NewMessage {
-            thread_id: conversation.thread_id,
-            turn_id: None,
-            role: Role::Assistant,
-            origin: swage_protocol::client::conversation::MessageOrigin::Assistant,
-            delivered: false,
-            content: "A notice.".into(),
-            attachments: Vec::new(),
-            position: 10,
             agent_id: swage_storage::fixtures::FIXTURE_AGENT_ID.into(),
+            ..swage_storage::fixtures::new_message(
+                conversation.thread_id,
+                Role::Assistant,
+                "A notice.",
+                10,
+            )
         })
         .await
         .unwrap();

@@ -347,15 +347,9 @@ mod tests {
         );
         storage
             .append_message(AppendMessage {
-                client_id: None,
-                thread_id: thread.id,
-                attachments: Vec::new(),
                 turn_id: Some(turn.id),
-                role: swage_core::Role::User,
-                origin: MessageOrigin::User,
-                content: text.clone(),
                 agent_id: crate::fixtures::FIXTURE_AGENT_ID.into(),
-                delivered: false,
+                ..crate::fixtures::append_message(thread.id, swage_core::Role::User, text.clone())
             })
             .await
             .unwrap();
@@ -539,15 +533,13 @@ mod tests {
             .unwrap();
         storage
             .append_message(AppendMessage {
-                client_id: None,
-                thread_id: thread.id,
-                attachments: Vec::new(),
                 turn_id: Some(turn.id),
-                role: swage_core::Role::User,
-                origin: MessageOrigin::User,
-                content: "user completed".into(),
                 agent_id: session.agent_id,
-                delivered: false,
+                ..crate::fixtures::append_message(
+                    thread.id,
+                    swage_core::Role::User,
+                    "user completed",
+                )
             })
             .await
             .unwrap();

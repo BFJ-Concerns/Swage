@@ -129,15 +129,8 @@ async fn say_in_session(storage: &SqliteStorage, session_id: Uuid, role: Role, t
     let position = storage.list_messages_by_thread(thread).await.unwrap().len() as i32;
     storage
         .create_message(NewMessage {
-            thread_id: thread,
-            turn_id: None,
-            role,
             origin: swage_storage::MessageOrigin::User,
-            delivered: false,
-            content: text.into(),
-            attachments: vec![],
-            position,
-            agent_id: "gateway".into(),
+            ..swage_storage::fixtures::new_message(thread, role, text, position)
         })
         .await
         .unwrap();

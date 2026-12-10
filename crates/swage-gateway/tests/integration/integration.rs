@@ -467,15 +467,12 @@ async fn http_turn_queue_keeps_schema_and_compaction_focus() {
             };
             storage
                 .append_message(AppendMessage {
-                    client_id: None,
-                    thread_id,
-                    attachments: Vec::new(),
-                    turn_id: None,
-                    role,
                     origin,
-                    delivered: false,
-                    content: format!("Earlier message {index}"),
-                    agent_id: "gateway".into(),
+                    ..swage_storage::fixtures::append_message(
+                        thread_id,
+                        role,
+                        format!("Earlier message {index}"),
+                    )
                 })
                 .await
                 .unwrap();
@@ -1217,15 +1214,8 @@ async fn an_interrupted_turn_keeps_its_tool_calls_after_restart() {
         .unwrap();
     storage
         .append_message(AppendMessage {
-            client_id: None,
-            thread_id: thread.id,
             turn_id: Some(turn.id),
-            role: Role::User,
-            origin: swage_storage::MessageOrigin::User,
-            delivered: false,
-            content: "write the file".into(),
-            attachments: Vec::new(),
-            agent_id: "gateway".into(),
+            ..swage_storage::fixtures::append_message(thread.id, Role::User, "write the file")
         })
         .await
         .unwrap();
