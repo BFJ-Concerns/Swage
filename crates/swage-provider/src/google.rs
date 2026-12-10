@@ -552,13 +552,7 @@ impl GoogleProvider {
     }
 
     fn redact_api_key(text: &str, api_key: Option<&str>) -> String {
-        let mut redacted = text.to_string();
-        if let Some(api_key) = api_key
-            && !api_key.is_empty()
-        {
-            redacted = redacted.replace(api_key, "REDACTED");
-        }
-        redacted
+        crate::provider::without_key(text, api_key)
     }
 
     /// Extract system messages from the conversation and return them as

@@ -34,13 +34,16 @@ use crate::provider::{CallReport, LlmProvider, chain_route_id, provider_for_mode
 /// its own route.
 pub struct ModelRouterProvider {
     providers: Vec<Arc<dyn LlmProvider>>,
+    refusal: RefusalFor,
 }
 
+/// The provider that answers a request naming a model no provider is
+/// configured for, given the model and the reason it is refused.
+pub type RefusalFor = Arc<dyn Fn(&str, String) -> Arc<dyn LlmProvider> + Send + Sync>;
+
 /// Why a request naming `model` reaches no provider.
-fn unserved(model: &str) -> ProviderError {
-    ProviderError::InvalidConfig {
-        message: format!("no provider is configured for model '{model}'"),
-    }
+fn unserved_reason(model: &str) -> String {
+    format!("no provider is configured for model '{model}'")
 }
 
 impl ModelRouterProvider {
@@ -51,7 +54,21 @@ impl ModelRouterProvider {
     ) -> Self {
         let mut providers = vec![lead];
         providers.extend(others);
-        Self { providers }
+        Self {
+            providers,
+            refusal: Arc::new(|model, reason| {
+                Arc::new(crate::UnsupportedLlmProvider::for_model(reason, model))
+            }),
+        }
+    }
+
+    /// Answer a request naming a model no provider is configured for through
+    /// the provider `refusal` gives, such as one that records the refusal as
+    /// any other call is recorded. It must send nothing.
+    #[must_use]
+    pub fn with_refusal(mut self, refusal: RefusalFor) -> Self {
+        self.refusal = refusal;
+        self
     }
 
     /// The position of the provider that serves `requested_model`, or the
@@ -63,13 +80,20 @@ impl ModelRouterProvider {
         }
     }
 
-    fn provider_for(
-        &self,
-        requested_model: Option<&str>,
-    ) -> Result<&Arc<dyn LlmProvider>, ProviderError> {
-        self.slot_for(requested_model)
+    /// The provider that answers a request naming `requested_model`: the
+    /// one serving it, or the refusal where none does.
+    fn provider_for(&self, requested_model: Option<&str>) -> Arc<dyn LlmProvider> {
+        match self.slot_for(requested_model) {
+            Ok(slot) => Arc::clone(&self.providers[slot]),
+            Err(model) => (self.refusal)(model, unserved_reason(model)),
+        }
+    }
+
+    /// The provider serving `model`, where one does.
+    fn serving(&self, model: &str) -> Option<&Arc<dyn LlmProvider>> {
+        self.slot_for(Some(model))
+            .ok()
             .map(|slot| &self.providers[slot])
-            .map_err(unserved)
     }
 
     /// The provider a request naming `requested_model` would describe
@@ -88,13 +112,11 @@ impl LlmProvider for ModelRouterProvider {
     }
 
     fn effort_capability(&self, model: &str) -> Option<EffortCapability> {
-        self.provider_for(Some(model))
-            .ok()?
-            .effort_capability(model)
+        self.serving(model)?.effort_capability(model)
     }
 
     fn output_limit(&self, model: &str) -> Option<u32> {
-        self.provider_for(Some(model)).ok()?.output_limit(model)
+        self.serving(model)?.output_limit(model)
     }
 
     fn provider_request_snapshot(
@@ -111,21 +133,22 @@ impl LlmProvider for ModelRouterProvider {
         request: &CompletionRequest,
         stream: bool,
     ) -> Option<ProviderAttemptDestination> {
-        self.provider_for(request.model.as_deref())
-            .ok()?
-            .provider_request_destination(request, stream)
+        let slot = self.slot_for(request.model.as_deref()).ok()?;
+        self.providers[slot].provider_request_destination(request, stream)
     }
 
+    /// A request naming a model no provider serves is refused and sends
+    /// nothing, whatever the lead would do with it.
     fn sends_requests(&self, request: &CompletionRequest) -> bool {
-        self.describing(request.model.as_deref())
-            .sends_requests(request)
+        self.slot_for(request.model.as_deref())
+            .is_ok_and(|slot| self.providers[slot].sends_requests(request))
     }
 
     async fn count_tokens(
         &self,
         request: &CompletionRequest,
     ) -> Result<Option<u64>, ProviderError> {
-        self.provider_for(request.model.as_deref())?
+        self.provider_for(request.model.as_deref())
             .count_tokens(request)
             .await
     }
@@ -134,7 +157,7 @@ impl LlmProvider for ModelRouterProvider {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse, ProviderError> {
-        self.provider_for(request.model.as_deref())?
+        self.provider_for(request.model.as_deref())
             .complete(request)
             .await
     }
@@ -143,7 +166,7 @@ impl LlmProvider for ModelRouterProvider {
         &self,
         request: ToolCompletionRequest,
     ) -> Result<ToolCompletionResponse, ProviderError> {
-        self.provider_for(request.model.as_deref())?
+        self.provider_for(request.model.as_deref())
             .complete_with_tools(request)
             .await
     }
@@ -153,7 +176,7 @@ impl LlmProvider for ModelRouterProvider {
         request: CompletionRequest,
         report: &CallReport<'_>,
     ) -> Result<CompletionResponse, ProviderError> {
-        self.provider_for(request.model.as_deref())?
+        self.provider_for(request.model.as_deref())
             .complete_reporting(request, report)
             .await
     }
@@ -163,7 +186,7 @@ impl LlmProvider for ModelRouterProvider {
         request: ToolCompletionRequest,
         report: &CallReport<'_>,
     ) -> Result<ToolCompletionResponse, ProviderError> {
-        self.provider_for(request.model.as_deref())?
+        self.provider_for(request.model.as_deref())
             .complete_with_tools_reporting(request, report)
             .await
     }
@@ -174,11 +197,7 @@ impl LlmProvider for ModelRouterProvider {
     ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
         let slot = match self.slot_for(request.model.as_deref()) {
             Ok(slot) => slot,
-            Err(model) => {
-                return Box::pin(futures::stream::iter([StreamChunk::Error {
-                    message: unserved(model).to_string(),
-                }]));
-            }
+            Err(model) => return (self.refusal)(model, unserved_reason(model)).stream(request),
         };
         let stream = self.providers[slot].stream(request);
         if self.providers.len() == 1 {
@@ -391,6 +410,27 @@ mod tests {
             "{chunks:?}"
         );
         assert_eq!(router.output_limit("elsewhere"), None);
+        assert!(!router.sends_requests(&request(Some("elsewhere"))));
+        assert!(router.sends_requests(&request(Some("other"))));
+        assert_eq!((lead.calls(), other.calls()), (0, 0));
+    }
+
+    /// A refusal is answered through the provider the router is given for
+    /// it, named for the model the request asked for, by both forms of call.
+    #[tokio::test]
+    async fn a_refusal_is_answered_through_the_refusal_provider() {
+        let lead = OneModel::new("lead", false);
+        let other = OneModel::new("other", false);
+        let refused = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&refused);
+        let router = router(&lead, &other).with_refusal(Arc::new(move |model, reason| {
+            seen.lock().unwrap().push(model.to_owned());
+            Arc::new(crate::UnsupportedLlmProvider::for_model(reason, model))
+        }));
+
+        assert!(router.complete(request(Some("elsewhere"))).await.is_err());
+        let _: Vec<_> = router.stream(request(Some("elsewhere"))).collect().await;
+        assert_eq!(*refused.lock().unwrap(), ["elsewhere", "elsewhere"]);
         assert_eq!((lead.calls(), other.calls()), (0, 0));
     }
 

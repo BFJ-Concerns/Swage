@@ -35,9 +35,19 @@ pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
     }
 }
 
-/// The position of the provider that serves a request naming `model`: the
-/// first one configured for it. A request naming a model is answered by
-/// that provider alone, never by one configured for another model.
+/// `text` with every occurrence of `key` replaced by `REDACTED`, so an
+/// endpoint's words that echo the key they were sent keep none of it,
+/// whether or not the key is still one the gateway masks.
+pub(crate) fn without_key(text: &str, key: Option<&str>) -> String {
+    match key.filter(|key| !key.is_empty()) {
+        Some(key) => text.replace(key, "REDACTED"),
+        None => text.to_owned(),
+    }
+}
+
+/// The position of the first provider configured for `model`, or `None`
+/// where none is. What a request naming a model no provider is configured
+/// for is answered by is each caller's own to say.
 pub(crate) fn provider_for_model(
     providers: &[std::sync::Arc<dyn LlmProvider>],
     model: &str,
