@@ -282,7 +282,9 @@ type TurnEndHooks = Vec<(
 
 /// The hooks at `turn_end` a turn resolved, kept for the pass it serves
 /// to tell once the pass has settled the turn
-/// ([`TurnInput::with_turn_end_held`]). Clones share the same keeping.
+/// ([`TurnInput::with_turn_end_held`]). Clones share the same keeping, and
+/// one caller tells: the memory curator's pass, which holds the turn's end
+/// until it has recorded the pass.
 #[derive(Clone, Default)]
 pub(crate) struct HeldTurnEnd(Arc<std::sync::Mutex<Option<TurnEndHooks>>>);
 
@@ -360,7 +362,8 @@ async fn recorded_ending(state: &AppState, turn_id: Uuid) -> TurnState {
 /// Tell the hooks at `turn_end` that `turn_id` ended, resolving them for
 /// it as the turn would have: under `graph`, or the graph served for its
 /// topic (less the step `workflow_run_id`'s run serves), with its agent's
-/// definition and its conversation's selected model. For a turn that ended
+/// configuration loaded again for its topic and its conversation's selected
+/// model as they stand now, not as the turn read them. For a turn that ended
 /// before resolving its own hooks. A turn not yet ended
 /// tells nothing, and one whose hooks cannot be resolved — its session,
 /// topic, configuration or graph unreadable — is logged and tells nothing.
