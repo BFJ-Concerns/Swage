@@ -432,7 +432,7 @@ fn compact_tool_replay_messages_with_retrieval(
     frame: &swage_core::DeliveredMaterialFrame,
     mut replies: RoundReplies<'_>,
 ) -> Result<Vec<ChatMessage>, swage_core::StorageError> {
-    let mut records_by_round: BTreeMap<i32, Vec<&ToolCallRecord>> = BTreeMap::new();
+    let mut records_by_round: BTreeMap<i32, Vec<(Vec<i32>, &ToolCallRecord)>> = BTreeMap::new();
 
     for (index, record) in records.iter().enumerate().filter(|(_, record)| {
         (record.model_result.is_some() || (record.result.is_none() && record.status.is_none()))
@@ -455,18 +455,19 @@ fn compact_tool_replay_messages_with_retrieval(
         records_by_round
             .entry(effective_round)
             .or_default()
-            .push(record);
+            .push((swage_storage::model::call_order(records, index), record));
     }
 
     let round_text = replies.round_text(records_by_round.keys().copied());
     let mut replay_messages = Vec::new();
     for (round, mut round_records) in records_by_round {
-        round_records.sort_by_key(|record| record.position);
+        // A nested call goes after the call that made it.
+        round_records.sort_by(|(left, _), (right, _)| left.cmp(right));
         let mut tool_calls = Vec::new();
         let mut tool_results = Vec::new();
         let mut result_images = Vec::new();
 
-        for record in round_records {
+        for (_, record) in round_records {
             // The images the result named travel by reference; the turn
             // decides which are read again and sent (`carry_recent_result_images`).
             // A result that cannot be replayed safely carries none of its
@@ -489,8 +490,9 @@ fn compact_tool_replay_messages_with_retrieval(
                 content: model_result,
                 is_error: record.status.as_deref() != Some("success"),
             });
+            // By the result's place: calls of a round can share an id.
             if !images.is_empty() {
-                result_images.push((record.call_id.clone(), images));
+                result_images.push((tool_results.len() - 1, images));
             }
         }
 
@@ -502,8 +504,8 @@ fn compact_tool_replay_messages_with_retrieval(
                 replies.reasoning.get(&round).map_or(&[], Vec::as_slice),
             );
             if let Some(results) = round_messages.last_mut() {
-                for (call_id, images) in result_images {
-                    *results = results.clone().with_result_images(&call_id, images);
+                for (position, images) in result_images {
+                    *results = results.clone().with_images_at_result(position, images);
                 }
             }
             replay_messages.extend(round_messages);

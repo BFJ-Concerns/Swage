@@ -1068,41 +1068,32 @@ impl Drop for RegisteredChild {
         };
         let (state, session_id, turn_id) = (self.state.clone(), self.session_id, self.turn_id);
         // Drop is synchronous; the cleanup awaits storage and the registry.
-        std::mem::drop(tokio::spawn(async move {
+        // Shutdown waits for it, so the child's ending is not lost at exit.
+        let record_writes = self.state.record_writes.clone();
+        std::mem::drop(record_writes.spawn(async move {
             use swage_storage::TurnState;
             match state.storage.get_turn(turn_id).await {
                 Ok(Some(turn)) => {
-                    let settled = turn.state.is_terminal()
-                        || match state
-                            .storage
-                            .update_turn_state(turn_id, TurnState::Cancelled)
-                            .await
-                        {
-                            Ok(()) => true,
-                            Err(error) => {
-                                tracing::warn!(%turn_id, %error, "could not record a dropped delegated turn as cancelled");
-                                false
-                            }
-                        };
-                    // The child's agent went with its execution, so nothing
-                    // else returns its thread to idle.
-                    match state.storage.get(turn.thread_id).await {
-                        Ok(Some(thread))
-                            if thread.state == swage_storage::ThreadState::Processing =>
-                        {
-                            if let Err(error) = state
-                                .storage
-                                .update_state(turn.thread_id, swage_storage::ThreadState::Idle)
-                                .await
-                            {
-                                tracing::warn!(%turn_id, %error, "could not set a dropped delegated turn's thread idle");
-                            }
-                        }
-                        Ok(_) => {}
+                    // The child's agent went with its execution, so its
+                    // ending — calls and idle thread with it — is written
+                    // here in one write: interrupted with the shutdown's
+                    // reason when the gateway is stopping, else cancelled. A
+                    // turn already ended keeps its ending.
+                    let ending = match state.turn_interruption.get() {
+                        Some(reason) => swage_storage::model::TurnEnding::ShutDown(reason.clone()),
+                        None => swage_storage::model::TurnEnding::Cancelled,
+                    };
+                    let settled = match state
+                        .storage
+                        .end_turn(turn.thread_id, turn_id, None, Vec::new(), ending)
+                        .await
+                    {
+                        Ok(_) => true,
                         Err(error) => {
-                            tracing::warn!(%turn_id, %error, "could not read a dropped delegated turn's thread");
+                            tracing::warn!(%turn_id, %error, "could not record a dropped delegated turn's ending");
+                            false
                         }
-                    }
+                    };
                     if settled && !told {
                         super::tell_turn_end(&state, session_id, turn_id, None, None).await;
                     }
@@ -1795,6 +1786,7 @@ impl DelegationHandler for GatewayDelegationHandler {
                 output_limit,
             ),
             snapshot_recorder: Some(delegation_snapshot_recorder_for_state(self.state.clone())),
+            interruption: Some(Arc::clone(&self.state.turn_interruption)),
         };
 
         let mut payload = delegate_message_payload(composition, task, task_definition.as_deref())?;
@@ -2534,6 +2526,45 @@ mod settlement_tests {
 
     #[tokio::test]
     async fn a_child_dropped_with_its_stopped_parent_is_released_and_recorded_cancelled() {
+        let (recorded, mut receiver) = drop_a_running_child(false).await;
+        assert_eq!(recorded.state, TurnState::Cancelled);
+        let settled = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Some(crate::websocket::ServerEvent::Cancelled { .. }) = receiver.recv().await
+                {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(
+            settled.is_ok(),
+            "the child's open view is told it was cancelled"
+        );
+    }
+
+    /// A child dropped while the gateway shuts down ends interrupted with
+    /// the shutdown's reason, as its parent does, not cancelled as by a
+    /// person's Stop.
+    #[tokio::test]
+    async fn a_child_dropped_by_shutdown_is_recorded_interrupted_with_its_reason() {
+        let (recorded, _) = drop_a_running_child(true).await;
+        assert_eq!(recorded.state, TurnState::Interrupted);
+        assert_eq!(
+            recorded.failure_message.as_deref(),
+            Some(crate::shutdown::TURN_SHUTDOWN_REASON)
+        );
+    }
+
+    /// Run a delegated child that never finishes, drop it as its parent's
+    /// stop does — while the gateway shuts down, where `shutting_down` —
+    /// and return its recorded turn and its session's events.
+    async fn drop_a_running_child(
+        shutting_down: bool,
+    ) -> (
+        swage_storage::Turn,
+        mpsc::UnboundedReceiver<crate::websocket::ServerEvent>,
+    ) {
         let (state, session_id) = crate::test_support::make_state_with_session(vec![]).await;
         let thread_id = state.storage.list_by_session(session_id).await.unwrap()[0].id;
         let turn = state
@@ -2547,7 +2578,7 @@ mod settlement_tests {
             })
             .await
             .unwrap();
-        let (events, mut receiver) = mpsc::unbounded_channel();
+        let (events, receiver) = mpsc::unbounded_channel();
         state.listen_to_session(session_id, events).await;
         let (started, started_rx) = oneshot::channel();
         started
@@ -2587,6 +2618,11 @@ mod settlement_tests {
         .await
         .expect("the child registers as running");
 
+        if shutting_down {
+            let _ = state
+                .turn_interruption
+                .set(crate::shutdown::TURN_SHUTDOWN_REASON.to_owned());
+        }
         // The parent's stop drops its tool call, and the child with it.
         tracking.abort();
         let _ = tracking.await;
@@ -2599,20 +2635,7 @@ mod settlement_tests {
         .await
         .expect("the dropped child leaves the running registry");
         let recorded = state.storage.get_turn(turn.id).await.unwrap().unwrap();
-        assert_eq!(recorded.state, TurnState::Cancelled);
-        let settled = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                if let Some(crate::websocket::ServerEvent::Cancelled { .. }) = receiver.recv().await
-                {
-                    return;
-                }
-            }
-        })
-        .await;
-        assert!(
-            settled.is_ok(),
-            "the child's open view is told it was cancelled"
-        );
+        (recorded, receiver)
     }
 
     #[tokio::test]

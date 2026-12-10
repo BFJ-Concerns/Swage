@@ -1980,7 +1980,12 @@ async fn a_delegated_childs_saved_image_reaches_a_later_turn_in_its_conversation
         "{}",
         image.path
     );
-    assert!(image.path.ends_with("/c1/image-0.png"), "{}", image.path);
+    // Under the call's id and its record.
+    assert!(
+        image.path.ends_with("/image-0.png") && image.path.contains("/c1/"),
+        "{}",
+        image.path
+    );
     assert!(
         image.data.is_some(),
         "the image the child's tool saved is sent with its bytes"

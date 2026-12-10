@@ -198,6 +198,35 @@ fn session_is_taken(session: &str) -> String {
 // TurnStore
 // ---------------------------------------------------------------------------
 
+/// Keep `message`, already masked, as turn `id`'s failure message unless an
+/// earlier one stands: the first explanation a person saw is never
+/// replaced by a later error on the same turn.
+fn keep_failure_message(
+    conn: &rusqlite::Connection,
+    id: Uuid,
+    message: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE turns SET failure_message = ?1
+         WHERE id = ?2 AND failure_message IS NULL",
+        params![message, id.to_string()],
+    )?;
+    Ok(())
+}
+
+/// Append `message`, already masked, to turn `id`'s step failure notices.
+fn append_notice(conn: &rusqlite::Connection, id: Uuid, message: &str) -> rusqlite::Result<()> {
+    let updated = conn.execute(
+        "UPDATE turns SET step_failure_notices = json_insert(step_failure_notices, '$[#]', json_object('message', ?1, 'recorded_at', ?3))
+         WHERE id = ?2",
+        params![message, id.to_string(), Utc::now().to_rfc3339()],
+    )?;
+    if updated == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl TurnStore for SqliteStorage {
     async fn create_attributed_turn(
@@ -293,13 +322,20 @@ impl TurnStore for SqliteStorage {
         .await
     }
 
-    async fn interrupt_turn_for_shutdown(&self, id: Uuid) -> Result<(), StorageError> {
+    async fn interrupt_turn_for_shutdown(
+        &self,
+        id: Uuid,
+        reason: &str,
+    ) -> Result<(), StorageError> {
+        let mut reason = reason.to_owned();
+        self.mask(&mut reason);
         self.with_conn(move |conn| {
             conn.execute(
                 "UPDATE turns SET state = 'interrupted', completed_at = ?2,
+                        failure_message = COALESCE(failure_message, ?3),
                         resume_delegation = state = 'delegating' AND parent_turn_id IS NULL AND NOT automation_owned
                  WHERE id = ?1 AND state IN ('pending', 'processing', 'awaiting_approval', 'delegating')",
-                params![id.to_string(), Utc::now().to_rfc3339()],
+                params![id.to_string(), Utc::now().to_rfc3339(), reason],
             )
         })
         .await?;
@@ -375,6 +411,92 @@ impl TurnStore for SqliteStorage {
                 )?;
             }
             Ok(())
+        })
+        .await
+    }
+
+    async fn end_turn(
+        &self,
+        thread_id: Uuid,
+        turn_id: Uuid,
+        reply: Option<crate::model::AppendMessage>,
+        calls: Vec<crate::model::ToolCallSettlement>,
+        ending: crate::model::TurnEnding,
+    ) -> Result<TurnState, StorageError> {
+        let reply = reply.map(|mut reply| {
+            self.mask(&mut reply.content);
+            reply
+        });
+        let reason = ending.reason().map(|reason| {
+            let mut reason = reason.to_owned();
+            self.mask(&mut reason);
+            reason
+        });
+        let shut_down = matches!(ending, crate::model::TurnEnding::ShutDown(_));
+        let ending = ending.state();
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let turn = turn_id.to_string();
+            let recorded: String = tx.query_row(
+                "SELECT state FROM turns WHERE id = ?1",
+                params![&turn],
+                |row| row.get(0),
+            )?;
+            let recorded = recorded.parse::<TurnState>().map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(ParseError(error)),
+                )
+            })?;
+            if let Some(reply) = reply {
+                let reply = super::message::insert_appended_message(
+                    &tx,
+                    reply,
+                    crate::model::MessageHistory::Replay,
+                )?;
+                tx.execute(
+                    "UPDATE turns SET assistant_response = ?1 WHERE id = ?2",
+                    params![&reply.content, &turn],
+                )?;
+            }
+            let ending = if recorded.is_terminal() {
+                recorded
+            } else {
+                // The resume mark reads the state before this write, as
+                // `interrupt_turn_for_shutdown`'s does.
+                tx.execute(
+                    "UPDATE turns SET state = ?2, completed_at = ?3,
+                                      failure_message = COALESCE(failure_message, ?4),
+                                      resume_delegation = CASE WHEN ?5
+                                          THEN state = 'delegating' AND parent_turn_id IS NULL
+                                               AND NOT automation_owned
+                                          ELSE resume_delegation END
+                     WHERE id = ?1",
+                    params![
+                        &turn,
+                        ending.to_string(),
+                        Utc::now().to_rfc3339(),
+                        reason,
+                        shut_down
+                    ],
+                )?;
+                ending
+            };
+            for call in &calls {
+                super::tool_call::write_call_settlement(&tx, call, &|text| self.mask(text))?;
+            }
+            let (result, status) = crate::store::started_call_settlement(&ending);
+            super::tool_call::settle_started_calls(&tx, turn_id, result, status, None, &|text| {
+                self.mask(text)
+            })?;
+            tx.execute(
+                "UPDATE threads SET state = 'idle', updated_at = ?2
+                 WHERE id = ?1 AND state = 'processing'",
+                params![thread_id.to_string(), Utc::now().to_rfc3339()],
+            )?;
+            tx.commit()?;
+            Ok(ending)
         })
         .await
     }
@@ -550,18 +672,8 @@ impl TurnStore for SqliteStorage {
     ) -> Result<(), StorageError> {
         let mut message = message.to_owned();
         self.mask(&mut message);
-        // First explanation wins: a later error on the same turn (a cleanup
-        // failure after the provider error) never replaces the account the
-        // person first saw.
-        self.with_conn(move |conn| {
-            conn.execute(
-                "UPDATE turns SET failure_message = ?1
-                 WHERE id = ?2 AND failure_message IS NULL",
-                params![message, id.to_string()],
-            )?;
-            Ok(())
-        })
-        .await
+        self.with_conn(move |conn| keep_failure_message(conn, id, &message))
+            .await
     }
 
     async fn append_step_failure_notice(
@@ -571,16 +683,33 @@ impl TurnStore for SqliteStorage {
     ) -> Result<(), StorageError> {
         let mut message = message.to_owned();
         self.mask(&mut message);
+        self.with_conn(move |conn| append_notice(conn, id, &message))
+            .await
+    }
+
+    async fn record_told_step_failure(
+        &self,
+        id: Uuid,
+        telling: &crate::model::StepFailureTelling,
+        event: crate::model::NewAuditEvent,
+    ) -> Result<(), StorageError> {
+        let mut telling = telling.clone();
+        match &mut telling {
+            crate::model::StepFailureTelling::Notice(message)
+            | crate::model::StepFailureTelling::TurnFailure(message) => self.mask(message),
+        }
         self.with_conn(move |conn| {
-            let updated = conn.execute(
-                "UPDATE turns SET step_failure_notices = json_insert(step_failure_notices, '$[#]', json_object('message', ?1, 'recorded_at', ?3))
-                 WHERE id = ?2",
-                params![message, id.to_string(), Utc::now().to_rfc3339()],
-            )?;
-            if updated == 0 {
-                return Err(rusqlite::Error::QueryReturnedNoRows);
+            let tx = conn.unchecked_transaction()?;
+            match &telling {
+                crate::model::StepFailureTelling::Notice(message) => {
+                    append_notice(&tx, id, message)?
+                }
+                crate::model::StepFailureTelling::TurnFailure(message) => {
+                    keep_failure_message(&tx, id, message)?
+                }
             }
-            Ok(())
+            super::audit::insert_audit_event(&tx, event)?;
+            tx.commit()
         })
         .await
     }
@@ -769,6 +898,294 @@ mod tests {
             Some("the record is incomplete")
         );
         assert!(forced.completed_at.is_some());
+    }
+
+    async fn processing_turn_with_a_started_call(storage: &SqliteStorage, thread_id: Uuid) -> Uuid {
+        use crate::store::{ThreadStore, ToolCallStore};
+        storage
+            .update_state(thread_id, crate::model::ThreadState::Processing)
+            .await
+            .unwrap();
+        let turn = storage.create_turn(new_turn(thread_id)).await.unwrap();
+        storage
+            .update_turn_state(turn.id, TurnState::Processing)
+            .await
+            .unwrap();
+        storage
+            .create_tool_call(crate::model::NewToolCall {
+                execution: None,
+                turn_id: turn.id,
+                agent_id: "test-agent".into(),
+                call_id: "call-1".into(),
+                tool: "shell".into(),
+                arguments: "{}".into(),
+                result: None,
+                model_result: None,
+                status: None,
+                duration_ms: None,
+                truncated: false,
+                total_bytes: None,
+                provider_round: 0,
+                position: 0,
+                parent_call_id: None,
+                display_summary: None,
+            })
+            .await
+            .unwrap();
+        turn.id
+    }
+
+    fn stopped_reply(thread_id: Uuid, turn_id: Uuid) -> crate::model::AppendMessage {
+        crate::model::AppendMessage {
+            turn_id: Some(turn_id),
+            ..crate::fixtures::append_message(
+                thread_id,
+                swage_core::Role::Assistant,
+                "half a reply",
+            )
+        }
+    }
+
+    /// A stopped turn's reply, response, calls, ending and thread are
+    /// written together, and the calls' settlement is stamped at the ending.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_turn_ends_with_its_reply_calls_and_thread_together() {
+        use crate::store::{MessageStore, ThreadStore, ToolCallStore};
+        let (storage, thread_id) = make_thread().await;
+        let turn_id = processing_turn_with_a_started_call(&storage, thread_id).await;
+
+        let ended = storage
+            .end_turn(
+                thread_id,
+                turn_id,
+                Some(stopped_reply(thread_id, turn_id)),
+                Vec::new(),
+                crate::model::TurnEnding::Cancelled,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(ended, TurnState::Cancelled);
+        let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
+        assert_eq!(turn.state, TurnState::Cancelled);
+        assert_eq!(turn.assistant_response.as_deref(), Some("half a reply"));
+        let messages = storage.list_messages_by_thread(thread_id).await.unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "half a reply");
+        let calls = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
+        assert_eq!(
+            calls[0].status.as_deref(),
+            Some(crate::store::CANCELLED_TOOL_STATUS)
+        );
+        let settled_at: String = storage
+            .with_conn(|conn| {
+                conn.query_row("SELECT settled_at FROM tool_calls", [], |row| row.get(0))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            parse_dt(&settled_at).unwrap(),
+            turn.completed_at.unwrap(),
+            "the settlement is part of the ending"
+        );
+        let thread = ThreadStore::get(&storage, thread_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(thread.state, crate::model::ThreadState::Idle);
+    }
+
+    /// A turn shutdown interrupted before the Stop's write keeps that
+    /// ending, and its calls are settled as interrupted, never as cancelled.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_turn_shutdown_ended_first_keeps_the_interruption() {
+        use crate::store::ToolCallStore;
+        let (storage, thread_id) = make_thread().await;
+        let turn_id = processing_turn_with_a_started_call(&storage, thread_id).await;
+        storage
+            .interrupt_turn_for_shutdown(turn_id, "the gateway shut down")
+            .await
+            .unwrap();
+
+        let ended = storage
+            .end_turn(
+                thread_id,
+                turn_id,
+                Some(stopped_reply(thread_id, turn_id)),
+                Vec::new(),
+                crate::model::TurnEnding::Cancelled,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(ended, TurnState::Interrupted);
+        let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
+        assert_eq!(turn.state, TurnState::Interrupted);
+        assert_eq!(turn.assistant_response.as_deref(), Some("half a reply"));
+        let calls = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
+        assert_eq!(
+            calls[0].status.as_deref(),
+            Some(crate::store::INTERRUPTED_TOOL_STATUS)
+        );
+        assert_eq!(calls[0].execution, None);
+    }
+
+    /// An interrupted ending keeps its reason beside its reply, and settles
+    /// the turn's calls as interrupted, in the same write.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_interrupted_turn_ends_with_its_reason_reply_and_calls() {
+        use crate::store::{ThreadStore, ToolCallStore};
+        let (storage, thread_id) = make_thread().await;
+        let turn_id = processing_turn_with_a_started_call(&storage, thread_id).await;
+
+        let ended = storage
+            .end_turn(
+                thread_id,
+                turn_id,
+                Some(stopped_reply(thread_id, turn_id)),
+                Vec::new(),
+                crate::model::TurnEnding::Interrupted("the gateway shut down".into()),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(ended, TurnState::Interrupted);
+        let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
+        assert_eq!(turn.state, TurnState::Interrupted);
+        assert_eq!(
+            turn.failure_message.as_deref(),
+            Some("the gateway shut down")
+        );
+        assert_eq!(turn.assistant_response.as_deref(), Some("half a reply"));
+        let calls = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
+        assert_eq!(
+            calls[0].status.as_deref(),
+            Some(crate::store::INTERRUPTED_TOOL_STATUS)
+        );
+        let thread = ThreadStore::get(&storage, thread_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(thread.state, crate::model::ThreadState::Idle);
+    }
+
+    /// A shutdown ending marks a top-level turn waiting on a delegated child
+    /// to resume, as `interrupt_turn_for_shutdown` does; an interruption for
+    /// any other reason does not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shut_down_delegating_turn_is_marked_to_resume() {
+        for (ending, resumes) in [
+            (
+                crate::model::TurnEnding::ShutDown("the gateway shut down".into()),
+                true,
+            ),
+            (
+                crate::model::TurnEnding::Interrupted("approval timed out".into()),
+                false,
+            ),
+        ] {
+            let (storage, thread_id) = make_thread().await;
+            let turn_id = processing_turn_with_a_started_call(&storage, thread_id).await;
+            storage
+                .update_turn_state(turn_id, TurnState::Delegating)
+                .await
+                .unwrap();
+
+            storage
+                .end_turn(thread_id, turn_id, None, Vec::new(), ending.clone())
+                .await
+                .unwrap();
+
+            let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
+            assert_eq!(turn.state, TurnState::Interrupted);
+            assert_eq!(turn.resume_delegation, resumes, "{ending:?}");
+        }
+    }
+
+    /// A write that fails part-way leaves none of the ending behind: the
+    /// turn is still open for recovery, with no reply it does not report.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_turn_whose_ending_cannot_be_written_is_left_open() {
+        use crate::store::{MessageStore, ThreadStore, ToolCallStore};
+        let (storage, thread_id) = make_thread().await;
+        let turn_id = processing_turn_with_a_started_call(&storage, thread_id).await;
+        storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER reject_idle BEFORE UPDATE OF state ON threads
+                     BEGIN SELECT RAISE(FAIL, 'injected thread-write failure'); END;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        storage
+            .end_turn(
+                thread_id,
+                turn_id,
+                Some(stopped_reply(thread_id, turn_id)),
+                Vec::new(),
+                crate::model::TurnEnding::Cancelled,
+            )
+            .await
+            .expect_err("the thread cannot be written");
+
+        let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
+        assert_eq!(turn.state, TurnState::Processing);
+        assert_eq!(turn.assistant_response, None);
+        assert!(
+            storage
+                .list_messages_by_thread(thread_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let calls = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
+        assert_eq!(calls[0].status, None);
+        let thread = ThreadStore::get(&storage, thread_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(thread.state, crate::model::ThreadState::Processing);
+    }
+
+    /// A step's told failure and its event are kept together or not at all.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_told_step_failure_is_kept_only_with_its_event() {
+        let (storage, thread_id) = make_thread().await;
+        let turn = storage.create_turn(new_turn(thread_id)).await.unwrap();
+        let event = || crate::model::NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id: None,
+            entity_kind: "turn_graph".into(),
+            entity_id: "step".into(),
+            event_kind: "turn_graph_step".into(),
+            summary: "Turn graph step failed".into(),
+            metadata: serde_json::json!({ "reported": true }),
+        };
+        let notice = crate::model::StepFailureTelling::Notice("the step broke".into());
+        storage
+            .record_told_step_failure(turn.id, &notice, event())
+            .await
+            .unwrap();
+        storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER reject_event BEFORE INSERT ON audit_events
+                     BEGIN SELECT RAISE(FAIL, 'injected event-write failure'); END;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        storage
+            .record_told_step_failure(turn.id, &notice, event())
+            .await
+            .expect_err("the event cannot be written");
+
+        let kept = storage.get_turn(turn.id).await.unwrap().unwrap();
+        assert_eq!(kept.step_failure_notices, vec!["the step broke".to_owned()]);
     }
 
     fn new_turn(thread_id: Uuid) -> NewTurn {

@@ -2990,3 +2990,152 @@ async fn a_turn_carrying_no_result_images_sends_tool_results_as_text() {
         assert_eq!(carried(&requests[2]).len(), 2);
     }
 }
+
+/// A turn whose approval nobody answers in time, under the policy that ends
+/// the turn, its partial reply said before the call. With `refuse_reply`
+/// the store rejects the reply.
+async fn unanswered_approval_turn(
+    refuse_reply: bool,
+) -> (Arc<SqliteStorage>, Uuid, Uuid, Result<(), AgentError>) {
+    use swage_tool::permission::{PermissionConfig, RequireApprovalEntry};
+
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    if refuse_reply {
+        storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER refuse_reply BEFORE INSERT ON messages
+                     WHEN NEW.role = 'assistant'
+                     BEGIN SELECT RAISE(FAIL, 'reply write failure'); END;",
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("trigger");
+    }
+    let provider = Arc::new(CompactionStreamingProvider::new(vec![vec![
+        StreamChunk::Delta {
+            content: "Checking first.".into(),
+        },
+        StreamChunk::ToolUse {
+            call_id: "call-unanswered".into(),
+            name: "truncated_metadata".into(),
+            arguments: json!({}),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse),
+        },
+    ]]));
+    let mut tools = swage_tool::registry::ToolRegistry::new();
+    tools
+        .register(Arc::new(TruncatedMetadataTool))
+        .expect("tool");
+    let dispatcher = ToolDispatcher::new(
+        Arc::new(tools),
+        PermissionConfig {
+            allow: vec!["*".into()],
+            require_approval: vec![RequireApprovalEntry {
+                tool_name: "truncated_metadata".into(),
+                timeout_secs: Some(1),
+                timeout_policy: Some(swage_core::ApprovalTimeoutPolicy::Interrupt),
+            }],
+            ..PermissionConfig::default()
+        },
+        Arc::new(swage_tool::rate_limit::RateLimiter::new()),
+        swage_tool::rate_limit::RateLimitConfig::default(),
+        Arc::new(LeakDetector::default()),
+        false,
+    );
+    // Nobody answers: each question's channel is held open unanswered.
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let holding = held.clone();
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(provider)
+        .storage(storage.clone())
+        .tool_dispatcher(dispatcher)
+        .approval_registrar(Arc::new(move |_, sender| {
+            holding.lock().expect("held answers").push(sender);
+            swage_agent::approval::ApprovalChannelRegistration::default()
+        }))
+        .build()
+        .expect("agent");
+    let request = test_request(topic.id, session.id, thread.id, "Use the tool", None);
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let outcome = agent
+        .process_turn_streaming(request, event_tx)
+        .await
+        .map(|_| ());
+    let turn_id = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .expect("store read")
+        .remove(0)
+        .id;
+    (storage, thread.id, turn_id, outcome)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unanswered_approval_ends_the_turn_with_its_reply_calls_and_thread() {
+    let (storage, thread_id, turn_id, outcome) = unanswered_approval_turn(false).await;
+
+    assert!(
+        matches!(outcome, Err(AgentError::ApprovalTimedOut)),
+        "{outcome:?}"
+    );
+    let turn = storage
+        .get_turn(turn_id)
+        .await
+        .expect("store read")
+        .expect("store read");
+    assert_eq!(turn.state, TurnState::Interrupted);
+    assert_eq!(turn.assistant_response.as_deref(), Some("Checking first."));
+    assert!(
+        turn.failure_message
+            .as_deref()
+            .is_some_and(|reason| reason.contains("approval timed out")),
+        "{:?}",
+        turn.failure_message
+    );
+    let calls = storage
+        .list_tool_calls_by_turn(turn_id)
+        .await
+        .expect("store read");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].status.as_deref(), Some("expired"), "{calls:?}");
+    let thread = ThreadStore::get(storage.as_ref(), thread_id)
+        .await
+        .expect("store read")
+        .expect("store read");
+    assert_eq!(thread.state, ThreadState::Idle);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unanswered_approval_whose_reply_cannot_be_kept_leaves_the_turn_open() {
+    let (storage, thread_id, turn_id, outcome) = unanswered_approval_turn(true).await;
+
+    assert!(
+        matches!(outcome, Err(AgentError::ApprovalTimedOut)),
+        "{outcome:?}"
+    );
+    let turn = storage
+        .get_turn(turn_id)
+        .await
+        .expect("store read")
+        .expect("store read");
+    assert!(!turn.state.is_terminal(), "{:?}", turn.state);
+    assert_eq!(turn.assistant_response, None);
+    let calls = storage
+        .list_tool_calls_by_turn(turn_id)
+        .await
+        .expect("store read");
+    assert!(
+        calls.iter().all(|call| call.status.is_none()),
+        "the call's settlement is part of the ending: {calls:?}"
+    );
+    let thread = ThreadStore::get(storage.as_ref(), thread_id)
+        .await
+        .expect("store read")
+        .expect("store read");
+    assert_eq!(thread.state, ThreadState::Processing);
+}

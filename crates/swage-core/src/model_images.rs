@@ -232,11 +232,29 @@ impl ChatMessage {
         message
     }
 
-    /// This message with `images` added to the result of tool call
+    /// This message with `images` added to the first result of tool call
     /// `call_id`. A message carrying no such result is returned unchanged.
+    /// Where a round's calls can share an id, [`Self::with_images_at_result`]
+    /// names the result by its place instead.
     #[must_use]
     pub fn with_result_images(mut self, call_id: &str, mut images: Vec<ToolResultImage>) -> Self {
         if let Some(result_images) = self.result_images_of_mut(call_id) {
+            result_images.append(&mut images);
+        }
+        self
+    }
+
+    /// This message with `images` added to its `position`th tool result,
+    /// counted from 0 in the order the results were built: the result of
+    /// that call alone, whatever id it shares with another call of its
+    /// round. A message with no result there is returned unchanged.
+    #[must_use]
+    pub fn with_images_at_result(
+        mut self,
+        position: usize,
+        mut images: Vec<ToolResultImage>,
+    ) -> Self {
+        if let Some(result_images) = self.result_images_at_mut(position) {
             result_images.append(&mut images);
         }
         self
@@ -401,5 +419,39 @@ mod tests {
         assert_eq!(message.result_images().count(), 2);
         let unchanged = result_with_image("call-1", None).with_result_images("call-2", Vec::new());
         assert_eq!(unchanged.result_images().count(), 1);
+    }
+
+    /// Two results of one round that share a call id each take their own
+    /// images.
+    #[test]
+    fn images_join_the_result_at_their_place_where_ids_are_shared() {
+        let call = || crate::ToolCall {
+            call_id: "same".into(),
+            name: "browser_act".into(),
+            arguments: serde_json::json!({}),
+        };
+        let result = || crate::ToolResult {
+            call_id: "same".into(),
+            content: "shot".into(),
+            is_error: false,
+        };
+        let shot = |path: &str| ToolResultImage {
+            path: path.into(),
+            media_type: "image/png".into(),
+            width: None,
+            height: None,
+            data: None,
+        };
+        let message =
+            crate::build_tool_round_messages(&[call(), call()], &[result(), result()], "")
+                .pop()
+                .unwrap()
+                .with_images_at_result(1, vec![shot("/second.png")])
+                .with_images_at_result(0, vec![shot("/first.png")]);
+        let paths: Vec<_> = message
+            .result_images()
+            .map(|image| image.path.clone())
+            .collect();
+        assert_eq!(paths, vec!["/first.png", "/second.png"]);
     }
 }

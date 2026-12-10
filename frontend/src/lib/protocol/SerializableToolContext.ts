@@ -6,4 +6,9 @@ export type SerializableToolContext = { agent_id: string, session_id: string, wo
 /**
  * Writable runtime storage for tool-output artefacts, separate from workspaces.
  */
-tool_output_directory?: ToolOutputLocation | null, user_info?: UserInfo | null, call_id?: string | null, turn_id?: string | null, };
+tool_output_directory?: ToolOutputLocation | null, user_info?: UserInfo | null, call_id?: string | null,
+/**
+ * The record of the call in its turn, which tells two calls of one
+ * turn apart where they share a call id.
+ */
+tool_call_record_id?: string | null, turn_id?: string | null, };

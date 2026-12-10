@@ -795,7 +795,7 @@ async fn branch_copies_keep_history_with_default_execution_metadata() {
             .await
             .unwrap();
         storage
-            .interrupt_turn_for_shutdown(delegating)
+            .interrupt_turn_for_shutdown(delegating, crate::shutdown::TURN_SHUTDOWN_REASON)
             .await
             .unwrap();
         // The test double seeds the recovery flag on the source record.

@@ -139,6 +139,7 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
 
         let ctx = SerializableToolContext {
             call_id: Some(call_id.clone()),
+            tool_call_record_id: Some(record.id),
             turn_id: Some(self.turn_id),
             ..self.base_context.clone()
         };

@@ -338,6 +338,7 @@ async fn execute_external_delegate_message(
         snapshot_recorder: Some(crate::turn::delegation_snapshot_recorder_for_state(
             state.clone(),
         )),
+        interruption: Some(Arc::clone(&state.turn_interruption)),
     };
 
     let cancel = tokio_util::sync::CancellationToken::new();

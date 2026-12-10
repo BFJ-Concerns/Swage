@@ -202,20 +202,22 @@ pub fn tool_result_reference(turn_id: &str, call_id: &str, record_id: Option<Uui
 /// Read a reference [`tool_result_reference`] wrote. A call id may itself
 /// end in `:<uuid>`, so a record read from the reference is only a claim:
 /// the reader resolves it and, where no record of that id carries the rest
-/// as its call id, reads the whole remainder as the call id.
+/// as its call id, reads the whole remainder as the call id, which
+/// `<call_id>:<record_id>` gives back exactly. The call id is kept as
+/// written, spaces and all; only a record written as
+/// [`tool_result_reference`] writes one is read as a record.
 pub fn parse_tool_result_reference(reference: &str) -> Option<ToolResultReference> {
     let body = reference
         .strip_prefix("tool_call:")?
         .strip_suffix(":result")?;
     let (turn_id, call_id) = body.split_once(':')?;
-    let call_id = call_id.trim();
     if call_id.is_empty() {
         return None;
     }
     let (call_id, record_id) = match call_id.rsplit_once(':') {
-        Some((call, record)) if !call.trim().is_empty() => match record.parse() {
-            Ok(record_id) => (call.trim(), Some(record_id)),
-            Err(_) => (call_id, None),
+        Some((call, record)) if !call.is_empty() => match record.parse::<Uuid>() {
+            Ok(record_id) if record_id.to_string() == record => (call, Some(record_id)),
+            _ => (call_id, None),
         },
         _ => (call_id, None),
     };
@@ -585,6 +587,28 @@ mod tests {
             assert_eq!(parsed.call_id, call_id);
             assert_eq!(parsed.record_id, Some(record_id));
         }
+    }
+
+    /// A call id is read back as it was written: with the spaces it holds,
+    /// and with a uuid at its end written in any other form than a record's.
+    #[test]
+    fn a_reference_keeps_its_call_id_as_written() {
+        let turn_id = Uuid::new_v4();
+        for call_id in [
+            " spaced call ",
+            "fetch:{00000000-0000-0000-0000-000000000001}",
+            "x:ABCDEF00-0000-0000-0000-000000000001",
+        ] {
+            let reference = tool_result_reference(&turn_id.to_string(), call_id, None);
+            let parsed = parse_tool_result_reference(&reference).unwrap();
+            assert_eq!(parsed.call_id, call_id);
+            assert_eq!(parsed.record_id, None);
+        }
+        let record_id = Uuid::new_v4();
+        let reference = tool_result_reference(&turn_id.to_string(), " spaced ", Some(record_id));
+        let parsed = parse_tool_result_reference(&reference).unwrap();
+        assert_eq!(parsed.call_id, " spaced ");
+        assert_eq!(parsed.record_id, Some(record_id));
     }
 
     #[test]

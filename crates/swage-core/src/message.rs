@@ -345,6 +345,23 @@ impl ChatMessage {
             .flatten()
     }
 
+    /// The images of this message's `position`th tool result, where it
+    /// carries that many.
+    pub(crate) fn result_images_at_mut(
+        &mut self,
+        position: usize,
+    ) -> Option<&mut Vec<swage_protocol::provider::message::ToolResultImage>> {
+        self.0
+            .tool_replay
+            .iter_mut()
+            .flatten()
+            .filter_map(|part| match part {
+                ToolReplayPart::ToolResult { images, .. } => Some(images),
+                _ => None,
+            })
+            .nth(position)
+    }
+
     /// The images of the result of tool call `call_id`, where this message
     /// carries that result.
     pub(crate) fn result_images_of_mut(

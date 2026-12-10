@@ -43,6 +43,9 @@ pub struct SerializableToolContext {
     pub tool_output_directory: Option<ToolOutputLocation>,
     pub user_info: Option<UserInfo>,
     pub call_id: Option<String>,
+    /// The record of the call in its turn, which tells two calls of one
+    /// turn apart where they share a call id.
+    pub tool_call_record_id: Option<Uuid>,
     pub turn_id: Option<Uuid>,
 }
 
@@ -178,6 +181,7 @@ mod tests {
                 tool_output_directory: None,
                 user_info: None,
                 call_id: None,
+                tool_call_record_id: None,
                 turn_id: None,
             }),
         };

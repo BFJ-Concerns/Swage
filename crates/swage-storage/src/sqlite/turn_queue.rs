@@ -283,9 +283,12 @@ impl TurnQueueStore for SqliteStorage {
     async fn enqueue_delegation_continuation(
         &self,
         parent_turn_id: Uuid,
+        reason: &str,
         mut input: NewQueuedTurnInput,
     ) -> Result<QueuedTurnInput, StorageError> {
         self.mask(&mut input.content);
+        let mut reason = reason.to_owned();
+        self.mask(&mut reason);
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
             // Consume the recovery mark in the same transaction as the queue
@@ -301,6 +304,23 @@ impl TurnQueueStore for SqliteStorage {
             if interrupted != 1 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             }
+            tx.execute(
+                "UPDATE turns SET failure_message = COALESCE(failure_message, ?2) WHERE id = ?1",
+                params![parent_turn_id.to_string(), &reason],
+            )?;
+            super::tool_call::settle_started_calls(
+                &tx,
+                parent_turn_id,
+                crate::store::INTERRUPTED_TOOL_RESULT,
+                crate::store::INTERRUPTED_TOOL_STATUS,
+                None,
+                &|text| self.mask(text),
+            )?;
+            tx.execute(
+                "UPDATE threads SET state = 'idle', updated_at = ?2
+                 WHERE id = ?1 AND state = 'processing'",
+                params![input.thread_id.to_string(), Utc::now().to_rfc3339()],
+            )?;
             for message_id in &input.channel_message_ids {
                 let transferred = tx.execute(
                     "UPDATE channel_inbound_messages
@@ -828,6 +848,7 @@ mod tests {
                 storage
                     .enqueue_delegation_continuation(
                         parent.id,
+                        "cut off by a restart",
                         NewQueuedTurnInput {
                             channel_message_ids: vec![rows[0].id, invalid],
                             ..continuation.clone()
@@ -863,6 +884,7 @@ mod tests {
             storage
                 .enqueue_delegation_continuation(
                     parent.id,
+                    "cut off by a restart",
                     NewQueuedTurnInput {
                         schedule_run_id: Some(Uuid::new_v4()),
                         ..continuation.clone()
@@ -894,7 +916,11 @@ mod tests {
         );
 
         let held = storage
-            .enqueue_delegation_continuation(parent.id, continuation.clone())
+            .enqueue_delegation_continuation(
+                parent.id,
+                "cut off by a restart",
+                continuation.clone(),
+            )
             .await
             .unwrap();
         assert_eq!(held.channel_message_ids, vec![rows[0].id, rows[1].id]);
@@ -911,7 +937,11 @@ mod tests {
         );
         assert!(
             storage
-                .enqueue_delegation_continuation(parent.id, continuation.clone())
+                .enqueue_delegation_continuation(
+                    parent.id,
+                    "cut off by a restart",
+                    continuation.clone()
+                )
                 .await
                 .is_err()
         );
@@ -947,7 +977,11 @@ mod tests {
             .unwrap();
         assert!(
             storage
-                .enqueue_delegation_continuation(another_parent.id, continuation)
+                .enqueue_delegation_continuation(
+                    another_parent.id,
+                    "cut off by a restart",
+                    continuation
+                )
                 .await
                 .is_err()
         );

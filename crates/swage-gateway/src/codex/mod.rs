@@ -13,7 +13,7 @@ use swage_agent::{
 use swage_codex::{AppServerClient, ClientError, ContentItem, DynamicToolSpec, ToolCallResponse};
 use swage_core::{ChatMessage, EffortControl, FinishReason, ResolvedEffort, Role, StorageError};
 use swage_storage::{
-    model::{AppendMessage, NewAuditEvent, NewToolCall, ThreadState, TurnState},
+    model::{AppendMessage, NewAuditEvent, NewToolCall, ThreadState, TurnEnding, TurnState},
     store::Storage,
 };
 use swage_tool::{
@@ -215,19 +215,48 @@ fn settle_provider_round(
     });
 }
 
+/// End a stopped turn in one write with the reply the person was shown
+/// so far: cancelled by a person's Stop, or interrupted with shutdown's
+/// reason when the gateway is stopping.
 async fn settle_cancelled_turn(
     state: &AppState,
     request: &CodexTurnRequest,
+    shown: &str,
 ) -> Result<(), AgentError> {
+    let ending = match state.turn_interruption.get() {
+        Some(reason) => TurnEnding::ShutDown(reason.clone()),
+        None => TurnEnding::Cancelled,
+    };
+    let reply = (!shown.is_empty()).then(|| assistant_reply(request, shown));
     state
         .storage
-        .update_turn_state(request.turn_id, TurnState::Cancelled)
-        .await?;
-    state
-        .storage
-        .update_state(request.thread_id, ThreadState::Idle)
+        .end_turn(
+            request.thread_id,
+            request.turn_id,
+            reply,
+            Vec::new(),
+            ending,
+        )
         .await?;
     Ok(())
+}
+
+/// Why a Codex turn failed, as the person is told it, and the event that
+/// tells it. A schema exhaustion recorded its own explanation; the error is
+/// the reason only where nothing stands.
+fn failure_account(
+    failure_wording: &crate::turn::TurnFailureWording,
+    error: &AgentError,
+) -> (String, AgentEvent) {
+    let failed = AgentEvent::Error {
+        message: error.to_string(),
+        provider_failure: matches!(error, AgentError::ProviderFailed(_)),
+    };
+    let explanation = (!matches!(error, AgentError::OutputSchemaFailed { .. }))
+        .then(|| swage_agent::FailureExplanation::explain(failure_wording, &failed))
+        .flatten()
+        .unwrap_or_else(|| error.to_string());
+    (explanation, failed)
 }
 
 pub async fn run_turn(
@@ -242,26 +271,21 @@ pub async fn run_turn(
     if let Err(error) = &result
         && !matches!(error, AgentError::Cancelled)
     {
-        // Why the turn failed is kept before it reads as failed.
-        let failed = AgentEvent::Error {
-            message: error.to_string(),
-            provider_failure: matches!(error, AgentError::ProviderFailed(_)),
-        };
-        // A schema exhaustion recorded its own explanation; the error is the
-        // reason only where nothing stands.
-        let explanation = (!matches!(error, AgentError::OutputSchemaFailed { .. }))
-            .then(|| swage_agent::FailureExplanation::explain(&failure_wording, &failed))
-            .flatten()
-            .unwrap_or_else(|| error.to_string());
-        if let Err(storage_error) = state.storage.fail_turn(turn_id, &explanation).await {
-            tracing::warn!(%turn_id, error = %storage_error, "failed to mark Codex turn failed with its reason");
-        }
+        // Why the turn failed is written with its failed state, its calls
+        // and its idle thread in one write.
+        let (explanation, failed) = failure_account(&failure_wording, error);
         if let Err(storage_error) = state
             .storage
-            .update_state(thread_id, ThreadState::Idle)
+            .end_turn(
+                thread_id,
+                turn_id,
+                None,
+                Vec::new(),
+                TurnEnding::Failed(explanation),
+            )
             .await
         {
-            tracing::warn!(%thread_id, error = %storage_error, "failed to return Codex thread to idle");
+            tracing::warn!(%turn_id, error = %storage_error, "failed to mark Codex turn failed with its reason");
         }
         if !matches!(error, AgentError::OutputSchemaFailed { .. }) {
             let _ = event_tx.send(failed);
@@ -312,7 +336,7 @@ async fn run_turn_inner(
         Some(steps) => tokio::select! {
             biased;
             () = request.cancellation.cancelled() => {
-                settle_cancelled_turn(&state, &request).await?;
+                settle_cancelled_turn(&state, &request, "").await?;
                 return Err(AgentError::Cancelled);
             }
             context = steps.before(1, request.assembled_context.clone()) => context,
@@ -492,10 +516,17 @@ async fn run_turn_inner(
                 // must win over the close.
                 biased;
                 () = request.cancellation.cancelled() => {
+                    // The ending is written before the app server is asked to
+                    // interrupt: a shutdown does not wait on its answer. A
+                    // call still running stops first, so its record is
+                    // settled by the ending and not after it.
+                    tool_tasks.abort_all();
+                    while tool_tasks.join_next().await.is_some() {}
+                    let shown = if holds_round_text { "" } else { response_text.as_str() };
+                    settle_cancelled_turn(&state, &request, shown).await?;
                     if let Some(turn_id) = codex_turn_id.as_deref() {
                         let _ = client.request("turn/interrupt", json!({"threadId":codex_thread_id,"turnId":turn_id})).await;
                     }
-                    settle_cancelled_turn(&state, &request).await?;
                     settle_provider_round(
                         &request,
                         round,
@@ -663,9 +694,20 @@ async fn run_turn_inner(
         }
 
         if let Some(error) = step_failure {
-            if !holds_round_text && !response_text.trim().is_empty() {
-                record_reply(&state, &request, &response_text).await?;
-            }
+            // The reply shown so far is kept in the failed ending's write.
+            let reply = (!holds_round_text && !response_text.trim().is_empty())
+                .then(|| assistant_reply(&request, &response_text));
+            let (explanation, _) = failure_account(&request.failure_wording, &error);
+            state
+                .storage
+                .end_turn(
+                    request.thread_id,
+                    request.turn_id,
+                    reply,
+                    Vec::new(),
+                    TurnEnding::Failed(explanation),
+                )
+                .await?;
             return Err(error);
         }
         request.required_step_error()?;
@@ -684,7 +726,8 @@ async fn run_turn_inner(
             tokio::select! {
                 biased;
                 () = request.cancellation.cancelled() => {
-                    settle_cancelled_turn(&state, &request).await?;
+                    // The round's text went to the steps unshown.
+                    settle_cancelled_turn(&state, &request, "").await?;
                     return Err(AgentError::Cancelled);
                 }
                 reply = steps.after(round, reply, ReplyCalls::Closed) => {
@@ -838,19 +881,23 @@ async fn record_reply(
     state.storage.update_response(request.turn_id, text).await?;
     state
         .storage
-        .append_message(AppendMessage {
-            client_id: None,
-            thread_id: request.thread_id,
-            attachments: Vec::new(),
-            turn_id: Some(request.turn_id),
-            role: Role::Assistant,
-            origin: swage_storage::MessageOrigin::Assistant,
-            delivered: false,
-            content: text.into(),
-            agent_id: request.agent_id.clone(),
-        })
+        .append_message(assistant_reply(request, text))
         .await?;
     Ok(())
+}
+
+fn assistant_reply(request: &CodexTurnRequest, text: &str) -> AppendMessage {
+    AppendMessage {
+        client_id: None,
+        thread_id: request.thread_id,
+        attachments: Vec::new(),
+        turn_id: Some(request.turn_id),
+        role: Role::Assistant,
+        origin: swage_storage::MessageOrigin::Assistant,
+        delivered: false,
+        content: text.into(),
+        agent_id: request.agent_id.clone(),
+    }
 }
 
 fn dynamic_tools(
@@ -954,6 +1001,63 @@ async fn handle_tool_call(
         arguments: arguments.clone(),
         display_summary: display_summary.clone(),
     });
+    // The call's record opens before it runs, so a stop that cuts it off
+    // still finds it, and what it keeps names this record, not the
+    // model's call id alone. A call whose record cannot open does not run.
+    let record = match state
+        .storage
+        .create_tool_call(NewToolCall {
+            execution: None,
+            turn_id: request.turn_id,
+            agent_id: request.agent_id.clone(),
+            call_id: call_id.clone(),
+            tool: tool.clone(),
+            arguments: arguments.to_string(),
+            result: None,
+            model_result: None,
+            status: None,
+            duration_ms: None,
+            truncated: false,
+            total_bytes: None,
+            provider_round,
+            position: i32::try_from(position.saturating_sub(1)).unwrap_or(i32::MAX),
+            parent_call_id: None,
+            display_summary,
+        })
+        .await
+    {
+        Ok(record) => record,
+        Err(error) => {
+            let reason = format!("tool '{tool}' record could not be opened: {error}");
+            let _ = request.event_tx.send(AgentEvent::RecordIntegrityLost {
+                turn_id: request.turn_id,
+                reason: reason.clone(),
+            });
+            let execution = swage_protocol::client::conversation::ToolExecution::refused();
+            let _ = request.event_tx.send(AgentEvent::ToolEnd {
+                admitted_as: None,
+                execution: Some(execution),
+                call_id,
+                tool_name: tool,
+                result: Value::String(reason.clone()),
+                status: "error".to_string(),
+                duration_ms: Some(0),
+            });
+            if request.required_step_error().is_ok() {
+                let response = ToolCallResponse {
+                    success: false,
+                    content_items: vec![ContentItem::text(reason)],
+                };
+                let _ = client
+                    .respond(
+                        incoming.id,
+                        serde_json::to_value(response).unwrap_or(Value::Null),
+                    )
+                    .await;
+            }
+            return;
+        }
+    };
     let started = Instant::now();
     let mut context = swage_agent::context::AgentToolContext::new(
         request.agent_id.clone(),
@@ -964,6 +1068,7 @@ async fn handle_tool_call(
     .with_turn_id(request.turn_id)
     .with_thread_id(request.thread_id);
     context.allowed_paths = request.agent_config.allowed_paths.clone();
+    context.tool_call_record_id = Some(record.id);
     let result = request
         .dispatcher
         .dispatch(&tool, arguments.clone(), &context, &request.agent_id)
@@ -1002,27 +1107,26 @@ async fn handle_tool_call(
             )
         }
     };
-    let _ = state
+    if let Err(error) = state
         .storage
-        .create_tool_call(NewToolCall {
-            execution: Some(execution),
+        .update_tool_call_result(
+            record.id,
+            &result_json.to_string(),
+            &result_json.to_string(),
+            status,
+            duration_ms,
+            false,
+            None,
+            Some(execution),
+            None,
+        )
+        .await
+    {
+        let _ = request.event_tx.send(AgentEvent::RecordIntegrityLost {
             turn_id: request.turn_id,
-            agent_id: request.agent_id.clone(),
-            call_id: call_id.clone(),
-            tool: tool.clone(),
-            arguments: arguments.to_string(),
-            result: Some(result_json.to_string()),
-            model_result: Some(result_json.to_string()),
-            status: Some(status.to_string()),
-            duration_ms: Some(duration_ms),
-            truncated: false,
-            total_bytes: None,
-            provider_round,
-            position: i32::try_from(position.saturating_sub(1)).unwrap_or(i32::MAX),
-            parent_call_id: None,
-            display_summary,
-        })
-        .await;
+            reason: format!("tool '{tool}' record could not be settled: {error}"),
+        });
+    }
     let _ = request.event_tx.send(AgentEvent::ToolEnd {
         admitted_as: None,
         execution: Some(execution),
@@ -1221,6 +1325,7 @@ fn provider_error(error: swage_codex::ClientError) -> AgentError {
 mod tests {
     use super::*;
     use swage_core::Effort;
+    use swage_storage::store::ToolCallStore;
     use swage_storage::{NewTurn, SessionStore, ThreadStore, TurnStore};
     use swage_tool::permission::RequireApprovalEntry;
     use swage_tool::tool::Tool;
@@ -1903,6 +2008,70 @@ mod tests {
         )));
     }
 
+    /// A Stop after the person was shown part of the reply keeps that part
+    /// with the cancelled ending.
+    #[tokio::test]
+    async fn a_stopped_codex_turn_keeps_the_reply_it_showed() {
+        let scenario = json!({"steps":[
+            {
+                "receive":{"method":"thread/start"},
+                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{"thread":{"id":"fake-thread"}}}]
+            },
+            {
+                "receive":{"method":"turn/start"},
+                "send":[
+                    {"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}},
+                    {"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"half a reply"}}
+                ]
+            },
+            {
+                "receive":{"method":"turn/interrupt"},
+                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{}}]
+            }
+        ]});
+        let cancellation = CancellationToken::new();
+        let stopping = cancellation.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            stopping.cancel();
+        });
+        let (result, _, storage, events) = run_scripted_turn_inner(
+            scenario,
+            ToolDispatcher::allow_all(Vec::<Arc<dyn Tool>>::new()),
+            permissions(&[], &[]),
+            None,
+            false,
+            AgentConfig::new("gateway").with_workspace("/work", vec!["/work".into()]),
+            cancellation,
+            None,
+            None,
+        )
+        .await;
+
+        assert!(matches!(result, Err(AgentError::Cancelled)), "{result:?}");
+        assert!(events.iter().any(
+            |event| matches!(event, AgentEvent::Token { content } if content == "half a reply")
+        ));
+        let sessions = storage.list_sessions_by_agent_id("gateway").await.unwrap();
+        let threads = storage.list_by_session(sessions[0].id).await.unwrap();
+        let turn = storage.list_turns_by_thread(threads[0].id).await.unwrap()[0].clone();
+        assert_eq!(turn.state, TurnState::Cancelled);
+        assert_eq!(turn.assistant_response.as_deref(), Some("half a reply"));
+        let messages = swage_storage::store::MessageStore::list_messages_by_thread(
+            storage.as_ref(),
+            threads[0].id,
+        )
+        .await
+        .unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.role == Role::Assistant && message.content == "half a reply"),
+            "{messages:?}"
+        );
+        assert_eq!(threads[0].state, ThreadState::Idle);
+    }
+
     #[tokio::test]
     async fn scripted_schema_exhaustion_retries_to_the_configured_bound_and_fails_the_turn() {
         let invalid_turn = |turn_id: &str| {
@@ -2135,6 +2304,145 @@ mod tests {
                 }
             )),
             "a failed Codex completion must settle its turn request as failed"
+        );
+    }
+
+    /// A tool that notes the call record its context names, and either
+    /// answers or runs until it is stopped.
+    struct RecordNotingTool {
+        seen: Arc<std::sync::Mutex<Vec<Option<uuid::Uuid>>>>,
+        hangs: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for RecordNotingTool {
+        fn name(&self) -> &str {
+            "file_read"
+        }
+
+        fn description(&self) -> &str {
+            "Test tool"
+        }
+
+        fn parameters(&self) -> Value {
+            json!({ "type": "object" })
+        }
+
+        async fn execute(
+            &self,
+            _: Value,
+            ctx: &dyn swage_tool::context::ToolContext,
+        ) -> Result<Value, swage_core::ToolError> {
+            self.seen.lock().unwrap().push(ctx.tool_call_record_id());
+            if self.hangs {
+                std::future::pending::<()>().await;
+            }
+            Ok(json!("read"))
+        }
+    }
+
+    /// Two calls sharing a call id each run under their own record, which
+    /// their context names.
+    #[tokio::test]
+    async fn codex_calls_sharing_an_id_each_run_under_their_own_record() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dispatcher = ToolDispatcher::allow_all([Arc::new(RecordNotingTool {
+            seen: Arc::clone(&seen),
+            hangs: false,
+        }) as Arc<dyn Tool>]);
+        let call = |id: &str| json!({"jsonrpc":"2.0","id":id,"method":"item/tool/call","params":{"tool":"file_read","callId":"same","arguments":{}}});
+        let scenario = json!({"keepOpen":true,"steps":[
+            {
+                "receive":{"method":"thread/start"},
+                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{"thread":{"id":"fake-thread"}}}]
+            },
+            {
+                "receive":{"method":"turn/start"},
+                "send":[
+                    {"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}},
+                    call("tool-1")
+                ]
+            },
+            {"receive":{"id":"tool-1"},"send":[call("tool-2")]},
+            {"receive":{"id":"tool-2"},"send":successful_turn_notifications()}
+        ]});
+
+        let (result, _, storage, _) =
+            run_scripted_turn(scenario, dispatcher, permissions(&["file_read"], &[])).await;
+        result.expect("scripted tool turn succeeds");
+
+        let sessions = storage.list_sessions_by_agent_id("gateway").await.unwrap();
+        let threads = storage.list_by_session(sessions[0].id).await.unwrap();
+        let turn = storage.list_turns_by_thread(threads[0].id).await.unwrap()[0].clone();
+        let records: Vec<_> = storage
+            .list_tool_calls_by_turn(turn.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|call| Some(call.id))
+            .collect();
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(records.len(), 2);
+        assert_ne!(records[0], records[1]);
+        assert_eq!(seen, records);
+    }
+
+    /// A Stop that cuts off a running call keeps the call's record, settled
+    /// with the turn's ending.
+    #[tokio::test]
+    async fn a_stopped_codex_turn_keeps_the_call_it_cut_off() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dispatcher = ToolDispatcher::allow_all([Arc::new(RecordNotingTool {
+            seen: Arc::clone(&seen),
+            hangs: true,
+        }) as Arc<dyn Tool>]);
+        let scenario = json!({"steps":[
+            {
+                "receive":{"method":"thread/start"},
+                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{"thread":{"id":"fake-thread"}}}]
+            },
+            {
+                "receive":{"method":"turn/start"},
+                "send":[
+                    {"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}},
+                    {"jsonrpc":"2.0","id":"tool-1","method":"item/tool/call","params":{"tool":"file_read","callId":"call-1","arguments":{}}}
+                ]
+            },
+            {
+                "receive":{"method":"turn/interrupt"},
+                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{}}]
+            }
+        ]});
+        let cancellation = CancellationToken::new();
+        let stopping = cancellation.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            stopping.cancel();
+        });
+        let (result, _, storage, _) = run_scripted_turn_inner(
+            scenario,
+            dispatcher,
+            permissions(&["file_read"], &[]),
+            None,
+            false,
+            AgentConfig::new("gateway").with_workspace("/work", vec!["/work".into()]),
+            cancellation,
+            None,
+            None,
+        )
+        .await;
+
+        assert!(matches!(result, Err(AgentError::Cancelled)), "{result:?}");
+        assert_eq!(seen.lock().unwrap().len(), 1, "the call was running");
+        let sessions = storage.list_sessions_by_agent_id("gateway").await.unwrap();
+        let threads = storage.list_by_session(sessions[0].id).await.unwrap();
+        let turn = storage.list_turns_by_thread(threads[0].id).await.unwrap()[0].clone();
+        assert_eq!(turn.state, TurnState::Cancelled);
+        let calls = storage.list_tool_calls_by_turn(turn.id).await.unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].status.as_deref(),
+            Some(swage_storage::store::CANCELLED_TOOL_STATUS)
         );
     }
 

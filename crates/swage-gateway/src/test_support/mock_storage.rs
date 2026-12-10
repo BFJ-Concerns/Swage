@@ -3222,6 +3222,83 @@ impl TurnStore for MockStorage {
             .collect())
     }
 
+    async fn record_told_step_failure(
+        &self,
+        id: Uuid,
+        telling: &swage_storage::model::StepFailureTelling,
+        event: NewAuditEvent,
+    ) -> Result<(), StorageError> {
+        match telling {
+            swage_storage::model::StepFailureTelling::Notice(message) => {
+                self.append_step_failure_notice(id, message).await?
+            }
+            swage_storage::model::StepFailureTelling::TurnFailure(message) => {
+                self.record_turn_failure_message(id, message).await?
+            }
+        }
+        swage_storage::store::AuditStore::create_audit_event(self, event).await?;
+        Ok(())
+    }
+
+    async fn end_turn(
+        &self,
+        thread_id: Uuid,
+        turn_id: Uuid,
+        reply: Option<AppendMessage>,
+        calls: Vec<swage_storage::model::ToolCallSettlement>,
+        ending: swage_storage::model::TurnEnding,
+    ) -> Result<TurnState, StorageError> {
+        let recorded = self
+            .get_turn(turn_id)
+            .await?
+            .ok_or_else(|| StorageError::NotFound {
+                entity: "turn".into(),
+                id: turn_id.to_string(),
+            })?
+            .state;
+        if let Some(reply) = reply {
+            let content = reply.content.clone();
+            self.append_message(reply).await?;
+            self.update_response(turn_id, &content).await?;
+        }
+        for call in calls {
+            self.update_tool_call_result(
+                call.id,
+                &call.result,
+                &call.model_result,
+                &call.status,
+                call.duration_ms,
+                call.truncated,
+                call.total_bytes,
+                call.execution,
+                call.admitted_as,
+            )
+            .await?;
+        }
+        let ending = if recorded.is_terminal() {
+            recorded
+        } else if let swage_storage::model::TurnEnding::ShutDown(reason) = &ending {
+            self.interrupt_turn_for_shutdown(turn_id, reason).await?;
+            TurnState::Interrupted
+        } else {
+            if let Some(reason) = ending.reason() {
+                self.record_turn_failure_message(turn_id, reason).await?;
+            }
+            self.update_turn_state(turn_id, ending.state()).await?;
+            ending.state()
+        };
+        let (result, status) = started_call_settlement(&ending);
+        self.settle_started_tool_calls(turn_id, result, status)
+            .await?;
+        if ThreadStore::get(self, thread_id)
+            .await?
+            .is_some_and(|thread| thread.state == ThreadState::Processing)
+        {
+            self.update_state(thread_id, ThreadState::Idle).await?;
+        }
+        Ok(ending)
+    }
+
     async fn update_response(&self, id: Uuid, response: &str) -> Result<(), StorageError> {
         if let Some(t) = self.db.lock().await.turns.get_mut(&id) {
             t.assistant_response = Some(response.to_string());
@@ -3799,6 +3876,26 @@ impl ToolCallStore for MockStorage {
             .iter_mut()
             .find(|tc| tc.id == id && tc.status.is_none())
         {
+            tc.admitted_as = admitted_as;
+        }
+        Ok(())
+    }
+
+    async fn record_cut_off_tool_call(
+        &self,
+        id: Uuid,
+        execution: swage_protocol::client::conversation::ToolExecution,
+        duration_ms: i64,
+        admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
+    ) -> Result<(), StorageError> {
+        let mut db = self.db.lock().await;
+        if let Some(tc) = db
+            .tool_calls
+            .iter_mut()
+            .find(|tc| tc.id == id && tc.status.is_none())
+        {
+            tc.execution = Some(execution);
+            tc.duration_ms = Some(duration_ms);
             tc.admitted_as = admitted_as;
         }
         Ok(())
@@ -4523,9 +4620,11 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
     async fn enqueue_delegation_continuation(
         &self,
         parent_turn_id: Uuid,
+        reason: &str,
         input: swage_storage::NewQueuedTurnInput,
     ) -> Result<swage_storage::QueuedTurnInput, StorageError> {
         use swage_storage::ChannelInboundMessageState::{Pending, Presented};
+        let thread_id = input.thread_id;
         let mut db = self.db.lock().await;
         let parent_valid = db.turns.get(&parent_turn_id).is_some_and(|parent| {
             (parent.state == TurnState::Delegating || parent.resume_delegation)
@@ -4565,7 +4664,24 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         parent.state = TurnState::Interrupted;
         parent.resume_delegation = false;
         parent.completed_at = Some(chrono::Utc::now());
-        Ok(enqueue_mock_turn_input(&mut db, input))
+        parent
+            .failure_message
+            .get_or_insert_with(|| reason.to_owned());
+        let queued = enqueue_mock_turn_input(&mut db, input);
+        drop(db);
+        self.settle_started_tool_calls(
+            parent_turn_id,
+            swage_storage::store::INTERRUPTED_TOOL_RESULT,
+            swage_storage::store::INTERRUPTED_TOOL_STATUS,
+        )
+        .await?;
+        if ThreadStore::get(self, thread_id)
+            .await?
+            .is_some_and(|thread| thread.state == ThreadState::Processing)
+        {
+            self.update_state(thread_id, ThreadState::Idle).await?;
+        }
+        Ok(queued)
     }
 
     async fn queued_api_request(
