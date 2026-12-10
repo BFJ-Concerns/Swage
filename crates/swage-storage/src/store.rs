@@ -367,8 +367,13 @@ pub trait TurnQueueStore: Send + Sync {
         parent_turn_id: Uuid,
         input: NewQueuedTurnInput,
     ) -> Result<QueuedTurnInput, StorageError>;
-    /// Whether an API turn with this reserved ID is still queued.
-    async fn is_queued_api_turn(&self, turn_id: Uuid) -> Result<bool, StorageError>;
+    /// What became of the API request queued under this reserved turn ID,
+    /// while it has no turn: still waiting, or removed before it ran. `None`
+    /// when no API request was queued under it, or it now has its turn.
+    async fn queued_api_request(
+        &self,
+        turn_id: Uuid,
+    ) -> Result<Option<crate::model::QueuedApiRequest>, StorageError>;
     /// Everything queued for a session, in enqueue order.
     async fn list_queued_turn_inputs(
         &self,
@@ -702,7 +707,8 @@ pub trait TurnStore: Send + Sync {
     async fn force_turn_failure(&self, id: Uuid) -> Result<(), StorageError>;
     /// Find all non-terminal turns for a given agent.
     ///
-    /// Used by startup recovery, shutdown, and cancel to identify in-flight turns.
+    /// Used by an inter-agent cancel, as its broadest fallback, and by an
+    /// inter-agent shutdown message, to find the recipient's in-flight turns.
     async fn find_in_progress_by_agent(&self, agent_id: &str) -> Result<Vec<Turn>, StorageError>;
     /// Persist the assistant's response text onto a completed turn.
     async fn update_response(&self, id: Uuid, response: &str) -> Result<(), StorageError>;
@@ -2526,7 +2532,10 @@ mod tests {
         ) -> Result<QueuedTurnInput, StorageError> {
             unimplemented!()
         }
-        async fn is_queued_api_turn(&self, _: Uuid) -> Result<bool, StorageError> {
+        async fn queued_api_request(
+            &self,
+            _: Uuid,
+        ) -> Result<Option<crate::model::QueuedApiRequest>, StorageError> {
             unimplemented!()
         }
         async fn list_queued_turn_inputs(

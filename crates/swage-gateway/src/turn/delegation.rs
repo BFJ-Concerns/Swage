@@ -2227,6 +2227,7 @@ mod settlement_tests {
                     session_id,
                     thread_id,
                     "Next request".into(),
+                    None,
                 )
                 .await
                 .unwrap();

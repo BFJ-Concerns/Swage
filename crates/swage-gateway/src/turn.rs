@@ -62,6 +62,7 @@ mod inbound_hooks;
 mod operator_guidance;
 pub(crate) mod ownership;
 mod projection;
+pub(crate) use projection::TurnFailureWording;
 mod provider_record;
 mod runtime_launch;
 mod sandbox_approval;
@@ -1667,7 +1668,10 @@ async fn coordinate_turn(
         &config,
     )?;
     let model_name = config.default_model_id().to_string();
-    let provider_route = crate::startup::selected_provider_route(&config);
+    let failure_wording = projection::TurnFailureWording::new(
+        &model_name,
+        crate::startup::selected_provider_route(&config).as_deref(),
+    );
     let model_call_steps = crate::turn_graph::model_call::ModelCallSite::for_turn(
         state,
         &active_graph,
@@ -1695,6 +1699,7 @@ async fn coordinate_turn(
             topic_id,
             agent_id: &session.agent_id,
             model_name: &model_name,
+            failure_wording: &failure_wording,
             requested_effort,
             agent_call_scope,
             sandbox_guard: &sandbox_guard,
@@ -1733,7 +1738,7 @@ async fn coordinate_turn(
             activity_tracker: &activity_tracker,
             pricing_config: &pricing_config,
             model_name: &model_name,
-            provider_route: provider_route.as_deref(),
+            failure_wording: &failure_wording,
             workflow_observer: workflow_observer.as_ref(),
         },
         event_rx,

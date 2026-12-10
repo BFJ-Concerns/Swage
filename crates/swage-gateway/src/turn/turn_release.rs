@@ -55,8 +55,7 @@ pub(crate) async fn hand_off(
     if relayed && let Some(error) = error {
         match recorded {
             TurnState::Failed => {
-                crate::turn_queue::announce_turn_error(state, session_id, Some(turn_id), error)
-                    .await;
+                crate::turn_queue::announce_turn_error(state, session_id, turn_id, error).await;
             }
             TurnState::Cancelled => {
                 state

@@ -1333,12 +1333,25 @@ Keep reading the socket and send `POST /api/turns` with
 `Content-Type: application/json` and a body such as
 `{"conversation_id":"<id>","message":"Summarise this conversation."}`.
 The HTTP response is `202 Accepted`. Its `turn_id` identifies the submitted
-turn, including when `status` is `queued`. Polling that ID returns
-`state: "queued"` while the request waits. When the queue drains, an API
+turn, including when `status` is `queued`, and polling it always says what
+became of the request. Polling returns `state: "queued"` while the request
+waits behind a running turn or earlier messages; requests from every route
+reach turns in the order they were accepted. When the queue drains, an API
 submission starts its own unattended turn with the same ID and the options
 supplied in the request. The `queue_drained` event names that turn, and
 `queued_message_sent` maps the original queued message ID to the recorded
-message ID.
+message ID. A request that turn refuses ends it `failed`, with
+`failure_message` saying why:
+
+- Refused at admission, or by an inbound hook that refuses: the message is
+  kept on the failed turn, and `request_recorded` carries it; read it in
+  `GET /api/conversations/<id>` (`ConversationDetail.messages`).
+- Vetoed by a plugin's `message_inbound` hook: the message is deleted
+  (`messages_removed` names its `id`), and a platform-origin message saying
+  the request was refused and not kept stands for it on the failed turn.
+
+A request removed before it ran, because its conversation or topic was
+deleted, polls as `state: "discarded"` with `failure_message` saying how.
 
 Each event is a JSON text frame with a `type` field. An immediate HTTP
 submission emits `turn_started` with the turn and thread IDs before the

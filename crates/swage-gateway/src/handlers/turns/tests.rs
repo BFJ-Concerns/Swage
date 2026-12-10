@@ -140,8 +140,7 @@ async fn async_turn_focus_reaches_compaction_prompt_and_snapshot() {
         )
         .await
         .expect("submit focused async turn")
-        .turn_id
-        .expect("the turn opened");
+        .turn_id;
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
@@ -304,7 +303,7 @@ async fn queued_api_turn_can_be_polled_before_and_after_a_sibling_finishes() {
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
     let body: SubmitTurnResponse = serde_json::from_value(body_json(resp).await).unwrap();
     assert_eq!(body.status, "queued");
-    let turn_id = body.turn_id.expect("a queued submission has its own ID");
+    let turn_id = body.turn_id;
     assert_ne!(turn_id, first.id);
     let queued = storage
         .list_queued_turn_inputs(conversation_id)
@@ -313,7 +312,7 @@ async fn queued_api_turn_can_be_polled_before_and_after_a_sibling_finishes() {
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].content, "second message");
     assert!(!queued[0].attended);
-    assert!(queued[0].unattended_only);
+    assert!(queued[0].own_turn);
     let options = queued[0].turn_options.as_ref().unwrap();
     assert_eq!(options.output_schema.as_ref(), Some(&schema));
     assert_eq!(

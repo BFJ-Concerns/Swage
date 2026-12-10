@@ -10286,15 +10286,13 @@
           "type": "string"
         },
         "turn_id": {
-          "description": "The turn for this submission. Poll this ID even while the request\nis queued.",
+          "description": "The turn for this submission. Poll this ID even while the request\nis queued: it answers with what became of the request.",
           "format": "uuid",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         }
       },
       "required": [
+        "turn_id",
         "status"
       ],
       "type": "object"
@@ -11677,7 +11675,7 @@
           ]
         },
         "state": {
-          "description": "The turn's recorded state, or `queued` while it awaits its start.",
+          "description": "The turn's recorded state; `queued` while the request awaits its\nstart; `discarded` when it was removed before it ran, with\n`failure_message` saying why.",
           "type": "string"
         },
         "structured_output": true,

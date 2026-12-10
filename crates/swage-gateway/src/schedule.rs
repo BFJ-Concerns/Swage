@@ -1277,8 +1277,11 @@ async fn run_body(
         )
         .await?;
 
-    // A session with queued input takes the brief behind it, as a busy one does.
-    let claim = if crate::turn_queue::has_queued_input(state, session_id).await? {
+    // A busy session takes the brief behind its turn; a session with queued
+    // input, behind that input, as the store records no turn of the brief's
+    // own while messages wait.
+    let found_holding = state.turn_ownership.session(session_id).holder().await;
+    let claim = if found_holding.is_some() {
         Err(GatewayError::TurnInProgress { session_id })
     } else {
         crate::automated_turn::create_placeholder_turn(state, session_id, &agent_id, &input).await
@@ -1308,6 +1311,7 @@ async fn run_body(
                 Vec::new(),
                 crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
                 Vec::new(),
+                found_holding,
             )
             .await?;
             return Ok(RunOutcome::Queued);

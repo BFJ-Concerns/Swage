@@ -64,7 +64,7 @@ async fn inherited_queued_input_settles_in_branches_without_erasing_lineage() {
                 content: content.into(),
                 origin: MessageOrigin::User,
                 attended: true,
-                unattended_only: false,
+                own_turn: false,
                 delivery_targets: Vec::new(),
                 requested_model: None,
                 turn_options: None,

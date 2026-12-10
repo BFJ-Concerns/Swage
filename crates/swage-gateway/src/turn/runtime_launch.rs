@@ -190,6 +190,7 @@ pub(super) struct RuntimeLaunch<'a> {
     pub(super) topic_id: Uuid,
     pub(super) agent_id: &'a str,
     pub(super) model_name: &'a str,
+    pub(super) failure_wording: &'a super::projection::TurnFailureWording,
     pub(super) requested_effort: Option<swage_core::Effort>,
     pub(super) agent_call_scope: Option<Uuid>,
     pub(super) sandbox_guard: &'a Option<SandboxGuard>,
@@ -230,6 +231,7 @@ pub(super) async fn launch_turn_runtime(
         topic_id,
         agent_id,
         model_name,
+        failure_wording,
         requested_effort,
         agent_call_scope,
         sandbox_guard,
@@ -296,6 +298,7 @@ pub(super) async fn launch_turn_runtime(
             cancellation: cancel_token,
             model_call_steps,
             step_failures,
+            failure_wording: failure_wording.clone(),
         };
         let codex_state = state.clone();
         tokio::spawn(async move {
@@ -328,6 +331,7 @@ pub(super) async fn launch_turn_runtime(
                 state.clone(),
             )))
             .delegation_handler(Arc::new(GatewayDelegationHandler::new(state.clone())))
+            .failure_explanation(Arc::new(failure_wording.clone()))
             .context_transfer_config(config.runtime.communication.context_transfer.clone());
         if let Some(hook_registry) = state.hook_registry.clone() {
             agent_builder = agent_builder.hook_registry(hook_registry);

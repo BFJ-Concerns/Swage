@@ -34,6 +34,8 @@ pub(crate) struct MockStorage {
     remove_completed_turn_on_read: AtomicBool,
     fail_turn_state_writes: AtomicBool,
     turn_state_write_calls: AtomicUsize,
+    /// Each terminal state written, with what the turn's row held as it was.
+    terminal_writes: std::sync::Mutex<Vec<TerminalWrite>>,
     idle_thread_state_write_calls: AtomicUsize,
     fail_inbound_audit_writes: AtomicBool,
     fail_append_message_at: AtomicUsize,
@@ -58,6 +60,10 @@ pub(crate) struct MockStorage {
     pub(crate) approved_write_started: Notify,
     pub(crate) interrupted_turn_writes: AtomicUsize,
     pause_structured_output_writes: AtomicBool,
+    /// Hold each queued input once it is committed, until released.
+    pause_after_enqueue: AtomicBool,
+    enqueue_committed: tokio::sync::Notify,
+    enqueue_release: tokio::sync::Notify,
     structured_output_write_started: Notify,
     structured_output_write_release: Notify,
     require_result_working_directory: AtomicBool,
@@ -589,6 +595,14 @@ impl swage_storage::SessionVariableStore for MockStorage {
     }
 }
 
+/// A terminal state a turn was given, with what its row held at that moment.
+#[derive(Debug, Clone)]
+pub(crate) struct TerminalWrite {
+    pub(crate) state: TurnState,
+    pub(crate) failure_message: Option<String>,
+    pub(crate) structured_output: Option<serde_json::Value>,
+}
+
 #[derive(Default)]
 pub(crate) struct InMemoryDb {
     pub(crate) topics: HashMap<Uuid, Topic>,
@@ -634,6 +648,7 @@ impl MockStorage {
             remove_completed_turn_on_read: AtomicBool::new(false),
             fail_turn_state_writes: AtomicBool::new(false),
             turn_state_write_calls: AtomicUsize::new(0),
+            terminal_writes: std::sync::Mutex::new(Vec::new()),
             idle_thread_state_write_calls: AtomicUsize::new(0),
             fail_inbound_audit_writes: AtomicBool::new(false),
             fail_append_message_at: AtomicUsize::new(0),
@@ -658,6 +673,9 @@ impl MockStorage {
             approved_write_started: Notify::new(),
             interrupted_turn_writes: AtomicUsize::new(0),
             pause_structured_output_writes: AtomicBool::new(false),
+            pause_after_enqueue: AtomicBool::new(false),
+            enqueue_committed: tokio::sync::Notify::new(),
+            enqueue_release: tokio::sync::Notify::new(),
             structured_output_write_started: Notify::new(),
             structured_output_write_release: Notify::new(),
             require_result_working_directory: AtomicBool::new(false),
@@ -735,6 +753,26 @@ impl MockStorage {
     /// Refuse every tool-call settlement from now on.
     pub(crate) fn fail_tool_call_settlement(&self) {
         self.fail_tool_call_settlement.store(true, Ordering::SeqCst);
+    }
+
+    /// Each terminal state written so far, with what the turn's row held
+    /// as it was written: what a reader that met that state first found.
+    pub(crate) fn terminal_writes(&self) -> Vec<TerminalWrite> {
+        self.terminal_writes.lock().unwrap().clone()
+    }
+
+    /// Hold the next queued input after its row is committed, as a slow
+    /// store would, until `release_enqueue`.
+    pub(crate) fn pause_after_enqueue(&self) {
+        self.pause_after_enqueue.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) async fn wait_for_enqueue(&self) {
+        self.enqueue_committed.notified().await;
+    }
+
+    pub(crate) fn release_enqueue(&self) {
+        self.enqueue_release.notify_one();
     }
 
     pub(crate) fn pause_structured_output_writes(&self) {
@@ -2664,6 +2702,24 @@ impl TurnStore for MockStorage {
         turn: NewTurn,
         attribution: swage_storage::model::TurnAttribution,
     ) -> Result<Turn, StorageError> {
+        // As the store does, a live turn is not registered while messages
+        // wait in its session's queue.
+        if !turn.state.is_terminal() {
+            let db = self.db.lock().await;
+            let session_id = db
+                .threads
+                .get(&turn.thread_id)
+                .map(|thread| thread.session_id);
+            if db
+                .turn_queue
+                .iter()
+                .any(|queued| Some(queued.session_id) == session_id)
+            {
+                return Err(StorageError::ConstraintViolation(
+                    "conversation already has messages waiting for its next turn".into(),
+                ));
+            }
+        }
         self.insert_turn(Uuid::new_v4(), turn, attribution).await
     }
 
@@ -2739,6 +2795,11 @@ impl TurnStore for MockStorage {
         if let Some(turn) = db.turns.get_mut(&id) {
             if state.is_terminal() {
                 turn.completed_at = Some(chrono::Utc::now());
+                self.terminal_writes.lock().unwrap().push(TerminalWrite {
+                    state: state.clone(),
+                    failure_message: turn.failure_message.clone(),
+                    structured_output: turn.structured_output.clone(),
+                });
             }
             turn.state = state;
         }
@@ -3037,6 +3098,7 @@ impl MessageStore for MockStorage {
             swage_storage::QueuedInputAdmission::Discarded => {
                 db.messages.retain(|message| !awaiting(message));
             }
+            swage_storage::QueuedInputAdmission::Unreached => {}
         }
         if refused {
             for (_, account) in db
@@ -3996,7 +4058,7 @@ fn enqueue_mock_turn_input(
         turn_options: input.turn_options,
         delivery_targets: input.delivery_targets,
         attended: input.attended,
-        unattended_only: input.unattended_only,
+        own_turn: input.own_turn,
         client_id: input.client_id,
         id: Uuid::new_v4(),
         session_id: input.session_id,
@@ -4030,8 +4092,12 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         &self,
         input: swage_storage::NewQueuedTurnInput,
     ) -> Result<swage_storage::QueuedTurnInput, StorageError> {
-        let mut db = self.db.lock().await;
-        Ok(enqueue_mock_turn_input(&mut db, input))
+        let queued = enqueue_mock_turn_input(&mut *self.db.lock().await, input);
+        if self.pause_after_enqueue.swap(false, Ordering::SeqCst) {
+            self.enqueue_committed.notify_one();
+            self.enqueue_release.notified().await;
+        }
+        Ok(queued)
     }
 
     async fn enqueue_delegation_continuation(
@@ -4082,14 +4148,18 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         Ok(enqueue_mock_turn_input(&mut db, input))
     }
 
-    async fn is_queued_api_turn(&self, turn_id: Uuid) -> Result<bool, StorageError> {
+    async fn queued_api_request(
+        &self,
+        turn_id: Uuid,
+    ) -> Result<Option<swage_storage::QueuedApiRequest>, StorageError> {
         Ok(self
             .db
             .lock()
             .await
             .turn_queue
             .iter()
-            .any(|input| input.reserved_turn_id() == Some(turn_id)))
+            .any(|input| input.reserved_turn_id() == Some(turn_id))
+            .then_some(swage_storage::QueuedApiRequest::Waiting))
     }
 
     async fn list_queued_turn_inputs(

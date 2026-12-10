@@ -12,13 +12,13 @@ use crate::thread_selection::resolve_thread_for_session;
 
 /// Map a placeholder-turn insertion failure to a gateway error.
 ///
-/// The turns table carries a partial unique index admitting one non-terminal
-/// turn per thread. The in-memory pre-check below catches the common case,
-/// but two automated runs racing on a shared continuation session can both
-/// pass it and collide on the insert. That collision is an overlap, not an
-/// internal fault, so it becomes `TurnInProgress` — never a raw
-/// `UNIQUE constraint failed: turns.thread_id` surfaced to a caller or a
-/// run record. This mirrors the interactive turn path's
+/// The store registers a live turn only where its session is free: no turn
+/// live on any of its threads and no message waiting in its queue. The
+/// in-memory pre-check below catches the common case, but two automated runs
+/// racing on a shared continuation session can both pass it, and a message
+/// can be queued in between. The store's refusal is that overlap, not an
+/// internal fault, so it becomes `TurnInProgress` and the caller queues
+/// behind. This mirrors the interactive turn path's
 /// `map_turn_creation_error`.
 fn map_placeholder_turn_creation_error(error: StorageError, session_id: Uuid) -> GatewayError {
     match error {

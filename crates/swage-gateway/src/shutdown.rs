@@ -228,6 +228,16 @@ async fn recover_orphaned_turns_with_lifetime(
                         storage
                             .update_turn_state(turn.id, TurnState::Interrupted)
                             .await?;
+                        // A drain cut off before its turn admitted the
+                        // queued messages leaves them unadmitted; their
+                        // accounts say so rather than wait on a turn that
+                        // has ended.
+                        storage
+                            .settle_queued_input(
+                                turn.id,
+                                swage_storage::QueuedInputAdmission::Unreached,
+                            )
+                            .await?;
                     }
                 }
             }
@@ -399,7 +409,7 @@ async fn resume_delegating_parent(
         .enqueue_delegation_continuation(
             parent.id,
             NewQueuedTurnInput {
-                unattended_only: false,
+                own_turn: false,
                 requested_model: None,
                 turn_options: None,
                 delivery_targets,
@@ -709,6 +719,74 @@ mod tests {
         assert_eq!(n_interrupted, 2, "2 orphaned turns should be Interrupted");
         assert_eq!(n_completed, 1, "Completed turn should be unchanged");
         assert_eq!(n_processing, 0, "no turns should remain Processing");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recovery_accounts_queued_input_a_cut_off_drain_never_admitted() {
+        use swage_storage::store::{SessionStore, ThreadStore, TopicStore, TurnQueueStore};
+        use swage_storage::turn_input_account::InputOutcome;
+
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let topic = TopicStore::general_scope(storage.as_ref()).await.unwrap();
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap();
+        let thread = ThreadStore::create(
+            storage.as_ref(),
+            swage_storage::model::NewThread {
+                session_id: session.id,
+                agent_id: "gateway".into(),
+            },
+        )
+        .await
+        .unwrap();
+        storage
+            .enqueue_turn_input(NewQueuedTurnInput {
+                own_turn: false,
+                requested_model: None,
+                turn_options: None,
+                delivery_targets: Vec::new(),
+                attended: true,
+                client_id: None,
+                session_id: session.id,
+                thread_id: thread.id,
+                origin: MessageOrigin::User,
+                content: "cut off".into(),
+                attachments: Vec::new(),
+                schedule_run_id: None,
+                channel_message_ids: Vec::new(),
+            })
+            .await
+            .unwrap();
+        // The drain's transaction committed; the gateway stopped before its
+        // turn admitted the input.
+        let drained = storage
+            .drain_queued_turn_inputs(session.id, "gateway")
+            .await
+            .unwrap()
+            .unwrap();
+
+        recover_orphaned_turns(
+            &*storage,
+            &*storage,
+            &MessageRouter::new(storage.clone(), None),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            storage
+                .get_turn(drained.turn.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            TurnState::Interrupted
+        );
+        let accounts = storage.turn_input_accounts(drained.turn.id).await.unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].outcome, InputOutcome::Refused);
     }
 
     #[tokio::test]
@@ -1122,7 +1200,7 @@ mod tests {
         for (origin, attended, delivery_targets) in inputs {
             storage
                 .enqueue_turn_input(NewQueuedTurnInput {
-                    unattended_only: false,
+                    own_turn: false,
                     requested_model: None,
                     turn_options: None,
                     delivery_targets: delivery_targets.clone(),
@@ -1372,7 +1450,7 @@ mod tests {
         ] {
             storage
                 .enqueue_turn_input(NewQueuedTurnInput {
-                    unattended_only: false,
+                    own_turn: false,
                     requested_model: None,
                     turn_options: None,
                     delivery_targets,
@@ -1470,7 +1548,7 @@ mod tests {
             .unwrap();
         let rows = storage.list_pending_channel_messages().await.unwrap();
         let input = NewQueuedTurnInput {
-            unattended_only: false,
+            own_turn: false,
             requested_model: None,
             turn_options: None,
             delivery_targets: Vec::new(),
@@ -1945,7 +2023,7 @@ mod tests {
         for (attended, target) in [(true, chat("person")), (false, chat("channel"))] {
             storage
                 .enqueue_turn_input(NewQueuedTurnInput {
-                    unattended_only: false,
+                    own_turn: false,
                     requested_model: None,
                     turn_options: None,
                     delivery_targets: vec![target],

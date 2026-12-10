@@ -652,7 +652,7 @@ mod approval_tests {
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
-            records_failure_explanation: false,
+            failure_explanation: None,
         };
         let execution = TurnExecutionContext {
             session_id: session.id,
@@ -1208,7 +1208,7 @@ mod approval_tests {
                 delegation_handler: Some(Arc::new(ErroredDelegation(child_error.to_owned()))),
                 context_transfer_config: swage_config::ContextTransferConfig::default(),
                 compaction_summariser: None,
-                records_failure_explanation: false,
+                failure_explanation: None,
             };
             let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
             let running = agent.process_turn_streaming(
@@ -1531,7 +1531,7 @@ mod compaction_caller_tests {
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
-            records_failure_explanation: false,
+            failure_explanation: None,
         };
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
 
@@ -1818,11 +1818,9 @@ pub struct Agent {
     /// the embedder serves summaries through its own step; otherwise the
     /// turn's provider writes it.
     pub(crate) compaction_summariser: Option<Arc<dyn crate::compaction::CompactionSummariser>>,
-    /// Whether this agent records why its turn failed. A delegated child
-    /// does: nothing else settles its turn. A conversation's turn does not:
-    /// the gateway records the explanation it shows the person, and a turn
-    /// keeps the first explanation recorded.
-    pub(crate) records_failure_explanation: bool,
+    /// How a failed turn's explanation is worded where the embedder shows
+    /// the person its own wording; otherwise the agent's own is recorded.
+    pub(crate) failure_explanation: Option<Arc<dyn crate::failure_explanation::FailureExplanation>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1996,12 +1994,13 @@ impl Agent {
                     context
                 }
                 Err(error) => {
-                    self.fail_turn_and_idle(turn.id, thread_id, &error.to_string())
-                        .await;
-                    let _ = event_tx.send(AgentEvent::Error {
+                    let failed = AgentEvent::Error {
                         message: error.to_string(),
                         provider_failure: false,
-                    });
+                    };
+                    self.fail_turn_and_idle(turn.id, thread_id, &error.to_string(), &failed)
+                        .await;
+                    let _ = event_tx.send(failed);
                     return Err(error);
                 }
             }
@@ -2826,9 +2825,28 @@ impl Agent {
             None
         };
 
-        // 11. Store the response and the terminal state. Usage was stored as
-        // each round reported it.
+        // 11. Store the response, the structured result it was asked for and
+        // then the terminal state, so no reader finds the turn completed
+        // without them. Usage was stored as each round reported it.
         self.storage.update_response(turn.id, &safe_content).await?;
+        // The structured result is the work asked for: a turn that cannot
+        // keep it fails, saying so.
+        if let Some(structured) = structured_output.as_ref()
+            && let Err(error) = self
+                .storage
+                .update_structured_output(turn.id, structured)
+                .await
+        {
+            let message = format!("structured output could not be persisted: {error}");
+            let failed = AgentEvent::Error {
+                message: message.clone(),
+                provider_failure: false,
+            };
+            self.fail_turn_and_idle(turn.id, thread_id, &message, &failed)
+                .await;
+            let _ = event_tx.send(failed);
+            return Err(AgentError::StorageFailed(error));
+        }
         self.storage
             .update_turn_state(
                 turn.id,
@@ -3079,7 +3097,11 @@ impl Agent {
                             let failure = AgentError::ProviderFailed(
                                 swage_core::ProviderError::StreamError(message.clone()),
                             );
-                            self.fail_turn_and_idle(execution.turn_id, execution.thread_id, &failure.to_string()).await;
+                            let failed = AgentEvent::Error {
+                                message: message.clone(),
+                                provider_failure: true,
+                            };
+                            self.fail_turn_and_idle(execution.turn_id, execution.thread_id, &failure.to_string(), &failed).await;
                             let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                                 turn_id: execution.turn_id,
                                 round,
@@ -3087,10 +3109,7 @@ impl Agent {
                                     message: message.clone(),
                                 },
                             });
-                            let _ = event_tx.send(AgentEvent::Error {
-                                message: message.clone(),
-                                provider_failure: true,
-                            });
+                            let _ = event_tx.send(failed);
                             if let Err(error) = persisted {
                                 let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
                                     turn_id: execution.turn_id,
@@ -3105,7 +3124,11 @@ impl Agent {
                             let failure = AgentError::ProviderFailed(
                                 swage_core::ProviderError::ProviderAnomaly(message.clone()),
                             );
-                            self.fail_turn_and_idle(execution.turn_id, execution.thread_id, &failure.to_string()).await;
+                            let failed = AgentEvent::Error {
+                                message: message.clone(),
+                                provider_failure: true,
+                            };
+                            self.fail_turn_and_idle(execution.turn_id, execution.thread_id, &failure.to_string(), &failed).await;
                             let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                                 turn_id: execution.turn_id,
                                 round,
@@ -3113,10 +3136,7 @@ impl Agent {
                                     message: format!("provider response anomaly: {message}"),
                                 },
                             });
-                            let _ = event_tx.send(AgentEvent::Error {
-                                message: message.clone(),
-                                provider_failure: true,
-                            });
+                            let _ = event_tx.send(failed);
                             return Err(failure);
                         }
                         Some(StreamChunk::ToolUse { call_id, name, arguments }) if collect_tool_calls => {
@@ -5070,15 +5090,25 @@ impl Agent {
     /// returns an [`OutboundMessage`] with token counts.
     ///
     /// Mark turn as Failed and thread as Idle — used on error recovery paths.
-    /// Where this agent answers for its turn's explanation
-    /// (`records_failure_explanation`), `explanation` is recorded first, so
-    /// no reader finds the turn failed without why.
-    async fn fail_turn_and_idle(&self, turn_id: Uuid, thread_id: Uuid, explanation: &str) {
-        if self.records_failure_explanation
-            && let Err(error) = self
-                .storage
-                .record_turn_failure_message(turn_id, explanation)
-                .await
+    /// Why it failed is recorded first, so no reader finds the turn failed
+    /// without why: in the embedder's words for `failure`, the event that
+    /// tells it of the failure, or else as `explanation`.
+    async fn fail_turn_and_idle(
+        &self,
+        turn_id: Uuid,
+        thread_id: Uuid,
+        explanation: &str,
+        failure: &AgentEvent,
+    ) {
+        let explanation = self
+            .failure_explanation
+            .as_ref()
+            .and_then(|wording| wording.explain(failure))
+            .unwrap_or_else(|| explanation.to_owned());
+        if let Err(error) = self
+            .storage
+            .record_turn_failure_message(turn_id, &explanation)
+            .await
         {
             tracing::warn!(%turn_id, %error, "failed to record the turn's failure");
         }
@@ -5211,8 +5241,13 @@ impl Agent {
         let persisted = self
             .persist_terminal_response(execution, text, reply_events)
             .await;
-        self.fail_turn_and_idle(execution.turn_id, execution.thread_id, explanation)
-            .await;
+        self.fail_turn_and_idle(
+            execution.turn_id,
+            execution.thread_id,
+            explanation,
+            &failure,
+        )
+        .await;
         let _ = event_tx.send(failure);
         if let Err(error) = persisted {
             let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
@@ -5562,7 +5597,7 @@ mod judge_seam_tests {
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
-            records_failure_explanation: false,
+            failure_explanation: None,
         };
         let execution = TurnExecutionContext {
             session_id: session.id,

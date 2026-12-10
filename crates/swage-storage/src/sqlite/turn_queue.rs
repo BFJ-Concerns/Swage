@@ -3,13 +3,14 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use uuid::Uuid;
 
 use swage_core::StorageError;
 
 use crate::model::{
-    DrainedTurnQueue, Message, MessageOrigin, NewQueuedTurnInput, QueuedTurnInput, Turn, TurnState,
+    DrainedTurnQueue, Message, MessageOrigin, NewAuditEvent, NewQueuedTurnInput, QueuedApiRequest,
+    QueuedTurnInput, Turn, TurnState,
 };
 use crate::sqlite::SqliteStorage;
 use crate::sqlite::message::encode_attachments;
@@ -17,6 +18,74 @@ use crate::store::TurnQueueStore;
 use swage_core::Role;
 
 const COLUMNS: &str = "id, session_id, thread_id, seq, origin, content, attachments, created_at, schedule_run_id, attended, client_id, delivery_targets, requested_model, unattended_only, turn_options";
+
+/// The audit event recording an API request removed from its queue before
+/// it ran. It belongs to no conversation, so it outlives the one deleted.
+const DISCARDED_API_REQUEST: &str = "queued_request_discarded";
+
+/// Which queued rows a deletion takes with it, as an SQL condition on the
+/// queue's columns over the `?1` parameter.
+pub(super) enum QueueRemoval {
+    /// The conversation `?1` is deleted.
+    Conversation,
+    /// The topic `?1` is deleted, with its conversations.
+    Topic,
+    /// The thread `?1` is deleted.
+    Thread,
+}
+
+impl QueueRemoval {
+    fn rows(&self) -> &'static str {
+        match self {
+            Self::Conversation => "session_id = ?1",
+            Self::Topic => "session_id IN (SELECT id FROM sessions WHERE topic_id = ?1)",
+            Self::Thread => "thread_id = ?1",
+        }
+    }
+
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Conversation => "The conversation was deleted before this request ran.",
+            Self::Topic => {
+                "The topic holding the conversation was deleted before this request ran."
+            }
+            Self::Thread => "The thread was deleted before this request ran.",
+        }
+    }
+}
+
+/// Record each API request the deletion `removal` of `id` takes from the
+/// queue, so polling its turn ID still says what became of it. Call it in
+/// the deleting transaction, before the delete.
+pub(super) fn record_discarded_api_requests(
+    tx: &rusqlite::Transaction<'_>,
+    removal: QueueRemoval,
+    id: Uuid,
+) -> rusqlite::Result<()> {
+    let discarded = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT id FROM turn_queue WHERE unattended_only = 1 AND {}",
+            removal.rows()
+        ))?;
+        let rows = stmt.query_map(params![id.to_string()], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for turn_id in discarded {
+        super::audit::insert_audit_event(
+            tx,
+            NewAuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id: None,
+                entity_kind: "turn".into(),
+                entity_id: turn_id,
+                event_kind: DISCARDED_API_REQUEST.into(),
+                summary: removal.reason().into(),
+                metadata: serde_json::json!({}),
+            },
+        )?;
+    }
+    Ok(())
+}
 
 fn parse_uuid(value: &str) -> rusqlite::Result<Uuid> {
     value.parse::<Uuid>().map_err(|error| {
@@ -80,7 +149,7 @@ fn row_to_queued(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedTurnInput> {
             .transpose()?,
         channel_message_ids: Vec::new(),
         requested_model: row.get(12)?,
-        unattended_only: row.get(13)?,
+        own_turn: row.get(13)?,
         turn_options: row
             .get::<_, Option<String>>(14)?
             .map(|json| {
@@ -147,7 +216,7 @@ fn enqueue_inputs(
                     input.client_id.map(|id| id.to_string()),
                     serde_json::to_string(&input.delivery_targets).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
                     &input.requested_model,
-                    input.unattended_only,
+                    input.own_turn,
                     turn_options,
                 ],
             )?;
@@ -166,7 +235,7 @@ fn enqueue_inputs(
             turn_options: input.turn_options,
             delivery_targets: input.delivery_targets,
             attended: input.attended,
-            unattended_only: input.unattended_only,
+            own_turn: input.own_turn,
             client_id: input.client_id,
             id,
             session_id: input.session_id,
@@ -251,13 +320,29 @@ impl TurnQueueStore for SqliteStorage {
         }).await
     }
 
-    async fn is_queued_api_turn(&self, turn_id: Uuid) -> Result<bool, StorageError> {
-        self.with_conn(|conn| {
-            conn.query_row(
+    async fn queued_api_request(
+        &self,
+        turn_id: Uuid,
+    ) -> Result<Option<QueuedApiRequest>, StorageError> {
+        self.with_conn(move |conn| {
+            let id = turn_id.to_string();
+            let waiting: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM turn_queue WHERE id = ?1 AND unattended_only = 1)",
-                params![turn_id.to_string()],
+                params![id],
+                |row| row.get(0),
+            )?;
+            if waiting {
+                return Ok(Some(QueuedApiRequest::Waiting));
+            }
+            conn.query_row(
+                "SELECT summary FROM audit_events
+                 WHERE entity_kind = 'turn' AND entity_id = ?1 AND event_kind = ?2
+                 ORDER BY created_at DESC LIMIT 1",
+                params![id, DISCARDED_API_REQUEST],
                 |row| row.get(0),
             )
+            .optional()
+            .map(|reason| reason.map(|reason| QueuedApiRequest::Discarded { reason }))
         })
         .await
     }
@@ -302,8 +387,12 @@ impl TurnQueueStore for SqliteStorage {
                 return Ok(None);
             };
             let thread_id = first.thread_id;
-            // A session has one active turn, including on a sibling thread.
-            let live: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM turns JOIN threads ON threads.id = turns.thread_id WHERE threads.session_id = ?1 AND turns.state IN ('pending', 'processing', 'awaiting_approval', 'delegating'))", params![session_id.to_string()], |row| row.get(0))?;
+            // A session runs one turn at a time, whichever thread it is on.
+            let live: bool = tx.query_row(
+                &format!("SELECT {}", crate::sqlite::turn::session_has_live_turn("?1")),
+                params![session_id.to_string()],
+                |row| row.get(0),
+            )?;
             if live { return Ok(None); }
             let group_len = queued.iter()
                 .take_while(|item| item.shares_turn_with(first))
@@ -313,8 +402,9 @@ impl TurnQueueStore for SqliteStorage {
             let now = Utc::now();
             let now_str = now.to_rfc3339();
 
-            // The claim: the thread's one-live-turn index refuses a second
-            // live turn, in which case nothing here happened.
+            // The session was free above, inside this transaction; the
+            // thread's unique live-turn index still backs the insert, and a
+            // refusal there leaves nothing here done.
             let user_input = queued
                 .iter()
                 .map(|item| item.content.as_str())
@@ -562,7 +652,7 @@ mod tests {
 
     fn queued(session_id: Uuid, thread_id: Uuid, content: &str) -> NewQueuedTurnInput {
         NewQueuedTurnInput {
-            unattended_only: false,
+            own_turn: false,
             requested_model: None,
             turn_options: None,
             delivery_targets: Vec::new(),
@@ -829,13 +919,25 @@ mod tests {
                 .await
                 .is_err()
         );
+        // No live turn is registered while the continuation waits, so the
+        // other delegating parent is written as recovery would find it.
         let another_parent = storage
             .create_turn(NewTurn {
                 thread_id: thread,
                 agent_id: "gateway".into(),
-                state: TurnState::Delegating,
+                state: TurnState::Completed,
                 user_input: None,
                 parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let another_parent_id = another_parent.id.to_string();
+        storage
+            .with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE turns SET state = 'delegating', completed_at = NULL WHERE id = ?1",
+                    params![another_parent_id],
+                )
             })
             .await
             .unwrap();
@@ -1163,12 +1265,15 @@ mod tests {
             let input = storage
                 .enqueue_turn_input(NewQueuedTurnInput {
                     attended: false,
-                    unattended_only: true,
+                    own_turn: true,
                     ..queued(session_id, thread_id, text)
                 })
                 .await
                 .unwrap();
-            assert!(storage.is_queued_api_turn(input.id).await.unwrap());
+            assert_eq!(
+                storage.queued_api_request(input.id).await.unwrap(),
+                Some(QueuedApiRequest::Waiting)
+            );
             api_ids.push(input.id);
         }
         storage
@@ -1185,13 +1290,19 @@ mod tests {
         assert_eq!(drained.inputs.len(), 1);
         assert_eq!(drained.inputs[0].content, "API request");
         assert_eq!(drained.turn.id, api_ids[0]);
-        assert!(!storage.is_queued_api_turn(api_ids[0]).await.unwrap());
-        assert!(storage.is_queued_api_turn(api_ids[1]).await.unwrap());
+        assert_eq!(storage.queued_api_request(api_ids[0]).await.unwrap(), None);
+        assert_eq!(
+            storage.queued_api_request(api_ids[1]).await.unwrap(),
+            Some(QueuedApiRequest::Waiting)
+        );
         let waiting = storage.list_queued_turn_inputs(session_id).await.unwrap();
         assert_eq!(waiting.len(), 2);
         assert_eq!(waiting[1].content, "Browser request");
         assert!(waiting[1].attended);
-        assert!(!storage.is_queued_api_turn(waiting[1].id).await.unwrap());
+        assert_eq!(
+            storage.queued_api_request(waiting[1].id).await.unwrap(),
+            None
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1460,12 +1571,8 @@ mod tests {
         use crate::store::TurnStore;
 
         let (storage, session_id, thread_id) = session_and_thread().await;
-        storage
-            .enqueue_turn_input(queued(session_id, thread_id, "waiting"))
-            .await
-            .unwrap();
-        // A live turn holds the thread: the one-live-turn index refuses the
-        // drain's claim and the transaction rolls back whole.
+        // A live turn holds the session: the drain finds it and the
+        // transaction rolls back whole.
         storage
             .create_turn(NewTurn {
                 thread_id,
@@ -1474,6 +1581,10 @@ mod tests {
                 user_input: None,
                 parent_turn_id: None,
             })
+            .await
+            .unwrap();
+        storage
+            .enqueue_turn_input(queued(session_id, thread_id, "waiting"))
             .await
             .unwrap();
         assert!(
@@ -1757,6 +1868,144 @@ mod tests {
         assert_eq!(
             (latest.id, latest.state),
             (drained.turn.id, TurnState::Completed)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_turn_of_its_own_is_registered_while_messages_wait() {
+        use crate::model::NewTurn;
+        use crate::store::TurnStore;
+
+        let (storage, session_id, thread_id) = session_and_thread().await;
+        let sibling = ThreadStore::create(
+            &storage,
+            NewThread {
+                session_id,
+                agent_id: "gateway".into(),
+            },
+        )
+        .await
+        .unwrap();
+        storage
+            .enqueue_turn_input(queued(session_id, thread_id, "asked first"))
+            .await
+            .unwrap();
+        let direct = |thread_id| NewTurn {
+            thread_id,
+            agent_id: "gateway".into(),
+            state: TurnState::Pending,
+            user_input: Some("asked second".into()),
+            parent_turn_id: None,
+        };
+        for thread in [thread_id, sibling.id] {
+            assert!(matches!(
+                storage.create_turn(direct(thread)).await,
+                Err(StorageError::ConstraintViolation(_))
+            ));
+        }
+
+        let drained = storage
+            .drain_queued_turn_inputs(session_id, "gateway")
+            .await
+            .unwrap()
+            .expect("the waiting message drains first");
+        assert_eq!(drained.turn.user_input.as_deref(), Some("asked first"));
+        storage
+            .update_turn_state(drained.turn.id, TurnState::Completed)
+            .await
+            .unwrap();
+        storage.create_turn(direct(sibling.id)).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_api_request_deleted_with_its_conversation_says_so() {
+        let (storage, session_id, thread_id) = session_and_thread().await;
+        let api = storage
+            .enqueue_turn_input(NewQueuedTurnInput {
+                own_turn: true,
+                attended: false,
+                ..queued(session_id, thread_id, "from the API")
+            })
+            .await
+            .unwrap();
+        let person = storage
+            .enqueue_turn_input(queued(session_id, thread_id, "from the browser"))
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.queued_api_request(api.id).await.unwrap(),
+            Some(QueuedApiRequest::Waiting)
+        );
+
+        assert!(storage.delete_session(session_id).await.unwrap());
+
+        assert_eq!(
+            storage.queued_api_request(api.id).await.unwrap(),
+            Some(QueuedApiRequest::Discarded {
+                reason: "The conversation was deleted before this request ran.".into()
+            })
+        );
+        assert_eq!(storage.queued_api_request(person.id).await.unwrap(), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_api_request_deleted_with_its_topic_says_so() {
+        let (storage, session_id, thread_id) = session_and_thread().await;
+        let topic_id = storage
+            .get_session(session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .topic_id;
+        let api = storage
+            .enqueue_turn_input(NewQueuedTurnInput {
+                own_turn: true,
+                attended: false,
+                ..queued(session_id, thread_id, "from the API")
+            })
+            .await
+            .unwrap();
+
+        assert!(TopicStore::delete(&storage, topic_id).await.unwrap());
+
+        assert!(matches!(
+            storage.queued_api_request(api.id).await.unwrap(),
+            Some(QueuedApiRequest::Discarded { .. })
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn input_a_turn_never_reached_is_accounted_unadmitted_and_kept() {
+        use crate::model::QueuedInputAdmission;
+        use crate::store::MessageStore;
+        use crate::turn_input_account::InputOutcome;
+
+        let (storage, session_id, thread_id) = session_and_thread().await;
+        storage
+            .enqueue_turn_input(queued(session_id, thread_id, "cut off"))
+            .await
+            .unwrap();
+        let drained = storage
+            .drain_queued_turn_inputs(session_id, "gateway")
+            .await
+            .unwrap()
+            .unwrap();
+
+        storage
+            .settle_queued_input(drained.turn.id, QueuedInputAdmission::Unreached)
+            .await
+            .unwrap();
+
+        let accounts = storage.turn_input_accounts(drained.turn.id).await.unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].outcome, InputOutcome::Refused);
+        let messages = storage.list_messages_by_thread(thread_id).await.unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, drained.messages[0].id);
+        assert_eq!(messages[0].content, "cut off");
+        assert_eq!(
+            messages[0].history,
+            crate::model::MessageHistory::TranscriptOnly
         );
     }
 }

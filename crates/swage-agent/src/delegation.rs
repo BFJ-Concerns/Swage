@@ -529,14 +529,13 @@ impl DelegationExecutor {
             agent_config.max_output_retries = delegation_output.max_retries;
 
             // 5. Construct the target agent. Nothing but the child's own agent
-            // settles its turn once it runs, so the agent records why the turn
-            // failed before marking it failed: the conversation and the
-            // detached start reply read it there.
+            // settles its turn once it runs; it records why the turn failed,
+            // in its own words, before marking it failed: the conversation
+            // and the detached start reply read it there.
             let mut builder = AgentBuilder::new()
                 .config(agent_config)
                 .provider(self.provider.clone())
-                .storage(self.storage.clone())
-                .records_failure_explanation();
+                .storage(self.storage.clone());
 
             if let Some(dispatcher) = assembled.tool_dispatcher.or(target_tool_dispatcher) {
                 builder = builder.tool_dispatcher(dispatcher);
@@ -665,21 +664,8 @@ impl DelegationExecutor {
 
         match result {
             Ok(outbound) => {
-                if let Some(ref structured_output) = outbound.structured_output
-                    && let Err(error) = TurnStore::update_structured_output(
-                        self.storage.as_ref(),
-                        outbound.turn_id,
-                        structured_output,
-                    )
-                    .await
-                {
-                    tracing::warn!(
-                        %error,
-                        turn_id = %outbound.turn_id,
-                        "failed to persist delegated structured output"
-                    );
-                }
-                // Fold the child's spend into the delegating turn's billing
+                // The child's agent kept its structured output before it
+                // marked the turn completed. Fold the child's spend into the delegating turn's billing
                 // aggregate — the child's own tokens plus the child's own
                 // delegated aggregate, so multi-hop chains roll up
                 // transitively. Deliberately not update_tokens: the child's

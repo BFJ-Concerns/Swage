@@ -78,55 +78,49 @@ fn spawn_person_turn(
 ) {
     let state = state.clone();
     tokio::spawn(async move {
-        let queued_copy = input.clone();
-        let result = match crate::turn_queue::has_queued_input(&state, session_id).await {
-            Ok(true) => Err(GatewayError::TurnInProgress { session_id }),
-            Ok(false) => {
-                turn::process_person_turn(
-                    &state,
-                    session_id,
-                    thread_id,
-                    input,
-                    Arc::new(Mutex::new(SubscriptionState::for_session_relay())),
-                )
-                .await
-            }
-            Err(error) => {
-                crate::turn_queue::announce_turn_error(&state, session_id, None, &error).await;
-                return;
-            }
+        // A send that fails before it has a turn is that send's failure: it
+        // goes to the client that sent it, and any running turn carries on.
+        let send_failed = |error: GatewayError| {
+            let _ = tx.send(ServerEvent::Error {
+                code: error_codes::REQUEST_FAILED.to_string(),
+                message: error.to_string(),
+            });
         };
-        match result {
-            Ok(()) => {}
-            Err(GatewayError::TurnInProgress { .. }) => {
-                let thread = match crate::thread_selection::resolve_thread_for_session(
-                    state.storage.as_ref(),
-                    session_id,
-                    thread_id,
-                )
-                .await
-                {
-                    Ok(thread) => thread,
-                    Err(e) => {
-                        let _ = tx.send(ServerEvent::Error {
-                            code: error_codes::REQUEST_FAILED.to_string(),
-                            message: e.to_string(),
-                        });
-                        return;
-                    }
-                };
-                if let Err(e) =
-                    crate::turn_queue::queue_input(&state, session_id, thread.id, queued_copy).await
-                {
-                    let _ = tx.send(ServerEvent::Error {
-                        code: error_codes::REQUEST_FAILED.to_string(),
-                        message: e.to_string(),
-                    });
+        let found_holding =
+            match turn::claim_person_turn(&state, session_id, thread_id, &input).await {
+                Ok((turn, owner)) => {
+                    // How the turn ends reaches the views open on the session
+                    // as the turn hands the session on.
+                    let _ = turn::run_person_turn(
+                        &state,
+                        session_id,
+                        turn,
+                        owner,
+                        input,
+                        Arc::new(Mutex::new(SubscriptionState::for_session_relay())),
+                    )
+                    .await;
+                    return;
                 }
-            }
-            // How the turn ended reached the views open on the session as
-            // the turn handed the session on.
-            Err(_) => {}
+                Err(turn::PersonTurnRefusal::Held { turn_id }) => Some(turn_id),
+                Err(turn::PersonTurnRefusal::Queued) => None,
+                Err(turn::PersonTurnRefusal::Failed(error)) => return send_failed(error),
+            };
+        let thread = match crate::thread_selection::resolve_thread_for_session(
+            state.storage.as_ref(),
+            session_id,
+            thread_id,
+        )
+        .await
+        {
+            Ok(thread) => thread,
+            Err(error) => return send_failed(error),
+        };
+        if let Err(error) =
+            crate::turn_queue::queue_input(&state, session_id, thread.id, input, found_holding)
+                .await
+        {
+            send_failed(error);
         }
     });
 }

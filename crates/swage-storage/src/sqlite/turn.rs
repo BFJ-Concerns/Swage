@@ -166,6 +166,34 @@ fn row_to_turn(row: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
     })
 }
 
+/// The states in which a turn is live: running, or recorded and about to.
+pub(crate) const LIVE_TURN_STATES: &str =
+    "('pending', 'processing', 'awaiting_approval', 'delegating')";
+
+/// The session of the thread a new turn names, as an SQL expression over its
+/// `?2` parameter.
+const TARGET_SESSION: &str = "(SELECT session_id FROM threads WHERE id = ?2)";
+
+/// The conversation-wide live-turn rule, as an SQL condition: `session` (an
+/// SQL expression) has a live turn on any of its threads. A session runs one
+/// turn at a time; the per-thread unique index only backs this for a single
+/// thread.
+pub(crate) fn session_has_live_turn(session: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM turns JOIN threads ON threads.id = turns.thread_id
+                 WHERE threads.session_id = {session} AND turns.state IN {LIVE_TURN_STATES})"
+    )
+}
+
+/// Whether `session` cannot take a turn registered directly: a turn is live
+/// there, or messages wait in its queue for the turn the queue's drain starts.
+fn session_is_taken(session: &str) -> String {
+    format!(
+        "({} OR EXISTS (SELECT 1 FROM turn_queue WHERE session_id = {session}))",
+        session_has_live_turn(session)
+    )
+}
+
 // ---------------------------------------------------------------------------
 // TurnStore
 // ---------------------------------------------------------------------------
@@ -188,16 +216,14 @@ impl TurnStore for SqliteStorage {
 
             let targets = serde_json::to_string(&attribution.delivery_targets)
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+            // A live turn is registered only where the session is free: no
+            // turn live on any of its threads and no message waiting in its
+            // queue, which the session's next turn takes first.
             let inserted = conn.execute(
-                "INSERT INTO turns (id, thread_id, agent_id, user_input, state, created_at,
+                &format!("INSERT INTO turns (id, thread_id, agent_id, user_input, state, created_at,
                                     parent_turn_id, attended, delivery_targets, automation_owned, client_id)
                  SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
-                 WHERE ?12 OR NOT EXISTS (
-                    SELECT 1 FROM turns
-                    JOIN threads AS active ON active.id = turns.thread_id
-                    JOIN threads AS target ON target.id = ?2 AND target.session_id = active.session_id
-                    WHERE turns.state IN ('pending', 'processing', 'awaiting_approval', 'delegating')
-                 )",
+                 WHERE ?12 OR NOT {}", session_is_taken(TARGET_SESSION)),
                 params![
                     id.to_string(),
                     turn.thread_id.to_string(),
@@ -244,7 +270,9 @@ impl TurnStore for SqliteStorage {
             }))
         })
         .await?
-        .ok_or_else(|| StorageError::ConstraintViolation("conversation already has a live turn".into()))
+        .ok_or_else(|| StorageError::ConstraintViolation(
+                "conversation already has a live turn or messages waiting for its next".into(),
+            ))
     }
 
     async fn get_turn(&self, id: Uuid) -> Result<Option<Turn>, StorageError> {

@@ -256,7 +256,9 @@ impl MessageStore for SqliteStorage {
             let turn_id = turn_id.to_string();
             let refused = matches!(
                 admission,
-                QueuedInputAdmission::Refused | QueuedInputAdmission::Discarded
+                QueuedInputAdmission::Refused
+                    | QueuedInputAdmission::Discarded
+                    | QueuedInputAdmission::Unreached
             );
             match admission {
                 QueuedInputAdmission::Admitted(rows) => {
@@ -300,6 +302,7 @@ impl MessageStore for SqliteStorage {
                         params![turn_id],
                     )?;
                 }
+                QueuedInputAdmission::Unreached => {}
             }
             if refused {
                 tx.execute(
