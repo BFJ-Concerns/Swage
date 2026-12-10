@@ -1,4 +1,4 @@
-//! What the gateway found, when it started, about the machine it runs on.
+//! Capabilities of the gateway and its host.
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -40,4 +40,15 @@ pub struct HostSandboxResponse {
     /// start run without it, without asking anyone
     /// (`sandbox.allow_degraded_execution`).
     pub allow_degraded_execution: bool,
+}
+
+/// Capabilities available through the gateway's configured defaults.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, TS)]
+pub struct WorkflowCapabilitiesResponse {
+    pub text: bool,
+    pub vision: bool,
+    pub embeddings: bool,
+    pub image_generation: bool,
+    pub tts: bool,
+    pub transcription: bool,
 }

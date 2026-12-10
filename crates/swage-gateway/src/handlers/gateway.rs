@@ -11,8 +11,9 @@ use axum::{
     response::IntoResponse,
 };
 
+use swage_protocol::client::host::WorkflowCapabilitiesResponse;
+
 use crate::{
-    capabilities::WorkflowCapabilitiesResponse,
     error::{ApiError, Json},
     state::AppState,
 };

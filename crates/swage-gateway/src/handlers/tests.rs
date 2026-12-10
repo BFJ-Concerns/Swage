@@ -38,7 +38,10 @@ async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
             assert_eq!(headers["x-api-key"], "fixture-key");
             assert_eq!(headers["anthropic-version"], "2023-06-01");
             axum::Json(serde_json::json!({
-                "data": [{"id": "discovered-model", "display_name": "Discovered model"}],
+                "data": [
+                    {"id": "discovered-model", "display_name": "Discovered model"},
+                    {"id": "decoy", "display_name": "Decoy"}
+                ],
                 "has_more": false
             }))
         }),
@@ -80,7 +83,7 @@ async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
 
     let discovery = http
         .post(format!(
-            "{base_url}/api/settings/providers/anthropic/models"
+            "{base_url}/api/settings/providers/anthropic/models?q=decoy&q=discovered"
         ))
         .json(&swage_protocol::client::settings::SaveProviderSettings {
             adapter: None,
