@@ -1646,17 +1646,13 @@ pub trait WorkflowStore: Send + Sync {
         id: Uuid,
         account: serde_json::Value,
     ) -> Result<(), StorageError>;
-    /// Atomically cancel a parked run, attach its account, and settle any
-    /// journal entries the cancellation caught in flight. `false` means a
-    /// waker or another canceller moved the run first.
-    async fn try_cancel_parked_workflow_run(
+    /// Publish the outcome, account, and settled journal together.
+    /// A lost state claim leaves every record untouched.
+    async fn try_finalise_workflow_run(
         &self,
         id: Uuid,
-        account: serde_json::Value,
-        journal_error: Option<&str>,
-        journal_termination: Option<serde_json::Value>,
-        journal_metadata: std::collections::HashMap<Uuid, serde_json::Value>,
-    ) -> Result<bool, StorageError>;
+        finalisation: crate::model::WorkflowRunFinalisation,
+    ) -> Result<Option<Vec<WorkflowJournalRecord>>, StorageError>;
     /// A boot's interruption pass, in one transaction: every run still
     /// `running` is marked `interrupted` (the process that ran it is gone;
     /// the waker relaunches it by replay), and every run that was running
@@ -1866,13 +1862,6 @@ pub trait WorkflowStore: Send + Sync {
         id: Uuid,
         resolution: serde_json::Value,
     ) -> Result<(), StorageError>;
-    async fn cut_short_workflow_journal_entry(
-        &self,
-        id: Uuid,
-        termination: serde_json::Value,
-        error_message: &str,
-        terminal_metadata: Option<serde_json::Value>,
-    ) -> Result<WorkflowJournalRecord, StorageError>;
     async fn list_workflow_journal(
         &self,
         run_id: Uuid,
@@ -3805,14 +3794,11 @@ mod tests {
         ) -> Result<(), StorageError> {
             unimplemented!()
         }
-        async fn try_cancel_parked_workflow_run(
+        async fn try_finalise_workflow_run(
             &self,
             _: Uuid,
-            _: serde_json::Value,
-            _: Option<&str>,
-            _: Option<serde_json::Value>,
-            _: std::collections::HashMap<Uuid, serde_json::Value>,
-        ) -> Result<bool, StorageError> {
+            _: crate::model::WorkflowRunFinalisation,
+        ) -> Result<Option<Vec<WorkflowJournalRecord>>, StorageError> {
             unimplemented!()
         }
         async fn record_gateway_interruption(
@@ -4011,15 +3997,6 @@ mod tests {
             _: Uuid,
             _: serde_json::Value,
         ) -> Result<(), StorageError> {
-            unimplemented!()
-        }
-        async fn cut_short_workflow_journal_entry(
-            &self,
-            _: Uuid,
-            _: serde_json::Value,
-            _: &str,
-            _: Option<serde_json::Value>,
-        ) -> Result<WorkflowJournalRecord, StorageError> {
             unimplemented!()
         }
     }

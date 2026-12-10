@@ -4,7 +4,8 @@ use axum::extract::State;
 use serde_json::Value;
 use swage_protocol::client::workflow::{
     StartInlineWorkflowRunRequest, WorkflowBudget, WorkflowCallUsage, WorkflowCutShortCause,
-    WorkflowRunEnding, WorkflowRunState, WorkflowUsageUnavailableReason, WorkflowWorkerTermination,
+    WorkflowRunEnding, WorkflowRunState, WorkflowRunTerminalAccount,
+    WorkflowUsageUnavailableReason, WorkflowWorkerTermination,
 };
 use swage_storage::{
     NewWorkflowJournalIntent, NewWorkflowRun, SqliteStorage, Storage, TopicStore,
@@ -635,7 +636,7 @@ async fn a_failed_run_closes_started_entries_and_provider_rounds() {
         NewThread, NewTurn, ProviderRoundStore, SessionStore, ThreadStore, TurnState, TurnStore,
     };
 
-    let storage = SqliteStorage::in_memory().unwrap();
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
     let run = storage
         .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic.id))
@@ -646,7 +647,7 @@ async fn a_failed_run_closes_started_entries_and_provider_rounds() {
         .await
         .unwrap();
     let thread = ThreadStore::create(
-        &storage,
+        storage.as_ref(),
         NewThread {
             session_id: session.id,
             agent_id: session.agent_id.clone(),
@@ -670,14 +671,20 @@ async fn a_failed_run_closes_started_entries_and_provider_rounds() {
             seq: 1,
             kind: "agent_call".into(),
             args_hash: "fixture".into(),
-            request: serde_json::json!({"prompt": "work in flight"}),
+            request: serde_json::json!({"prompt": "work in flight", "provider_route": "routed"}),
             effect_kind: None,
             idempotency_key: None,
             target_kind: None,
         })
         .await
         .unwrap();
-    dispatch_attempt(&storage, intent.id, WorkflowAttemptCause::First, turn.id).await;
+    dispatch_attempt(
+        storage.as_ref(),
+        intent.id,
+        WorkflowAttemptCause::First,
+        turn.id,
+    )
+    .await;
     storage
         .open_provider_round(
             turn.id,
@@ -687,21 +694,64 @@ async fn a_failed_run_closes_started_entries_and_provider_rounds() {
         .await
         .unwrap();
     storage.update_tokens(turn.id, 5, 2).await.unwrap();
-    let ending = WorkflowRunEnding::Threw {
-        error: "script failed".into(),
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
+        Default::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let budget = WorkflowBudget {
+        max_total_tokens: Some(50),
+        per_route: [(
+            "routed".into(),
+            swage_protocol::client::workflow::WorkflowRouteBudget {
+                max_total_tokens: Some(20),
+                reserved_closing_tokens: Some(4),
+            },
+        )]
+        .into(),
+        ..Default::default()
     };
-
-    let account = super::account_for_run_end(&storage, run.id, ending.clone())
-        .await
-        .unwrap();
+    let outcome = || super::WorkflowRunOutcome {
+        expected_state: "running",
+        state: "failed",
+        output: None,
+        handover: None,
+        error: Some("script failed".into()),
+        cancellation: None,
+    };
+    assert!(
+        super::finalise_workflow_run(&state, run.id, &budget, outcome())
+            .await
+            .unwrap()
+    );
+    let record = storage.get_workflow_run(run.id).await.unwrap().unwrap();
+    let account: WorkflowRunTerminalAccount =
+        serde_json::from_value(record.terminal_account.unwrap()).unwrap();
     assert!(account.workers.failed.is_empty());
     assert_eq!(account.workers.cut_short.len(), 1);
-    let settled = storage
-        .list_workflow_journal(run.id)
-        .await
+    let journal = storage.list_workflow_journal(run.id).await.unwrap();
+    let terminal = journal
+        .iter()
+        .find(|entry| entry.kind == "terminal_budget")
         .unwrap()
-        .pop()
+        .result
+        .as_ref()
         .unwrap();
+    assert_eq!(terminal["remaining"], 50);
+    assert_eq!(
+        terminal["per_route"]["routed"],
+        serde_json::json!({
+            "spent": 7, "remaining": null, "closing_remaining": null, "usage_unavailable_calls": 1
+        })
+    );
+    let settled = journal
+        .iter()
+        .find(|entry| entry.id == intent.id)
+        .unwrap()
+        .clone();
     assert!(settled.completed_at.is_some());
     let projected = super::super::journal::journal_wire(settled, None).unwrap();
     assert_eq!(
@@ -722,12 +772,14 @@ async fn a_failed_run_closes_started_entries_and_provider_rounds() {
         serde_json::from_value::<WorkflowProviderRoundOutcome>(round.outcome).unwrap(),
         WorkflowProviderRoundOutcome::Interrupted,
     );
-    let again = super::account_for_run_end(&storage, run.id, ending)
-        .await
-        .unwrap();
+    assert!(
+        !super::finalise_workflow_run(&state, run.id, &budget, outcome())
+            .await
+            .unwrap()
+    );
     assert_eq!(
-        again.workers.cut_short[0].termination,
-        account.workers.cut_short[0].termination
+        storage.list_workflow_journal(run.id).await.unwrap().len(),
+        journal.len()
     );
 }
 

@@ -3153,6 +3153,28 @@ pub struct ProviderRoundText {
     pub text: String,
 }
 
+/// A run's outcome and the journal changes that must become visible with it.
+pub struct WorkflowRunFinalisation {
+    pub expected_state: &'static str,
+    pub state: &'static str,
+    pub output: Option<serde_json::Value>,
+    pub handover: Option<serde_json::Value>,
+    pub error: Option<String>,
+    pub account: serde_json::Value,
+    pub cut_short: Option<WorkflowCutShortSettlement>,
+    pub held_worker_closures: Vec<(NewWorkflowJournalIntent, serde_json::Value)>,
+    pub journal_len: usize,
+    pub journal_last_completion: u64,
+    pub budget_intent: NewWorkflowJournalIntent,
+    pub budget_reading: serde_json::Value,
+}
+
+pub struct WorkflowCutShortSettlement {
+    pub error: &'static str,
+    pub termination: serde_json::Value,
+    pub metadata: std::collections::HashMap<Uuid, serde_json::Value>,
+}
+
 #[derive(Clone, Debug)]
 pub struct NewWorkflowJournalIntent {
     pub run_id: Uuid,
