@@ -4,10 +4,13 @@ import re
 import sqlite3
 import sys
 from pathlib import Path
+from textwrap import indent
 
 
 SQLITE = Path(__file__).resolve().parents[1] / "crates/swage-storage/src/sqlite"
 STEPS = SQLITE / "release_steps"
+CARRIED = "pub(super) const CARRIED: &[Release] = &["
+ALIASES = "pub(super) const SCHEMA_UNCHANGED: &[SchemaUnchanged] = &["
 
 
 def definitions(sql):
@@ -21,13 +24,22 @@ def definitions(sql):
         ).fetchall()
 
 
-def alias(version, schema_of, indent=""):
-    return (
-        f'{indent}SchemaUnchanged {{\n'
-        f'{indent}    version: "{version}",\n'
-        f'{indent}    schema_of: "{schema_of}",\n'
-        f'{indent}}}'
-    )
+def array_entries(text, marker):
+    _, start, tail = text.partition(marker)
+    entries, end, _ = tail.partition("];")
+    if not start or not end:
+        sys.exit(f"could not locate the registry array {marker}")
+    return entries
+
+
+def append_entry(text, marker, entry):
+    existing = array_entries(text, marker)
+    if not existing:
+        updated = entry
+    else:
+        old = existing if existing.startswith("\n") else "\n" + indent(existing, "    ") + ",\n"
+        updated = old + indent(entry, "    ") + ",\n"
+    return text.replace(marker + existing + "];", marker + updated + "];", 1)
 
 
 def record(version):
@@ -36,41 +48,39 @@ def record(version):
 
     registry = SQLITE / "release_steps.rs"
     text = registry.read_text()
-    carried = text.partition("pub(super) const CARRIED:")[2].partition("];")[0]
-    releases = re.findall(r'include_str!\("release_steps/([0-9.]+)\.sql"\)', carried)
-    prefix, marker, aliases = text.partition(
-        "pub(super) const SCHEMA_UNCHANGED: &[SchemaUnchanged] = &["
+    carried = re.findall(
+        r'include_str!\("release_steps/([0-9.]+)\.sql"\)', array_entries(text, CARRIED)
     )
-    entries, end, remainder = aliases.partition("];")
-    if not releases or not marker or not end:
-        sys.exit("could not locate the release schema registry")
-    latest = releases[-1]
-
+    aliases = dict(re.findall(
+        r'version: "([0-9.]+)",\s+schema_of: "([0-9.]+)"', array_entries(text, ALIASES)
+    ))
     schema = (SQLITE / "schema.sql").read_text()
+    form = definitions(schema)
     recorded = STEPS / f"{version}.sql"
-    same_schema = definitions(schema) == definitions((STEPS / f"{latest}.sql").read_text())
-    versions = dict(re.findall(r'version: "([0-9.]+)",\s+schema_of: "([0-9.]+)"', entries))
-    if version in versions:
-        if not same_schema or versions[version] != latest or recorded.exists():
+    latest = carried[-1] if carried else None
+
+    if version in carried or version in aliases:
+        schema_of = aliases.get(version, version)
+        if definitions((STEPS / f"{schema_of}.sql").read_text()) != form:
             sys.exit(f"release {version} already names a different schema")
         return
-    if recorded.exists():
-        if definitions(recorded.read_text()) != definitions(schema):
-            sys.exit(f"release {version} already has a different schema")
-        return
-    if not same_schema:
-        recorded.write_text(schema)
+    if latest and definitions((STEPS / f"{latest}.sql").read_text()) == form:
+        if recorded.exists():
+            sys.exit(f"release {version} already has a schema snapshot")
+        entry = f'SchemaUnchanged {{\n    version: "{version}",\n    schema_of: "{latest}",\n}}'
+        registry.write_text(append_entry(text, ALIASES, entry))
         return
 
-    versions[version] = latest
-    if len(versions) == 1:
-        updated = alias(version, latest)
-    else:
-        updated = "\n" + "".join(
-            alias(release, schema_of, "    ") + ",\n"
-            for release, schema_of in versions.items()
-        )
-    registry.write_text(prefix + marker + updated + end + remainder)
+    if recorded.exists() and definitions(recorded.read_text()) != form:
+        sys.exit(f"release {version} already has a different schema")
+    if not recorded.exists():
+        recorded.write_text(schema)
+    entry = (
+        f'Release {{\n    version: "{version}",\n'
+        f'    definitions: include_str!("release_steps/{version}.sql"),\n'
+        '    step: &Step::BY_NAME,\n}'
+    )
+    registry.write_text(append_entry(text, CARRIED, entry))
 
 
 if __name__ == "__main__":

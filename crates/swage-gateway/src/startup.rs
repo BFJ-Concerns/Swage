@@ -2236,7 +2236,7 @@ mod tests {
         );
         assert!(refusal.contains("left as it was"), "{refusal}");
         assert!(
-            refusal.contains("carries forward a store whose schema is release 0.0.2's"),
+            refusal.contains("carries forward a store whose schema is release 0.0.2 or 0.0.3's"),
             "{refusal}"
         );
         assert!(

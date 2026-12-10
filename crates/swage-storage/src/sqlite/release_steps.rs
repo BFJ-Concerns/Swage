@@ -37,19 +37,16 @@
 //! - rows the next form builds from several of the previous one's
 //!   ([`Step::afterwards`]).
 //!
-//! Each release has one step, from the release before it, in the module
-//! `from_<that release>`. The step from the latest release reaches this
-//! build's schema and grows with every schema change until the next release
-//! is tagged; after that it is that release's step and is not edited again.
-//! The first change to the stored schema after a release records the
-//! release here: its `schema.sql` as tagged becomes
-//! `release_steps/<version>.sql`, and it joins [`CARRIED`] with a step
-//! module of its own. A store more than one release behind takes each step
-//! in turn. A release that shipped the latest entry's schema unchanged has
-//! no form of its own, so it takes no entry, file or step there: it is
-//! named in [`SCHEMA_UNCHANGED`], its stores take the step from the form
-//! they have, and that step goes on growing until a release ships a
-//! schema of its own.
+//! Each distinct form has one step. The step from the latest form reaches
+//! this build's schema and grows with each schema change until a release
+//! ships a distinct form. At that release cut, `just record-release-schema`
+//! saves the definitions and adds an entry to [`CARRIED`] with an empty
+//! step. The preceding step then carries stores into that release's form.
+//! A store more than one form behind takes each step in turn.
+//!
+//! A release that ships the latest form unchanged takes an entry in
+//! [`SCHEMA_UNCHANGED`]. Its stores take the step from the form they have,
+//! and that step grows until a release ships a distinct form.
 //!
 //! A release in the 0.x line before this build's is carried, and none
 //! further back. Keep each form in [`CARRIED`] as long as any supported
