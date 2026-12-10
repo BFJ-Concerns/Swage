@@ -295,9 +295,7 @@ mod tests {
     use rusqlite::Connection;
 
     use super::super::{carry, schema};
-    use super::{
-        CARRIED, NOT_CARRIED, NoDataRoot, SCHEMA_UNCHANGED, made_by_release, not_carried,
-    };
+    use super::{CARRIED, NOT_CARRIED, NoDataRoot, SCHEMA_UNCHANGED, made_by_release, not_carried};
 
     fn fingerprints() -> Vec<Vec<u8>> {
         CARRIED

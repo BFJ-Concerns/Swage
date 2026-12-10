@@ -836,7 +836,8 @@ mod tests {
     fn a_carried_store_holds_the_rows_in_the_next_form() {
         let (directory, path) = previous_store();
 
-        forward_to(&path, MADE_BY, 0, NEXT, &NoDataRoot).expect("the step decides every difference");
+        forward_to(&path, MADE_BY, 0, NEXT, &NoDataRoot)
+            .expect("the step decides every difference");
 
         assert_eq!(file_names(directory.path()), ["swage.db"]);
         let conn = Connection::open(&path).unwrap();
@@ -889,8 +890,10 @@ mod tests {
             ..MADE_BY[0]
         }];
 
-        let reason =
-            reason(forward_to(&path, by_name, 0, NEXT, &NoDataRoot).expect_err("names alone do not decide it"));
+        let reason = reason(
+            forward_to(&path, by_name, 0, NEXT, &NoDataRoot)
+                .expect_err("names alone do not decide it"),
+        );
 
         for undecided in [
             "notes.text is NOT NULL with no default",
@@ -959,7 +962,8 @@ mod tests {
             ..MADE_BY[0]
         }];
 
-        let reason = reason(forward_to(&path, wrong, 0, NEXT, &NoDataRoot).expect_err("an entry is wrong"));
+        let reason =
+            reason(forward_to(&path, wrong, 0, NEXT, &NoDataRoot).expect_err("an entry is wrong"));
 
         assert!(
             reason.contains("`left_behind` names notes.colour"),
@@ -1068,7 +1072,8 @@ mod tests {
         ];
 
         let reason = reason(
-            forward_to(&path, two_steps, 0, NEXT, &NoDataRoot).expect_err("the second step breaks a reference"),
+            forward_to(&path, two_steps, 0, NEXT, &NoDataRoot)
+                .expect_err("the second step breaks a reference"),
         );
 
         assert!(reason.contains("release 0.0.1-test"), "{reason}");
@@ -1158,7 +1163,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = store_in(directory.path(), RELEASE_FORM, RELEASE_ROWS, true);
 
-        let storage = SqliteStorage::open_among(&path, RELEASE, &NoDataRoot).expect("carried on opening");
+        let storage =
+            SqliteStorage::open_among(&path, RELEASE, &NoDataRoot).expect("carried on opening");
 
         assert_eq!(sessions(&storage).await, ["session-1"]);
     }
