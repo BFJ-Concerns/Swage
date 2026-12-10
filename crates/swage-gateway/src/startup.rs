@@ -1119,7 +1119,7 @@ fn unknown_store_refusal(store: &std::path::Path, release_schema: Option<&str>) 
     let carries = match carried.as_slice() {
         [] => String::new(),
         releases => format!(
-            " This build ({this}) carries forward a store whose schema is release {}'s.",
+            " This build ({this}) carries forward a store whose schema is that of release {}.",
             releases.join(" or ")
         ),
     };
@@ -2452,8 +2452,12 @@ mod tests {
             "{refusal}"
         );
         assert!(refusal.contains("left as it was"), "{refusal}");
+        let carried: Vec<&str> = swage_storage::SqliteStorage::carried_releases().collect();
         assert!(
-            refusal.contains("carries forward a store whose schema is release 0.0.2's"),
+            refusal.contains(&format!(
+                "carries forward a store whose schema is that of release {}.",
+                carried.join(" or ")
+            )),
             "{refusal}"
         );
         assert!(

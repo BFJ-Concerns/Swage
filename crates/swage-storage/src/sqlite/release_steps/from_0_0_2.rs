@@ -1,7 +1,8 @@
-//! The step from release 0.0.2 to the release after it.
+//! The step from the schema release 0.0.2 shipped, which 0.0.3 shipped
+//! unchanged, to the release after them.
 //!
-//! 0.0.2 stored the model chosen for a session as the person gave it, a
-//! catalogue key or an alias, and looked the name up at each turn. The next
+//! Both releases stored the model chosen for a session as the person gave
+//! it, a catalogue key or an alias, and looked the name up at each turn. The next
 //! form stores the key alone (`sessions.selected_model_id`), and holds a
 //! choice that named no one model in a column of its own
 //! (`sessions.unmatched_model_choice`). Which model a name meant is in the
