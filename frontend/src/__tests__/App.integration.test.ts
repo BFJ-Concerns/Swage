@@ -1490,6 +1490,57 @@ describe("App", () => {
     flushSync(() => document.querySelector<HTMLButtonElement>(".action.send")!.click());
   }
 
+  it("creates a conversation with the model and effort chosen in the composer", async () => {
+    const topic = makeTopic({ effective_default_model: "default-model" });
+    const defaultModel = {
+      provider_id: "local",
+      model_id: "default-model",
+      aliases: [],
+      generation_preset: null,
+      default_effort: null,
+    };
+    vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([topic]);
+    vi.mocked(conversationsApi.listConversations).mockResolvedValueOnce([]);
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValueOnce(makeSettings({
+      "default-model": defaultModel,
+      "chosen-model": { ...defaultModel, model_id: "chosen-model", default_effort: "low" },
+    }));
+    vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({
+      permission_preset: "workspace",
+      id: "conv-with-overrides",
+      topic_id: topic.id,
+      agent_id: "gateway",
+      agent_display_name: "Swage default",
+      created_at: "2026-04-07T12:03:00Z",
+      last_activity: "2026-04-07T12:03:00Z",
+    });
+
+    component = mount(App, { target: document.body });
+    await settleUi();
+    await startSessionInTopic(topic.id);
+
+    const model = document.querySelector<HTMLSelectElement>('select[aria-label="Model"]')!;
+    expect(model.value).toBe("default-model");
+    flushSync(() => {
+      model.value = "chosen-model";
+      model.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const effort = document.querySelector<HTMLSelectElement>('select[aria-label="Effort"]')!;
+    expect(effort.value).toBe("");
+    flushSync(() => {
+      effort.value = "high";
+      effort.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    sendDraft();
+
+    await vi.waitFor(() => {
+      expect(conversationsApi.createConversation).toHaveBeenCalledExactlyOnceWith(
+        topic.id, "chosen-model", null, "high",
+      );
+      expect(window.location.pathname).toBe("/conversations/conv-with-overrides");
+    });
+  });
+
   it("creates and navigates on the first send from a sidebar draft", async () => {
     const defaultTopic = makeTopic({ effective_default_model: "local:reasoning" });
     const created: ConversationResponse = { permission_preset: "workspace",
