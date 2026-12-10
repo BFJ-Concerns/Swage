@@ -619,9 +619,11 @@ async fn a_worker_the_run_cut_short_reads_cut_short_not_failed() {
     );
     assert_eq!(
         only_agent_call(&detail).usage,
-        WorkflowCallUsage::Unavailable {
-            reason: WorkflowUsageUnavailableReason::CallDidNotSettle,
-        }
+        WorkflowCallUsage::RecordedSpend {
+            tokens: 0,
+            incomplete: false,
+        },
+        "no provider round was opened before the run ended"
     );
 }
 
@@ -684,6 +686,7 @@ async fn a_failed_run_closes_started_entries_and_provider_rounds() {
         )
         .await
         .unwrap();
+    storage.update_tokens(turn.id, 5, 2).await.unwrap();
     let ending = WorkflowRunEnding::Threw {
         error: "script failed".into(),
     };
@@ -700,6 +703,14 @@ async fn a_failed_run_closes_started_entries_and_provider_rounds() {
         .pop()
         .unwrap();
     assert!(settled.completed_at.is_some());
+    let projected = super::super::journal::journal_wire(settled, None).unwrap();
+    assert_eq!(
+        projected.agent_call.unwrap().usage,
+        WorkflowCallUsage::RecordedSpend {
+            tokens: 7,
+            incomplete: true,
+        }
+    );
     let round = storage
         .list_provider_rounds_by_turn(turn.id)
         .await
@@ -796,6 +807,17 @@ async fn a_worker_cancelled_mid_round_reads_cut_short_not_failed() {
         },
         "a round that never came back reports no spend it cannot know"
     );
+    let terminal = storage
+        .list_workflow_journal(run.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.kind == "terminal_budget")
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(terminal["usage_unavailable_calls"], 1);
+    assert_eq!(terminal["remaining"], Value::Null);
     assert_eq!(
         call.dispatch
             .as_ref()

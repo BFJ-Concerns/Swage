@@ -258,7 +258,7 @@ pub(super) async fn launch_turn_runtime(
             model: Some(model_name.to_owned()),
             effort: effort
                 .as_ref()
-                .map(|resolved| resolved.clamped_to.unwrap_or(resolved.requested)),
+                .and_then(swage_core::ResolvedEffort::served_level),
             session_id: Some(session_id),
             thread_id: Some(thread_id),
             turn_id: Some(prepared_turn_id),
@@ -397,8 +397,7 @@ pub(super) async fn launch_turn_runtime(
             model: Some(model_name.to_owned()),
             effort: effort
                 .as_ref()
-                .filter(|resolved| resolved.control != swage_core::EffortControl::Omitted)
-                .map(|resolved| resolved.clamped_to.unwrap_or(resolved.requested)),
+                .and_then(swage_core::ResolvedEffort::served_level),
             session_id: Some(session_id),
             thread_id: Some(thread_id),
             turn_id: Some(prepared_turn_id),

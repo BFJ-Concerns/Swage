@@ -37,6 +37,15 @@ impl Effort {
         Effort::Max,
     ];
 
+    /// The level that spells "on" for a model whose control only switches
+    /// reasoning ([`EffortCapability::Switch`]). The vocabulary has no word
+    /// for "on": `off` switches such a model off and every other level
+    /// switches it on, so whatever has only "on" to record — a menu's On
+    /// choice, a listing that says reasoning starts on — writes this level.
+    /// It is the middle of the order, so that a setting kept after the
+    /// model gains named levels asks them for a middling depth.
+    pub const SWITCH_ON: Effort = Effort::Medium;
+
     /// The wire spelling, which is also the vocabulary users see.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -96,9 +105,10 @@ impl EffortCapability {
     pub fn levels_served_as_asked(&self) -> Vec<Effort> {
         let (mut levels, can_disable) = match self {
             Self::None => return Vec::new(),
-            // Every level reaches the switch as asked: `off` turns
-            // reasoning off and any other turns it on.
-            Self::Switch => return Effort::ALL.to_vec(),
+            // Only `off` reaches a switch as asked. Any other level turns
+            // reasoning on at the model's own depth, which is none of the
+            // named levels.
+            Self::Switch => return vec![Effort::Off],
             Self::Levels {
                 levels,
                 can_disable,
@@ -125,6 +135,21 @@ impl EffortCapability {
         levels.sort();
         levels.dedup();
         levels
+    }
+
+    /// What this control offers someone choosing an effort for the model.
+    pub fn choices(&self) -> EffortChoices {
+        match self {
+            // `off` is the one level a switch serves as asked.
+            Self::Switch => EffortChoices {
+                levels: self.levels_served_as_asked(),
+                switch_on: Some(Effort::SWITCH_ON),
+            },
+            Self::Levels { .. } | Self::Budget { .. } | Self::None => EffortChoices {
+                levels: self.levels_served_as_asked(),
+                switch_on: None,
+            },
+        }
     }
 
     /// A declaration that could not be honoured as written, named so the
@@ -162,6 +187,41 @@ impl EffortCapability {
             }
             EffortCapability::Switch | EffortCapability::None => Ok(()),
         }
+    }
+}
+
+/// What a model's effort control offers someone choosing an effort for it.
+/// A choice is always an [`Effort`]: a model whose reasoning only switches
+/// on or off gets no word of its own, and is told apart by `switch_on`.
+/// Whatever offers a model's effort, describes it, or checks a level
+/// against it reads these choices and not the capability behind them, so
+/// that a switch is offered the same way wherever it is met.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+pub struct EffortChoices {
+    /// The levels the model is served at as asked, lowest first, `off`
+    /// among them where its reasoning can be switched off. With
+    /// `switch_on` unset, a level outside the list is clamped to one in
+    /// it, and an empty list means the model takes no effort setting.
+    pub levels: Vec<Effort>,
+    /// Set where the model takes no level and its reasoning only switches
+    /// on or off: the level to write for "on" ([`Effort::SWITCH_ON`]).
+    /// `levels` is then `off` alone. Every other level switches the
+    /// model's reasoning on at a depth the model chooses, so a level read
+    /// back means "on" unless it is `off`, and is shown as the level that
+    /// was asked for wherever a level must be shown: no level is served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub switch_on: Option<Effort>,
+}
+
+impl EffortChoices {
+    /// Whether a request asking for `level` gets what it asked for: that
+    /// level, or, where reasoning only switches, on or off as the level
+    /// says. A level this refuses is clamped to another, or sent as
+    /// nothing where the model takes no effort setting.
+    pub fn serves(&self, level: Effort) -> bool {
+        self.switch_on.is_some() || self.levels.contains(&level)
     }
 }
 
@@ -320,6 +380,17 @@ pub struct ListedCapabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub reasoning_replay: Option<ReasoningReplay>,
+    /// Whether the model reasons at all. One that does not takes no
+    /// reasoning a plugin's step supplies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub reasons: Option<bool>,
+    /// Whether the model answers chat. An embedding, speech-recognition or
+    /// other model a conversation cannot run on does not, and is not
+    /// offered on its listing's word alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub answers_chat: Option<bool>,
 }
 
 impl ListedCapabilities {
@@ -339,6 +410,8 @@ impl ListedCapabilities {
             default_effort,
             effort_parameters,
             reasoning_replay,
+            reasons,
+            answers_chat,
         } = other;
         self.name = self.name.take().or(name);
         self.context_window = self.context_window.or(context_window);
@@ -349,6 +422,8 @@ impl ListedCapabilities {
         self.default_effort = self.default_effort.or(default_effort);
         self.effort_parameters = self.effort_parameters.take().or(effort_parameters);
         self.reasoning_replay = self.reasoning_replay.or(reasoning_replay);
+        self.reasons = self.reasons.or(reasons);
+        self.answers_chat = self.answers_chat.or(answers_chat);
     }
 
     /// The listing as Swage can honour it: an effort control or request
@@ -370,7 +445,7 @@ impl ListedCapabilities {
             self.effort_parameters = None;
         }
         if let (Some(level), Some(effort)) = (self.default_effort, &self.effort)
-            && !effort.levels_served_as_asked().contains(&level)
+            && !effort.choices().serves(level)
         {
             self.default_effort = None;
         }
@@ -820,8 +895,9 @@ pub struct SettingsResponse {
     pub providers: BTreeMap<String, ProviderSettings>,
     pub default_provider: String,
     pub models: BTreeMap<String, ModelSettings>,
-    /// Effort levels the configured provider serves for each catalogue entry.
-    pub model_effort_levels: BTreeMap<String, Vec<Effort>>,
+    /// What each catalogue entry offers someone choosing its effort, as the
+    /// configured provider serves it.
+    pub model_effort_choices: BTreeMap<String, EffortChoices>,
     pub default_model: String,
     pub generation_presets: HashMap<String, GenerationPresetConfig>,
     pub sandbox: SandboxConfig,
@@ -940,9 +1016,11 @@ pub struct ProviderCapabilitiesResponse {
     /// Whether the provider can be sent a model's earlier reasoning, and so
     /// whether a row's earlier-reasoning setting can be honoured.
     pub sends_earlier_reasoning: bool,
-    /// The effort levels each row's model is served at as asked, lowest
-    /// first; empty where the provider's requests carry no effort for it.
-    pub effort_levels: BTreeMap<String, Vec<Effort>>,
+    /// What each row's model offers someone choosing its effort: the
+    /// levels it is served at as asked, lowest first and empty where the
+    /// provider's requests carry no effort for it, and for a reasoning
+    /// switch the level that spells "on".
+    pub effort_choices: BTreeMap<String, EffortChoices>,
     /// Whether a model on the provider takes reasoning a plugin's step
     /// supplies, where its row sets nothing.
     pub accepts_supplied_reasoning: ProtocolDefault,
@@ -1086,6 +1164,47 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_reasoning_switch_is_offered_as_off_and_the_level_that_spells_on() {
+        let switch = EffortCapability::Switch.choices();
+        assert_eq!(switch.levels, [Effort::Off]);
+        assert_eq!(switch.switch_on, Some(Effort::SWITCH_ON));
+        assert_ne!(Effort::SWITCH_ON, Effort::Off);
+        assert!(Effort::ALL.into_iter().all(|level| switch.serves(level)));
+        assert_eq!(
+            serde_json::to_value(&switch).unwrap(),
+            serde_json::json!({"levels": ["off"], "switch_on": "medium"})
+        );
+
+        let named = EffortCapability::Levels {
+            levels: vec![Effort::High, Effort::Low],
+            can_disable: true,
+        }
+        .choices();
+        assert_eq!(named.levels, [Effort::Off, Effort::Low, Effort::High]);
+        assert_eq!(named.switch_on, None);
+        assert!(named.serves(Effort::Low) && !named.serves(Effort::Medium));
+        assert_eq!(
+            serde_json::to_value(&named).unwrap(),
+            serde_json::json!({"levels": ["off", "low", "high"]})
+        );
+
+        let none = EffortCapability::None.choices();
+        assert_eq!(none, EffortChoices::default());
+        assert!(!none.serves(Effort::Off));
+
+        // A listing's default for a switch stands whichever level spells it.
+        for default_effort in [Effort::Off, Effort::SWITCH_ON, Effort::High] {
+            let listed = ListedCapabilities {
+                effort: Some(EffortCapability::Switch),
+                default_effort: Some(default_effort),
+                ..ListedCapabilities::default()
+            }
+            .validated();
+            assert_eq!(listed.default_effort, Some(default_effort));
+        }
+    }
 
     #[test]
     fn effort_levels_are_ordered_lowest_first_and_spelled_on_the_wire() {

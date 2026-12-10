@@ -1925,6 +1925,150 @@ async fn a_tool_call_is_recorded_before_it_runs_and_settled_as_cancelled_on_canc
     );
 }
 
+/// A turn stopped while a tool runs saves its partial reply before it is
+/// recorded as ended, so a reader that finds the turn cancelled — or a task
+/// that goes no further than that write — finds the reply with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_stopped_during_a_tool_call_is_ended_only_with_its_reply_saved() {
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let provider = Arc::new(StreamingProvider::new(vec![vec![
+        StreamChunk::Delta {
+            content: "Looking into it".into(),
+        },
+        StreamChunk::ToolUse {
+            call_id: "call-hang".into(),
+            name: "hanging".into(),
+            arguments: json!({}),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse),
+        },
+    ]]));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dispatcher = ToolDispatcher::allow_all([Arc::new(HangingTool {
+        started: started.clone(),
+    }) as Arc<dyn Tool>]);
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(provider)
+        .storage(storage.clone())
+        .tool_dispatcher(dispatcher)
+        .build()
+        .expect("agent");
+
+    let request = test_request(topic.id, session.id, thread.id, "Hang", None);
+    let cancel = request.cancellation_token.clone();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let turn = tokio::spawn(async move { agent.process_turn_streaming(request, event_tx).await });
+
+    started.notified().await;
+    let turn_id = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .expect("turns")[0]
+        .id;
+    cancel.cancel();
+    // The task goes no further than the write that ends the turn.
+    loop {
+        let state = storage
+            .get_turn(turn_id)
+            .await
+            .expect("turn")
+            .expect("turn")
+            .state;
+        if state.is_terminal() {
+            turn.abort();
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let _ = turn.await;
+
+    let turn = storage
+        .get_turn(turn_id)
+        .await
+        .expect("turn")
+        .expect("turn");
+    assert_eq!(turn.state, TurnState::Cancelled);
+    assert_eq!(turn.assistant_response.as_deref(), Some("Looking into it"));
+    let messages = storage
+        .list_messages_by_thread(thread.id)
+        .await
+        .expect("messages");
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.role == Role::Assistant && message.content == "Looking into it"),
+        "{messages:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_call_cut_off_by_shutdown_is_settled_as_interrupted_with_its_turn() {
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let provider = Arc::new(StreamingProvider::new(vec![vec![
+        StreamChunk::ToolUse {
+            call_id: "call-hang".into(),
+            name: "hanging".into(),
+            arguments: json!({}),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse),
+        },
+    ]]));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dispatcher = ToolDispatcher::allow_all([Arc::new(HangingTool {
+        started: started.clone(),
+    }) as Arc<dyn Tool>]);
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(provider)
+        .storage(storage.clone())
+        .tool_dispatcher(dispatcher)
+        .build()
+        .expect("agent");
+
+    let request = test_request(topic.id, session.id, thread.id, "Hang", None);
+    let cancel = request.cancellation_token.clone();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let turn = tokio::spawn(async move { agent.process_turn_streaming(request, event_tx).await });
+
+    started.notified().await;
+    let turn_id = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .expect("turns")[0]
+        .id;
+    // The gateway's shutdown records the turn interrupted, then wakes the
+    // token a stop would.
+    storage
+        .update_turn_state(turn_id, TurnState::Interrupted)
+        .await
+        .expect("interrupted");
+    cancel.cancel();
+    let outcome = turn.await.expect("turn task");
+    assert!(matches!(outcome, Err(AgentError::Cancelled)), "{outcome:?}");
+
+    let turn = storage
+        .get_turn(turn_id)
+        .await
+        .expect("turn")
+        .expect("turn");
+    assert_eq!(turn.state, TurnState::Interrupted);
+    let settled = storage
+        .list_tool_calls_by_turn(turn_id)
+        .await
+        .expect("calls");
+    assert_eq!(
+        settled[0].status.as_deref(),
+        Some(swage_storage::store::INTERRUPTED_TOOL_STATUS)
+    );
+    assert_eq!(
+        settled[0].result.as_deref(),
+        Some(swage_storage::store::INTERRUPTED_TOOL_RESULT)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_settled_tool_call_keeps_the_raw_result_and_the_scanned_model_result() {
     let (storage, topic, session, thread) = setup_conversation("agent-a").await;

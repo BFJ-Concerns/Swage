@@ -469,11 +469,12 @@ mod tests {
             unimplemented!()
         }
 
-        async fn create_branch(
+        async fn create_branch_beside(
             &self,
             _parent_thread_id: Uuid,
             _branched_from_message_id: Uuid,
             _before: bool,
+            _unsettled_turn: Option<Uuid>,
         ) -> Result<swage_storage::ThreadBranch, StorageError> {
             unimplemented!()
         }
@@ -635,26 +636,24 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn cancel_thread_id_annotation_scopes_to_annotated_thread() {
-        // Set up two threads for agent-b — the annotation should scope
-        // interruption to only the annotated thread.
-        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
-        let topic = TopicStore::general_scope(storage.as_ref()).await.unwrap();
+        let (storage, turn_a_id) = setup_with_turn("agent-b").await;
+        let turn_a = storage.get_turn(turn_a_id).await.unwrap().unwrap();
+        let thread_a = ThreadStore::get(storage.as_ref(), turn_a.thread_id)
+            .await
+            .unwrap()
+            .unwrap();
 
-        let session = storage
+        // The same agent can have another live turn in a separate session.
+        let topic = TopicStore::general_scope(storage.as_ref()).await.unwrap();
+        let other_session = storage
             .create_session(NewSession {
                 agent_id: "agent-b".into(),
                 ..swage_storage::fixtures::new_session(topic.id)
             })
             .await
             .unwrap();
-
-        // Thread A — the annotated target.
-        let (thread_a, turn_a) =
-            create_processing_turn(storage.as_ref(), session.id, "agent-b").await;
-
-        // Thread B — should NOT be interrupted.
         let (_thread_b, turn_b) =
-            create_processing_turn(storage.as_ref(), session.id, "agent-b").await;
+            create_processing_turn(storage.as_ref(), other_session.id, "agent-b").await;
 
         // Create a delegate with _thread_id annotation pointing to thread_a.
         let delegate = storage

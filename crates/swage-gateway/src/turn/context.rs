@@ -64,9 +64,6 @@ pub(crate) fn build_assembly_elements(
             offered_tools.names,
             offered_tools.secret_reference_parameters,
         )),
-        Box::new(swage_context::current_time::CurrentTimeElement::new(
-            chrono::Utc::now(),
-        )),
         // Models arrive over the proxy bare: the norms their own harness
         // would have supplied come from the assembly, keyed by the coming
         // turn's model family.

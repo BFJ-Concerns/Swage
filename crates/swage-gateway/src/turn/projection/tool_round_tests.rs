@@ -4,7 +4,7 @@ use swage_storage::model::TurnState;
 use super::*;
 
 use crate::test_support::{
-    CapturingMultiRoundProvider, EchoMockTool, MultiRoundMockProvider, SwageHomeGuard,
+    CapturingMultiRoundProvider, MultiRoundMockProvider, SwageHomeGuard, echo_tool,
     make_state_with_capturing_tools, make_state_with_tool_provider_and_storage,
     make_state_with_tools,
 };
@@ -319,16 +319,15 @@ async fn second_tool_round_request_keeps_structured_tool_messages() {
     assert_eq!(requests.len(), 2, "expected two provider requests");
 
     let second = &requests[1];
-    // Orientation, working norms, the clock and the memory index stand
-    // before the user's turn, the tool call, and its result.
-    assert_eq!(second.messages.len(), 7);
+    // Orientation, working norms and the memory index stand before the
+    // user's turn, the tool call, and its result.
+    assert_eq!(second.messages.len(), 6);
     assert_eq!(second.messages[0].role(), Role::System);
     assert_eq!(second.messages[1].role(), Role::System);
     assert_eq!(second.messages[2].role(), Role::System);
-    assert_eq!(second.messages[3].role(), Role::System);
-    assert_eq!(second.messages[4].role(), Role::User);
-    assert_eq!(second.messages[5].role(), Role::Assistant);
-    assert_eq!(second.messages[6].role(), Role::User);
+    assert_eq!(second.messages[3].role(), Role::User);
+    assert_eq!(second.messages[4].role(), Role::Assistant);
+    assert_eq!(second.messages[5].role(), Role::User);
     assert!(
         second.messages.iter().any(|message| {
             message.role() == Role::System
@@ -453,7 +452,7 @@ async fn streamed_reasoning_text_is_never_sent_back_as_the_models_words() {
         crate::test_support::with_mock_provider_entries(config),
         state.active_provider(),
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
         ]),
     );
     let (tx, _rx) = mpsc::unbounded_channel();
@@ -531,7 +530,7 @@ async fn approval_resumption_keeps_structured_tool_messages() {
         runtime_config,
         state.active_provider(),
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
         ]),
     );
 

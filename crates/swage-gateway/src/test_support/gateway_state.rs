@@ -13,15 +13,13 @@ use swage_storage::store::{SessionStore, ThreadStore, TopicStore};
 use uuid::Uuid;
 
 use super::{
-    CapturingMultiRoundProvider, CapturingProvider, EchoMockTool, MockProvider, MockStorage,
-    MultiRoundMockProvider,
+    CapturingMultiRoundProvider, CapturingProvider, MockProvider, MockStorage,
+    MultiRoundMockProvider, echo_tool,
 };
-use crate::state::AppState;
+use crate::{fixtures::sandboxed_config_with_approvals, state::AppState};
 
 pub(crate) fn sandboxed_turn_config() -> swage_config::ResolvedConfig {
-    let mut config = swage_config::ResolvedConfig::default();
-    config.sandbox.enabled = true;
-    config
+    sandboxed_config_with_approvals(vec![])
 }
 
 /// Build an AppState with a pre-populated session and its default thread.
@@ -81,7 +79,7 @@ pub(crate) async fn make_state_with_provider_and_root(
 
     let storage_backend = Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>;
     let topic_store = Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>;
-    let config = swage_config::ResolvedConfig::default();
+    let config = sandboxed_turn_config();
     let tool_dispatcher = crate::tool::ToolDispatcher::allow_all(vec![]);
     let state = match config_root {
         Some(config_root) => AppState::new_with_config_root(
@@ -152,7 +150,7 @@ pub(crate) async fn make_state_with_config_and_storage(
 }
 
 pub(crate) fn codex_turn_config() -> swage_config::ResolvedConfig {
-    let mut config = swage_config::ResolvedConfig::default();
+    let mut config = sandboxed_turn_config();
     config.providers.entries.insert(
         "codex".into(),
         swage_config::ProviderEndpointConfig {
@@ -184,7 +182,7 @@ pub(crate) fn relative_path_to(directory: &std::path::Path) -> std::path::PathBu
     path.join(directory.strip_prefix("/").expect("absolute directory"))
 }
 
-/// Build an AppState with a multi-round provider and an EchoMockTool.
+/// Build an AppState with a multi-round provider and an echo tool.
 pub(crate) async fn make_state_with_tools(rounds: Vec<Vec<StreamChunk>>) -> (AppState, Uuid) {
     make_state_with_tool_provider(Arc::new(MultiRoundMockProvider::new(rounds))).await
 }
@@ -223,9 +221,9 @@ pub(crate) async fn make_state_with_tool_provider_and_storage(
         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
         Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
         provider,
-        swage_config::ResolvedConfig::default(),
+        sandboxed_turn_config(),
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
         ]),
         None,
     );
@@ -265,9 +263,9 @@ pub(crate) async fn make_state_with_capturing_tools(
         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
         Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
         Arc::new(provider) as Arc<dyn LlmProvider>,
-        swage_config::ResolvedConfig::default(),
+        sandboxed_turn_config(),
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
         ]),
         None,
     );
@@ -317,7 +315,7 @@ pub(crate) async fn make_state_offering_memory_read(
             finish_reason: None,
         },
     ]);
-    let mut config = swage_config::ResolvedConfig::default();
+    let mut config = sandboxed_turn_config();
     config.runtime.tools.permissions.allow = allow.iter().map(|tool| tool.to_string()).collect();
     config.runtime.tools.permissions.deny = deny.iter().map(|tool| tool.to_string()).collect();
     let state = AppState::for_test(
@@ -363,7 +361,7 @@ pub(crate) async fn make_state_with_capturing_approval_gated_echo(
         runtime_config,
         state.active_provider(),
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
         ]),
     );
     (state, session_id, captured)

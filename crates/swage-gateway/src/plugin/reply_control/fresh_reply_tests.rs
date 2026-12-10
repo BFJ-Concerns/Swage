@@ -740,15 +740,13 @@ async fn a_reply_that_answers_no_persons_request_has_nothing_to_ask_again() {
     let reply = conversation
         .storage
         .create_message(swage_storage::model::NewMessage {
-            thread_id: conversation.thread_id,
-            turn_id: None,
-            role: Role::Assistant,
-            origin: swage_protocol::client::conversation::MessageOrigin::Assistant,
-            delivered: false,
-            content: "A notice.".into(),
-            attachments: Vec::new(),
-            position: 10,
             agent_id: swage_storage::fixtures::FIXTURE_AGENT_ID.into(),
+            ..swage_storage::fixtures::new_message(
+                conversation.thread_id,
+                Role::Assistant,
+                "A notice.",
+                10,
+            )
         })
         .await
         .unwrap();
@@ -859,15 +857,19 @@ async fn step_failure_reports_on_the_reply_and_preserves_the_fallback() {
     let (ordinary_sent, reply_sent) = (&requests[0], &requests[1]);
     assert_eq!(reply_sent.messages.len(), ordinary_sent.messages.len());
     let kept = reply_sent.messages.len() - 2;
-    // Each request builds its messages afresh, so their ids and times, and
-    // the clock reading the context carries, differ.
+    // Each request builds its messages afresh, so their ids and times
+    // differ, and each turn's opening carries the time it began.
     let sent = |request: &swage_core::CompletionRequest| {
         request.messages[..kept]
             .iter()
             .map(|message| {
-                if message.text_content().starts_with("Current time: ") {
-                    return json!("the current time");
-                }
+                let parts = message
+                    .content()
+                    .iter()
+                    .filter(|part| swage_context::turn_time::turn_time_in(part).is_none())
+                    .cloned()
+                    .collect();
+                let message = swage_core::ChatMessage::new_parts(message.role(), parts);
                 let mut message = serde_json::to_value(message).unwrap();
                 let fields = message.as_object_mut().unwrap();
                 fields.remove("id");

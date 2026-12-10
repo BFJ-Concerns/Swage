@@ -103,13 +103,24 @@ impl Function {
 pub(crate) struct ScopedFunctions {
     topic_id: Option<Uuid>,
     by_function: BTreeMap<Function, BTreeMap<String, u32>>,
+    action_tools: std::collections::BTreeSet<String>,
 }
 
 impl PluginService {
     pub(crate) fn scoped_functions(&self, topic_id: Option<Uuid>) -> ScopedFunctions {
         let mut by_function = BTreeMap::<_, BTreeMap<_, _>>::new();
+        let mut action_tools = std::collections::BTreeSet::new();
         for (owner, plugin) in self.read().iter() {
             if let Some((active, _)) = plugin.eligible_execution(topic_id) {
+                action_tools.extend(
+                    active
+                        .manifest
+                        .provides
+                        .tools
+                        .iter()
+                        .filter(|tool| tool.action_argument.is_some())
+                        .map(|tool| tool.name.clone()),
+                );
                 for function in Function::provided_by(&active.manifest) {
                     by_function
                         .entry(function)
@@ -121,6 +132,7 @@ impl PluginService {
         ScopedFunctions {
             topic_id,
             by_function,
+            action_tools,
         }
     }
 }
@@ -270,12 +282,14 @@ impl PluginService {
         topic_id: Option<Uuid>,
         attribution: Option<CompletionAttribution>,
         conversation_position: Option<ConversationPosition>,
-        offered: impl Fn(&str) -> bool,
+        offered: impl Fn(&str, bool) -> bool,
     ) {
         let scoped = self.scoped_functions(topic_id);
         for function in scoped.functions().filter(|f| {
             f.kind == FunctionKind::Tool
-                && (f.private_to.is_some() || (attribution.is_some() && offered(&f.name)))
+                && (f.private_to.is_some()
+                    || (attribution.is_some()
+                        && offered(&f.name, scoped.action_tools.contains(&f.name))))
         }) {
             if registry.get(&function.name).is_some() {
                 continue;
@@ -525,7 +539,7 @@ pub(super) fn validate_functions(
                         let current = other.provides.tools.iter().find(|tool| tool.name == *name);
                         if public != current {
                             return Err(PluginServiceError::Refused(format!(
-                                "variants of tool '{name}' must declare the same description and parameters"
+                                "variants of tool '{name}' must declare the same description, parameters and action argument"
                             )));
                         }
                     }

@@ -115,24 +115,24 @@ fn settings_from_config(
         .map(|(id, model)| (id.clone(), ModelSettings::from(model.clone())))
         .collect();
 
-    let model_effort_levels = config
+    let model_effort_choices = config
         .models
         .every_row()
         .map(|(id, model)| {
-            let levels = config
+            let choices = config
                 .providers
                 .entries
                 .get(&model.provider_id)
                 .map_or(swage_core::EffortCapability::None, |provider| {
                     model.served_effort(&provider.protocol)
                 })
-                .levels_served_as_asked();
-            (id.clone(), levels)
+                .choices();
+            (id.clone(), choices)
         })
         .collect();
     Ok(SettingsResponse {
         providers,
-        model_effort_levels,
+        model_effort_choices,
         default_provider: config.providers.default.clone(),
         models,
         default_model: config.models.default.clone(),
@@ -278,7 +278,7 @@ fn install_snapshot(
     for key in [
         "providers",
         "models",
-        "model_effort_levels",
+        "model_effort_choices",
         "default_provider",
         "can_restart",
         "restart_required",
@@ -677,6 +677,29 @@ pub(crate) async fn change_catalogue(
         &mut swage_config::ModelListings,
     ) -> Result<SettingsEdit, ApiError>,
 ) -> Result<SettingsResponse, ApiError> {
+    let keys = crate::provider_keys::ProviderKeys::new(&state.secret_manager);
+    // Boxed: the change is a large future, and every settings surface
+    // awaits it.
+    Box::pin(change_catalogue_with_keys(
+        state, &keys, caller, entity, edit,
+    ))
+    .await
+}
+
+/// [`change_catalogue`] within an operation that has already read provider
+/// keys, such as a listing read, so applying the change reads none of them
+/// again. A change that writes a provider credential, or that finds a
+/// credential the keys read rotated since, reads afresh.
+pub(crate) async fn change_catalogue_with_keys(
+    state: &AppState,
+    keys: &crate::provider_keys::ProviderKeys,
+    caller: ConfigChangeCaller<'_>,
+    entity: SettingsEntity<'_>,
+    edit: impl FnOnce(
+        &mut SaveSettingsRequest,
+        &mut swage_config::ModelListings,
+    ) -> Result<SettingsEdit, ApiError>,
+) -> Result<SettingsResponse, ApiError> {
     // Serialise with every other writer of the configuration: settings
     // saves, security saves and permanent approvals.
     let _config_update = state.config_updates.lock().await;
@@ -909,6 +932,13 @@ pub(crate) async fn change_catalogue(
     };
     // An existing credential is rotated only once the configuration naming
     // it is written; a failed write leaves it as it was.
+    // Keys read before this change waited for the lock are reused only if
+    // no credential they read has changed since, here or anywhere else.
+    let keys = if credentials.is_empty() && keys.still_current().await {
+        keys.clone()
+    } else {
+        crate::provider_keys::ProviderKeys::new(&state.secret_manager)
+    };
     let mut failed_credentials = Vec::new();
     let mut rotations = HashMap::new();
     for (provider_id, write) in credentials {
@@ -923,7 +953,7 @@ pub(crate) async fn change_catalogue(
             )),
         }
     }
-    let provider = crate::startup::create_state_provider(state, &runtime_config).await;
+    let provider = crate::startup::create_state_provider(state, &runtime_config, &keys).await;
     let tool_dispatcher =
         crate::startup::build_tool_dispatcher(&runtime_config, state.storage.clone());
     // Keep observed speech failures until the voice configuration changes or a
@@ -939,7 +969,7 @@ pub(crate) async fn change_catalogue(
     } else {
         crate::startup::create_voice_provider(
             &runtime_config,
-            &state.secret_manager,
+            &keys,
             state.storage.as_ref(),
             state.provider_call_wrapper(),
         )
@@ -1049,9 +1079,12 @@ pub async fn discover_models(
     };
     let follows_listing = draft_api_key.is_none() && names_saved_endpoint(&provider);
 
-    let mut models = list_models(state, &provider_id, &provider, draft_api_key).await?;
+    // The listing request and the rebuild that follows it share one read
+    // of the provider's key.
+    let keys = crate::provider_keys::ProviderKeys::new(&state.secret_manager);
+    let mut models = list_models(state, &keys, &provider_id, &provider, draft_api_key).await?;
     if follows_listing {
-        listing_refresh::follow_listing(state, &provider_id, &provider, &models).await?;
+        listing_refresh::follow_listing(state, &keys, &provider_id, &provider, &models).await?;
     }
 
     if let Some(query) = query.filter(|q| !q.trim().is_empty()) {
@@ -1086,6 +1119,7 @@ pub(crate) fn same_endpoint(
 /// credential otherwise.
 pub(crate) async fn list_models(
     state: &AppState,
+    keys: &crate::provider_keys::ProviderKeys,
     provider_id: &str,
     provider: &swage_config::ProviderEndpointConfig,
     draft_api_key: Option<String>,
@@ -1099,6 +1133,7 @@ pub(crate) async fn list_models(
             let base_url = provider.request_base_url();
             let api_key = discovery_credential_for_endpoint(
                 state,
+                keys,
                 &provider_id,
                 &provider,
                 base_url,
@@ -1134,6 +1169,7 @@ pub(crate) async fn list_models(
                 })?;
             let api_key = discovery_credential_for_endpoint(
                 state,
+                keys,
                 &provider_id,
                 &provider,
                 base_url,
@@ -1155,6 +1191,7 @@ pub(crate) async fn list_models(
             let base_url = provider.request_base_url();
             let api_key = discovery_credential_for_endpoint(
                 state,
+                keys,
                 &provider_id,
                 &provider,
                 base_url,
@@ -1172,6 +1209,7 @@ pub(crate) async fn list_models(
             let base_url = provider.request_base_url();
             let api_key = discovery_credential_for_endpoint(
                 state,
+                keys,
                 &provider_id,
                 &provider,
                 base_url,
@@ -1236,11 +1274,11 @@ pub fn describe_provider_capabilities(
     request: ProviderCapabilitiesRequest,
 ) -> Result<ProviderCapabilitiesResponse, ApiError> {
     let protocol = configured_provider_protocol(&request.protocol)?;
-    let effort_levels = request
+    let effort_choices = request
         .models
         .into_iter()
         .map(|(key, model)| {
-            let levels = swage_config::ModelEndpointConfig {
+            let choices = swage_config::ModelEndpointConfig {
                 model_id: model.model_id,
                 capabilities: ModelCapabilitiesConfig {
                     effort: model.effort,
@@ -1255,8 +1293,8 @@ pub fn describe_provider_capabilities(
                 ..swage_config::ModelEndpointConfig::default()
             }
             .served_effort(&protocol)
-            .levels_served_as_asked();
-            (key, levels)
+            .choices();
+            (key, choices)
         })
         .collect();
     let protocol_default = |(answer, grounds): (bool, &str)| ProtocolDefault {
@@ -1265,7 +1303,7 @@ pub fn describe_provider_capabilities(
     };
     Ok(ProviderCapabilitiesResponse {
         sends_earlier_reasoning: protocol.supports_reasoning_replay(),
-        effort_levels,
+        effort_choices,
         accepts_supplied_reasoning: protocol_default(protocol.accepts_supplied_reasoning()),
         drops_earlier_reasoning: protocol_default(protocol.drops_earlier_reasoning()),
         carries_images: protocol.carries_images(),
@@ -1334,7 +1372,7 @@ fn settings_response_from_saved_config(
         providers,
         default_provider,
         models: models.into_iter().collect(),
-        model_effort_levels: Default::default(),
+        model_effort_choices: Default::default(),
         default_model,
         generation_presets: wire_from_config(generation_presets),
         sandbox: wire_from_config(sandbox),
@@ -1597,6 +1635,7 @@ async fn read_partial_config(
 
 async fn discovery_credential_for_endpoint(
     state: &AppState,
+    keys: &crate::provider_keys::ProviderKeys,
     provider_id: &str,
     provider: &swage_config::ProviderEndpointConfig,
     base_url: &str,
@@ -1604,7 +1643,8 @@ async fn discovery_credential_for_endpoint(
 ) -> Result<Option<String>, ApiError> {
     let api_key = match draft_api_key {
         Some(key) => Some(key),
-        None => crate::startup::provider_api_key(provider, &state.secret_manager)
+        None => keys
+            .key(provider)
             .await
             .map_err(|error| ApiError::validation(error.to_string()))?,
     };
@@ -1721,7 +1761,7 @@ mod tests {
 
         let settings = settings_from_config(config, false, false).unwrap();
         assert_eq!(
-            settings.model_effort_levels["gpt"],
+            settings.model_effort_choices["gpt"].levels,
             [
                 Effort::Off,
                 Effort::Minimal,
@@ -1732,17 +1772,17 @@ mod tests {
             ]
         );
         assert_eq!(
-            settings.model_effort_levels["declared"],
+            settings.model_effort_choices["declared"].levels,
             [Effort::Low, Effort::High]
         );
-        assert!(settings.model_effort_levels["plain"].is_empty());
+        assert!(settings.model_effort_choices["plain"].levels.is_empty());
         assert!(settings.models["gpt"].capabilities.effort.is_none());
         assert!(
             !install_snapshot(&settings, false)
                 .unwrap()
                 .as_object()
                 .unwrap()
-                .contains_key("model_effort_levels")
+                .contains_key("model_effort_choices")
         );
     }
 
@@ -1777,7 +1817,7 @@ mod tests {
         .unwrap();
         assert!(anthropic.sends_earlier_reasoning);
         assert_eq!(
-            anthropic.effort_levels["added"],
+            anthropic.effort_choices["added"].levels,
             [
                 Effort::Low,
                 Effort::Medium,
@@ -1786,7 +1826,7 @@ mod tests {
                 Effort::Max
             ]
         );
-        assert!(anthropic.effort_levels["budgeted"].is_empty());
+        assert!(anthropic.effort_choices["budgeted"].levels.is_empty());
 
         let plugin = describe_provider_capabilities(ProviderCapabilitiesRequest {
             protocol: ProviderProtocol::Plugin,
@@ -1800,8 +1840,12 @@ mod tests {
         assert!(!plugin.sends_earlier_reasoning);
         // A plugin's adapter is handed the resolved control whatever its
         // shape, and documents none of its own.
-        assert!(plugin.effort_levels["declared"].contains(&Effort::Xhigh));
-        assert!(plugin.effort_levels["undeclared"].is_empty());
+        assert!(
+            plugin.effort_choices["declared"]
+                .levels
+                .contains(&Effort::Xhigh)
+        );
+        assert!(plugin.effort_choices["undeclared"].levels.is_empty());
 
         // A row that sets neither reasoning answer takes its protocol's,
         // and the page is told what each rests on.
@@ -1855,11 +1899,18 @@ mod tests {
                 models: [("listed".to_string(), listed.clone())].into(),
             })
             .unwrap()
-            .effort_levels["listed"]
+            .effort_choices["listed"]
                 .clone()
         };
-        assert_eq!(served(ProviderProtocol::OpenAi), Effort::ALL.to_vec());
-        assert!(served(ProviderProtocol::OpenAiResponses).is_empty());
+        // A switch is offered as off and the level that spells on.
+        assert_eq!(
+            served(ProviderProtocol::OpenAi),
+            EffortCapability::Switch.choices()
+        );
+        assert_eq!(
+            served(ProviderProtocol::OpenAiResponses),
+            swage_core::EffortChoices::default()
+        );
     }
 
     #[tokio::test]

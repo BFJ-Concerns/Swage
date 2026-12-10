@@ -7,6 +7,7 @@
 //! This crate has no internal dependencies on other Swage crates. It serves
 //! as the foundation that all other crates build upon.
 
+pub mod action_argument;
 pub mod config;
 pub mod delivered_material;
 pub mod dispatch;
@@ -75,7 +76,9 @@ pub use request::{
 };
 pub use scope::ScopeLocation;
 pub use secret_masking::{REDACTED_SECRET, RegisteredSecretValues};
-pub use swage_protocol::client::settings::{Effort, EffortCapability, ReasoningReplay};
+pub use swage_protocol::client::settings::{
+    Effort, EffortCapability, EffortChoices, ReasoningReplay,
+};
 pub use tool::{
     CompactToolReplay, ReplayRetrieval, ToolCall, ToolDefinition, ToolResult,
     build_tool_round_messages, build_tool_round_messages_with_reasoning,

@@ -14,7 +14,6 @@ const HOSTILE_KEYWORDS: &[&str] = &[
     "allOf",
     "anyOf",
     "const",
-    "default",
     "dependentRequired",
     "dependentSchemas",
     "else",
@@ -270,6 +269,28 @@ mod tests {
     use serde_json::json;
 
     use super::{MAX_DESCRIBED_SCHEMA_CHOICES, provider_tool_schema};
+
+    #[test]
+    fn defaults_are_omitted_from_the_schema_and_validation_note() {
+        let projected = provider_tool_schema(&serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search query", "default": "example"},
+                "limit": {"type": "integer", "default": 5, "minimum": 1}
+            }
+        }));
+        assert_eq!(
+            projected["properties"]["query"],
+            serde_json::json!({
+                "type": "string", "description": "Search query"
+            })
+        );
+        let limit = &projected["properties"]["limit"];
+        assert!(limit.get("default").is_none());
+        let note = limit["description"].as_str().unwrap();
+        assert!(note.contains("minimum"), "{note}");
+        assert!(!note.contains("default"), "{note}");
+    }
 
     #[test]
     fn provider_tool_schema_strips_hostile_keywords_and_notes_local_validation() {

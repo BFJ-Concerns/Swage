@@ -946,7 +946,7 @@ mod approval_tests {
         let model_result = compact_tool_result_for_model_with_reference(
             &feedback,
             true,
-            tool_result_reference(&execution.turn_id.to_string(), "call-1"),
+            tool_result_reference(&execution.turn_id.to_string(), "call-1", None),
         );
         assert!(model_result.contains("The user denied this tool call"));
         assert!(!model_result.contains("approval card"));
@@ -1270,35 +1270,12 @@ mod approval_tests {
         }
     }
 
-    struct EchoTool;
-
-    #[async_trait::async_trait]
-    impl swage_tool::tool::Tool for EchoTool {
-        fn name(&self) -> &str {
-            "echo"
-        }
-
-        fn description(&self) -> &str {
-            "Echoes input."
-        }
-
-        fn parameters(&self) -> Value {
-            serde_json::json!({ "type": "object", "properties": { "text": { "type": "string" } } })
-        }
-
-        async fn execute(
-            &self,
-            params: Value,
-            _ctx: &dyn swage_tool::context::ToolContext,
-        ) -> Result<Value, swage_core::ToolError> {
-            Ok(params)
-        }
-    }
-
     fn approval_required_echo_dispatcher() -> ToolDispatcher {
         let mut registry = swage_tool::registry::ToolRegistry::new();
         registry
-            .register(Arc::new(EchoTool))
+            .register(Arc::new(
+                swage_tool::fixtures::EchoTool::with_optional_text(),
+            ))
             .expect("registration should succeed");
         ToolDispatcher::new(
             Arc::new(registry),
@@ -2393,7 +2370,8 @@ impl Agent {
 
                     // Leak detection on tool result before feeding back to the model.
                     let scanned_result = self.scan_output(result_content);
-                    let reference = tool_result_reference(&turn.id.to_string(), &call.call_id);
+                    let reference =
+                        tool_result_reference(&turn.id.to_string(), &call.call_id, Some(record.id));
                     // Delivered material is compacted bare, so the replay's
                     // preview and digest match the stored result, and carries
                     // the flag that has every reader frame the whole of it;
@@ -2532,14 +2510,12 @@ impl Agent {
                     )
                     .await;
                     // Settle every started row without a recorded result as
-                    // cancelled. Completion certainty remains separate.
+                    // the turn's ending settles it. Completion certainty
+                    // remains separate.
+                    let (result, status) = self.stopped_call_settlement(turn.id).await;
                     if let Err(error) = self
                         .storage
-                        .settle_started_tool_calls(
-                            turn.id,
-                            swage_storage::store::CANCELLED_TOOL_RESULT,
-                            swage_storage::store::CANCELLED_TOOL_STATUS,
-                        )
+                        .settle_started_tool_calls(turn.id, result, status)
                         .await
                     {
                         tracing::error!(turn_id = %turn.id, %error,
@@ -2555,6 +2531,16 @@ impl Agent {
                             provider_failure: false,
                         });
                     }
+                    // The turn ends once its reply and its calls are in
+                    // the record, so nothing reads it as ended without them.
+                    let _ = self
+                        .storage
+                        .update_turn_state(turn.id, TurnState::Cancelled)
+                        .await;
+                    let _ = self
+                        .storage
+                        .update_state(thread_id, ThreadState::Idle)
+                        .await;
                     return Err(AgentError::Cancelled);
                 }
                 Err(error) => {
@@ -3536,9 +3522,8 @@ pub fn format_tool_error_for_model(error: &swage_core::ToolError) -> String {
 pub const MAX_MODEL_TOOL_ERROR_DETAIL_CHARS: usize = 320;
 
 /// How the account a reply cut short leaves on its thread begins. The reply
-/// itself is marked incomplete, so the account says only why it stopped;
-/// recovery finds the account by this opening.
-pub const STOPPED_EARLY_ACCOUNT_PREFIX: &str = "The reply stopped early:";
+/// itself is marked incomplete, so the account says only why it stopped.
+const STOPPED_EARLY_ACCOUNT_PREFIX: &str = "The reply stopped early:";
 
 fn compact_tool_error_detail(message: &str) -> String {
     let lines = message
@@ -3622,14 +3607,8 @@ impl Agent {
                 }
             }
         }
-        let _ = self
-            .storage
-            .update_turn_state(execution.turn_id, TurnState::Cancelled)
-            .await;
-        let _ = self
-            .storage
-            .update_state(execution.thread_id, ThreadState::Idle)
-            .await;
+        // The turn's ending is recorded by whoever holds its partial reply,
+        // once that reply is saved (`process_turn_streaming`'s stop arm).
         let execution_outcome = swage_protocol::client::conversation::ToolExecution::cancelled(
             ctx.execution_started
                 .load(std::sync::atomic::Ordering::SeqCst),
@@ -3640,19 +3619,24 @@ impl Agent {
             &call.arguments,
             &execution_outcome,
         ));
+        let (result, status) = self.stopped_call_settlement(execution.turn_id).await;
         if let Some(record_id) = ctx.tool_call_record_id {
             let model_result = swage_core::compact_tool_result_for_model_with_reference(
-                swage_storage::store::CANCELLED_TOOL_RESULT,
+                result,
                 true,
-                swage_core::tool_result_reference(&execution.turn_id.to_string(), &call.call_id),
+                swage_core::tool_result_reference(
+                    &execution.turn_id.to_string(),
+                    &call.call_id,
+                    Some(record_id),
+                ),
             );
             if let Err(error) = self
                 .storage
                 .update_tool_call_result(
                     record_id,
-                    swage_storage::store::CANCELLED_TOOL_RESULT,
+                    result,
                     &model_result,
-                    swage_storage::store::CANCELLED_TOOL_STATUS,
+                    status,
                     duration_ms as i64,
                     false,
                     None,
@@ -3675,11 +3659,28 @@ impl Agent {
             execution: Some(execution_outcome),
             call_id: call.call_id.clone(),
             tool_name: call.name.clone(),
-            result: Value::String(swage_storage::store::CANCELLED_TOOL_RESULT.to_string()),
-            status: "cancelled".to_string(),
+            result: Value::String(result.to_string()),
+            status: status.to_string(),
             duration_ms: Some(duration_ms),
         });
         Err(AgentError::Cancelled)
+    }
+
+    /// How a call the cancel token cut off settles. The gateway's shutdown
+    /// records the turn interrupted before it wakes the token Stop uses, so
+    /// a call it cut off is interrupted with its turn; any other wake is a
+    /// stop, which cancels the call.
+    async fn stopped_call_settlement(&self, turn_id: Uuid) -> (&'static str, &'static str) {
+        let interrupted = self
+            .storage
+            .get_turn(turn_id)
+            .await
+            .is_ok_and(|turn| turn.is_some_and(|turn| turn.state == TurnState::Interrupted));
+        swage_storage::store::started_call_settlement(if interrupted {
+            &TurnState::Interrupted
+        } else {
+            &TurnState::Cancelled
+        })
     }
 
     fn mask_admitted_invocation(
@@ -4831,12 +4832,12 @@ impl Agent {
                 owner: swage_protocol::client::question::QuestionOwner::Turn(execution.turn_id),
                 agent_id: self.config.agent_id.clone(),
                 subject: subject.clone(),
-                offered: offered.clone(),
-                tool_name: tool_name.clone(),
-                tool_arguments: tool_arguments.clone(),
-                hook_name: hook_name.clone(),
-                prompt: prompt.clone(),
-                context: context.clone(),
+                offered,
+                tool_name,
+                tool_arguments,
+                hook_name,
+                prompt,
+                context,
                 timeout_at,
                 timeout_policy: timeout_policy.clone(),
             })
@@ -4876,13 +4877,13 @@ impl Agent {
             approval_id: approval.id,
             turn_id: execution.turn_id,
             agent_id: self.config.agent_id.clone(),
-            subject: subject.clone(),
-            offered,
-            tool_name: tool_name.clone(),
-            tool_arguments: tool_arguments.clone(),
-            hook_name: hook_name.clone(),
-            prompt: prompt.clone(),
-            context: context.clone(),
+            subject: approval.subject.clone(),
+            offered: approval.offered.clone(),
+            tool_name: approval.tool_name.clone(),
+            tool_arguments: approval.tool_arguments.clone(),
+            hook_name: approval.hook_name.clone(),
+            prompt: approval.prompt.clone(),
+            context: approval.context.clone(),
             timeout_at: timeout_at.map(|at| at.to_rfc3339()),
             timeout_policy: timeout_policy.clone(),
         });
@@ -4978,7 +4979,7 @@ impl Agent {
                 {
                     return Ok(ApprovalGateOutcome::Interrupted);
                 }
-                if !d.scope.is_once() {
+                if !d.scope.is_once() && approval.subject == subject {
                     approval_scope.remember(subject);
                 }
                 let _ = event_tx.send(AgentEvent::ApprovalConfirmed {

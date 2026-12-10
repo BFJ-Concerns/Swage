@@ -504,31 +504,21 @@ async fn post_conversation_branches_creates_independent_thread_copy() {
         .unwrap();
     let parent_thread_id = threads[0].id;
     let first = storage
-        .create_message(swage_storage::model::NewMessage {
-            thread_id: parent_thread_id,
-            attachments: Vec::new(),
-            turn_id: None,
-            role: swage_core::Role::User,
-            origin: swage_storage::MessageOrigin::User,
-            delivered: false,
-            content: "hello".into(),
-            position: 0,
-            agent_id: "gateway".into(),
-        })
+        .create_message(swage_storage::fixtures::new_message(
+            parent_thread_id,
+            swage_core::Role::User,
+            "hello",
+            0,
+        ))
         .await
         .unwrap();
     storage
-        .create_message(swage_storage::model::NewMessage {
-            thread_id: parent_thread_id,
-            attachments: Vec::new(),
-            turn_id: None,
-            role: swage_core::Role::Assistant,
-            origin: swage_storage::MessageOrigin::Assistant,
-            delivered: false,
-            content: "draft".into(),
-            position: 1,
-            agent_id: "gateway".into(),
-        })
+        .create_message(swage_storage::fixtures::new_message(
+            parent_thread_id,
+            swage_core::Role::Assistant,
+            "draft",
+            1,
+        ))
         .await
         .unwrap();
 
@@ -560,17 +550,12 @@ async fn post_conversation_branches_creates_independent_thread_copy() {
         .unwrap();
 
     storage
-        .create_message(swage_storage::model::NewMessage {
-            thread_id: parent_thread_id,
-            attachments: Vec::new(),
-            turn_id: None,
-            role: swage_core::Role::User,
-            origin: swage_storage::MessageOrigin::User,
-            delivered: false,
-            content: "parent continues".into(),
-            position: 2,
-            agent_id: "gateway".into(),
-        })
+        .create_message(swage_storage::fixtures::new_message(
+            parent_thread_id,
+            swage_core::Role::User,
+            "parent continues",
+            2,
+        ))
         .await
         .unwrap();
 
