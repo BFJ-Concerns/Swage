@@ -20,7 +20,9 @@ tokio = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
 bytes = { workspace = true }
-reqwest = { workspace = true, features = ["multipart"] }
+http = { workspace = true }
+mime_guess = { workspace = true }
+reqwest = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 rand = { workspace = true }

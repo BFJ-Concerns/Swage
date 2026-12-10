@@ -73,14 +73,35 @@ async fn rebuild_thread_history(
 ) -> Result<Vec<ChatMessage>, GatewayError> {
     let mut stored_history = storage.list_messages_by_thread(thread_id).await?;
     stored_history.retain(|message| message.history == swage_storage::MessageHistory::Replay);
-    // Each turn's opening message carries the time the turn began, the
-    // current turn's included, as it did on the turn's own requests.
-    let mut turn_began: HashMap<Uuid, chrono::DateTime<chrono::Utc>> = storage
-        .list_turns_by_thread(thread_id)
-        .await?
-        .into_iter()
+    // Each message a turn was sent carries the time the turn began, the
+    // current turn's included, as it did on the turn's own requests: every
+    // one of them, so that whichever a compaction or a cut keeps still says
+    // it. A platform notice carries none, since no turn opened with it: one
+    // left in place of a vetoed message stands for a turn that never ran.
+    let turns = storage.list_turns_by_thread(thread_id).await?;
+    let turn_began: HashMap<Uuid, chrono::DateTime<chrono::Utc>> = turns
+        .iter()
         .map(|turn| (turn.id, turn.created_at))
         .collect();
+    let turn_position: HashMap<Uuid, usize> = turns
+        .iter()
+        .enumerate()
+        .map(|(position, turn)| (turn.id, position))
+        .collect();
+    // A turn sent no user-role message of its own where it retries an
+    // earlier attempt's input, as a workflow call's fallback model does, but
+    // also where it was refused or failed before its input was recorded.
+    // One that retried is still running, as the turn now being sent is, or
+    // was answered.
+    let turns_sent_input: HashSet<Uuid> = stored_history
+        .iter()
+        .filter(|message| message.role == Role::User)
+        .filter_map(|message| message.turn_id)
+        .collect();
+    // Each message from the person, by where it sits in the rebuild and
+    // the position of the latest turn at or before it.
+    let mut person_messages: Vec<(usize, Option<usize>)> = Vec::new();
+    let mut latest_position = None;
     let mut rebuilt = Vec::new();
     let mut replay_inserted_for_turn = HashSet::new();
 
@@ -170,11 +191,20 @@ async fn rebuild_thread_history(
                 };
                 let mut rebuilt_message =
                     ChatMessage::new_parts(role, super::content_parts(text, &attachments))
-                        .with_reasoning(reasoning);
+                        .with_reasoning(reasoning)
+                        .with_delivered(message.delivered);
                 if role == Role::User
-                    && let Some(began) = message.turn_id.and_then(|id| turn_began.remove(&id))
+                    && message.origin != swage_storage::MessageOrigin::Platform
+                    && let Some(turn_id) = message.turn_id
+                    && let Some(&began) = turn_began.get(&turn_id)
                 {
                     rebuilt_message = swage_context::turn_time::stamped(rebuilt_message, began);
+                }
+                if let Some(position) = message.turn_id.and_then(|id| turn_position.get(&id)) {
+                    latest_position = latest_position.max(Some(*position));
+                }
+                if rebuilt_message.is_from_person() {
+                    person_messages.push((rebuilt.len(), latest_position));
                 }
                 rebuilt.push(rebuilt_message);
             }
@@ -195,6 +225,27 @@ async fn rebuild_thread_history(
                     reply: None,
                 },
             )?);
+        }
+    }
+
+    // A retry's request opens with the person's latest message before it,
+    // so that message carries the retry's time in place of the attempt's,
+    // and keeps it once later turns follow: the history sent after the
+    // retry says what the retry was sent. A later retry of the same
+    // message dates it last.
+    for (position, turn) in turns.iter().enumerate() {
+        let retried = !turns_sent_input.contains(&turn.id)
+            && (!turn.state.is_terminal() || turns_with_assistant_message.contains(&turn.id));
+        if !retried {
+            continue;
+        }
+        if let Some(&(index, _)) = person_messages
+            .iter()
+            .rev()
+            .find(|(_, before)| before.is_none_or(|before| before < position))
+        {
+            rebuilt[index] =
+                swage_context::turn_time::restamped(rebuilt[index].clone(), turn.created_at);
         }
     }
 
@@ -381,30 +432,26 @@ fn compact_tool_replay_messages_with_retrieval(
     frame: &swage_core::DeliveredMaterialFrame,
     mut replies: RoundReplies<'_>,
 ) -> Result<Vec<ChatMessage>, swage_core::StorageError> {
-    let parent_rounds: HashMap<&str, i32> = records
-        .iter()
-        .filter(|record| record.parent_call_id.is_none())
-        .map(|record| (record.call_id.as_str(), record.provider_round))
-        .collect();
     let mut records_by_round: BTreeMap<i32, Vec<&ToolCallRecord>> = BTreeMap::new();
 
-    for record in records.iter().filter(|record| {
+    for (index, record) in records.iter().enumerate().filter(|(_, record)| {
         (record.model_result.is_some() || (record.result.is_none() && record.status.is_none()))
             && !record.tool.trim().is_empty()
     }) {
-        let effective_round = match record.parent_call_id.as_deref() {
-            Some(parent_call_id) => {
-                parent_rounds.get(parent_call_id).copied().ok_or_else(|| {
-                    swage_core::StorageError::Corruption {
-                        message: format!(
-                            "tool call '{}' references missing parent call '{parent_call_id}'",
-                            record.call_id
-                        ),
-                    }
-                })?
-            }
-            None => record.provider_round,
-        };
+        // A nested call goes back in the round of the call it was made
+        // under, which a reused call id alone does not identify.
+        if let Some(parent_call_id) = record.parent_call_id.as_deref()
+            && swage_storage::model::enclosing_call(records, index).is_none()
+        {
+            return Err(swage_core::StorageError::Corruption {
+                message: format!(
+                    "tool call '{}' references missing parent call '{parent_call_id}'",
+                    record.call_id
+                ),
+            });
+        }
+        let effective_round =
+            records[swage_storage::model::outermost_call(records, index)].provider_round;
         records_by_round
             .entry(effective_round)
             .or_default()
@@ -564,7 +611,11 @@ fn replay_result(record: &ToolCallRecord, secret_values: Option<&[String]>) -> S
         return swage_core::compact_tool_result_for_model_with_reference(
             swage_storage::store::INTERRUPTED_TOOL_RESULT,
             true,
-            swage_core::tool_result_reference(&record.turn_id.to_string(), &record.call_id),
+            swage_core::tool_result_reference(
+                &record.turn_id.to_string(),
+                &record.call_id,
+                Some(record.id),
+            ),
         );
     };
     let Some(secret_values) = secret_values else {

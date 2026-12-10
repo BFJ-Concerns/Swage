@@ -913,6 +913,26 @@ pub(crate) fn build_sandbox_config(
     if shipped_skills.is_dir() {
         builder = builder.read_only_path(sandbox_path(&shipped_skills));
     }
+    // What stands around provider calls is placed only by the person at the
+    // machine: a grant that reaches the file, the data root's included,
+    // shows it read-only. The mount over the file is what holds its entry,
+    // so where nothing can be held there — the file is missing, or is not
+    // a regular file with one name — a command the grant would let make or
+    // reach it is not started.
+    let placement = swage_config::ProviderCallPlacement::path(&roots.data_root);
+    if matches!(
+        authority.resolve(&placement, LocationAccess::Write),
+        LocationDecision::Granted(_)
+    ) {
+        if let Err(reason) = swage_config::ProviderCallPlacement::holdable(&roots.data_root) {
+            return Err(swage_core::SandboxError::SpawnFailed {
+                message: format!(
+                    "this command is granted the data root, and {reason}; until then no command granted it is started"
+                ),
+            });
+        }
+        builder = builder.read_only_path(sandbox_path(&placement));
+    }
     let mut policy = builder
         .build()
         .map_err(|error| swage_core::SandboxError::SpawnFailed {
@@ -2663,10 +2683,16 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let workspace = root.path().join("workspace");
             std::fs::create_dir(&workspace).unwrap();
+            // A data root holds its placement file from the gateway's start.
+            // Where `TMPDIR` is anywhere but `/tmp` the command is granted
+            // it, and the data root beneath it, so the file must be there.
+            let data_root = root.path().join("config");
+            std::fs::create_dir(&data_root).unwrap();
+            swage_config::ProviderCallPlacement::settle(&data_root).unwrap();
             let (state, session_id) = crate::test_support::make_state_with_storage_and_root(
                 Vec::new(),
                 Arc::new(MockStorage::new()),
-                Some(root.path().join("config")),
+                Some(data_root),
             )
             .await;
             let mut config = swage_config::ResolvedConfig::default();

@@ -44,8 +44,8 @@ pub struct SubmitTurnRequest {
 #[ts(optional_fields = nullable)]
 pub struct SubmitTurnResponse {
     /// The turn for this submission. Poll this ID even while the request
-    /// is queued.
-    pub turn_id: Option<Uuid>,
+    /// is queued: it answers with what became of the request.
+    pub turn_id: Uuid,
     /// `pending` for a turn that opened; `queued` for a message held for the
     /// next turn.
     pub status: String,
@@ -60,7 +60,9 @@ pub struct SubmitTurnResponse {
 pub struct TurnPollResponse {
     pub failure_message: Option<String>,
     pub turn_id: Uuid,
-    /// The turn's recorded state, or `queued` while it awaits its start.
+    /// The turn's recorded state; `queued` while the request awaits its
+    /// start; `discarded` when it was removed before it ran, with
+    /// `failure_message` saying why.
     pub state: String,
     pub assistant_response: Option<String>,
     #[ts(optional, type = "unknown")]

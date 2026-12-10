@@ -60,8 +60,10 @@ pub fn resolve_root() -> Result<PathBuf, ConfigProblem> {
     Ok(root)
 }
 
+/// Create the directory at `path` and any missing parents, each readable
+/// by the account alone; an existing directory keeps its permissions.
 #[cfg(unix)]
-fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
+pub fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new()
         .recursive(true)
@@ -70,7 +72,7 @@ fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
+pub fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
     fs::create_dir_all(path)
 }
 

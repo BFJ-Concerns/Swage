@@ -15,9 +15,9 @@ use tokio::task::JoinHandle;
 use super::{
     AgentBuilder, AgentConfig, AgentError, AgentEvent, AppState, Arc, CancellationToken,
     ChatMessage, GatewayDelegationHandler, GatewayError, SandboxGuard, ServerEvent, ToolDispatcher,
-    TurnRequest, TurnState, Uuid, WorkflowAttemptResolution, build_approval_registrar,
+    TurnRequest, Uuid, WorkflowAttemptResolution, build_approval_registrar,
     build_permission_config, mpsc, record_agent_call_attempt_before_execution,
-    record_effort_snapshot, record_output_limit_snapshot, record_terminal_state,
+    record_effort_snapshot, record_failed_state, record_output_limit_snapshot,
     resolve_model_catalogue_entry, shutdown_sandbox_guard,
 };
 use swage_agent::OutboundMessage;
@@ -228,6 +228,7 @@ pub(super) struct RuntimeLaunch<'a> {
     pub(super) topic_id: Uuid,
     pub(super) agent_id: &'a str,
     pub(super) model_name: &'a str,
+    pub(super) failure_wording: &'a super::projection::TurnFailureWording,
     pub(super) requested_effort: Option<swage_core::Effort>,
     pub(super) agent_call_scope: Option<Uuid>,
     pub(super) sandbox_guard: &'a Option<SandboxGuard>,
@@ -268,6 +269,7 @@ pub(super) async fn launch_turn_runtime(
         topic_id,
         agent_id,
         model_name,
+        failure_wording,
         requested_effort,
         agent_call_scope,
         sandbox_guard,
@@ -334,6 +336,7 @@ pub(super) async fn launch_turn_runtime(
             cancellation: cancel_token,
             model_call_steps,
             step_failures,
+            failure_wording: failure_wording.clone(),
         };
         let codex_state = state.clone();
         tokio::spawn(async move {
@@ -358,6 +361,7 @@ pub(super) async fn launch_turn_runtime(
                 state.clone(),
             )))
             .delegation_handler(Arc::new(GatewayDelegationHandler::new(state.clone())))
+            .failure_explanation(Arc::new(failure_wording.clone()))
             .context_transfer_config(config.runtime.communication.context_transfer.clone());
         if let Some(hook_registry) = state.hook_registry.clone() {
             agent_builder = agent_builder.hook_registry(hook_registry);
@@ -376,27 +380,16 @@ pub(super) async fn launch_turn_runtime(
             Err(error) => {
                 tracing::error!(%error, "failed to build agent for turn");
                 let message = error.to_string();
-                if let Some(reason) = super::projection::record_failure_explanation(
-                    state,
-                    session_id,
-                    prepared_turn_id,
-                    &message,
-                )
-                .await
-                {
-                    tracing::error!(%reason, turn_id = %prepared_turn_id, "turn record integrity lost");
-                }
                 let _ = ws_tx.send(ServerEvent::Error {
                     code: "agent_construction_error".to_string(),
-                    message,
+                    message: message.clone(),
                 });
                 shutdown_sandbox_guard(
                     sandbox_guard,
                     "failed to shut down turn sandbox after agent construction error",
                 )
                 .await;
-                record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed)
-                    .await?;
+                record_failed_state(state, session_id, prepared_turn_id, &message).await?;
                 return Err(GatewayError::WebSocketError(format!(
                     "agent construction failed: {error}"
                 )));

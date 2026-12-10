@@ -41,7 +41,7 @@ use crate::workflow::test_support::{
     scripted_state, scripted_text_output, scripted_text_output_with_usage, send_worker_call,
     spawn_worker_call_host, stored_worker_liveness, wait_for_provider_requests, wait_for_run_state,
     wait_for_terminal, wait_for_worker_turn_cancelled, worker_call_record_fixture,
-    worker_call_request, workflow_journey, workflow_test_state, workflow_worker_test_config,
+    worker_call_request, workflow_journey, workflow_test_config, workflow_test_state,
 };
 
 #[test]
@@ -1700,11 +1700,20 @@ async fn timed_out_agent_call_is_cancelled_journalled_and_replayed_without_reinv
     );
 
     // Let the worker reach the provider before starting its real deadline.
-    // The provider holds the request open until the call is cancelled.
+    // The provider holds the request open until the call is cancelled. The
+    // call must be held at its deadline, or the timing is not the one staged.
     let deadline = workflow_pause_test_hook::install(PAUSE_BEFORE_AGENT_CALL_DEADLINE, run.id);
     launch_existing_run(state.clone(), run.clone(), source.into(), None)
         .await
         .expect("launch timed workflow run");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        deadline.entered.acquire(),
+    )
+    .await
+    .expect("the call reaches its deadline")
+    .expect("the deadline pause stays open")
+    .forget();
     wait_for_provider_requests(&provider, 1).await;
     deadline.release.add_permits(1);
     wait_for_terminal(&state, run.id).await;
@@ -2452,6 +2461,26 @@ async fn declared_fallback_model_retries_only_before_output_and_records_the_serv
         run.state, "failed",
         "a failure after output must preserve the worker failure"
     );
+    assert!(
+        run.error_message
+            .as_deref()
+            .unwrap()
+            .contains("failed after output")
+    );
+    let journal = storage
+        .list_workflow_journal(run_id)
+        .await
+        .expect("journal");
+    let call = journal
+        .iter()
+        .find(|entry| entry.kind == "agent_call")
+        .expect("agent call");
+    assert!(
+        call.error_message
+            .as_deref()
+            .unwrap()
+            .contains("failed after output")
+    );
     assert_eq!(
         provider.requests.lock().expect("requests").len(),
         1,
@@ -2460,11 +2489,17 @@ async fn declared_fallback_model_retries_only_before_output_and_records_the_serv
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn declared_fallback_spends_only_its_provider_route() {
+async fn declared_fallback_reports_spend_from_both_attempts() {
     let (state, storage, _provider, topic_id) = fallback_test_state(vec![
-        vec![swage_core::StreamChunk::Error {
-            message: "primary refused".into(),
-        }],
+        vec![
+            swage_core::StreamChunk::Usage(swage_core::TokenUsage {
+                input_tokens: 3,
+                output_tokens: 0,
+            }),
+            swage_core::StreamChunk::Error {
+                message: "primary refused".into(),
+            },
+        ],
         scripted_text_output_with_usage("fallback answer", 2, 0),
     ])
     .await;
@@ -2498,7 +2533,26 @@ async fn declared_fallback_spends_only_its_provider_route() {
         .and_then(|entry| entry.result.as_ref())
         .expect("terminal budget result");
     assert_eq!(terminal["per_route"]["primary-route"]["spent"], 0);
-    assert_eq!(terminal["per_route"]["fallback-route"]["spent"], 2);
+    assert_eq!(terminal["per_route"]["fallback-route"]["spent"], 5);
+    assert_eq!(
+        terminal["per_route"]["fallback-route"]["usage_unavailable_calls"],
+        1
+    );
+    let Json(detail) = get_run(State(state), Path(started.id))
+        .await
+        .expect("run detail");
+    assert_eq!(
+        detail
+            .journal
+            .iter()
+            .find_map(|entry| entry.agent_call.as_ref())
+            .unwrap()
+            .usage,
+        WorkflowCallUsage::RecordedSpend {
+            tokens: 5,
+            incomplete: true
+        },
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3098,7 +3152,7 @@ async fn cancelled_worker_persists_liveness_after_live_overlay_is_evicted() {
             Arc::new(PendingWithoutEvidenceProvider {
                 pending: Arc::clone(&pending),
             }),
-            workflow_worker_test_config(),
+            workflow_test_config(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
             root.path().to_path_buf(),

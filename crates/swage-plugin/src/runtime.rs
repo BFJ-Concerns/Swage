@@ -14,6 +14,7 @@
 //! from the same script. One plugin's exhaustion is its own.
 
 mod provider;
+mod provider_wrapper;
 
 use std::sync::{Arc, Mutex};
 
@@ -155,7 +156,19 @@ pub enum PluginError {
     /// call starts a fresh one.
     #[error("the plugin's process exited: {0}")]
     ProcessExited(String),
+    /// The call was for the program that served an earlier call, and the
+    /// isolate has since ended that program: what it kept between the
+    /// calls is gone, so nothing ran.
+    #[error("the plugin's program that served this call's earlier part has ended")]
+    ProgramEnded,
 }
+
+/// One program an isolate loaded: the script as it stood from one load to
+/// the next. An isolate starts a fresh program after a handler throws, is
+/// stopped or reaches a limit, or reads a secret, and whatever the script
+/// kept in its globals ends with the program that held it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgramId(u64);
 
 impl From<IsolateError> for PluginError {
     fn from(error: IsolateError) -> Self {
@@ -185,6 +198,8 @@ pub enum InvocationKind {
     ProviderModels,
     ProviderRequest,
     ProviderReply,
+    WrapperRequest,
+    WrapperReply,
 }
 
 impl InvocationKind {
@@ -197,6 +212,8 @@ impl InvocationKind {
             InvocationKind::ProviderModels => "providerModels",
             InvocationKind::ProviderRequest => "providerRequest",
             InvocationKind::ProviderReply => "providerReply",
+            InvocationKind::WrapperRequest => "wrapperRequest",
+            InvocationKind::WrapperReply => "wrapperReply",
         }
     }
 }
@@ -208,8 +225,13 @@ struct Invocation {
     context_json: String,
     serving: Option<Serving>,
     stop: Option<CancellationToken>,
-    /// Set as the isolate enters the handler, after any reload.
-    entered: Arc<std::sync::atomic::AtomicBool>,
+    /// Set as the isolate enters the handler, after any reload, to the
+    /// program that runs it; zero until then.
+    entered: Arc<std::sync::atomic::AtomicU64>,
+    /// The program the invocation must run in, where it continues what an
+    /// earlier invocation began. An isolate holding no such program
+    /// answers [`PluginError::ProgramEnded`] and loads none.
+    pinned: Option<ProgramId>,
     reply: oneshot::Sender<Result<String, PluginError>>,
 }
 
@@ -233,6 +255,8 @@ struct QueuedInvocation {
 /// A plugin's isolate and the thread it lives on.
 pub struct PluginRuntime {
     settings: InvocationSettings,
+    /// The provider wrappers whose script registered a `reply` handler.
+    wrapper_replies: Vec<String>,
     name: String,
     invocations: mpsc::UnboundedSender<QueuedInvocation>,
     state: Arc<Mutex<PluginRuntimeState>>,
@@ -264,7 +288,7 @@ impl PluginRuntime {
     /// manifest declares, fails the start and leaves no thread behind.
     pub async fn start(manifest: PluginManifest, script: String) -> Result<Arc<Self>, PluginError> {
         let (invocations, mut queue) = mpsc::unbounded_channel::<QueuedInvocation>();
-        let (loaded_tx, loaded_rx) = oneshot::channel::<Result<(), PluginError>>();
+        let (loaded_tx, loaded_rx) = oneshot::channel::<Result<Vec<String>, PluginError>>();
         let state = Arc::new(Mutex::new(PluginRuntimeState::Serving));
         let thread_state = Arc::clone(&state);
         let cancellation = CancellationToken::new();
@@ -289,10 +313,13 @@ impl PluginRuntime {
                 };
                 runtime.block_on(async move {
                     let host_calls = Arc::new(PluginHostCalls::new(&manifest));
+                    // Programs are numbered from one, so zero can stand for
+                    // an invocation no program has entered.
+                    let mut program_id = 1;
                     let mut program =
                         match load_program(&manifest, &script, &host_calls, &thread_cancellation) {
-                            Ok(program) => {
-                                let _ = loaded_tx.send(Ok(()));
+                            Ok((program, provided)) => {
+                                let _ = loaded_tx.send(Ok(provided.provider_wrapper_replies));
                                 Some(program)
                             }
                             Err(error) => {
@@ -327,6 +354,12 @@ impl PluginRuntime {
                                 .send(Err(PluginError::CancelledBeforeStart));
                             continue;
                         }
+                        if let Some(pinned) = invocation.pinned
+                            && (program.is_none() || ProgramId(program_id) != pinned)
+                        {
+                            let _ = invocation.reply.send(Err(PluginError::ProgramEnded));
+                            continue;
+                        }
                         if program.is_none() {
                             match load_program(
                                 &manifest,
@@ -334,8 +367,9 @@ impl PluginRuntime {
                                 &host_calls,
                                 &thread_cancellation,
                             ) {
-                                Ok(fresh) => {
+                                Ok((fresh, _)) => {
                                     program = Some(fresh);
+                                    program_id += 1;
                                     set_state(&thread_state, PluginRuntimeState::Serving);
                                 }
                                 Err(error) => {
@@ -347,7 +381,7 @@ impl PluginRuntime {
                         let live = program.as_mut().expect("the isolate was just built");
                         invocation
                             .entered
-                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                            .store(program_id, std::sync::atomic::Ordering::SeqCst);
                         live.set_entry_cancellation(stop);
                         host_calls.set_serving(invocation.serving);
                         let mut result = invoke(
@@ -396,9 +430,10 @@ impl PluginRuntime {
                 });
             })
             .map_err(|error| PluginError::Engine(error.to_string()))?;
-        loaded_rx.await.map_err(|_| PluginError::Stopped)??;
+        let wrapper_replies = loaded_rx.await.map_err(|_| PluginError::Stopped)??;
         Ok(Arc::new(Self {
             settings,
+            wrapper_replies,
             name,
             invocations,
             state,
@@ -420,6 +455,12 @@ impl PluginRuntime {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Whether the script gave the provider wrapper `name` a `reply`
+    /// handler; one that gave none reads no reply.
+    pub fn wrapper_reads_replies(&self, name: &str) -> bool {
+        self.wrapper_replies.iter().any(|wrapper| wrapper == name)
     }
 
     pub fn state(&self) -> PluginRuntimeState {
@@ -472,7 +513,7 @@ impl PluginRuntime {
         context: &InvocationContext,
         host: Arc<dyn PluginHost>,
     ) -> HookInvocation {
-        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let result = self
             .invoke_entering(
                 InvocationKind::Hook,
@@ -481,10 +522,11 @@ impl PluginRuntime {
                 Some(context),
                 Some(host),
                 Arc::clone(&entered),
+                None,
             )
             .await;
         HookInvocation {
-            handler_ran: entered.load(std::sync::atomic::Ordering::SeqCst),
+            handler_ran: entered.load(std::sync::atomic::Ordering::SeqCst) != 0,
             result,
         }
     }
@@ -497,11 +539,13 @@ impl PluginRuntime {
         context: Option<&InvocationContext>,
         host: Option<Arc<dyn PluginHost>>,
     ) -> Result<T, PluginError> {
-        self.invoke_entering(kind, name, input, context, host, Arc::default())
+        self.invoke_entering(kind, name, input, context, host, Arc::default(), None)
             .await
     }
 
-    /// Invoke `name`, setting `entered` as the isolate enters the handler.
+    /// Invoke `name` in the program `pinned` names where it names one,
+    /// setting `entered` to the program that runs the handler as the
+    /// isolate enters it.
     async fn invoke_entering<T: DeserializeOwned>(
         &self,
         kind: InvocationKind,
@@ -509,7 +553,8 @@ impl PluginRuntime {
         input: &impl Serialize,
         context: Option<&InvocationContext>,
         host: Option<Arc<dyn PluginHost>>,
-        entered: Arc<std::sync::atomic::AtomicBool>,
+        entered: Arc<std::sync::atomic::AtomicU64>,
+        pinned: Option<ProgramId>,
     ) -> Result<T, PluginError> {
         if self.cancellation.is_cancelled() {
             return Err(PluginError::Stopped);
@@ -542,6 +587,7 @@ impl PluginRuntime {
             }),
             stop: stop.clone(),
             entered,
+            pinned,
             reply,
         };
         self.invocations
@@ -570,6 +616,8 @@ impl PluginRuntime {
 #[derive(Deserialize)]
 struct ProvidedHandlers {
     providers: Vec<String>,
+    provider_wrappers: Vec<String>,
+    provider_wrapper_replies: Vec<String>,
     tools: Vec<String>,
     slots: Vec<String>,
     hooks: Vec<String>,
@@ -589,7 +637,7 @@ fn load_program(
     script: &str,
     host_calls: &Arc<PluginHostCalls>,
     cancellation: &CancellationToken,
-) -> Result<Program, PluginError> {
+) -> Result<(Program, ProvidedHandlers), PluginError> {
     let mut program = Program::with_retirement(
         manifest.limits.limits(),
         Some(Arc::clone(host_calls) as Arc<dyn HostCalls>),
@@ -620,6 +668,14 @@ fn load_program(
             )));
         }
     }
+    for wrapper in &manifest.provides.provider_wrappers {
+        if !provided.provider_wrappers.contains(&wrapper.name) {
+            return Err(PluginError::Script(format!(
+                "the manifest declares provider wrapper '{}' but the script did not register it with swage.provide.providerWrapper",
+                wrapper.name
+            )));
+        }
+    }
     for slot in &manifest.provides.slots {
         if !provided.slots.contains(&slot.name) {
             return Err(PluginError::Script(format!(
@@ -644,7 +700,7 @@ fn load_program(
             )));
         }
     }
-    Ok(program)
+    Ok((program, provided))
 }
 
 async fn invoke(
@@ -698,6 +754,8 @@ fn host_shim(manifest: &PluginManifest) -> String {
     const models = Object.create(null);
     const requests = Object.create(null);
     const replies = Object.create(null);
+    const wrapperRequests = Object.create(null);
+    const wrapperReplies = Object.create(null);
     const register = (table, what, name, handler) => {
         if (typeof name !== "string" || typeof handler !== "function") {
             throw new TypeError(`swage.provide.${what}(name, handler) takes a name and a function`);
@@ -715,6 +773,15 @@ fn host_shim(manifest: &PluginManifest) -> String {
                 models[name] = list;
                 requests[name] = request;
                 replies[name] = reply;
+            },
+            providerWrapper(name, wrapper) {
+                const { request, reply } = wrapper;
+                if (typeof name !== "string" || typeof request !== "function"
+                    || (reply !== undefined && typeof reply !== "function")) {
+                    throw new TypeError("swage.provide.providerWrapper requires a name and a request function, and takes a reply function");
+                }
+                wrapperRequests[name] = request;
+                if (reply !== undefined) wrapperReplies[name] = reply;
             },
             slot(name, handler) { register(slots, "slot", name, handler); },
             hook(point, handler) { register(hooks, "hook", point, handler); },
@@ -777,9 +844,13 @@ fn host_shim(manifest: &PluginManifest) -> String {
             providerModels(name, input, context) { return run(models, "provider", name, input, context); },
             providerRequest(name, input, context) { return run(requests, "provider", name, input, context); },
             providerReply(name, input, context) { return run(replies, "provider", name, input, context); },
+            wrapperRequest(name, input, context) { return run(wrapperRequests, "provider wrapper", name, input, context); },
+            wrapperReply(name, input, context) { return run(wrapperReplies, "provider wrapper", name, input, context); },
             provided() {
                 return JSON.stringify({
-                    providers: Object.keys(models), reply_controls: Object.keys(replyControls),
+                    providers: Object.keys(models), provider_wrappers: Object.keys(wrapperRequests),
+                    provider_wrapper_replies: Object.keys(wrapperReplies),
+                    reply_controls: Object.keys(replyControls),
                     tools: Object.keys(handlers), slots: Object.keys(slots), hooks: Object.keys(hooks),
                 });
             },
@@ -1521,6 +1592,204 @@ mod tests {
             read(runtime, host).await,
             json!({ "word": "hi", "loud": false })
         );
+    }
+
+    /// A provider wrapper answers a request before it is sent and each part
+    /// of its reply, keeping what it needs between the two under the call's
+    /// id.
+    #[tokio::test]
+    async fn a_provider_wrapper_decides_a_request_and_reads_its_reply() {
+        use swage_protocol::plugin::provider_call::{
+            CallBytes, ProviderCallReply, ProviderCallRequest, ReplyDecision, ReplyPart,
+            RequestDecision,
+        };
+
+        let manifest = PluginManifest::parse(
+            r#"
+            name = "sealed-calls"
+            version = "1"
+            description = "Seals each request to a provider."
+            script = "plugin.js"
+            [[provides.provider_wrappers]]
+            name = "sealed"
+            "#,
+        )
+        .expect("manifest");
+        let runtime = PluginRuntime::start(
+            manifest,
+            r#"const open = Object.create(null);
+            swage.provide.providerWrapper("sealed", {
+                request(call) {
+                    if (!call.url.startsWith("https://")) {
+                        return { action: "veto", reason: "This provider is not reached over TLS." };
+                    }
+                    open[call.call_id] = call.provider;
+                    return {
+                        action: "rewrite",
+                        body: { text: `sealed(${call.body.text})` },
+                        headers: { "x-sealed": "1" },
+                    };
+                },
+                reply({ call_id, part }) {
+                    if (part.kind === "body") {
+                        return { action: "rewrite", bytes: { text: `${open[call_id]}:${part.bytes.text}` } };
+                    }
+                    if (part.kind === "end") delete open[call_id];
+                    return { action: "continue" };
+                },
+            });"#
+                .to_owned(),
+        )
+        .await
+        .expect("starts");
+        let call_id = uuid::Uuid::new_v4();
+        let request = |url: &str| ProviderCallRequest {
+            call_id,
+            provider: "hosted".to_owned(),
+            method: "POST".to_owned(),
+            url: url.to_owned(),
+            headers: std::collections::BTreeMap::new(),
+            body: CallBytes::Text("{}".to_owned()),
+            session_id: None,
+            turn_id: None,
+        };
+
+        let (stopped, _) = runtime
+            .wrapper_request("sealed", &request("http://hosted.example/v1/chat"), None)
+            .await
+            .expect("answers");
+        assert_eq!(
+            stopped,
+            RequestDecision::Veto {
+                reason: "This provider is not reached over TLS.".to_owned()
+            }
+        );
+
+        let (sent, program) = runtime
+            .wrapper_request("sealed", &request("https://hosted.example/v1/chat"), None)
+            .await
+            .expect("answers");
+        assert!(runtime.wrapper_reads_replies("sealed"));
+        assert_eq!(
+            sent,
+            RequestDecision::Rewrite {
+                body: Some(CallBytes::Text("sealed({})".to_owned())),
+                headers: std::collections::BTreeMap::from([(
+                    "x-sealed".to_owned(),
+                    "1".to_owned()
+                )]),
+            }
+        );
+
+        let part = |part| ProviderCallReply { call_id, part };
+        let read = runtime
+            .wrapper_reply(
+                "sealed",
+                &part(ReplyPart::Body {
+                    bytes: CallBytes::Text("answer".to_owned()),
+                }),
+                program,
+                None,
+            )
+            .await
+            .expect("answers");
+        assert_eq!(
+            read,
+            ReplyDecision::Rewrite {
+                bytes: CallBytes::Text("hosted:answer".to_owned())
+            }
+        );
+        let ended = runtime
+            .wrapper_reply("sealed", &part(ReplyPart::End), program, None)
+            .await
+            .expect("answers");
+        assert_eq!(ended, ReplyDecision::Continue);
+    }
+
+    /// A reply is read only by the program that decided its request: once
+    /// another call's handler throws and the isolate starts afresh, a part
+    /// of the earlier call reaches no handler, and a wrapper that gave no
+    /// `reply` handler reads no reply at all.
+    #[tokio::test]
+    async fn a_reply_is_read_only_by_the_program_that_decided_its_request() {
+        use swage_protocol::plugin::provider_call::{
+            CallBytes, ProviderCallReply, ProviderCallRequest, ReplyPart,
+        };
+
+        let manifest = PluginManifest::parse(
+            r#"
+            name = "held-calls"
+            version = "1"
+            description = "Holds each call's state."
+            script = "plugin.js"
+            [[provides.provider_wrappers]]
+            name = "held"
+            [[provides.provider_wrappers]]
+            name = "signed"
+            "#,
+        )
+        .expect("manifest");
+        let runtime = PluginRuntime::start(
+            manifest,
+            r#"const open = Object.create(null);
+            swage.provide.providerWrapper("held", {
+                request(call) {
+                    if (call.body.text === "throw") throw new Error("boom");
+                    open[call.call_id] = true;
+                    return { action: "continue" };
+                },
+                reply({ call_id }) {
+                    if (!open[call_id]) throw new Error("a call this program never saw");
+                    return { action: "continue" };
+                },
+            });
+            swage.provide.providerWrapper("signed", {
+                request() { return { action: "continue" }; },
+            });"#
+                .to_owned(),
+        )
+        .await
+        .expect("starts");
+        let request = |body: &str| ProviderCallRequest {
+            call_id: uuid::Uuid::new_v4(),
+            provider: "hosted".to_owned(),
+            method: "POST".to_owned(),
+            url: "https://hosted.example/v1/chat".to_owned(),
+            headers: std::collections::BTreeMap::new(),
+            body: CallBytes::Text(body.to_owned()),
+            session_id: None,
+            turn_id: None,
+        };
+        let first = request("{}");
+        let (_, program) = runtime
+            .wrapper_request("held", &first, None)
+            .await
+            .expect("answers");
+        runtime
+            .wrapper_request("held", &request("throw"), None)
+            .await
+            .expect_err("throws, and the isolate starts afresh");
+        let read = runtime
+            .wrapper_reply(
+                "held",
+                &ProviderCallReply {
+                    call_id: first.call_id,
+                    part: ReplyPart::End,
+                },
+                program,
+                None,
+            )
+            .await;
+        assert!(matches!(read, Err(PluginError::ProgramEnded)), "{read:?}");
+        // The fresh program serves the next call.
+        let (_, fresh) = runtime
+            .wrapper_request("held", &request("{}"), None)
+            .await
+            .expect("answers");
+        assert_ne!(fresh, program);
+
+        assert!(runtime.wrapper_reads_replies("held"));
+        assert!(!runtime.wrapper_reads_replies("signed"));
     }
 
     /// A provider adapter has no session, and still reads its plugin's

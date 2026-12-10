@@ -1,17 +1,16 @@
 //! The operator's read of the gateway (`/api/operator`): the overview,
 //! configuration history, audit events, search, usage and supervised runs.
 
-use axum::extract::{Query, State};
+use axum::extract::{Query, State, rejection::QueryRejection};
 use uuid::Uuid;
 
 use swage_protocol::hosting::{
-    OperatorHistoryResponse, RunDetailResponse, RunListQuery, RunListResponse,
+    OperatorHistoryResponse, OperatorUsageQuery, OperatorUsageResponse, RunDetailResponse, RunKind,
+    RunListQuery, RunListResponse,
 };
 
 use crate::{
-    audit::{
-        OperatorSearchQuery, OperatorSearchResponse, OperatorUsageQuery, OperatorUsageResponse,
-    },
+    audit::{OperatorSearchQuery, OperatorSearchResponse},
     error::{ApiError, Json, Path},
     operator::OperatorOverviewResponse,
     state::AppState,
@@ -52,8 +51,9 @@ pub async fn operator_search(
 /// `GET /api/operator/usage` — inspect run and aggregate token/cost usage.
 pub async fn operator_usage(
     State(state): State<AppState>,
-    Query(query): Query<OperatorUsageQuery>,
+    query: Result<Query<OperatorUsageQuery>, QueryRejection>,
 ) -> Result<Json<OperatorUsageResponse>, ApiError> {
+    let Query(query) = query.map_err(|error| ApiError::validation(error.body_text()))?;
     Ok(Json(crate::audit::operator_usage(&state, query).await?))
 }
 
@@ -68,10 +68,10 @@ pub async fn list_operator_runs(
 /// `GET /api/operator/runs/:kind/:id` — inspect one supervised run in detail.
 pub async fn get_operator_run(
     State(state): State<AppState>,
-    Path((kind, id)): Path<(String, Uuid)>,
+    Path((kind, id)): Path<(RunKind, Uuid)>,
 ) -> Result<Json<RunDetailResponse>, ApiError> {
     Ok(Json(
-        crate::supervision::get_run_detail(&state, &kind, id).await?,
+        crate::supervision::get_run_detail(&state, kind, id).await?,
     ))
 }
 

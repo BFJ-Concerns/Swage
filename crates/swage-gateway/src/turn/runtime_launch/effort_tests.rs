@@ -108,29 +108,6 @@ async fn process_turn_uses_effective_models_default_effort_without_session_metad
 }
 
 #[tokio::test]
-async fn process_turn_omits_default_effort_for_unknown_selected_model() {
-    let mut config = swage_config::ResolvedConfig::default();
-    config.models.default = "model-a".to_string();
-    config.models.entries.insert(
-        "model-a".to_string(),
-        swage_config::ModelEndpointConfig {
-            default_effort: Some(swage_core::Effort::Medium),
-            ..Default::default()
-        },
-    );
-
-    assert_eq!(
-        Box::pin(capture_provider_effort_for_selected_model(
-            None,
-            Some("unknown-model".to_string()),
-            config,
-        ))
-        .await,
-        None
-    );
-}
-
-#[tokio::test]
 async fn process_turn_uses_selected_model_default_effort_without_session_metadata() {
     let mut config = swage_config::ResolvedConfig::default();
     config.models.default = "model-a".to_string();

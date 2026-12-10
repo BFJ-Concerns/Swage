@@ -142,10 +142,15 @@ const ELIDED_NO_READ_AGAIN: &str = "\
 The rest of this result cannot be read back in this session, so a detail beyond \
 `preview` is no longer available here; say that where it matters.";
 
+/// A tool call's full result, as a `full_result_ref` names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolResultReference {
     pub turn_id: Uuid,
     pub call_id: String,
+    /// The call's own record. A call id can recur within a turn, so the turn
+    /// and call id alone may name more than one call; a reference written
+    /// without its record (a call that had none) names the first of them.
+    pub record_id: Option<Uuid>,
 }
 
 /// Keep tool parameters in their native JSON shape, bounding each string value.
@@ -185,10 +190,19 @@ pub fn compact_delivered_tool_result_for_model(
     replay.to_stable_json()
 }
 
-pub fn tool_result_reference(turn_id: &str, call_id: &str) -> String {
-    format!("tool_call:{turn_id}:{call_id}:result")
+/// The reference a replay gives for a call's full result: its turn, its
+/// call id and, where the call has one, its own record.
+pub fn tool_result_reference(turn_id: &str, call_id: &str, record_id: Option<Uuid>) -> String {
+    match record_id {
+        Some(record_id) => format!("tool_call:{turn_id}:{call_id}:{record_id}:result"),
+        None => format!("tool_call:{turn_id}:{call_id}:result"),
+    }
 }
 
+/// Read a reference [`tool_result_reference`] wrote. A call id may itself
+/// end in `:<uuid>`, so a record read from the reference is only a claim:
+/// the reader resolves it and, where no record of that id carries the rest
+/// as its call id, reads the whole remainder as the call id.
 pub fn parse_tool_result_reference(reference: &str) -> Option<ToolResultReference> {
     let body = reference
         .strip_prefix("tool_call:")?
@@ -198,9 +212,17 @@ pub fn parse_tool_result_reference(reference: &str) -> Option<ToolResultReferenc
     if call_id.is_empty() {
         return None;
     }
+    let (call_id, record_id) = match call_id.rsplit_once(':') {
+        Some((call, record)) if !call.trim().is_empty() => match record.parse() {
+            Ok(record_id) => (call.trim(), Some(record_id)),
+            Err(_) => (call_id, None),
+        },
+        _ => (call_id, None),
+    };
     Some(ToolResultReference {
         turn_id: turn_id.parse().ok()?,
         call_id: call_id.to_string(),
+        record_id,
     })
 }
 
@@ -448,7 +470,7 @@ mod tests {
 
     #[test]
     fn compact_tool_result_for_model_can_include_full_result_reference() {
-        let reference = tool_result_reference("turn_1", "call_1");
+        let reference = tool_result_reference("turn_1", "call_1", None);
         let compact =
             compact_tool_result_for_model_with_reference("full output", false, &reference);
 
@@ -470,7 +492,8 @@ mod tests {
             "{}MARKER-7f3a",
             "x".repeat(MODEL_REPLAY_PREVIEW_CHARS + 500)
         );
-        let reference = tool_result_reference("00000000-0000-0000-0000-000000000123", "call_1");
+        let reference =
+            tool_result_reference("00000000-0000-0000-0000-000000000123", "call_1", None);
         let stored = compact_tool_result_for_model_with_reference(&content, false, &reference);
         assert!(!stored.contains("\"note\""));
 
@@ -501,7 +524,7 @@ mod tests {
     #[test]
     fn an_elided_replay_without_a_read_tool_says_no_tool_reads_the_rest() {
         let content = "y".repeat(MODEL_REPLAY_PREVIEW_CHARS + 1);
-        let reference = tool_result_reference("turn_1", "call_1");
+        let reference = tool_result_reference("turn_1", "call_1", None);
         let stored = compact_tool_result_for_model_with_reference(&content, true, &reference);
 
         let replay: CompactToolReplay = serde_json::from_str(&stored).unwrap();
@@ -527,7 +550,7 @@ mod tests {
 
     #[test]
     fn a_replay_carried_whole_takes_no_note() {
-        let reference = tool_result_reference("turn_1", "call_1");
+        let reference = tool_result_reference("turn_1", "call_1", None);
         let stored = compact_tool_result_for_model_with_reference("short", false, &reference);
 
         let replay: CompactToolReplay = serde_json::from_str(&stored).unwrap();
@@ -540,12 +563,28 @@ mod tests {
     #[test]
     fn parse_tool_result_reference_recovers_turn_and_call_id() {
         let turn_id = Uuid::parse_str("00000000-0000-0000-0000-000000000123").unwrap();
-        let reference = tool_result_reference(&turn_id.to_string(), "call_abc");
+        let reference = tool_result_reference(&turn_id.to_string(), "call_abc", None);
 
         let parsed = parse_tool_result_reference(&reference).unwrap();
 
         assert_eq!(parsed.turn_id, turn_id);
         assert_eq!(parsed.call_id, "call_abc");
+        assert_eq!(parsed.record_id, None);
+    }
+
+    #[test]
+    fn a_reference_names_the_calls_own_record_where_it_has_one() {
+        let turn_id = Uuid::parse_str("00000000-0000-0000-0000-000000000123").unwrap();
+        let record_id = Uuid::parse_str("00000000-0000-0000-0000-000000000456").unwrap();
+        for call_id in ["call_abc", "ns:call"] {
+            let reference = tool_result_reference(&turn_id.to_string(), call_id, Some(record_id));
+
+            let parsed = parse_tool_result_reference(&reference).unwrap();
+
+            assert_eq!(parsed.turn_id, turn_id);
+            assert_eq!(parsed.call_id, call_id);
+            assert_eq!(parsed.record_id, Some(record_id));
+        }
     }
 
     #[test]

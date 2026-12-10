@@ -751,7 +751,7 @@ A provider entry in `config.toml` has two credential fields
 | `api_key_secret_ref` | Resolved through `SecretManager` using `secret://{backend}/{id}` | Secret-access audit; active values redact captured provider requests and provider-attempt errors |
 | `api_key_env` | Direct `std::env::var` read when the provider runtime is built; legacy path with a warning | No secret-access audit or value-based redaction; pattern-based safety filtering still applies |
 
-`provider_api_key` in `swage-gateway/src/startup.rs` checks
+`read_provider_api_key` in `swage-gateway/src/startup.rs` checks
 `api_key_secret_ref` first; if absent, it falls back to `api_key_env`. The
 resolved secret must have `material_kind` `"provider_key"`. OAuth-token
 records are not provider-key secrets. The gateway's start, a settings save
@@ -760,12 +760,23 @@ the gateway starts belongs to the start) each read a provider's key once,
 through a `ProviderKeys` (`swage-gateway/src/provider_keys.rs`) the
 operation holds: every model's adapter, the voice provider and the listing
 request share that read, so a listing of hundreds of models makes one secret
-access per operation. A save that writes a provider credential reads afresh
-after the write. A listing read whose catalogue change waited behind another
-change reuses its keys for the rebuild only if no governed secret they read
-has been rotated, revoked or restored since (`ProviderKeys::still_current`,
-which reads the secret's record and not its value). Each operation's keys
-are dropped with it.
+access per operation. Two providers naming one governed secret share its
+read however they spell the reference, and a read that failed is not kept:
+the next part of the operation that asks reads it again. Before a catalogue
+change builds the providers, any governed secret the operation read that has
+been rotated, revoked or restored since — by the change's own credential
+writes or anywhere else — is read again, alone
+(`ProviderKeys::forget_changed`, which reads the secret's record and not its
+value); the operation's other keys are kept. Each operation's keys are
+dropped with it.
+
+Rotating, revoking or restoring a governed secret through
+`/api/secrets/{id}/rotate`, `revoke` or `restore` builds the running
+providers again before the route answers wherever a configured provider
+sends that secret, holding the lock every configuration change holds, so
+the providers never keep the old value. Providers built while a key could
+not be read are built again by the next hourly listing sweep, once the key
+reads.
 
 For credentials sent over `http://` to a non-loopback address,
 `plaintext_credentials` applies to provider requests and model discovery.
@@ -1367,12 +1378,25 @@ Keep reading the socket and send `POST /api/turns` with
 `Content-Type: application/json` and a body such as
 `{"conversation_id":"<id>","message":"Summarise this conversation."}`.
 The HTTP response is `202 Accepted`. Its `turn_id` identifies the submitted
-turn, including when `status` is `queued`. Polling that ID returns
-`state: "queued"` while the request waits. When the queue drains, an API
+turn, including when `status` is `queued`, and polling it always says what
+became of the request. Polling returns `state: "queued"` while the request
+waits behind a running turn or earlier messages; requests from every route
+reach turns in the order they were accepted. When the queue drains, an API
 submission starts its own unattended turn with the same ID and the options
 supplied in the request. The `queue_drained` event names that turn, and
 `queued_message_sent` maps the original queued message ID to the recorded
-message ID.
+message ID. A request that turn refuses ends it `failed`, with
+`failure_message` saying why:
+
+- Refused at admission, or by an inbound hook that refuses: the message is
+  kept on the failed turn, and `request_recorded` carries it; read it in
+  `GET /api/conversations/<id>` (`ConversationDetail.messages`).
+- Vetoed by a plugin's `message_inbound` hook: the message is deleted
+  (`messages_removed` names its `id`), and a platform-origin message saying
+  the request was refused and not kept stands for it on the failed turn.
+
+A request removed before it ran, because its conversation or topic was
+deleted, polls as `state: "discarded"` with `failure_message` saying how.
 
 Each event is a JSON text frame with a `type` field. An immediate HTTP
 submission emits `turn_started` with the turn and thread IDs before the
@@ -1553,7 +1577,13 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     text); `swage_core::step_message` refuses it on another role or beside
     non-empty `reasoning`, and treats blank as none. Where the model does
     not accept it the adapter omits it and the messages keep it; see
-    [Supplied reasoning](#supplied-reasoning) for the record. A returned request is
+    [Supplied reasoning](#supplied-reasoning) for the record. A user
+    message may carry `delivered` (`ProviderMessage` field, or on
+    `{role, content}` text): it is material delivered to the agent, not
+    someone's message to it, so `ChatMessage::is_from_person` is false
+    for it. `step_message` takes the mark as the step gives it and
+    refuses it on another role; `ProviderConfig::messages_for_model`
+    drops it before any adapter builds its body. A returned request is
     read message by message (`accept_request_value`), so a refusal names
     its position, then as `ModelRequest` for the envelope.
     `step_message_value` names a tool result without its `id`, a
@@ -2209,7 +2239,10 @@ provider configured for the model it names, or to the selected model's
 when it names none, and no other provider answers it
 (`ModelRouterProvider`, `crates/swage-provider/src/model_router.rs`), so
 another model's answer never stands under it; each `completion` event names
-the model that served. Like every
+the model that served. A request naming a model no provider is configured
+for is refused rather than sent to any provider under that name, and a
+completion asking for a Codex entry is refused, since Codex serves no
+completions. Like every
 host call, it is refused once the invocation has read a secret. It answers
 in a slot, step or hook using the turn's captured configuration,
 including a context-program body (`CompositionHost` forwards to its slot
@@ -2232,6 +2265,7 @@ declared item needs its handler, or loading fails naming it:
 |---|---|
 | `tools` (`name`, `description`, `parameters`) | `swage.provide.tool(name, handler)` |
 | `providers` (`name`, `models_path`, `completion_path`) | `swage.provide.provider(name, { models, request, reply })` |
+| `provider_wrappers` (`name`) | `swage.provide.providerWrapper(name, { request, reply })`, `reply` optional |
 | `slots` (`name`) | `swage.provide.slot(name, handler)` |
 | `hooks` (`point`, `mode`: `observe`, `rewrite` or `veto`) | `swage.provide.hook(point, handler)` |
 | `reply_controls` (`name`, `label`, optional `text_label`) | `swage.provide.replyControl(name, handler)` |
@@ -2267,6 +2301,89 @@ installed, serving and enabled there fails the round with `InvalidConfig`
 and sends nothing. A translation that throws is a `ProviderAnomaly`. A
 completion a plugin requests through `swage.complete` cannot be served by
 that plugin's own adapter and is refused.
+
+### Plugin provider call wrappers
+
+A wrapper stands around every HTTP request the gateway sends to a provider
+(`swage_provider::call_wrapper::send`, the one place adapters send from):
+turn rounds, summaries, `swage.complete`, pinned routes, voice, and every
+model listing (`settings/listing_call.rs`, `plugin::provider::discover_models`).
+Codex App Server turns pass none. `provider-calls.toml` in the data root
+(`swage_config::ProviderCallPlacement`: `[[wrappers]]` of `plugin`,
+`wrapper`, `revision`) places them, read once at start, after the store
+has accepted the root (`ProviderCallPlacement::settle`). One rule, kept in
+`provider_calls.rs`, says what the file may be: a regular file with no
+other name, opened without following a link or waiting on a pipe
+(`load`, `holdable`); an unreadable file, a wrapper placed twice, or
+anything else at the path stops the start. An absent file is written whole
+as an empty placement (a temporary file beside it, linked into place only
+if the path is still free). A start whose placement differs from the last
+recorded one records a `configuration_change` under
+`provider_call_placement` with the prior and new state
+(`record_placement_read_at_start`).
+Startup builds one `plugin::provider_wrapper::InstallCallWrapper` from it,
+sets it on every `ProviderConfig` (`with_call_wrapper`) and on
+`AppState::provider_calls`, and serves it from the plugins once the state
+exists; a call before that is stopped.
+
+A request passes the wrappers in file order and its reply in reverse
+(`WrappedCallState`). Handlers get the `plugin-provider-call` schema's
+`ProviderCallRequest` and `ProviderCallReply` (head, body parts, then
+`end`, or `unfinished` for a call that ended any other way, under one
+`call_id`) and answer `continue`, `rewrite` or `veto`; bytes are
+`{ text }` or `{ base64 }`; `provider` is the configured id; a repeated
+header's values are joined with `, `. The URL carries the endpoint origin
+alone. Credential headers and sensitive values are withheld. Other
+headers and body bytes are shown with known transport credential values
+masked. Continuing or returning the visible body bytes unchanged passes
+the original. A change to a masked body or reply part stops the call.
+Request rewrites that set a protected credential, routing, connection,
+framing or masked header stop before the request is sent. A package with
+a wrapper holds no grants, provides nothing else an isolate serves, and
+declares no settings section that varies by model. Every handler
+invocation gets a `SecretOnlyHost` with its own invocation lifetime, so a
+dropped caller or a shutdown stops it.
+
+A reply part runs only in the program that decided the call's request
+(`PluginRuntime::wrapper_request` returns its `ProgramId`, `wrapper_reply`
+takes it); an isolate that has since started afresh answers
+`PluginError::ProgramEnded` and the call is stopped. A wrapper whose script
+registered no `reply` reads no reply (`wrapper_reads_replies`).
+
+Any failure stops the call (`ProviderError::CallStopped`, stream chunk
+`ProviderCallStopped`: not retried, not failed over, not counted by the
+circuit breaker): a placement that cannot be met (`placement_problem`:
+not installed, another revision serving, wrapper not declared, did not
+load; enablement is ignored), a handler that throws or answers no decision
+(script error to the log only), or a `veto`. A turn fails with the reason
+as its failure message; at shutdown the turns are recorded interrupted
+before plugin invocations stop. Each stop records `provider_call_stopped`
+(`stopped_at` `request` or `reply`, `reason`), each request let go
+unchanged `provider_call_admitted`, each request rewrite
+`provider_call_rewritten` (`body` as passed on, `headers` set) and each
+wrapper's reply rewrites one `provider_call_reply_rewritten` (`parts`:
+`part`, `handed`, `passed`); a call that ended with none of these saying
+how — its caller went away, the request could not be sent, the reply
+failed — records `provider_call_abandoned` (`stopped_at`) for each wrapper
+it reached. All are against the plugin, with `call_id`, `wrapper`,
+`revision`, `provider`, `url`, `turn_id` and the session, and a call's
+records are written in order on a task holding the gateway's drain open
+(`CallRecord::spawn_write`). Recorded bytes are masked as one run after
+decoding (`masked_run`), so a secret in base64 or cut across two reply
+parts is masked. A client built under a
+wrapper follows no redirect (`http::under_wrapper`, applied by
+`build_provider_client` and `ListingCall::client`). A failure reply's body
+is read through the wrappers within a two-second deadline
+(`http::failure_text`). An adapter gives a wrapper the same time to finish
+a stream whose failure is already known. A successful wrapped stream waits
+for EOF, including after `[DONE]`, and a stop while draining replaces the
+outcome. `GET /api/plugins` carries `provider_calls` (file path, each
+placed wrapper with `problem`) for Settings → Providers, read-only.
+`require_runtime_read_only` refuses file-tool writes to the file's path
+under any grant, whether or not it exists, and to the same file under
+another name. The sandbox binds it read-only where a write grant reaches
+it, and refuses to start a command so granted while the path holds nothing
+it can bind (`ProviderCallPlacement::holdable`).
 
 ### Plugin conversation position
 

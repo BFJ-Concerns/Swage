@@ -1597,3 +1597,124 @@ async fn a_control_call_that_fails_in_execution_keeps_what_it_ran_as() {
         ran_as
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_tool_without_a_listed_action_offers_only_the_stored_once_answer() {
+    use swage_protocol::client::approval::ApprovalDecisionValue;
+    use swage_protocol::client::question::AnswerScope;
+
+    // Reply controls call gateway tools through the session dispatcher.
+    struct ActionProbe;
+
+    #[async_trait]
+    impl crate::tool::Tool for ActionProbe {
+        fn name(&self) -> &str {
+            "reply_fixture_action"
+        }
+
+        fn description(&self) -> &str {
+            "Read the fixture."
+        }
+
+        fn parameters(&self) -> Value {
+            json!({
+                "type": "object",
+                "required": ["operation"],
+                "properties": {"operation": {"enum": ["read"]}},
+            })
+        }
+
+        fn approval_action_argument(&self) -> Option<&str> {
+            Some("operation")
+        }
+
+        async fn execute(
+            &self,
+            _: Value,
+            _: &dyn swage_tool::context::ToolContext,
+        ) -> Result<Value, swage_core::ToolError> {
+            panic!("schema must refuse before execution");
+        }
+    }
+
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.permissions.allow = vec!["*".into()];
+    config.runtime.tools.permissions.require_approval.push(
+        swage_config::RequireApprovalEntry::Simple("reply_fixture_action".into()),
+    );
+    let fixture = fixture_with_package(
+        swage_storage::fixtures::FIXTURE_AGENT_ID,
+        config,
+        Package {
+            name: "reply-questions",
+            manifest: r#"
+                name = "reply-questions"
+                version = "1.0.0"
+                description = "Ask about a call made from a reply."
+                script = "plugin.js"
+                grants = ["tools"]
+
+                [[provides.reply_controls]]
+                name = "ask"
+                label = "Ask"
+                text_label = "Operation"
+
+            "#,
+            script: r#"
+                swage.provide.replyControl("ask", async ({text}) => {
+                    await swage.callTool("reply_fixture_action", text === "missing" ? {} : {operation: text});
+                    return {message: "unexpected result"};
+                });
+            "#,
+            tools: Vec::new(),
+        },
+        |_| async {},
+    ).await;
+    fixture
+        .state
+        .replace_tool_dispatcher(swage_tool::dispatch::ToolDispatcher::allow_all([Arc::new(
+            ActionProbe,
+        )
+            as Arc<dyn crate::tool::Tool>]));
+    let (events, mut listened) = tokio::sync::mpsc::unbounded_channel();
+    fixture
+        .state
+        .listen_to_session(fixture.session_id, events)
+        .await;
+
+    for (operation, refusal) in [
+        ("missing", "missing required field 'operation'"),
+        ("unlisted", "is not one of"),
+    ] {
+        let state = fixture.state.clone();
+        let call = call_for(&fixture, fixture.reply_id, "ask", 1, Some(operation));
+        let mut pressed = tokio::spawn(async move { invoke(&state, call).await });
+        let next_question = async {
+            loop {
+                if let crate::websocket::ServerEvent::ApprovalRequired {
+                    approval_id,
+                    offered,
+                    ..
+                } = listened.recv().await.expect("listening")
+                {
+                    break (approval_id, offered);
+                }
+            }
+        };
+        let (id, offered) = tokio::select! {
+            question = tokio::time::timeout(std::time::Duration::from_secs(10), next_question) => {
+                question.expect("the question reaches the conversation")
+            }
+            result = &mut pressed => panic!("reply action ended before asking: {result:?}"),
+        };
+        let approval = fixture.storage.get_approval(id).await.unwrap().unwrap();
+        assert_eq!(approval.offered, vec![AnswerScope::Once]);
+        assert_eq!(offered, approval.offered);
+        super::tests::answer_question(&fixture, id, ApprovalDecisionValue::Approved, offered[0])
+            .await;
+        let error = pressed.await.unwrap().expect_err("schema refuses the call");
+        assert!(error.to_string().contains(refusal), "{error}");
+        let approval = fixture.storage.get_approval(id).await.unwrap().unwrap();
+        assert_eq!(approval.state, swage_storage::ApprovalState::Approved);
+    }
+}

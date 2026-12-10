@@ -494,7 +494,10 @@ async fn install_enables_where_the_conversation_is_and_places_its_steps_there() 
         ["plugin_enabled", "plugin_installed"]
     );
     assert_eq!(events["plugin_installed"]["installed_from"], source);
-    assert_eq!(events["plugin_enabled"]["topic_id"], json!(fixture.topic));
+    assert_eq!(
+        events["plugin_enabled"]["enablement_changes"][0]["topic_id"],
+        json!(fixture.topic)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -515,7 +518,10 @@ async fn outside_a_topic_install_enables_for_the_whole_install() {
     assert_eq!(installed["plugin"]["enabled_for_install"], true);
     let events = fixture.plugin_events(fixture.general).await;
     assert!(events.contains_key("plugin_installed"));
-    assert_eq!(events["plugin_enabled"]["topic_id"], Value::Null);
+    assert_eq!(
+        events["plugin_enabled"]["enablement_changes"][0]["topic_id"],
+        Value::Null
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -623,12 +629,18 @@ async fn enable_and_disable_change_the_named_scope_and_are_recorded() {
         ["plugin_disabled", "plugin_enabled", "plugin_installed"]
     );
     assert_eq!(
-        events["plugin_enabled"],
-        json!({"topic_id": null, "prior_enabled": null, "enabled": true})
+        events["plugin_enabled"]["enablement_changes"][0],
+        json!({
+            "scope": "install", "topic_id": null, "label": "Enabled for the install",
+            "prior_enabled": null, "enabled": true,
+        })
     );
     assert_eq!(
-        events["plugin_disabled"],
-        json!({"topic_id": fixture.topic, "prior_enabled": null, "enabled": false})
+        events["plugin_disabled"]["enablement_changes"][0],
+        json!({
+            "scope": "topic", "topic_id": fixture.topic, "label": "Enabled in this topic",
+            "prior_enabled": null, "enabled": false,
+        })
     );
 }
 

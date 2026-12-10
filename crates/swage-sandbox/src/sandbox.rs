@@ -12,7 +12,7 @@ pub struct ToolCallResult {
     pub output: Value,
     /// Execution time in milliseconds.
     pub duration_ms: u64,
-    /// Error description if the tool failed.
+    /// Error description if the call failed or was cancelled.
     pub error: Option<String>,
 }
 

@@ -317,9 +317,11 @@ impl GatewayDelegatedContextAssembler {
             AgentError::InvalidConfig(format!("delegated turn {turn_id} is missing"))
         })?;
         // The brief closes the delegated history and is already stored
-        // against this turn. Its first stored message takes the time the
-        // turn began, as the history rebuild stamps it when the child is
-        // continued later; earlier turns carry theirs from that rebuild.
+        // against this turn. Each person's message stored with it, the
+        // task and any context handed down ahead of it, takes the time the
+        // turn began, as the history rebuild stamps them when the child is
+        // continued later, so that the task carries it wherever the budget
+        // cuts; earlier turns carry theirs from that rebuild.
         let brief_len = self
             .state
             .storage
@@ -330,7 +332,7 @@ impl GatewayDelegatedContextAssembler {
             .count();
         let opening = delegated_history.len().saturating_sub(brief_len);
         let delegated_history =
-            swage_context::turn_time::opening_stamped(delegated_history, opening, turn.created_at);
+            swage_context::turn_time::turn_stamped(delegated_history, opening, turn.created_at);
         let conversation_position = crate::plugin::conversation_position::for_turn(
             self.state.storage.as_ref(),
             session,
@@ -758,12 +760,13 @@ async fn persist_delegated_snapshot(
         )
         .await
         {
-            if let Err(force_error) = storage.force_turn_failure(turn_id).await {
+            let reason = format!(
+                "delegated context snapshot lost and the loss could not be recorded: {audit_error}"
+            );
+            if let Err(force_error) = storage.force_turn_failure(turn_id, &reason).await {
                 tracing::error!(%turn_id, %force_error, "failed to mark delegated turn failed after record loss");
             }
-            return Err(AgentError::InvalidConfig(format!(
-                "delegated context snapshot lost and the loss could not be recorded: {audit_error}"
-            )));
+            return Err(AgentError::InvalidConfig(reason));
         }
     }
     Ok(())
@@ -810,7 +813,13 @@ impl DelegationSnapshotRecorder for GatewayDelegationSnapshotRecorder {
             // Constitutive record loss (record_durability.rs): the child has
             // settled, so its gateway coordinator must mark the turn Failed.
             tracing::error!(%turn_id, %reason, "delegated turn record integrity lost");
-            if let Err(error) = self.state.storage.force_turn_failure(*turn_id).await {
+            let message = format!("The turn's audit record is incomplete: {reason}");
+            if let Err(error) = self
+                .state
+                .storage
+                .force_turn_failure(*turn_id, &message)
+                .await
+            {
                 tracing::error!(%turn_id, %error, "failed to mark delegated turn failed after record loss");
             }
             return Ok(());
@@ -1404,6 +1413,7 @@ impl DelegationHandler for GatewayDelegationHandler {
             (target_resolved, browser)
         };
         let mut prompt_decision = None;
+        let mut task_names_model = false;
         let mut target_resolved = match task_definition.as_deref() {
             Some(id) => {
                 let mut definition =
@@ -1425,6 +1435,10 @@ impl DelegationHandler for GatewayDelegationHandler {
                     .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
                     prompt_decision = Some(decision);
                 }
+                task_names_model = definition
+                    .model_id
+                    .as_deref()
+                    .is_some_and(|model| !model.trim().is_empty());
                 super::apply_task_definition(target_resolved, &definition)
                     .map_err(|error| AgentError::InvalidConfig(error.to_string()))?
             }
@@ -1446,6 +1460,20 @@ impl DelegationHandler for GatewayDelegationHandler {
         let mut selection = match fixed_selection {
             Some(selection) => selection,
             None => {
+                // A new child takes its agent's chosen model; one the
+                // catalogue no longer offers refuses the delegation rather
+                // than run it on the default model.
+                if !task_names_model
+                    && let Some(refusal) = super::unavailable_definition_model(
+                        &self.state,
+                        target_agent_id,
+                        topic_id,
+                        &target_resolved.models,
+                    )
+                    .await
+                {
+                    return Err(AgentError::InvalidConfig(refusal));
+                }
                 let model = target_resolved
                     .models
                     .default_model()
@@ -2206,6 +2234,7 @@ mod settlement_tests {
                     session_id,
                     thread_id,
                     "Next request".into(),
+                    None,
                 )
                 .await
                 .unwrap();

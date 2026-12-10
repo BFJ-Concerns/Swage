@@ -112,6 +112,22 @@ pub struct LlmResponse {
 }
 
 /// A chunk from a streaming LLM response.
+///
+/// A stream only adds. Each chunk gives its reader something more, and none
+/// withdraws, moves or relabels what an earlier chunk gave: text sent as
+/// `Delta` is the reply's text, in the order it was sent, and reasoning sent
+/// as `Reasoning` is reasoning. Every reader of a stream is built on that:
+/// the reply is shown as it arrives and its secrets are masked across
+/// fragments, the turn's record takes each chunk as it comes, and the retry
+/// and failover wrappers commit an attempt once output has reached the
+/// caller, because it cannot be taken back.
+///
+/// So an adapter settles what a piece of output is before it sends it.
+/// Where it cannot tell yet, it holds that piece back until it can, as a
+/// fragment that may be the start of a tag is held, and sends on everything
+/// the question does not touch. What it has sent stands, whatever the
+/// provider sends afterwards: later evidence changes how the adapter reads
+/// the rest of the stream, never what the stream has already said.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum StreamChunk {
     /// A piece of the assistant's response text.
@@ -133,7 +149,8 @@ pub enum StreamChunk {
     /// Tokens the provider has reported for the request. A stream may send
     /// several; each adds to the ones before, so their sum is the request's
     /// total. They come before the terminal chunk (`Done`, `Error` or
-    /// `ProviderAnomaly`, or `ProviderClientUnavailable`), which ends the caller's read. An adapter may send
+    /// `ProviderAnomaly`, `ProviderClientUnavailable`, `ProviderCallStopped`
+    /// or `ProviderRedirected`), which ends the caller's read. An adapter may send
     /// them as the provider reports them or only at the end, and a retry or
     /// failover wrapper holds them until its attempt commits, so a caller
     /// that stops reading early may not have every count reported.
@@ -183,6 +200,18 @@ pub enum StreamChunk {
     Error { message: String },
     /// This machine could not construct the client. No request was sent.
     ProviderClientUnavailable { message: String },
+    /// What the install stands around its provider calls stopped this one,
+    /// with the reason in `message`. Like a client that could not be made,
+    /// it ends the completion where it is: the same call would be stopped
+    /// again, and another provider's endpoint is not this one's substitute.
+    ProviderCallStopped {
+        message: String,
+        #[serde(default = "default_call_was_sent")]
+        sent: bool,
+    },
+    /// A wrapped request reached the endpoint and received a redirect.
+    /// The redirect ends this call without retry or failover.
+    ProviderRedirected { message: String },
     /// A completed provider response contained no usable model output.
     ProviderAnomaly { message: String },
     /// The model is invoking a tool. The turn processor uses this to trigger
@@ -199,6 +228,10 @@ pub enum StreamChunk {
 // ---------------------------------------------------------------------------
 // Completion request / response (lower-level API)
 // ---------------------------------------------------------------------------
+
+fn default_call_was_sent() -> bool {
+    true
+}
 
 /// A completion request sent to an LLM provider.
 #[derive(Debug, Clone, Serialize, Deserialize)]

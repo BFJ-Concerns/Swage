@@ -27,8 +27,8 @@ pub mod runtime;
 
 pub use manifest::{
     HookDeclaration, HostGrant, IsolateLimitsDeclaration, MANIFEST_FILE, ManifestError,
-    PluginManifest, ProcessDeclaration, Profile, ProviderDeclaration, Provides, SecretDeclaration,
-    SlotDeclaration, ToolDeclaration,
+    PluginManifest, ProcessDeclaration, Profile, ProviderDeclaration, ProviderWrapperDeclaration,
+    Provides, SecretDeclaration, SlotDeclaration, ToolDeclaration,
 };
 pub use package::{PackageError, PluginPackage, install_dir, install_package, read_package};
 pub use process::{
@@ -37,6 +37,6 @@ pub use process::{
 };
 pub use runtime::{
     HookInvocation, HostCallFailure, InvocationContext, PluginError, PluginHost, PluginRuntime,
-    PluginRuntimeState,
+    PluginRuntimeState, ProgramId,
 };
 pub use swage_isolate::Termination;

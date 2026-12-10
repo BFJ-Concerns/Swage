@@ -62,6 +62,7 @@ mod inbound_hooks;
 mod operator_guidance;
 pub(crate) mod ownership;
 mod projection;
+pub(crate) use projection::TurnFailureWording;
 mod provider_record;
 mod runtime_launch;
 mod sandbox_approval;
@@ -98,7 +99,7 @@ pub(crate) use sandbox_policy::{SandboxGrants, TurnSandbox};
 pub use turn_input::TurnInput;
 pub(crate) use turn_input::*;
 use turn_release::{
-    record_agent_call_attempt_before_execution, record_failed_turn_on_error,
+    record_agent_call_attempt_before_execution, record_failed_state, record_failed_turn_on_error,
     record_inbound_refusal, record_terminal_state,
 };
 pub(crate) use workspace::*;
@@ -671,12 +672,26 @@ async fn coordinate_turn(
         state,
         config,
         model_key.as_deref(),
-        session.selected_model_id.as_deref(),
-        session_id,
+        &session,
         &attachments,
     )
     .await?;
     let effective_model_source = model_source.unwrap_or(effective_model_source);
+    // A conversation that has no model of its own keeps the one its first
+    // turn runs on, so that a later change of the default, or a listing
+    // dropping that model, does not move it to another model unasked.
+    if model_key.is_none()
+        && session
+            .selected_model_id
+            .as_deref()
+            .is_none_or(|model| model.trim().is_empty())
+        && config.models.entries.contains_key(&config.models.default)
+    {
+        state
+            .storage
+            .set_session_selected_model(session_id, Some(config.models.default.clone()))
+            .await?;
+    }
 
     // Skill discovery, topic memory loading, and assembly search paths all use
     // the root retained when this application state was constructed.
@@ -761,8 +776,9 @@ async fn coordinate_turn(
         )
         .await
     {
-        record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
-        return Err(GatewayError::ConfigError(error.to_string()));
+        let error = GatewayError::ConfigError(error.to_string());
+        record_failed_state(state, session_id, prepared_turn_id, &error.to_string()).await?;
+        return Err(error);
     }
 
     let closing_requests = [(
@@ -781,8 +797,9 @@ async fn coordinate_turn(
     {
         Ok(request) => request,
         Err(error) => {
-            record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
-            return Err(GatewayError::ConfigError(error.to_string()));
+            let error = GatewayError::ConfigError(error.to_string());
+            record_failed_state(state, session_id, prepared_turn_id, &error.to_string()).await?;
+            return Err(error);
         }
     };
     // The authored default is the provider's own default; a registered
@@ -799,8 +816,9 @@ async fn coordinate_turn(
     {
         Ok(drawn) => drawn,
         Err(error) => {
-            record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
-            return Err(GatewayError::ConfigError(error.to_string()));
+            let error = GatewayError::ConfigError(error.to_string());
+            record_failed_state(state, session_id, prepared_turn_id, &error.to_string()).await?;
+            return Err(error);
         }
     };
     // A session draws its image count only where the count is still open:
@@ -820,9 +838,10 @@ async fn coordinate_turn(
         {
             Ok(drawn) => drawn,
             Err(error) => {
-                record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed)
+                let error = GatewayError::ConfigError(error.to_string());
+                record_failed_state(state, session_id, prepared_turn_id, &error.to_string())
                     .await?;
-                return Err(GatewayError::ConfigError(error.to_string()));
+                return Err(error);
             }
         }
     } else {
@@ -842,8 +861,9 @@ async fn coordinate_turn(
     {
         Ok(drawn) => drawn,
         Err(error) => {
-            record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
-            return Err(GatewayError::ConfigError(error.to_string()));
+            let error = GatewayError::ConfigError(error.to_string());
+            record_failed_state(state, session_id, prepared_turn_id, &error.to_string()).await?;
+            return Err(error);
         }
     };
     let config = configuration::with_drawn_short_replies(config, drawn_short_replies);
@@ -857,8 +877,9 @@ async fn coordinate_turn(
     {
         Ok(frame) => frame,
         Err(error) => {
-            record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
-            return Err(GatewayError::ConfigError(error.to_string()));
+            let error = GatewayError::ConfigError(error.to_string());
+            record_failed_state(state, session_id, prepared_turn_id, &error.to_string()).await?;
+            return Err(error);
         }
     };
 
@@ -1090,7 +1111,7 @@ async fn coordinate_turn(
     let (before_inbound, admitted) = match inbound {
         Ok(inbound) => inbound,
         Err((_, InboundRefusal::Refused(error))) => {
-            record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
+            record_failed_state(state, session_id, prepared_turn_id, &error.to_string()).await?;
             return Err(error);
         }
         // A veto fails the turn and leaves an account in place of the
@@ -1300,7 +1321,7 @@ async fn coordinate_turn(
     )
     .await;
     if let Err(error) = delivery_result {
-        record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
+        record_failed_state(state, session_id, prepared_turn_id, &error.to_string()).await?;
         return Err(error);
     }
 
@@ -1321,7 +1342,7 @@ async fn coordinate_turn(
     {
         Ok(context_choices) => context_choices,
         Err(error) => {
-            record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
+            record_failed_state(state, session_id, prepared_turn_id, &error.to_string()).await?;
             return Err(error);
         }
     };
@@ -1669,7 +1690,10 @@ async fn coordinate_turn(
         &config,
     )?;
     let model_name = config.default_model_id().to_string();
-    let provider_route = crate::startup::selected_provider_route(&config);
+    let failure_wording = projection::TurnFailureWording::new(
+        &model_name,
+        crate::startup::selected_provider_route(&config).as_deref(),
+    );
     let model_call_steps = crate::turn_graph::model_call::ModelCallSite::for_turn(
         state,
         &active_graph,
@@ -1697,6 +1721,7 @@ async fn coordinate_turn(
             topic_id,
             agent_id: &session.agent_id,
             model_name: &model_name,
+            failure_wording: &failure_wording,
             requested_effort,
             agent_call_scope,
             sandbox_guard: &sandbox_guard,
@@ -1735,7 +1760,7 @@ async fn coordinate_turn(
             activity_tracker: &activity_tracker,
             pricing_config: &pricing_config,
             model_name: &model_name,
-            provider_route: provider_route.as_deref(),
+            failure_wording: &failure_wording,
             workflow_observer: workflow_observer.as_ref(),
         },
         event_rx,
@@ -1831,6 +1856,16 @@ async fn coordinate_turn(
             // avoid double-sending to the client — the event loop already
             // forwarded the AgentEvent::Error.
             tracing::error!(error = %agent_err, "agent turn failed");
+            // An error that escaped the agent before it ended the turn — a
+            // storage write that failed, say — is the turn's cause when the
+            // hand-off fails it.
+            turn_release::explain_open_turn(
+                state,
+                session_id,
+                turn_id.unwrap_or(prepared_turn_id),
+                &agent_err.to_string(),
+            )
+            .await;
         }
         Err(join_err) => {
             tracing::error!(error = %join_err, "agent task panicked");
@@ -1838,20 +1873,10 @@ async fn coordinate_turn(
             let failed_turn_id = turn_id.unwrap_or(prepared_turn_id);
             // The agent never reached its own ending, so the turn is ended
             // here; a turn the agent had already ended keeps that ending.
-            if let Err(error) = state
-                .storage
-                .update_turn_state(failed_turn_id, TurnState::Failed)
-                .await
-            {
+            if let Err(error) = state.storage.fail_turn(failed_turn_id, &message).await {
                 tracing::error!(%error, turn_id = %failed_turn_id, "failed to mark a turn whose agent task panicked as failed");
                 record_integrity_lost
                     .get_or_insert(format!("the turn's failure could not be recorded: {error}"));
-            }
-            if let Some(reason) =
-                projection::record_failure_explanation(state, session_id, failed_turn_id, &message)
-                    .await
-            {
-                tracing::error!(%reason, turn_id = %failed_turn_id, "turn record integrity lost");
             }
             let _ = ws_tx.send(ServerEvent::Error {
                 code: "internal_error".to_string(),
@@ -1899,22 +1924,22 @@ async fn coordinate_turn(
     // loudest surfaces left.
     if let Some(reason) = record_integrity_lost {
         tracing::error!(turn_id = ?turn_id, %reason, "turn record integrity lost");
-        if !cancelled
-            && let Err(error) = state
-                .storage
-                .force_turn_failure(turn_id.unwrap_or(prepared_turn_id))
-                .await
+        let message = format!("The turn's audit record is incomplete: {reason}");
+        if cancelled {
+            projection::record_failure_explanation(
+                state,
+                session_id,
+                turn_id.unwrap_or(prepared_turn_id),
+                &message,
+            )
+            .await;
+        } else if let Err(error) = state
+            .storage
+            .force_turn_failure(turn_id.unwrap_or(prepared_turn_id), &message)
+            .await
         {
             tracing::error!(error = %error, "failed to mark record-degraded turn as failed");
         }
-        let message = format!("The turn's audit record is incomplete: {reason}");
-        projection::record_failure_explanation(
-            state,
-            session_id,
-            turn_id.unwrap_or(prepared_turn_id),
-            &message,
-        )
-        .await;
         let _ = ws_tx.send(ServerEvent::Error {
             code: "turn_record_lost".to_string(),
             message,
@@ -1952,16 +1977,18 @@ async fn coordinate_turn(
                 // failed through the sanctioned override and the client
                 // told — not an error out of a turn that already answered.
                 tracing::error!(turn_id = %final_turn_id, %reason, error = %gap_error, "turn record integrity lost at the final-state read");
-                if let Err(error) = state.storage.force_turn_failure(final_turn_id).await {
-                    tracing::error!(error = %error, "failed to mark record-degraded turn as failed");
-                }
                 let message = format!(
                     "The turn's audit record is incomplete: the final state could not be read ({reason}) and the gap could not be recorded ({gap_error})"
                 );
                 // Kept on the turn as the other integrity failures are, so a
                 // reload and the turn's poll say what the live view was told.
-                projection::record_failure_explanation(state, session_id, final_turn_id, &message)
-                    .await;
+                if let Err(error) = state
+                    .storage
+                    .force_turn_failure(final_turn_id, &message)
+                    .await
+                {
+                    tracing::error!(error = %error, "failed to mark record-degraded turn as failed");
+                }
                 let _ = ws_tx.send(ServerEvent::Error {
                     code: "turn_record_lost".to_string(),
                     message,

@@ -135,8 +135,7 @@ async fn gateway_client_async_rest_helpers_cover_live_gateway_routes() {
         .submit_turn(conversation.id, None, "hello", None)
         .await
         .expect("submit async turn")
-        .turn_id
-        .expect("the turn opened");
+        .turn_id;
 
     let poll = {
         // Generous deadline: under a full-workspace test run the async

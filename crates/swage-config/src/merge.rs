@@ -491,6 +491,14 @@ pub fn resolve(partial: PartialConfig) -> ResolvedConfig {
         model.from_listing = false;
     }
     model_catalog.serve(&provider_catalog);
+    // With no default of the owner's, the one Swage chose from the listings
+    // serves while they still offer it.
+    if model_catalog.default.is_empty()
+        && let Some(settled) = model_catalog.listings.settled_default.as_ref()
+        && model_catalog.entries.contains_key(settled)
+    {
+        model_catalog.default.clone_from(settled);
+    }
 
     ResolvedConfig {
         server: ServerConfig {

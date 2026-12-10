@@ -8,9 +8,6 @@
 use serde_json::{Map, Value};
 
 const HOSTILE_KEYWORDS: &[&str] = &[
-    "$schema",
-    "$id",
-    "$defs",
     "allOf",
     "anyOf",
     "const",
@@ -147,7 +144,6 @@ fn stripped_constraint_summary(keyword: &str, value: &Value) -> String {
         "const" | "minLength" | "pattern" => {
             format!("{keyword} ({})", describe_constant(value))
         }
-        "$schema" | "$id" | "$defs" => keyword.to_string(),
         _ => keyword.to_string(),
     }
 }
@@ -296,6 +292,8 @@ mod tests {
     fn provider_tool_schema_strips_hostile_keywords_and_notes_local_validation() {
         let schema = json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.org/tool",
+            "$defs": {"unused": {"type": "string"}},
             "type": "object",
             "properties": {
                 "query": {
@@ -320,9 +318,12 @@ mod tests {
         assert_eq!(projected["type"], "object");
         assert_eq!(projected["required"], json!(["query"]));
         assert_eq!(projected["additionalProperties"], false);
-        assert!(projected.get("$schema").is_none());
         assert!(projected.get("oneOf").is_none());
         let description = projected["description"].as_str().unwrap();
+        for keyword in ["$schema", "$id", "$defs"] {
+            assert!(projected.get(keyword).is_none());
+            assert!(!description.contains(keyword), "{description}");
+        }
         assert!(description.contains("oneOf"));
         assert!(description.contains("requires `mode`"));
 

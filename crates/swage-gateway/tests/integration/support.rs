@@ -12,7 +12,9 @@ use swage_core::{
     CompletionRequest, CompletionResponse, ProviderError, StreamChunk, ToolCompletionRequest,
     ToolCompletionResponse,
 };
-pub use swage_gateway::fixtures::sandboxed_config_with_approvals;
+pub use swage_gateway::fixtures::{
+    sandboxed_config_with_approvals, unsandboxed_config_with_approvals,
+};
 use swage_provider::LlmProvider;
 use swage_storage::MANAGED_SECRET_KEY_ENV;
 use tokio::net::TcpListener;

@@ -806,8 +806,7 @@ async fn conversation_creation_and_history_keep_typed_fields_when_secrets_collid
         )
         .await
         .unwrap()
-        .turn_id
-        .unwrap();
+        .turn_id;
     // The reply and the turn's settled state are separate writes, and the
     // history below asserts both: wait for the turn to settle. The bound
     // catches a hang, not a slow host.
@@ -978,7 +977,7 @@ async fn credential_matching_turn_status_preserves_poll_and_list_responses() {
         .submit_turn(conversation.id, None, "Run the fixture", None)
         .await
         .unwrap();
-    let turn_id = submission.turn_id.unwrap();
+    let turn_id = submission.turn_id;
 
     let poll = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
