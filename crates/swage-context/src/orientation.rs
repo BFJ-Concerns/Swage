@@ -670,7 +670,9 @@ mod tests {
                 BTreeSet::new(),
                 BTreeMap::new(),
             )),
-            Box::new(crate::current_time::CurrentTimeElement::new(now)),
+            Box::new(crate::history::HistoryElement::new(vec![
+                crate::turn_time::stamped(ChatMessage::new(swage_core::Role::User, "Hello"), now),
+            ])),
         ];
         let output = crate::assembly::assemble(
             &elements,
@@ -688,7 +690,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("Current time: 2026-10-15 13:42:57 UTC"),
+            text.contains(&crate::turn_time::turn_time_text(now)),
             "{text}"
         );
     }

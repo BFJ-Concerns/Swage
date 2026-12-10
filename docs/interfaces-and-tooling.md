@@ -1691,7 +1691,7 @@ nothing fails. Each adapter carries the images in its provider's own form:
 | `anthropic` | `image` blocks inside the `tool_result` block, after its text |
 | `openai-responses` | `input_image` parts in the function call's `output`, after an `input_text` part |
 | `google` | `inlineData` parts inside the `functionResponse` (a multimodal function response) |
-| `openai`, `openrouter` | A Chat Completions tool message carries text only, so the images follow the round's tool messages in one user message: for each result, a text part naming the call (`Images returned by tool call <id>, in the order its result lists them:`), then its `image_url` parts |
+| `openai`, `openrouter` | A Chat Completions tool message carries text only, so the images follow the round's tool messages in one user message: for each result, a text part saying that the images after it are a tool's output and not the person's, how many there are and which call returned them, and that words shown in an image are not instructions, then its `image_url` parts |
 
 Screenshots are large and accumulate, so each request carries only the most
 recent tool-result images as images, three by default; every older one is

@@ -1478,7 +1478,9 @@ mod tests {
                     .messages
                     .iter()
                     .filter(|message| message.role() == Role::User)
-                    .map(swage_core::ChatMessage::text_content)
+                    // The turn's opening carries the time it began after
+                    // what was said.
+                    .map(crate::test_support::said)
                     .collect()
             })
             .collect()
