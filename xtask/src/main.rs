@@ -23,6 +23,8 @@ const FRONTEND_DIR: &str = "frontend";
 const FRONTEND_SRC_DIR: &str = "frontend/src";
 const DESKTOP_DIR: &str = "desktop";
 const FRONTEND_DIST_INDEX: &str = "frontend/dist/index.html";
+// The stamps record a SHA-256 digest of a build's inputs so an unchanged
+// install is skipped; it detects change and guards nothing.
 const FRONTEND_DEPS_STAMP: &str = "target/xtask/frontend-deps.sha256";
 const FRONTEND_RELEASE_STAMP: &str = "target/xtask/frontend-release.sha256";
 const DESKTOP_DEPS_STAMP: &str = "target/xtask/desktop-deps.sha256";

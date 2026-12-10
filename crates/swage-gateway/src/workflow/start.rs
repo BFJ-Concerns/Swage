@@ -50,6 +50,8 @@ pub(super) fn check_workflow_arguments(schema: Option<&Value>, args: &Value) -> 
     })
 }
 
+/// The identifier a run records for the source it executed, beside that
+/// source. Nothing is checked against it, so it stays SHA-256.
 pub(super) fn source_hash(source: &str) -> String {
     Sha256::digest(source.as_bytes())
         .iter()

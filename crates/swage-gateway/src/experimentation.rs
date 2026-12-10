@@ -245,7 +245,8 @@ pub fn select_variant(
     })
 }
 
-/// The number a draw at `location_id` takes for `draw_seed`.
+/// The number a draw at `location_id` takes for `draw_seed`. The SHA-256
+/// digest spreads the draw evenly and guards nothing, so it stays SHA-256.
 fn draw_value(draw_seed: Uuid, location_id: &str) -> u128 {
     use sha2::{Digest, Sha256};
     let digest = Sha256::new()

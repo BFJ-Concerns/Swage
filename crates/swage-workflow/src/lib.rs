@@ -33,7 +33,8 @@ pub use swage_isolate::{Termination, engine_version};
 ///
 /// Object keys are hashed in sorted order whatever order the request was
 /// built in, so the hash depends on the request's content alone — never on
-/// how `serde_json` happens to order a map.
+/// how `serde_json` happens to order a map. The hash is the address under
+/// which a call's recorded result is found again, and stays SHA-256.
 pub fn journal_args_hash(request: &serde_json::Value) -> String {
     let bytes = serde_json::to_vec(&canonical(request)).expect("JSON values always serialise");
     Sha256::digest(bytes)
