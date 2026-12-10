@@ -26,6 +26,7 @@ pub mod installation;
 pub(crate) mod invocation;
 pub mod process;
 pub mod provider;
+mod provider_wrapper;
 pub mod reply_control;
 mod secrets;
 pub(crate) mod settings;
