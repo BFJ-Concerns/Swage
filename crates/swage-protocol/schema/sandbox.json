@@ -86,7 +86,7 @@
       "type": "object"
     },
     "ErrorCategory": {
-      "description": "Category of IPC error for diagnostics and recovery routing.",
+      "description": "Diagnostic category of a child error. The host reports its description\nwithout choosing a recovery action based on the category.",
       "oneOf": [
         {
           "const": "protocol",
@@ -95,7 +95,7 @@
         },
         {
           "const": "tool_execution",
-          "description": "Tool execution failed in the agent process.",
+          "description": "The child could not dispatch the requested tool.",
           "type": "string"
         }
       ]
@@ -136,7 +136,7 @@
               "type": "integer"
             },
             "error": {
-              "description": "Present when the tool execution itself failed.",
+              "description": "Present when execution failed or the call was cancelled.",
               "type": [
                 "string",
                 "null"
@@ -216,7 +216,7 @@
           "type": "object"
         },
         {
-          "description": "Reports a protocol or execution error.\n\n`request_id` is absent for errors that cannot be\ncorrelated with a specific in-flight request.",
+          "description": "Child reports a protocol or dispatch error to the host.\n\n`request_id` identifies the call when the error answers one.\nThe child reports a protocol error if the host sends this frame,\nand any running call continues.",
           "properties": {
             "category": {
               "$ref": "#/$defs/ErrorCategory"

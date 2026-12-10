@@ -9,13 +9,14 @@ pub use crate::hosting::sandbox::SandboxPolicy;
 /// Environment variable containing a JSON-encoded [`SandboxPolicy`].
 pub const SANDBOX_CONFIG_ENV: &str = "SWAGE_SANDBOX_CONFIG_JSON";
 
-/// Category of IPC error for diagnostics and recovery routing.
+/// Diagnostic category of a child error. The host reports its description
+/// without choosing a recovery action based on the category.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCategory {
     /// Malformed message or unexpected sequence.
     Protocol,
-    /// Tool execution failed in the agent process.
+    /// The child could not dispatch the requested tool.
     ToolExecution,
 }
 
@@ -45,7 +46,7 @@ pub enum IpcMessage {
         output: Value,
         /// Wall-clock execution time in milliseconds.
         duration_ms: u64,
-        /// Present when the tool execution itself failed.
+        /// Present when execution failed or the call was cancelled.
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
@@ -68,10 +69,11 @@ pub enum IpcMessage {
     ShutdownAck,
 
     // --- Error reporting ----------------------------------------------------
-    /// Reports a protocol or execution error.
+    /// Child reports a protocol or dispatch error to the host.
     ///
-    /// `request_id` is absent for errors that cannot be
-    /// correlated with a specific in-flight request.
+    /// `request_id` identifies the call when the error answers one.
+    /// The child reports a protocol error if the host sends this frame,
+    /// and any running call continues.
     ErrorMessage {
         #[serde(skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
