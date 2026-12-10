@@ -588,6 +588,7 @@ impl OpenAiProvider {
             self.config.base_url.clone(),
             self.build_headers(),
             stream,
+            self.config.call_wrapper().cloned(),
         )
     }
 
@@ -1439,7 +1440,7 @@ impl LlmProvider for OpenAiProvider {
             let client = match client {
                 Ok(client) => client,
                 Err(error) => {
-                    let _ = tx.send(crate::http::client_build_failure(error));
+                    let _ = tx.send(crate::http::failure_chunk(error));
                     return;
                 }
             };
@@ -1449,9 +1450,7 @@ impl LlmProvider for OpenAiProvider {
             {
                 Ok(s) => s,
                 Err(e) => {
-                    let _ = tx.send(StreamChunk::Error {
-                        message: e.to_string(),
-                    });
+                    let _ = tx.send(crate::http::failure_chunk(e));
                     return;
                 }
             };
@@ -1469,11 +1468,7 @@ impl LlmProvider for OpenAiProvider {
             let terminal = 'events: loop {
                 let event = match sse_stream.next().await {
                     Some(Ok(event)) => event,
-                    Some(Err(error)) => {
-                        break StreamChunk::Error {
-                            message: error.to_string(),
-                        };
-                    }
+                    Some(Err(error)) => break crate::http::failure_chunk(error),
                     None => {
                         break finish
                             .and_then(|chunk| output.observe(chunk))
@@ -1523,7 +1518,7 @@ impl LlmProvider for OpenAiProvider {
             {
                 return;
             }
-            let _ = tx.send(terminal);
+            crate::http::end_reply(&tx, sse_stream.as_mut(), terminal).await;
         })
     }
 }

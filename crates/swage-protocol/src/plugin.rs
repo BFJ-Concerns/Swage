@@ -13,6 +13,7 @@
 
 pub mod isolate;
 pub mod provider;
+pub mod provider_call;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
