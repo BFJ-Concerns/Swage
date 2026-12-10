@@ -910,8 +910,10 @@ pub(crate) fn build_sandbox_config(
     }
     // What stands around provider calls is placed only by the person at the
     // machine: a grant that reaches the file, the data root's included,
-    // shows it read-only.
+    // shows it read-only. A placement file that links elsewhere is read
+    // from where it leads, so that file is the one held read-only.
     let placement = swage_config::ProviderCallPlacement::path(&roots.data_root);
+    let placement = std::fs::canonicalize(&placement).unwrap_or(placement);
     if placement.is_file()
         && matches!(
             authority.resolve(&placement, LocationAccess::Write),

@@ -965,13 +965,16 @@ fn shipped_skill_read_root(ctx: &dyn ToolContext) -> Option<PathBuf> {
 /// The file that places what stands around provider calls
 /// (`swage_config::ProviderCallPlacement`). No grant opens it to a write,
 /// the data root's included, so a tool can neither place a wrapper nor take
-/// one off.
+/// one off. A placement file that links elsewhere is read from where it
+/// leads, and a write target is compared once resolved, so the file is
+/// named as it resolves wherever it exists.
 fn provider_call_placement_file(ctx: &dyn ToolContext) -> Option<PathBuf> {
     let gateway = ctx
         .as_any()
         .downcast_ref::<crate::tool_executor::GatewayToolContext>()?;
     let data_root = canonical_existing_root(&gateway.app_state()?.config_root).ok()?;
-    Some(swage_config::ProviderCallPlacement::path(&data_root))
+    let placement = swage_config::ProviderCallPlacement::path(&data_root);
+    Some(std::fs::canonicalize(&placement).unwrap_or(placement))
 }
 
 /// Only the artefact subtree confers read authority. A linked output directory

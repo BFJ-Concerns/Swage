@@ -864,6 +864,20 @@ fn the_placement_around_provider_calls_is_never_writable_in_the_sandbox() {
     let elsewhere = policy_with_root(&project);
     assert!(elsewhere.masked_paths.contains(&sandbox_path(&data_root)));
     assert!(!elsewhere.read_only_paths.contains(&placement));
+
+    // A placement file that links into a granted directory holds the file
+    // it leads to read-only, which is the one the gateway reads.
+    let linked = project.join("placed.toml");
+    std::fs::write(&linked, "wrappers = []\n").unwrap();
+    std::fs::remove_file(&placement).unwrap();
+    std::os::unix::fs::symlink(&linked, &placement).unwrap();
+    let linked = sandbox_path(&linked.canonicalize().unwrap());
+    let through_link = policy_with_root(&project);
+    assert!(
+        through_link.read_only_paths.contains(&linked),
+        "{:?}",
+        through_link.read_only_paths
+    );
 }
 
 /// The network a sandboxed command reaches follows the setting: the host's
