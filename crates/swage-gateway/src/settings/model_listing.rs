@@ -32,7 +32,7 @@ const READERS: &[Reader] = &[
 /// Every model an OpenAI-shaped listing names, with what it declares, or
 /// `None` where the body cannot say which models are present: it holds no
 /// `data` list, or its list has entries and none of them names a model by
-/// a string `id`. An entry without one is skipped.
+/// a string `id` that is not blank. An entry without one is skipped.
 pub(crate) fn read_listing(body: &Value) -> Option<Vec<DiscoveredModel>> {
     let entries = body.get("data")?.as_array()?;
     let models: Vec<DiscoveredModel> = entries.iter().filter_map(read_entry).collect();
@@ -40,7 +40,11 @@ pub(crate) fn read_listing(body: &Value) -> Option<Vec<DiscoveredModel>> {
 }
 
 fn read_entry(entry: &Value) -> Option<DiscoveredModel> {
-    let id = entry.get("id")?.as_str()?.to_owned();
+    let id = entry
+        .get("id")?
+        .as_str()
+        .filter(|id| !id.trim().is_empty())?
+        .to_owned();
     let mut listed = ListedCapabilities::default();
     for reader in READERS {
         listed.fill_from(reader(entry));
@@ -401,6 +405,10 @@ mod tests {
         assert_eq!(read_listing(&json!({"data": [{}]})), None);
         assert_eq!(
             read_listing(&json!({"data": [{"name": "no id"}, {"id": 7}]})),
+            None
+        );
+        assert_eq!(
+            read_listing(&json!({"data": [{"id": ""}, {"id": "  "}]})),
             None
         );
     }

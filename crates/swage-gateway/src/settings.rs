@@ -1273,7 +1273,25 @@ pub(crate) async fn list_models(
                 .collect()
         }
     };
-    Ok(models)
+    named_models(models)
+}
+
+/// The models a listing names by an id that is not blank. A listing that
+/// gave models and named none of them says nothing of which models are
+/// present, so it is refused rather than taken as a listing of none, which
+/// would mark every model found before as missing.
+fn named_models(models: Vec<DiscoveredModel>) -> Result<Vec<DiscoveredModel>, ApiError> {
+    let given = models.len();
+    let named: Vec<DiscoveredModel> = models
+        .into_iter()
+        .filter(|model| !model.id.trim().is_empty())
+        .collect();
+    if given > 0 && named.is_empty() {
+        return Err(ApiError::validation(
+            "model discovery answered with models none of which is named by an id".to_owned(),
+        ));
+    }
+    Ok(named)
 }
 
 /// What a turn on a provider of `request.protocol` does with each model
@@ -1734,6 +1752,27 @@ mod tests {
     use crate::secret::CreateSecretRequest;
     use crate::test_support::SwageHomeGuard;
     use swage_storage::store::SecretStore;
+
+    /// Whatever protocol's reader gave them, models with a blank id name
+    /// nothing: they are left out, and a listing of nothing but such models
+    /// is refused rather than read as a listing of none.
+    #[test]
+    fn a_listing_whose_models_have_blank_ids_names_none() {
+        let model = |id: &str| super::DiscoveredModel {
+            id: id.to_owned(),
+            listed: super::ListedCapabilities::default(),
+        };
+        let named = super::named_models(vec![model(""), model("kept"), model("  ")]).unwrap();
+        assert_eq!(
+            named
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            ["kept"]
+        );
+        assert!(super::named_models(vec![model(""), model(" ")]).is_err());
+        assert!(super::named_models(Vec::new()).unwrap().is_empty());
+    }
 
     #[test]
     fn settings_project_effort_levels_from_the_serving_protocol_and_catalogue() {
