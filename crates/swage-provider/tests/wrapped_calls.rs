@@ -668,3 +668,64 @@ async fn a_gemini_finish_reason_settles_a_reply_held_open() {
         "{chunks:?}"
     );
 }
+
+/// Lets each request go once released, after telling that it was asked.
+#[derive(Debug, Default)]
+struct Deciding {
+    asked: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl CallWrapper for Deciding {
+    async fn before_send(&self, _call: OutgoingCall) -> Result<Admitted, CallStopped> {
+        self.asked.notify_one();
+        self.release.notified().await;
+        Ok(Admitted::default())
+    }
+}
+
+/// A call withdrawn while a wrapper decides on its request sends nothing,
+/// whether its caller's token is cancelled or its stream is dropped, and
+/// the wrapper's later Continue does not send it.
+#[tokio::test]
+async fn a_withdrawn_call_sends_nothing_after_its_wrapper_lets_it_go() {
+    for drop_stream in [false, true] {
+        let (base_url, paths) = endpoint(|_| response("200 OK", "application/json", "{}"));
+        let wrapper = Arc::new(Deciding::default());
+        let provider = swage_provider::retry::RetryProvider::new_erased(
+            Box::new(OpenAiProvider::from_config(
+                ProviderConfig::new("test-key", "test-model", &base_url)
+                    .with_provider_id("hosted")
+                    .with_call_wrapper(Some(Arc::clone(&wrapper) as Arc<dyn CallWrapper>)),
+            )),
+            Default::default(),
+        );
+        let token = tokio_util::sync::CancellationToken::new();
+        let mut stream =
+            swage_provider::withdrawal::withdrawn_with(&token, || provider.stream(request()));
+        let reading = tokio::spawn(async move {
+            let mut chunks = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                chunks.push(chunk);
+            }
+            chunks
+        });
+        wrapper.asked.notified().await;
+        if drop_stream {
+            reading.abort();
+        } else {
+            token.cancel();
+        }
+        wrapper.release.notify_one();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(paths.lock().unwrap().is_empty(), "drop {drop_stream}");
+        if !drop_stream {
+            let chunks = reading.await.unwrap();
+            assert!(
+                matches!(chunks.last(), Some(StreamChunk::ProviderCallStopped { sent: false, .. })),
+                "{chunks:?}"
+            );
+        }
+    }
+}

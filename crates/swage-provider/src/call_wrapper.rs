@@ -132,6 +132,8 @@ pub enum SendError {
     ReplyStopped(CallStopped),
     /// The endpoint replied with a redirect that the wrapped call cannot follow.
     Redirect { provider: String, status: u16 },
+    /// Whoever asked for the call went away before the request left.
+    Withdrawn { provider: String },
     /// The request could not be built or sent.
     Transport(reqwest::Error),
 }
@@ -145,6 +147,11 @@ impl From<SendError> for ProviderError {
                 sent: false,
             },
             SendError::ReplyStopped(stopped) => stopped.into(),
+            SendError::Withdrawn { provider } => Self::CallStopped {
+                provider,
+                reason: "whoever asked for the call stopped it before it was sent".into(),
+                sent: false,
+            },
             SendError::Redirect { provider, status } => Self::Redirect { provider, status },
             SendError::Transport(error) => Self::StreamError(error.to_string()),
         }
@@ -157,7 +164,15 @@ pub async fn send(
     provider: &str,
     request: reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, SendError> {
+    let withdrawn = crate::withdrawal::current();
+    let is_withdrawn = || withdrawn.as_ref().is_some_and(|token| token.is_cancelled());
+    let withdrawal = || SendError::Withdrawn {
+        provider: provider.to_owned(),
+    };
     let Some(wrapper) = wrapper else {
+        if is_withdrawn() {
+            return Err(withdrawal());
+        }
         return request.send().await.map_err(SendError::Transport);
     };
     let stopped = |reason: &str| {
@@ -180,16 +195,22 @@ pub async fn send(
     } else {
         redact(&body, &secrets, true).0.into()
     };
-    let admitted = wrapper
-        .before_send(OutgoingCall {
-            provider: provider.to_owned(),
-            method: request.method().clone(),
-            url: endpoint_origin(request.url()),
-            headers: visible_headers(request.headers(), &secrets),
-            body: masked_body.clone(),
-        })
-        .await
-        .map_err(SendError::Stopped)?;
+    let asked = wrapper.before_send(OutgoingCall {
+        provider: provider.to_owned(),
+        method: request.method().clone(),
+        url: endpoint_origin(request.url()),
+        headers: visible_headers(request.headers(), &secrets),
+        body: masked_body.clone(),
+    });
+    let admitted = match &withdrawn {
+        Some(token) => tokio::select! {
+            biased;
+            () = token.cancelled() => return Err(withdrawal()),
+            admitted = asked => admitted,
+        },
+        None => asked.await,
+    }
+    .map_err(SendError::Stopped)?;
     for (name, value) in &admitted.headers {
         if protected_header(name)
             || value.is_sensitive()
@@ -213,6 +234,11 @@ pub async fn send(
         }
         *request.body_mut() = Some(replacement.into());
         request.headers_mut().remove(CONTENT_LENGTH);
+    }
+    // A wrapper's answer can arrive after its caller went away: what it let
+    // go is not sent then.
+    if is_withdrawn() {
+        return Err(withdrawal());
     }
     let response = client
         .execute(request)

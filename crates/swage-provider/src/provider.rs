@@ -250,13 +250,18 @@ where
     Fut: Future<Output = ()> + Send + 'static,
 {
     let attribution = crate::attribution::current_attribution();
+    // Dropping the stream withdraws every call made for it at once, before
+    // the aborts reach the tasks beneath.
+    let withdrawn = crate::withdrawal::child_of_current();
+    let withdraw_on_drop = withdrawn.clone().drop_guard();
     let lazy_receiver = futures::stream::once(async move {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut task = Some(AbortTaskOnDrop(tokio::spawn(crate::attribution::carried(
             attribution,
-            forwarder(tx),
+            crate::withdrawal::within(withdrawn, forwarder(tx)),
         ))));
         futures::stream::poll_fn(move |cx| {
+            let _ = &withdraw_on_drop;
             use std::task::Poll;
             if let Some(item) = std::task::ready!(rx.poll_recv(cx)) {
                 return Poll::Ready(Some(item));

@@ -3647,6 +3647,7 @@ dependencies = [
  "swage-protocol",
  "thiserror",
  "tokio",
+ "tokio-util",
  "tracing",
  "url",
  "uuid",

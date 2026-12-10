@@ -2926,7 +2926,11 @@ impl Agent {
             request: request_snapshot,
         });
 
-        let mut stream = self.provider.stream(request.clone());
+        // A Stop withdraws the round's calls as it cancels the turn, so no
+        // request a wrapper is still deciding on leaves after it.
+        let mut stream = swage_provider::withdrawal::withdrawn_with(cancel_token, || {
+            self.provider.stream(request.clone())
+        });
         let mut text = String::new();
         // Where steps follow the model call, the round's text waits here
         // for them: none of it is shown, and none is kept, until the reply

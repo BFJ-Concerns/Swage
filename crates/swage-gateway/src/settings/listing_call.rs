@@ -67,6 +67,10 @@ impl ListingCall {
                     "model discovery at {} returned a redirect (HTTP {status})",
                     self.endpoint
                 )),
+                SendError::Withdrawn { .. } => ApiError::validation(format!(
+                    "model discovery at {} was withdrawn before it was sent",
+                    self.endpoint
+                )),
                 SendError::Transport(error) => self.failed(error),
             })
     }

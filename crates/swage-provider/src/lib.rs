@@ -17,6 +17,7 @@ pub mod provider;
 pub mod responses;
 pub mod translated;
 pub mod voice;
+pub mod withdrawal;
 
 // Reliability decorators
 pub mod builder;
