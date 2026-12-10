@@ -103,14 +103,27 @@ pub trait ReplyReader: Send {
     async fn body(&mut self, bytes: Bytes) -> Result<Bytes, CallStopped>;
     /// The body has ended; what the reader still holds goes on from here.
     async fn end(&mut self) -> Result<Bytes, CallStopped>;
-    /// The transport refused a rewrite this call's wrappers answered with —
-    /// of the request, or of a reply part — and stopped the call for
-    /// `stopped`'s reason. Told at most once; nothing more of the call is
-    /// read after it. A reader that records what its wrappers decide
-    /// records the refusal here; one that records nothing has nothing to do.
-    async fn refused(&mut self, stopped: &CallStopped) {
-        let _ = stopped;
+    /// The transport refused `rewrite`, one this call's wrappers answered
+    /// with, and stopped the call for `stopped`'s reason. Told at most once;
+    /// nothing more of the call is read after it. A reader that records
+    /// what its wrappers decide records the refusal here, against the
+    /// wrapper that made the refused change; one that records nothing has
+    /// nothing to do.
+    async fn refused(&mut self, rewrite: &RefusedRewrite, stopped: &CallStopped) {
+        let _ = (rewrite, stopped);
     }
+}
+
+/// The part of a call whose rewrite the transport refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefusedRewrite {
+    /// A request header set where a wrapper may not set one: protected,
+    /// sensitive, or holding a credential.
+    RequestHeader(HeaderName),
+    /// The request body, which carried masked credentials.
+    RequestBody,
+    /// The reply part just read, which carried masked credentials.
+    ReplyPart,
 }
 
 /// A call a wrapper stopped, with the wrapper's reason.
@@ -238,27 +251,35 @@ pub async fn send_observed(
         None => asked.await,
     }
     .map_err(SendError::Stopped)?;
-    let refusal = if admitted.headers.iter().any(|(name, value)| {
-        protected_header(name)
+    let protected = admitted.headers.iter().find_map(|(name, value)| {
+        (protected_header(name)
             || value.is_sensitive()
             || request.headers().get_all(name).iter().any(|original| {
                 original.is_sensitive() || contains_credential(original.as_bytes(), &secrets)
-            })
-    }) {
-        Some("the wrapper tried to set a protected request header")
+            }))
+        .then(|| name.clone())
+    });
+    let refusal = if let Some(name) = protected {
+        Some((
+            RefusedRewrite::RequestHeader(name),
+            "the wrapper tried to set a protected request header",
+        ))
     } else if admitted
         .body
         .as_ref()
         .is_some_and(|replacement| *replacement != masked_body && masked_body != body)
     {
-        Some("the wrapper tried to rewrite a request body containing masked credentials")
+        Some((
+            RefusedRewrite::RequestBody,
+            "the wrapper tried to rewrite a request body containing masked credentials",
+        ))
     } else {
         None
     };
-    if let Some(reason) = refusal {
+    if let Some((rewrite, reason)) = refusal {
         let refused = stopped(reason);
         if let Some(reader) = admitted.reply.as_mut() {
-            reader.refused(&refused).await;
+            reader.refused(&rewrite, &refused).await;
         }
         return Err(SendError::Stopped(refused));
     }
@@ -686,7 +707,7 @@ async fn read_body_part(
             reason: "the wrapper tried to rewrite a reply part containing masked credentials"
                 .into(),
         };
-        reader.refused(&refused).await;
+        reader.refused(&RefusedRewrite::ReplyPart, &refused).await;
         return Err(refused);
     }
     Ok(replacement)

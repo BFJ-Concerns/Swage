@@ -2378,9 +2378,11 @@ which `request_destination`, `failure_text`, a successful reply's JSON
 masked the same way (`call_wrapper::address_masked`). A value shorter than `SHORTEST_MASKED` (8) bytes is
 withheld as its header only and not searched for. Continuing or returning the visible body bytes unchanged passes
 the original. A change to a masked body or reply part stops the call. Such a refusal
-is told to the call's reader (`ReplyReader::refused`), which records
-`provider_call_stopped` against the last wrapper whose rewrite was taken,
-after the rewrite records. An adapter reports the request it sent
+is told to the call's reader with what was refused
+(`ReplyReader::refused`, `RefusedRewrite`), which records
+`provider_call_stopped` against the wrapper that made the refused change —
+the last to set the refused header, the last to replace the body, or the
+first to rewrite the refused reply part — after the rewrite records. An adapter reports the request it sent
 (`CallObservation::RequestSent`, and for a stream
 `StreamChunk::ProviderRequestSent` where a wrapper replaced the body) once
 the transport settles it as having left (`call_wrapper::send_observed`) —

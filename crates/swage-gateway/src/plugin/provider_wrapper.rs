@@ -75,7 +75,9 @@ use swage_plugin::{PluginError, PluginHost, PluginRuntime, ProgramId};
 use swage_protocol::plugin::provider_call::{
     CallBytes, ProviderCallReply, ProviderCallRequest, ReplyDecision, ReplyPart, RequestDecision,
 };
-use swage_provider::{Admitted, CallStopped, CallWrapper, OutgoingCall, ReplyReader};
+use swage_provider::{
+    Admitted, CallStopped, CallWrapper, OutgoingCall, RefusedRewrite, ReplyReader,
+};
 use swage_storage::Storage;
 use swage_storage::model::NewAuditEvent;
 use tokio::sync::oneshot;
@@ -422,7 +424,8 @@ impl CallWrapper for InstallCallWrapper {
             deciding: None,
             handed: Vec::new(),
             readers: Vec::new(),
-            request_rewriter: None,
+            header_setters: std::collections::BTreeMap::new(),
+            body_rewriter: None,
             reply_rewriter: None,
             head_read: false,
             ended: false,
@@ -452,6 +455,11 @@ impl CallWrapper for InstallCallWrapper {
                     return Err(wrapped.stop_request(placed, reason).await);
                 }
                 Ok((RequestDecision::Rewrite { body, headers }, program)) => {
+                    for name in headers.keys() {
+                        wrapped
+                            .header_setters
+                            .insert(name.to_ascii_lowercase(), placed.clone());
+                    }
                     let set = headers.clone();
                     let replaces_body = body.is_some();
                     if let Err(what) = rewrite(&mut request, &mut admitted, body, headers) {
@@ -463,7 +471,9 @@ impl CallWrapper for InstallCallWrapper {
                         &record.secret_values(),
                     );
                     wrapped.decided.push(event);
-                    wrapped.request_rewriter = Some(placed.clone());
+                    if replaces_body {
+                        wrapped.body_rewriter = Some(placed.clone());
+                    }
                     program
                 }
                 Err(error) => {
@@ -748,9 +758,13 @@ struct WrappedCallState {
     /// The wrappers that let the request go, in the order placed.
     handed: Vec<PlacedWrapper>,
     readers: Vec<PluginReplyReader>,
-    /// The last wrapper whose rewrite of the request went on to be sent.
-    request_rewriter: Option<PlacedWrapper>,
-    /// The last wrapper whose rewrite of a reply part was passed on.
+    /// The wrapper whose value of each request header, by lower-case name,
+    /// went on to be sent: the last to set it.
+    header_setters: std::collections::BTreeMap<String, PlacedWrapper>,
+    /// The last wrapper to replace the request body.
+    body_rewriter: Option<PlacedWrapper>,
+    /// The first wrapper to rewrite the reply part being read, nearest the
+    /// endpoint.
     reply_rewriter: Option<PlacedWrapper>,
     /// Whether any of the reply reached the wrappers.
     head_read: bool,
@@ -777,7 +791,7 @@ impl WrappedCallState {
         let rewrites = self.readers[index].rewrites.len();
         match self.readers[index].decide(&record, part).await {
             Ok(bytes) => {
-                if self.readers[index].rewrites.len() > rewrites {
+                if self.readers[index].rewrites.len() > rewrites && self.reply_rewriter.is_none() {
                     self.reply_rewriter = Some(self.readers[index].wrapper.placed.clone());
                 }
                 Ok(bytes)
@@ -904,6 +918,7 @@ impl ReplyReader for WrappedCallState {
     }
 
     async fn body(&mut self, bytes: Bytes) -> Result<Bytes, CallStopped> {
+        self.reply_rewriter = None;
         let mut carried = bytes;
         for index in 0..self.readers.len() {
             if carried.is_empty() {
@@ -934,13 +949,17 @@ impl ReplyReader for WrappedCallState {
     }
 
     /// A rewrite the transport refused stops the call: the stop is recorded
-    /// against the wrapper whose rewrite was the last taken before it, after
-    /// the rewrites themselves.
-    async fn refused(&mut self, stopped: &CallStopped) {
-        let (at, rewriter) = if self.head_read {
-            (StoppedAt::Reply, self.reply_rewriter.clone())
-        } else {
-            (StoppedAt::Request, self.request_rewriter.clone())
+    /// against the wrapper that made the refused change — the last to set
+    /// the refused header, the last to replace the body, the first to
+    /// rewrite the refused reply part — after the rewrites themselves.
+    async fn refused(&mut self, rewrite: &RefusedRewrite, stopped: &CallStopped) {
+        let (at, rewriter) = match rewrite {
+            RefusedRewrite::RequestHeader(name) => (
+                StoppedAt::Request,
+                self.header_setters.get(name.as_str()).cloned(),
+            ),
+            RefusedRewrite::RequestBody => (StoppedAt::Request, self.body_rewriter.clone()),
+            RefusedRewrite::ReplyPart => (StoppedAt::Reply, self.reply_rewriter.clone()),
         };
         let Some(placed) = rewriter else {
             return;

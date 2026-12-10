@@ -1091,3 +1091,47 @@ async fn a_rewrite_the_transport_refuses_is_recorded_with_its_stop() {
     );
     assert!(events(&storage, super::ABANDONED_EVENT).await.is_empty());
 }
+
+/// Rewrites each request's headers alone, setting a note any wrapper may
+/// set.
+const NOTE_SETTING: (&str, &str) = (
+    r#"
+    name = "note-setting-calls"
+    version = "1"
+    description = "Notes each request to a provider."
+    script = "plugin.js"
+    [[provides.provider_wrappers]]
+    name = "note-setting"
+    "#,
+    r#"swage.provide.providerWrapper("note-setting", {
+        request() { return { action: "rewrite", headers: { "x-note": "noted" } }; },
+    });"#,
+);
+
+/// A refused header is laid to the wrapper that set it, not to a later
+/// wrapper whose own rewrite the transport would have sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_header_is_recorded_against_the_wrapper_that_set_it() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_sealed_endpoint(Arc::clone(&seen)).await;
+    let (state, storage) = gateway(
+        &base_url,
+        &[KEY_SETTING, NOTE_SETTING],
+        vec![
+            placed("key-setting-calls", "key-setting", 1),
+            placed("note-setting-calls", "note-setting", 1),
+        ],
+    )
+    .await;
+    state
+        .active_provider()
+        .complete(request("hi"))
+        .await
+        .expect_err("the rewrite is refused");
+    assert!(seen.lock().unwrap().requests.is_empty());
+
+    assert_eq!(events(&storage, REWRITTEN_EVENT).await.len(), 2);
+    let stopped = events(&storage, STOPPED_EVENT).await;
+    assert_eq!(stopped.len(), 1, "{stopped:?}");
+    assert_eq!(stopped[0].entity_id, "key-setting-calls");
+}
