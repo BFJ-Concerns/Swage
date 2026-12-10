@@ -107,6 +107,10 @@ in its own data root (`SWAGE_HOME`, by default `~/.swage`), the desktop app
 in `gateway-pairings.json` in its profile directory, and the browser as its
 cookie. Nothing is asked again.
 
+If a turn started by `swage run` needs approval, the command exits with an
+error that gives the question and a link to the conversation. Opening that
+conversation in Swage lets you answer and continue the turn.
+
 The gate is one setting for the whole install, `[server] access`, set under
 **Settings → Security**:
 

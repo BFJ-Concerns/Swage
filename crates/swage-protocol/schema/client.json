@@ -10225,7 +10225,7 @@
           "type": "string"
         },
         "turn_id": {
-          "description": "The turn the submission opened. When queued, this identifies the\nrunning turn found on the requested thread, if any. To find the\neventual turn, match the queued message ID in `queue_drained`.",
+          "description": "The turn for this submission. Poll this ID even while the request\nis queued.",
           "format": "uuid",
           "type": [
             "string",
@@ -11616,6 +11616,7 @@
           ]
         },
         "state": {
+          "description": "The turn's recorded state, or `queued` while it awaits its start.",
           "type": "string"
         },
         "structured_output": true,
