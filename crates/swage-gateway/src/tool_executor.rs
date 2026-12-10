@@ -95,6 +95,13 @@ pub struct GatewayToolContext {
     /// A context built around another call's context starts without one,
     /// so a wrapper never reports for the call it wraps.
     call_admission: Option<swage_tool::admission::Admission>,
+    /// The stop of the call this context serves (`swage_tool::call_stop`),
+    /// set where an execution strategy builds the context for the call it
+    /// was handed, so the strategy or the tool it runs the call with can
+    /// answer the turn's stop. A context built around another call's
+    /// context starts without one: a nested call ends when the call that
+    /// made it does, and never answers that call's stop.
+    call_stop: Option<swage_tool::call_stop::CallStop>,
     /// The values of registered secrets this call's parameters named by
     /// reference, as resolved for it: a tool that shows its work, as a
     /// browser does in screenshots, keeps them out of what it records.
@@ -131,6 +138,7 @@ impl GatewayToolContext {
             process_placement: None,
             plugin_completion_config: None,
             call_admission: None,
+            call_stop: None,
             resolved_secrets: Vec::new(),
             on_session_behalf: false,
         }
@@ -307,6 +315,10 @@ impl ToolContext for GatewayToolContext {
     fn call_admission(&self) -> Option<&swage_tool::admission::Admission> {
         self.call_admission.as_ref()
     }
+
+    fn call_stop(&self) -> Option<&swage_tool::call_stop::CallStop> {
+        self.call_stop.as_ref()
+    }
 }
 
 /// Routes tool execution through a bubblewrap sandbox.
@@ -474,6 +486,7 @@ impl GatewayExecutionStrategy {
                 .with_process_placement(self.process_placement.clone())
                 .with_call_policy(self.call_policy);
         gateway_ctx.admission = self.admission.clone();
+        gateway_ctx.call_stop = ctx.call_stop().cloned();
         gateway_ctx.python_execution = self.python_execution.clone();
         gateway_ctx.plugin_completion_config = self.plugin_completion_config.clone();
         gateway_ctx

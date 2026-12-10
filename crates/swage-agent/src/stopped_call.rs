@@ -1,0 +1,197 @@
+//! What became of a tool call whose turn was stopped while it was in
+//! dispatch.
+//!
+//! The turn's stop is raised on the call's
+//! [`CallStop`](swage_tool::call_stop::CallStop), whose module gives the
+//! whole exchange. Here is the end that holds the stop: it raises it, waits
+//! for an answer only where something attends the call and only as long as
+//! that module allows, and reads the answer as one of two things.
+//!
+//! An answered call goes back to the dispatch's caller as the dispatch's
+//! own return, so the path that records every call's result records this
+//! one, with the masking, the result's images and the closing event that
+//! path gives any call. The turn stays stopped: that path's next look at
+//! the turn's stop ends it before another call or another model request.
+//! Only a cut-off call is settled by the stop itself.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::Ordering;
+
+use swage_core::ToolError;
+use swage_protocol::client::conversation::ToolExecution;
+use swage_tool::call_stop::CutOff;
+use swage_tool::output::ToolOutput;
+
+use crate::context::AgentToolContext;
+
+/// A call as its turn's stop left it.
+#[derive(Debug)]
+pub(crate) enum StoppedCall {
+    /// The call finished before the stop reached its work: its own answer,
+    /// a result or a failure, as its dispatch returned it.
+    Answered(Result<ToolOutput, ToolError>),
+    /// The stop cut the call off, at the stage its record takes.
+    CutOff(ToolExecution),
+}
+
+/// Stop the call `ctx` serves, whose `dispatch` is still pending, and say
+/// what became of it. The dispatch is not polled where nothing attends the
+/// call's stop, nor after the answer is due; dropping it then ends the call.
+pub(crate) async fn stop_call(
+    ctx: &AgentToolContext,
+    dispatch: Pin<&mut impl Future<Output = Result<ToolOutput, ToolError>>>,
+) -> StoppedCall {
+    let answer = match ctx.stop.raise() {
+        Some(answer_by) => tokio::time::timeout_at(answer_by, dispatch).await.ok(),
+        None => None,
+    };
+    match (answer, ctx.stop.reported_cut_off()) {
+        (Some(Ok(output)), _) => StoppedCall::Answered(Ok(output)),
+        // A failure nothing reported as a cut-off is the call's own.
+        (Some(Err(error)), None) => StoppedCall::Answered(Err(error)),
+        (_, Some(how_far)) => StoppedCall::CutOff(how_far.execution()),
+        // Nothing answered: the call got as far as its context was told.
+        (None, None) => StoppedCall::CutOff(
+            if ctx.execution_started.load(Ordering::SeqCst) {
+                CutOff::Started
+            } else {
+                CutOff::NotStarted
+            }
+            .execution(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use serde_json::json;
+    use swage_tool::call_stop::STOP_ANSWER_WAIT;
+    use swage_tool::context::ToolContext;
+
+    use super::*;
+
+    fn ctx() -> AgentToolContext {
+        AgentToolContext::new("agent", "session", "/tmp")
+    }
+
+    /// Run `dispatch` as far as its first wait, where its work is under
+    /// way and attending the stop, as a call is before its turn is stopped.
+    async fn under_way(
+        mut dispatch: Pin<&mut impl Future<Output = Result<ToolOutput, ToolError>>>,
+    ) -> bool {
+        futures::poll!(dispatch.as_mut()).is_pending()
+    }
+
+    fn written() -> ToolOutput {
+        ToolOutput {
+            execution: ToolExecution::succeeded(),
+            result: json!({ "written": true }),
+            cost: None,
+            duration: Duration::ZERO,
+            raw: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_nothing_attends_is_cut_off_without_a_wait() {
+        let ctx = ctx();
+        ctx.mark_execution_started();
+        let dispatch = std::future::pending();
+        tokio::pin!(dispatch);
+
+        let asked = Instant::now();
+        let stopped = stop_call(&ctx, dispatch).await;
+
+        assert!(asked.elapsed() < STOP_ANSWER_WAIT);
+        assert!(
+            matches!(stopped, StoppedCall::CutOff(execution) if execution == CutOff::Started.execution()),
+            "{stopped:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_attended_call_that_finished_is_answered_with_its_result() {
+        let ctx = ctx();
+        let dispatch = async {
+            let mut stop = ctx.stop.attend();
+            stop.raised().await;
+            Ok(written())
+        };
+        tokio::pin!(dispatch);
+        assert!(under_way(dispatch.as_mut()).await);
+
+        let stopped = stop_call(&ctx, dispatch).await;
+
+        assert!(
+            matches!(&stopped, StoppedCall::Answered(Ok(output)) if output.result["written"] == true),
+            "{stopped:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_attended_call_that_reports_a_cut_off_is_settled_at_that_stage() {
+        let ctx = ctx();
+        ctx.mark_execution_started();
+        let dispatch = async {
+            let mut stop = ctx.stop.attend();
+            stop.raised().await;
+            Err(stop.cut_off(CutOff::NotStarted, "file_write"))
+        };
+        tokio::pin!(dispatch);
+        assert!(under_way(dispatch.as_mut()).await);
+
+        let stopped = stop_call(&ctx, dispatch).await;
+
+        assert!(
+            matches!(stopped, StoppedCall::CutOff(execution) if execution == CutOff::NotStarted.execution()),
+            "{stopped:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_attended_call_that_fails_unreported_keeps_its_own_failure() {
+        let ctx = ctx();
+        let dispatch = async {
+            let mut stop = ctx.stop.attend();
+            stop.raised().await;
+            Err(ToolError::NotFound {
+                name: "file_write".into(),
+            })
+        };
+        tokio::pin!(dispatch);
+        assert!(under_way(dispatch.as_mut()).await);
+
+        let stopped = stop_call(&ctx, dispatch).await;
+
+        assert!(
+            matches!(
+                stopped,
+                StoppedCall::Answered(Err(ToolError::NotFound { .. }))
+            ),
+            "{stopped:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_attended_call_that_never_answers_is_cut_off_when_the_answer_is_due() {
+        let ctx = ctx();
+        let dispatch = async {
+            let _attending = ctx.stop.attend();
+            std::future::pending().await
+        };
+        tokio::pin!(dispatch);
+        assert!(under_way(dispatch.as_mut()).await);
+
+        let asked = Instant::now();
+        let stopped = stop_call(&ctx, dispatch).await;
+
+        assert!(asked.elapsed() >= STOP_ANSWER_WAIT);
+        assert!(
+            matches!(stopped, StoppedCall::CutOff(execution) if execution == CutOff::NotStarted.execution()),
+            "{stopped:?}"
+        );
+    }
+}

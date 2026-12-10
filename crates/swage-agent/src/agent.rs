@@ -3634,12 +3634,16 @@ impl Agent {
                 }
             }
         }
+        // Whatever is running the call hears the stop and may still answer
+        // it (`crate::stopped_call`). An answered call is the caller's to
+        // record, as any call's answer is; only a cut-off call is settled
+        // here.
+        let execution_outcome = match crate::stopped_call::stop_call(&ctx, dispatch).await {
+            crate::stopped_call::StoppedCall::Answered(result) => return Ok(result),
+            crate::stopped_call::StoppedCall::CutOff(execution) => execution,
+        };
         // The turn's ending is recorded by whoever holds its partial reply,
         // once that reply is saved (`process_turn_streaming`'s stop arm).
-        let execution_outcome = swage_protocol::client::conversation::ToolExecution::cancelled(
-            ctx.execution_started
-                .load(std::sync::atomic::Ordering::SeqCst),
-        );
         let duration_ms = dispatch_started_at.elapsed().as_millis() as u64;
         let admitted_as = self.mask_admitted_invocation(ctx.admission.admitted_as(
             &call.name,
