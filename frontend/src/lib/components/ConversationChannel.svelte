@@ -134,10 +134,12 @@
   const activeAgentModel = $derived(agentDefinitions.find(
     (definition) => definition.id === activeConversation?.agent_id,
   )?.model_id);
-  // The conversation's model by its catalogue key, where it was chosen by an alias.
+  // The conversation's model by its catalogue key, where it was chosen by an
+  // alias. A catalogue key names its own model before any alias, as the
+  // gateway resolves it.
   const sessionModel = $derived.by(() => {
     const model = activeConversation?.selected_model_id ?? activeAgentModel;
-    return model ? modelAliases[model] ?? model : model;
+    return model && !modelOptions.includes(model) ? modelAliases[model] ?? model : model;
   });
   const composerModel = $derived(
     sessionModel && modelOptions.includes(sessionModel) ? sessionModel : defaultModelId,

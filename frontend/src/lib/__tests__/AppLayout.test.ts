@@ -771,9 +771,10 @@ describe("AppLayout shell navigation", () => {
   });
 
   it.each([
-    ["an alias of an offered model", "writer", false],
-    ["a model no longer offered", "gone", true],
-  ])("judges a conversation whose model is %s by the catalogue key it names", (_case, selected, asksForModel) => {
+    ["an alias of an offered model", "writer", false, "local/e"],
+    ["a catalogue key another model has as an alias", "local/f", false, "local/f"],
+    ["a model no longer offered", "gone", true, ""],
+  ])("judges a conversation whose model is %s by the catalogue key it names", (_case, selected, asksForModel, shown) => {
     const startTurn = vi.fn();
     const conversation = {
       id: "open-conversation",
@@ -802,7 +803,7 @@ describe("AppLayout shell navigation", () => {
         activeSurface: "conversation",
         onSelectSurface: () => {},
         modelOptions: ["local/e", "local/f"],
-        modelAliases: { writer: "local/e" },
+        modelAliases: { writer: "local/e", "local/f": "local/e" },
         modelCatalogueReady: true,
         defaultModelId: "local/f",
         agentDefinitions: [],
@@ -820,7 +821,7 @@ describe("AppLayout shell navigation", () => {
       expect(document.querySelector(".model-guidance")?.textContent).toContain("gone");
       expect(send.disabled).toBe(true);
     } else {
-      expect(picker.value).toBe("local/e");
+      expect(picker.value).toBe(shown);
       expect(document.querySelector(".model-guidance")).toBeNull();
       send.click();
       // The conversation's own model is not overwritten by the menu's.
