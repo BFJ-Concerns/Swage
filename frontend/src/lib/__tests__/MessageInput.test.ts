@@ -69,6 +69,10 @@ describe("MessageInput", () => {
     store?: StreamingStore,
     props: {
       modelOptions?: string[];
+      modelNames?: Record<string, string>;
+      unavailableModel?: string | null;
+      selectedModelId?: string | null;
+      sessionId?: string | null;
       modelCatalogueReady?: boolean;
       canSelectAgent?: boolean;
       onNavigate?: (path: string) => void;
@@ -247,6 +251,52 @@ describe("MessageInput", () => {
     );
   });
 
+  it("names each model as its listing does and sends its catalogue key", () => {
+    const store = mountComponent(undefined, {
+      modelOptions: ["local/coder", "other/coder", "remote/plain"],
+      modelNames: { "local/coder": "Local Coder", "other/coder": "Local Coder" },
+      modelCatalogueReady: true,
+    });
+    const picker = document.querySelector('[aria-label="Model"]') as HTMLSelectElement;
+    expect(Array.from(picker.options, (option) => [option.value, option.textContent])).toEqual([
+      ["local/coder", "Local Coder (local/coder)"],
+      ["other/coder", "Local Coder (other/coder)"],
+      ["remote/plain", "remote/plain"],
+    ]);
+
+    setTextareaValue("Use the named model");
+    flushSync(() => {
+      picker.value = "other/coder";
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+      (document.querySelector(".action.send") as HTMLButtonElement).click();
+    });
+    expect(store.startTurn).toHaveBeenCalledWith("Use the named model", "other/coder", null, null);
+  });
+
+  it("asks for another model when the conversation's own has gone, and sends only once one is chosen", () => {
+    const store = mountComponent(undefined, {
+      modelOptions: ["provider/model-a", "provider/model-b"],
+      selectedModelId: "provider/model-a",
+      unavailableModel: "provider/gone",
+      sessionId: "conversation",
+      modelCatalogueReady: true,
+    });
+    setTextareaValue("Carry on");
+    const send = document.querySelector(".action.send") as HTMLButtonElement;
+    expect(send.disabled).toBe(true);
+    expect(document.querySelector(".model-guidance")?.textContent).toContain("provider/gone");
+    const picker = document.querySelector('[aria-label="Model"]') as HTMLSelectElement;
+    expect(picker.value).toBe("");
+
+    flushSync(() => {
+      picker.value = "provider/model-b";
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(document.querySelector(".model-guidance")).toBeNull();
+    flushSync(() => send.click());
+    expect(store.startTurn).toHaveBeenCalledWith("Carry on", "provider/model-b", null, null);
+  });
+
   it("names the effort and model menus beside each, so neither is taken for the other", () => {
     mountComponent(undefined, {
       modelOptions: ["provider/model-a"],
@@ -329,9 +379,10 @@ describe("MessageInput", () => {
     expect((document.querySelector('[aria-label="Effort"]') as HTMLSelectElement).value).toBe("");
     setTextareaValue("Use the new session default");
     (document.querySelector(".action.send") as HTMLButtonElement).click();
+    // An open session runs on its own model unless another is chosen.
     expect(store.startTurn).toHaveBeenCalledWith(
       "Use the new session default",
-      "provider/model-a",
+      null,
       null,
       null,
     );
@@ -361,7 +412,7 @@ describe("MessageInput", () => {
       expect(picker.value).toBe("global");
       setTextareaValue("New default");
       flushSync(() => (document.querySelector(".action.send") as HTMLButtonElement).click());
-      expect(store.startTurn).toHaveBeenCalledWith("New default", "global", null, null);
+      expect(store.startTurn).toHaveBeenCalledWith("New default", null, null, null);
     } finally {
       input.$destroy();
     }

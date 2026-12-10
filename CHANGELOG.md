@@ -258,6 +258,19 @@ All notable changes to Swage are documented in this file.
   metadata, and the store and its files keep their bytes. The refusal names
   the release that made the store where its schema is a past release's, and
   says what to do.
+- A conversation whose model has left the catalogue, because its
+  provider's listing dropped it or it was switched off, is no longer sent
+  on to the default model. The composer says the model is no longer
+  offered and waits for another to be chosen, and a message sent without
+  one is refused in words that name the model. An agent whose definition
+  chooses a model no longer offered is refused the same way, where a
+  conversation has no model of its own and when it is delegated to.
+- A default model Swage chooses from a listing, on an install whose owner
+  has chosen none, is kept in `model-listings.json` rather than written to
+  `config.toml`, and is chosen again from what is still offered when the
+  listing drops it. A default the owner chose stays.
+- The composer's model menu shows each model by the name its listing
+  gives it, as Settings does, and still chooses it by its catalogue key.
 - The built-in browser offers three tools. `browser_act` handles clicks,
   typing, selections and scrolling alongside `browser_navigate` and
   `browser_snapshot`. Explicit grants and approval settings use
@@ -333,6 +346,16 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
+- A read of a provider's listing no longer rewrites `config.toml`: a
+  comment, or an edit made by hand and not yet restarted into, is kept.
+  A save that changes nothing the file holds leaves it as it is.
+- A changed listing no longer resets speech output that was checked, so
+  speech is still offered after an hourly listing read.
+- Switching off a model that `context.diagnosis_reader_model` or
+  `context.diagnosis_synthesis_model` names is refused in words that name
+  the setting, rather than saying the model does not exist.
+- The count of a provider's listed models in Settings follows the rows on
+  the page, so a model an hourly read adds is counted with its row.
 - A model row in `config.toml` that sets `short_replies = true` on a
   provider other than an OpenAI Responses one is refused when the
   configuration loads, since no other provider's requests carry a reply
