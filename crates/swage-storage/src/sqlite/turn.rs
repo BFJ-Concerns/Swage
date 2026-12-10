@@ -7,7 +7,7 @@ use swage_core::StorageError;
 
 use crate::model::{InboundAudit, NewTurn, Turn, TurnAttribution, TurnIsolation, TurnState};
 use crate::sqlite::SqliteStorage;
-use crate::store::TurnStore;
+use crate::store::{SecretStore, TurnStore};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -593,11 +593,15 @@ impl TurnStore for SqliteStorage {
         // Serialise the JSON value to a text string for storage. This mirrors
         // how cost_microcents stores a scalar — we store structured_output as
         // a TEXT column containing compact JSON.
-        let mut json_text =
-            serde_json::to_string(output).map_err(|e| StorageError::Serialisation {
+        let mut output = output.clone();
+        swage_core::secret_masking::mask_json_strings(
+            &mut output,
+            &self.registered_secret_values().current(),
+        );
+        let json_text =
+            serde_json::to_string(&output).map_err(|e| StorageError::Serialisation {
                 message: e.to_string(),
             })?;
-        self.mask(&mut json_text);
         self.with_conn(move |conn| {
             conn.execute(
                 "UPDATE turns SET structured_output = ?1 WHERE id = ?2",
@@ -1212,6 +1216,30 @@ mod tests {
 
         let updated = storage.get_turn(turn.id).await.unwrap().unwrap();
         assert_eq!(updated.structured_output, Some(output));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_numeric_secret_in_structured_output_stays_valid_json() {
+        let (storage, thread_id) = make_thread().await;
+        storage
+            .registered_secret_values()
+            .replace(vec!["4938102".to_owned()]);
+        let turn = storage.create_turn(new_turn(thread_id)).await.unwrap();
+        storage
+            .update_structured_output(turn.id, &serde_json::json!(4_938_102))
+            .await
+            .unwrap();
+        assert_eq!(
+            storage
+                .get_turn(turn.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .structured_output,
+            Some(serde_json::json!(
+                swage_core::secret_masking::REDACTED_SECRET
+            )),
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
