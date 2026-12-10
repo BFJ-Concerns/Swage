@@ -335,27 +335,34 @@ calls on the route are checked against the closing limit.
 `budgetSnapshot()` reports these route balances. Only an agent call can
 start wind-down on an explicit route.
 
-A failed or cut-short worker is charged to the ledger that admitted it.
-This includes tokens from replies rejected by an output schema and from a
-successful turn whose worktree could not be finished. A worker that fails
-before requesting a provider costs zero. If the record cannot account for
-all the tokens, the ledger adds the known spend, increments
-`usage_unavailable_calls` and reports unknown balances. The ledger uses
-the same spend when replay rebuilds it from the journal.
+Each worker attempt is charged to the ledger and allowance that admitted
+it. A route with its own budget uses that ledger. Other routes share the
+top-level ledger. A re-dispatch on an already admitted route keeps that
+admission and its working or closing allowance. A re-dispatch on another
+route is checked against its ledger. Re-dispatching uses no additional
+`max_agent_calls` slot.
 
-A declared fallback is checked against its provider's route. When the
-fallback succeeds, the completed call's usage includes the primary
-attempt's recorded spend. The completed call settles on the served route,
-or the shared ledger if that route has no configured budget.
-Explicit route ledgers and a capped top-level ledger refuse later new
-calls. An uncapped top-level ledger can still admit them. The refusal
-throws `AgentCallError` with a message starting
-`BudgetUsageUnavailableError:`.
+Reported usage counts whether the attempt succeeds, fails or is cut
+short. This includes tokens from replies rejected by an output schema and
+from a successful turn whose completion could not be recorded. A worker
+that sends no request costs zero. If a sent request reports no usage, the
+ledger still adds known spend and counts the call once in
+`usage_unavailable_calls`. Its balances become unknown. Explicit route
+ledgers and a capped top-level ledger then refuse further admissions with
+`BudgetUsageUnavailableError`. An uncapped top-level ledger can still
+admit calls. Replay uses the same per-attempt charges.
+
+A declared fallback is checked against its route and charged separately.
+If its ledger refuses it, the workflow receives an `AgentCallError` with
+the first provider's failure followed by the refusal. The refusal leaves
+wind-down as it was. A ledger with no closing reserve refuses exhausted
+admissions with `BudgetExceededError`.
 
 `budgetSnapshot()` returns balances for configured routes in its
 `per_route` map. Each entry reports `spent`, `remaining`,
 `closing_remaining`, and `usage_unavailable_calls`. The terminal budget record
-at run completion carries the same per-route breakdown.
+at run completion stores the final reading and carries the same per-route
+breakdown.
 
 At run creation a `per_route` key must not be blank, and a route's
 `reserved_closing_tokens` requires `max_total_tokens` on the same entry and

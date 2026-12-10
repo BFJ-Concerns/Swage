@@ -22,10 +22,12 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::budget::{RecordedCallSpend, RouteAdmission};
+use super::budget::{
+    AttemptAdmission, AttemptSpend, CallReservations, CallSpend, RecordedCallSpend, RouteAdmission,
+};
 use super::journal::{
-    failed_worker_spend, interrupt_outstanding_rounds, open_agent_call_attempt,
-    provider_round_wire, recorded_dispatch_attempts,
+    interrupt_outstanding_rounds, open_agent_call_attempt, provider_round_wire,
+    recorded_dispatch_attempts, worker_call_spend,
 };
 
 use crate::state::AppState;
@@ -181,13 +183,19 @@ async fn execute_workflow_agent_turn(
     admitted_workflow_model: crate::turn::WorkflowTurnModel,
     reuse_persisted_input: bool,
     cause: WorkflowAttemptCause,
+    budget_admission: Option<&AttemptAdmission>,
 ) -> Result<WorkflowTurnAttempt, WorkflowHostError> {
     // The attempt is opened with its cause before the turn exists, so the
     // record says why a worker was dispatched even if nothing ever resolves
     // what it ran with.
-    open_agent_call_attempt(state.storage.as_ref(), journal_entry_id, cause)
-        .await
-        .map_err(|error| format!("failed to open the agent call attempt: {error}"))?;
+    open_agent_call_attempt(
+        state.storage.as_ref(),
+        journal_entry_id,
+        cause,
+        budget_admission,
+    )
+    .await
+    .map_err(|error| format!("failed to open the agent call attempt: {error}"))?;
     let _ = state
         .broadcast
         .send(ServerEvent::WorkflowRunUpdated { run_id });
@@ -406,7 +414,7 @@ async fn run_ephemeral_agent_call_with_admission(
     request: AgentCallRequest,
     resolved_working_directory: Option<ResolvedWorkerPlacement>,
     cancellation: CancellationToken,
-    route_admission: Option<&RouteAdmission>,
+    attempt_budget: Option<&mut WorkerBudget<'_>>,
     admission: Option<AgentCallAdmission>,
     captured_model: Option<&str>,
 ) -> Result<AgentCallResult, WorkflowHostError> {
@@ -762,6 +770,7 @@ async fn run_ephemeral_agent_call_with_admission(
         admitted_model,
         false,
         cause,
+        attempt_budget.as_ref().map(|budget| budget.primary),
     )
     .await?;
     let emitted_output = primary
@@ -837,15 +846,32 @@ async fn run_ephemeral_agent_call_with_admission(
                         "AgentCallError: selected model failed before output ({error}); declared fallback {fallback_model:?} is unavailable: {fallback_error}"
                     )
                 })?;
-            if let Some(admission) = route_admission
-                && let Some(route) = swage_config::resolve_provider_route(
+            let fallback_admission = if let Some(budget) = attempt_budget {
+                let route = swage_config::resolve_provider_route(
                     &call_config.models,
                     &call_config.providers,
                     Some(&fallback_key),
-                )
-            {
-                admission.admit(Some(route.provider_id)).await?;
-            }
+                );
+                let pending =
+                    read_worker_spend(state, run_id, journal_entry_id, budget.legacy, None).await;
+                let admitted = budget
+                    .routes
+                    .admit(
+                        route.map(|route| route.provider_id),
+                        &pending,
+                        budget.already_charged,
+                        Some(budget.reservations),
+                    )
+                    .await
+                    .map_err(|refusal| {
+                        format!(
+                            "{error}; declared fallback {fallback_model:?} was refused: {refusal}"
+                        )
+                    })?;
+                Some(admitted)
+            } else {
+                None
+            };
             // Catalogue resolution fails before input is persisted; a
             // provider failure occurs after the prompt is in the thread.
             let reuse_persisted_input = matches!(failure, FallbackFailure::Provider);
@@ -885,6 +911,7 @@ async fn run_ephemeral_agent_call_with_admission(
                 WorkflowAttemptCause::ProviderFallback {
                     primary_failure: error.clone(),
                 },
+                fallback_admission.as_ref(),
             )
             .await?;
             fallback.outcome.as_ref().map_err(|fallback_error| {
@@ -1251,6 +1278,14 @@ impl Drop for LiveWorker<'_> {
     }
 }
 
+pub(super) struct WorkerBudget<'a> {
+    pub(super) routes: &'a RouteAdmission,
+    pub(super) primary: &'a AttemptAdmission,
+    pub(super) legacy: &'a AttemptAdmission,
+    pub(super) reservations: &'a mut CallReservations,
+    pub(super) already_charged: Option<&'a CallSpend>,
+}
+
 pub(super) async fn complete_agent_entry(
     state: &AppState,
     run_id: Uuid,
@@ -1261,13 +1296,10 @@ pub(super) async fn complete_agent_entry(
     request: AgentCallRequest,
     resolved_working_directory: Option<ResolvedWorkerPlacement>,
     cancellation: CancellationToken,
-    route_admission: &RouteAdmission,
+    mut budget: WorkerBudget<'_>,
     admission: Option<AgentCallAdmission>,
     captured_model: Option<&str>,
-) -> (
-    Result<AgentCallResult, WorkflowHostError>,
-    RecordedCallSpend,
-) {
+) -> (Result<AgentCallResult, WorkflowHostError>, CallSpend) {
     let entry_id = entry.id;
     state
         .active_workflow_workers
@@ -1301,11 +1333,13 @@ pub(super) async fn complete_agent_entry(
         request,
         resolved_working_directory,
         cancellation,
-        Some(route_admission),
+        Some(&mut budget),
         admission,
         captured_model,
     )
     .await;
+    let spend =
+        read_worker_spend(state, run_id, entry_id, budget.legacy, result.as_ref().ok()).await;
     let liveness = workflow_worker_liveness(state, entry_id);
     let result = async {
         let mut result = result?;
@@ -1342,45 +1376,70 @@ pub(super) async fn complete_agent_entry(
     {
         tracing::warn!(journal_entry_id = %entry_id, %error, "could not persist workflow worker liveness");
     }
-    match result {
-        Ok(result) => {
+    let result = match result {
+        Ok(mut result) => {
+            let total = spend.aggregate();
+            if total.reported_usage
+                && (total.incomplete || result.usage.known_total() != Some(total.tokens))
+            {
+                result.usage = WorkflowCallUsage::RecordedSpend {
+                    tokens: total.tokens,
+                    incomplete: total.incomplete,
+                };
+            }
             let mut journal_result =
                 serde_json::to_value(&result).expect("agent result serialises");
             if result.provider_route.is_none() {
-                // An absent served route settles on the fallback ledger.
-                // Older results with a null route rely on the intent instead.
                 journal_result["ledger"] = serde_json::json!(WorkflowBudgetLedger::Fallback);
             }
-            let settled = state
+            journal_result["attempt_spend"] = serde_json::json!(spend.attempts);
+            state
                 .complete_workflow_journal_entry(entry_id, journal_result)
                 .await
                 .map(|_| result)
-                .map_err(|error| WorkflowHostError::Message(error.to_string()));
-            (settled, RecordedCallSpend::default())
+                .map_err(|error| WorkflowHostError::Message(error.to_string()))
         }
-        Err(error) if cancelled => {
-            // The engine settles calls it cuts short when the run ends.
-            (Err(error), RecordedCallSpend::default())
+        Err(error) => Err(error),
+    };
+    // If success could not be recorded, persist the failure with the spend
+    // already read from its turns. The charge also survives a second write failure.
+    if let Err(error) = &result
+        && !cancelled
+        && let Err(problem) = state
+            .fail_workflow_worker(entry_id, &error.to_string(), None, liveness, &spend)
+            .await
+    {
+        tracing::warn!(journal_entry_id = %entry_id, %problem, "could not settle failed workflow worker");
+    }
+    (result, spend)
+}
+
+async fn read_worker_spend(
+    state: &AppState,
+    run_id: Uuid,
+    entry_id: Uuid,
+    admission: &AttemptAdmission,
+    result: Option<&AgentCallResult>,
+) -> CallSpend {
+    match state.storage.list_workflow_journal(run_id).await {
+        Ok(journal) => {
+            if let Some(entry) = journal.iter().find(|entry| entry.id == entry_id) {
+                return worker_call_spend(state.storage.as_ref(), entry, admission).await;
+            }
         }
         Err(error) => {
-            let spend = match state.storage.list_workflow_journal(run_id).await {
-                Ok(journal) => match journal.iter().find(|record| record.id == entry_id) {
-                    Some(record) => failed_worker_spend(state.storage.as_ref(), record).await,
-                    None => RecordedCallSpend::from_usage(None),
-                },
-                Err(problem) => {
-                    tracing::warn!(journal_entry_id = %entry_id, %problem, "could not read worker journal for token accounting");
-                    RecordedCallSpend::from_usage(None)
-                }
-            };
-            if let Err(problem) = state
-                .fail_workflow_worker(entry_id, &error.to_string(), None, liveness, spend)
-                .await
-            {
-                tracing::warn!(journal_entry_id = %entry_id, %problem, "could not settle failed workflow worker");
-            }
-            (Err(error), spend)
+            tracing::warn!(journal_entry_id = %entry_id, %error, "could not read worker attempts for token accounting")
         }
+    }
+    let usage = result.map_or_else(
+        || RecordedCallSpend::from_usage(None),
+        |result| RecordedCallSpend::from_call_usage(&result.usage),
+    );
+    CallSpend {
+        attempts: vec![AttemptSpend {
+            admission: admission.clone(),
+            usage,
+        }],
     }
 }
 
