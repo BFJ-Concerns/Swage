@@ -285,7 +285,7 @@ pub fn policy_command(
         message: format!("failed to serialise sandbox config for child Landlock setup: {error}"),
     })?;
     cmd.arg("--setenv")
-        .arg("SWAGE_SANDBOX_CONFIG_JSON")
+        .arg(crate::SANDBOX_CONFIG_ENV)
         .arg(config_json);
 
     for (key, value) in &config.environment {
@@ -1074,7 +1074,7 @@ mod tests {
         let args = args_of(&cmd);
         let config_env_pos = args
             .iter()
-            .position(|a| *a == OsStr::new("SWAGE_SANDBOX_CONFIG_JSON"))
+            .position(|a| *a == OsStr::new(crate::SANDBOX_CONFIG_ENV))
             .expect("sandbox config env var must appear");
 
         let config_json = args
@@ -1278,7 +1278,7 @@ mod tests {
         assert!(position("--unshare-all").is_some());
         let socket = position("SWAGE_PLUGIN_SOCKET").expect("the socket is named");
         assert_eq!(args[socket + 1], OsStr::new("/run/swage/plugin.sock"));
-        let rules = position("SWAGE_SANDBOX_CONFIG_JSON").expect("the rules travel");
+        let rules = position(crate::SANDBOX_CONFIG_ENV).expect("the rules travel");
         assert!(
             args[rules + 1]
                 .to_str()

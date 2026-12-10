@@ -624,11 +624,11 @@ async fn enable_and_disable_change_the_named_scope_and_are_recorded() {
     );
     assert_eq!(
         events["plugin_enabled"],
-        json!({"topic_id": null, "enabled": true})
+        json!({"topic_id": null, "prior_enabled": null, "enabled": true})
     );
     assert_eq!(
         events["plugin_disabled"],
-        json!({"topic_id": fixture.topic, "enabled": false})
+        json!({"topic_id": fixture.topic, "prior_enabled": null, "enabled": false})
     );
 }
 

@@ -314,35 +314,32 @@ test("keeps the first question as the label and follows a send from earlier in t
   await expect(page.getByLabel("Assistant message").getByText("Approval completed through the gateway.")).toBeVisible();
 });
 
-test("keeps model discovery results for the latest query", async ({ page }) => {
-  await page.goto("/settings/providers");
-  let releaseOld!: () => void;
-  let markOldStarted!: () => void;
-  const oldQuery = new Promise<void>((resolve) => { releaseOld = resolve; });
-  const oldStarted = new Promise<void>((resolve) => { markOldStarted = resolve; });
-  await page.route(/\/api\/settings\/providers\/[^/]+\/models/, async (route) => {
-    const query = new URL(route.request().url()).searchParams.get("q");
-    if (query === "earlier") {
-      markOldStarted();
-      await oldQuery;
+test("searches a provider's listed models without asking the gateway again as you type", async ({ page }) => {
+  const listingReads: string[] = [];
+  page.on("request", (request) => {
+    if (/\/api\/settings\/providers\/[^/]+\/models/.test(new URL(request.url()).pathname)) {
+      listingReads.push(request.url());
     }
-    await route.fulfill({ json: { models: query ? [{ id: query, name: `${query} result` }] : [] } });
   });
+  await page.goto("/settings/providers");
+  const models = page.locator(".model-id");
+  await expect(models.filter({ hasText: /^preferred-model$/ })).toBeVisible();
+  await expect(models.filter({ hasText: /^claude-opus-4-6$/ })).toBeVisible();
 
-  try {
-    const search = page.getByPlaceholder("Search models");
-    await search.fill("earlier");
-    await oldStarted;
-    await search.fill("current");
-    await expect(page.getByRole("button", { name: /current result/ })).toBeVisible();
-    const response = page.waitForResponse((result) => new URL(result.url()).searchParams.get("q") === "earlier");
-    releaseOld();
-    await response;
-    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    await expect(page.getByRole("button", { name: /current result/ })).toBeVisible();
-  } finally {
-    releaseOld();
-  }
+  // Entering the field may read the listing; typing in it reads nothing.
+  const search = page.getByPlaceholder("Search models");
+  const entered = page.waitForResponse((response) =>
+    /\/api\/settings\/providers\/[^/]+\/models/.test(new URL(response.url()).pathname));
+  await search.focus();
+  await entered;
+  const readsBeforeTyping = listingReads.length;
+  await search.pressSequentially("preferred");
+  await expect(models.filter({ hasText: /^preferred-model$/ })).toBeVisible();
+  await expect(models.filter({ hasText: /^claude-opus-4-6$/ })).toHaveCount(0);
+  await search.fill("");
+  await expect(models.filter({ hasText: /^claude-opus-4-6$/ })).toBeVisible();
+  expect(listingReads.slice(readsBeforeTyping)).toEqual([]);
+  expect(listingReads.filter((url) => new URL(url).searchParams.has("q"))).toEqual([]);
 });
 
 test("resolves light-theme tokens before runtime theme application", async ({ page }) => {
@@ -802,6 +799,13 @@ test("keeps the selected thread in surface addresses", async ({ page, context })
   await expect(surfaces).toBeHidden();
   await expect(page).toHaveURL(second);
   await expect(threads).toHaveValue(branchId);
+  await threads.selectOption({ label: "Main thread" });
+  await expect(page).toHaveURL(second.replace(branchQuery, ""));
+  await expect(surfaces).toBeHidden();
+  await expect(page.getByLabel("Assistant message")).toBeVisible();
+  await threads.selectOption(branchId);
+  await expect(page).toHaveURL(second);
+  await expect(surfaces).toBeHidden();
   await navigation.getByRole("button", { name: "Surfaces", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Branch draft", exact: true })).toBeVisible();
   await expect(page).toHaveURL(second);
@@ -1664,7 +1668,7 @@ for (const width of [1280, 1600]) {
 }
 
 
-test("shows the available model after Settings removes the session’s selected model", async ({ page }) => {
+test("asks for another model after Settings removes the session’s selected model", async ({ page }) => {
   const stack = await startIsolatedStack();
   try {
     await page.goto(stack.baseUrl);
@@ -1684,7 +1688,15 @@ test("shows the available model after Settings removes the session’s selected 
     await configuredModels.filter({ hasText: "e2e-model" }).getByRole("button", { name: "Remove", exact: true }).click();
     await saved;
     await page.getByRole("button", { name: "Close settings", exact: true }).click();
-    await expect(model).toHaveValue("preferred-model");
+    // The conversation's model has gone: the composer says so and waits for
+    // a choice rather than send to the new default.
+    await expect(page.getByRole("alert").filter({ hasText: "e2e-model, is no longer offered" })).toBeVisible();
+    await expect(model).toHaveValue("");
+    const send = page.getByRole("button", { name: "Send", exact: true });
+    await page.getByRole("textbox", { name: "Message", exact: true }).fill("Carry on with another model");
+    await expect(send).toBeDisabled();
+    await model.selectOption("preferred-model");
+    await expect(send).toBeEnabled();
   } finally {
     await stack.stop();
     await rm(stack.root, { recursive: true, force: true });

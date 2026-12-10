@@ -2,8 +2,7 @@
 //!
 //! Connects to the host via the Unix socket path from the SWAGE_IPC_SOCKET
 //! environment variable, sends a ready signal, then processes incoming
-//! messages: tool call requests are executed locally, LLM requests are
-//! proxied through the host.
+//! messages. Tools execute in the child process.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -22,14 +21,14 @@ use crate::ipc::transport::IpcTransport;
 /// Read the host-provided configuration used by sandbox-mode tool setup.
 pub fn child_sandbox_config_from_env() -> Result<Option<crate::config::SandboxConfig>, SandboxError>
 {
-    let Some(config_json) = std::env::var("SWAGE_SANDBOX_CONFIG_JSON").ok() else {
+    let Some(config_json) = std::env::var(crate::SANDBOX_CONFIG_ENV).ok() else {
         return Ok(None);
     };
 
     serde_json::from_str(&config_json)
         .map(Some)
         .map_err(|error| SandboxError::SpawnFailed {
-            message: format!("invalid SWAGE_SANDBOX_CONFIG_JSON: {error}"),
+            message: format!("invalid {}: {error}", crate::SANDBOX_CONFIG_ENV),
         })
 }
 
@@ -206,7 +205,7 @@ pub(crate) async fn run_loop(
             // The call it names already finished; its result is on its way.
             IpcMessage::ToolCallCancel { .. } => {}
 
-            // Any other variant (Ready, ShutdownAck, LlmRequest, etc.) is
+            // Any other variant (Ready, ShutdownAck, etc.) is
             // unexpected in the inbound direction — report it and continue.
             unexpected => {
                 conn.send_error(
@@ -377,24 +376,6 @@ mod tests {
     }
 
     /// Echo tool — returns its input parameters unchanged.
-    struct EchoTool;
-
-    #[async_trait]
-    impl Tool for EchoTool {
-        fn name(&self) -> &str {
-            "echo"
-        }
-        fn description(&self) -> &str {
-            "Returns its parameters unchanged."
-        }
-        fn parameters(&self) -> Value {
-            json!({"type": "object"})
-        }
-        async fn execute(&self, params: Value, _ctx: &dyn ToolContext) -> Result<Value, ToolError> {
-            Ok(params)
-        }
-    }
-
     /// Failing tool — always returns an error.
     struct FailingTool;
 
@@ -554,8 +535,15 @@ mod tests {
     async fn loop_executes_tool_and_sends_result() {
         let (conn, mut host) = make_connection_pair();
 
-        let loop_handle =
-            tokio::spawn(async move { run_loop(conn, vec![Box::new(EchoTool)]).await });
+        let loop_handle = tokio::spawn(async move {
+            run_loop(
+                conn,
+                vec![Box::new(
+                    swage_tool::fixtures::EchoTool::accepting_any_object(),
+                )],
+            )
+            .await
+        });
 
         // Consume Ready.
         let _ = host.receive().await.unwrap();
@@ -693,8 +681,15 @@ mod tests {
     async fn loop_measures_tool_duration() {
         let (conn, mut host) = make_connection_pair();
 
-        let loop_handle =
-            tokio::spawn(async move { run_loop(conn, vec![Box::new(EchoTool)]).await });
+        let loop_handle = tokio::spawn(async move {
+            run_loop(
+                conn,
+                vec![Box::new(
+                    swage_tool::fixtures::EchoTool::accepting_any_object(),
+                )],
+            )
+            .await
+        });
 
         let _ = host.receive().await.unwrap();
 

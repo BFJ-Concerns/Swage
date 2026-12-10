@@ -22,6 +22,7 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+swage-tool = { path = "../swage-tool", features = ["test-fixtures"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
 async-trait = { workspace = true }
 swage-core = { path = "../swage-core" }

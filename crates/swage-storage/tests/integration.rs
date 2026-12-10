@@ -75,15 +75,14 @@ async fn create_full_hierarchy(
 
     let message = storage
         .create_message(NewMessage {
-            thread_id: thread.id,
-            attachments: Vec::new(),
             turn_id: Some(turn.id),
             agent_id: agent_id.to_string(),
-            role: Role::User,
-            origin: swage_storage::MessageOrigin::User,
-            delivered: false,
-            content: "Hello from integration test".to_string(),
-            position: 0,
+            ..swage_storage::fixtures::new_message(
+                thread.id,
+                Role::User,
+                "Hello from integration test",
+                0,
+            )
         })
         .await
         .expect("create message");
@@ -423,10 +422,17 @@ async fn turn_recovery_finds_pending_and_processing() {
     .await
     .unwrap();
 
+    let processing_session = storage
+        .create_session(NewSession {
+            agent_id: AGENT_A.to_string(),
+            ..swage_storage::fixtures::new_session(topic_id)
+        })
+        .await
+        .unwrap();
     let processing_thread = ThreadStore::create(
         &storage,
         NewThread {
-            session_id: session.id,
+            session_id: processing_session.id,
             agent_id: AGENT_A.to_string(),
         },
     )
@@ -548,45 +554,24 @@ async fn messages_ordered_within_thread() {
     // Create messages at different positions — insert out of order.
     storage
         .create_message(NewMessage {
-            thread_id: thread.id,
-            attachments: Vec::new(),
-            turn_id: None,
             agent_id: AGENT_A.to_string(),
-            role: Role::User,
-            origin: swage_storage::MessageOrigin::User,
-            delivered: false,
-            content: "second".into(),
-            position: 1,
+            ..swage_storage::fixtures::new_message(thread.id, Role::User, "second", 1)
         })
         .await
         .unwrap();
 
     storage
         .create_message(NewMessage {
-            thread_id: thread.id,
-            attachments: Vec::new(),
-            turn_id: None,
             agent_id: AGENT_A.to_string(),
-            role: Role::User,
-            origin: swage_storage::MessageOrigin::User,
-            delivered: false,
-            content: "first".into(),
-            position: 0,
+            ..swage_storage::fixtures::new_message(thread.id, Role::User, "first", 0)
         })
         .await
         .unwrap();
 
     storage
         .create_message(NewMessage {
-            thread_id: thread.id,
-            attachments: Vec::new(),
-            turn_id: None,
             agent_id: AGENT_A.to_string(),
-            role: Role::Assistant,
-            origin: swage_storage::MessageOrigin::Assistant,
-            delivered: false,
-            content: "third".into(),
-            position: 2,
+            ..swage_storage::fixtures::new_message(thread.id, Role::Assistant, "third", 2)
         })
         .await
         .unwrap();

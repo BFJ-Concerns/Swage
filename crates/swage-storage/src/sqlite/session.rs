@@ -765,15 +765,9 @@ mod tests {
             .len() as i32;
         storage
             .create_message(NewMessage {
-                thread_id: thread.id,
-                turn_id: None,
-                role,
                 origin: crate::model::MessageOrigin::User,
-                delivered: false,
-                content: content.to_string(),
-                attachments: Vec::new(),
-                position,
                 agent_id: "test-agent".to_string(),
+                ..crate::fixtures::new_message(thread.id, role, content, position)
             })
             .await
             .unwrap()

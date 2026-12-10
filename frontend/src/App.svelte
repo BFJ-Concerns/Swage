@@ -452,14 +452,15 @@
   // ---------------------------------------------------------------------------
   // Links, session selectors and browser history share the same loading path.
 
-  function handleRouteChange(route: Route): void {
+  function handleRouteChange(route: Route, threadReplaced: boolean): void {
     const leavingSurface = currentRoute.surfaceId !== null &&
       currentRoute.conversationId === route.conversationId;
     currentRoute = route;
     notFound = route.notFound;
     // A URL that names a surface means the work surface: the pane opens the
-    // surface once the session is in view.
-    if (route.conversationId && route.conversationId === conversationStore.activeConversation?.id) {
+    // surface once the session is in view. A switch of thread keeps the pane
+    // the person was in, whatever the address names.
+    if (!threadReplaced && route.conversationId && route.conversationId === conversationStore.activeConversation?.id) {
       if (route.surfaceId) activeSurface = "surfaces";
       else if (leavingSurface) activeSurface = "conversation";
       else keepSurfaceForConversation();
@@ -516,6 +517,10 @@
   let activeSurface = $state<Surface>("conversation");
   let currentRoute = $state<Route>(router.currentRoute);
   let globalModelOptions = $state<string[]>([]);
+  // The name each offered model's listing gives it, by catalogue key.
+  let modelNames = $state<Record<string, string>>({});
+  // The catalogue key each offered model's alias names, where only one does.
+  let modelAliases = $state<Record<string, string>>({});
   let modelCatalogueReady = $state(false);
   let globalDefaultModelId = $state<string | null>(null);
   const topicConfigurationError = $derived(topicStore.currentTopic?.configuration_error ?? null);
@@ -541,6 +546,15 @@
     if (request !== catalogueRequest) return;
     // A model switched off in Settings is offered nowhere a model is chosen.
     globalModelOptions = Object.keys(settings.models).filter((id) => settings.models[id].offered !== false);
+    const aliasKeys = new Map<string, string[]>();
+    for (const id of globalModelOptions) {
+      for (const alias of settings.models[id].aliases ?? []) aliasKeys.set(alias, [...(aliasKeys.get(alias) ?? []), id]);
+    }
+    modelAliases = Object.fromEntries([...aliasKeys].flatMap(([alias, ids]) => ids.length === 1 ? [[alias, ids[0]]] : []));
+    modelNames = Object.fromEntries(globalModelOptions.flatMap((id) => {
+      const name = settings.models[id].listed?.name;
+      return name ? [[id, name]] : [];
+    }));
     globalDefaultModelId = settings.default_model;
     modelCatalogueReady = true;
   }
@@ -864,6 +878,8 @@
     {displayPreferences}
     onSelectTheme={setThemeMode}
     {modelOptions}
+    {modelNames}
+    {modelAliases}
     {modelCatalogueReady}
     {topicConfigurationError}
     {defaultModelId}

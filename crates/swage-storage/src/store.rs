@@ -367,6 +367,8 @@ pub trait TurnQueueStore: Send + Sync {
         parent_turn_id: Uuid,
         input: NewQueuedTurnInput,
     ) -> Result<QueuedTurnInput, StorageError>;
+    /// Whether an API turn with this reserved ID is still queued.
+    async fn is_queued_api_turn(&self, turn_id: Uuid) -> Result<bool, StorageError>;
     /// Everything queued for a session, in enqueue order.
     async fn list_queued_turn_inputs(
         &self,
@@ -376,9 +378,9 @@ pub trait TurnQueueStore: Send + Sync {
     /// (its input the queued texts joined by a blank line), one message row per
     /// input in that group in enqueue order with its origin — transcript-only
     /// until the turn admits it (`settle_queued_input`) — and those queue rows
-    /// removed — all or nothing. `None` when nothing was queued, or when the
-    /// thread already holds a live turn and the one-live-turn index refused the
-    /// claim; the queue is then untouched.
+    /// removed — all or nothing. An API submission drains on its own and
+    /// uses its reserved turn ID. Returns `None` and leaves the queue intact
+    /// when the queue is empty or the session already has a live turn.
     async fn drain_queued_turn_inputs(
         &self,
         session_id: Uuid,
@@ -852,7 +854,9 @@ pub trait ToolCallStore: Send + Sync {
     /// Fetch a single tool call by id. Returns `None` if not found.
     async fn get_tool_call(&self, id: Uuid) -> Result<Option<ToolCallRecord>, StorageError>;
 
-    /// Fetch a single tool call by provider call id, scoped to the owning turn.
+    /// Fetch a single tool call by provider call id, scoped to the owning
+    /// turn. A call id can recur within a turn; this is the first call of
+    /// it, and [`get_tool_call`](Self::get_tool_call) reads any one call.
     async fn get_tool_call_by_turn_and_call_id(
         &self,
         turn_id: Uuid,
@@ -917,20 +921,14 @@ pub trait ToolCallStore: Send + Sync {
             if record.status.is_some() {
                 continue;
             }
-            let model_result = swage_core::compact_tool_result_for_model_with_reference(
+            let (model_result, execution) = started_call_settled_record(
+                turn_id,
+                &record.call_id,
+                record.id,
+                record.execution,
                 result,
-                true,
-                swage_core::tool_result_reference(&turn_id.to_string(), &record.call_id),
+                status,
             );
-            let execution = (status == CANCELLED_TOOL_STATUS).then(|| {
-                record
-                    .execution
-                    .unwrap_or(swage_protocol::client::conversation::ToolExecution {
-                        outcome: swage_protocol::client::conversation::ToolOutcome::Cancelled,
-                        stage: swage_protocol::client::conversation::ToolExecutionStage::Unknown,
-                        completion: swage_protocol::client::conversation::ToolCompletion::Unknown,
-                    })
-            });
             self.update_tool_call_result(
                 record.id,
                 result,
@@ -947,6 +945,36 @@ pub trait ToolCallStore: Send + Sync {
         }
         Ok(settled)
     }
+}
+
+/// The model-facing result and the execution a started call records when it
+/// is settled with `result` and `status`: a cancelled call keeps any
+/// execution it had already reported, and otherwise records an unknown stage
+/// and completion; every other settlement records no execution.
+pub fn started_call_settled_record(
+    turn_id: Uuid,
+    call_id: &str,
+    record_id: Uuid,
+    execution: Option<swage_protocol::client::conversation::ToolExecution>,
+    result: &str,
+    status: &str,
+) -> (
+    String,
+    Option<swage_protocol::client::conversation::ToolExecution>,
+) {
+    let model_result = swage_core::compact_tool_result_for_model_with_reference(
+        result,
+        true,
+        swage_core::tool_result_reference(&turn_id.to_string(), call_id, Some(record_id)),
+    );
+    let execution = (status == CANCELLED_TOOL_STATUS).then(|| {
+        execution.unwrap_or(swage_protocol::client::conversation::ToolExecution {
+            outcome: swage_protocol::client::conversation::ToolOutcome::Cancelled,
+            stage: swage_protocol::client::conversation::ToolExecutionStage::Unknown,
+            completion: swage_protocol::client::conversation::ToolCompletion::Unknown,
+        })
+    });
+    (model_result, execution)
 }
 
 /// Status for a started call with no recorded result when its turn is interrupted.
@@ -969,6 +997,18 @@ pub const TOOL_RESULT_UNAVAILABLE_STATUS: &str = "result_unavailable";
 
 /// Result replayed when a completed turn has a call with no recorded result.
 pub const TOOL_RESULT_UNAVAILABLE: &str = "tool call ran, but its result could not be recorded";
+
+/// The result and status a started call that never reported settles with
+/// once its turn has ended in `state`: a completed turn's call ran without
+/// its result being recorded, a stopped turn's call was cancelled with it,
+/// and any other ending cut the call off with its outcome unknown.
+pub fn started_call_settlement(state: &TurnState) -> (&'static str, &'static str) {
+    match state {
+        TurnState::Completed => (TOOL_RESULT_UNAVAILABLE, TOOL_RESULT_UNAVAILABLE_STATUS),
+        TurnState::Cancelled => (CANCELLED_TOOL_RESULT, CANCELLED_TOOL_STATUS),
+        _ => (INTERRUPTED_TOOL_RESULT, INTERRUPTED_TOOL_STATUS),
+    }
+}
 
 /// Store for context assembly report snapshots.
 ///
@@ -1048,12 +1088,30 @@ pub trait ThreadStore: Send + Sync {
     /// Delete a thread. Returns `true` if it existed and was removed.
     async fn delete(&self, id: Uuid) -> Result<bool, StorageError>;
 
-    /// Create a branch from `parent_thread_id` at `branched_from_message_id`.
+    /// Create a branch from `parent_thread_id` at `branched_from_message_id`,
+    /// with no turn of the source still writing its ending.
     async fn create_branch(
         &self,
         parent_thread_id: Uuid,
         branched_from_message_id: Uuid,
         before: bool,
+    ) -> Result<ThreadBranch, StorageError> {
+        self.create_branch_beside(parent_thread_id, branched_from_message_id, before, None)
+            .await
+    }
+
+    /// Create a branch from `parent_thread_id` at `branched_from_message_id`.
+    ///
+    /// `unsettled_turn` names a turn that still holds its conversation: its
+    /// ending, recorded or not, may yet be missing the account of why it
+    /// ended, so the branch copies it as work up to the cut and not as an
+    /// ended turn.
+    async fn create_branch_beside(
+        &self,
+        parent_thread_id: Uuid,
+        branched_from_message_id: Uuid,
+        before: bool,
+        unsettled_turn: Option<Uuid>,
     ) -> Result<ThreadBranch, StorageError>;
 
     /// List branch lineage rows for a session ordered by creation time.
@@ -1110,10 +1168,13 @@ pub trait SkillActivationStore: Send + Sync {
 pub trait PluginStore: Send + Sync {
     /// Record an installed revision as the plugin's active one; the plugin's
     /// earlier revisions become inactive in the same write. A revision number
-    /// already recorded for the plugin is refused.
+    /// already recorded for the plugin is refused. Commit any requested
+    /// enablement and both audit records with the revision.
     async fn record_plugin_revision(
         &self,
         revision: NewPluginRevision,
+        enable: swage_protocol::client::plugin::PluginInstallEnablement,
+        session_id: Option<Uuid>,
     ) -> Result<PluginRevisionRecord, StorageError>;
 
     /// Every recorded revision of every plugin, by name then revision.
@@ -1124,12 +1185,13 @@ pub trait PluginStore: Send + Sync {
     async fn remove_plugin(&self, name: &str, revision: u32) -> Result<(), StorageError>;
 
     /// Set whether `plugin_name` is enabled for the install (`topic_id`
-    /// absent) or for one topic, replacing that scope's earlier answer.
+    /// absent) or for one topic. Record the prior and new decisions with the write.
     async fn set_plugin_enablement(
         &self,
         plugin_name: &str,
         topic_id: Option<Uuid>,
         enabled: bool,
+        session_id: Option<Uuid>,
     ) -> Result<PluginEnablementRecord, StorageError>;
 
     /// Every enablement row, by plugin name.
@@ -2515,6 +2577,9 @@ mod tests {
         ) -> Result<QueuedTurnInput, StorageError> {
             unimplemented!()
         }
+        async fn is_queued_api_turn(&self, _: Uuid) -> Result<bool, StorageError> {
+            unimplemented!()
+        }
         async fn list_queued_turn_inputs(
             &self,
             _: Uuid,
@@ -3258,11 +3323,12 @@ mod tests {
         async fn delete(&self, _: Uuid) -> Result<bool, StorageError> {
             unimplemented!()
         }
-        async fn create_branch(
+        async fn create_branch_beside(
             &self,
             _: Uuid,
             _: Uuid,
             _: bool,
+            _: Option<Uuid>,
         ) -> Result<ThreadBranch, StorageError> {
             unimplemented!()
         }
@@ -3345,6 +3411,8 @@ mod tests {
         async fn record_plugin_revision(
             &self,
             _: NewPluginRevision,
+            _: swage_protocol::client::plugin::PluginInstallEnablement,
+            _: Option<Uuid>,
         ) -> Result<PluginRevisionRecord, StorageError> {
             unimplemented!()
         }
@@ -3359,6 +3427,7 @@ mod tests {
             _: &str,
             _: Option<Uuid>,
             _: bool,
+            _: Option<Uuid>,
         ) -> Result<PluginEnablementRecord, StorageError> {
             unimplemented!()
         }

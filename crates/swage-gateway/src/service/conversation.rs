@@ -87,12 +87,69 @@ pub(crate) async fn recorded_turn_message_views(
         .collect()
 }
 
-/// The per-turn account a conversation view attaches to one message: the
-/// turn's state, its tool calls and its failure explanation, keyed by turn.
+/// Place each call on the first reply written after it started. The final
+/// reply also carries any calls after it, and a replyless turn puts its
+/// calls on its last message. Keep descendants beside the enclosing call.
+///
+/// Replies record no provider round, so the order in which a call and a
+/// reply were written is the one recorded order between them. A call id can
+/// recur within a turn; each record is placed on its own, and a nested call
+/// goes with the call it was made under
+/// ([`swage_storage::model::enclosing_call`]).
+fn place_tool_calls(
+    records: Vec<swage_storage::model::ToolCallRecord>,
+    replies: &[&swage_storage::Message],
+    last_message: Uuid,
+    tool_calls_by_message: &mut HashMap<Uuid, Vec<ToolCallView>>,
+) {
+    let placed: Vec<Uuid> = records
+        .iter()
+        .map(|call| {
+            replies
+                .iter()
+                .find(|reply| reply.created_at >= call.created_at)
+                .or_else(|| replies.last())
+                .map_or(last_message, |reply| reply.id)
+        })
+        .collect();
+    let roots: Vec<usize> = (0..records.len())
+        .map(|index| swage_storage::model::outermost_call(&records, index))
+        .collect();
+    // Each call is followed by the calls nested under it, so a reader that
+    // hangs a sub-call on the nearest earlier call of its parent's id finds
+    // the call that made it, whatever ids repeat and whatever round the
+    // nested call was recorded under.
+    let mut records: Vec<Option<_>> = records.into_iter().map(Some).collect();
+    for root in (0..records.len()).filter(|index| roots[*index] == *index) {
+        let owner = placed[root];
+        let enclosed = std::iter::once(root)
+            .chain((0..records.len()).filter(|index| *index != root && roots[*index] == root));
+        for index in enclosed.collect::<Vec<_>>() {
+            if let Some(call) = records[index].take() {
+                tool_calls_by_message
+                    .entry(owner)
+                    .or_default()
+                    .push(tool_call_record_to_view(call));
+            }
+        }
+    }
+    // A persisted cycle has no root to follow; its calls keep their place.
+    for (index, call) in records.into_iter().enumerate() {
+        if let Some(call) = call {
+            tool_calls_by_message
+                .entry(placed[roots[index]])
+                .or_default()
+                .push(tool_call_record_to_view(call));
+        }
+    }
+}
+
+/// The state and notices for each turn, and the tool calls and submitted
+/// content each message carries.
 #[derive(Default)]
 struct TurnAccounts {
     state: HashMap<Uuid, TurnState>,
-    tool_calls: HashMap<Uuid, Vec<ToolCallView>>,
+    tool_calls_by_message: HashMap<Uuid, Vec<ToolCallView>>,
     failure_message: HashMap<Uuid, String>,
     step_failure_notices: HashMap<Uuid, Vec<String>>,
     last_reply: HashMap<Uuid, Uuid>,
@@ -112,13 +169,27 @@ impl TurnAccounts {
     ) -> Result<Self, GatewayError> {
         let mut accounts = Self::default();
         let mut submitted_inputs = HashMap::new();
+        let mut replies = HashMap::<Uuid, Vec<_>>::new();
+        for message in messages {
+            if let Some(turn_id) = message.turn_id {
+                accounts.last_message.insert(turn_id, message.id);
+                if message.role == Role::Assistant {
+                    accounts.last_reply.insert(turn_id, message.id);
+                    replies.entry(turn_id).or_default().push(message);
+                }
+            }
+        }
         for turn in turns {
             let turn_id = turn.id;
-            let records = storage.list_tool_calls_by_turn(turn_id).await?;
-            accounts.tool_calls.insert(
-                turn_id,
-                records.into_iter().map(tool_call_record_to_view).collect(),
-            );
+            if let Some(&last_message) = accounts.last_message.get(&turn_id) {
+                let records = storage.list_tool_calls_by_turn(turn_id).await?;
+                place_tool_calls(
+                    records,
+                    replies.get(&turn_id).map_or(&[], Vec::as_slice),
+                    last_message,
+                    &mut accounts.tool_calls_by_message,
+                );
+            }
             if let Some(message) = turn.failure_message {
                 accounts.failure_message.insert(turn_id, message);
             }
@@ -136,7 +207,6 @@ impl TurnAccounts {
             let Some(turn_id) = message.turn_id else {
                 continue;
             };
-            accounts.last_message.insert(turn_id, message.id);
             if message.role == Role::User
                 && message.origin == swage_storage::MessageOrigin::User
                 && let Some(text) = submitted_inputs
@@ -145,9 +215,6 @@ impl TurnAccounts {
                     .flatten()
             {
                 accounts.submitted_content.insert(message.id, text);
-            }
-            if message.role == Role::Assistant {
-                accounts.last_reply.insert(turn_id, message.id);
             }
         }
         Ok(accounts)
@@ -160,11 +227,10 @@ impl TurnAccounts {
             .and_then(turn_state_to_wire);
         let is_last =
             turn_id.is_some_and(|turn_id| self.last_message.get(&turn_id) == Some(&message.id));
-        let carries_tool_calls = message.role == Role::Assistant
-            || (is_last && turn_id.is_some_and(|turn_id| !self.last_reply.contains_key(&turn_id)));
-        let tool_calls = turn_id
-            .filter(|_| carries_tool_calls)
-            .and_then(|turn_id| self.tool_calls.get(&turn_id).cloned())
+        let tool_calls = self
+            .tool_calls_by_message
+            .get(&message.id)
+            .cloned()
             .unwrap_or_default();
         let failure_message = turn_id
             .filter(|_| is_last)
@@ -211,6 +277,9 @@ pub struct ConversationService {
     pub(crate) topic_store: Arc<dyn TopicStore>,
     config: Option<(swage_config::ResolvedConfig, PathBuf)>,
     broadcast: broadcast::Sender<swage_protocol::client::websocket::ServerEvent>,
+    /// Which turn holds each conversation, where this service runs in the
+    /// gateway beside its turns.
+    turns: Option<Arc<crate::turn::ownership::TurnOwnership>>,
 }
 
 impl ConversationService {
@@ -221,7 +290,16 @@ impl ConversationService {
             topic_store,
             config: None,
             broadcast,
+            turns: None,
         }
+    }
+
+    pub(crate) fn with_turn_ownership(
+        mut self,
+        turns: Arc<crate::turn::ownership::TurnOwnership>,
+    ) -> Self {
+        self.turns = Some(turns);
+        self
     }
 
     pub fn with_broadcast(
@@ -359,6 +437,13 @@ impl ConversationService {
             selected_model_id.as_deref(),
             request.effort,
         );
+        // The conversation keeps the model it starts on, as one in a topic
+        // does: the one asked for, else its agent's or the default.
+        let selected_model_id = selected_model_id.or_else(|| {
+            config
+                .as_ref()
+                .and_then(|config| normalise_selected_model_id(Some(config.models.default.clone())))
+        });
         let active_workspace_attachment_id = self.default_workspace_for_topic(topic.id).await?;
         let mut session = self
             .storage
@@ -722,12 +807,20 @@ impl ConversationService {
             ));
         }
 
+        // A turn holding the conversation may have recorded its ending
+        // without yet recording why; the branch takes it as unfinished
+        // rather than as an ending with no cause.
+        let unsettled_turn = match &self.turns {
+            Some(turns) => turns.session(session_id).held_turn().await,
+            None => None,
+        };
         let branch = self
             .storage
-            .create_branch(
+            .create_branch_beside(
                 req.thread_id,
                 req.from_message_id,
                 req.before.unwrap_or(false),
+                unsettled_turn,
             )
             .await?;
 
@@ -1063,6 +1156,32 @@ mod branch_tests {
         );
     }
 
+    /// A conversation opened without a model keeps the one it starts on,
+    /// so that the default changing later does not move it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_conversation_opened_without_a_model_keeps_the_default_it_starts_on() {
+        let storage = Arc::new(SqliteStorage::in_memory().expect("sqlite"));
+        let root = tempfile::tempdir().expect("configuration root");
+        let mut config = swage_config::ResolvedConfig::default();
+        config.models.default = "house".into();
+        config.models.entries.insert(
+            "house".into(),
+            swage_config::ModelEndpointConfig {
+                model_id: "house-wire".into(),
+                ..Default::default()
+            },
+        );
+        let service = ConversationService::new(storage.clone(), storage.clone())
+            .with_config(config, root.path().into());
+        let general = service.create_conversation().await.unwrap();
+        assert_eq!(general.selected_model_id.as_deref(), Some("house"));
+        let chosen = service
+            .create_conversation_with_model(Some("house".into()))
+            .await
+            .unwrap();
+        assert_eq!(chosen.selected_model_id.as_deref(), Some("house"));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn an_agent_preset_refuses_creation_without_leaving_a_session() {
         use swage_storage::SessionStore;
@@ -1116,19 +1235,98 @@ mod branch_tests {
     ) -> Uuid {
         storage
             .create_message(NewMessage {
-                thread_id,
-                attachments: Vec::new(),
-                turn_id: None,
-                role,
                 origin: swage_storage::MessageOrigin::User,
-                delivered: false,
-                content: content.into(),
-                position,
-                agent_id: "gateway".into(),
+                ..swage_storage::fixtures::new_message(thread_id, role, content, position)
             })
             .await
             .expect("message")
             .id
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_branch_beside_a_turn_still_recording_its_ending_takes_no_ending() {
+        use swage_storage::model::NewTurn;
+        use swage_storage::store::TurnStore;
+
+        let (service, storage, session_id) = service_with_conversation().await;
+        let root = service.get_conversation(session_id).await.expect("detail");
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: root.root_thread_id,
+                agent_id: "gateway".into(),
+                state: TurnState::Processing,
+                user_input: Some("ask".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let reply = storage
+            .create_message(NewMessage {
+                thread_id: root.root_thread_id,
+                attachments: Vec::new(),
+                turn_id: Some(turn.id),
+                role: Role::Assistant,
+                origin: swage_storage::MessageOrigin::Assistant,
+                delivered: false,
+                content: "partial".into(),
+                position: 0,
+                agent_id: "gateway".into(),
+            })
+            .await
+            .unwrap()
+            .id;
+        storage.update_response(turn.id, "partial").await.unwrap();
+        // The provider refused: the turn is ended, and its owner still holds
+        // the conversation while the refusal's notice is to be written.
+        storage
+            .update_turn_state(turn.id, TurnState::Refused)
+            .await
+            .unwrap();
+        let turns = Arc::new(crate::turn::ownership::TurnOwnership::default());
+        let owner = turns
+            .session(session_id)
+            .claim()
+            .await
+            .unwrap()
+            .start(turn.id, tokio_util::sync::CancellationToken::new());
+        async fn copied_state(
+            service: &ConversationService,
+            storage: &SqliteStorage,
+            session_id: Uuid,
+            thread_id: Uuid,
+            reply: Uuid,
+        ) -> TurnState {
+            let branch = service
+                .create_branch(
+                    session_id,
+                    CreateConversationBranchRequest {
+                        thread_id,
+                        from_message_id: reply,
+                        before: None,
+                    },
+                )
+                .await
+                .expect("branch");
+            storage
+                .list_turns_by_thread(branch.child_thread_id)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap()
+                .state
+        }
+
+        let service = service.with_turn_ownership(Arc::clone(&turns));
+        let thread_id = root.root_thread_id;
+        assert_eq!(
+            copied_state(&service, &storage, session_id, thread_id, reply).await,
+            TurnState::BranchPrefix
+        );
+        let _ = owner.release(TurnState::Refused).await;
+        assert_eq!(
+            copied_state(&service, &storage, session_id, thread_id, reply).await,
+            TurnState::Refused
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1141,15 +1339,13 @@ mod branch_tests {
         say(&storage, root.root_thread_id, Role::User, "typed", 0).await;
         storage
             .create_message(NewMessage {
-                thread_id: root.root_thread_id,
-                attachments: Vec::new(),
-                turn_id: None,
-                role: Role::User,
                 origin: swage_storage::MessageOrigin::Schedule,
-                delivered: false,
-                content: "a brief".into(),
-                position: 1,
-                agent_id: "gateway".into(),
+                ..swage_storage::fixtures::new_message(
+                    root.root_thread_id,
+                    Role::User,
+                    "a brief",
+                    1,
+                )
             })
             .await
             .expect("brief");
@@ -1176,6 +1372,230 @@ mod branch_tests {
             thread.messages[1].origin,
             swage_storage::MessageOrigin::Schedule
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_call_appears_on_one_reply_of_a_multi_reply_turn() {
+        use swage_storage::model::{NewToolCall, NewTurn};
+        use swage_storage::store::{ToolCallStore, TurnStore};
+
+        let (service, storage, session_id) = service_with_conversation().await;
+        let root = service
+            .get_conversation(session_id)
+            .await
+            .unwrap()
+            .root_thread_id;
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: root,
+                agent_id: "gateway".into(),
+                state: TurnState::Processing,
+                user_input: Some("investigate".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let call = |id: &str, parent: Option<&str>, position| NewToolCall {
+            turn_id: turn.id,
+            agent_id: "gateway".into(),
+            call_id: id.into(),
+            tool: "lookup".into(),
+            arguments: "{}".into(),
+            result: None,
+            model_result: None,
+            execution: None,
+            status: None,
+            duration_ms: None,
+            truncated: false,
+            total_bytes: None,
+            provider_round: 0,
+            position,
+            parent_call_id: parent.map(str::to_owned),
+            display_summary: None,
+        };
+        let reply = |text: &str, position| NewMessage {
+            thread_id: root,
+            attachments: vec![],
+            turn_id: Some(turn.id),
+            role: Role::Assistant,
+            origin: swage_storage::MessageOrigin::Assistant,
+            delivered: false,
+            content: text.into(),
+            position,
+            agent_id: "gateway".into(),
+        };
+
+        storage
+            .create_tool_call(call("first", None, 0))
+            .await
+            .unwrap();
+        // Nested calls inherit their parent's message, even if the nested
+        // row arrived before the enclosing call's row.
+        storage
+            .create_tool_call(call("nested", Some("second"), 2))
+            .await
+            .unwrap();
+        storage
+            .create_message(reply("first reply", 0))
+            .await
+            .unwrap();
+        storage
+            .create_tool_call(call("second", None, 1))
+            .await
+            .unwrap();
+        storage
+            .create_message(reply("second reply", 1))
+            .await
+            .unwrap();
+        storage
+            .update_turn_state(turn.id, TurnState::Completed)
+            .await
+            .unwrap();
+
+        let detail = service.get_conversation(session_id).await.unwrap();
+        let calls = |message: &MessageView| {
+            message
+                .tool_calls
+                .iter()
+                .map(|call| call.call_id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(detail.messages.len(), 2);
+        assert_eq!(calls(&detail.messages[0]), ["first"]);
+        assert_eq!(calls(&detail.messages[1]), ["second", "nested"]);
+        let recorded = recorded_turn_message_views(
+            storage.as_ref(),
+            storage.get_turn(turn.id).await.unwrap().unwrap(),
+            storage.list_messages_by_thread(root).await.unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls(&recorded[0]), ["first"]);
+        assert_eq!(calls(&recorded[1]), ["second", "nested"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn calls_are_placed_by_when_they_started_whatever_their_ids() {
+        use swage_storage::model::{NewToolCall, NewTurn};
+        use swage_storage::store::{ToolCallStore, TurnStore};
+
+        let (service, storage, session_id) = service_with_conversation().await;
+        let root = service
+            .get_conversation(session_id)
+            .await
+            .unwrap()
+            .root_thread_id;
+        let new_turn = || NewTurn {
+            thread_id: root,
+            agent_id: "gateway".into(),
+            state: TurnState::Processing,
+            user_input: Some("investigate".into()),
+            parent_turn_id: None,
+        };
+        // Calls are recorded by provider round and position; a nested call is
+        // recorded under round 0 by its own counter, whatever round its
+        // parent ran in.
+        let call = |turn_id, id: &str, parent: Option<&str>, n: i32, provider_round| NewToolCall {
+            turn_id,
+            agent_id: "gateway".into(),
+            call_id: id.into(),
+            tool: "lookup".into(),
+            arguments: format!("{{\"n\":{n}}}"),
+            result: None,
+            model_result: None,
+            execution: None,
+            status: None,
+            duration_ms: None,
+            truncated: false,
+            total_bytes: None,
+            provider_round,
+            position: if parent.is_some() { 0 } else { n },
+            parent_call_id: parent.map(str::to_owned),
+            display_summary: None,
+        };
+        let message = |turn_id, role, text: &str, position| NewMessage {
+            thread_id: root,
+            attachments: vec![],
+            turn_id: Some(turn_id),
+            role,
+            origin: if role == Role::Assistant {
+                swage_storage::MessageOrigin::Assistant
+            } else {
+                swage_storage::MessageOrigin::User
+            },
+            delivered: false,
+            content: text.into(),
+            position,
+            agent_id: "gateway".into(),
+        };
+
+        // A turn that reuses a call id across two replies, nests a call
+        // under the later one, and starts a call after its last reply.
+        let turn = storage.create_turn(new_turn()).await.unwrap();
+        storage
+            .create_message(message(turn.id, Role::User, "investigate", 0))
+            .await
+            .unwrap();
+        storage
+            .create_tool_call(call(turn.id, "same", None, 0, 0))
+            .await
+            .unwrap();
+        storage
+            .create_message(message(turn.id, Role::Assistant, "first reply", 1))
+            .await
+            .unwrap();
+        storage
+            .create_tool_call(call(turn.id, "same", None, 1, 1))
+            .await
+            .unwrap();
+        storage
+            .create_tool_call(call(turn.id, "nested", Some("same"), 2, 0))
+            .await
+            .unwrap();
+        storage
+            .create_message(message(turn.id, Role::Assistant, "second reply", 2))
+            .await
+            .unwrap();
+        storage
+            .create_tool_call(call(turn.id, "late", None, 3, 2))
+            .await
+            .unwrap();
+        storage
+            .update_turn_state(turn.id, TurnState::Cancelled)
+            .await
+            .unwrap();
+        // A turn that ended with no reply.
+        let replyless = storage.create_turn(new_turn()).await.unwrap();
+        storage
+            .create_message(message(replyless.id, Role::User, "again", 3))
+            .await
+            .unwrap();
+        storage
+            .create_tool_call(call(replyless.id, "orphan", None, 0, 0))
+            .await
+            .unwrap();
+        storage
+            .update_turn_state(replyless.id, TurnState::Failed)
+            .await
+            .unwrap();
+
+        let detail = service.get_conversation(session_id).await.unwrap();
+        let calls = |message: &MessageView| {
+            message
+                .tool_calls
+                .iter()
+                .map(|call| (call.call_id.clone(), call.arguments.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let placed = |id: &str, n: i32| (id.to_owned(), format!("{{\"n\":{n}}}"));
+        assert_eq!(detail.messages.len(), 4);
+        assert!(calls(&detail.messages[0]).is_empty());
+        assert_eq!(calls(&detail.messages[1]), [placed("same", 0)]);
+        assert_eq!(
+            calls(&detail.messages[2]),
+            [placed("same", 1), placed("nested", 2), placed("late", 3)]
+        );
+        assert_eq!(calls(&detail.messages[3]), [placed("orphan", 0)]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

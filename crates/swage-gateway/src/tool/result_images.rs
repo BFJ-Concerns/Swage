@@ -43,6 +43,9 @@ pub(crate) enum SavedBy {
     /// names a copy among this call's tool output, or says why it has none,
     /// is left as it is.
     StepAfterCall,
+    /// Inline data from one step. Each step gets its own file names so
+    /// the copy named in its audit record survives later edits.
+    InlineStep(uuid::Uuid),
 }
 
 /// Save each image in `result` among the call's tool output, and name it
@@ -60,6 +63,9 @@ pub(crate) async fn save_result_images(
         .parent()
         .map(|directory| std::path::absolute(directory).unwrap_or(directory.to_owned()));
     let settled = |entry: &serde_json::Map<String, Value>| {
+        if matches!(by, SavedBy::InlineStep(_)) {
+            return !entry.contains_key("data");
+        }
         by == SavedBy::StepAfterCall
             && (entry.contains_key("not_attached")
                 || (!entry.contains_key("data")
@@ -73,8 +79,9 @@ pub(crate) async fn save_result_images(
                         })))
     };
     let stem = match by {
-        SavedBy::Call => "image",
-        SavedBy::StepAfterCall => "step-image",
+        SavedBy::Call => "image".to_owned(),
+        SavedBy::StepAfterCall => "step-image".to_owned(),
+        SavedBy::InlineStep(id) => format!("step-image-{id}"),
     };
     for (index, source) in result_image_sources_except(result, settled) {
         let bytes = match source {

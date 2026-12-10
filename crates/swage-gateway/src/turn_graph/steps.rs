@@ -562,6 +562,21 @@ impl StepRunner {
         input: Value,
         decode: impl FnOnce(Value) -> Result<T, String>,
     ) -> Result<T, StepFailure> {
+        self.transform_with_record(call, input, async move |value, recorded| {
+            decode(value).map(|decoded| (decoded, recorded))
+        })
+        .await
+    }
+
+    /// Run a transform whose output needs settling before it can be used
+    /// or recorded. The decoder supplies the settled audit value alongside
+    /// the value passed to the next step.
+    pub(crate) async fn transform_with_record<T>(
+        &self,
+        call: StepInvocation<'_>,
+        input: Value,
+        decode: impl AsyncFnOnce(Value, Value) -> Result<(T, Value), String>,
+    ) -> Result<T, StepFailure> {
         let mut implementation = None;
         let mut fallback = None;
         let secrets = StepSecrets::mask(&self.state, input);
@@ -634,13 +649,42 @@ impl StepRunner {
                 Err(StepFailure::host("the kernel has no added step of its own"))
             }
         };
-        let mut recorded = None;
-        let result = value.and_then(|value| {
-            recorded = Some(value.clone());
-            decode(secrets.restore_calls(value))
-                .map_err(|refusal| StepFailure::told(refusal.clone(), refusal))
-        });
-        let mut result = result.map_err(|failure| failure.for_step(&call.step.id));
+        // From here the step has run and what its value is taken into may
+        // leave things behind (an image saved among the call's output); a
+        // turn stopped before the record is written still writes it.
+        let mut pending = PendingStepRecord(Some(OwnedStepRecord {
+            state: self.state.clone(),
+            graph_revision: call.graph_revision,
+            step: call.step.clone(),
+            session_id: self.session_id,
+            turn_id: self.serving.turn_id,
+            site: self.site,
+            implementation: implementation.clone(),
+            fallback: fallback.clone(),
+            input: given.clone(),
+            failures: self.failures.clone(),
+            cancellation: self.serving.stop.clone(),
+            result: Err(StepFailure::host(
+                "the turn was stopped before the step's value was taken",
+            )
+            .for_step(&call.step.id)),
+        }));
+        let result = match value {
+            Ok(value) => decode(secrets.restore_calls(value.clone()), value)
+                .await
+                .map_err(|refusal| StepFailure::told(refusal.clone(), refusal)),
+            Err(failure) => Err(failure),
+        };
+        let (mut result, recorded) = match result {
+            Ok((decoded, recorded)) => (Ok(decoded), Ok(recorded)),
+            Err(failure) => {
+                let failure = failure.for_step(&call.step.id);
+                (Err(failure.clone()), Err(failure))
+            }
+        };
+        if let Some(owned) = &mut pending.0 {
+            owned.result = recorded.clone();
+        }
         let notice = record_step(
             &self.state,
             call,
@@ -654,12 +698,10 @@ impl StepRunner {
                 failures: self.failures.as_deref(),
                 cancellation: self.serving.stop.as_ref(),
             },
-            match &result {
-                Ok(_) => Ok(recorded.unwrap_or(Value::Null)),
-                Err(failure) => Err(failure.clone()),
-            },
+            recorded,
         )
         .await;
+        pending.0 = None;
         if let Err(failure) = &mut result {
             failure.notice = notice;
         }
@@ -667,9 +709,184 @@ impl StepRunner {
     }
 }
 
+/// A step that ran and whose record is still to be written. Dropped while
+/// armed — its turn stopped, and the future taking the step's value dropped
+/// with it, as a Stop drops a tool's dispatch — it writes the record on its
+/// own, with what was taken of the value by then. The record's write may
+/// itself have been under way, so a record written then can stand twice.
+struct PendingStepRecord(Option<OwnedStepRecord>);
+
+struct OwnedStepRecord {
+    state: AppState,
+    graph_revision: u32,
+    step: swage_protocol::client::turn_graph::TurnStep,
+    session_id: Uuid,
+    turn_id: Uuid,
+    site: &'static str,
+    implementation: Option<String>,
+    fallback: Option<String>,
+    input: Value,
+    failures: Option<Arc<StepFailurePolicy>>,
+    cancellation: Option<CancellationToken>,
+    result: Result<Value, StepFailure>,
+}
+
+impl Drop for PendingStepRecord {
+    fn drop(&mut self) {
+        let Some(owned) = self.0.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!(turn_id = %owned.turn_id, step = %owned.step.id, "a stopped step's record could not be written: no runtime");
+            return;
+        };
+        std::mem::drop(runtime.spawn(async move {
+            record_step(
+                &owned.state,
+                StepInvocation {
+                    graph_revision: owned.graph_revision,
+                    step: &owned.step,
+                },
+                StepRecord {
+                    session_id: owned.session_id,
+                    turn_id: owned.turn_id,
+                    site: owned.site,
+                    implementation: owned.implementation.as_deref(),
+                    fallback: owned.fallback.as_deref(),
+                    input: Some(&owned.input),
+                    failures: owned.failures.as_deref(),
+                    cancellation: owned.cancellation.as_ref(),
+                },
+                owned.result,
+            )
+            .await;
+        }));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A turn stopped while a step's value is being taken — its future
+    /// dropped, as a Stop drops a tool's dispatch after a step has saved an
+    /// image — still leaves the record of the step that ran.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_step_stopped_while_its_value_is_taken_is_still_recorded() {
+        use swage_protocol::client::turn_graph::{TurnSlot, TurnStep};
+        use swage_storage::store::{AuditStore, SessionStore, TopicStore};
+
+        let root = tempfile::tempdir().unwrap();
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let topic = storage.general_scope().await.unwrap();
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap();
+        let provider: Arc<dyn LlmProvider> =
+            Arc::new(crate::test_support::MockProvider::new(Vec::new()));
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage.clone(),
+            provider.clone(),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            root.path().to_owned(),
+        );
+        let plugin = root.path().join("stopped-step");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join("plugin.toml"),
+            "name = \"stopped-step\"\nversion = \"1\"\ndescription = \"A step.\"\nscript = \"plugin.js\"\n[[provides.slots]]\nname = \"pass\"",
+        )
+        .unwrap();
+        std::fs::write(
+            plugin.join("plugin.js"),
+            "swage.provide.slot(\"pass\", (value) => value);",
+        )
+        .unwrap();
+        state.plugins.install(&plugin, &[], None).await.unwrap();
+        state
+            .plugins
+            .set_enablement("stopped-step", None, true, None)
+            .await
+            .unwrap();
+        let config = state.active_config();
+        let context =
+            crate::plugin::slot::slot_context(Some(session.id), &session.agent_id, root.path());
+        let turn_id = Uuid::new_v4();
+        let runner = StepRunner::for_turn(
+            &state,
+            "tool_dispatch",
+            &StepTurn {
+                config: &config,
+                context: &context,
+                topic_id: topic.id,
+                session_id: session.id,
+                turn_id,
+                graph_revision: 1,
+                provider: &provider,
+                stop: None,
+                failures: None,
+            },
+        );
+        let step = TurnStep {
+            id: "pass".into(),
+            slot: TurnSlot::ToolDispatch,
+            position: StepPosition::After,
+            filler: StepFiller::Plugin {
+                name: "stopped-step".into(),
+            },
+            placed_by: None,
+        };
+
+        let (taking, taken) = tokio::sync::oneshot::channel();
+        let run = runner.transform_with_record(
+            StepInvocation {
+                graph_revision: 1,
+                step: &step,
+            },
+            json!({ "call_id": "call-1", "content": "found", "is_error": false }),
+            async |_, _| -> Result<((), Value), String> {
+                let _ = taking.send(());
+                std::future::pending().await
+            },
+        );
+        tokio::select! {
+            _ = run => panic!("the step's value is never taken"),
+            _ = taken => {}
+        }
+
+        let recorded = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let steps: Vec<_> = storage
+                    .list_audit_events()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|event| event.event_kind == "turn_graph_step")
+                    .collect();
+                if !steps.is_empty() {
+                    return steps;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the stopped step's record is written");
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].entity_id, "pass");
+        assert_eq!(recorded[0].metadata["turn_id"], json!(turn_id));
+        assert_eq!(recorded[0].metadata["outcome"], "failed");
+        assert!(
+            recorded[0].metadata["failure"]
+                .as_str()
+                .is_some_and(|failure| failure.contains("stopped")),
+            "{:?}",
+            recorded[0].metadata
+        );
+    }
 
     /// What a step hands back as it was given is the site's own; what it
     /// changed is the step's: a call kept whole, one field of a call's

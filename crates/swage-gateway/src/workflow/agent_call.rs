@@ -221,7 +221,15 @@ async fn execute_workflow_agent_turn(
     let timeout = timeout_ms.map(std::time::Duration::from_millis);
     let mut timeout_wait = Box::pin(async {
         match timeout {
-            Some(duration) => tokio::time::sleep(duration).await,
+            Some(duration) => {
+                #[cfg(test)]
+                super::staged_pauses::workflow_pause_test_hook::pause(
+                    super::staged_pauses::PAUSE_BEFORE_AGENT_CALL_DEADLINE,
+                    run_id,
+                )
+                .await;
+                tokio::time::sleep(duration).await;
+            }
             None => std::future::pending().await,
         }
     });
@@ -1195,6 +1203,9 @@ async fn check_agent_effort_floor(
                 (swage_core::EffortControl::Omitted, _) => {
                     Some(format!("model '{model}' takes no effort control"))
                 }
+                // Every level is at or above `off`, so that floor admits a
+                // switch whichever way it is served.
+                (_, None) if floor == swage_core::Effort::Off => None,
                 (_, None) => Some(format!(
                     "model '{model}' takes no effort level: {requested} switches its reasoning on at its own depth"
                 )),

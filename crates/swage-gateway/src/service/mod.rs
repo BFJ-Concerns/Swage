@@ -820,15 +820,8 @@ capabilities.effort = { control = "levels", levels = ["low", "high"], can_disabl
         let message = svc
             .storage
             .create_message(NewMessage {
-                thread_id,
-                attachments: Vec::new(),
                 turn_id: Some(turn.id),
-                role: Role::User,
-                origin: swage_storage::MessageOrigin::User,
-                delivered: false,
-                content: "Hello!".to_string(),
-                position: 0,
-                agent_id: "gateway".to_string(),
+                ..swage_storage::fixtures::new_message(thread_id, Role::User, "Hello!", 0)
             })
             .await
             .unwrap();
@@ -909,29 +902,15 @@ capabilities.effort = { control = "levels", levels = ["low", "high"], can_disabl
 
         svc.storage
             .create_message(NewMessage {
-                thread_id,
-                attachments: Vec::new(),
                 turn_id: Some(turn.id),
-                role: Role::User,
-                origin: swage_storage::MessageOrigin::User,
-                delivered: false,
-                content: "Hi".to_string(),
-                position: 0,
-                agent_id: "gateway".to_string(),
+                ..swage_storage::fixtures::new_message(thread_id, Role::User, "Hi", 0)
             })
             .await
             .unwrap();
         svc.storage
             .create_message(NewMessage {
-                thread_id,
-                attachments: Vec::new(),
                 turn_id: Some(turn.id),
-                role: Role::Assistant,
-                origin: swage_storage::MessageOrigin::Assistant,
-                delivered: false,
-                content: "Hello!".to_string(),
-                position: 1,
-                agent_id: "gateway".to_string(),
+                ..swage_storage::fixtures::new_message(thread_id, Role::Assistant, "Hello!", 1)
             })
             .await
             .unwrap();
@@ -1022,30 +1001,21 @@ capabilities.effort = { control = "levels", levels = ["low", "high"], can_disabl
 
         svc.storage
             .create_message(NewMessage {
-                thread_id,
-                attachments: Vec::new(),
                 turn_id: Some(turn.id),
-                role: Role::User,
-                origin: swage_storage::MessageOrigin::User,
-                delivered: false,
-                content: "list files".into(),
-                position: 0,
-                agent_id: "gateway".to_string(),
+                ..swage_storage::fixtures::new_message(thread_id, Role::User, "list files", 0)
             })
             .await
             .unwrap();
 
         svc.storage
             .create_message(NewMessage {
-                thread_id,
-                attachments: Vec::new(),
                 turn_id: Some(turn.id),
-                role: Role::Assistant,
-                origin: swage_storage::MessageOrigin::Assistant,
-                delivered: false,
-                content: "I'll run ls for you.".into(),
-                position: 1,
-                agent_id: "gateway".to_string(),
+                ..swage_storage::fixtures::new_message(
+                    thread_id,
+                    Role::Assistant,
+                    "I'll run ls for you.",
+                    1,
+                )
             })
             .await
             .unwrap();
@@ -1122,15 +1092,8 @@ capabilities.effort = { control = "levels", levels = ["low", "high"], can_disabl
 
         svc.storage
             .create_message(NewMessage {
-                thread_id,
-                attachments: Vec::new(),
                 turn_id: Some(turn.id),
-                role: Role::Assistant,
-                origin: swage_storage::MessageOrigin::Assistant,
-                delivered: false,
-                content: "Ran python".into(),
-                position: 0,
-                agent_id: "gateway".to_string(),
+                ..swage_storage::fixtures::new_message(thread_id, Role::Assistant, "Ran python", 0)
             })
             .await
             .unwrap();
@@ -1224,15 +1187,8 @@ capabilities.effort = { control = "levels", levels = ["low", "high"], can_disabl
             .unwrap();
         svc.storage
             .create_message(NewMessage {
-                thread_id,
-                attachments: Vec::new(),
                 turn_id: Some(turn.id),
-                role: Role::Assistant,
-                origin: swage_storage::MessageOrigin::Assistant,
-                delivered: false,
-                content: "Hello".into(),
-                position: 0,
-                agent_id: "gateway".to_string(),
+                ..swage_storage::fixtures::new_message(thread_id, Role::Assistant, "Hello", 0)
             })
             .await
             .unwrap();

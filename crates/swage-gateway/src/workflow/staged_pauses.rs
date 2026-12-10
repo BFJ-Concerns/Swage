@@ -144,6 +144,9 @@ pub(crate) mod workflow_pause_test_hook {
     }
 }
 
+/// Before an agent call's configured deadline starts counting down.
+pub(super) const PAUSE_BEFORE_AGENT_CALL_DEADLINE: &str = "agent-call-deadline";
+
 /// Between a hold's settlement and the resume it provisions.
 pub(super) const PAUSE_AFTER_HOLD_SETTLEMENT: &str = "hold-settlement";
 

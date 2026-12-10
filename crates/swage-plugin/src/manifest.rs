@@ -87,11 +87,42 @@ pub struct SecretDeclaration {
 
 /// A tool the plugin provides, as the model will see it. The script supplies
 /// the handler under the same name.
+///
+/// A tool that does one kind of thing declares its name, description and
+/// parameters, and a person asked to allow a call is asked about the tool
+/// as a whole. A tool whose one argument names what a call does declares
+/// that argument too, and each action is then asked about, answered and
+/// remembered on its own:
+///
+/// ```toml
+/// [[provides.tools]]
+/// name = "page_act"
+/// description = "Act on the open page."
+/// action_argument = "action"
+///
+/// [provides.tools.parameters]
+/// type = "object"
+/// required = ["action", "ref"]
+///
+/// [provides.tools.parameters.properties]
+/// action = { type = "string", enum = ["click", "type"] }
+/// ref = { type = "string" }
+/// text = { type = "string" }
+/// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolDeclaration {
     pub name: String,
     pub description: String,
+    /// The argument that names what a call does, for a tool whose actions a
+    /// person is asked about one at a time. Left out, the tool is asked
+    /// about as a whole. A manifest that declares it is accepted only where
+    /// `parameters` lists the tool's actions for that argument, as
+    /// `swage_core::action_argument` defines: the argument is required, and
+    /// its `enum` holds the action names. The embedder's tool wrapper
+    /// returns this name as the tool's own declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_argument: Option<String>,
     /// The JSON Schema object of the tool's parameters.
     pub parameters: serde_json::Value,
 }
@@ -105,6 +136,26 @@ pub struct ProviderDeclaration {
     pub models_path: String,
     /// POST the JSON returned by `request` here and pass the reply to `reply`.
     pub completion_path: String,
+}
+
+/// A wrapper the package can stand around the calls the embedder makes to
+/// its model providers' endpoints. The script supplies its two handlers
+/// under the same name, with
+/// `swage.provide.providerWrapper(name, { request, reply })`.
+///
+/// ```toml
+/// [[provides.provider_wrappers]]
+/// name = "sealed"
+/// ```
+///
+/// Declaring a wrapper makes it available; it stands around nothing until
+/// the install places it, which is neither the manifest's to do nor the
+/// turn graph's: a wrapper stands around calls no turn makes, so it has no
+/// place in `[graph]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderWrapperDeclaration {
+    pub name: String,
 }
 
 /// A named step of the turn the plugin fills: the embedder names the
@@ -132,6 +183,7 @@ pub struct HookDeclaration {
 pub struct Provides {
     pub tools: Vec<ToolDeclaration>,
     pub providers: Vec<ProviderDeclaration>,
+    pub provider_wrappers: Vec<ProviderWrapperDeclaration>,
     /// Turn slots the script fills with `swage.provide.slot(name, handler)`.
     pub slots: Vec<SlotDeclaration>,
     /// Hook points the script attaches to with
@@ -381,13 +433,14 @@ impl PluginManifest {
         }
         if self.process.is_some()
             && !(self.provides.providers.is_empty()
+                && self.provides.provider_wrappers.is_empty()
                 && self.provides.slots.is_empty()
                 && self.provides.hooks.is_empty()
                 && self.provides.reply_controls.is_empty()
                 && self.provides.settings_sections.is_empty())
         {
             return Err(ManifestError::Invalid(
-                "a process plugin provides tools only; providers, slots, hooks, reply controls and settings sections run in an isolate".into(),
+                "a process plugin provides tools only; providers, provider wrappers, slots, hooks, reply controls and settings sections run in an isolate".into(),
             ));
         }
         if self.grants(HostGrant::RunTurn) && self.provides.slots.is_empty() {
@@ -419,6 +472,7 @@ impl PluginManifest {
                 }
             }
         }
+        self.validate_provider_wrappers()?;
         let mut seen_slots = std::collections::HashSet::new();
         for slot in &self.provides.slots {
             validate_tool_name(&slot.name).map_err(|_| {
@@ -579,12 +633,53 @@ impl PluginManifest {
                     tool.name
                 )));
             }
+            if let Some(argument) = &tool.action_argument {
+                swage_core::action_argument::listed_actions(&tool.parameters, argument).map_err(
+                    |error| ManifestError::Invalid(format!("tool '{}': {error}", tool.name)),
+                )?;
+            }
         }
         Ok(())
     }
 }
 
 impl PluginManifest {
+    /// A package that provides a provider wrapper provides nothing else an
+    /// isolate serves and holds no host grant. An isolate serves one call at
+    /// a time, and a placed wrapper is called for every request to every
+    /// provider: were the same isolate also serving a tool, a slot or a hook,
+    /// each model call of the install would wait behind that handler, and a
+    /// handler that asked for a completion or a turn would wait for ever on
+    /// the wrapper it was itself holding. Its secrets and its settings
+    /// sections are served outside any handler, so it keeps those.
+    fn validate_provider_wrappers(&self) -> Result<(), ManifestError> {
+        let mut seen = std::collections::HashSet::new();
+        for wrapper in &self.provides.provider_wrappers {
+            validate_plugin_name(&wrapper.name)?;
+            if !seen.insert(&wrapper.name) {
+                return Err(ManifestError::Invalid(format!(
+                    "provider wrapper '{}' is declared twice",
+                    wrapper.name
+                )));
+            }
+        }
+        if self.provides.provider_wrappers.is_empty() {
+            return Ok(());
+        }
+        if !(self.grants.is_empty()
+            && self.provides.tools.is_empty()
+            && self.provides.providers.is_empty()
+            && self.provides.slots.is_empty()
+            && self.provides.hooks.is_empty()
+            && self.provides.reply_controls.is_empty())
+        {
+            return Err(ManifestError::Invalid(
+                "a package that provides a provider wrapper holds no grants and provides no tools, providers, slots, hooks or reply controls: its isolate is called for every request to a provider and must be serving nothing else; put the rest in a package of its own".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Each `[graph]` placement names something the package provides: a
     /// step's ID is a slot it registers, and a hook's point one it provides
     /// a hook at, in a mode its declaration covers. A slot's body is the turn
@@ -759,6 +854,41 @@ mod tests {
         assert!(error.to_string().contains("unknown variant"), "{error}");
     }
 
+    const WRAPPER: &str = r#"
+        name = "sealed-calls"
+        version = "1"
+        description = "Seals each request to a provider."
+        script = "plugin.js"
+        secrets = [{ name = "sealing_key", description = "The key requests are sealed to." }]
+
+        [[provides.provider_wrappers]]
+        name = "sealed"
+    "#;
+
+    #[test]
+    fn a_provider_wrapper_is_declared_by_name_in_a_package_that_serves_nothing_else() {
+        let manifest = PluginManifest::parse(WRAPPER).expect("parses");
+        assert_eq!(manifest.provides.provider_wrappers[0].name, "sealed");
+
+        let granted = WRAPPER.replace("secrets =", "grants = [\"model\"]\n        secrets =");
+        assert_ne!(granted, WRAPPER);
+        let with_tool = format!(
+            "{WRAPPER}\n[[provides.tools]]\nname = \"probe\"\ndescription = \"Probes.\"\nparameters = {{ type = \"object\" }}\n"
+        );
+        for refused in [granted, with_tool] {
+            let error = PluginManifest::parse(&refused).expect_err("refused");
+            assert!(
+                error.to_string().contains("must be serving nothing else"),
+                "{error}"
+            );
+        }
+        let twice = PluginManifest::parse(&format!(
+            "{WRAPPER}\n[[provides.provider_wrappers]]\nname = \"sealed\"\n"
+        ))
+        .expect_err("refused");
+        assert!(twice.to_string().contains("declared twice"), "{twice}");
+    }
+
     #[test]
     fn a_slot_variant_provides_the_slot_it_stands_in_for() {
         let as_variant = ECHO.replace(
@@ -913,6 +1043,74 @@ mod tests {
         let tool = &manifest.provides.tools[0];
         assert_eq!(tool.name, "echo");
         assert_eq!(tool.parameters["required"][0], "text");
+    }
+
+    const PAGE_ACT: &str = r#"
+        name = "page"
+        version = "1"
+        description = "Acts on the open page."
+        script = "plugin.js"
+
+        [[provides.tools]]
+        name = "page_act"
+        description = "Act on the open page."
+        action_argument = "action"
+
+        [provides.tools.parameters]
+        type = "object"
+        required = ["action", "ref"]
+
+        [provides.tools.parameters.properties]
+        action = { type = "string", enum = ["click", "type"] }
+        ref = { type = "string" }
+        text = { type = "string" }
+    "#;
+
+    #[test]
+    fn a_tool_declares_the_argument_that_names_its_action() {
+        let manifest = PluginManifest::parse(PAGE_ACT).expect("parses");
+        assert_eq!(
+            manifest.provides.tools[0].action_argument.as_deref(),
+            Some("action")
+        );
+        let whole = PluginManifest::parse(ECHO).expect("parses");
+        assert_eq!(whole.provides.tools[0].action_argument, None);
+        let stored = serde_json::to_value(whole).expect("serialises");
+        assert!(
+            stored["provides"]["tools"][0]
+                .get("action_argument")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn an_action_argument_is_refused_where_the_schema_does_not_list_its_actions() {
+        let cases = [
+            (
+                r#"action_argument = "action""#,
+                r#"action_argument = "mode""#,
+                "action argument 'mode' is not one of the parameters",
+            ),
+            (
+                r#"action = { type = "string", enum = ["click", "type"] }"#,
+                r#"action = { type = "string" }"#,
+                "action argument 'action' must list its actions",
+            ),
+            (
+                r#"required = ["action", "ref"]"#,
+                r#"required = ["ref"]"#,
+                "action argument 'action' must be required",
+            ),
+        ];
+        for (from, to, expected) in cases {
+            let changed = PAGE_ACT.replace(from, to);
+            assert_ne!(changed, PAGE_ACT, "{from}");
+            let error = PluginManifest::parse(&changed).expect_err(expected);
+            assert!(
+                matches!(&error, ManifestError::Invalid(message) if message.contains("tool 'page_act'") && message.contains(expected)),
+                "{error}"
+            );
+        }
     }
 
     #[test]

@@ -27,7 +27,12 @@
 use chrono::Utc;
 use uuid::Uuid;
 
-use crate::model::{NewSession, NewWorkflowRun, Session, SessionOrigin};
+use swage_core::Role;
+
+use crate::model::{
+    AppendMessage, Message, MessageHistory, MessageOrigin, NewMessage, NewSession, NewWorkflowRun,
+    Session, SessionOrigin,
+};
 
 /// The agent id a fixture session runs under when the test does not say.
 pub const FIXTURE_AGENT_ID: &str = "gateway";
@@ -63,6 +68,71 @@ pub fn session(topic_id: Uuid) -> Session {
         permission_preset: None,
         created_at: now,
         updated_at: now,
+    }
+}
+
+/// A text message to append. The store assigns its position.
+pub fn append_message(thread_id: Uuid, role: Role, content: impl Into<String>) -> AppendMessage {
+    AppendMessage {
+        client_id: None,
+        thread_id,
+        turn_id: None,
+        role,
+        origin: message_origin(role),
+        delivered: false,
+        content: content.into(),
+        attachments: Vec::new(),
+        agent_id: FIXTURE_AGENT_ID.into(),
+    }
+}
+
+/// A text message to insert at the given position.
+pub fn new_message(
+    thread_id: Uuid,
+    role: Role,
+    content: impl Into<String>,
+    position: i32,
+) -> NewMessage {
+    NewMessage {
+        thread_id,
+        turn_id: None,
+        role,
+        origin: message_origin(role),
+        delivered: false,
+        content: content.into(),
+        attachments: Vec::new(),
+        position,
+        agent_id: FIXTURE_AGENT_ID.into(),
+    }
+}
+
+/// A text message record with a fresh identity, eligible for history replay.
+pub fn message(thread_id: Uuid, role: Role, content: impl Into<String>, position: i32) -> Message {
+    Message {
+        id: Uuid::new_v4(),
+        client_id: None,
+        thread_id,
+        turn_id: None,
+        role,
+        origin: message_origin(role),
+        delivered: false,
+        history: MessageHistory::Replay,
+        content: content.into(),
+        attachments: Vec::new(),
+        position,
+        agent_id: FIXTURE_AGENT_ID.into(),
+        tool_call_id: None,
+        tool_name: None,
+        created_at: Utc::now(),
+    }
+}
+
+fn message_origin(role: Role) -> MessageOrigin {
+    match role {
+        Role::User => MessageOrigin::User,
+        Role::Assistant => MessageOrigin::Assistant,
+        Role::Tool => MessageOrigin::Tool,
+        Role::System => MessageOrigin::Platform,
     }
 }
 

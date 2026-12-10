@@ -1675,6 +1675,76 @@ pub struct Message {
     pub created_at: DateTime<Utc>,
 }
 
+/// How a row of a turn's transcript bears on the turn's ending account.
+#[derive(Debug, Clone, Copy)]
+pub struct TurnRow {
+    /// The row is one of the model's replies.
+    pub reply: bool,
+    pub origin: MessageOrigin,
+    pub delivered: bool,
+}
+
+/// Where a turn's ending account begins among its rows, in position order.
+///
+/// The account is the run of delivered platform messages that closes the
+/// turn's transcript after its last reply: what an output limit, a content
+/// filter, a provider's refusal or a provider's failure to finish the
+/// response records. The returned index is the account's first row, and
+/// equals `turn_rows.len()` where the turn has none. Other endings record
+/// their cause in the turn's own fields and leave no account here: an
+/// error the turn's failure_message carries, or an interruption by the
+/// gateway's shutdown or by recovery at its next start.
+pub fn ending_account_start<T>(turn_rows: &[T], row: impl Fn(&T) -> TurnRow) -> usize {
+    let after_last_reply = turn_rows
+        .iter()
+        .rposition(|message| row(message).reply)
+        .map_or(0, |index| index + 1);
+    let notices = turn_rows[after_last_reply..]
+        .iter()
+        .rev()
+        .take_while(|message| {
+            let row = row(message);
+            row.origin == MessageOrigin::Platform && row.delivered
+        })
+        .count();
+    turn_rows.len() - notices
+}
+
+/// The call the nested call at `index` was made under: among a turn's
+/// `records`, the latest call of its parent's id started at or before it,
+/// else the earliest call of that id. A call id can recur within a turn,
+/// so the parent's id alone does not say which call it was. `None` where
+/// the call names no parent or no record carries the parent's id.
+pub fn enclosing_call(records: &[ToolCallRecord], index: usize) -> Option<usize> {
+    let call = &records[index];
+    let parent = call.parent_call_id.as_deref()?;
+    let candidates = || {
+        records
+            .iter()
+            .enumerate()
+            .filter(move |(other, record)| *other != index && record.call_id == parent)
+    };
+    candidates()
+        .filter(|(_, record)| record.created_at <= call.created_at)
+        .max_by_key(|(_, record)| record.created_at)
+        .or_else(|| candidates().min_by_key(|(_, record)| record.created_at))
+        .map(|(other, _)| other)
+}
+
+/// The outermost call the call at `index` was made under, following
+/// [`enclosing_call`] outwards; a call made under none is its own. The walk
+/// is bounded, so a persisted cycle ends where the bound stops it.
+pub fn outermost_call(records: &[ToolCallRecord], index: usize) -> usize {
+    let mut owner = index;
+    for _ in 0..records.len() {
+        let Some(parent) = enclosing_call(records, owner) else {
+            break;
+        };
+        owner = parent;
+    }
+    owner
+}
+
 /// A tool call within a turn — persisted for conversation history.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCallRecord {
@@ -1972,6 +2042,42 @@ pub struct PluginSettingsRecord {
     pub revision: u32,
     pub values: serde_json::Value,
     pub changed_at: DateTime<Utc>,
+}
+
+/// The labelled settings state recorded when a section is saved or removed.
+pub fn plugin_settings_audit_state(
+    section: &str,
+    declaration: Option<&swage_protocol::client::plugin::PluginSettingsSection>,
+    values: &serde_json::Value,
+    revision: u32,
+    target: Option<(&str, &str)>,
+    origin: &str,
+) -> serde_json::Value {
+    let fields: serde_json::Map<_, _> = values
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(name, value)| {
+            let label = declaration
+                .and_then(|section| section.fields.get(name))
+                .map_or(name, |field| &field.label);
+            (
+                name.clone(),
+                serde_json::json!({ "label": label, "value": value }),
+            )
+        })
+        .collect();
+    let mut state = serde_json::json!({
+        "revision": revision,
+        "section": section,
+        "label": declaration.map_or(section, |declaration| &declaration.label),
+        "values": origin,
+        "fields": fields,
+    });
+    if let Some((dimension, key)) = target {
+        state["target"] = serde_json::json!({ "dimension": dimension, "key": key });
+    }
+    state
 }
 
 // Wire-visible schedule types come from the protocol crate — one
@@ -2576,7 +2682,7 @@ pub struct QueuedTurnInput {
     pub client_id: Option<Uuid>,
     /// Whether the source expects a person to review tool approvals.
     pub attended: bool,
-    /// This input requires a turn that will run unattended.
+    /// An API submission runs in its own unattended turn, with this row's ID.
     pub unattended_only: bool,
     pub id: Uuid,
     pub session_id: Uuid,
@@ -2598,12 +2704,19 @@ pub struct QueuedTurnInput {
 }
 
 impl QueuedTurnInput {
+    /// The ID reserved for an independently submitted API turn.
+    pub fn reserved_turn_id(&self) -> Option<Uuid> {
+        self.unattended_only.then_some(self.id)
+    }
+
     pub fn shares_turn_with(&self, other: &Self) -> bool {
         self.thread_id == other.thread_id
             && self.requested_model == other.requested_model
             && self.unattended_only == other.unattended_only
             && (self.id == other.id
-                || (self.turn_options.is_none() && other.turn_options.is_none()))
+                || (!self.unattended_only
+                    && self.turn_options.is_none()
+                    && other.turn_options.is_none()))
     }
 }
 
@@ -3454,20 +3567,12 @@ mod tests {
         let now = Utc::now();
         let msg = Message {
             id,
-            client_id: None,
-            thread_id,
-            attachments: Vec::new(),
             turn_id: Some(Uuid::new_v4()),
-            role: Role::User,
-            origin: MessageOrigin::User,
-            delivered: false,
-            history: MessageHistory::Replay,
-            content: "hello".to_string(),
-            position: 0,
             agent_id: "agent-1".to_string(),
             tool_call_id: Some("call_abc123".to_string()),
             tool_name: Some("shell".to_string()),
             created_at: now,
+            ..crate::fixtures::message(thread_id, Role::User, "hello", 0)
         };
 
         let json = serde_json::to_string(&msg).expect("serialisation should succeed");
@@ -3490,20 +3595,10 @@ mod tests {
         let now = Utc::now();
         let msg = Message {
             id,
-            client_id: None,
-            thread_id,
-            attachments: Vec::new(),
-            turn_id: None,
-            role: Role::Assistant,
             origin: MessageOrigin::User,
-            delivered: false,
-            history: MessageHistory::Replay,
-            content: "sure".to_string(),
-            position: 1,
             agent_id: "agent-1".to_string(),
-            tool_call_id: None,
-            tool_name: None,
             created_at: now,
+            ..crate::fixtures::message(thread_id, Role::Assistant, "sure", 1)
         };
 
         let json = serde_json::to_string(&msg).expect("serialisation should succeed");
@@ -3517,15 +3612,8 @@ mod tests {
     fn new_message_carries_thread_id_and_agent_id() {
         let thread_id = Uuid::new_v4();
         let nm = NewMessage {
-            thread_id,
-            attachments: Vec::new(),
-            turn_id: None,
-            role: Role::User,
-            origin: crate::model::MessageOrigin::User,
-            delivered: false,
-            content: "test".to_string(),
-            position: 0,
             agent_id: "agent-x".to_string(),
+            ..crate::fixtures::new_message(thread_id, Role::User, "test", 0)
         };
         assert_eq!(nm.thread_id, thread_id);
         assert_eq!(nm.agent_id, "agent-x");
@@ -3534,15 +3622,9 @@ mod tests {
     #[test]
     fn new_message_is_debug_clone() {
         let original = NewMessage {
-            thread_id: Uuid::new_v4(),
-            attachments: Vec::new(),
             turn_id: Some(Uuid::new_v4()),
-            role: Role::User,
-            origin: crate::model::MessageOrigin::User,
-            delivered: false,
-            content: "hi".to_string(),
-            position: 0,
             agent_id: "agent-y".to_string(),
+            ..crate::fixtures::new_message(Uuid::new_v4(), Role::User, "hi", 0)
         };
         let cloned = original.clone();
         let _ = format!("{cloned:?}");
