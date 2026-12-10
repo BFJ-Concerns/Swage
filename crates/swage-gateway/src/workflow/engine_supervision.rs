@@ -275,21 +275,48 @@ async fn prepare_generation(
 
 /// Put a run whose launch failed back to `interrupted`, where the wake pass
 /// takes it up again, rather than leave it recorded as running with no
-/// engine. Where even this write fails, the next start finds it `running`
-/// and marks it interrupted.
+/// engine. A write that fails is tried again apart from the caller, so the
+/// wake pass is not held up, until it succeeds; a gateway that stops first
+/// leaves the run `running`, and the next start marks it interrupted.
 async fn return_unlaunched_run(state: &AppState, run_id: Uuid) {
+    if try_return_unlaunched_run(state, run_id).await {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let mut pause = ENDING_RETRY_FIRST;
+        loop {
+            tokio::select! {
+                () = state.workflow_shutdown.cancelled() => return,
+                () = tokio::time::sleep(pause) => {}
+            }
+            if try_return_unlaunched_run(&state, run_id).await {
+                return;
+            }
+            pause = (pause * 2).min(ENDING_RETRY_LONGEST);
+        }
+    });
+}
+
+/// One attempt at [`return_unlaunched_run`]'s write. True once nothing is
+/// left to do: the run is back to `interrupted`, or had already moved on.
+async fn try_return_unlaunched_run(state: &AppState, run_id: Uuid) -> bool {
     match state
         .storage
         .try_transition_workflow_run_state(run_id, "running", "interrupted")
         .await
     {
-        Ok(_) => {
-            let _ = state
-                .broadcast
-                .send(ServerEvent::WorkflowRunUpdated { run_id });
+        Ok(returned) => {
+            if returned {
+                let _ = state
+                    .broadcast
+                    .send(ServerEvent::WorkflowRunUpdated { run_id });
+            }
+            true
         }
         Err(problem) => {
-            tracing::warn!(%run_id, %problem, "could not return a workflow run that failed to launch to interrupted");
+            tracing::warn!(%run_id, %problem, "could not return a workflow run that failed to launch to interrupted; trying again");
+            false
         }
     }
 }
@@ -332,11 +359,15 @@ const ENDING_RETRY_LONGEST: std::time::Duration = std::time::Duration::from_secs
 
 /// Write a run's ending, trying again while the write fails, so the outcome
 /// the engine settled is the one written and never one a replay reaches.
-/// Returns whether this ending was written. False when the run had already
-/// moved on, or when the gateway began stopping with the ending unwritten:
-/// the run then stays `running` for the next start, which ends it as
-/// cancelled if a Stop was recorded for it and otherwise replays it from its
-/// journal, as after a crash before its ending.
+/// Once a write has failed, the outcome is also recorded on its own
+/// ([`super::reached_ending`]), so a gateway that stops before the ending is
+/// written leaves the next start that ending to write rather than a script
+/// to replay. Returns whether this ending was written. False when the run
+/// had already moved on, or when the gateway began stopping with the ending
+/// unwritten: the run then stays `running` for the next start, which writes
+/// the recorded ending, or — where not even that record could be written —
+/// ends it as cancelled if a Stop was recorded for it and otherwise replays
+/// it from its journal, as after a crash before its ending.
 async fn write_ending_until_written(
     state: &AppState,
     run_id: Uuid,
@@ -345,6 +376,7 @@ async fn write_ending_until_written(
 ) -> bool {
     let mut pause = ENDING_RETRY_FIRST;
     let mut told = false;
+    let mut reached_recorded = false;
     loop {
         match finalise_workflow_run(state, run_id, budget, outcome.clone()).await {
             Ok(written) => return written,
@@ -356,6 +388,20 @@ async fn write_ending_until_written(
                     let _ = state
                         .broadcast
                         .send(ServerEvent::WorkflowRunUpdated { run_id });
+                }
+                if !reached_recorded {
+                    match state
+                        .storage
+                        .create_audit_event(super::reached_ending::reached_ending_event(
+                            run_id, &outcome,
+                        ))
+                        .await
+                    {
+                        Ok(_) => reached_recorded = true,
+                        Err(problem) => {
+                            tracing::warn!(%run_id, %problem, "could not record the workflow run's reached ending; trying again");
+                        }
+                    }
                 }
             }
         }

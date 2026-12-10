@@ -1033,50 +1033,84 @@ fn assert_ended_for_its_parent(
 
 /// A parent stopped but not yet ended — its ending still being written —
 /// owes its interrupted child a cancellation: the wake pass ends the child
-/// rather than replaying it, and leaves the parent to its own ending.
+/// rather than replaying it, and leaves the parent to its own ending. That
+/// holds whichever record says the parent was done with its child: a Stop
+/// before its script returned, a Stop while its work drained, or an ending
+/// it reached and could not write.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_child_of_a_stopped_parent_still_ending_is_ended_not_resumed() {
-    let (state, storage) = workflow_test_state();
-    let (parent, child) = recorded_parent_and_child(&storage, "running").await;
-    crate::workflow::cancellation::record_cancellation_request(
-        storage.as_ref(),
-        parent.id,
-        &swage_protocol::client::workflow::WorkflowRunCancellation {
+    for parent_record in [
+        "cancellation_requested",
+        "drain_stop_requested",
+        "ending_reached",
+    ] {
+        let (state, storage) = workflow_test_state();
+        let (parent, child) = recorded_parent_and_child(&storage, "running").await;
+        let stop = swage_protocol::client::workflow::WorkflowRunCancellation {
             source: "API request".into(),
             session_id: None,
             actor: None,
             requested_at: chrono::Utc::now(),
-        },
-    )
-    .await
-    .expect("the parent's Stop is recorded");
-    storage
-        .update_workflow_run_state(child.id, "interrupted", None, None, None)
-        .await
-        .unwrap();
-
-    assert_eq!(resume_owed_workflow_runs(&state).await, 0);
-
-    let ended = storage.get_workflow_run(child.id).await.unwrap().unwrap();
-    assert_ended_for_its_parent(
-        &ended,
-        &storage.list_workflow_journal(child.id).await.unwrap(),
-    );
-    assert!(
-        workflow_audit_kinds(&storage, child.id)
-            .await
-            .contains(&"cancellation_requested".to_string())
-    );
-    assert_eq!(
+        };
+        let request = crate::workflow::cancellation::cancellation_request_event(parent.id, &stop);
+        let event = match parent_record {
+            "cancellation_requested" => request,
+            "drain_stop_requested" => swage_storage::NewAuditEvent {
+                event_kind: "drain_stop_requested".into(),
+                ..request
+            },
+            _ => crate::workflow::reached_ending::reached_ending_event(
+                parent.id,
+                &crate::workflow::ending::WorkflowRunOutcome {
+                    expected_state: "running",
+                    state: "completed",
+                    output: Some(serde_json::json!("parent")),
+                    handover: None,
+                    error: None,
+                    cancellation: None,
+                    events: Vec::new(),
+                },
+            ),
+        };
+        {
+            use swage_storage::AuditStore;
+            storage
+                .create_audit_event(event)
+                .await
+                .expect("the parent's record");
+        }
         storage
-            .get_workflow_run(parent.id)
+            .update_workflow_run_state(child.id, "interrupted", None, None, None)
             .await
-            .unwrap()
-            .unwrap()
-            .state,
-        "running",
-        "the parent's own ending is its own"
-    );
+            .unwrap();
+
+        assert_eq!(
+            resume_owed_workflow_runs(&state).await,
+            0,
+            "{parent_record}"
+        );
+
+        let ended = storage.get_workflow_run(child.id).await.unwrap().unwrap();
+        assert_ended_for_its_parent(
+            &ended,
+            &storage.list_workflow_journal(child.id).await.unwrap(),
+        );
+        assert!(
+            workflow_audit_kinds(&storage, child.id)
+                .await
+                .contains(&"cancellation_requested".to_string())
+        );
+        assert_eq!(
+            storage
+                .get_workflow_run(parent.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "running",
+            "the parent's own ending is its own"
+        );
+    }
 }
 
 /// A child parked on a wait that is not due — an event wait, a long timer —

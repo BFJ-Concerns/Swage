@@ -46,22 +46,14 @@ pub(super) async fn complete_workflow_call_entry(
     let child = match existing_child {
         Some(child) => match child.state.as_str() {
             "completed" => child,
-            // A child a Stop was accepted for is ended as cancelled, never
-            // replayed; the wait below then reads its ending.
+            // A child owed an ending — one it reached, or a Stop's — is
+            // ended with it, never replayed; the wait below then reads it.
             "interrupted" | "parked"
-                if let Some((cancellation, record_request)) =
-                    super::resumption::owed_cancellation(state, &child)
-                        .await
-                        .map_err(|error| error.message().to_owned())? =>
+                if let Some(owed) = super::resumption::owed_ending(state, &child)
+                    .await
+                    .map_err(|error| error.message().to_owned())? =>
             {
-                if let Err(error) = super::resumption::end_owed_cancellation(
-                    state,
-                    &child,
-                    &cancellation,
-                    record_request,
-                )
-                .await
-                {
+                if let Err(error) = super::resumption::end_owed_ending(state, &child, owed).await {
                     tracing::warn!(child_run_id = %child.id, error = error.message(), "could not end a stopped child run");
                 }
                 child

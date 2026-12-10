@@ -73,6 +73,7 @@ mod host;
 mod journal;
 mod launcher;
 mod parking;
+mod reached_ending;
 mod resolution;
 mod resumption;
 mod run_event;

@@ -10,11 +10,14 @@ use swage_storage::WorkflowRunRecord;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::cancellation::{cancel_without_engine, recorded_cancellation};
+use super::cancellation::{
+    cancel_without_engine, end_without_engine, recorded_cancellation, recorded_drain_stop,
+};
 use super::child_run::PARENT_CANCELLATION_SOURCE;
 use super::ending::{account_for_interrupted_run, record_terminal_account};
-use super::engine_supervision::relaunch_existing_run;
+use super::engine_supervision::{announce_ending, relaunch_existing_run};
 use super::internal;
+use super::reached_ending::{ReachedEnding, recorded_reached_ending};
 
 use crate::error::{ApiError, Json, Path};
 use crate::state::AppState;
@@ -40,8 +43,8 @@ pub async fn resume_run(
 /// Relaunch an interrupted or due-parked run by journal replay: resolve its
 /// recorded source and grant, transition it to running, and launch.
 ///
-/// A run owed a cancellation (see [`owed_cancellation`]) is never replayed:
-/// it is ended here as cancelled, as it was ending.
+/// A run owed an ending (see [`owed_ending`]) is never replayed: it is
+/// ended here with that ending.
 pub(super) async fn resume_workflow_run_record(
     state: AppState,
     run: WorkflowRunRecord,
@@ -81,46 +84,58 @@ async fn resume_record(
         .map_err(|error| ResumeFailure::TryAgain(internal(error)))?
 }
 
-/// The cancellation a run is owed in place of a resume, with whether its
-/// request still has to be recorded. A run a Stop was accepted for carries
-/// its request already: its ending was not written, a failed write or a
-/// stopping gateway having cut it off. A composed child whose parent has
-/// ended, or has a Stop recorded whose ending is not yet written, is owed
-/// one in its parent's name, so it never wakes or resumes after its parent
-/// has stopped, even where stopping it failed to write.
-pub(super) async fn owed_cancellation(
+/// The ending a run is owed in place of a resume or a wake.
+pub(super) enum OwedEnding {
+    /// The ending its engine reached before the gateway could write it.
+    Reached(Box<ReachedEnding>),
+    /// A cancellation, with whether its request still has to be recorded.
+    Cancellation(WorkflowRunCancellation, bool),
+}
+
+/// The ending `run` is owed in place of a resume, if any.
+///
+/// A run whose engine reached an ending the gateway could not write is owed
+/// that ending, so a replay never reaches another. A run a Stop was accepted
+/// for carries its request already: its ending was not written, a failed
+/// write or a stopping gateway having cut it off. A composed child whose
+/// parent has ended, has a Stop recorded, or has reached an ending not yet
+/// written, is owed a cancellation in its parent's name, so it never wakes
+/// or resumes after its parent has stopped, even where stopping it failed to
+/// write.
+pub(super) async fn owed_ending(
     state: &AppState,
     run: &WorkflowRunRecord,
-) -> Result<Option<(WorkflowRunCancellation, bool)>, ApiError> {
-    if let Some(cancellation) = recorded_cancellation(state.storage.as_ref(), run.id)
+) -> Result<Option<OwedEnding>, ApiError> {
+    let storage = state.storage.as_ref();
+    if let Some((reached, _)) = recorded_reached_ending(storage, run.id)
         .await
         .map_err(internal)?
     {
-        return Ok(Some((cancellation, false)));
+        return Ok(Some(OwedEnding::Reached(Box::new(reached))));
+    }
+    if let Some(cancellation) = recorded_cancellation(storage, run.id)
+        .await
+        .map_err(internal)?
+    {
+        return Ok(Some(OwedEnding::Cancellation(cancellation, false)));
     }
     let Some(parent_id) = run.parent_run_id else {
         return Ok(None);
     };
-    let Some(parent) = state
-        .storage
+    let Some(parent) = storage
         .get_workflow_run(parent_id)
         .await
         .map_err(internal)?
     else {
         return Ok(None);
     };
-    let requested_at = if crate::tool::workflow_run_status::is_terminal_run_state(&parent.state) {
-        parent.completed_at.unwrap_or_else(chrono::Utc::now)
-    } else {
-        match recorded_cancellation(state.storage.as_ref(), parent.id)
-            .await
-            .map_err(internal)?
-        {
-            Some(stop) => stop.requested_at,
-            None => return Ok(None),
-        }
+    let Some(requested_at) = parent_stopped_at(storage, &parent)
+        .await
+        .map_err(internal)?
+    else {
+        return Ok(None);
     };
-    Ok(Some((
+    Ok(Some(OwedEnding::Cancellation(
         WorkflowRunCancellation {
             source: PARENT_CANCELLATION_SOURCE.into(),
             session_id: None,
@@ -131,12 +146,32 @@ pub(super) async fn owed_cancellation(
     )))
 }
 
-/// End a parked or interrupted run that is owed a cancellation.
-pub(super) async fn end_owed_cancellation(
+/// When `parent` stopped needing its children: when it ended, when a Stop
+/// was accepted for it — before or after its script returned — or when it
+/// reached an ending not yet written. `None` while it still runs unstopped.
+async fn parent_stopped_at(
+    storage: &dyn swage_storage::Storage,
+    parent: &WorkflowRunRecord,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, swage_core::StorageError> {
+    if crate::tool::workflow_run_status::is_terminal_run_state(&parent.state) {
+        return Ok(Some(parent.completed_at.unwrap_or_else(chrono::Utc::now)));
+    }
+    if let Some(stop) = recorded_cancellation(storage, parent.id).await? {
+        return Ok(Some(stop.requested_at));
+    }
+    if let Some(stop) = recorded_drain_stop(storage, parent.id).await? {
+        return Ok(Some(stop.requested_at));
+    }
+    Ok(recorded_reached_ending(storage, parent.id)
+        .await?
+        .map(|(_, recorded_at)| recorded_at))
+}
+
+/// End a parked or interrupted run with the ending it is owed.
+pub(super) async fn end_owed_ending(
     state: &AppState,
     run: &WorkflowRunRecord,
-    cancellation: &WorkflowRunCancellation,
-    record_request: bool,
+    owed: OwedEnding,
 ) -> Result<WorkflowRun, ApiError> {
     let expected_state = match run.state.as_str() {
         "interrupted" => "interrupted",
@@ -148,25 +183,38 @@ pub(super) async fn end_owed_cancellation(
             )));
         }
     };
-    cancel_without_engine(state, run, expected_state, cancellation, record_request)
-        .await?
-        .ok_or_else(|| {
-            ApiError::conflict(format!(
-                "workflow run {} is no longer {expected_state}; not ending it",
-                run.id
-            ))
-        })
+    let ended = match owed {
+        OwedEnding::Reached(reached) => {
+            let outcome = (*reached)
+                .into_outcome(run.id, expected_state)
+                .map_err(internal)?;
+            let ended = end_without_engine(state, run, outcome).await?;
+            if ended.is_some() {
+                announce_ending(state, run.id).await;
+            }
+            ended
+        }
+        OwedEnding::Cancellation(cancellation, record_request) => {
+            cancel_without_engine(state, run, expected_state, &cancellation, record_request).await?
+        }
+    };
+    ended.ok_or_else(|| {
+        ApiError::conflict(format!(
+            "workflow run {} is no longer {expected_state}; not ending it",
+            run.id
+        ))
+    })
 }
 
 async fn resume_detached(
     state: AppState,
     run: WorkflowRunRecord,
 ) -> Result<WorkflowRun, ResumeFailure> {
-    if let Some((cancellation, record_request)) = owed_cancellation(&state, &run)
+    if let Some(owed) = owed_ending(&state, &run)
         .await
         .map_err(ResumeFailure::TryAgain)?
     {
-        return end_owed_cancellation(&state, &run, &cancellation, record_request)
+        return end_owed_ending(&state, &run, owed)
             .await
             .map_err(ResumeFailure::TryAgain);
     }
@@ -288,20 +336,20 @@ async fn parked_workflow_runs(state: &AppState) -> Vec<WorkflowRunRecord> {
 /// it is for the next pass, with no account written apart from its ending.
 async fn end_if_owed(state: &AppState, run: &WorkflowRunRecord) -> bool {
     let run_id = run.id;
-    let owed = match owed_cancellation(state, run).await {
+    let owed = match owed_ending(state, run).await {
         Ok(owed) => owed,
         Err(error) => {
             tracing::warn!(%run_id, error = %error, "could not read whether a workflow run was stopped; trying again next pass");
             return true;
         }
     };
-    let Some((cancellation, record_request)) = owed else {
+    let Some(owed) = owed else {
         return false;
     };
     let ended = tokio::spawn({
         let state = state.clone();
         let run = run.clone();
-        async move { end_owed_cancellation(&state, &run, &cancellation, record_request).await }
+        async move { end_owed_ending(&state, &run, owed).await }
     })
     .await;
     match ended {

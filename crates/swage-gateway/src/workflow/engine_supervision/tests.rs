@@ -879,12 +879,18 @@ async fn a_stopped_run_the_gateway_stops_before_its_ending_is_written_is_not_rep
 
 /// The outcome the engine settled is the one written: a script whose result
 /// a replay would change keeps the result it returned, and the error it
-/// threw, through a failed ending write and a Stop during its drain.
+/// threw, through a failed ending write and a Stop during its drain — and
+/// through a gateway restart while that write was still failing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_settled_outcome_survives_a_failed_ending_write_without_a_replay() {
     use crate::workflow::staged_pauses::{PAUSE_BEFORE_HOST_DRAIN, workflow_pause_test_hook};
 
-    for (returns, expected_state) in [(true, "completed"), (false, "failed")] {
+    for (returns, expected_state, restarts) in [
+        (true, "completed", false),
+        (false, "failed", false),
+        (true, "completed", true),
+        (false, "failed", true),
+    ] {
         let (state, storage) = workflow_test_state();
         let topic = storage.general_scope().await.expect("topic");
         let _skill_root = crate::skill::TestSkillRootGuard::empty(topic.id);
@@ -929,7 +935,30 @@ async fn a_settled_outcome_survives_a_failed_ending_write_without_a_replay() {
         reject_terminal_budget_completion(&storage, "reject_parent_ending", run.id).await;
         pause.release.add_permits(1);
         wait_for_update_notice(&mut events, run.id).await;
-        drop_trigger(&storage, "reject_parent_ending").await;
+        if restarts {
+            state.workflow_shutdown.cancel();
+            wait_for_active_workflow_run_release(&state, run.id).await;
+            let unwritten = storage.get_workflow_run(run.id).await.unwrap().unwrap();
+            assert_eq!(unwritten.state, "running");
+            assert!(
+                audit_event_kinds(&storage, run.id)
+                    .await
+                    .contains(&"ending_reached".to_string())
+            );
+            drop_trigger(&storage, "reject_parent_ending").await;
+            storage
+                .record_gateway_interruption(chrono::Utc::now())
+                .await
+                .expect("the next start marks the run interrupted");
+            let (restarted, _) = scripted_state(&storage, vec![]);
+            assert_eq!(
+                resume_owed_workflow_runs(&restarted).await,
+                0,
+                "the run is ended, not replayed"
+            );
+        } else {
+            drop_trigger(&storage, "reject_parent_ending").await;
+        }
 
         let ended = tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -937,7 +966,11 @@ async fn a_settled_outcome_survives_a_failed_ending_write_without_a_replay() {
         )
         .await
         .expect("the run ends");
-        assert_eq!(ended.state, expected_state, "{:?}", ended.error_message);
+        assert_eq!(
+            ended.state, expected_state,
+            "restarts {restarts}: {:?}",
+            ended.error_message
+        );
         if returns {
             assert_eq!(ended.final_output, Some(serde_json::json!("original")));
         } else {
@@ -990,6 +1023,53 @@ async fn a_relaunch_that_fails_to_prepare_returns_the_run_to_interrupted() {
         &storage.list_workflow_journal(run.id).await.unwrap(),
     );
 
+    drop_trigger(&storage, "reject_started").await;
+    assert_eq!(resume_owed_workflow_runs(&state).await, 1);
+    let completed = wait_for_run_state(&storage, run.id, "completed").await;
+    assert_eq!(completed.final_output, Some(serde_json::json!("settled")));
+}
+
+/// A relaunch that fails to prepare while returning the run to
+/// `interrupted` also fails keeps trying that return, so the run is never
+/// left recorded as running with nothing to run it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relaunch_whose_return_to_interrupted_fails_is_returned_once_writes_recover() {
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.expect("topic");
+    let source = "return 'settled';";
+    let run = inline_run(&storage, topic.id, source).await;
+    storage
+        .update_workflow_run_state(run.id, "interrupted", None, None, None)
+        .await
+        .unwrap();
+    let run_id = run.id.to_string();
+    storage
+        .with_conn(move |connection| {
+            connection.execute_batch(&format!(
+                "CREATE TEMP TRIGGER reject_started
+                 BEFORE INSERT ON audit_events
+                 WHEN NEW.event_kind = 'started' AND NEW.entity_id = '{run_id}'
+                 BEGIN SELECT RAISE(FAIL, 'injected start failure'); END;
+                 CREATE TEMP TRIGGER reject_return
+                 BEFORE UPDATE OF state ON workflow_runs
+                 WHEN OLD.id = '{run_id}' AND OLD.state = 'running'
+                     AND NEW.state = 'interrupted'
+                 BEGIN SELECT RAISE(FAIL, 'injected return failure'); END;"
+            ))
+        })
+        .await
+        .expect("make the relaunch and its return fail");
+
+    assert_eq!(resume_owed_workflow_runs(&state).await, 0);
+    let stranded = storage.get_workflow_run(run.id).await.unwrap().unwrap();
+    assert_eq!(stranded.state, "running");
+    assert_no_ending_written(
+        &stranded,
+        &storage.list_workflow_journal(run.id).await.unwrap(),
+    );
+
+    drop_trigger(&storage, "reject_return").await;
+    wait_for_run_state(&storage, run.id, "interrupted").await;
     drop_trigger(&storage, "reject_started").await;
     assert_eq!(resume_owed_workflow_runs(&state).await, 1);
     let completed = wait_for_run_state(&storage, run.id, "completed").await;
