@@ -285,6 +285,7 @@ impl ResponsesProvider {
     /// the model accepts it.
     fn wire_input(&self, messages: &[ChatMessage], model: &str) -> Vec<ResponseItem> {
         let messages = self.config.messages_for_model(messages);
+        let messages = crate::transcript::portable_call_ids(&messages);
         Self::convert_messages(&messages, &|kept| {
             self.config
                 .sends_back(kept, NativeReasoningFormat::OpenaiResponses, ADAPTER, model)

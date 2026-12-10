@@ -357,14 +357,22 @@ impl ProviderConfig {
         self
     }
 
-    /// `messages` as a request to this model may carry them: reasoning a
-    /// step supplied stays only where the model accepts supplied reasoning,
-    /// images, attached or carried by tool results, stay only where the
-    /// model reads images, and each adapter sends what stays in its provider's own form.
+    /// `messages` as a request to this model may carry them: every tool
+    /// round in the replay shape, reasoning a step supplied only where the
+    /// model accepts supplied reasoning, images, attached or carried by tool
+    /// results, only where the model reads images, and each adapter sends
+    /// what stays in its provider's own form.
     pub(crate) fn messages_for_model<'m>(
         &self,
         messages: &'m [ChatMessage],
     ) -> Cow<'m, [ChatMessage]> {
+        match crate::transcript::tool_rounds_replayed(messages) {
+            Cow::Borrowed(messages) => self.content_for_model(messages),
+            Cow::Owned(messages) => Cow::Owned(self.content_for_model(&messages).into_owned()),
+        }
+    }
+
+    fn content_for_model<'m>(&self, messages: &'m [ChatMessage]) -> Cow<'m, [ChatMessage]> {
         let drops_reasoning = !self.accepts_supplied_reasoning
             && messages
                 .iter()
