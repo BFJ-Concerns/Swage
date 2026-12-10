@@ -55,6 +55,89 @@ pub struct SubmitTurnResponse {
     pub queued: Option<super::conversation::QueuedMessageView>,
 }
 
+/// What has become of a submitted request, as the gateway's record holds it:
+/// where it waits, how its turn is running, or how it ended. The wire names
+/// are the values `TurnPollResponse.state` carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnStateView {
+    /// Held behind a running turn or earlier messages; no turn has opened
+    /// for it yet.
+    Queued,
+    /// Its turn has opened and the model has not been called.
+    Pending,
+    /// The model call is in progress.
+    Processing,
+    /// The turn waits for a person's answer to a question it raised.
+    AwaitingApproval,
+    /// The turn waits for work it delegated to another agent.
+    Delegating,
+    /// The turn finished and its reply is recorded.
+    Completed,
+    /// The provider refused the request.
+    Refused,
+    /// The provider stopped at its output limit; the partial reply is kept.
+    Incomplete,
+    /// The turn ended on an error, named in `failure_message`.
+    Failed,
+    /// The turn was stopped.
+    Cancelled,
+    /// The turn was cut off without a decision to stop it.
+    Interrupted,
+    /// A branch's copy of an earlier turn, kept for its messages and
+    /// carrying no outcome of its own.
+    BranchPrefix,
+    /// The request was removed before it ran, with `failure_message`
+    /// saying why.
+    Discarded,
+}
+
+impl TurnStateView {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Pending => "pending",
+            Self::Processing => "processing",
+            Self::AwaitingApproval => "awaiting_approval",
+            Self::Delegating => "delegating",
+            Self::Completed => "completed",
+            Self::Refused => "refused",
+            Self::Incomplete => "incomplete",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Interrupted => "interrupted",
+            Self::BranchPrefix => "branch_prefix",
+            Self::Discarded => "discarded",
+        }
+    }
+
+    /// Whether the record will not change again: the request ran to an
+    /// ending or was removed, so a caller waiting on it can stop.
+    pub const fn has_ended(self) -> bool {
+        match self {
+            Self::Completed
+            | Self::Refused
+            | Self::Incomplete
+            | Self::Failed
+            | Self::Cancelled
+            | Self::Interrupted
+            | Self::BranchPrefix
+            | Self::Discarded => true,
+            Self::Queued
+            | Self::Pending
+            | Self::Processing
+            | Self::AwaitingApproval
+            | Self::Delegating => false,
+        }
+    }
+}
+
+impl std::fmt::Display for TurnStateView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(optional_fields = nullable)]
 pub struct TurnPollResponse {
@@ -62,7 +145,7 @@ pub struct TurnPollResponse {
     pub turn_id: Uuid,
     /// The turn's recorded state; `queued` while the request awaits its
     /// start; `discarded` when it was removed before it ran, with
-    /// `failure_message` saying why.
+    /// `failure_message` saying why. The values are [`TurnStateView`]'s.
     pub state: String,
     pub assistant_response: Option<String>,
     #[ts(optional, type = "unknown")]
@@ -132,7 +215,31 @@ pub struct MessageResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::SubmitTurnRequest;
+    use super::{SubmitTurnRequest, TurnStateView};
+
+    #[test]
+    fn a_turn_state_is_written_on_the_wire_as_its_name() {
+        for state in [
+            TurnStateView::Queued,
+            TurnStateView::Pending,
+            TurnStateView::Processing,
+            TurnStateView::AwaitingApproval,
+            TurnStateView::Delegating,
+            TurnStateView::Completed,
+            TurnStateView::Refused,
+            TurnStateView::Incomplete,
+            TurnStateView::Failed,
+            TurnStateView::Cancelled,
+            TurnStateView::Interrupted,
+            TurnStateView::BranchPrefix,
+            TurnStateView::Discarded,
+        ] {
+            assert_eq!(
+                serde_json::to_value(state).expect("serialise state"),
+                serde_json::json!(state.as_str())
+            );
+        }
+    }
 
     #[test]
     fn submit_turn_defaults_focus_when_omitted() {

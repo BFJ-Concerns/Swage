@@ -5,7 +5,7 @@ export type TurnPollResponse = { failure_message?: string | null, turn_id: strin
 /**
  * The turn's recorded state; `queued` while the request awaits its
  * start; `discarded` when it was removed before it ran, with
- * `failure_message` saying why.
+ * `failure_message` saying why. The values are [`TurnStateView`]'s.
  */
 state: string, assistant_response?: string | null, structured_output?: unknown, input_tokens?: number | null, output_tokens?: number | null,
 /**
