@@ -324,6 +324,12 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
+- A model row in `config.toml` that sets `short_replies = true` on a
+  provider other than an OpenAI Responses one is refused when the
+  configuration loads, since no other provider's requests carry a reply
+  length. A key Swage does not know in a model's row or its capabilities,
+  such as a misspelt `offerred`, is refused too, rather than dropped with
+  the setting it meant left unset.
 - On a busy machine, a plugin's hook or added step is no longer cancelled
   by the stop of the entry the same plugin ran before it. Such a hook's
   rewrite was skipped, or a tool call was refused with "the plugin's

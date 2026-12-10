@@ -546,7 +546,10 @@ short replies (OpenAI's low verbosity) when it is a GPT model from GPT-5
 on other than a chat-tuned one; no other model is. Set `short_replies =
 true` or `false` under `[models.entries.<model>.capabilities]` where a
 model's endpoint answers otherwise, such as a gateway in front of OpenAI
-that takes the preference, or a new model that refuses it.
+that takes the preference, or a new model that refuses it. Only the
+Responses API carries the preference, so `short_replies = true` on a model
+whose provider speaks another protocol is refused when the configuration
+loads.
 
 ### Models that read images
 

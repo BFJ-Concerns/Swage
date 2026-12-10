@@ -137,6 +137,7 @@ impl ProviderCatalogConfig {
 /// model; in a served catalogue it also carries what the model's listing
 /// declares (see [`crate::model_listing`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelEndpointConfig {
     pub provider_id: String,
     pub model_id: String,
@@ -517,6 +518,12 @@ impl Protocol {
         matches!(self, Self::OpenAi | Self::OpenRouter)
     }
 
+    /// Whether this protocol's adapter puts a reply-length preference in a
+    /// request: only the Responses adapter does, as low verbosity.
+    pub fn carries_short_replies(&self) -> bool {
+        matches!(self, Self::OpenAiResponses)
+    }
+
     /// Whether a model this protocol serves takes tools when neither its
     /// settings nor its provider's listing say, and what that rests on.
     pub fn supports_tools(&self) -> (bool, &'static str) {
@@ -727,7 +734,7 @@ fn short_replies_default(
     provider: &ProviderEndpointConfig,
     model_id: &str,
 ) -> (bool, &'static str) {
-    if provider.protocol != Protocol::OpenAiResponses {
+    if !provider.protocol.carries_short_replies() {
         return (
             false,
             "only the OpenAI Responses API is known to take a reply-length preference",
