@@ -30,7 +30,6 @@ const MANIFEST: &str =
 const KEY_VARIABLE: &str = "SWAGE_PLUGIN_PROVIDER_TEST_KEY";
 const KEY: &str = "catalogue-key-5f1e";
 
-/// Echoes its `text`, so the endpoint's second round can see the result.
 /// What the endpoint saw: each generation body and the credential each
 /// request carried.
 #[derive(Clone, Default)]
