@@ -117,7 +117,8 @@ async fn later_turn_rebuilds_tool_replay_from_persisted_compact_rows() {
         envelope
             .full_result_ref
             .as_deref()
-            .is_some_and(|reference| reference.ends_with(":c1:result")),
+            .and_then(swage_core::parse_tool_result_reference)
+            .is_some_and(|reference| reference.call_id == "c1" && reference.record_id.is_some()),
         "persisted replay should include a durable full-result reference"
     );
     assert_eq!(envelope.is_error, Some(false));
@@ -842,7 +843,16 @@ async fn branch_turn_rebuilds_tool_replay_from_copied_history() {
     let envelope: swage_core::CompactToolReplay =
         serde_json::from_str(result_content).expect("tool result replay should stay compact");
     assert_eq!(envelope.preview, r#"{"output":"first"}"#);
-    let expected_ref = swage_core::tool_result_reference(&child_turn.id.to_string(), "call_1");
+    let copied_call = storage
+        .list_tool_calls_by_turn(child_turn.id)
+        .await
+        .unwrap()
+        .remove(0);
+    let expected_ref = swage_core::tool_result_reference(
+        &child_turn.id.to_string(),
+        "call_1",
+        Some(copied_call.id),
+    );
     assert_eq!(
         envelope.full_result_ref.as_deref(),
         Some(expected_ref.as_str())
@@ -1523,7 +1533,7 @@ async fn later_replay_keeps_recovered_content() {
     let (state, session_id) = start_long_result_turn(Arc::new(EchoMockTool)).await;
     let thread_id = state.storage.list_by_session(session_id).await.unwrap()[0].id;
     let turn_id = state.storage.list_turns_by_thread(thread_id).await.unwrap()[0].id;
-    let reference = swage_core::tool_result_reference(&turn_id.to_string(), "c1");
+    let reference = swage_core::tool_result_reference(&turn_id.to_string(), "c1", None);
     let read_provider = MultiRoundMockProvider::new(vec![
         vec![
             StreamChunk::ToolUse {

@@ -265,6 +265,7 @@ fn copy_tool_calls_for_branch(
     {
         // Keep the source's model-safe replay and point its envelope at the
         // branch's copy. Calls with only a raw result stay out of model history.
+        let record_id = Uuid::new_v4();
         let model_result = source_model_result.map(|stored| {
             let (account, envelope) = match stored.rsplit_once('\n') {
                 Some((account, envelope)) => (Some(account), envelope),
@@ -273,7 +274,11 @@ fn copy_tool_calls_for_branch(
             let Ok(mut replay) = serde_json::from_str::<CompactToolReplay>(envelope) else {
                 return stored;
             };
-            replay.full_result_ref = Some(tool_result_reference(child_turn_id, &call_id));
+            replay.full_result_ref = Some(tool_result_reference(
+                child_turn_id,
+                &call_id,
+                Some(record_id),
+            ));
             let envelope = replay.to_stable_json();
             match account {
                 Some(account) => format!("{account}\n{envelope}"),
@@ -289,7 +294,7 @@ fn copy_tool_calls_for_branch(
                   admitted_tool, admitted_arguments, settled_at)
 	             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             params![
-                Uuid::new_v4().to_string(),
+                record_id.to_string(),
                 child_turn_id,
                 agent_id,
                 call_id,
@@ -353,8 +358,14 @@ fn settle_copied_calls(
                     Box::new(error),
                 )
             })?;
-        let (model_result, execution) =
-            crate::store::started_call_settled_record(turn_id, &call_id, execution, result, status);
+        let (model_result, execution) = crate::store::started_call_settled_record(
+            turn_id,
+            &call_id,
+            parse_uuid(&id)?,
+            execution,
+            result,
+            status,
+        );
         let execution = execution
             .map(|value| serde_json::to_string(&value))
             .transpose()
@@ -1821,6 +1832,127 @@ mod tests {
         }
     }
 
+    /// A branch's copy of each call names that copy's own record as its
+    /// full result, so two calls sharing an id stay apart in every
+    /// generation of branch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_copied_call_names_its_own_record_as_its_full_result() {
+        let (storage, _, session_id) = make_session().await;
+        let parent = ThreadStore::create(&storage, new_thread(session_id))
+            .await
+            .unwrap();
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: parent.id,
+                agent_id: parent.agent_id.clone(),
+                state: TurnState::Processing,
+                user_input: Some("ask".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        for result in ["FIRST", "SECOND"] {
+            let call = storage
+                .create_tool_call(NewToolCall {
+                    turn_id: turn.id,
+                    agent_id: parent.agent_id.clone(),
+                    call_id: "same".into(),
+                    tool: "lookup".into(),
+                    arguments: "{}".into(),
+                    result: None,
+                    model_result: None,
+                    execution: None,
+                    status: None,
+                    duration_ms: None,
+                    truncated: false,
+                    total_bytes: None,
+                    provider_round: 0,
+                    position: 0,
+                    parent_call_id: None,
+                    display_summary: None,
+                })
+                .await
+                .unwrap();
+            let model_result = swage_core::compact_tool_result_for_model_with_reference(
+                result,
+                false,
+                tool_result_reference(&turn.id.to_string(), "same", Some(call.id)),
+            );
+            storage
+                .update_tool_call_result(
+                    call.id,
+                    result,
+                    &model_result,
+                    "success",
+                    1,
+                    false,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let reply = storage
+            .create_message(NewMessage {
+                thread_id: parent.id,
+                attachments: vec![],
+                turn_id: Some(turn.id),
+                role: Role::Assistant,
+                origin: crate::model::MessageOrigin::Assistant,
+                delivered: false,
+                content: "done".into(),
+                position: 0,
+                agent_id: parent.agent_id.clone(),
+            })
+            .await
+            .unwrap();
+        storage.update_response(turn.id, "done").await.unwrap();
+        storage
+            .update_turn_state(turn.id, TurnState::Completed)
+            .await
+            .unwrap();
+
+        let mut thread_id = parent.id;
+        let mut anchor = reply.id;
+        for generation in 1..=2 {
+            let branch = storage
+                .create_branch(thread_id, anchor, false)
+                .await
+                .unwrap();
+            let copied = storage
+                .list_turns_by_thread(branch.child_thread_id)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            let calls = storage.list_tool_calls_by_turn(copied.id).await.unwrap();
+            assert_eq!(calls.len(), 2);
+            for call in &calls {
+                let envelope: CompactToolReplay =
+                    serde_json::from_str(call.model_result.as_deref().unwrap()).unwrap();
+                let reference =
+                    swage_core::parse_tool_result_reference(&envelope.full_result_ref.unwrap())
+                        .unwrap();
+                assert_eq!(reference.turn_id, copied.id, "generation {generation}");
+                assert_eq!(
+                    reference.record_id,
+                    Some(call.id),
+                    "generation {generation}"
+                );
+            }
+            thread_id = branch.child_thread_id;
+            anchor = storage
+                .list_messages_by_thread(thread_id)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|message| message.position == reply.position)
+                .unwrap()
+                .id;
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_branch_of_a_delegated_turn_is_no_child_of_its_parent() {
         let (storage, topic_id, session_id) = make_session().await;
@@ -2372,7 +2504,11 @@ mod tests {
         let expected_model_result = compact_tool_result_for_model_with_reference(
             "workspace",
             false,
-            tool_result_reference(&child_turns[0].id.to_string(), "call_1"),
+            tool_result_reference(
+                &child_turns[0].id.to_string(),
+                "call_1",
+                Some(child_tool_calls[0].id),
+            ),
         );
         assert_eq!(child_tool_calls[0].call_id, "call_1");
         assert_eq!(child_tool_calls[0].arguments, r#"{"cmd":"pwd"}"#);
@@ -2524,7 +2660,11 @@ mod tests {
                     swage_core::compact_delivered_tool_result_for_model(
                         "the child's answer",
                         false,
-                        Some(tool_result_reference(&parent_turn.id.to_string(), "call_1")),
+                        Some(tool_result_reference(
+                            &parent_turn.id.to_string(),
+                            "call_1",
+                            None
+                        )),
                     )
                 )),
                 status: Some("success".into()),
@@ -2563,20 +2703,23 @@ mod tests {
             .await
             .unwrap()
             .remove(0);
-        let copied = storage
+        let copied_call = storage
             .list_tool_calls_by_turn(child_turn.id)
             .await
             .unwrap()
-            .remove(0)
-            .model_result
-            .expect("copied replay");
+            .remove(0);
+        let copied = copied_call.model_result.clone().expect("copied replay");
         let (copied_account, envelope) = copied.rsplit_once('\n').expect("account kept");
         assert_eq!(copied_account, account);
         let replay: CompactToolReplay = serde_json::from_str(envelope).unwrap();
         assert!(replay.delivered, "the delivered flag survives the branch");
         assert_eq!(
             replay.full_result_ref,
-            Some(tool_result_reference(&child_turn.id.to_string(), "call_1"))
+            Some(tool_result_reference(
+                &child_turn.id.to_string(),
+                "call_1",
+                Some(copied_call.id)
+            ))
         );
     }
 

@@ -946,7 +946,7 @@ mod approval_tests {
         let model_result = compact_tool_result_for_model_with_reference(
             &feedback,
             true,
-            tool_result_reference(&execution.turn_id.to_string(), "call-1"),
+            tool_result_reference(&execution.turn_id.to_string(), "call-1", None),
         );
         assert!(model_result.contains("The user denied this tool call"));
         assert!(!model_result.contains("approval card"));
@@ -2393,7 +2393,8 @@ impl Agent {
 
                     // Leak detection on tool result before feeding back to the model.
                     let scanned_result = self.scan_output(result_content);
-                    let reference = tool_result_reference(&turn.id.to_string(), &call.call_id);
+                    let reference =
+                        tool_result_reference(&turn.id.to_string(), &call.call_id, Some(record.id));
                     // Delivered material is compacted bare, so the replay's
                     // preview and digest match the stored result, and carries
                     // the flag that has every reader frame the whole of it;
@@ -3642,7 +3643,11 @@ impl Agent {
             let model_result = swage_core::compact_tool_result_for_model_with_reference(
                 result,
                 true,
-                swage_core::tool_result_reference(&execution.turn_id.to_string(), &call.call_id),
+                swage_core::tool_result_reference(
+                    &execution.turn_id.to_string(),
+                    &call.call_id,
+                    Some(record_id),
+                ),
             );
             if let Err(error) = self
                 .storage

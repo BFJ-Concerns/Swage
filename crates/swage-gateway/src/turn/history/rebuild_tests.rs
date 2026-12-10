@@ -201,6 +201,7 @@ async fn a_long_delivered_tool_result_replays_inside_the_whole_frame() {
                 Some(swage_core::tool_result_reference(
                     &turn_id.to_string(),
                     "delegate-1",
+                    None,
                 )),
             )),
             status: Some("success".into()),
@@ -368,6 +369,14 @@ async fn an_interrupted_turns_tool_round_is_settled_at_recovery_and_replayed() {
     let rebuilt = rebuild_thread_history_messages(&*storage, thread.id)
         .await
         .unwrap();
+    let long_call = storage
+        .list_tool_calls_by_turn(turn.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|call| call.call_id == "call-long")
+        .unwrap()
+        .id;
     let replay_parts: Vec<&swage_core::ToolReplayPart> = rebuilt
         .iter()
         .filter_map(|message| message.tool_replay())
@@ -398,7 +407,7 @@ async fn an_interrupted_turns_tool_round_is_settled_at_recovery_and_replayed() {
         swage_core::compact_tool_result_for_model_with_reference(
             swage_storage::store::INTERRUPTED_TOOL_RESULT,
             true,
-            swage_core::tool_result_reference(&turn.id.to_string(), "call-long"),
+            swage_core::tool_result_reference(&turn.id.to_string(), "call-long", Some(long_call)),
         )
     );
     assert_eq!(

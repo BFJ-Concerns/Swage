@@ -854,7 +854,9 @@ pub trait ToolCallStore: Send + Sync {
     /// Fetch a single tool call by id. Returns `None` if not found.
     async fn get_tool_call(&self, id: Uuid) -> Result<Option<ToolCallRecord>, StorageError>;
 
-    /// Fetch a single tool call by provider call id, scoped to the owning turn.
+    /// Fetch a single tool call by provider call id, scoped to the owning
+    /// turn. A call id can recur within a turn; this is the first call of
+    /// it, and [`get_tool_call`](Self::get_tool_call) reads any one call.
     async fn get_tool_call_by_turn_and_call_id(
         &self,
         turn_id: Uuid,
@@ -922,6 +924,7 @@ pub trait ToolCallStore: Send + Sync {
             let (model_result, execution) = started_call_settled_record(
                 turn_id,
                 &record.call_id,
+                record.id,
                 record.execution,
                 result,
                 status,
@@ -951,6 +954,7 @@ pub trait ToolCallStore: Send + Sync {
 pub fn started_call_settled_record(
     turn_id: Uuid,
     call_id: &str,
+    record_id: Uuid,
     execution: Option<swage_protocol::client::conversation::ToolExecution>,
     result: &str,
     status: &str,
@@ -961,7 +965,7 @@ pub fn started_call_settled_record(
     let model_result = swage_core::compact_tool_result_for_model_with_reference(
         result,
         true,
-        swage_core::tool_result_reference(&turn_id.to_string(), call_id),
+        swage_core::tool_result_reference(&turn_id.to_string(), call_id, Some(record_id)),
     );
     let execution = (status == CANCELLED_TOOL_STATUS).then(|| {
         execution.unwrap_or(swage_protocol::client::conversation::ToolExecution {

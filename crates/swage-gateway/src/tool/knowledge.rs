@@ -1371,7 +1371,8 @@ mod tests {
             Arc::clone(&storage) as Arc<dyn swage_storage::Storage>,
         )
         .with_app_state(Some(state.clone()));
-        let reference = swage_core::tool_result_reference(&fetch_turn.id.to_string(), "fetch-1");
+        let reference =
+            swage_core::tool_result_reference(&fetch_turn.id.to_string(), "fetch-1", None);
 
         let tool = KnowledgeRecordTool;
         let muddled = tool
@@ -1532,7 +1533,8 @@ mod tests {
             })
             .await
             .unwrap();
-        let foreign = swage_core::tool_result_reference(&other_turn.id.to_string(), "fetch-1");
+        let foreign =
+            swage_core::tool_result_reference(&other_turn.id.to_string(), "fetch-1", None);
         let unavailable = tool
             .execute(json!({"fetch_call": foreign}), &ctx)
             .await

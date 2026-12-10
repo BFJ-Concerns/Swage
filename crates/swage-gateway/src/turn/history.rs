@@ -560,7 +560,11 @@ fn replay_result(record: &ToolCallRecord, secret_values: Option<&[String]>) -> S
         return swage_core::compact_tool_result_for_model_with_reference(
             swage_storage::store::INTERRUPTED_TOOL_RESULT,
             true,
-            swage_core::tool_result_reference(&record.turn_id.to_string(), &record.call_id),
+            swage_core::tool_result_reference(
+                &record.turn_id.to_string(),
+                &record.call_id,
+                Some(record.id),
+            ),
         );
     };
     let Some(secret_values) = secret_values else {
