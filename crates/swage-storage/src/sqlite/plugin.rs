@@ -132,13 +132,86 @@ const SERVING_SECRET: &str = "FROM plugin_secret_grants g
           AND scope = 'install'),
          0) = 1";
 
+#[derive(Clone, Copy)]
+enum EnablementScope {
+    Install,
+    General(Uuid),
+    Topic(Uuid),
+}
+
+impl EnablementScope {
+    fn read(conn: &rusqlite::Connection, topic_id: Option<Uuid>) -> rusqlite::Result<Self> {
+        let Some(id) = topic_id else {
+            return Ok(Self::Install);
+        };
+        let general: bool = conn.query_row(
+            "SELECT is_general FROM topics WHERE id = ?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )?;
+        Ok(if general {
+            Self::General(id)
+        } else {
+            Self::Topic(id)
+        })
+    }
+
+    fn change(self, prior: Option<bool>, enabled: Option<bool>) -> serde_json::Value {
+        let (scope, topic_id, label) = match self {
+            Self::Install => ("install", None, "Enabled for the install"),
+            Self::General(id) => ("general", Some(id), "Enabled in the general scope"),
+            Self::Topic(id) => ("topic", Some(id), "Enabled in this topic"),
+        };
+        serde_json::json!({
+            "scope": scope, "topic_id": topic_id, "label": label,
+            "prior_enabled": prior, "enabled": enabled,
+        })
+    }
+
+    fn description(self) -> String {
+        match self {
+            Self::Install => "the install".to_owned(),
+            Self::General(_) => "the general scope".to_owned(),
+            Self::Topic(id) => format!("topic {id}"),
+        }
+    }
+}
+
+fn removed_enablement(
+    conn: &rusqlite::Connection,
+    name: &str,
+) -> rusqlite::Result<Vec<serde_json::Value>> {
+    let mut query = conn.prepare(
+        "SELECT scope, enabled FROM plugin_enablement WHERE plugin_name = ?1 ORDER BY scope",
+    )?;
+    query
+        .query_map([name], |row| {
+            let scope: String = row.get(0)?;
+            let enabled: bool = row.get(1)?;
+            let scope = if scope == INSTALL_SCOPE {
+                EnablementScope::Install
+            } else {
+                let id = parse_uuid(&scope)?;
+                // A row saved before topic deletion cleared enablement can
+                // still identify its deleted topic.
+                match EnablementScope::read(conn, Some(id)) {
+                    Err(rusqlite::Error::QueryReturnedNoRows) => EnablementScope::Topic(id),
+                    result => result?,
+                }
+            };
+            Ok(scope.change(Some(enabled), None))
+        })?
+        .collect()
+}
+
 fn write_enablement(
     conn: &rusqlite::Connection,
     plugin_name: &str,
     topic_id: Option<Uuid>,
     enabled: bool,
     session_id: Option<Uuid>,
-) -> rusqlite::Result<PluginEnablementRecord> {
+) -> rusqlite::Result<(PluginEnablementRecord, NewAuditEvent)> {
+    let audit_scope = EnablementScope::read(conn, topic_id)?;
     let scope = scope_key(topic_id);
     let prior: Option<bool> = conn
         .query_row(
@@ -155,41 +228,33 @@ fn write_enablement(
          DO UPDATE SET enabled = excluded.enabled, changed_at = excluded.changed_at",
         params![plugin_name, scope, enabled, changed_at.to_rfc3339()],
     )?;
-    let scope_label = topic_id.map_or_else(
-        || "the install".to_owned(),
-        |topic| format!("topic {topic}"),
-    );
-    super::audit::insert_audit_event_at(
-        conn,
-        NewAuditEvent {
-            id: Uuid::new_v4().to_string(),
-            session_id,
-            entity_kind: "plugin".into(),
-            entity_id: plugin_name.into(),
-            event_kind: if enabled {
-                "plugin_enabled"
-            } else {
-                "plugin_disabled"
-            }
-            .into(),
-            summary: format!(
-                "{} plugin {plugin_name} for {scope_label}",
-                if enabled { "Enabled" } else { "Disabled" }
-            ),
-            metadata: serde_json::json!({
-                "topic_id": topic_id,
-                "prior_enabled": prior,
-                "enabled": enabled,
-            }),
-        },
-        changed_at,
-    )?;
-    Ok(PluginEnablementRecord {
+    let decision = PluginEnablementRecord {
         plugin_name: plugin_name.into(),
         topic_id,
         enabled,
         changed_at,
-    })
+    };
+    let event = NewAuditEvent {
+        id: Uuid::new_v4().to_string(),
+        session_id,
+        entity_kind: "plugin".into(),
+        entity_id: plugin_name.into(),
+        event_kind: if enabled {
+            "plugin_enabled"
+        } else {
+            "plugin_disabled"
+        }
+        .into(),
+        summary: format!(
+            "{} plugin {plugin_name} for {}",
+            if enabled { "Enabled" } else { "Disabled" },
+            audit_scope.description(),
+        ),
+        metadata: serde_json::json!({
+            "enablement_changes": [audit_scope.change(prior, Some(enabled))],
+        }),
+    };
+    Ok((decision, event))
 }
 
 fn removed_settings(
@@ -224,22 +289,41 @@ fn removed_settings(
                         serde_json::from_value::<PluginSettingsSection>(section.clone()).ok()
                     })
             };
-            // Current labels match Settings. Retired sections and fields keep the
-            // labels under which their values were originally saved.
             let original = original.as_ref().and_then(section);
-            let mut declaration = section(&current).or_else(|| original.clone());
+            let target = (!setting.dimension.is_empty())
+                .then_some((setting.dimension.as_str(), setting.target_key.as_str()));
+            let mut declaration = section(&current)
+                .filter(|section| {
+                    target.is_none_or(|(dimension, _)| {
+                        section
+                            .varies_by
+                            .is_some_and(|varies_by| varies_by.as_str() == dimension)
+                    })
+                })
+                .or_else(|| original.clone());
             if let Some(declaration) = &mut declaration
                 && let Some(original) = original
                 && let Some(values) = setting.values.as_object()
             {
                 for (name, field) in original.fields {
-                    if values.contains_key(&name) {
-                        declaration.fields.entry(name).or_insert(field);
+                    let Some(value) = values.get(&name) else {
+                        continue;
+                    };
+                    // Settings only displays saved values of the declared kind.
+                    let kind = serde_json::from_value::<
+                        swage_protocol::client::plugin::PluginSettingValue,
+                    >(value.clone())
+                    .ok()
+                    .map(|value| value.kind());
+                    if declaration
+                        .fields
+                        .get(&name)
+                        .is_none_or(|current| Some(current.default.kind()) != kind)
+                    {
+                        declaration.fields.insert(name, field);
                     }
                 }
             }
-            let target = (!setting.dimension.is_empty())
-                .then_some((setting.dimension.as_str(), setting.target_key.as_str()));
             Ok(plugin_settings_audit_state(
                 &setting.section,
                 declaration.as_ref(),
@@ -294,6 +378,22 @@ impl PluginStore for SqliteStorage {
                 params![id.to_string()],
                 row_to_revision,
             )?;
+            let scope = match enable {
+                PluginInstallEnablement::Install => Some(None),
+                PluginInstallEnablement::Topic { topic_id } => Some(Some(topic_id)),
+                PluginInstallEnablement::Unchanged => None,
+            };
+            let enablement = scope
+                .map(|topic_id| {
+                    write_enablement(
+                        &transaction,
+                        &revision.plugin_name,
+                        topic_id,
+                        true,
+                        session_id,
+                    )
+                })
+                .transpose()?;
             let mut metadata = serde_json::json!({
                 "revision": revision.revision,
                 "version": revision.version,
@@ -306,8 +406,11 @@ impl PluginStore for SqliteStorage {
                 "variant_of": revision.manifest["variant_of"],
                 "graph": revision.manifest["graph"],
             });
+            if let Some((_, event)) = &enablement {
+                metadata["enablement_changes"] = event.metadata["enablement_changes"].clone();
+            }
             self.mask_json(&mut metadata);
-            super::audit::insert_audit_event(
+            super::audit::insert_audit_event_at(
                 &transaction,
                 NewAuditEvent {
                     id: Uuid::new_v4().to_string(),
@@ -321,20 +424,10 @@ impl PluginStore for SqliteStorage {
                     ),
                     metadata,
                 },
+                record.installed_at,
             )?;
-            let scope = match enable {
-                PluginInstallEnablement::Install => Some(None),
-                PluginInstallEnablement::Topic { topic_id } => Some(Some(topic_id)),
-                PluginInstallEnablement::Unchanged => None,
-            };
-            if let Some(topic_id) = scope {
-                write_enablement(
-                    &transaction,
-                    &revision.plugin_name,
-                    topic_id,
-                    true,
-                    session_id,
-                )?;
+            if let Some((decision, event)) = enablement {
+                super::audit::insert_audit_event_at(&transaction, event, decision.changed_at)?;
             }
             transaction.commit()?;
             Ok(record)
@@ -372,14 +465,6 @@ impl PluginStore for SqliteStorage {
             }
             let mut prior_state = transaction.query_row(
                 "SELECT json_object(
-                    'enablement', json((
-                        SELECT json_group_array(json_patch(json_object(
-                            'scope', CASE scope WHEN 'install' THEN 'install' ELSE 'topic' END,
-                            'enabled', json(CASE enabled WHEN 1 THEN 'true' ELSE 'false' END)
-                        ), CASE scope WHEN 'install' THEN '{}' ELSE json_object('topic_id', scope) END
-                        ) ORDER BY scope)
-                        FROM plugin_enablement WHERE plugin_name = ?1
-                    )),
                     'secret_bindings', json((
                         SELECT json_group_array(json_object(
                             'revision', revision, 'name', declared_name, 'secret_id', secret_id
@@ -394,8 +479,9 @@ impl PluginStore for SqliteStorage {
             let mut metadata = serde_json::json!({
                 "revision": revision,
                 "source": "operator_http",
+                "enablement_changes": removed_enablement(&transaction, name)?,
                 "prior_state": prior_state,
-                "new_state": {"enablement": [], "settings": [], "secret_bindings": []},
+                "new_state": {"settings": [], "secret_bindings": []},
             });
             self.mask_json(&mut metadata);
             transaction.execute("DELETE FROM plugin_enablement WHERE plugin_name = ?1", [name])?;
@@ -424,8 +510,9 @@ impl PluginStore for SqliteStorage {
     ) -> Result<PluginEnablementRecord, StorageError> {
         self.with_conn(|conn| {
             let transaction = conn.unchecked_transaction()?;
-            let decision =
+            let (decision, event) =
                 write_enablement(&transaction, plugin_name, topic_id, enabled, session_id)?;
+            super::audit::insert_audit_event_at(&transaction, event, decision.changed_at)?;
             transaction.commit()?;
             Ok(decision)
         })
@@ -800,6 +887,93 @@ mod tests {
         assert_eq!(discarded.metadata["values"]["path"], "one-again.md");
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removal_labels_values_from_the_revision_that_still_describes_them() {
+        use serde_json::json;
+        let storage = SqliteStorage::in_memory().unwrap();
+        let mut first = revision("notes", 1);
+        first.manifest = json!({"provides": {"settings_sections": [
+            {
+                "name": "format", "label": "Format", "fields": {
+                    "style": {"label": "Uppercase", "default": false},
+                    "suffix": {"label": "Suffix", "default": ""},
+                },
+            },
+            {
+                "name": "files", "label": "Model files", "varies_by": "model",
+                "fields": {"path": {"label": "Model path", "default": ""}},
+            },
+        ]}});
+        storage
+            .record_plugin_revision(first, PluginInstallEnablement::Unchanged, None)
+            .await
+            .unwrap();
+        storage
+            .save_plugin_settings(
+                "notes",
+                "format",
+                None,
+                1,
+                Some(json!({"style": true, "suffix": "!"})),
+                settings_event("format"),
+            )
+            .await
+            .unwrap();
+        storage
+            .save_plugin_settings(
+                "notes",
+                "files",
+                Some(("model", "one")),
+                1,
+                Some(json!({"path": "one.md"})),
+                settings_event("files"),
+            )
+            .await
+            .unwrap();
+        let mut second = revision("notes", 2);
+        second.manifest = json!({"provides": {"settings_sections": [
+            {
+                "name": "format", "label": "Format", "fields": {
+                    "style": {"label": "Prefix", "default": ""},
+                    "suffix": {"label": "Closing text", "default": ""},
+                },
+            },
+            {
+                "name": "files", "label": "Shared files",
+                "fields": {"path": {"label": "Shared path", "default": ""}},
+            },
+        ]}});
+        storage
+            .record_plugin_revision(second, PluginInstallEnablement::Unchanged, None)
+            .await
+            .unwrap();
+        storage.remove_plugin("notes", 2).await.unwrap();
+        let audit = storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|event| event.event_kind == "plugin_removed")
+            .unwrap();
+        assert_eq!(
+            audit.metadata["prior_state"]["settings"],
+            json!([
+                {
+                    "section": "files", "label": "Model files", "revision": 1,
+                    "values": "override", "target": {"dimension": "model", "key": "one"},
+                    "fields": {"path": {"label": "Model path", "value": "one.md"}},
+                },
+                {
+                    "section": "format", "label": "Format", "revision": 1, "values": "saved",
+                    "fields": {
+                        "style": {"label": "Uppercase", "value": true},
+                        "suffix": {"label": "Closing text", "value": "!"},
+                    },
+                },
+            ])
+        );
+    }
+
     fn revision(name: &str, revision: u32) -> NewPluginRevision {
         NewPluginRevision {
             plugin_name: name.into(),
@@ -895,7 +1069,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn enablement_is_one_answer_per_scope_replaced_in_place() {
         let storage = SqliteStorage::in_memory().unwrap();
-        let topic = Uuid::new_v4();
+        use crate::store::TopicStore;
+        let topic = storage.general_scope().await.unwrap().id;
         let install = storage
             .set_plugin_enablement("echo", None, true, None)
             .await

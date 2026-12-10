@@ -613,18 +613,15 @@ impl PluginService {
         reserved_tool_names: &[String],
     ) -> Vec<PluginSummary> {
         let _installing = self.install_lock.lock().await;
-        // The install-scope decisions on the record; unreadable, every
-        // plugin is treated as decided and the next boot decides.
-        let decided: Option<HashSet<String>> = match self.storage.list_plugin_enablement().await {
-            Ok(rows) => Some(
-                rows.into_iter()
-                    .filter(|row| row.topic_id.is_none())
-                    .map(|row| row.plugin_name)
-                    .collect(),
-            ),
+        let decided: HashSet<String> = match self.storage.list_plugin_enablement().await {
+            Ok(rows) => rows
+                .into_iter()
+                .filter(|row| row.topic_id.is_none())
+                .map(|row| row.plugin_name)
+                .collect(),
             Err(error) => {
-                tracing::error!(%error, "the plugins' enablement could not be read; shipped plugins keep the enablement they have");
-                None
+                tracing::error!(%error, "the plugins' enablement could not be read; shipped installs are deferred");
+                return Vec::new();
             }
         };
         let mut installed_now = Vec::new();
@@ -638,9 +635,7 @@ impl PluginService {
                 }
             };
             let name = package.manifest.name.as_str();
-            let undecided = decided
-                .as_ref()
-                .is_some_and(|decided| !decided.contains(name));
+            let undecided = !decided.contains(name);
             let history = match self.storage.list_plugin_revisions().await {
                 Ok(history) => history,
                 Err(error) => {
@@ -659,24 +654,22 @@ impl PluginService {
                 }
                 continue;
             }
+            let enable = if undecided {
+                PluginInstallEnablement::Install
+            } else {
+                PluginInstallEnablement::Unchanged
+            };
             match self
                 .install_from(
                     &source,
                     reserved_tool_names,
                     None,
                     PluginProvenance::Shipped,
-                    PluginInstallEnablement::Unchanged,
+                    enable,
                 )
                 .await
             {
-                Ok(summary) => {
-                    let summary = if undecided {
-                        self.enable_shipped(name).await.unwrap_or(summary)
-                    } else {
-                        summary
-                    };
-                    installed_now.push(summary);
-                }
+                Ok(summary) => installed_now.push(summary),
                 Err(error) => {
                     tracing::error!(plugin = name, %error, "shipped plugin failed to install; the gateway runs without it");
                 }
@@ -1931,8 +1924,17 @@ mod tests {
         write_package(&source, r#"swage.provide.tool("echo", (p) => p);"#);
         let (service, storage) = service(dir.path());
         service.install(&source, &[], None).await.unwrap();
-        let topic = Uuid::new_v4();
-        let other = Uuid::new_v4();
+        let create_topic = |name: &str| {
+            TopicStore::create(
+                storage.as_ref(),
+                swage_storage::NewTopic {
+                    name: name.to_owned(),
+                    slug: name.into(),
+                },
+            )
+        };
+        let topic = create_topic("active").await.unwrap().id;
+        let other = create_topic("other").await.unwrap().id;
 
         let summary = service
             .set_enablement("echo", Some(topic), true, None)

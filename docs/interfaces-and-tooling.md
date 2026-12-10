@@ -1840,16 +1840,24 @@ route stand outside any topic, so they enable for the whole install; the
 install form offers the topic selected in Settings, or leaving enablement
 as it is, beside it.
 A request naming a topic that does not exist is refused before anything is
-installed. The revision, enablement and their audit events
-(`plugin_installed` and `plugin_enabled`) commit together. If any write
-fails, the previous revision and enablement still apply. `PUT /api/plugins/{name}/enablement` changes one scope's
-answer afterwards: with a `topic_id`, that topic's own answer; with none,
-the install's. The enablement event records the prior and new decisions.
-Settings → Plugins has a switch for the install and one for the selected
-topic. A session started without a topic is in the general
-scope, which is not a topic and has no switch in Settings: it takes the
-install's answer, unless a request has given the general scope an answer
-of its own by naming the general scope's stored ID as `topic_id`.
+installed. Every revision commits with its `plugin_installed` event. If
+the request chooses an enablement scope, the decision and its
+`plugin_enabled` event commit in the same transaction. Shipped plugins use
+this transaction to enable themselves for the install when there is no
+saved decision.
+If any write fails, the previous revision and enablement still apply.
+
+`PUT /api/plugins/{name}/enablement` changes one scope's answer afterwards.
+With a `topic_id`, it changes that scope's answer. With none, it changes the
+install's. The audit record's `enablement_changes` lists the scope and switch
+label with the prior and new saved decisions. A null decision means the
+scope has no saved answer.
+
+Settings → Plugins labels its switches **Enabled for the install** and
+**Enabled in this topic**. The general scope has no Settings switch.
+It applies to sessions started without a topic and inherits the install's
+answer unless a request uses its stored ID as `topic_id`. The audit record
+labels that decision **Enabled in the general scope**.
 
 `DELETE /api/plugins/{name}` uninstalls the plugin and stops its
 execution. It returns HTTP 204 on success, 404 for a name that is not
@@ -1858,12 +1866,13 @@ plugin's enablement in every scope, its secret bindings and its saved
 settings. The secret inventory, revision history, archived package copies
 and earlier audit events remain available. The gateway records a
 `plugin_removed` audit event with the cleared decisions, settings and bindings
-and their prior values. The event names the install scope explicitly and
-uses the settings section and field labels. Registered secret material is
-masked. A removed plugin is not in Settings → Plugins or `GET /api/plugins`, where a plugin
-with only inactive revisions is. Reinstalling the same name takes the next
-revision and uses the new package's defaults and the new install request's
-enablement.
+and their prior values. Each cleared switch has a null new decision in
+`enablement_changes`. Saved values use their current settings labels where
+Settings still shows the values, and the labels from the revision that saved
+them otherwise. The record masks registered secret material. Settings →
+Plugins and `GET /api/plugins` hide removed plugins and show plugins with
+only inactive revisions. Reinstalling the same name takes the next revision
+and uses the new package's defaults and the new install request's enablement.
 
 The install response, each enablement change and `GET /api/plugins` give
 each plugin's `placements`: every placement its manifest declares (see
@@ -1892,9 +1901,10 @@ the whole install for a conversation outside any topic. Each change returns
 the plugin as `list` shows it, with a sentence saying what changed.
 
 The tool calls the service the HTTP routes call, so its installs meet the
-same checks and leave the same `plugin_installed`, `plugin_enabled` and
-`plugin_disabled` audit events, attributed to the calling session. `list`
-is an observation. `install` and `enable` bring in code that runs outside
+same checks and follow the same rules for `plugin_installed`,
+`plugin_enabled` and `plugin_disabled` events. Those events name the
+calling session. `list` is an observation. `install` and `enable` bring in
+code that runs outside
 the sandbox, so in a session that reviews actions the person is asked
 before each one runs, even in a sandboxed turn; `disable` is reviewed like
 any other action. An unattended turn, or a session that skips questions,

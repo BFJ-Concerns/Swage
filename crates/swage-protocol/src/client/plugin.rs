@@ -38,7 +38,7 @@ pub enum PluginSettingValue {
 }
 
 impl PluginSettingValue {
-    fn kind(&self) -> &'static str {
+    pub fn kind(&self) -> &'static str {
         match self {
             Self::Text(_) => "text",
             Self::Boolean(_) => "boolean",
