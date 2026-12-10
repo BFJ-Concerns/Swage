@@ -69,21 +69,24 @@ fn stamp(began: DateTime<Utc>) -> String {
     format!("{SEPARATOR}{}", turn_time_text(began))
 }
 
-/// `history` with its last message, where that is a person's message that
-/// does not already carry it, carrying the time the turn it opens began.
-pub fn opening_stamped(mut history: Vec<ChatMessage>, began: DateTime<Utc>) -> Vec<ChatMessage> {
+/// `history` with the message at `opening`, where that is a person's
+/// message that does not already carry it, carrying the time the turn it
+/// opens began.
+pub fn opening_stamped(
+    mut history: Vec<ChatMessage>,
+    opening: usize,
+    began: DateTime<Utc>,
+) -> Vec<ChatMessage> {
     let stamp = stamp(began);
-    let Some(opening) = history.pop() else {
+    let Some(message) = history.get_mut(opening) else {
         return history;
     };
-    let carries = opening.content().last().is_some_and(
+    let carries = message.content().last().is_some_and(
         |part| matches!(part, swage_core::ContentPart::Text { text } if *text == stamp),
     );
-    history.push(if opening.is_from_person() && !carries {
-        opening.with_text_part(stamp)
-    } else {
-        opening
-    });
+    if message.is_from_person() && !carries {
+        *message = message.clone().with_text_part(stamp);
+    }
     history
 }
 
@@ -133,10 +136,10 @@ mod tests {
         assert!(message.is_from_person());
         assert_eq!(turn_time_in(&message.content()[1]), Some(began));
         assert_eq!(turn_time_in(&message.content()[0]), None);
-        let once = opening_stamped(vec![ChatMessage::new(Role::User, "Hello")], began);
+        let once = opening_stamped(vec![ChatMessage::new(Role::User, "Hello")], 0, began);
         assert_eq!(once[0].content(), message.content());
         assert_eq!(
-            opening_stamped(once.clone(), began)[0].content(),
+            opening_stamped(once.clone(), 0, began)[0].content(),
             message.content()
         );
     }
