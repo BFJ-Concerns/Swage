@@ -3245,6 +3245,7 @@ impl TurnStore for MockStorage {
         thread_id: Uuid,
         turn_id: Uuid,
         reply: Option<AppendMessage>,
+        calls: Vec<swage_storage::model::ToolCallSettlement>,
         ending: swage_storage::model::TurnEnding,
     ) -> Result<TurnState, StorageError> {
         let recorded = self
@@ -3260,8 +3261,25 @@ impl TurnStore for MockStorage {
             self.append_message(reply).await?;
             self.update_response(turn_id, &content).await?;
         }
+        for call in calls {
+            self.update_tool_call_result(
+                call.id,
+                &call.result,
+                &call.model_result,
+                &call.status,
+                call.duration_ms,
+                call.truncated,
+                call.total_bytes,
+                call.execution,
+                call.admitted_as,
+            )
+            .await?;
+        }
         let ending = if recorded.is_terminal() {
             recorded
+        } else if let swage_storage::model::TurnEnding::ShutDown(reason) = &ending {
+            self.interrupt_turn_for_shutdown(turn_id, reason).await?;
+            TurnState::Interrupted
         } else {
             if let Some(reason) = ending.reason() {
                 self.record_turn_failure_message(turn_id, reason).await?;

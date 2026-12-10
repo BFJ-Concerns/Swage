@@ -356,9 +356,12 @@ mod tests {
             thread_id: Uuid,
             turn_id: Uuid,
             reply: Option<swage_storage::model::AppendMessage>,
+            calls: Vec<swage_storage::model::ToolCallSettlement>,
             ending: swage_storage::model::TurnEnding,
         ) -> Result<TurnState, StorageError> {
-            self.inner.end_turn(thread_id, turn_id, reply, ending).await
+            self.inner
+                .end_turn(thread_id, turn_id, reply, calls, ending)
+                .await
         }
 
         async fn force_turn_failure(&self, id: Uuid, reason: &str) -> Result<(), StorageError> {

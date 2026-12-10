@@ -3101,7 +3101,8 @@ async fn an_unanswered_approval_ends_the_turn_with_its_reply_calls_and_thread() 
         .list_tool_calls_by_turn(turn_id)
         .await
         .expect("store read");
-    assert!(calls.iter().all(|call| call.status.is_some()), "{calls:?}");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].status.as_deref(), Some("expired"), "{calls:?}");
     let thread = ThreadStore::get(storage.as_ref(), thread_id)
         .await
         .expect("store read")
@@ -3124,6 +3125,14 @@ async fn an_unanswered_approval_whose_reply_cannot_be_kept_leaves_the_turn_open(
         .expect("store read");
     assert!(!turn.state.is_terminal(), "{:?}", turn.state);
     assert_eq!(turn.assistant_response, None);
+    let calls = storage
+        .list_tool_calls_by_turn(turn_id)
+        .await
+        .expect("store read");
+    assert!(
+        calls.iter().all(|call| call.status.is_none()),
+        "the call's settlement is part of the ending: {calls:?}"
+    );
     let thread = ThreadStore::get(storage.as_ref(), thread_id)
         .await
         .expect("store read")

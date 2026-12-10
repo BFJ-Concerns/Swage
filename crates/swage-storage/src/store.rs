@@ -716,9 +716,10 @@ pub trait TurnStore: Send + Sync {
     /// End a turn cut short of its reply, in one write: its partial
     /// `reply`, when there is one, joins the transcript and becomes the
     /// turn's response; an open turn takes `ending`, with its reason as the
-    /// failure message unless an earlier one stands; every started call
-    /// without a result is settled as the turn's ending settles it; and the
-    /// thread, if still processing, goes idle. A turn something else ended
+    /// failure message unless an earlier one stands; each call in `calls`
+    /// takes the result its settlement gives it, and every other started
+    /// call without a result is settled as the turn's ending settles it; and
+    /// the thread, if still processing, goes idle. A turn something else ended
     /// first keeps that ending, and its calls are settled by it. A failed
     /// write leaves all of it unwritten. Returns the state the turn ended in.
     async fn end_turn(
@@ -726,6 +727,7 @@ pub trait TurnStore: Send + Sync {
         thread_id: Uuid,
         turn_id: Uuid,
         reply: Option<crate::model::AppendMessage>,
+        calls: Vec<crate::model::ToolCallSettlement>,
         ending: crate::model::TurnEnding,
     ) -> Result<TurnState, StorageError>;
     /// Fail a turn still open, with `reason` as its failure message unless an
@@ -3241,6 +3243,7 @@ mod tests {
             _: Uuid,
             _: Uuid,
             _: Option<crate::model::AppendMessage>,
+            _: Vec<crate::model::ToolCallSettlement>,
             _: crate::model::TurnEnding,
         ) -> Result<TurnState, StorageError> {
             unimplemented!()

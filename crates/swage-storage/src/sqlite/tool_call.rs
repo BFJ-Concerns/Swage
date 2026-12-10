@@ -11,6 +11,56 @@ use crate::model::{NewToolCall, ToolCallRecord};
 use crate::sqlite::SqliteStorage;
 use crate::store::ToolCallStore;
 
+/// Write one started call's result, stamped now, with `mask` taking
+/// registered secret values out of what it keeps.
+pub(super) fn write_call_settlement(
+    conn: &rusqlite::Connection,
+    settlement: &crate::model::ToolCallSettlement,
+    mask: &dyn Fn(&mut String),
+) -> rusqlite::Result<()> {
+    let mut result = settlement.result.clone();
+    let mut model_result = settlement.model_result.clone();
+    mask(&mut result);
+    mask(&mut model_result);
+    let (admitted_tool, admitted_arguments) = settlement
+        .admitted_as
+        .as_ref()
+        .map(|call| {
+            let (mut tool, mut arguments) = (call.tool.clone(), call.arguments.to_string());
+            mask(&mut tool);
+            mask(&mut arguments);
+            (Some(tool), Some(arguments))
+        })
+        .unwrap_or_default();
+    let updated = conn.execute(
+        "UPDATE tool_calls
+         SET result=?1, model_result=?2, status=?3, duration_ms=?4, truncated=?5,
+             total_bytes=?6, execution=?8, admitted_tool=?9, admitted_arguments=?10, settled_at=?11
+         WHERE id=?7",
+        params![
+            &result,
+            &model_result,
+            &settlement.status,
+            settlement.duration_ms,
+            settlement.truncated as i32,
+            settlement.total_bytes,
+            settlement.id.to_string(),
+            settlement
+                .execution
+                .map(|value| serde_json::to_string(&value))
+                .transpose()
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
+            &admitted_tool,
+            &admitted_arguments,
+            Utc::now().to_rfc3339(),
+        ],
+    )?;
+    if updated != 1 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(())
+}
+
 /// Settle every started call of `turn_id` that has no recorded result with
 /// `result` and `status`, in the caller's write, and say how many it
 /// settled. The settlement is stamped `settled_at` where given, and
@@ -289,47 +339,19 @@ impl ToolCallStore for SqliteStorage {
         execution: Option<swage_protocol::client::conversation::ToolExecution>,
         admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
     ) -> Result<(), StorageError> {
-        let id = id.to_string();
-        let mut result = result.to_owned();
-        let mut model_result = model_result.to_owned();
-        self.mask(&mut result);
-        self.mask(&mut model_result);
-        let (mut admitted_tool, mut admitted_arguments) = admitted_as
-            .map(|call| (Some(call.tool), Some(call.arguments.to_string())))
-            .unwrap_or_default();
-        self.mask_option(&mut admitted_tool);
-        self.mask_option(&mut admitted_arguments);
-        let status = status.to_owned();
-
+        let settlement = crate::model::ToolCallSettlement {
+            id,
+            result: result.to_owned(),
+            model_result: model_result.to_owned(),
+            status: status.to_owned(),
+            duration_ms,
+            truncated,
+            total_bytes,
+            execution,
+            admitted_as,
+        };
         self.with_conn(move |conn| {
-            let updated = conn.execute(
-                "UPDATE tool_calls
-                 SET result=?1, model_result=?2, status=?3, duration_ms=?4, truncated=?5,
-                     total_bytes=?6, execution=?8, admitted_tool=?9, admitted_arguments=?10, settled_at=?11
-                 WHERE id=?7",
-                params![
-                    &result,
-                    &model_result,
-                    &status,
-                    duration_ms,
-                    truncated as i32,
-                    total_bytes,
-                    &id,
-                    execution
-                        .map(|value| serde_json::to_string(&value))
-                        .transpose()
-                        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(
-                            error
-                        )))?,
-                    &admitted_tool,
-                    &admitted_arguments,
-                    Utc::now().to_rfc3339(),
-                ],
-            )?;
-            if updated != 1 {
-                return Err(rusqlite::Error::QueryReturnedNoRows);
-            }
-            Ok(())
+            write_call_settlement(conn, &settlement, &|text| self.mask(text))
         })
         .await
     }

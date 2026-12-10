@@ -215,21 +215,48 @@ fn settle_provider_round(
     });
 }
 
-/// End a stopped turn in one write: cancelled by a person's Stop, or
-/// interrupted with shutdown's reason when the gateway is stopping.
+/// End a stopped turn in one write with the reply the person was shown
+/// so far: cancelled by a person's Stop, or interrupted with shutdown's
+/// reason when the gateway is stopping.
 async fn settle_cancelled_turn(
     state: &AppState,
     request: &CodexTurnRequest,
+    shown: &str,
 ) -> Result<(), AgentError> {
     let ending = match state.turn_interruption.get() {
-        Some(reason) => TurnEnding::Interrupted(reason.clone()),
+        Some(reason) => TurnEnding::ShutDown(reason.clone()),
         None => TurnEnding::Cancelled,
     };
+    let reply = (!shown.is_empty()).then(|| assistant_reply(request, shown));
     state
         .storage
-        .end_turn(request.thread_id, request.turn_id, None, ending)
+        .end_turn(
+            request.thread_id,
+            request.turn_id,
+            reply,
+            Vec::new(),
+            ending,
+        )
         .await?;
     Ok(())
+}
+
+/// Why a Codex turn failed, as the person is told it, and the event that
+/// tells it. A schema exhaustion recorded its own explanation; the error is
+/// the reason only where nothing stands.
+fn failure_account(
+    failure_wording: &crate::turn::TurnFailureWording,
+    error: &AgentError,
+) -> (String, AgentEvent) {
+    let failed = AgentEvent::Error {
+        message: error.to_string(),
+        provider_failure: matches!(error, AgentError::ProviderFailed(_)),
+    };
+    let explanation = (!matches!(error, AgentError::OutputSchemaFailed { .. }))
+        .then(|| swage_agent::FailureExplanation::explain(failure_wording, &failed))
+        .flatten()
+        .unwrap_or_else(|| error.to_string());
+    (explanation, failed)
 }
 
 pub async fn run_turn(
@@ -244,26 +271,21 @@ pub async fn run_turn(
     if let Err(error) = &result
         && !matches!(error, AgentError::Cancelled)
     {
-        // Why the turn failed is kept before it reads as failed.
-        let failed = AgentEvent::Error {
-            message: error.to_string(),
-            provider_failure: matches!(error, AgentError::ProviderFailed(_)),
-        };
-        // A schema exhaustion recorded its own explanation; the error is the
-        // reason only where nothing stands.
-        let explanation = (!matches!(error, AgentError::OutputSchemaFailed { .. }))
-            .then(|| swage_agent::FailureExplanation::explain(&failure_wording, &failed))
-            .flatten()
-            .unwrap_or_else(|| error.to_string());
-        if let Err(storage_error) = state.storage.fail_turn(turn_id, &explanation).await {
-            tracing::warn!(%turn_id, error = %storage_error, "failed to mark Codex turn failed with its reason");
-        }
+        // Why the turn failed is written with its failed state, its calls
+        // and its idle thread in one write.
+        let (explanation, failed) = failure_account(&failure_wording, error);
         if let Err(storage_error) = state
             .storage
-            .update_state(thread_id, ThreadState::Idle)
+            .end_turn(
+                thread_id,
+                turn_id,
+                None,
+                Vec::new(),
+                TurnEnding::Failed(explanation),
+            )
             .await
         {
-            tracing::warn!(%thread_id, error = %storage_error, "failed to return Codex thread to idle");
+            tracing::warn!(%turn_id, error = %storage_error, "failed to mark Codex turn failed with its reason");
         }
         if !matches!(error, AgentError::OutputSchemaFailed { .. }) {
             let _ = event_tx.send(failed);
@@ -314,7 +336,7 @@ async fn run_turn_inner(
         Some(steps) => tokio::select! {
             biased;
             () = request.cancellation.cancelled() => {
-                settle_cancelled_turn(&state, &request).await?;
+                settle_cancelled_turn(&state, &request, "").await?;
                 return Err(AgentError::Cancelled);
             }
             context = steps.before(1, request.assembled_context.clone()) => context,
@@ -497,7 +519,8 @@ async fn run_turn_inner(
                     if let Some(turn_id) = codex_turn_id.as_deref() {
                         let _ = client.request("turn/interrupt", json!({"threadId":codex_thread_id,"turnId":turn_id})).await;
                     }
-                    settle_cancelled_turn(&state, &request).await?;
+                    let shown = if holds_round_text { "" } else { response_text.as_str() };
+                    settle_cancelled_turn(&state, &request, shown).await?;
                     settle_provider_round(
                         &request,
                         round,
@@ -665,9 +688,20 @@ async fn run_turn_inner(
         }
 
         if let Some(error) = step_failure {
-            if !holds_round_text && !response_text.trim().is_empty() {
-                record_reply(&state, &request, &response_text).await?;
-            }
+            // The reply shown so far is kept in the failed ending's write.
+            let reply = (!holds_round_text && !response_text.trim().is_empty())
+                .then(|| assistant_reply(&request, &response_text));
+            let (explanation, _) = failure_account(&request.failure_wording, &error);
+            state
+                .storage
+                .end_turn(
+                    request.thread_id,
+                    request.turn_id,
+                    reply,
+                    Vec::new(),
+                    TurnEnding::Failed(explanation),
+                )
+                .await?;
             return Err(error);
         }
         request.required_step_error()?;
@@ -686,7 +720,8 @@ async fn run_turn_inner(
             tokio::select! {
                 biased;
                 () = request.cancellation.cancelled() => {
-                    settle_cancelled_turn(&state, &request).await?;
+                    // The round's text went to the steps unshown.
+                    settle_cancelled_turn(&state, &request, "").await?;
                     return Err(AgentError::Cancelled);
                 }
                 reply = steps.after(round, reply, ReplyCalls::Closed) => {
@@ -840,19 +875,23 @@ async fn record_reply(
     state.storage.update_response(request.turn_id, text).await?;
     state
         .storage
-        .append_message(AppendMessage {
-            client_id: None,
-            thread_id: request.thread_id,
-            attachments: Vec::new(),
-            turn_id: Some(request.turn_id),
-            role: Role::Assistant,
-            origin: swage_storage::MessageOrigin::Assistant,
-            delivered: false,
-            content: text.into(),
-            agent_id: request.agent_id.clone(),
-        })
+        .append_message(assistant_reply(request, text))
         .await?;
     Ok(())
+}
+
+fn assistant_reply(request: &CodexTurnRequest, text: &str) -> AppendMessage {
+    AppendMessage {
+        client_id: None,
+        thread_id: request.thread_id,
+        attachments: Vec::new(),
+        turn_id: Some(request.turn_id),
+        role: Role::Assistant,
+        origin: swage_storage::MessageOrigin::Assistant,
+        delivered: false,
+        content: text.into(),
+        agent_id: request.agent_id.clone(),
+    }
 }
 
 fn dynamic_tools(
@@ -1903,6 +1942,70 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    /// A Stop after the person was shown part of the reply keeps that part
+    /// with the cancelled ending.
+    #[tokio::test]
+    async fn a_stopped_codex_turn_keeps_the_reply_it_showed() {
+        let scenario = json!({"steps":[
+            {
+                "receive":{"method":"thread/start"},
+                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{"thread":{"id":"fake-thread"}}}]
+            },
+            {
+                "receive":{"method":"turn/start"},
+                "send":[
+                    {"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}},
+                    {"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"half a reply"}}
+                ]
+            },
+            {
+                "receive":{"method":"turn/interrupt"},
+                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{}}]
+            }
+        ]});
+        let cancellation = CancellationToken::new();
+        let stopping = cancellation.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            stopping.cancel();
+        });
+        let (result, _, storage, events) = run_scripted_turn_inner(
+            scenario,
+            ToolDispatcher::allow_all(Vec::<Arc<dyn Tool>>::new()),
+            permissions(&[], &[]),
+            None,
+            false,
+            AgentConfig::new("gateway").with_workspace("/work", vec!["/work".into()]),
+            cancellation,
+            None,
+            None,
+        )
+        .await;
+
+        assert!(matches!(result, Err(AgentError::Cancelled)), "{result:?}");
+        assert!(events.iter().any(
+            |event| matches!(event, AgentEvent::Token { content } if content == "half a reply")
+        ));
+        let sessions = storage.list_sessions_by_agent_id("gateway").await.unwrap();
+        let threads = storage.list_by_session(sessions[0].id).await.unwrap();
+        let turn = storage.list_turns_by_thread(threads[0].id).await.unwrap()[0].clone();
+        assert_eq!(turn.state, TurnState::Cancelled);
+        assert_eq!(turn.assistant_response.as_deref(), Some("half a reply"));
+        let messages = swage_storage::store::MessageStore::list_messages_by_thread(
+            storage.as_ref(),
+            threads[0].id,
+        )
+        .await
+        .unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.role == Role::Assistant && message.content == "half a reply"),
+            "{messages:?}"
+        );
+        assert_eq!(threads[0].state, ThreadState::Idle);
     }
 
     #[tokio::test]

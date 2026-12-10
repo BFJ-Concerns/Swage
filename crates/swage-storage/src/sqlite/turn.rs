@@ -420,6 +420,7 @@ impl TurnStore for SqliteStorage {
         thread_id: Uuid,
         turn_id: Uuid,
         reply: Option<crate::model::AppendMessage>,
+        calls: Vec<crate::model::ToolCallSettlement>,
         ending: crate::model::TurnEnding,
     ) -> Result<TurnState, StorageError> {
         let reply = reply.map(|mut reply| {
@@ -431,6 +432,7 @@ impl TurnStore for SqliteStorage {
             self.mask(&mut reason);
             reason
         });
+        let shut_down = matches!(ending, crate::model::TurnEnding::ShutDown(_));
         let ending = ending.state();
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
@@ -461,14 +463,29 @@ impl TurnStore for SqliteStorage {
             let ending = if recorded.is_terminal() {
                 recorded
             } else {
+                // The resume mark reads the state before this write, as
+                // `interrupt_turn_for_shutdown`'s does.
                 tx.execute(
                     "UPDATE turns SET state = ?2, completed_at = ?3,
-                                      failure_message = COALESCE(failure_message, ?4)
+                                      failure_message = COALESCE(failure_message, ?4),
+                                      resume_delegation = CASE WHEN ?5
+                                          THEN state = 'delegating' AND parent_turn_id IS NULL
+                                               AND NOT automation_owned
+                                          ELSE resume_delegation END
                      WHERE id = ?1",
-                    params![&turn, ending.to_string(), Utc::now().to_rfc3339(), reason],
+                    params![
+                        &turn,
+                        ending.to_string(),
+                        Utc::now().to_rfc3339(),
+                        reason,
+                        shut_down
+                    ],
                 )?;
                 ending
             };
+            for call in &calls {
+                super::tool_call::write_call_settlement(&tx, call, &|text| self.mask(text))?;
+            }
             let (result, status) = crate::store::started_call_settlement(&ending);
             super::tool_call::settle_started_calls(&tx, turn_id, result, status, None, &|text| {
                 self.mask(text)
@@ -942,6 +959,7 @@ mod tests {
                 thread_id,
                 turn_id,
                 Some(stopped_reply(thread_id, turn_id)),
+                Vec::new(),
                 crate::model::TurnEnding::Cancelled,
             )
             .await
@@ -994,6 +1012,7 @@ mod tests {
                 thread_id,
                 turn_id,
                 Some(stopped_reply(thread_id, turn_id)),
+                Vec::new(),
                 crate::model::TurnEnding::Cancelled,
             )
             .await
@@ -1024,6 +1043,7 @@ mod tests {
                 thread_id,
                 turn_id,
                 Some(stopped_reply(thread_id, turn_id)),
+                Vec::new(),
                 crate::model::TurnEnding::Interrupted("the gateway shut down".into()),
             )
             .await
@@ -1049,6 +1069,39 @@ mod tests {
         assert_eq!(thread.state, crate::model::ThreadState::Idle);
     }
 
+    /// A shutdown ending marks a top-level turn waiting on a delegated child
+    /// to resume, as `interrupt_turn_for_shutdown` does; an interruption for
+    /// any other reason does not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shut_down_delegating_turn_is_marked_to_resume() {
+        for (ending, resumes) in [
+            (
+                crate::model::TurnEnding::ShutDown("the gateway shut down".into()),
+                true,
+            ),
+            (
+                crate::model::TurnEnding::Interrupted("approval timed out".into()),
+                false,
+            ),
+        ] {
+            let (storage, thread_id) = make_thread().await;
+            let turn_id = processing_turn_with_a_started_call(&storage, thread_id).await;
+            storage
+                .update_turn_state(turn_id, TurnState::Delegating)
+                .await
+                .unwrap();
+
+            storage
+                .end_turn(thread_id, turn_id, None, Vec::new(), ending.clone())
+                .await
+                .unwrap();
+
+            let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
+            assert_eq!(turn.state, TurnState::Interrupted);
+            assert_eq!(turn.resume_delegation, resumes, "{ending:?}");
+        }
+    }
+
     /// A write that fails part-way leaves none of the ending behind: the
     /// turn is still open for recovery, with no reply it does not report.
     #[tokio::test(flavor = "multi_thread")]
@@ -1072,6 +1125,7 @@ mod tests {
                 thread_id,
                 turn_id,
                 Some(stopped_reply(thread_id, turn_id)),
+                Vec::new(),
                 crate::model::TurnEnding::Cancelled,
             )
             .await

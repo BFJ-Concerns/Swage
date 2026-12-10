@@ -1776,13 +1776,16 @@ pub fn call_order(records: &[ToolCallRecord], index: usize) -> Vec<i32> {
 }
 
 /// How a turn that stops short of its reply ends: a person's Stop cancels
-/// it; something that stops it on its own — a shutdown, a question nobody
-/// answered in time — interrupts it, saying why; an error fails it, saying
-/// why.
+/// it; something that stops it on its own — a question nobody answered in
+/// time — interrupts it, saying why; the gateway stopping interrupts it,
+/// saying why, and marks a top-level turn waiting on a delegated child,
+/// outside automation, to resume once the gateway starts again; an error
+/// fails it, saying why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnEnding {
     Cancelled,
     Interrupted(String),
+    ShutDown(String),
     Failed(String),
 }
 
@@ -1791,7 +1794,7 @@ impl TurnEnding {
     pub fn state(&self) -> TurnState {
         match self {
             Self::Cancelled => TurnState::Cancelled,
-            Self::Interrupted(_) => TurnState::Interrupted,
+            Self::Interrupted(_) | Self::ShutDown(_) => TurnState::Interrupted,
             Self::Failed(_) => TurnState::Failed,
         }
     }
@@ -1800,9 +1803,27 @@ impl TurnEnding {
     pub fn reason(&self) -> Option<&str> {
         match self {
             Self::Cancelled => None,
-            Self::Interrupted(reason) | Self::Failed(reason) => Some(reason),
+            Self::Interrupted(reason) | Self::ShutDown(reason) | Self::Failed(reason) => {
+                Some(reason)
+            }
         }
     }
+}
+
+/// A started call's result, as its settlement writes it: what it returned,
+/// what the model is shown of it, and how it ran.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCallSettlement {
+    /// The call's record, as `create_tool_call` returned it.
+    pub id: Uuid,
+    pub result: String,
+    pub model_result: String,
+    pub status: String,
+    pub duration_ms: i64,
+    pub truncated: bool,
+    pub total_bytes: Option<i64>,
+    pub execution: Option<swage_protocol::client::conversation::ToolExecution>,
+    pub admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
 }
 
 /// How a step's failure is told on its turn: as a notice on the reply that

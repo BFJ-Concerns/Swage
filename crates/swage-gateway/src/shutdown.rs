@@ -119,7 +119,8 @@ pub async fn shutdown_active_turns(state: &AppState) {
                                 thread.id,
                                 turn.id,
                                 None,
-                                TurnEnding::Interrupted(TURN_SHUTDOWN_REASON.to_owned()),
+                                Vec::new(),
+                                TurnEnding::ShutDown(TURN_SHUTDOWN_REASON.to_owned()),
                             )
                             .await?;
                     }
@@ -204,16 +205,6 @@ async fn recover_orphaned_turns_with_lifetime(
     for topic in topic_store.list_scopes().await? {
         for session in storage.list_by_topic(topic.id).await? {
             for thread in storage.list_by_session(session.id).await? {
-                // Recovery runs before new work can begin, so a thread still
-                // processing has no turn running behind it, whether or not
-                // its last turn was marked ended before the process went: an
-                // orphaned worker can only be replayed after its Processing →
-                // Idle transition. Reset it before terminalising any turn so
-                // a failed reset leaves the turns recoverable on the next
-                // startup.
-                if thread.state == ThreadState::Processing {
-                    storage.update_state(thread.id, ThreadState::Idle).await?;
-                }
                 for turn in storage.list_turns_by_thread(thread.id).await? {
                     if !seen_turn_ids.insert(turn.id) {
                         continue;
@@ -233,18 +224,48 @@ async fn recover_orphaned_turns_with_lifetime(
                         delegating_parents.push((session.clone(), turn.clone()));
                     }
 
-                    // A settlement may have failed after a turn completed;
-                    // otherwise an outstanding call was cut off. Replay the
-                    // explanation that matches the persisted turn state.
-                    let ending = if turn.state.is_terminal() {
-                        &turn.state
+                    if turn.state.is_terminal() || delegating {
+                        // A settlement may have failed after a turn ended;
+                        // its calls are settled as its ending settles them.
+                        // A delegating parent stays open until its
+                        // continuation is queued, which ends it.
+                        let ending = if turn.state.is_terminal() {
+                            &turn.state
+                        } else {
+                            &TurnState::Interrupted
+                        };
+                        let (result, status) =
+                            swage_storage::store::started_call_settlement(ending);
+                        storage
+                            .settle_started_tool_calls(turn.id, result, status)
+                            .await?;
+                        // Every turn the gateway was stopping says why,
+                        // whoever owned it: one shutdown interrupted says so
+                        // (a store from before that write kept the reason may
+                        // lack it).
+                        let reason = match turn.state {
+                            TurnState::Interrupted => Some(TURN_SHUTDOWN_REASON),
+                            ref state if !state.is_terminal() => Some(TURN_RECOVERY_REASON),
+                            _ => None,
+                        };
+                        if let Some(reason) = reason.filter(|_| turn.failure_message.is_none()) {
+                            storage.record_turn_failure_message(turn.id, reason).await?;
+                        }
                     } else {
-                        &TurnState::Interrupted
-                    };
-                    let (result, status) = swage_storage::store::started_call_settlement(ending);
-                    storage
-                        .settle_started_tool_calls(turn.id, result, status)
-                        .await?;
+                        // A turn still open was cut off: it ends interrupted
+                        // in one write with its reason, its calls and its
+                        // thread, so a failure leaves all of it for the next
+                        // start-up.
+                        storage
+                            .end_turn(
+                                thread.id,
+                                turn.id,
+                                None,
+                                Vec::new(),
+                                TurnEnding::Interrupted(TURN_RECOVERY_REASON.to_owned()),
+                            )
+                            .await?;
+                    }
                     // A drain cut off before its turn admitted the queued
                     // messages leaves them unadmitted — whether the turn is
                     // still open or shutdown already ended it — and their
@@ -259,18 +280,6 @@ async fn recover_orphaned_turns_with_lifetime(
                             )
                             .await?;
                     }
-                    // Every turn the gateway was stopping says why, whoever
-                    // owned it: one shutdown interrupted says so (a store
-                    // from before that write kept the reason may lack it),
-                    // and one still open is interrupted here.
-                    let reason = match turn.state {
-                        TurnState::Interrupted => Some(TURN_SHUTDOWN_REASON),
-                        ref state if !state.is_terminal() => Some(TURN_RECOVERY_REASON),
-                        _ => None,
-                    };
-                    if let Some(reason) = reason.filter(|_| turn.failure_message.is_none()) {
-                        storage.record_turn_failure_message(turn.id, reason).await?;
-                    }
                     if turn.state.is_terminal() && !delegating {
                         continue;
                     }
@@ -282,14 +291,20 @@ async fn recover_orphaned_turns_with_lifetime(
                         thread_id = %turn.thread_id,
                         "Recovered orphaned turn from a previous shutdown"
                     );
-
-                    // Enqueueing the continuation consumes the delegation
-                    // recovery mark. Until then the turn remains recoverable.
-                    if !delegating {
-                        storage
-                            .update_turn_state(turn.id, TurnState::Interrupted)
-                            .await?;
-                    }
+                }
+                // Recovery runs before new work can begin, so a thread still
+                // processing has no turn running behind it, whether or not
+                // its last turn was marked ended before the process went: an
+                // orphaned worker can only be replayed after its Processing →
+                // Idle transition. An open turn's ending released its thread
+                // above; one whose turns had all ended is released here.
+                if thread.state == ThreadState::Processing
+                    && storage
+                        .get(thread.id)
+                        .await?
+                        .is_some_and(|thread| thread.state == ThreadState::Processing)
+                {
+                    storage.update_state(thread.id, ThreadState::Idle).await?;
                 }
             }
         }
@@ -2737,6 +2752,93 @@ mod tests {
                 Some(TURN_RECOVERY_REASON.to_owned())
             ]
         );
+    }
+
+    /// Recovery ends an open turn in one write: when the interrupted ending
+    /// cannot be written, its calls and its thread are left as they were for
+    /// the next start-up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recovery_that_cannot_end_a_turn_leaves_its_calls_and_thread() {
+        use swage_storage::store::ToolCallStore;
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let topic = storage.general_scope().await.unwrap();
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap();
+        let thread = ThreadStore::create(
+            &*storage,
+            NewThread {
+                session_id: session.id,
+                agent_id: "gateway".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        storage
+            .update_state(thread.id, ThreadState::Processing)
+            .await
+            .unwrap();
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: "gateway".to_string(),
+                state: TurnState::Processing,
+                user_input: Some("work".to_string()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        storage
+            .create_tool_call(swage_storage::model::NewToolCall {
+                execution: None,
+                turn_id: turn.id,
+                agent_id: "gateway".into(),
+                call_id: "call-1".into(),
+                tool: "shell".into(),
+                arguments: "{}".into(),
+                result: None,
+                model_result: None,
+                status: None,
+                duration_ms: None,
+                truncated: false,
+                total_bytes: None,
+                provider_round: 0,
+                position: 0,
+                parent_call_id: None,
+                display_summary: None,
+            })
+            .await
+            .unwrap();
+        storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER refuse_interruption BEFORE UPDATE OF state ON turns
+                     WHEN NEW.state = 'interrupted'
+                     BEGIN SELECT RAISE(FAIL, 'injected ending failure'); END;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        recover_orphaned_turns(
+            &*storage,
+            &*storage,
+            &MessageRouter::new(storage.clone(), None),
+        )
+        .await
+        .expect_err("the ending cannot be written");
+
+        let turn = storage.get_turn(turn.id).await.unwrap().unwrap();
+        assert_eq!(turn.state, TurnState::Processing);
+        let calls = storage.list_tool_calls_by_turn(turn.id).await.unwrap();
+        assert_eq!(calls[0].status, None);
+        let thread = ThreadStore::get(&*storage, thread.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(thread.state, ThreadState::Processing);
     }
 
     #[tokio::test]

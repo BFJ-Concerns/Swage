@@ -2138,6 +2138,9 @@ impl Agent {
 
             // --- Tool dispatch cycle ---
             let mut round_result_images = Vec::new();
+            // A call the turn ends on — a question nobody answered in time —
+            // is settled in the turn's ending write, not before it.
+            let mut ending_calls = Vec::new();
             let tool_dispatch_result: Result<Vec<ToolResult>, AgentError> = async {
                 let mut tool_results = Vec::with_capacity(round_tool_calls.len());
 
@@ -2413,21 +2416,35 @@ impl Agent {
                         &call.arguments,
                         &dispatch_result.execution,
                     ));
-                    if let Err(error) = self
-                        .storage
-                        .update_tool_call_result(
-                            record.id,
-                            result_content,
-                            &model_result,
-                            &status,
-                            duration_ms as i64,
-                            result_metadata.truncated,
-                            result_metadata.total_bytes,
-                            Some(dispatch_result.execution),
-                            admitted_as.clone(),
-                        )
-                        .await
-                    {
+                    let settled = if interruption.is_some() {
+                        ending_calls.push(swage_storage::model::ToolCallSettlement {
+                            id: record.id,
+                            result: result_content.clone(),
+                            model_result: model_result.clone(),
+                            status: status.clone(),
+                            duration_ms: duration_ms as i64,
+                            truncated: result_metadata.truncated,
+                            total_bytes: result_metadata.total_bytes,
+                            execution: Some(dispatch_result.execution),
+                            admitted_as: admitted_as.clone(),
+                        });
+                        Ok(())
+                    } else {
+                        self.storage
+                            .update_tool_call_result(
+                                record.id,
+                                result_content,
+                                &model_result,
+                                &status,
+                                duration_ms as i64,
+                                result_metadata.truncated,
+                                result_metadata.total_bytes,
+                                Some(dispatch_result.execution),
+                                admitted_as.clone(),
+                            )
+                            .await
+                    };
+                    if let Err(error) = settled {
                         let reason =
                             format!("tool '{}' record could not be settled: {error}", call.name);
                         let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
@@ -2493,6 +2510,7 @@ impl Agent {
                         thread_id,
                         turn.id,
                         reply,
+                        std::mem::take(&mut ending_calls),
                         swage_storage::model::TurnEnding::Interrupted(error.to_string()),
                         &mut reply_events,
                     )
@@ -5016,7 +5034,7 @@ impl Agent {
         let ending = self.failed_ending(explanation, failure);
         if let Err(error) = self
             .storage
-            .end_turn(thread_id, turn_id, None, ending)
+            .end_turn(thread_id, turn_id, None, Vec::new(), ending)
             .await
         {
             tracing::warn!(%turn_id, %error, "failed to mark the turn failed with its reason");
@@ -5136,6 +5154,7 @@ impl Agent {
             execution.thread_id,
             execution.turn_id,
             reply,
+            Vec::new(),
             ending,
             reply_events,
         )
@@ -5183,8 +5202,8 @@ impl Agent {
     }
 
     /// End a turn cut short of its reply: the `reply` it keeps, the calls
-    /// it started, its `ending` and its thread's state go into the record in
-    /// one write, so nothing reads the turn as ended without them. A write
+    /// it started (those in `calls` with the result each was given), its
+    /// `ending` and its thread's state go into the record in one write, so nothing reads the turn as ended without them. A write
     /// that fails leaves the turn open for start-up recovery and says the
     /// record is incomplete.
     async fn end_turn_with_reply(
@@ -5192,13 +5211,14 @@ impl Agent {
         thread_id: Uuid,
         turn_id: Uuid,
         reply: Option<swage_storage::model::AppendMessage>,
+        calls: Vec<swage_storage::model::ToolCallSettlement>,
         ending: swage_storage::model::TurnEnding,
         reply_events: &mut ReplyEvents<'_>,
     ) {
         let content = reply.as_ref().map(|reply| reply.content.clone());
         if let Err(error) = self
             .storage
-            .end_turn(thread_id, turn_id, reply, ending)
+            .end_turn(thread_id, turn_id, reply, calls, ending)
             .await
         {
             tracing::error!(%turn_id, %error, "a turn's ending could not be recorded");
@@ -5263,10 +5283,10 @@ impl Agent {
         let reply = (!partial.is_empty())
             .then(|| self.assistant_reply(thread_id, turn_id, self.scan_output(partial)));
         let ending = match self.interruption.as_ref().and_then(|reason| reason.get()) {
-            Some(reason) => swage_storage::model::TurnEnding::Interrupted(reason.clone()),
+            Some(reason) => swage_storage::model::TurnEnding::ShutDown(reason.clone()),
             None => swage_storage::model::TurnEnding::Cancelled,
         };
-        self.end_turn_with_reply(thread_id, turn_id, reply, ending, reply_events)
+        self.end_turn_with_reply(thread_id, turn_id, reply, Vec::new(), ending, reply_events)
             .await;
         AgentError::Cancelled
     }
