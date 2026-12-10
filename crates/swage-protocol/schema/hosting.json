@@ -1109,7 +1109,9 @@
     "GenerateSecretRequest": {
       "properties": {
         "length": {
+          "description": "Requested total length. Shorter values are raised to the minimum for\nthe material kind. The default is 32 characters.",
           "format": "uint",
+          "maximum": 1024,
           "minimum": 0,
           "type": [
             "integer",

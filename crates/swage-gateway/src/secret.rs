@@ -29,6 +29,8 @@ use swage_storage::{
     store::Storage,
 };
 
+use swage_protocol::hosting::MAX_GENERATED_SECRET_LENGTH;
+
 /// Backend identifiers as stored in `secrets.backend_kind`.
 pub const MANAGED_BACKEND: &str = "managed";
 pub const ENV_BACKEND: &str = "env";
@@ -837,48 +839,40 @@ fn generate_material(
     material_kind: &str,
     requested_length: Option<usize>,
 ) -> Result<String, GatewayError> {
-    let length = requested_length.unwrap_or(32).max(16);
-    match material_kind {
+    const HEX: &[u8] = b"0123456789abcdef";
+    const BASE32: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+    let (prefix, alphabet, min_random) = match material_kind {
         "token" | "provider_key" | "channel_token" | "device_credential" | "plugin_secret" => {
-            Ok(make_alphabetic_secret("swg", length))
+            ("swg-", HEX, 16)
         }
-        "password" => Ok(make_password(length)),
-        "totp_secret" => Ok(make_base32_secret(length.max(20))),
-        other => Err(GatewayError::ValidationError(format!(
-            "secret generation is not supported for '{other}'"
-        ))),
-    }
-}
-
-fn make_alphabetic_secret(prefix: &str, length: usize) -> String {
-    fill_secret(format!("{prefix}-"), length)
-}
-
-fn make_password(length: usize) -> String {
-    fill_secret(format!("Pw!{}-", Uuid::new_v4().simple()), length)
-}
-
-fn fill_secret(mut value: String, length: usize) -> String {
-    while value.len() < length {
-        value.push_str(&Uuid::new_v4().simple().to_string());
-    }
-    value.truncate(length);
-    value
-}
-
-fn make_base32_secret(minimum_length: usize) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-    let mut value = String::new();
-    while value.len() < minimum_length {
-        let bytes = *Uuid::new_v4().as_bytes();
-        for byte in bytes {
-            value.push(ALPHABET[(byte as usize) % ALPHABET.len()] as char);
-            if value.len() == minimum_length {
-                break;
-            }
+        "password" => ("Pw!", HEX, 16),
+        "totp_secret" => ("", BASE32, 20),
+        other => {
+            return Err(GatewayError::ValidationError(format!(
+                "secret generation is not supported for '{other}'"
+            )));
         }
+    };
+    let length = requested_length.unwrap_or(32);
+    if length > MAX_GENERATED_SECRET_LENGTH {
+        return Err(GatewayError::ValidationError(format!(
+            "generated secret length must be at most {MAX_GENERATED_SECRET_LENGTH} characters"
+        )));
     }
-    value
+
+    let length = length.max(prefix.len() + min_random);
+    let mut random = vec![0_u8; length - prefix.len()];
+    rand::fill(random.as_mut_slice());
+    let mut value = String::with_capacity(length);
+    value.push_str(prefix);
+    // Both alphabets have a power-of-two length, so the byte mapping is uniform.
+    value.extend(
+        random
+            .into_iter()
+            .map(|byte| alphabet[usize::from(byte) % alphabet.len()] as char),
+    );
+    Ok(value)
 }
 
 #[cfg(test)]
