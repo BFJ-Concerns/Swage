@@ -2767,6 +2767,24 @@ defaults or the built-in address. Recovery does not read `config.toml` for
 the probe. A successful probe writes recovery metadata and reports the
 existing gateway.
 
+### Data root anchoring
+
+`data_root_lock.rs` holds the data root as an open directory, not a path.
+`DataRootLock::acquire` canonicalises the path once, opens the directory
+without following a link and locks it; `path()` is the resolved path and
+`names_held_directory()` says whether it still names the held directory.
+The gateway process adopts the descriptor `pass_to` hands it
+(`inherited_or_acquire`) and refuses `HoldRefused::Moved` where its own
+path names another directory. A standalone `swage gateway restart` takes
+`DataRootLock::running` before the stop and passes the `RunningRoot` to
+`start::run_with_environment`, which holds that directory;
+`HoldRefused::NotHeld` refuses the restart where nothing holds the
+directory the path names, which includes a gateway of 0.0.2 or earlier. A
+service restart cannot pass a descriptor and starts on the path. A file
+that must be the operator's own is opened with
+`DataRootLock::open_entry`, beneath the descriptor, and checked on the
+descriptor it returns.
+
 ## Wire error contract
 
 A gateway `ApiError` returns `{"code":"<snake_case>","message":"…"}`
@@ -3928,7 +3946,11 @@ value from the override, saved section default and manifest default.
 Model overrides use the same catalogue key as the invocation host's
 `swage.model()` answer, including the selected key of a delegated turn.
 A host without a single catalogue model uses the section defaults.
-Provider adapter calls also use those defaults.
+A provider adapter's `request` and `reply` use the catalogue key of the
+route the provider was built for: `PluginEndpointTranslator` binds it to
+each round and passes both translations one `AdapterRound`. Its `models`
+call, made while an endpoint is listed, selects no model and uses the
+section defaults (`runtime/settings.rs`, `SettingsModel`).
 
 `plugin::reply_control::invoke` runs the handler on a spawned task, so a
 dropped request does not end it. The handler receives `{ content, text }`

@@ -1375,6 +1375,22 @@ gateway's host and port flags with `start` if only that file sets a custom
 binding. A successful probe recovers the metadata and reports the existing
 gateway.
 
+### Which directory is the data root
+
+The data root is a directory, and its path (`SWAGE_HOME`, or `.swage` in
+your home) is how a start finds it. `swage gateway start` resolves every
+link in the path, opens the directory the path then names and holds that
+directory until the gateway stops. `swage gateway restart` takes the
+directory the running gateway holds before stopping it and starts the next
+gateway on the same one, so a link pointed elsewhere, or a directory above
+the root renamed and replaced while the gateway ran, does not move the
+restart to another directory. Where the path no longer names the held
+directory the start is refused, and where no gateway holds the directory
+the path names the restart is refused with the gateway left running; a
+gateway from 0.0.2 or earlier holds nothing, so stop it and start it again
+once. A restart through a systemd service starts on the path as the
+service reads it.
+
 Turns the previous gateway left in flight are interrupted at startup. When
 a top-level turn was waiting on a delegated agent, recovery sends each
 outstanding child outcome to the parent's mailbox under the original
@@ -2369,9 +2385,11 @@ compatible saved default or the manifest default.
 Isolate handlers get the resolved scalar values in
 `context.settings[section][field]`. For a turn, the model is the catalogue
 entry selected for that turn, as reported by `swage.model()`. A delegated
-turn uses its own model. A handler with no single catalogue model, such
-as a provider adapter's functions, receives the section defaults. A queued
-invocation keeps the values it received.
+turn uses its own model. A provider adapter's `request` and `reply` get the
+values of the catalogue entry the round is for. A handler with no single
+catalogue model, such as an adapter's `models` while an endpoint is
+listed, receives the section defaults. A queued invocation keeps the
+values it received.
 
 This package appends the selected reply and an optional note to a file
 chosen in settings.
