@@ -36,7 +36,9 @@
 //!
 //! A release in the 0.x line before this build's is carried, and none
 //! further back: when a release opens a line, the entries of the line
-//! before the previous one leave [`CARRIED`] with their files and modules.
+//! before the previous one leave [`CARRIED`] with their files and modules,
+//! and each joins [`NOT_CARRIED`] under the fingerprint its file gives, so a
+//! store it made is still refused by its name.
 
 mod from_0_0_2;
 
@@ -134,6 +136,33 @@ pub(super) const CARRIED: &[Release] = &[Release {
     step: &from_0_0_2::STEP,
 }];
 
+/// A release whose stores this build knows by their schema and does not
+/// carry forward.
+pub(super) struct PastRelease {
+    pub version: &'static str,
+    /// The fingerprint of a store the release made, in lowercase hex.
+    pub fingerprint: &'static str,
+}
+
+/// The releases a refusal names, newest first: 0.0.1, which no step carries
+/// because nothing runs it, and each release that has left [`CARRIED`].
+pub(super) const NOT_CARRIED: &[PastRelease] = &[PastRelease {
+    version: "0.0.1",
+    fingerprint: "e2ee1b4679cacdf62fde0b763f75655ec10e05efdd2fc825c62f9248d3be0a3b",
+}];
+
+/// The release in [`NOT_CARRIED`] whose stores have `fingerprint`.
+pub(super) fn not_carried(fingerprint: &[u8]) -> Option<&'static str> {
+    let fingerprint: String = fingerprint
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    NOT_CARRIED
+        .iter()
+        .find(|release| release.fingerprint == fingerprint)
+        .map(|release| release.version)
+}
+
 /// The fingerprint of a store each carried release made, in the order of
 /// [`CARRIED`], computed once per process.
 pub(super) fn fingerprints() -> Result<&'static [Vec<u8>], StorageError> {
@@ -184,7 +213,32 @@ mod tests {
     use rusqlite::Connection;
 
     use super::super::{carry, schema};
-    use super::{CARRIED, made_by_release};
+    use super::{CARRIED, NOT_CARRIED, fingerprints, made_by_release, not_carried};
+
+    /// A release a refusal names is told apart from every form this build
+    /// opens, and found by the fingerprint its entry gives.
+    #[test]
+    fn a_release_not_carried_is_named_by_its_fingerprint_alone() {
+        let opened: Vec<&Vec<u8>> = fingerprints()
+            .unwrap()
+            .iter()
+            .chain([schema::expected_fingerprint().unwrap()])
+            .collect();
+        for release in NOT_CARRIED {
+            let fingerprint: Vec<u8> = (0..release.fingerprint.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&release.fingerprint[at..at + 2], 16).unwrap())
+                .collect();
+            assert_eq!(fingerprint.len(), 32, "release {}", release.version);
+            assert!(
+                !opened.contains(&&fingerprint),
+                "release {} is carried or current, not refused",
+                release.version
+            );
+            assert_eq!(not_carried(&fingerprint), Some(release.version));
+        }
+        assert_eq!(not_carried(schema::expected_fingerprint().unwrap()), None);
+    }
 
     /// The check a schema change meets first: it fails, naming each
     /// difference, until the latest release's step says what copying by name

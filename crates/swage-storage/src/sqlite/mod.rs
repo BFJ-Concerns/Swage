@@ -106,6 +106,12 @@ impl SqliteStorage {
         standing::read(path).map(|_| ())
     }
 
+    /// The releases whose stores [`Self::open`] carries forward, oldest
+    /// first.
+    pub fn carried_releases() -> impl Iterator<Item = &'static str> {
+        release_steps::CARRIED.iter().map(|release| release.version)
+    }
+
     /// Open an in-memory database. Primarily used in tests.
     pub fn in_memory() -> Result<Self, StorageError> {
         let conn = Connection::open_in_memory()

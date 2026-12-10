@@ -210,9 +210,15 @@ pub enum StorageError {
     /// The store was built neither from this build's schema definition nor
     /// by a release this build carries forward from (permanent for this
     /// binary). The store belongs to another build and is refused before
-    /// anything is written to it.
-    #[error("store schema is not one this build knows: {message}")]
-    UnknownSchema { message: String },
+    /// anything is written to it. `made_by` names the release whose schema
+    /// the store has, where it is a past release's this build recognises;
+    /// without one the store came from a build of main between releases or
+    /// from a build later than this one.
+    #[error(
+        "store schema is not one this build knows{}",
+        .made_by.as_ref().map(|release| format!(" (made by release {release})")).unwrap_or_default()
+    )]
+    UnknownSchema { made_by: Option<String> },
 
     /// Unique constraint or foreign key violation (permanent).
     #[error("constraint violation: {0}")]

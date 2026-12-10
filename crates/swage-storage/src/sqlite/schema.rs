@@ -25,7 +25,7 @@ pub fn ensure_schema(conn: &Connection) -> Result<(), StorageError> {
         return build_schema(conn);
     }
     if fingerprint(conn)? != *expected_fingerprint()? {
-        return Err(unknown_schema());
+        return Err(unknown_schema(None));
     }
     Ok(())
 }
@@ -41,10 +41,10 @@ pub(super) fn is_empty(conn: &Connection) -> Result<bool, StorageError> {
 }
 
 /// The refusal of a store that neither this definition nor a carried
-/// release's built.
-pub(super) fn unknown_schema() -> StorageError {
+/// release's built, naming the release that made it where it is known.
+pub(super) fn unknown_schema(made_by: Option<&str>) -> StorageError {
     StorageError::UnknownSchema {
-        message: "the store schema does not match this build; rebuild this data root".into(),
+        made_by: made_by.map(str::to_owned),
     }
 }
 
@@ -297,13 +297,10 @@ mod tests {
         let error = open_store(&path)
             .err()
             .expect("the store lacks a table this build reads");
-        match error {
-            StorageError::UnknownSchema { message } => {
-                assert!(message.contains("does not match this build"), "{message}");
-                assert!(message.contains("rebuild this data root"), "{message}");
-            }
-            other => panic!("expected UnknownSchema, got {other:?}"),
-        }
+        assert!(
+            matches!(error, StorageError::UnknownSchema { made_by: None }),
+            "a store no release made is refused without naming one: {error:?}"
+        );
     }
 
     #[test]

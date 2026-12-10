@@ -42,11 +42,15 @@ fn of(conn: &Connection) -> Result<Standing, StorageError> {
     if fingerprint == *schema::expected_fingerprint()? {
         return Ok(Standing::Current);
     }
-    release_steps::fingerprints()?
+    if let Some(release) = release_steps::fingerprints()?
         .iter()
         .position(|release| *release == fingerprint)
-        .map(Standing::MadeBy)
-        .ok_or_else(schema::unknown_schema)
+    {
+        return Ok(Standing::MadeBy(release));
+    }
+    Err(schema::unknown_schema(release_steps::not_carried(
+        &fingerprint,
+    )))
 }
 
 /// A connection that reads the store and writes nothing. A plain read-only
