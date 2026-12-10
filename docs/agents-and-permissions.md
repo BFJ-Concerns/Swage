@@ -764,7 +764,7 @@ give the two ways out:
 
 Until one is taken, an attended conversation under the **Workspace** preset
 asks before a turn runs without sandbox isolation; an attended
-**Read-only** turn fails as an unattended one does. Allowing it lets that turn run, and lets the
+**Read-only** turn fails as an unattended one does. Allowing the question lets that turn run, and lets the
 conversation's later attended turns run without the sandbox, without asking
 again, whenever theirs cannot start; a turn whose sandbox does start still
 runs in it. The approval never reaches unattended work. A refusal leaves

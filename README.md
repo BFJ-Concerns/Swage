@@ -197,7 +197,9 @@ and it waits longer while the restarted gateway carries its store forward.
 When the store was made by an earlier release this build carries forward
 from and needs rebuilding (see [Where things live](#where-things-live)),
 `gateway start` says on its error output that it is carrying the store
-forward, rebuilds it, says when it has, and only then starts the gateway. `swage generate-completion bash` (or `zsh`/`fish`) prints a shell
+forward, rebuilds it, says when it has, and only then starts the gateway.
+
+`swage generate-completion bash` (or `zsh`/`fish`) prints a shell
 completion script.
 
 ### Credentials
