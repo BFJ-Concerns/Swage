@@ -3,6 +3,7 @@ use swage_protocol::client::question::{QuestionPlace, QuestionSubject, Remembere
 use super::*;
 
 use crate::test_support::WorkingDirReadTool;
+use crate::tool::ToolDispatcher;
 use crate::turn::test_support::{answers_at, location_question, tool_question};
 
 fn registered_remote_host(
@@ -146,6 +147,8 @@ fn a_tool_asked_about_by_action_keeps_its_review_whatever_is_remembered_under_it
 #[test]
 fn a_tool_allowed_for_a_topic_is_asked_about_in_every_other_topic() {
     let matching_topic_id = Uuid::new_v4();
+    let tool: Arc<dyn Tool> = Arc::new(crate::tool::file_write::FileWriteTool);
+    let dispatcher = ToolDispatcher::allow_all([tool]);
     let mut config = swage_config::ResolvedConfig::default();
     config.runtime.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
@@ -163,7 +166,7 @@ fn a_tool_allowed_for_a_topic_is_asked_about_in_every_other_topic() {
             &config,
             &config,
             &answers_at(&place, tool_question("file_write"), remembered_for),
-            &swage_tool::registry::ToolRegistry::new(),
+            dispatcher.registry(),
         )
     };
 
@@ -182,6 +185,8 @@ fn a_tool_allowed_for_a_topic_is_asked_about_in_every_other_topic() {
 #[test]
 fn a_tool_allowed_for_a_session_is_asked_about_in_every_other_session() {
     let granting_session_id = Uuid::new_v4();
+    let tool: Arc<dyn Tool> = Arc::new(crate::tool::file_write::FileWriteTool);
+    let dispatcher = ToolDispatcher::allow_all([tool]);
     let mut config = swage_config::ResolvedConfig::default();
     config.runtime.tools.permissions.require_approval =
         vec![swage_config::model::RequireApprovalEntry::Simple(
@@ -199,7 +204,7 @@ fn a_tool_allowed_for_a_session_is_asked_about_in_every_other_session() {
             &config,
             &config,
             &answers_at(&place, tool_question("file_write"), remembered_for),
-            &swage_tool::registry::ToolRegistry::new(),
+            dispatcher.registry(),
         )
     };
 
