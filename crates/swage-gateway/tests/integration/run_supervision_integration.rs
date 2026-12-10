@@ -401,6 +401,7 @@ async fn operator_runs_survive_restart_with_durable_history() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    assert!(body["detail"].get("kind").is_none());
     let detail: RunDetailResponse = serde_json::from_value(body).unwrap();
     assert_eq!(detail.run.kind, RunKind::ScheduleRun);
     assert_eq!(detail.run.topic_id, None);
@@ -450,6 +451,13 @@ async fn operator_turn_runs_hide_the_general_scope_and_reject_the_wrong_kind() {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
+    let (status, _) = get_json(
+        &router,
+        &format!("/api/operator/runs/unknown/{}", user_turn.id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
     let (status, list) = get_json(&router, "/api/operator/runs").await;
     assert_eq!(status, StatusCode::OK);
     let runs = run_status_by_id(&list);
@@ -461,19 +469,16 @@ async fn operator_turn_runs_hide_the_general_scope_and_reject_the_wrong_kind() {
         let (status, detail) = get_json(&router, &format!("/api/operator/runs/{kind}/{id}")).await;
         assert_eq!(status, StatusCode::OK);
         assert!(detail["run"]["topic_id"].is_null());
-        assert_eq!(detail["detail"]["kind"], kind);
+        assert_eq!(detail["run"]["kind"], kind);
+        assert!(detail["detail"].get("kind").is_none());
         let detail: RunDetailResponse = serde_json::from_value(detail).unwrap();
-        match detail.detail {
-            RunDetail::UserTurn(payload) => {
-                assert_eq!(detail.run.kind, RunKind::UserTurn);
-                assert_eq!(payload.parent_turn_id, None);
-            }
-            RunDetail::DelegatedTurn(payload) => {
-                assert_eq!(detail.run.kind, RunKind::DelegatedTurn);
-                assert_eq!(payload.parent_turn_id, Some(user_turn.id));
-            }
-            RunDetail::ScheduleRun(_) => panic!("expected turn run detail"),
-        }
+        let RunDetail::Turn(payload) = detail.detail else {
+            panic!("expected turn run detail");
+        };
+        assert_eq!(
+            payload.parent_turn_id,
+            (id == delegated_turn.id).then_some(user_turn.id)
+        );
     }
 }
 
