@@ -9,7 +9,7 @@ use swage_protocol::client::workflow::{
 };
 use swage_storage::{
     AgentDefinitionStore, AuditStore, ContextSnapshotStore, NewWorkflowRun, SessionStore,
-    SqliteStorage, Storage, TaskDefinitionStore, TopicStore, TurnStore, WorkflowStore,
+    SqliteStorage, Storage, TaskDefinitionStore, ThreadStore, TopicStore, TurnStore, WorkflowStore,
 };
 use swage_workflow::{
     AgentCallRequest, AgentSessionRef, ResolvedWorkerPlacement, WorkflowHostError,
@@ -33,6 +33,7 @@ use crate::workflow::host::HostCommand;
 use crate::workflow::journal::journal_wire;
 use crate::workflow::resumption::resume_run;
 use crate::workflow::run_projection::get_run;
+use crate::workflow::staged_pauses::{PAUSE_BEFORE_AGENT_CALL_DEADLINE, workflow_pause_test_hook};
 use crate::workflow::start::{source_hash, start_inline_run};
 use crate::workflow::test_support::{
     ScriptedRecordingProvider, WorkflowTestApi, fallback_test_config, fallback_test_state,
@@ -747,15 +748,31 @@ async fn workflow_journal_preserves_and_recomposes_call_scoped_context() {
                 1,
             )),
         );
-        // Each call reads the clock when it is composed, so the two calls'
-        // times may differ by a second.
-        if let Some(current_time) = report["elements"].as_array_mut().and_then(|elements| {
-            elements
-                .iter_mut()
-                .find(|element| element["name"] == "current_time")
-        }) {
-            current_time["full_text"] = Value::String("<call time>".to_owned());
-        }
+        // Each call's turn begins at its own time, which its opening
+        // message carries, so the two calls' times may differ by a second.
+        let history = report["elements"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|element| element["name"] == "history")
+            .expect("history element");
+        let thread = storage
+            .list_by_session(result.session_id.expect("session id"))
+            .await
+            .expect("call threads")
+            .remove(0);
+        let turn = storage
+            .list_turns_by_thread(thread.id)
+            .await
+            .expect("call turns")
+            .remove(0);
+        let time = swage_context::turn_time::turn_time_text(turn.created_at);
+        let text = history["full_text"].as_str().expect("history text");
+        assert!(
+            text.contains(&time),
+            "the call's opening carries its time: {text}"
+        );
+        history["full_text"] = Value::String(text.replace(&time, "<call time>"));
         reports.push(report);
     }
     assert_ne!(
@@ -1682,9 +1699,14 @@ async fn timed_out_agent_call_is_cancelled_journalled_and_replayed_without_reinv
         None,
     );
 
+    // Let the worker reach the provider before starting its real deadline.
+    // The provider holds the request open until the call is cancelled.
+    let deadline = workflow_pause_test_hook::install(PAUSE_BEFORE_AGENT_CALL_DEADLINE, run.id);
     launch_existing_run(state.clone(), run.clone(), source.into(), None)
         .await
         .expect("launch timed workflow run");
+    wait_for_provider_requests(&provider, 1).await;
+    deadline.release.add_permits(1);
     wait_for_terminal(&state, run.id).await;
 
     let failed_run = storage
@@ -1826,9 +1848,11 @@ async fn parent_cancellation_wins_over_a_configured_agent_call_timeout() {
         .find(|entry| entry.kind == "terminal_budget")
         .expect("terminal budget entry");
     assert_eq!(terminal.status, "completed");
-    assert_eq!(terminal.result.as_ref().unwrap()["spent"], 0);
-    assert_eq!(terminal.result.as_ref().unwrap()["remaining"], 10);
-    assert_eq!(terminal.result.as_ref().unwrap()["closing_remaining"], 4);
+    let reading = terminal.result.as_ref().expect("terminal budget reading");
+    assert_eq!(reading["spent"], 0);
+    assert_eq!(reading["usage_unavailable_calls"], 1);
+    assert_eq!(reading["remaining"], Value::Null);
+    assert_eq!(reading["closing_remaining"], Value::Null);
     assert_eq!(
         journal
             .iter()
@@ -2298,7 +2322,7 @@ async fn declared_fallback_model_retries_only_before_output_and_records_the_serv
             requests[0]
                 .messages
                 .iter()
-                .filter(|message| message.text_content() == "answer")
+                .filter(|message| { crate::test_support::said(message) == "answer" })
                 .count(),
             1,
             "an unknown primary must pass the original prompt to its fallback exactly once"
@@ -2391,7 +2415,7 @@ async fn declared_fallback_model_retries_only_before_output_and_records_the_serv
             requests[1]
                 .messages
                 .iter()
-                .filter(|message| message.text_content() == "answer")
+                .filter(|message| { crate::test_support::said(message) == "answer" })
                 .count(),
             1,
             "the fallback must reuse the primary prompt rather than append it again"

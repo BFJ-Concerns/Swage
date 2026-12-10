@@ -211,7 +211,7 @@ pub(crate) fn recovered_model_result(record: &swage_storage::ToolCallRecord) -> 
     })
 }
 
-/// Resolve a stored tool-call reference (`tool_call:<turn>:<call>:result`)
+/// Resolve a stored tool-call reference (`tool_call:<turn>:<call>[:<record>]:result`)
 /// to the call it names, provided the call belongs to the invoking thread. A malformed reference is refused before anything is read.
 /// A reference to a missing call or to another thread is reported as
 /// unavailable.
@@ -257,9 +257,27 @@ pub(crate) async fn stored_tool_call_in_current_thread(
         return Err(unavailable_reference(tool_name));
     }
 
-    gateway_ctx
-        .storage()
-        .get_tool_call_by_turn_and_call_id(parsed.turn_id, &parsed.call_id)
+    let storage = gateway_ctx.storage();
+    // The call's own record, where the reference names one that is this
+    // call of this turn; two calls of a turn can share a call id.
+    if let Some(record_id) = parsed.record_id {
+        let named = storage
+            .get_tool_call(record_id)
+            .await
+            .map_err(storage_error(tool_name))?
+            .filter(|call| call.turn_id == parsed.turn_id && call.call_id == parsed.call_id);
+        if let Some(call) = named {
+            return Ok(call);
+        }
+    }
+    // A reference that names no record, or whose call id itself ends in
+    // what read as one, names the call by its turn and call id.
+    let call_id = match parsed.record_id {
+        Some(record_id) => format!("{}:{record_id}", parsed.call_id),
+        None => parsed.call_id,
+    };
+    storage
+        .get_tool_call_by_turn_and_call_id(parsed.turn_id, &call_id)
         .await
         .map_err(storage_error(tool_name))?
         .ok_or_else(|| unavailable_reference(tool_name))
@@ -409,6 +427,47 @@ mod tests {
         );
     }
 
+    /// Two calls of a turn that share a call id each read back their own
+    /// result and outcome by the reference their replay gives; a reference
+    /// that names no record reads the first of them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn calls_sharing_an_id_each_read_back_their_own_result() {
+        let (storage, session_id, current_turn_id, referenced_turn_id) = test_turns().await;
+        let first = storage
+            .create_tool_call(new_call(referenced_turn_id, "same", Some("FIRST".into())))
+            .await
+            .unwrap();
+        let second = storage
+            .create_tool_call(NewToolCall {
+                status: Some("error".into()),
+                ..new_call(referenced_turn_id, "same", Some("SECOND".into()))
+            })
+            .await
+            .unwrap();
+        let ctx = gateway_context(Arc::clone(&storage), session_id, current_turn_id).await;
+        let read = |record| {
+            let reference = tool_result_reference(&referenced_turn_id.to_string(), "same", record);
+            let ctx = &ctx;
+            async move {
+                ToolResultReadTool {
+                    max_output_bytes: 1_000,
+                }
+                .execute(json!({ "reference": reference }), ctx)
+                .await
+                .unwrap()
+            }
+        };
+
+        let output = read(Some(second.id)).await;
+        assert_eq!(output["output"], "SECOND");
+        assert_eq!(output["status"], "error");
+        let output = read(Some(first.id)).await;
+        assert_eq!(output["output"], "FIRST");
+        assert_eq!(output["status"], "success");
+        let output = read(None).await;
+        assert_eq!(output["output"], "FIRST");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn reads_referenced_tool_result_in_current_thread() {
         let (storage, session_id, current_turn_id, referenced_turn_id) = test_turns().await;
@@ -421,7 +480,7 @@ mod tests {
             .await
             .unwrap();
         let ctx = gateway_context(Arc::clone(&storage), session_id, current_turn_id).await;
-        let reference = tool_result_reference(&referenced_turn_id.to_string(), "call_1");
+        let reference = tool_result_reference(&referenced_turn_id.to_string(), "call_1", None);
 
         let output = ToolResultReadTool {
             max_output_bytes: 1_000,
@@ -450,7 +509,7 @@ mod tests {
             .await
             .unwrap();
         let ctx = gateway_context(storage, session_id, current_turn_id).await;
-        let reference = tool_result_reference(&referenced_turn_id.to_string(), "call_1");
+        let reference = tool_result_reference(&referenced_turn_id.to_string(), "call_1", None);
         let error = ToolResultReadTool {
             max_output_bytes: 1_000,
         }
@@ -485,7 +544,7 @@ mod tests {
         };
 
         let mut arguments = json!({
-            "reference": tool_result_reference(&referenced_turn_id.to_string(), "call_1")
+            "reference": tool_result_reference(&referenced_turn_id.to_string(), "call_1", None)
         });
         let mut read = String::new();
         let mut parts = 0;
@@ -520,7 +579,7 @@ mod tests {
         ));
         storage.create_tool_call(call).await.unwrap();
         let ctx = gateway_context(Arc::clone(&storage), session_id, current_turn_id).await;
-        let reference = tool_result_reference(&referenced_turn_id.to_string(), "call_1");
+        let reference = tool_result_reference(&referenced_turn_id.to_string(), "call_1", None);
 
         let output = ToolResultReadTool {
             max_output_bytes: 1_000,
@@ -566,7 +625,7 @@ mod tests {
             .await
             .unwrap();
         let ctx = gateway_context(Arc::clone(&storage), session_id, current_turn_id).await;
-        let reference = tool_result_reference(&referenced_turn_id.to_string(), "call_1");
+        let reference = tool_result_reference(&referenced_turn_id.to_string(), "call_1", None);
 
         let output = ToolResultReadTool {
             max_output_bytes: 1_000,
@@ -593,6 +652,10 @@ mod tests {
             ))
             .await
             .unwrap();
+        storage
+            .update_turn_state(current_turn_id, TurnState::Completed)
+            .await
+            .unwrap();
         let other_thread = ThreadStore::create(
             storage.as_ref(),
             NewThread {
@@ -613,7 +676,7 @@ mod tests {
             .await
             .unwrap();
         let ctx = gateway_context(Arc::clone(&storage), session_id, other_turn.id).await;
-        let reference = tool_result_reference(&referenced_turn_id.to_string(), "call_1");
+        let reference = tool_result_reference(&referenced_turn_id.to_string(), "call_1", None);
 
         let error = ToolResultReadTool {
             max_output_bytes: 1_000,
@@ -680,15 +743,9 @@ mod tests {
             .unwrap();
         storage
             .create_message(NewMessage {
-                thread_id: parent_thread.id,
-                attachments: Vec::new(),
                 turn_id: Some(parent_turn.id),
-                role: Role::User,
-                origin: swage_storage::MessageOrigin::User,
-                delivered: false,
-                content: "read it".into(),
-                position: 0,
                 agent_id: "agent-a".into(),
+                ..swage_storage::fixtures::new_message(parent_thread.id, Role::User, "read it", 0)
             })
             .await
             .unwrap();
@@ -702,15 +759,9 @@ mod tests {
             .unwrap();
         let assistant_message = storage
             .create_message(NewMessage {
-                thread_id: parent_thread.id,
-                attachments: Vec::new(),
                 turn_id: Some(parent_turn.id),
-                role: Role::Assistant,
-                origin: swage_storage::MessageOrigin::Assistant,
-                delivered: false,
-                content: "done".into(),
-                position: 1,
                 agent_id: "agent-a".into(),
+                ..swage_storage::fixtures::new_message(parent_thread.id, Role::Assistant, "done", 1)
             })
             .await
             .unwrap();
@@ -737,7 +788,7 @@ mod tests {
             .await
             .unwrap();
         let ctx = gateway_context(Arc::clone(&storage), session.id, current_turn.id).await;
-        let reference = tool_result_reference(&child_turn.id.to_string(), "call_1");
+        let reference = tool_result_reference(&child_turn.id.to_string(), "call_1", None);
 
         let output = ToolResultReadTool {
             max_output_bytes: 1_000,

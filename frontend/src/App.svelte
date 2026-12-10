@@ -452,14 +452,15 @@
   // ---------------------------------------------------------------------------
   // Links, session selectors and browser history share the same loading path.
 
-  function handleRouteChange(route: Route): void {
+  function handleRouteChange(route: Route, threadReplaced: boolean): void {
     const leavingSurface = currentRoute.surfaceId !== null &&
       currentRoute.conversationId === route.conversationId;
     currentRoute = route;
     notFound = route.notFound;
     // A URL that names a surface means the work surface: the pane opens the
-    // surface once the session is in view.
-    if (route.conversationId && route.conversationId === conversationStore.activeConversation?.id) {
+    // surface once the session is in view. A switch of thread keeps the pane
+    // the person was in, whatever the address names.
+    if (!threadReplaced && route.conversationId && route.conversationId === conversationStore.activeConversation?.id) {
       if (route.surfaceId) activeSurface = "surfaces";
       else if (leavingSurface) activeSurface = "conversation";
       else keepSurfaceForConversation();

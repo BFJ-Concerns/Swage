@@ -11,7 +11,8 @@
 use std::path::Path;
 
 use swage_protocol::client::plugin::{
-    PluginInstallEnablement, PluginListResponse, PluginProvenance, PluginSummary,
+    PlacedProviderWrapper, PluginInstallEnablement, PluginListResponse, PluginProvenance,
+    PluginSummary, ProviderCallPlacement,
 };
 use swage_protocol::client::turn_graph::DeclaredPlacement;
 use uuid::Uuid;
@@ -19,23 +20,47 @@ use uuid::Uuid;
 use super::PluginServiceError;
 use crate::state::AppState;
 
-/// Every installed plugin, each with what became of its placements.
+/// Every installed plugin, each with what became of its placements, and
+/// what stands around the install's provider calls.
 pub async fn list(state: &AppState) -> Result<PluginListResponse, PluginServiceError> {
     let mut response = state.plugins.list().await?;
     let composed = state.turn_graph.placements().await;
     for summary in &mut response.plugins {
         attach_outcomes(summary, &composed);
     }
+    response.provider_calls = provider_call_placement(state);
     Ok(response)
+}
+
+/// The placement the gateway started with, each wrapper with whether it
+/// can be met now.
+fn provider_call_placement(state: &AppState) -> ProviderCallPlacement {
+    ProviderCallPlacement {
+        file: swage_config::ProviderCallPlacement::path(&state.config_root)
+            .display()
+            .to_string(),
+        wrappers: state
+            .provider_calls
+            .as_ref()
+            .map(|wrapper| wrapper.placement())
+            .unwrap_or_default()
+            .iter()
+            .map(|placed| PlacedProviderWrapper {
+                plugin: placed.plugin.clone(),
+                wrapper: placed.wrapper.clone(),
+                revision: placed.revision,
+                problem: state.plugins.placement_problem(placed),
+            })
+            .collect(),
+    }
 }
 
 /// Install the package at `source` on this host as a new revision of
 /// its plugin, then enable it as `enable` says. `session_id` names the
 /// session the change is recorded against; none for the settings surface.
 ///
-/// A topic that does not exist refuses the request before anything is
-/// installed. An install whose enabling then fails stands, and the error
-/// says so.
+/// A topic must exist before anything is installed. The revision and
+/// requested enablement commit together.
 pub async fn install(
     state: &AppState,
     source: &Path,
@@ -47,35 +72,21 @@ pub async fn install(
             "source_path must name the package directory".to_owned(),
         ));
     }
-    let scope = match enable {
-        PluginInstallEnablement::Install => Some(None),
-        PluginInstallEnablement::Topic { topic_id } => {
-            require_topic(state, topic_id).await?;
-            Some(Some(topic_id))
-        }
-        PluginInstallEnablement::Unchanged => None,
-    };
+    if let PluginInstallEnablement::Topic { topic_id } = enable {
+        require_topic(state, topic_id).await?;
+    }
     let reserved = super::built_in_tool_names(state);
     let installing = state.plugins.install_lock.lock().await;
-    let installed = state
+    let summary = state
         .plugins
-        .install_from(source, &reserved, session_id, PluginProvenance::Installed)
+        .install_from(
+            source,
+            &reserved,
+            session_id,
+            PluginProvenance::Installed,
+            enable,
+        )
         .await?;
-    let summary = match scope {
-        None => installed,
-        Some(topic_id) => state
-            .plugins
-            .set_enablement_locked(&installed.name, topic_id, true, session_id)
-            .await
-            .map_err(|error| {
-                PluginServiceError::Incomplete(format!(
-                    "plugin '{}' revision {} is installed, but enabling it for {} failed: {error}",
-                    installed.name,
-                    installed.revision,
-                    scope_label(topic_id)
-                ))
-            })?,
-    };
     drop(installing);
     Ok(with_placements(state, summary).await)
 }
@@ -109,7 +120,7 @@ pub async fn with_placements(state: &AppState, mut summary: PluginSummary) -> Pl
     summary
 }
 
-/// How a scope reads in a message: the install, or one topic.
+/// How an enablement scope reads in a message.
 pub fn scope_label(topic_id: Option<Uuid>) -> String {
     topic_id.map_or_else(
         || "the install".to_owned(),

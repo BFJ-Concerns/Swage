@@ -35,5 +35,6 @@ tracing = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+swage-tool = { path = "../swage-tool", features = ["test-fixtures"] }
 chrono = { workspace = true }
 tempfile = { workspace = true }

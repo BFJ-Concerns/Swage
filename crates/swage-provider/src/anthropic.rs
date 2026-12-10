@@ -318,6 +318,20 @@ enum MessageContent {
     Blocks(Vec<serde_json::Value>),
 }
 
+impl MessageContent {
+    /// The content as blocks, a plain text becoming one text block.
+    fn into_blocks(self) -> Vec<serde_json::Value> {
+        match self {
+            Self::Text(text) => vec![serde_json::json!({ "type": "text", "text": text })],
+            Self::Blocks(blocks) => blocks,
+        }
+    }
+
+    fn take_blocks(&mut self) -> Vec<serde_json::Value> {
+        std::mem::replace(self, Self::Blocks(Vec::new())).into_blocks()
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct AnthropicMessage {
     role: String,
@@ -629,20 +643,22 @@ async fn forward_anthropic_stream(
                 if tx.send(witness.witness_chunk()).is_err() {
                     return;
                 }
-                let _ = tx.send(StreamChunk::Error {
-                    message: error.to_string(),
-                });
-                return;
+                return crate::http::end_reply(
+                    &tx,
+                    sse_stream.as_mut(),
+                    crate::http::failure_chunk(error),
+                )
+                .await;
             }
             Ok(event) => event,
         };
 
         if let Err(error) = witness.observe(&event) {
             let _ = tx.send(witness.witness_chunk());
-            let _ = tx.send(StreamChunk::Error {
+            let error = StreamChunk::Error {
                 message: format!("failed to parse Anthropic SSE payload: {error}"),
-            });
-            return;
+            };
+            return crate::http::end_reply(&tx, sse_stream.as_mut(), error).await;
         }
         if let Some(growth) = witness.witness.usage.clone().and_then(|u| usage.growth(u))
             && tx.send(StreamChunk::Usage(growth)).is_err()
@@ -664,8 +680,7 @@ async fn forward_anthropic_stream(
                 if tx.send(witness.witness_chunk()).is_err() {
                     return;
                 }
-                let _ = tx.send(chunk);
-                return;
+                return crate::http::end_reply(&tx, sse_stream.as_mut(), chunk).await;
             }
             if tx.send(chunk).is_err() {
                 return;
@@ -683,13 +698,18 @@ async fn forward_anthropic_stream(
                 if tx.send(witness.witness_chunk()).is_err() {
                     return;
                 }
-                let _ = tx.send(chunk);
-                return;
+                return crate::http::end_reply(&tx, sse_stream.as_mut(), chunk).await;
             }
             if tx.send(chunk).is_err() {
                 return;
             }
         }
+    }
+
+    if stopped && let Err(error) = crate::http::read_to_end(sse_stream.as_mut()).await {
+        let _ = tx.send(witness.witness_chunk());
+        let _ = tx.send(crate::http::failure_chunk(error));
+        return;
     }
 
     // A tool call the output limit cut off ends with its block left open, or
@@ -983,6 +1003,7 @@ impl AnthropicProvider {
             self.config.base_url.clone(),
             self.build_headers(),
             stream,
+            self.config.call_wrapper().cloned(),
         )
     }
 
@@ -1158,7 +1179,56 @@ impl AnthropicProvider {
             })
             .collect();
 
-        (system, wire_messages)
+        (system, Self::one_message_per_turn(wire_messages))
+    }
+
+    /// `messages` as the Messages API takes them: no message or text block
+    /// without words in it, which it refuses and which a message holding
+    /// only another provider's reasoning leaves once that is taken out; and
+    /// one message for each run of messages of one role, which interrupted
+    /// tool rounds, notices and deliveries put side by side. A joined user
+    /// message opens with its tool results and a joined assistant message
+    /// with its thinking, where the API reads them.
+    fn one_message_per_turn(messages: Vec<AnthropicMessage>) -> Vec<AnthropicMessage> {
+        let has_words = |block: &serde_json::Value| {
+            block.get("type").and_then(serde_json::Value::as_str) != Some("text")
+                || block
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|text| !text.trim().is_empty())
+        };
+        let mut joined: Vec<AnthropicMessage> = Vec::with_capacity(messages.len());
+        for message in messages {
+            let content = match message.content {
+                MessageContent::Text(text) if text.trim().is_empty() => continue,
+                MessageContent::Text(text) => MessageContent::Text(text),
+                MessageContent::Blocks(blocks) => {
+                    let blocks: Vec<_> = blocks.into_iter().filter(has_words).collect();
+                    if blocks.is_empty() {
+                        continue;
+                    }
+                    MessageContent::Blocks(blocks)
+                }
+            };
+            match joined.last_mut() {
+                Some(previous) if previous.role == message.role => {
+                    let mut blocks = previous.content.take_blocks();
+                    blocks.extend(content.into_blocks());
+                    let leads = |block: &serde_json::Value| {
+                        let kind = block.get("type").and_then(serde_json::Value::as_str);
+                        matches!(kind, Some("tool_result" | "thinking" | "redacted_thinking"))
+                    };
+                    let (leading, rest): (Vec<_>, Vec<_>) = blocks.into_iter().partition(leads);
+                    previous.content =
+                        MessageContent::Blocks(leading.into_iter().chain(rest).collect());
+                }
+                _ => joined.push(AnthropicMessage {
+                    role: message.role,
+                    content,
+                }),
+            }
+        }
+        joined
     }
 
     /// A message's content, opened by the thinking that led to it where
@@ -1317,6 +1387,7 @@ impl AnthropicProvider {
         model: &str,
     ) -> (Option<String>, Vec<AnthropicMessage>) {
         let messages = self.config.messages_for_model(messages);
+        let messages = crate::transcript::portable_call_ids(&messages);
         Self::to_anthropic_messages(&messages, &|kept| {
             self.config.sends_back(
                 kept,
@@ -1674,7 +1745,7 @@ impl LlmProvider for AnthropicProvider {
             let client = match client {
                 Ok(client) => client,
                 Err(error) => {
-                    let _ = tx.send(crate::http::client_build_failure(error));
+                    let _ = tx.send(crate::http::failure_chunk(error));
                     return;
                 }
             };
@@ -1683,11 +1754,9 @@ impl LlmProvider for AnthropicProvider {
                 .await
             {
                 Ok(s) => s,
-                Err(e) => {
-                    stated_output_limits.learn_from_refusal(caller, &body, &e);
-                    let _ = tx.send(StreamChunk::Error {
-                        message: e.to_string(),
-                    });
+                Err(error) => {
+                    stated_output_limits.learn_from_refusal(caller, &body, &error);
+                    let _ = tx.send(crate::http::failure_chunk(error));
                     return;
                 }
             };
@@ -3162,6 +3231,45 @@ mod tests {
         assert_eq!(user_blocks[0]["type"], "tool_result");
         assert_eq!(user_blocks[0]["tool_use_id"], "toolu_01");
         assert_eq!(user_blocks[0]["content"], "/workspace");
+    }
+
+    /// Another provider's conversation reaches the Messages API as it takes
+    /// one: the reply that held only that provider's reasoning left out,
+    /// each run of one role one message, the older tool shapes as
+    /// `tool_use` and `tool_result` blocks, and the call's id in a form the
+    /// API accepts, the same on call and result.
+    #[test]
+    fn another_providers_conversation_is_sent_as_the_messages_api_takes_it() {
+        let provider = AnthropicProvider::from_config(crate::test_support::local_provider_config());
+        let body = provider.provider_request_snapshot(
+            &crate::test_support::another_providers_conversation(),
+            false,
+        )["body"]
+            .clone();
+        let messages = body["messages"].as_array().unwrap();
+        let roles: Vec<&str> = messages
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["user", "assistant", "user"], "{body:#}");
+        let opening = messages[0]["content"].as_array().unwrap();
+        let texts: Vec<&str> = opening
+            .iter()
+            .map(|b| b["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(texts, ["Start.", "Read a.", "Then say what it holds."]);
+        let call = &messages[1]["content"][0];
+        assert_eq!(call["type"], "tool_use");
+        let id = call["id"].as_str().unwrap();
+        assert_ne!(id, crate::test_support::FOREIGN_CALL_ID);
+        assert!(
+            id.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        );
+        let answer = messages[2]["content"].as_array().unwrap();
+        assert_eq!(answer[0]["type"], "tool_result");
+        assert_eq!(answer[0]["tool_use_id"], id);
+        assert_eq!(answer[1]["text"], "A notice.");
     }
 
     fn kept_thinking(provider: &str, model: &str, signature: &str) -> NativeReasoning {

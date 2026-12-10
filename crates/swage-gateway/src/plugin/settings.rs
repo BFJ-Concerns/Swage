@@ -8,7 +8,7 @@ use swage_protocol::client::plugin::{
     PluginSettingValue, PluginSettingsDimension, PluginSettingsEdit, PluginSettingsSection,
     PluginSettingsSectionValues, SavePluginSettingsSection,
 };
-use swage_storage::PluginSettingsRecord;
+use swage_storage::{PluginSettingsRecord, model::plugin_settings_audit_state};
 
 use super::{ActivePlugin, InstalledPlugin, PluginService, PluginServiceError};
 use crate::config_change::{ConfigChange, ConfigChangeCaller, config_change_event};
@@ -140,27 +140,14 @@ fn settings_state(
     target: Target<'_>,
     origin: &str,
 ) -> serde_json::Value {
-    let fields: serde_json::Map<String, serde_json::Value> = section
-        .fields
-        .iter()
-        .map(|(name, field)| {
-            (
-                name.clone(),
-                serde_json::json!({ "label": field.label, "value": read.values.get(name) }),
-            )
-        })
-        .collect();
-    let mut state = serde_json::json!({
-        "revision": read.revision,
-        "section": section.name,
-        "label": section.label,
-        "values": origin,
-        "fields": fields,
-    });
-    if let Some((dimension, key)) = target {
-        state["target"] = serde_json::json!({ "dimension": dimension, "key": key });
-    }
-    state
+    plugin_settings_audit_state(
+        &section.name,
+        Some(section),
+        &serde_json::json!(read.values),
+        read.revision,
+        target.map(|(dimension, key)| (dimension.as_str(), key)),
+        origin,
+    )
 }
 
 impl PluginService {

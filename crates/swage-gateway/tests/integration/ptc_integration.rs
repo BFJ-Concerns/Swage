@@ -126,7 +126,8 @@ async fn ptc_state(
 
     // Build the sub-dispatcher: echo and shell, but NOT python_execute.
     // This prevents recursion when Python code dispatches sub-tool calls.
-    let echo_tool: Arc<dyn swage_gateway::tool::Tool> = Arc::new(EchoTool);
+    let echo_tool: Arc<dyn swage_gateway::tool::Tool> =
+        Arc::new(swage_tool::fixtures::EchoTool::requiring_text().returning_text_under("output"));
     let shell_tool: Arc<dyn swage_gateway::tool::Tool> = Arc::new(MockShellTool);
     // Create the PythonExecuteTool with access to sub-tools and storage.
     let runtime =
@@ -204,33 +205,6 @@ async fn serve_ptc_state(
 }
 
 /// Mock tool echoing its "text" argument — sub-tool target in PTC tests.
-struct EchoTool;
-
-#[async_trait]
-impl swage_gateway::tool::Tool for EchoTool {
-    fn name(&self) -> &str {
-        "echo"
-    }
-    fn description(&self) -> &str {
-        "Echo the input back"
-    }
-    fn parameters(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": { "text": { "type": "string" } },
-            "required": ["text"]
-        })
-    }
-    async fn execute(
-        &self,
-        arguments: serde_json::Value,
-        _ctx: &dyn swage_tool::context::ToolContext,
-    ) -> Result<serde_json::Value, swage_core::ToolError> {
-        let text = arguments["text"].as_str().unwrap_or("").to_string();
-        Ok(json!({"output": text}))
-    }
-}
-
 /// Mock shell tool — simulates the real `shell` tool for PTC tests.
 ///
 /// Python code calls `swage.shell("echo hello")["output"]`, which dispatches

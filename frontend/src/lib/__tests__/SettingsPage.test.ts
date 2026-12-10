@@ -71,6 +71,7 @@ vi.mock("../api/workflows", () => ({
 
 vi.mock("../api/plugins", () => ({
   listPlugins: vi.fn(async () => []),
+  listProviderCallWrappers: vi.fn(async () => ({ file: "", wrappers: [] })),
   getPluginSettingsSection: vi.fn(async () => ({ revision: 1, values: { mode: "normal" }, overridden: false })),
 }));
 
@@ -814,6 +815,26 @@ describe("SettingsPage", () => {
     expect(document.querySelector('form[aria-label="quick-route"]')).not.toBeNull();
     expect(document.querySelector('form[aria-label="slow-route"]')).not.toBeNull();
     expect(pluginsApi.getPluginSettingsSection).toHaveBeenCalledWith("tuned", "editing", "slow-route");
+  });
+
+  it("shows what stands around every provider call, and where it is set, without a control to change it", async () => {
+    vi.mocked(pluginsApi.listProviderCallWrappers).mockResolvedValueOnce({
+      file: "/home/person/.swage/provider-calls.toml",
+      wrappers: [
+        { plugin: "attested-calls", wrapper: "attested", revision: 2, problem: null },
+        { plugin: "sealed-calls", wrapper: "sealed", revision: 3, problem: "the wrapper 'sealed' of plugin 'sealed-calls' placed around provider calls in provider-calls.toml is not installed" },
+      ],
+    });
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const placement = document.querySelector<HTMLElement>('[aria-label="Around every provider call"]')!;
+    expect([...placement.querySelectorAll("li .name")].map((name) => name.textContent)).toEqual([
+      "attested · attested-calls · revision 2",
+      "sealed · sealed-calls · revision 3",
+    ]);
+    expect(placement.textContent).toContain("/home/person/.swage/provider-calls.toml");
+    expect(placement.querySelector('[role="alert"]')?.textContent).toContain("is not installed");
+    expect(placement.querySelectorAll("button, input, select")).toHaveLength(0);
   });
 
   it("offers no plugin kind while no installed plugin declares an adapter", async () => {

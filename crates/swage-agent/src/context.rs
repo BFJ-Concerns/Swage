@@ -171,6 +171,10 @@ impl ToolContext for AgentToolContext {
         self.call_id.as_deref()
     }
 
+    fn tool_call_record_id(&self) -> Option<uuid::Uuid> {
+        self.tool_call_record_id
+    }
+
     fn turn_id(&self) -> Option<uuid::Uuid> {
         self.turn_id
     }

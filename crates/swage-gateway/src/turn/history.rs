@@ -73,6 +73,14 @@ async fn rebuild_thread_history(
 ) -> Result<Vec<ChatMessage>, GatewayError> {
     let mut stored_history = storage.list_messages_by_thread(thread_id).await?;
     stored_history.retain(|message| message.history == swage_storage::MessageHistory::Replay);
+    // Each turn's opening message carries the time the turn began, the
+    // current turn's included, as it did on the turn's own requests.
+    let mut turn_began: HashMap<Uuid, chrono::DateTime<chrono::Utc>> = storage
+        .list_turns_by_thread(thread_id)
+        .await?
+        .into_iter()
+        .map(|turn| (turn.id, turn.created_at))
+        .collect();
     let mut rebuilt = Vec::new();
     let mut replay_inserted_for_turn = HashSet::new();
 
@@ -160,10 +168,15 @@ async fn rebuild_thread_history(
                     ),
                     _ => Vec::new(),
                 };
-                rebuilt.push(
+                let mut rebuilt_message =
                     ChatMessage::new_parts(role, super::content_parts(text, &attachments))
-                        .with_reasoning(reasoning),
-                );
+                        .with_reasoning(reasoning);
+                if role == Role::User
+                    && let Some(began) = message.turn_id.and_then(|id| turn_began.remove(&id))
+                {
+                    rebuilt_message = swage_context::turn_time::stamped(rebuilt_message, began);
+                }
+                rebuilt.push(rebuilt_message);
             }
         }
 
@@ -368,30 +381,26 @@ fn compact_tool_replay_messages_with_retrieval(
     frame: &swage_core::DeliveredMaterialFrame,
     mut replies: RoundReplies<'_>,
 ) -> Result<Vec<ChatMessage>, swage_core::StorageError> {
-    let parent_rounds: HashMap<&str, i32> = records
-        .iter()
-        .filter(|record| record.parent_call_id.is_none())
-        .map(|record| (record.call_id.as_str(), record.provider_round))
-        .collect();
     let mut records_by_round: BTreeMap<i32, Vec<&ToolCallRecord>> = BTreeMap::new();
 
-    for record in records.iter().filter(|record| {
+    for (index, record) in records.iter().enumerate().filter(|(_, record)| {
         (record.model_result.is_some() || (record.result.is_none() && record.status.is_none()))
             && !record.tool.trim().is_empty()
     }) {
-        let effective_round = match record.parent_call_id.as_deref() {
-            Some(parent_call_id) => {
-                parent_rounds.get(parent_call_id).copied().ok_or_else(|| {
-                    swage_core::StorageError::Corruption {
-                        message: format!(
-                            "tool call '{}' references missing parent call '{parent_call_id}'",
-                            record.call_id
-                        ),
-                    }
-                })?
-            }
-            None => record.provider_round,
-        };
+        // A nested call goes back in the round of the call it was made
+        // under, which a reused call id alone does not identify.
+        if let Some(parent_call_id) = record.parent_call_id.as_deref()
+            && swage_storage::model::enclosing_call(records, index).is_none()
+        {
+            return Err(swage_core::StorageError::Corruption {
+                message: format!(
+                    "tool call '{}' references missing parent call '{parent_call_id}'",
+                    record.call_id
+                ),
+            });
+        }
+        let effective_round =
+            records[swage_storage::model::outermost_call(records, index)].provider_round;
         records_by_round
             .entry(effective_round)
             .or_default()
@@ -551,7 +560,11 @@ fn replay_result(record: &ToolCallRecord, secret_values: Option<&[String]>) -> S
         return swage_core::compact_tool_result_for_model_with_reference(
             swage_storage::store::INTERRUPTED_TOOL_RESULT,
             true,
-            swage_core::tool_result_reference(&record.turn_id.to_string(), &record.call_id),
+            swage_core::tool_result_reference(
+                &record.turn_id.to_string(),
+                &record.call_id,
+                Some(record.id),
+            ),
         );
     };
     let Some(secret_values) = secret_values else {

@@ -93,7 +93,7 @@ export interface RouterOptions {
     clearActiveConversation(): void;
     selectConversation(id: string, isCurrent: () => boolean, sourceThread?: string | null): Promise<void>;
   };
-  onRouteChange?: (route: Route) => void;
+  onRouteChange?: (route: Route, threadReplaced: boolean) => void;
   onNavigationError?: (error: unknown) => void;
 }
 
@@ -230,9 +230,9 @@ export function createRouter(options?: RouterOptions): Router {
   let navigationGeneration = 0;
   const store = options?.conversationStore;
 
-  function updateRoute(route: Route): void {
+  function updateRoute(route: Route, threadReplaced = false): void {
     currentRoute = route;
-    options?.onRouteChange?.(route);
+    options?.onRouteChange?.(route, threadReplaced);
   }
 
   function activeThreadPath(): string {
@@ -334,7 +334,7 @@ export function createRouter(options?: RouterOptions): Router {
       const path = conversationThreadPath(conversationId, branchId, surfaceId);
       navigationGeneration += 1;
       writeAddress(path, true);
-      updateRoute(parseRoute(path));
+      updateRoute(parseRoute(path), true);
     },
 
     async navigate(path, { keepPreviousOnMissing = false, replace = false } = {}): Promise<void> {

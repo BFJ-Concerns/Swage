@@ -276,6 +276,7 @@ impl ResponsesProvider {
             self.config.base_url.clone(),
             self.build_headers(),
             stream,
+            self.config.call_wrapper().cloned(),
         )
     }
 
@@ -285,6 +286,7 @@ impl ResponsesProvider {
     /// the model accepts it.
     fn wire_input(&self, messages: &[ChatMessage], model: &str) -> Vec<ResponseItem> {
         let messages = self.config.messages_for_model(messages);
+        let messages = crate::transcript::portable_call_ids(&messages);
         Self::convert_messages(&messages, &|kept| {
             self.config
                 .sends_back(kept, NativeReasoningFormat::OpenaiResponses, ADAPTER, model)
@@ -1021,7 +1023,7 @@ impl LlmProvider for ResponsesProvider {
             let client = match client {
                 Ok(client) => client,
                 Err(error) => {
-                    let _ = tx.send(crate::http::client_build_failure(error));
+                    let _ = tx.send(crate::http::failure_chunk(error));
                     return;
                 }
             };
@@ -1030,10 +1032,8 @@ impl LlmProvider for ResponsesProvider {
                 .await
             {
                 Ok(s) => s,
-                Err(e) => {
-                    let _ = tx.send(StreamChunk::Error {
-                        message: e.to_string(),
-                    });
+                Err(error) => {
+                    let _ = tx.send(crate::http::failure_chunk(error));
                     return;
                 }
             };
@@ -1067,14 +1067,22 @@ async fn forward_responses_stream(
     }
     while let Some(result) = sse_stream.next().await {
         let event = match result {
+            Err(error @ ProviderError::CallStopped { .. }) => {
+                let _ = tx.send(crate::http::failure_chunk(error));
+                return;
+            }
             Err(error) => {
                 let message = if witness.has_content() {
                     format!("the Responses reply was cut off: {error}")
                 } else {
                     error.to_string()
                 };
-                let _ = tx.send(StreamChunk::Error { message });
-                return;
+                return crate::http::end_reply(
+                    &tx,
+                    sse_stream.as_mut(),
+                    StreamChunk::Error { message },
+                )
+                .await;
             }
             Ok(mut event) => {
                 if event
@@ -1108,10 +1116,17 @@ async fn forward_responses_stream(
         for chunk in ResponsesProvider::parse_stream_event_chunks(&event, &mut saw_tool_call) {
             let settles = matches!(chunk, StreamChunk::Done { .. } | StreamChunk::Error { .. });
             let Some(chunk) = output.observe(chunk) else {
-                let _ = tx.send(output.anomaly("Responses"));
-                return;
+                return crate::http::end_reply(
+                    &tx,
+                    sse_stream.as_mut(),
+                    output.anomaly("Responses"),
+                )
+                .await;
             };
-            if tx.send(chunk).is_err() || settles {
+            if settles {
+                return crate::http::end_reply(&tx, sse_stream.as_mut(), chunk).await;
+            }
+            if tx.send(chunk).is_err() {
                 return;
             }
         }

@@ -197,14 +197,12 @@ mod tests {
             .storage
             .append_message(AppendMessage {
                 client_id: Some(client_id),
-                thread_id: thread.id,
                 turn_id: Some(turn.id),
-                role: Role::User,
-                origin: MessageOrigin::User,
-                delivered: false,
-                content: "Explain the result".into(),
-                attachments: Vec::new(),
-                agent_id: "gateway".into(),
+                ..swage_storage::fixtures::append_message(
+                    thread.id,
+                    Role::User,
+                    "Explain the result",
+                )
             })
             .await
             .expect("request");

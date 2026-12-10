@@ -467,14 +467,17 @@ impl GoogleProvider {
             model: model.to_owned(),
             request: Self::request_document(body, false),
         });
-        let response = request
-            .send()
-            .await
-            .map_err(|e| ProviderError::StreamError(self.redact_api_key_in_text(e.to_string())))?;
+        let response = crate::call_wrapper::send(
+            self.config.call_wrapper(),
+            self.config.provider_id_or(ADAPTER),
+            request,
+        )
+        .await
+        .map_err(|error| self.redacted(error.into()))?;
 
         let status = response.status().as_u16();
         if !response.status().is_success() {
-            let body_text = self.redact_api_key_in_text(response.text().await.unwrap_or_default());
+            let body_text = self.redact_api_key_in_text(crate::http::failure_text(response).await?);
             return Err(crate::http::map_http_error(
                 self.config.provider_id_or(ADAPTER),
                 status,
@@ -483,10 +486,10 @@ impl GoogleProvider {
             ));
         }
 
-        let gemini_response: GenerateContentResponse = response
-            .json()
-            .await
-            .map_err(|e| ProviderError::InvalidResponse(e.to_string()))?;
+        let gemini_response: GenerateContentResponse = response.json().await.map_err(|e| {
+            crate::call_wrapper::stopped_in(&e)
+                .map_or_else(|| ProviderError::InvalidResponse(e.to_string()), Into::into)
+        })?;
 
         if let Some(model) = &gemini_response.model_version {
             report(CallObservation::ResponseModel(model.clone()));
@@ -534,7 +537,12 @@ impl GoogleProvider {
                 },
             ))
         };
-        let client = build_provider_client(self.config.provider_id_or(ADAPTER), &url, builder)?;
+        let client = build_provider_client(
+            self.config.provider_id_or(ADAPTER),
+            &url,
+            self.config.call_wrapper(),
+            builder,
+        )?;
         let mut request = client.post(url).json(body);
         if let Some(key) = self.config.api_key.as_deref() {
             let mut value =
@@ -545,6 +553,21 @@ impl GoogleProvider {
             request = request.header("x-goog-api-key", value);
         }
         Ok(request)
+    }
+
+    /// `error` with the API key taken out of whatever text it carries. A
+    /// stopped call's reason is the wrapper's own and carries no key.
+    fn redacted(&self, error: ProviderError) -> ProviderError {
+        Self::redact_error(error, self.config.api_key.as_deref())
+    }
+
+    fn redact_error(error: ProviderError, api_key: Option<&str>) -> ProviderError {
+        match error {
+            ProviderError::StreamError(message) => {
+                ProviderError::StreamError(Self::redact_api_key(&message, api_key))
+            }
+            other => other,
+        }
     }
 
     fn redact_api_key_in_text(&self, text: impl AsRef<str>) -> String {
@@ -630,7 +653,7 @@ impl GoogleProvider {
         sends_back: &dyn Fn(&NativeReasoning) -> bool,
     ) -> Vec<GeminiContent> {
         let mut call_names = HashMap::new();
-        messages
+        let contents = messages
             .iter()
             .map(|msg| {
                 let signatures = ThoughtSignatures::from_kept(
@@ -678,24 +701,11 @@ impl GoogleProvider {
                                 parts.push(text_part(text, None));
                             }
                             ContentPart::ImageUrl { url } => {
-                                parts.push(Self::image_part(url));
+                                parts.extend(Self::image_part(url));
                             }
                             ContentPart::Text { .. } => {}
                         }
                     }
-                }
-
-                // Ensure at least one part — Gemini rejects empty content.
-                if parts.is_empty() {
-                    parts.push(GeminiPart {
-                        text: Some(String::new()),
-                        inline_data: None,
-                        file_data: None,
-                        function_call: None,
-                        function_response: None,
-                        thought_signature: None,
-                        thought: None,
-                    });
                 }
 
                 GeminiContent {
@@ -703,7 +713,53 @@ impl GoogleProvider {
                     parts,
                 }
             })
-            .collect()
+            .collect::<Vec<_>>();
+        Self::one_content_per_turn(contents)
+    }
+
+    /// `contents` as Gemini takes them: no part that carries nothing, and
+    /// no content left with no parts, which it refuses and which a message
+    /// holding only another provider's reasoning leaves once that is taken
+    /// out; and one content for each run of contents of one role, which
+    /// interrupted tool rounds, notices and deliveries put side by side. A
+    /// joined user content opens with its function responses and a joined
+    /// model content with its thoughts.
+    fn one_content_per_turn(contents: Vec<GeminiContent>) -> Vec<GeminiContent> {
+        let carries_something = |part: &GeminiPart| {
+            part.text.as_deref().is_some_and(|text| !text.is_empty())
+                || part.inline_data.is_some()
+                || part.file_data.is_some()
+                || part.function_call.is_some()
+                || part.function_response.is_some()
+                || part.thought_signature.is_some()
+        };
+        let mut joined: Vec<GeminiContent> = Vec::with_capacity(contents.len());
+        for content in contents {
+            let parts: Vec<GeminiPart> = content
+                .parts
+                .into_iter()
+                .filter(carries_something)
+                .collect();
+            if parts.is_empty() {
+                continue;
+            }
+            match joined.last_mut() {
+                Some(previous) if previous.role == content.role => {
+                    previous.parts.extend(parts);
+                    let (leading, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut previous.parts)
+                        .into_iter()
+                        .partition(|part| {
+                            part.function_response.is_some() || part.thought == Some(true)
+                        });
+                    previous.parts = leading.into_iter().chain(rest).collect();
+                }
+                _ => joined.push(GeminiContent {
+                    role: content.role,
+                    parts,
+                }),
+            }
+        }
+        joined
     }
 
     fn convert_tool_replay_parts<'a>(
@@ -785,37 +841,37 @@ impl GoogleProvider {
     /// `fileData.fileUri`, which addresses a resource already held by the
     /// Google File API. Gemini fetches nothing, so the intake gate admits
     /// only references of those two forms.
-    fn image_part(url: &str) -> GeminiPart {
-        if let Some((mime_type, data)) = url.strip_prefix("data:").and_then(|data_url| {
+    fn image_part(url: &str) -> Option<GeminiPart> {
+        let (inline_data, file_data) = if let Some(data_url) = url.strip_prefix("data:") {
             let (metadata, data) = data_url.split_once(',')?;
             let mime_type = metadata.strip_suffix(";base64")?;
-            (!mime_type.is_empty()).then_some((mime_type, data))
-        }) {
-            GeminiPart {
-                text: None,
-                inline_data: Some(GeminiBlob {
+            if mime_type.is_empty() || data.is_empty() {
+                return None;
+            }
+            (
+                Some(GeminiBlob {
                     mime_type: mime_type.to_string(),
                     data: data.to_string(),
                 }),
-                file_data: None,
-                function_call: None,
-                function_response: None,
-                thought_signature: None,
-                thought: None,
-            }
+                None,
+            )
         } else {
-            GeminiPart {
-                text: None,
-                inline_data: None,
-                file_data: Some(GeminiFileData {
+            (
+                None,
+                Some(GeminiFileData {
                     file_uri: url.to_string(),
                 }),
-                function_call: None,
-                function_response: None,
-                thought_signature: None,
-                thought: None,
-            }
-        }
+            )
+        };
+        Some(GeminiPart {
+            text: None,
+            inline_data,
+            file_data,
+            function_call: None,
+            function_response: None,
+            thought_signature: None,
+            thought: None,
+        })
     }
 
     /// Build the request body for a text-only completion.
@@ -1210,31 +1266,37 @@ impl LlmProvider for GoogleProvider {
         let api_key = self.config.api_key.clone();
         let provider_id = self.config.provider_id_or(ADAPTER).to_owned();
         let origin = self.config.reasoning_origin(ADAPTER, model);
+        let wrapper = self.config.call_wrapper().cloned();
 
         spawn_stream_forwarder(move |tx| async move {
             let request = match request {
                 Ok(request) => request,
                 Err(error) => {
-                    let _ = tx.send(crate::http::client_build_failure(error));
+                    let _ = tx.send(crate::http::failure_chunk(error));
                     return;
                 }
             };
-            let response = match request.send().await {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = tx.send(StreamChunk::Error {
-                        message: GoogleProvider::redact_api_key(&e.to_string(), api_key.as_deref()),
-                    });
-                    return;
-                }
-            };
+            let response =
+                match crate::call_wrapper::send(wrapper.as_ref(), &provider_id, request).await {
+                    Ok(r) => r,
+                    Err(error) => {
+                        let _ = tx.send(crate::http::failure_chunk(GoogleProvider::redact_error(
+                            error.into(),
+                            api_key.as_deref(),
+                        )));
+                        return;
+                    }
+                };
 
             if !response.status().is_success() {
                 let status = response.status().as_u16();
-                let body_text = GoogleProvider::redact_api_key(
-                    &response.text().await.unwrap_or_default(),
-                    api_key.as_deref(),
-                );
+                let body_text = match crate::http::failure_text(response).await {
+                    Ok(text) => GoogleProvider::redact_api_key(&text, api_key.as_deref()),
+                    Err(stopped) => {
+                        let _ = tx.send(crate::http::failure_chunk(stopped.into()));
+                        return;
+                    }
+                };
                 let err = crate::http::map_http_error(&provider_id, status, body_text, None);
                 let _ = tx.send(StreamChunk::Error {
                     message: err.to_string(),
@@ -1255,14 +1317,18 @@ impl LlmProvider for GoogleProvider {
             while let Some(event) = events.next().await {
                 let chunks = match event.and_then(|event| stream.parse_event(&event.data)) {
                     Ok(chunks) => chunks,
+                    Err(error @ ProviderError::CallStopped { .. }) => {
+                        let _ = tx.send(crate::http::failure_chunk(error));
+                        return;
+                    }
                     Err(error) => {
-                        let _ = tx.send(StreamChunk::Error {
+                        let error = StreamChunk::Error {
                             message: GoogleProvider::redact_api_key(
                                 &error.to_string(),
                                 api_key.as_deref(),
                             ),
-                        });
-                        return;
+                        };
+                        return crate::http::end_reply(&tx, events.as_mut(), error).await;
                     }
                 };
                 for chunk in chunks {
@@ -1330,6 +1396,31 @@ mod tests {
     use swage_core::{ChatMessage, ReasoningReplay, Role};
 
     // --- System message extraction ---
+
+    /// Another provider's conversation reaches Gemini as it takes one: the
+    /// empty reply left out, each run of one role one content, and the tool
+    /// result as a function response naming its call, not as plain text.
+    #[test]
+    fn another_providers_conversation_is_sent_as_gemini_takes_it() {
+        let provider = GoogleProvider::from_config(crate::test_support::local_provider_config());
+        let body = provider.provider_request_snapshot(
+            &crate::test_support::another_providers_conversation(),
+            false,
+        )["body"]
+            .clone();
+        let contents = body["contents"].as_array().unwrap();
+        let roles: Vec<&str> = contents
+            .iter()
+            .map(|c| c["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["user", "model", "user"], "{body:#}");
+        assert_eq!(contents[0]["parts"].as_array().unwrap().len(), 3);
+        assert_eq!(contents[1]["parts"][0]["functionCall"]["name"], "file_read");
+        let answer = &contents[2]["parts"];
+        assert_eq!(answer[0]["functionResponse"]["name"], "file_read");
+        assert_eq!(answer[0]["functionResponse"]["response"]["result"], "alpha");
+        assert_eq!(answer[1]["text"], "A notice.");
+    }
 
     #[test]
     fn extract_system_separates_system_messages() {
@@ -1403,6 +1494,11 @@ mod tests {
                 }}
             ])
         );
+    }
+
+    #[test]
+    fn image_part_rejects_an_empty_inline_payload() {
+        assert!(GoogleProvider::image_part("data:image/png;base64,").is_none());
     }
 
     #[test]
@@ -1878,6 +1974,64 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
         server.await.unwrap();
+    }
+
+    /// Stops every call, keeping what it was handed.
+    #[derive(Debug, Default)]
+    struct Refusing(std::sync::Mutex<Vec<crate::call_wrapper::OutgoingCall>>);
+
+    #[async_trait::async_trait]
+    impl crate::call_wrapper::CallWrapper for Refusing {
+        async fn before_send(
+            &self,
+            call: crate::call_wrapper::OutgoingCall,
+        ) -> Result<crate::call_wrapper::Admitted, crate::call_wrapper::CallStopped> {
+            let provider = call.provider.clone();
+            self.0.lock().unwrap().push(call);
+            Err(crate::call_wrapper::CallStopped {
+                provider,
+                reason: "No evidence for this endpoint.".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn whole_and_streamed_requests_pass_the_call_wrapper_without_the_key() {
+        let wrapper = std::sync::Arc::new(Refusing::default());
+        let provider = GoogleProvider::from_config(
+            ProviderConfig::new("test-key", "gemini-pro", "http://127.0.0.1:9")
+                .with_call_wrapper(Some(wrapper.clone())),
+        );
+        let request = CompletionRequest {
+            effort: None,
+            messages: vec![ChatMessage::new(Role::User, "hi")],
+            model: None,
+            max_tokens: None,
+            temperature: None,
+            stop_sequences: None,
+            metadata: None,
+            tool_definitions: vec![],
+        };
+        let error = provider
+            .complete(request.clone())
+            .await
+            .expect_err("stopped");
+        assert!(
+            matches!(&error, ProviderError::CallStopped { reason, .. } if reason == "No evidence for this endpoint."),
+            "{error:?}"
+        );
+        let chunks: Vec<_> = provider.stream(request).collect().await;
+        assert!(
+            matches!(chunks.last(), Some(StreamChunk::ProviderCallStopped { message })
+                if message.contains("No evidence for this endpoint.")),
+            "{chunks:?}"
+        );
+        let handed = wrapper.0.lock().unwrap();
+        assert_eq!(handed.len(), 2);
+        for call in handed.iter() {
+            assert!(!call.headers.contains_key("x-goog-api-key"), "{call:?}");
+            assert!(!String::from_utf8_lossy(&call.body).contains("test-key"));
+        }
     }
 
     #[test]

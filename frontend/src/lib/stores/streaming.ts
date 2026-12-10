@@ -175,10 +175,15 @@ function settleToolCall(calls: ToolCallView[], end: Extract<ServerEvent, { type:
     total_bytes: end.total_bytes ?? null,
     parent_call_id: end.parent_call_id ?? null,
   };
-  if (calls.some((call) => call.call_id === end.call_id)) {
-    return calls.map((call) => call.call_id === end.call_id ? { ...call, ...settled } : call);
+  // A call id can recur within a turn: the end settles the latest call of
+  // its id still running.
+  const running = calls.findLastIndex((call) => call.call_id === end.call_id && call.status === null);
+  if (running >= 0) {
+    return calls.map((call, index) => index === running ? { ...call, ...settled } : call);
   }
-  // A gate can settle a call before its start event.
+  // A call a gate settled — a hook that blocked it, an approval denied —
+  // ends with no start, and is a call of its own beside any settled call
+  // of its id.
   return [...calls, { arguments: null, ...settled }];
 }
 
@@ -633,13 +638,14 @@ export function createStreamingStore(
           if (event.parent_call_id) {
             // Sub-tool call (e.g. invoked from within python_execute) — nest it
             // under the parent rather than adding to the top-level list.
-            stream.activeToolCallsStore.update((activeToolCalls) =>
-              activeToolCalls.map((call) =>
-                call.call_id === event.parent_call_id
+            stream.activeToolCallsStore.update((activeToolCalls) => {
+              const parent = activeToolCalls.findLastIndex((call) => call.call_id === event.parent_call_id);
+              return activeToolCalls.map((call, index) =>
+                index === parent
                   ? { ...call, sub_calls: [...(call.sub_calls ?? []), startEntry] }
                   : call,
-              ),
-            );
+              );
+            });
           } else {
             // Top-level call — append to the flat list as before.
             stream.activeToolCallsStore.update((activeToolCalls) => [
@@ -651,13 +657,13 @@ export function createStreamingStore(
         }
 
         case "tool_end":
-          stream.activeToolCallsStore.update((calls) =>
-            event.parent_call_id
-              ? calls.map((call) => call.call_id === event.parent_call_id
-                ? { ...call, sub_calls: settleToolCall(call.sub_calls ?? [], event) }
-                : call)
-              : settleToolCall(calls, event),
-          );
+          stream.activeToolCallsStore.update((calls) => {
+            if (!event.parent_call_id) return settleToolCall(calls, event);
+            const parent = calls.findLastIndex((call) => call.call_id === event.parent_call_id);
+            return calls.map((call, index) => index === parent
+              ? { ...call, sub_calls: settleToolCall(call.sub_calls ?? [], event) }
+              : call);
+          });
           break;
 
         case "turn_complete":

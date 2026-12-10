@@ -130,6 +130,14 @@ impl SessionTurns {
         !matches!(*self.slot.lock().await, Slot::Available(_))
     }
 
+    /// The turn holding this session, running or delivering its ending.
+    pub async fn held_turn(&self) -> Option<Uuid> {
+        match &*self.slot.lock().await {
+            Slot::Running { turn_id, .. } | Slot::Ending { turn_id, .. } => Some(*turn_id),
+            Slot::Available(_) => None,
+        }
+    }
+
     /// Choose the terminal state `turn_id` records. While that turn holds
     /// the session, an acknowledged Stop turns any ending but a shutdown's
     /// interruption into cancellation, and from here on Stop is refused.

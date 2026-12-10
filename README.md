@@ -15,9 +15,15 @@ a Svelte 5 web UI and an Electron desktop shell.
 > [!WARNING]
 > **Swage is very early alpha.**
 >
-> - **No compatibility promises.** Storage formats, configuration and APIs
->   change without migrations or deprecation periods; an upgrade may mean
->   starting from a fresh data directory.
+> - **Upgrades keep your data between releases, not between builds.**
+>   Releases that share a 0.x number form a line. Upgrading to a later
+>   release of the same line, or into the next line, keeps a data root's
+>   stored data and configuration; from further back, upgrade through a
+>   release of each line in between. A data root made by 0.0.1 is not
+>   carried. A build of main between releases may refuse a data root an
+>   earlier build made, and leaves it as it was. A release's notes name
+>   anything it could not carry and any setting it no longer accepts. APIs
+>   change without deprecation periods.
 > - **Single operator, Linux only.** One person's gateway on their own
 >   machine, by design. Sandboxing relies on Linux (bubblewrap, Landlock).
 > - **Private networks only.** When bound beyond loopback, the default
@@ -267,8 +273,12 @@ order. The data root contains:
   directories for sessions without a workspace.
 - `swage.db` — the SQLite store: conversations, turns, the audit trail, the
   knowledge base and workflow runs. A fresh store is built from the build's
-  one schema definition in a single transaction; a store whose definitions
-  do not match the build is refused on open, never upgraded in place.
+  one schema definition in a single transaction. A store made by a release
+  this build carries forward from is rebuilt in this build's form with all
+  its rows, the new file replacing the old in one rename, so a rebuild cut
+  off part-way leaves the release's store in place. Any other store is
+  refused before anything under the data root is written, and the refusal
+  says which build made it, as far as its schema tells, and what to do.
 
 Configuration cascades Global → Topic → Agent; the more specific level
 extends or shadows the more general one.

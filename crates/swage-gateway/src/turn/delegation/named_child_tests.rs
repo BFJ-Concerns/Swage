@@ -13,7 +13,7 @@ use super::test_support::{DelegationBoundsFixture, delegation_answer, delegation
 use super::*;
 
 use crate::test_support::{
-    CapturingMultiRoundProvider, EchoMockTool, SwageHomeGuard, make_state_with_session,
+    CapturingMultiRoundProvider, SwageHomeGuard, echo_tool, make_state_with_session,
 };
 use crate::turn::test_support::{location_question, remember_for_test};
 
@@ -90,7 +90,7 @@ async fn assert_named_child_replay_accounts_for_reads(offered: bool) {
         Arc::new(provider),
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn Tool>,
+            Arc::new(echo_tool()) as Arc<dyn Tool>,
             Arc::new(crate::tool::tool_result_read::ToolResultReadTool {
                 max_output_bytes: 65536,
             }),
@@ -477,6 +477,35 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
                 && second.contains("the eastern approach is clear")
                 && second.contains("the bridge is unsafe after dusk"),
             "the returned-to child still sees what it was told and what it answered: {second}"
+        );
+        // The child's first turn is sent again as it was first sent, its
+        // time on the same message, so a cached prefix still matches.
+        let conversation = |request: &swage_core::CompletionRequest| {
+            request
+                .messages
+                .iter()
+                .filter(|message| message.role() != Role::System)
+                .map(|message| message.content().to_vec())
+                .collect::<Vec<_>>()
+        };
+        let (first, second) = (conversation(&requests[0]), conversation(&requests[1]));
+        assert_eq!(
+            second[..first.len()],
+            first[..],
+            "the first turn is resent unchanged"
+        );
+        let stamped = |message: &[swage_core::ContentPart]| {
+            message
+                .iter()
+                .any(|part| swage_context::turn_time::turn_time_in(part).is_some())
+        };
+        assert_eq!(
+            first
+                .iter()
+                .map(|message| stamped(message))
+                .collect::<Vec<_>>(),
+            [true, false],
+            "the first message the turn stored carries its time"
         );
     }
 

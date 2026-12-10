@@ -145,8 +145,6 @@ pub(super) async fn session_tool_surface(
         .as_ref()
         .is_none_or(|device| device.kind == crate::device::DeviceKind::Local)
     {
-        // The plugin tools this decides on are not registered yet, and a
-        // plugin's tool is asked about as a whole.
         let permissions = build_permission_config(
             config,
             &state.active_config(),
@@ -163,7 +161,14 @@ pub(super) async fn session_tool_surface(
                 topic_id,
                 attribution,
                 conversation_position,
-                |name| tool_permission_offers(&permissions, &protocol, name),
+                |name, by_action| {
+                    tool_permission_offers_with_answer(
+                        &permissions,
+                        &protocol,
+                        name,
+                        !by_action && remembered_answers.cover_whole_tool(name),
+                    )
+                },
             )
             .await;
     }
@@ -907,6 +912,20 @@ pub(crate) fn build_sandbox_config(
     let shipped_skills = crate::shipped_skill_projection::root(&roots.data_root);
     if shipped_skills.is_dir() {
         builder = builder.read_only_path(sandbox_path(&shipped_skills));
+    }
+    // What stands around provider calls is placed only by the person at the
+    // machine: a grant that reaches the file, the data root's included,
+    // shows it read-only. A placement file that links elsewhere is read
+    // from where it leads, so that file is the one held read-only.
+    let placement = swage_config::ProviderCallPlacement::path(&roots.data_root);
+    let placement = std::fs::canonicalize(&placement).unwrap_or(placement);
+    if placement.is_file()
+        && matches!(
+            authority.resolve(&placement, LocationAccess::Write),
+            LocationDecision::Granted(_)
+        )
+    {
+        builder = builder.read_only_path(sandbox_path(&placement));
     }
     let mut policy = builder
         .build()
@@ -1704,7 +1723,7 @@ impl DelegatedTools {
                         turn_id: Some(turn_id),
                     }),
                     conversation_position,
-                    |name| {
+                    |name, _| {
                         tool_permission_offers(&self.environment.permissions, &self.protocol, name)
                     },
                 )
@@ -2099,11 +2118,20 @@ fn tool_permission_offers(
     protocol: &swage_config::Protocol,
     name: &str,
 ) -> bool {
+    tool_permission_offers_with_answer(permissions, protocol, name, false)
+}
+
+fn tool_permission_offers_with_answer(
+    permissions: &swage_tool::permission::PermissionConfig,
+    protocol: &swage_config::Protocol,
+    name: &str,
+    whole_tool_answer: bool,
+) -> bool {
     use swage_tool::permission::{PermissionCheckResult, check_permission};
     match check_permission(permissions, name) {
         Ok(PermissionCheckResult::Allowed) => true,
         Ok(PermissionCheckResult::RequiresApproval { .. }) => {
-            *protocol != swage_config::Protocol::Codex
+            whole_tool_answer || *protocol != swage_config::Protocol::Codex
         }
         Err(_) => false,
     }
@@ -2649,10 +2677,13 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let workspace = root.path().join("workspace");
             std::fs::create_dir(&workspace).unwrap();
+            let config_root = root.path().join("config");
+            std::fs::create_dir(&config_root).unwrap();
+            std::fs::write(swage_config::ProviderCallPlacement::path(&config_root), "").unwrap();
             let (state, session_id) = crate::test_support::make_state_with_storage_and_root(
                 Vec::new(),
                 Arc::new(MockStorage::new()),
-                Some(root.path().join("config")),
+                Some(config_root),
             )
             .await;
             let mut config = swage_config::ResolvedConfig::default();
