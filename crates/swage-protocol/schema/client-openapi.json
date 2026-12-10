@@ -4863,6 +4863,36 @@
           }
         ]
       },
+      "PlacedProviderWrapper": {
+        "description": "One wrapper placed around the install's provider calls.",
+        "properties": {
+          "plugin": {
+            "type": "string"
+          },
+          "problem": {
+            "description": "Why the placement cannot be met now, so every provider call is\nstopped; absent while the wrapper is serving.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "description": "The plugin revision placed; no other revision stands in for it.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "wrapper": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "plugin",
+          "wrapper",
+          "revision"
+        ],
+        "type": "object"
+      },
       "PlacementOutcome": {
         "description": "What became of one declared placement against the active revision.",
         "oneOf": [
@@ -5027,10 +5057,15 @@
               "$ref": "#/components/schemas/PluginSummary"
             },
             "type": "array"
+          },
+          "provider_calls": {
+            "$ref": "#/components/schemas/ProviderCallPlacement",
+            "description": "What stands around every call the install makes to a provider."
           }
         },
         "required": [
-          "plugins"
+          "plugins",
+          "provider_calls"
         ],
         "type": "object"
       },
@@ -5073,6 +5108,14 @@
             "description": "Hook points the plugin attaches to, with the mode it declares.",
             "items": {
               "$ref": "#/components/schemas/ProvidedHook"
+            },
+            "type": "array"
+          },
+          "provider_wrappers": {
+            "default": [],
+            "description": "Wrappers the package can stand around the install's provider calls,\nby the name declared in the package. Declaring one places it\nnowhere: `provider-calls.toml` in the data root does that.",
+            "items": {
+              "type": "string"
             },
             "type": "array"
           },
@@ -5788,6 +5831,27 @@
           "route_id",
           "started_at_ms",
           "outcome"
+        ],
+        "type": "object"
+      },
+      "ProviderCallPlacement": {
+        "description": "The wrappers placed around every call the install makes to a provider,\nas the gateway read them when it started. Nothing the gateway serves\nchanges them: the person at the machine edits `file` and restarts.",
+        "properties": {
+          "file": {
+            "description": "Where the placement is set: the file's path on the gateway's host.",
+            "type": "string"
+          },
+          "wrappers": {
+            "description": "The wrappers in the order a request passes them; its reply passes\nthem in reverse.",
+            "items": {
+              "$ref": "#/components/schemas/PlacedProviderWrapper"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "file",
+          "wrappers"
         ],
         "type": "object"
       },

@@ -248,6 +248,12 @@ impl InstalledPlugin {
                         .iter()
                         .map(|provider| provider.name.clone())
                         .collect(),
+                    provider_wrappers: manifest
+                        .provides
+                        .provider_wrappers
+                        .iter()
+                        .map(|wrapper| wrapper.name.clone())
+                        .collect(),
                     slots: manifest
                         .provides
                         .slots
@@ -1009,7 +1015,10 @@ impl PluginService {
                 summary
             })
             .collect();
-        Ok(PluginListResponse { plugins })
+        Ok(PluginListResponse {
+            plugins,
+            provider_calls: Default::default(),
+        })
     }
 
     #[cfg(test)]
