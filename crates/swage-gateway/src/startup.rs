@@ -1257,10 +1257,12 @@ pub(crate) async fn selected_model_provider(
     state: &crate::state::AppState,
     config: &swage_config::ResolvedConfig,
 ) -> Arc<dyn swage_provider::LlmProvider> {
+    let resolved_at = state.provider_key_changes();
     let provider = selected_model_provider_now(state, config).await;
     let (state_for_resolve, config) = (state.clone(), Arc::new(config.clone()));
     Arc::new(crate::provider_keys::KeyFollowingProvider::new(
         state,
+        resolved_at,
         provider,
         Arc::new(move || {
             let (state, config) = (state_for_resolve.clone(), Arc::clone(&config));

@@ -480,16 +480,19 @@ impl FollowedProvider {
 
 impl KeyFollowingProvider {
     /// `provider`, resolved again through `resolve` for the first call after
-    /// each of `state`'s key changes.
+    /// each of `state`'s key changes since `resolved_at`: the count of key
+    /// changes ([`AppState::provider_key_changes`]) read before `provider`
+    /// was resolved, so a change landing while it was built is followed.
     pub(crate) fn new(
         state: &AppState,
+        resolved_at: u64,
         provider: Arc<dyn LlmProvider>,
         resolve: ResolveProvider,
     ) -> Self {
         Self {
             model_id: provider.model_id().to_owned(),
             inner: Arc::new(FollowedProvider {
-                current: std::sync::RwLock::new((state.provider_key_changes(), provider)),
+                current: std::sync::RwLock::new((resolved_at, provider)),
                 changes: state.provider_key_change_counter(),
                 resolve,
                 resolving: Mutex::new(()),
@@ -1221,6 +1224,39 @@ mod tests {
             vec![Some("Bearer sk-old".into()), Some("Bearer sk-new".into())]
         );
         assert!(refused.to_string().contains("cannot be read"), "{refused}");
+    }
+
+    /// A key change that lands while a turn's provider is being built is
+    /// followed by the turn's first call, not taken as already in it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_change_during_a_turns_build_is_followed_by_its_first_call() {
+        let (state, _home) = gateway();
+        let resolved_at = state.provider_key_changes();
+        // The key changes while the provider below is still being built.
+        state.note_provider_keys_changed();
+        let resolved = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&resolved);
+        let turn = KeyFollowingProvider::new(
+            &state,
+            resolved_at,
+            Arc::new(swage_provider::UnsupportedLlmProvider::for_model(
+                "built with the old key",
+                "m0",
+            )),
+            Arc::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Arc::new(swage_provider::UnsupportedLlmProvider::for_model(
+                        "rebuilt", "m0",
+                    )) as Arc<dyn LlmProvider>
+                })
+            }),
+        );
+
+        let error = turn.complete(request()).await.unwrap_err();
+        assert!(error.to_string().contains("rebuilt"), "{error}");
+        turn.complete(request()).await.unwrap_err();
+        assert_eq!(resolved.load(Ordering::SeqCst), 1);
     }
 
     /// A key edited outside the gateway and taken up by an unrelated save
