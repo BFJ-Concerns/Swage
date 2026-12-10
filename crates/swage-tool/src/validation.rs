@@ -59,7 +59,7 @@ fn action_branch_error(schema: &Value, error: &jsonschema::ValidationError<'_>) 
         constraint["const"].as_str() == Some(action)
             || constraint["enum"]
                 .as_array()
-                .is_some_and(|values| values.len() == 1 && values[0].as_str() == Some(action))
+                .is_some_and(|values| values.iter().any(|value| value.as_str() == Some(action)))
     });
     let (_, errors) = matching.next()?;
     if matching.next().is_some() {
@@ -493,10 +493,10 @@ mod tests {
     fn one_of_reports_the_chosen_actions_missing_field() {
         let schema = json!({
             "required": ["action"],
-            "properties": {"action": {"enum": ["type", "click"]}},
+            "properties": {"action": {"enum": ["type", "click", "select"]}},
             "oneOf": [
                 {"properties": {"action": {"const": "type"}}, "required": ["text"]},
-                {"properties": {"action": {"enum": ["click"]}}, "required": ["ref"]}
+                {"properties": {"action": {"enum": ["click", "select"]}}, "required": ["ref"]}
             ]
         });
         assert!(
@@ -507,9 +507,32 @@ mod tests {
             err(schema.clone(), json!({"action": "click"}))
                 .contains("\"ref\" is a required property")
         );
+        assert!(
+            err(schema.clone(), json!({"action": "select"}))
+                .contains("\"ref\" is a required property")
+        );
         assert!(err(schema.clone(), json!({"action": "unknown"})).contains("is not one of"));
         assert!(err(schema.clone(), json!({})).contains("missing required field 'action'"));
         ok(schema, json!({"action": "type", "text": "hello"}));
+    }
+
+    #[test]
+    fn an_action_in_two_branches_keeps_the_one_of_failure() {
+        let schema = json!({
+            "required": ["action"],
+            "oneOf": [
+                {"properties": {"action": {"const": "click"}}, "required": ["ref"]},
+                {"properties": {"action": {"enum": ["click", "select"]}}, "required": ["option"]}
+            ]
+        });
+        let missing = err(schema.clone(), json!({"action": "click"}));
+        assert!(missing.contains("'oneOf'"), "{missing}");
+        ok(schema.clone(), json!({"action": "click", "ref": "e4"}));
+        let ambiguous = err(
+            schema,
+            json!({"action": "click", "ref": "e4", "option": "first"}),
+        );
+        assert!(ambiguous.contains("'oneOf'"), "{ambiguous}");
     }
 
     #[test]
