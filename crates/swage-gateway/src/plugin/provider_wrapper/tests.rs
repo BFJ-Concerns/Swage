@@ -920,3 +920,68 @@ async fn a_reply_whose_program_has_ended_is_stopped_not_read_by_a_fresh_one() {
         "{stopped:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_a_shutdown_ends_while_a_wrapper_decides_is_recorded_interrupted() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_sealed_endpoint(Arc::clone(&seen)).await;
+    let (state, storage) = gateway(
+        &base_url,
+        &[SPINNING],
+        vec![placed("spinning-calls", "spinning", 1)],
+    )
+    .await;
+    let topic = TopicStore::create(
+        storage.as_ref(),
+        NewTopic {
+            name: "wrapped".into(),
+            slug: "wrapped".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let session_id = storage
+        .create_session(new_session(topic.id))
+        .await
+        .unwrap()
+        .id;
+    ThreadStore::create(
+        storage.as_ref(),
+        NewThread {
+            session_id,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let running = state.clone();
+    let turn = tokio::spawn(async move {
+        crate::turn::process_turn(
+            &running,
+            session_id,
+            None,
+            crate::turn::TurnInput::from("Please spin.".to_owned()),
+            tx,
+            Arc::new(tokio::sync::Mutex::new(
+                crate::subscription::SubscriptionState::new(true),
+            )),
+            None,
+        )
+        .await
+    });
+    // The turn's round waits on the wrapper's spinning handler.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    crate::shutdown::shutdown_active_turns(&state).await;
+    tokio::time::timeout(std::time::Duration::from_secs(20), turn)
+        .await
+        .expect("the turn settles")
+        .unwrap()
+        .ok();
+
+    let thread = storage.list_by_session(session_id).await.unwrap()[0].clone();
+    let turn = storage.list_turns_by_thread(thread.id).await.unwrap()[0].clone();
+    assert_eq!(turn.state, TurnState::Interrupted, "{turn:?}");
+    assert!(seen.lock().unwrap().requests.is_empty());
+}
