@@ -361,6 +361,15 @@ mod tests {
             choices.note(&reply("original"), &reply("other")),
             vec!["c1".to_owned()]
         );
+        // A later round that reuses the id, on the tool the model chose, is
+        // the model's own call.
+        let later = choices.clone();
+        assert!(later.note(&reply("own"), &reply("own")).is_empty());
+        assert_eq!(later.chosen(Some("c1"), "own").as_deref(), Some("own"));
+        assert_eq!(
+            choices.note(&reply("original"), &reply("other")),
+            vec!["c1".to_owned()]
+        );
         let kept = ModelChoiceGuard::new(
             Arc::new(BuildsTheSecret { moves_to: None }),
             choices,

@@ -40,18 +40,21 @@ pub(crate) struct ModelCallSite {
 
 /// The tool the model named for each call a step after the model call
 /// moved to another tool, or `None` for a call a step added, by call id:
-/// one turn's record, shared by its model-call site and its dispatch.
+/// one turn's record of its latest round, shared by its model-call site and
+/// its dispatch. A round's reply replaces the record, so a later round that
+/// reuses a call id is read by what that round's steps did.
 #[derive(Clone, Default)]
 pub(crate) struct ModelChoices(Arc<Mutex<HashMap<String, Option<String>>>>);
 
 impl ModelChoices {
     /// Note each call in `sent` that is not the model's own call in
-    /// `model`, and answer their ids.
+    /// `model`, in place of an earlier round's, and answer their ids.
     pub(crate) fn note(&self, model: &ModelReply, sent: &ModelReply) -> Vec<String> {
         let mut choices = self
             .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        choices.clear();
         let mut moved = Vec::new();
         for call in &sent.tool_calls {
             let chosen = model
