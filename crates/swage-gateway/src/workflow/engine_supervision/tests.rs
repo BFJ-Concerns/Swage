@@ -422,3 +422,83 @@ async fn a_run_that_failed_before_the_gateway_stopped_keeps_its_failure() {
         run.error_message
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_can_cancel_an_announced_run_before_its_engine_starts() {
+    use crate::workflow::cancellation::cancel_run;
+    use crate::workflow::staged_pauses::{
+        PAUSE_AFTER_START_ANNOUNCEMENT, workflow_pause_test_hook,
+    };
+
+    let provider = Arc::new(ScriptedGateProvider {
+        replies: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        calls: AtomicUsize::new(0),
+    });
+    let (storage, state, run) = event_gate_fixture(provider).await;
+    let pause = workflow_pause_test_hook::install(PAUSE_AFTER_START_ANNOUNCEMENT, run.id);
+    let launch = tokio::spawn(launch_existing_run(
+        state.clone(),
+        run.clone(),
+        "log('should not run'); return true;".into(),
+        None,
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(10), pause.entered.acquire())
+        .await
+        .expect("run announced")
+        .unwrap()
+        .forget();
+    let stop = cancel_run(State(state.clone()), Path(run.id)).await;
+    pause.release.add_permits(1);
+    launch.await.unwrap().expect("launch");
+    stop.expect("announced run accepts Stop");
+    let cancelled = wait_for_run_state(&storage, run.id, "cancelled").await;
+    assert_eq!(cancelled.final_output, None);
+    assert!(
+        !storage
+            .list_workflow_journal(run.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.kind == "log")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_during_host_drain_does_not_replace_the_returned_output() {
+    use crate::workflow::cancellation::cancel_run;
+    use crate::workflow::staged_pauses::{PAUSE_BEFORE_HOST_DRAIN, workflow_pause_test_hook};
+
+    let provider = Arc::new(ScriptedGateProvider {
+        replies: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        calls: AtomicUsize::new(0),
+    });
+    let (storage, state, run) = event_gate_fixture(provider).await;
+    let pause = workflow_pause_test_hook::install(PAUSE_BEFORE_HOST_DRAIN, run.id);
+    launch_existing_run(
+        state.clone(),
+        run.clone(),
+        "log('drain me'); return 'settled';".into(),
+        None,
+    )
+    .await
+    .expect("launch");
+    tokio::time::timeout(std::time::Duration::from_secs(10), pause.entered.acquire())
+        .await
+        .expect("engine returned")
+        .unwrap()
+        .forget();
+    let stop = cancel_run(State(state.clone()), Path(run.id)).await;
+    pause.release.add_permits(1);
+    let ended = wait_for_run_state(&storage, run.id, "completed").await;
+    assert_eq!(ended.final_output, Some(serde_json::json!("settled")));
+    assert_eq!(
+        stop.expect_err("the engine has already returned").code(),
+        swage_protocol::client::error::ErrorCode::Conflict
+    );
+    let journal = storage.list_workflow_journal(run.id).await.unwrap();
+    assert!(
+        journal
+            .iter()
+            .any(|entry| entry.kind == "log" && entry.status == "completed")
+    );
+}

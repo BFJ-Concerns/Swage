@@ -433,10 +433,11 @@ its provider calls used, and that is charged to the budget that admitted it.
 `workflow_run_account` on a run that has not ended lists each worker's
 record, and the record's `agent_call.usage` says what the worker cost:
 
-- `{ availability: "known", input_tokens, output_tokens }` for a worker that
-  completed.
-- `{ availability: "recorded_spend", tokens, incomplete }` for a worker that
-  failed or was cut short, input and output counted together. With
+- `{ availability: "known", input_tokens, output_tokens }` when the
+  completed call has full input and output counts.
+- `{ availability: "recorded_spend", tokens, incomplete }` counts input
+  and output together. It can include the first attempt of a call that
+  succeeds on its declared fallback. With
   `incomplete: false`, `tokens` is all it spent, and `0` there means it is
   known to have spent nothing. With `incomplete: true` part of its spend was
   never reported, and `tokens` is the least it can have spent.

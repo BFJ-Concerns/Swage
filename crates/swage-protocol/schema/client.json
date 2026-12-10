@@ -12352,7 +12352,7 @@
       "type": "object"
     },
     "WorkflowBudgetLedger": {
-      "description": "The token ledger whose working allowance triggered wind-down.",
+      "description": "The token ledger charged for a call or whose working allowance triggered wind-down.",
       "oneOf": [
         {
           "properties": {
@@ -12412,7 +12412,7 @@
           "type": "object"
         },
         {
-          "description": "Recorded spend on a failed call, combining input and output tokens.",
+          "description": "Combined input and output tokens recorded across a call's attempts.\nA failed or cut-short call can also report a known zero.",
           "properties": {
             "availability": {
               "const": "recorded_spend",

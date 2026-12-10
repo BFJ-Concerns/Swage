@@ -4107,8 +4107,8 @@ them. The route's balance is read from its entry in `per_route`
 `budget.remaining()` is `undefined` in two cases: the run has no top-level
 `max_total_tokens`, or the fallback ledger's usage is unavailable, because a
 call it admitted settled with spend the record cannot vouch for in full. That
-call is a completed one whose provider reported no usage, or a failed or
-cut-short one whose recorded spend is incomplete (*Usage*). The ledger's
+call may have completed without full usage from its provider or from its
+declared fallback attempts, failed, or been cut short (*Usage*). The ledger's
 spend is then missing tokens, and the read gives no figure in place of one
 that is too high. The snapshot gives `remaining: null` in the same two cases
 and counts the second in `usage_unavailable_calls`. Unavailable usage on a
@@ -4245,8 +4245,8 @@ A ledger is charged what each call it admitted is recorded as spending,
 whether the call completed, failed or was cut short (*Usage*). When the
 record cannot vouch for a call's whole spend, the ledger adds the tokens
 that are known, increments `usage_unavailable_calls` and reports unknown
-balances. That is a completed call whose provider reported no usage, or a
-failed or cut-short call whose recorded spend is incomplete. Explicit route
+balances. This applies to completed, failed and cut-short calls, including
+a successful declared fallback whose first attempt has incomplete usage. Explicit route
 ledgers and a capped top-level ledger refuse later new calls. An uncapped
 top-level ledger can still admit them. The refusal throws `AgentCallError`
 with a message starting `BudgetUsageUnavailableError:`. Exhausting a ledger
@@ -4655,7 +4655,7 @@ never read as a call that made no provider request.
 | Variant | Fields | Meaning |
 |---|---|---|
 | `known` | `input_tokens`, `output_tokens` | The provider reported token counts. |
-| `recorded_spend` | `tokens`, `incomplete` | What was recorded of a failed or cut-short call's spend, input and output tokens combined. |
+| `recorded_spend` | `tokens`, `incomplete` | Recorded input and output tokens combined, including spend from the first attempt when a declared fallback succeeds. |
 | `unavailable` | `reason` | Usage is not known. |
 
 A failed or cut-short call reads one of three ways, and each is a different
