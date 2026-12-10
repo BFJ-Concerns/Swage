@@ -15,8 +15,10 @@ use crate::state::AppState;
 
 mod anthropic_discovery;
 mod google_discovery;
+mod listing_call;
 pub(crate) mod listing_refresh;
 mod model_listing;
+mod scope_files;
 
 pub use swage_protocol::client::settings::{
     DiscoveredModel, ListedCapabilities, ModelCapabilitiesConfig, ModelDiscoveryResponse,
@@ -1056,6 +1058,32 @@ pub(crate) async fn change_catalogue_with_keys(
     runtime_config.generation.presets = generation_presets;
     runtime_config.runtime = next_runtime;
 
+    // What a topic's or agent's own model row may set depends on its
+    // provider's protocol, so a protocol change is judged against those
+    // files too, where the catalogue validation above sees only the
+    // install's own.
+    let protocol_changed = runtime_config
+        .providers
+        .entries
+        .iter()
+        .any(|(id, provider)| {
+            previous_config
+                .providers
+                .entries
+                .get(id)
+                .is_some_and(|previous| previous.protocol != provider.protocol)
+        });
+    if protocol_changed {
+        let refused =
+            scope_files::files_refused_after(&state.config_root, &previous_config, &runtime_config);
+        if !refused.is_empty() {
+            return Err(ApiError::validation(format!(
+                "invalid settings: a topic's or agent's own configuration would no longer load under this provider change; change it there first: {}",
+                refused.join("; ")
+            )));
+        }
+    }
+
     let response = settings_from_config(runtime_config.clone(), false, state.managed_gateway)?;
     // Settle any earlier cleanup failure before admitting a key again.
     let previous_keys = previous_config.models.keys_with_settings();
@@ -1132,7 +1160,13 @@ pub(crate) async fn change_catalogue_with_keys(
     {
         state.active_voice_provider()
     } else {
-        crate::startup::create_voice_provider(&runtime_config, &keys, state.storage.as_ref()).await
+        crate::startup::create_voice_provider(
+            &runtime_config,
+            &keys,
+            state.storage.as_ref(),
+            state.provider_call_wrapper(),
+        )
+        .await
     };
     state
         .browser_runtime
@@ -1299,7 +1333,12 @@ pub(crate) async fn list_models(
                 draft_api_key,
             )
             .await?;
-            discover_openai_compatible_models(&provider, api_key.as_deref()).await?
+            discover_openai_compatible_models(
+                &provider,
+                api_key.as_deref(),
+                listing_call(state, &provider_id, &provider)?,
+            )
+            .await?
         }
         swage_config::Protocol::Plugin => {
             let adapter = provider
@@ -1332,6 +1371,7 @@ pub(crate) async fn list_models(
             .await?;
             crate::plugin::provider::discover_models(
                 state,
+                &provider_id,
                 &adapter,
                 &state.active_config().experimentation,
                 base_url,
@@ -1351,7 +1391,12 @@ pub(crate) async fn list_models(
                 draft_api_key,
             )
             .await?;
-            anthropic_discovery::discover_models(&provider, api_key.as_deref()).await?
+            anthropic_discovery::discover_models(
+                &provider,
+                api_key.as_deref(),
+                listing_call(state, &provider_id, &provider)?,
+            )
+            .await?
         }
         swage_config::Protocol::Google => {
             let base_url = provider.request_base_url();
@@ -1364,7 +1409,12 @@ pub(crate) async fn list_models(
                 draft_api_key,
             )
             .await?;
-            google_discovery::discover_models(&provider, api_key.as_deref()).await?
+            google_discovery::discover_models(
+                &provider,
+                api_key.as_deref(),
+                listing_call(state, &provider_id, &provider)?,
+            )
+            .await?
         }
         swage_config::Protocol::Codex => {
             let response = state
@@ -1801,38 +1851,39 @@ async fn discovery_credential_for_endpoint(
     Ok(api_key)
 }
 
+/// The listing of `provider`'s models as `state` sends it.
+fn listing_call(
+    state: &AppState,
+    provider_id: &str,
+    provider: &swage_config::ProviderEndpointConfig,
+) -> Result<listing_call::ListingCall, ApiError> {
+    Ok(listing_call::ListingCall::new(
+        provider_id,
+        &listing_url(provider)?,
+        state.provider_call_wrapper(),
+    ))
+}
+
 async fn discover_openai_compatible_models(
     provider: &swage_config::ProviderEndpointConfig,
     api_key: Option<&str>,
+    call: listing_call::ListingCall,
 ) -> Result<Vec<DiscoveredModel>, ApiError> {
     let url = listing_url(provider)?;
-    let endpoint = endpoint_origin(&url);
-    let client = swage_provider::http::build_client_for(url.as_str(), reqwest::Client::builder)
-        .map_err(|reason| {
-            ApiError::validation(format!("model discovery at {endpoint} failed: {reason}"))
-        })?;
+    let endpoint = call.endpoint();
+    let client = call.client(&url, reqwest::Client::builder)?;
     let mut request = client.get(url).timeout(std::time::Duration::from_secs(30));
     if let Some(api_key) = api_key {
         request = request.bearer_auth(api_key);
     }
-    let response = request.send().await.map_err(|error| {
-        ApiError::validation(format!(
-            "model discovery at {endpoint} failed: {}",
-            error.without_url()
-        ))
-    })?;
+    let response = call.send(request).await?;
     if !response.status().is_success() {
-        return Err(ApiError::validation(format!(
-            "model discovery at {endpoint} returned HTTP {}",
-            response.status()
-        )));
+        return Err(call.failed_status(response).await);
     }
-    let body: serde_json::Value = response.json().await.map_err(|error| {
-        ApiError::validation(format!(
-            "model discovery at {endpoint} answered with an unreadable listing: {}",
-            error.without_url()
-        ))
-    })?;
+    let body: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|error| call.unreadable(error))?;
     model_listing::read_listing(&body).ok_or_else(|| {
         ApiError::validation(format!(
             "model discovery at {endpoint} answered without a list of models"

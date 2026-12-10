@@ -458,7 +458,8 @@
     currentRoute = route;
     notFound = route.notFound;
     // A URL that names a surface means the work surface: the pane opens the
-    // surface once the session is in view.
+    // surface once the session is in view. A switch of thread keeps the pane
+    // the person was in, whatever the address names.
     if (!threadReplaced && route.conversationId && route.conversationId === conversationStore.activeConversation?.id) {
       if (route.surfaceId) activeSurface = "surfaces";
       else if (leavingSurface) activeSurface = "conversation";

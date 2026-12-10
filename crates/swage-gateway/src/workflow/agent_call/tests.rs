@@ -2044,7 +2044,13 @@ async fn a_call_below_its_effort_floor_is_refused_and_journalled() {
         off_level: None,
     });
     let provider = Arc::new(ScriptedRecordingProvider {
-        outputs: std::sync::Mutex::new(vec![scripted_text_output("served")].into()),
+        outputs: std::sync::Mutex::new(
+            vec![
+                scripted_text_output("switched"),
+                scripted_text_output("served"),
+            ]
+            .into(),
+        ),
         requests: std::sync::Mutex::new(Vec::new()),
     });
     let state = AppState::for_test(
@@ -2068,10 +2074,14 @@ async fn a_call_below_its_effort_floor_is_refused_and_journalled() {
                 refusals.push(`${error.name}: ${error.message}`);
             }
         }
+        // Nothing is below `off`, so that floor admits a switch.
+        const switched = await agent("answer", {
+            agent: "gateway", model: "fallback", effort: "high", minEffort: "off",
+        });
         const answer = await agent("answer", {
             agent: "gateway", model: "pinned", effort: "high", minEffort: "medium",
         });
-        return { refusals, answer };
+        return { refusals, switched, answer };
     "#;
     let api = WorkflowTestApi::start(state.clone()).await;
     let started = api
@@ -2081,7 +2091,7 @@ async fn a_call_below_its_effort_floor_is_refused_and_journalled() {
                 source: source.into(),
                 args: Value::Null,
                 budget: Some(WorkflowBudget {
-                    max_agent_calls: Some(1),
+                    max_agent_calls: Some(2),
                     ..Default::default()
                 }),
             },
@@ -2113,17 +2123,18 @@ async fn a_call_below_its_effort_floor_is_refused_and_journalled() {
                     "EffortFloorError: the call accepts no effort below low (minEffort), but no effort is set for the call and model 'pinned' has no default effort",
                     "EffortFloorError: the call accepts no effort below low (minEffort), but model 'fallback' takes no effort level: high switches its reasoning on at its own depth",
                 ],
+                "switched": "switched",
                 "answer": "served",
             })),
-            vec![false, false, false, true],
-            1,
+            vec![false, false, false, true, true],
+            2,
             0
         ),
-        "effort refusals must leave the one-call allowance for the worker that actually runs"
+        "effort refusals must leave the call allowance for the workers that actually run"
     );
     assert_eq!(
         provider.requests.lock().expect("requests").len(),
-        1,
+        2,
         "a refused call must make no provider request"
     );
     let journal = storage
@@ -2143,7 +2154,7 @@ async fn a_call_below_its_effort_floor_is_refused_and_journalled() {
             .await
             .expect("worker sessions")
             .len(),
-        1,
+        2,
         "a refused call must leave no worker behind"
     );
 }

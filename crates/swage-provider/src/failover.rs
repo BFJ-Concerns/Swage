@@ -462,7 +462,8 @@ impl LlmProvider for FailoverProvider {
                                 return;
                             }
                         }
-                        StreamChunk::ProviderClientUnavailable { .. } => {
+                        StreamChunk::ProviderClientUnavailable { .. }
+                        | StreamChunk::ProviderCallStopped { .. } => {
                             let _ = tx.send(chunk);
                             return;
                         }

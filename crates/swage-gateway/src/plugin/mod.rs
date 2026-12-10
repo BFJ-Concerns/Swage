@@ -26,6 +26,7 @@ pub mod installation;
 pub(crate) mod invocation;
 pub mod process;
 pub mod provider;
+pub(crate) mod provider_wrapper;
 pub mod reply_control;
 mod secrets;
 pub(crate) mod settings;
@@ -254,6 +255,12 @@ impl InstalledPlugin {
                         .providers
                         .iter()
                         .map(|provider| provider.name.clone())
+                        .collect(),
+                    provider_wrappers: manifest
+                        .provides
+                        .provider_wrappers
+                        .iter()
+                        .map(|wrapper| wrapper.name.clone())
                         .collect(),
                     slots: manifest
                         .provides
@@ -981,7 +988,10 @@ impl PluginService {
                 summary
             })
             .collect();
-        Ok(PluginListResponse { plugins })
+        Ok(PluginListResponse {
+            plugins,
+            provider_calls: Default::default(),
+        })
     }
 
     #[cfg(test)]

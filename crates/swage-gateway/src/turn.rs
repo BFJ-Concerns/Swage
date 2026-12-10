@@ -87,7 +87,7 @@ use projection::{ProjectedTurn, TurnProjection, project_agent_events};
 pub(crate) use provider_record::*;
 pub(crate) use runtime_launch::effort_capability_for_model;
 use runtime_launch::{RuntimeLaunch, launch_turn_runtime};
-pub(crate) use runtime_launch::{requested_effort, served_effort};
+pub(crate) use runtime_launch::{requested_effort, served_effort, settle_output_limit};
 use sandbox_approval::{
     SandboxDegradationApproval, SandboxDegradationApprovalRequest,
     request_sandbox_degradation_approval,

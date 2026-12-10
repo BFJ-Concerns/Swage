@@ -383,9 +383,11 @@ impl EndpointRound for ServingAdapter {
 
 /// The models the endpoint lists, read through the plugin's adapter: GET
 /// the declared listing route under `base_url`, with the provider's
-/// credential where it has one, and hand the document to the isolate.
+/// credential where it has one and through what stands around the
+/// install's provider calls, and hand the document to the isolate.
 pub async fn discover_models(
     state: &crate::state::AppState,
+    provider_id: &str,
     adapter: &AdapterRef,
     experimentation: &ExperimentationConfig,
     base_url: &str,
@@ -406,29 +408,31 @@ pub async fn discover_models(
         base_url.trim_end_matches('/'),
         serving.declaration.models_path
     );
-    let client = swage_provider::http::build_client_for(&url, reqwest::Client::builder).map_err(
-        |reason| ProviderError::ClientUnavailable {
-            provider: serving.declaration.name.clone(),
-            message: reason,
-        },
-    )?;
+    let wrapper = state.provider_call_wrapper();
+    let client = swage_provider::http::build_client_for(&url, || {
+        swage_provider::http::under_wrapper(wrapper.as_ref(), reqwest::Client::builder())
+    })
+    .map_err(|reason| ProviderError::ClientUnavailable {
+        provider: serving.declaration.name.clone(),
+        message: reason,
+    })?;
     let mut get = client.get(&url).timeout(std::time::Duration::from_secs(30));
     if let Some(key) = api_key {
         get = get.bearer_auth(key);
     }
-    let response = get
-        .send()
-        .await
-        .map_err(|error| ProviderError::StreamError(error.to_string()))?;
+    let response = swage_provider::call_wrapper::send(wrapper.as_ref(), provider_id, get).await?;
     let status = response.status();
     if !status.is_success() {
         return Err(ProviderError::HttpError {
             status: status.as_u16(),
-            body: response.text().await.unwrap_or_default(),
+            body: swage_provider::http::failure_text(response).await?,
         });
     }
     let listing: Value = response.json().await.map_err(|error| {
-        ProviderError::InvalidResponse(format!("the model listing was not JSON: {error}"))
+        swage_provider::call_wrapper::stopped_in(&error).map_or_else(
+            || ProviderError::InvalidResponse(format!("the model listing was not JSON: {error}")),
+            Into::into,
+        )
     })?;
     match serving
         .runtime

@@ -318,10 +318,9 @@ pub struct RunDetailResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(untagged)]
 pub enum RunDetail {
-    UserTurn(TurnRunDetail),
-    DelegatedTurn(TurnRunDetail),
+    Turn(TurnRunDetail),
     ScheduleRun(ScheduleRunDetail),
 }
 
@@ -647,6 +646,8 @@ pub struct RotateSecretRequest {
     pub metadata: Option<Value>,
 }
 
+pub const MAX_GENERATED_SECRET_LENGTH: usize = 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct GenerateSecretRequest {
@@ -655,6 +656,9 @@ pub struct GenerateSecretRequest {
     pub owner_kind: String,
     pub scope_kind: String,
     pub scope_id: Option<String>,
+    /// Requested total length. Shorter values are raised to the minimum for
+    /// the material kind. The default is 32 characters.
+    #[schemars(range(max = MAX_GENERATED_SECRET_LENGTH))]
     #[ts(optional, type = "number | null")]
     pub length: Option<usize>,
     #[ts(optional, type = "unknown | null")]

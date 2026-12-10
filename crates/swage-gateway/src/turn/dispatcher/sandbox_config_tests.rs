@@ -816,6 +816,70 @@ fn the_shipped_skills_are_readable_beneath_the_masked_data_root() {
     );
 }
 
+/// What stands around provider calls is placed only at the machine: under a
+/// grant that reaches it, the data root's own included, a command sees the
+/// placement read-only; without one it stays behind the data root's mask.
+#[test]
+fn the_placement_around_provider_calls_is_never_writable_in_the_sandbox() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let home = temp_dir.path().join("home");
+    let data_root = home.join(".swage");
+    std::fs::create_dir_all(&data_root).unwrap();
+    let placement = swage_config::ProviderCallPlacement::path(&data_root);
+    std::fs::write(&placement, "wrappers = []\n").unwrap();
+    let project = home.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let roots = PolicyRoots {
+        home,
+        data_root: sandbox_path(&data_root),
+        environment: Default::default(),
+    };
+    let policy_with_root = |root: &std::path::Path| {
+        let agent_config = AgentConfig::new("worker").with_tool_root(
+            root,
+            vec![root.to_path_buf()],
+            crate::turn::ToolRootSource::ManagedScratch,
+        );
+        build_sandbox_config(
+            &agent_config,
+            None,
+            &roots,
+            &swage_config::ResolvedConfig::default(),
+        )
+        .unwrap()
+    };
+    let placement = sandbox_path(&placement);
+
+    let granted = policy_with_root(&data_root);
+    assert!(
+        granted
+            .write_paths
+            .iter()
+            .any(|path| placement.starts_with(path)),
+        "the data root is granted: {:?}",
+        granted.write_paths
+    );
+    assert!(granted.read_only_paths.contains(&placement));
+
+    let elsewhere = policy_with_root(&project);
+    assert!(elsewhere.masked_paths.contains(&sandbox_path(&data_root)));
+    assert!(!elsewhere.read_only_paths.contains(&placement));
+
+    // A placement file that links into a granted directory holds the file
+    // it leads to read-only, which is the one the gateway reads.
+    let linked = project.join("placed.toml");
+    std::fs::write(&linked, "wrappers = []\n").unwrap();
+    std::fs::remove_file(&placement).unwrap();
+    std::os::unix::fs::symlink(&linked, &placement).unwrap();
+    let linked = sandbox_path(&linked.canonicalize().unwrap());
+    let through_link = policy_with_root(&project);
+    assert!(
+        through_link.read_only_paths.contains(&linked),
+        "{:?}",
+        through_link.read_only_paths
+    );
+}
+
 /// The network a sandboxed command reaches follows the setting: the host's
 /// by default, its own namespace when the person confines it or puts it
 /// behind the recording proxy.

@@ -618,7 +618,7 @@ specific first; a value one format gives is not replaced by another:
 |---|---|---|
 | llama-swap model metadata | `meta.llamaswap` on each entry | `name`; `input` (a list naming `image` for a model that reads images; one without `text` marks a model that answers no chat); `type` (`embedding`, `rerank`, `asr`, `tts` and the like mark a model that answers no chat); `context`; `output`; `tools`; `reasoning` (false for a model that does not reason); `reasoning_levels` (a list, or one comma-separated string); `reasoning_default`; `reasoning_key`, the chat-template field the level goes in; `reasoning_toggle`, the chat-template field that switches reasoning on or off; `reasoning_replay` (`always`, `tool_rounds` or `never`) |
 | OpenRouter | `architecture`, `top_provider`, `supported_parameters` and `reasoning` on each entry | Images from `architecture.input_modalities`; tools from `supported_parameters` naming `tools`; context window and output limit from `top_provider.context_length` and `top_provider.max_completion_tokens`; levels and the default level from `reasoning.supported_efforts` and `reasoning.default_effort`, switchable off unless `reasoning.mandatory` is true; a model with no text among `architecture.output_modalities` (or after the `->` of `architecture.modality`) or `input_modalities` answers no chat |
-| A listing that says a model reasons and names no levels | Chutes's `supported_features` or OpenRouter's `supported_parameters` naming `reasoning`, or Phala's `reasoning.default_enabled` | That the model reasons, with a reasoning switch; where `reasoning.mandatory` is true (said with or without the other signals), no effort control, so no request switches it off. On an `openrouter` provider the switch goes in OpenRouter's own `reasoning.enabled`; on an `openai` one, which documents no such field, it is carried only once a request field for it is named, by the owner or a listing |
+| A listing that says a model reasons and names no levels | Chutes's `supported_features` or OpenRouter's `supported_parameters` naming `reasoning`, or Phala's `reasoning.default_enabled` | That the model reasons, with a reasoning switch that starts on or off as `default_enabled` says, where it says; a model whose levels Swage documents for its id (an OpenAI reasoning model, say) keeps those levels in place of the switch; where `reasoning.mandatory` is true (said with or without the other signals), no effort control, so no request switches it off. On an `openrouter` provider the switch goes in OpenRouter's own `reasoning.enabled`; on an `openai` one, which documents no such field, it is carried only once a request field for it is named, by the owner or a listing |
 | Any OpenAI-compatible server | The entry itself | `name`, the context window from `context_length`, `context_window` or `max_model_len`, and the model's kind from `type` where a server names it (`chat`, `language` or `code` answer chat; `embedding`, `rerank`, `transcribe`, `moderation`, `image` and the like do not) |
 
 Effort levels are read by Swage's names (`minimal`, `low`, `medium`,
@@ -763,10 +763,11 @@ is switched on through OpenRouter's `reasoning.enabled`, and switched off
 as a level, with `none` in `reasoning_effort`.
 Since a switched-on model serves none of the named levels, Settings offers
 its default effort as **Off** or **On** (On is saved as `medium`, and a
-level saved earlier is kept and shown as On), `model_list` and
-`model_provider` give it `effort_switches_reasoning: true` beside
-`effort_levels: ["off"]`, a workflow call's attempt records no level for
-it, and a call's `minEffort` refuses it unless the floor is `off`. A
+level saved earlier is kept and shown as On), `model_list` gives it `effort_switches_reasoning: true`
+beside `effort_levels: ["off"]` and `model_provider` gives it
+`effort_switches_reasoning: true`, a workflow call's attempt records no level for
+it, and a call that sets an effort other than `off` is refused by any
+`minEffort` above `off`. A
 listing's default for a switch is kept, and `model_provider` lists a
 default effort as a turn starting on the model is served it: a level the
 model lacks as its clamp, and null beside its source where no request
@@ -789,8 +790,9 @@ switch = { key = "enable_thinking", placement = "chat_template_kwargs" }
 refuses effort fields on any other protocol, a field that would overwrite
 one the request already carries, and a switch-only control whose own
 fields name no switch. A switch-only control that names no fields of its
-own takes its switch field from the provider's listing, and is served no
-effort control while no listing names one. A turn's effort record names, under `parameters`, the fields the
+own takes its switch field from the provider's listing; on an `openai`
+provider it is served no effort control while no listing names one, and on
+an `openrouter` provider it is switched through `reasoning.enabled`. A turn's effort record names, under `parameters`, the fields the
 model names for its effort; which of them a request writes follows from the
 control the record gives (a switched-off model with a switch field is sent
 only the switch, for instance), and a level the model names no field for
@@ -2118,6 +2120,112 @@ In `config.toml` the entry is `protocol = "plugin"` with `adapter =
 looked up at every round, so an upgrade or a change of enablement applies
 from the next one. A round whose session is in a topic where the plugin is
 not enabled fails with an error naming the plugin, and nothing is sent.
+
+#### Around every provider call
+
+A plugin can stand around the requests the gateway sends to its model
+providers: it is told where each request is about to go, can stop the call
+with a reason, can change the bytes sent, and reads the reply before the
+gateway does. A wrapper placed by the install stands around every request
+to every provider, one added in **Settings → Providers** included: a turn's
+rounds, a completion a plugin asks for with `swage.complete`, a summary, a
+model listing read for Settings, and speech and transcription. A retried
+request is handed to it again for each attempt. Codex conversations run in
+the Codex app server and pass no wrapper.
+
+The manifest declares the wrapper by name, and the script supplies its two
+handlers with `swage.provide.providerWrapper(name, { request, reply })`:
+
+```toml
+name = "sealed-calls"
+version = "1"
+description = "Seals each request to a provider."
+script = "plugin.js"
+secrets = [{ name = "sealing_key", description = "The key requests are sealed to." }]
+
+[[provides.provider_wrappers]]
+name = "sealed"
+```
+
+| Handler | Receives | Answers |
+|---|---|---|
+| `request` | `call_id`, `provider` (the name Settings lists it under), `method`, `url` (without a user name, password or fragment), `headers` (by lower-case name, without the provider's credential), `body`, and the `session_id` and `turn_id` the call serves where it serves one | `{ action: "continue" }`; `{ action: "rewrite", body, headers }` to send other bytes or set headers (never another address or method); or `{ action: "veto", reason }` to send nothing |
+| `reply` | `{ call_id, part }`, where `part` is the `head` (`status`, `headers`) once, then each run of `body` bytes as it arrives, then `end` | `continue` to pass the part on as it arrived, `{ action: "rewrite", bytes }` to pass other bytes in its place (empty bytes hold what has arrived until a later part), or `{ action: "veto", reason }` to read no more |
+
+Bytes cross as `{ text }` where they are UTF-8 and `{ base64 }` where they
+are not; a wrapper may answer in either form. The parts of several calls
+may arrive interleaved, so a wrapper keeps what it needs between a request
+and its reply under `call_id`. The exact shapes are the
+`plugin-provider-call` schema under `crates/swage-protocol/schema/`.
+
+A package that provides a wrapper holds no grants and provides no tools,
+adapters, slots, hooks or reply controls: its isolate is called for every
+request to a provider and serves nothing else. Its declared secrets reach
+its handlers through `swage.readSecret`, as for any plugin.
+
+Declaring a wrapper places it nowhere. The install places wrappers in
+`provider-calls.toml` in the data root:
+
+```toml
+[[wrappers]]
+plugin = "attested-calls"
+wrapper = "attested"
+revision = 2
+
+[[wrappers]]
+plugin = "sealed-calls"
+wrapper = "sealed"
+revision = 3
+```
+
+A request passes the wrappers in the order listed, and its reply passes
+them in reverse, so the last listed is nearest the endpoint. The gateway
+reads the file once as it starts and does not start on one it cannot read,
+that places a wrapper twice, or that is a link rather than the file itself.
+Where there is no file, it writes one that places nothing, with a comment
+saying how to place a wrapper, so the file always exists to be protected. Nothing the
+gateway serves writes it: no settings route, no control in Settings, no
+file tool, even with the data root itself granted, and a sandboxed command
+that is granted the data root sees the file read-only. To place or remove a
+wrapper, edit the file at the machine and restart Swage. **Settings →
+Providers** shows what is placed, in order, and where the file is.
+
+Each entry names the plugin revision it places. Installing another
+revision, removing the plugin or the plugin failing to load does not take
+the wrapper off: every provider call is then stopped, with a reason that
+names the wrapper and what is wrong, until the file or the plugin is put
+right. Whether the plugin is enabled for the install or a topic does not
+bear on it.
+
+Whatever goes wrong stops the call; nothing is ever sent round a placed
+wrapper. A wrapped request follows no redirect: a redirect comes back as
+the reply, which the wrappers read like any other, so a request never
+goes on to an address they were not asked about. A wrapper reads every
+reply to its end, failure replies included, and a reply counts as
+finished only once it has: a stop there fails the call even after the
+provider's final event. A handler that throws, is stopped at a limit or answers something
+that is not a decision stops the call with a reason that names the wrapper
+and keeps the script's own error for the gateway's log. A stopped call is
+not retried and no other provider is tried in its place. A turn it stops
+fails with the reason shown in the conversation — a `veto` reason as the
+wrapper wrote it — and `swage.complete` hands the plugin that asked a
+`ProviderError` carrying it.
+
+The audit record keeps a `provider_call_stopped` event against the plugin
+for each stop, with the call's id, the wrapper and revision, the provider,
+the address, whether the stop came before the request was sent or while
+its reply was read, the reason and the turn. A request a wrapper rewrote
+leaves a `provider_call_rewritten` event under the same fields with the
+body that wrapper passed on and the headers it set, so the last such event
+of a call holds the bytes that left the machine and its events together
+hold every header set on it; the turn's provider attempts record the body
+as the gateway built it. A request a wrapper let go unchanged leaves a
+`provider_call_admitted` event under the same fields, so every call a
+placed wrapper stood around is recorded against the revision that decided
+it. A reply a wrapper rewrote leaves one
+`provider_call_reply_rewritten` event for that wrapper, written when the
+reply ends or is stopped or abandoned, listing each part it rewrote with
+the bytes it was handed and the bytes it passed on.
 
 #### Reply controls and settings sections
 
