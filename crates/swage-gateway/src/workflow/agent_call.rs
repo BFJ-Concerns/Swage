@@ -221,7 +221,15 @@ async fn execute_workflow_agent_turn(
     let timeout = timeout_ms.map(std::time::Duration::from_millis);
     let mut timeout_wait = Box::pin(async {
         match timeout {
-            Some(duration) => tokio::time::sleep(duration).await,
+            Some(duration) => {
+                #[cfg(test)]
+                super::staged_pauses::workflow_pause_test_hook::pause(
+                    super::staged_pauses::PAUSE_BEFORE_AGENT_CALL_DEADLINE,
+                    run_id,
+                )
+                .await;
+                tokio::time::sleep(duration).await;
+            }
             None => std::future::pending().await,
         }
     });
