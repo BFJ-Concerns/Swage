@@ -2241,8 +2241,9 @@ Codex App Server turns pass none. `provider-calls.toml` in the data root
 `wrapper`, `revision`) places them, read once at start; an unreadable file,
 a wrapper placed twice or a link in the file's place
 (`startup::linked_provider_call_placement`: the sandbox's read-only mount
-fixes a regular file's entry but not a link's) stops the start, an absent
-one places nothing.
+fixes a regular file's entry but not a link's) stops the start; an absent
+one is written as an empty placement, so the entry always exists to be
+mounted read-only.
 Startup builds one `plugin::provider_wrapper::InstallCallWrapper` from it,
 sets it on every `ProviderConfig` (`with_call_wrapper`) and on
 `AppState::provider_calls`, and serves it from the plugins once the state

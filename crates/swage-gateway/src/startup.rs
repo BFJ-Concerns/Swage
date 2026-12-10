@@ -121,7 +121,7 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
     // What stands around every provider call is read before anything that
     // sends to a provider is built; a placement that cannot be read stops
     // the start, since the gateway could not say what its calls pass.
-    if let Some(problem) = linked_provider_call_placement(&root) {
+    if let Some(problem) = settle_provider_call_placement(&root) {
         eprintln!("{problem}");
         std::process::exit(1);
     }
@@ -1681,22 +1681,52 @@ fn build_provider_chain(
 // Tests
 // ---------------------------------------------------------------------------
 
-/// Why the placement around provider calls cannot be trusted where it is a
-/// link. The sandbox holds a placement file read-only by mounting over it,
-/// which leaves a link's own entry free to a command granted the data root:
-/// it could put a file of its own choosing in the link's place, which the
-/// next start would read. A regular file under that mount cannot be removed
-/// or replaced, so only a regular file is read.
-fn linked_provider_call_placement(root: &std::path::Path) -> Option<String> {
+/// Settle the placement around provider calls into the one shape the
+/// sandbox can hold, or say why it cannot be: a regular file at its path.
+/// The sandbox holds the placement read-only by mounting over it, and a
+/// mount fixes a regular file's entry so that no command granted the data
+/// root can remove, replace or create it. A link's own entry stays free, so
+/// a link is refused; an absent file would leave the path free to create,
+/// so one that places nothing is written in its place.
+fn settle_provider_call_placement(root: &std::path::Path) -> Option<String> {
     let path = swage_config::ProviderCallPlacement::path(root);
-    let metadata = std::fs::symlink_metadata(&path).ok()?;
-    metadata.file_type().is_symlink().then(|| {
-        format!(
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Some(format!(
             "{} is a link; what stands around provider calls is read only from a regular file at that path, so replace the link with the file itself",
             path.display()
-        )
-    })
+        )),
+        Ok(_) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let created = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .and_then(|mut file| {
+                    std::io::Write::write_all(&mut file, EMPTY_PROVIDER_CALL_PLACEMENT.as_bytes())
+                });
+            match created {
+                Ok(()) => None,
+                // Another start wrote it first: read whatever is there.
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    settle_provider_call_placement(root)
+                }
+                Err(error) => Some(format!(
+                    "{} could not be created, and without it a command could place what stands around provider calls: {error}",
+                    path.display()
+                )),
+            }
+        }
+        Err(error) => Some(format!("{} could not be read: {error}", path.display())),
+    }
 }
+
+/// The placement written where none exists: no wrappers, and how to add one.
+const EMPTY_PROVIDER_CALL_PLACEMENT: &str = "\
+# What stands around every call Swage makes to a provider: plugin-provided
+# wrappers, each a [[wrappers]] entry naming its plugin, wrapper and the
+# plugin revision placed. Edit this file at the machine and restart Swage.
+# Nothing Swage serves writes it.
+";
 
 #[cfg(test)]
 mod tests {
@@ -1725,15 +1755,25 @@ mod tests {
     fn a_placement_around_provider_calls_is_read_only_from_a_regular_file() {
         let root = tempfile::tempdir().unwrap();
         let placement = swage_config::ProviderCallPlacement::path(root.path());
-        assert_eq!(linked_provider_call_placement(root.path()), None);
+        // An absent placement is written as one that places nothing.
+        assert_eq!(settle_provider_call_placement(root.path()), None);
+        assert!(std::fs::symlink_metadata(&placement).unwrap().is_file());
+        assert_eq!(
+            swage_config::ProviderCallPlacement::load(root.path()).unwrap(),
+            swage_config::ProviderCallPlacement::default()
+        );
         std::fs::write(&placement, "wrappers = []\n").unwrap();
-        assert_eq!(linked_provider_call_placement(root.path()), None);
+        assert_eq!(settle_provider_call_placement(root.path()), None);
+        assert_eq!(
+            std::fs::read_to_string(&placement).unwrap(),
+            "wrappers = []\n"
+        );
 
         let elsewhere = root.path().join("placed.toml");
         std::fs::write(&elsewhere, "wrappers = []\n").unwrap();
         std::fs::remove_file(&placement).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &placement).unwrap();
-        let problem = linked_provider_call_placement(root.path()).expect("refused");
+        let problem = settle_provider_call_placement(root.path()).expect("refused");
         assert!(problem.contains("is a link"), "{problem}");
     }
 

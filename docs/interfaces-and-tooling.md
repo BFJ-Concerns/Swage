@@ -2133,11 +2133,12 @@ revision = 3
 A request passes the wrappers in the order listed, and its reply passes
 them in reverse, so the last listed is nearest the endpoint. The gateway
 reads the file once as it starts and does not start on one it cannot read,
-that places a wrapper twice, or that is a link rather than the file itself;
-an absent file places nothing. Nothing the
+that places a wrapper twice, or that is a link rather than the file itself.
+Where there is no file, it writes one that places nothing, with a comment
+saying how to place a wrapper, so the file always exists to be protected. Nothing the
 gateway serves writes it: no settings route, no control in Settings, no
 file tool, even with the data root itself granted, and a sandboxed command
-that is granted the data root sees the file read-only where it exists. To place or remove a
+that is granted the data root sees the file read-only. To place or remove a
 wrapper, edit the file at the machine and restart Swage. **Settings →
 Providers** shows what is placed, in order, and where the file is.
 
