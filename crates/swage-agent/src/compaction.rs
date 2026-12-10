@@ -232,21 +232,23 @@ pub async fn compact_with_model(
         ));
     }
 
-    // Tier 2 — Truncate: drop oldest non-system messages.
+    // Tier 2 — Truncate: drop oldest non-system messages. Each cut tries
+    // first to keep the message a summary left, and where that does not
+    // fit, keeps the turn's own request without it.
     let messages_before_tier = messages.len();
-    let messages = truncate(messages, threshold, staying);
-    messages_removed += messages_before_tier.saturating_sub(messages.len());
-    let evaluation = exceeds_threshold_with_model(
-        &messages,
+    let (messages, exceeds) = first_fitting(
+        cuts_keeping_the_turns_request(&messages, staying, |messages, staying| {
+            truncate(messages, threshold, staying)
+        }),
         threshold,
         provider,
         model,
         supplied,
-        native_breach,
+        &mut native_breach,
     )
     .await;
-    native_breach |= evaluation.native_breach;
-    if !evaluation.exceeds {
+    messages_removed += messages_before_tier.saturating_sub(messages.len());
+    if !exceeds {
         let tokens_after = estimated_tokens(&supplied.as_sent(&messages));
         return Ok((
             messages,
@@ -265,18 +267,17 @@ pub async fn compact_with_model(
     // Tier 3 — Aggressive truncate: keep system messages + the latest
     // person's message. All dropped messages are already persisted to storage.
     let messages_before_tier = messages.len();
-    let messages = aggressive_truncate(messages, staying);
-    messages_removed += messages_before_tier.saturating_sub(messages.len());
-    let evaluation = exceeds_threshold_with_model(
-        &messages,
+    let (messages, exceeds) = first_fitting(
+        cuts_keeping_the_turns_request(&messages, staying, aggressive_truncate),
         threshold,
         provider,
         model,
         supplied,
-        native_breach,
+        &mut native_breach,
     )
     .await;
-    if !evaluation.exceeds {
+    messages_removed += messages_before_tier.saturating_sub(messages.len());
+    if !exceeds {
         let tokens_after = estimated_tokens(&supplied.as_sent(&messages));
         return Ok((
             messages,
@@ -300,6 +301,51 @@ pub async fn compact_with_model(
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+/// The cuts a tier tries, in order: `cut` keeping `staying`, the message a
+/// summary left, and, where there is one, `cut` without it, so that the
+/// turn's own request is never given up to keep it.
+fn cuts_keeping_the_turns_request(
+    messages: &[ChatMessage],
+    staying: Option<Uuid>,
+    cut: impl Fn(Vec<ChatMessage>, Option<Uuid>) -> Vec<ChatMessage>,
+) -> Vec<Vec<ChatMessage>> {
+    let mut cuts = vec![cut(messages.to_vec(), staying)];
+    if staying.is_some() {
+        cuts.push(cut(messages.to_vec(), None));
+    }
+    cuts
+}
+
+/// The first of `cuts` within `threshold`, with `false`; where none is,
+/// the first, with `true`.
+async fn first_fitting(
+    cuts: Vec<Vec<ChatMessage>>,
+    threshold: &CompactionThreshold,
+    provider: &dyn LlmProvider,
+    model: Option<&str>,
+    supplied: SuppliedReasoning,
+    native_breach: &mut bool,
+) -> (Vec<ChatMessage>, bool) {
+    let mut first = None;
+    for cut in cuts {
+        let evaluation = exceeds_threshold_with_model(
+            &cut,
+            threshold,
+            provider,
+            model,
+            supplied,
+            *native_breach,
+        )
+        .await;
+        *native_breach |= evaluation.native_breach;
+        if !evaluation.exceeds {
+            return (cut, false);
+        }
+        first.get_or_insert(cut);
+    }
+    (first.unwrap_or_default(), true)
+}
 
 /// Return a safe byte upper bound for a text-only prompt.
 ///
@@ -2159,6 +2205,57 @@ mod tests {
             assert_eq!(first.role(), Role::User, "{kept:?}");
             assert!(!first.carries_tool_result(), "{kept:?}");
         }
+    }
+
+    /// Under a token limit, a summary's kept request too large to stand
+    /// beside the turn's own is given up, at whichever tier, rather than
+    /// failing the compaction the turn's own request alone would pass.
+    #[tokio::test]
+    async fn a_kept_request_too_large_for_the_limit_gives_way_to_the_turns_own() {
+        let round = |id: String| {
+            let call = swage_core::ToolCall {
+                call_id: id.clone(),
+                name: "file_read".into(),
+                arguments: serde_json::json!({"path": id}),
+            };
+            vec![
+                ChatMessage::assistant_tool_calls("", vec![call]),
+                ChatMessage::tool_result(&id, format!("contents of {id}")),
+            ]
+        };
+        let mut messages = vec![text_msg(Role::User, &"read every file ".repeat(1000))];
+        for index in 0..20 {
+            messages.extend(round(format!("f{index}")));
+        }
+        messages.push(text_msg(Role::User, "stop and summarise instead"));
+        let storage = stub_storage();
+        let provider = SummaryProvider::new("summary");
+        let (kept, record) = compact_with_model(
+            messages,
+            &CompactionThreshold::TokenCount(1000),
+            provider.as_ref(),
+            storage.as_ref(),
+            Uuid::new_v4(),
+            None,
+            None,
+            SuppliedReasoning::Sent,
+            false,
+            None,
+        )
+        .await
+        .expect("the turn's own request fits the limit");
+        let texts: Vec<String> = kept.iter().map(ChatMessage::text_content).collect();
+        assert!(
+            texts
+                .iter()
+                .all(|text| !text.starts_with("read every file")),
+            "{texts:?}"
+        );
+        assert_eq!(
+            texts.last().map(String::as_str),
+            Some("stop and summarise instead")
+        );
+        assert!(record.is_some());
     }
 
     #[tokio::test]
