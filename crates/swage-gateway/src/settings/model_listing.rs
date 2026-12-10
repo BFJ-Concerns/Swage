@@ -323,14 +323,16 @@ fn string(value: Option<&Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The strings a listing's list holds, lower-cased; `None` where the field
+/// is not a list or names nothing (`[]`, `[null]`), which says nothing.
 fn strings(value: Option<&Value>) -> Option<Vec<String>> {
-    value.and_then(Value::as_array).map(|items| {
-        items
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|item| item.trim().to_ascii_lowercase())
-            .collect()
-    })
+    let names: Vec<String> = value
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|item| item.trim().to_ascii_lowercase())
+        .collect();
+    (!names.is_empty()).then_some(names)
 }
 
 fn tokens(value: Option<&Value>) -> Option<u32> {
@@ -642,6 +644,20 @@ mod tests {
         );
         assert_eq!(
             answers(json!({"id": "t", "architecture": {"modality": "text+image->text"}})),
+            None
+        );
+        // A modality list holding no string says nothing, on either side.
+        for architecture in [
+            json!({"output_modalities": [null]}),
+            json!({"input_modalities": [null, 3]}),
+            json!({"input_modalities": [], "output_modalities": []}),
+        ] {
+            let model = only(json!({"data": [{"id": "x", "architecture": architecture}]}));
+            assert_eq!(model.listed.answers_chat, None, "{architecture}");
+            assert_eq!(model.listed.reads_images, None, "{architecture}");
+        }
+        assert_eq!(
+            answers(json!({"id": "l", "meta": {"llamaswap": {"input": [null]}}})),
             None
         );
         // A server naming each model's kind under `type`.
