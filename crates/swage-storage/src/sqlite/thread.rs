@@ -581,12 +581,14 @@ impl ThreadStore for SqliteStorage {
         .await
     }
 
-    async fn create_branch(
+    async fn create_branch_beside(
         &self,
         parent_thread_id: Uuid,
         branched_from_message_id: Uuid,
         before: bool,
+        unsettled_turn: Option<Uuid>,
     ) -> Result<ThreadBranch, StorageError> {
+        let unsettled_turn = unsettled_turn.map(|id| id.to_string());
         let parent = self
             .get(parent_thread_id)
             .await?
@@ -780,6 +782,7 @@ impl ThreadStore for SqliteStorage {
                     // prefix.
                     let keeps_turn_outcome = recorded_state.is_terminal()
                         && recorded_state != TurnState::BranchPrefix
+                        && unsettled_turn.as_deref() != Some(original_turn_id)
                         && all_messages_retained
                         && !later_activity
                         && (ended_at.is_some_and(|ended| ended <= through) || ends_on_reply);

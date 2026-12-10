@@ -284,6 +284,9 @@ pub struct ConversationService {
     pub(crate) topic_store: Arc<dyn TopicStore>,
     config: Option<(swage_config::ResolvedConfig, PathBuf)>,
     broadcast: broadcast::Sender<swage_protocol::client::websocket::ServerEvent>,
+    /// Which turn holds each conversation, where this service runs in the
+    /// gateway beside its turns.
+    turns: Option<Arc<crate::turn::ownership::TurnOwnership>>,
 }
 
 impl ConversationService {
@@ -294,7 +297,16 @@ impl ConversationService {
             topic_store,
             config: None,
             broadcast,
+            turns: None,
         }
+    }
+
+    pub(crate) fn with_turn_ownership(
+        mut self,
+        turns: Arc<crate::turn::ownership::TurnOwnership>,
+    ) -> Self {
+        self.turns = Some(turns);
+        self
     }
 
     pub fn with_broadcast(
@@ -795,12 +807,20 @@ impl ConversationService {
             ));
         }
 
+        // A turn holding the conversation may have recorded its ending
+        // without yet recording why; the branch takes it as unfinished
+        // rather than as an ending with no cause.
+        let unsettled_turn = match &self.turns {
+            Some(turns) => turns.session(session_id).held_turn().await,
+            None => None,
+        };
         let branch = self
             .storage
-            .create_branch(
+            .create_branch_beside(
                 req.thread_id,
                 req.from_message_id,
                 req.before.unwrap_or(false),
+                unsettled_turn,
             )
             .await?;
 
@@ -1202,6 +1222,92 @@ mod branch_tests {
             .await
             .expect("message")
             .id
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_branch_beside_a_turn_still_recording_its_ending_takes_no_ending() {
+        use swage_storage::model::NewTurn;
+        use swage_storage::store::TurnStore;
+
+        let (service, storage, session_id) = service_with_conversation().await;
+        let root = service.get_conversation(session_id).await.expect("detail");
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: root.root_thread_id,
+                agent_id: "gateway".into(),
+                state: TurnState::Processing,
+                user_input: Some("ask".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let reply = storage
+            .create_message(NewMessage {
+                thread_id: root.root_thread_id,
+                attachments: Vec::new(),
+                turn_id: Some(turn.id),
+                role: Role::Assistant,
+                origin: swage_storage::MessageOrigin::Assistant,
+                delivered: false,
+                content: "partial".into(),
+                position: 0,
+                agent_id: "gateway".into(),
+            })
+            .await
+            .unwrap()
+            .id;
+        storage.update_response(turn.id, "partial").await.unwrap();
+        // The provider refused: the turn is ended, and its owner still holds
+        // the conversation while the refusal's notice is to be written.
+        storage
+            .update_turn_state(turn.id, TurnState::Refused)
+            .await
+            .unwrap();
+        let turns = Arc::new(crate::turn::ownership::TurnOwnership::default());
+        let owner = turns
+            .session(session_id)
+            .claim()
+            .await
+            .unwrap()
+            .start(turn.id, tokio_util::sync::CancellationToken::new());
+        async fn copied_state(
+            service: &ConversationService,
+            storage: &SqliteStorage,
+            session_id: Uuid,
+            thread_id: Uuid,
+            reply: Uuid,
+        ) -> TurnState {
+            let branch = service
+                .create_branch(
+                    session_id,
+                    CreateConversationBranchRequest {
+                        thread_id,
+                        from_message_id: reply,
+                        before: None,
+                    },
+                )
+                .await
+                .expect("branch");
+            storage
+                .list_turns_by_thread(branch.child_thread_id)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap()
+                .state
+        }
+
+        let service = service.with_turn_ownership(Arc::clone(&turns));
+        let thread_id = root.root_thread_id;
+        assert_eq!(
+            copied_state(&service, &storage, session_id, thread_id, reply).await,
+            TurnState::BranchPrefix
+        );
+        let _ = owner.release(TurnState::Refused).await;
+        assert_eq!(
+            copied_state(&service, &storage, session_id, thread_id, reply).await,
+            TurnState::Refused
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

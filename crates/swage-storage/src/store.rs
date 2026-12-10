@@ -1084,12 +1084,30 @@ pub trait ThreadStore: Send + Sync {
     /// Delete a thread. Returns `true` if it existed and was removed.
     async fn delete(&self, id: Uuid) -> Result<bool, StorageError>;
 
-    /// Create a branch from `parent_thread_id` at `branched_from_message_id`.
+    /// Create a branch from `parent_thread_id` at `branched_from_message_id`,
+    /// with no turn of the source still writing its ending.
     async fn create_branch(
         &self,
         parent_thread_id: Uuid,
         branched_from_message_id: Uuid,
         before: bool,
+    ) -> Result<ThreadBranch, StorageError> {
+        self.create_branch_beside(parent_thread_id, branched_from_message_id, before, None)
+            .await
+    }
+
+    /// Create a branch from `parent_thread_id` at `branched_from_message_id`.
+    ///
+    /// `unsettled_turn` names a turn that still holds its conversation: its
+    /// ending, recorded or not, may yet be missing the account of why it
+    /// ended, so the branch copies it as work up to the cut and not as an
+    /// ended turn.
+    async fn create_branch_beside(
+        &self,
+        parent_thread_id: Uuid,
+        branched_from_message_id: Uuid,
+        before: bool,
+        unsettled_turn: Option<Uuid>,
     ) -> Result<ThreadBranch, StorageError>;
 
     /// List branch lineage rows for a session ordered by creation time.
@@ -3306,11 +3324,12 @@ mod tests {
         async fn delete(&self, _: Uuid) -> Result<bool, StorageError> {
             unimplemented!()
         }
-        async fn create_branch(
+        async fn create_branch_beside(
             &self,
             _: Uuid,
             _: Uuid,
             _: bool,
+            _: Option<Uuid>,
         ) -> Result<ThreadBranch, StorageError> {
             unimplemented!()
         }
