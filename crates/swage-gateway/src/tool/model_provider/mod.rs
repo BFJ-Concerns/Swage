@@ -120,7 +120,13 @@ impl InForce {
         let protocol = configured_provider_protocol(&provider.protocol)?;
         let entry = swage_config::ModelEndpointConfig::from(model.clone());
         let (context_window, context_window_source) = split(entry.context_window_in_force());
-        let (output_limit, output_limit_source) = split(entry.output_limit_in_force());
+        // A turn's request carries the model's own limit, else its
+        // listing's, else what its provider's adapter documents for it.
+        let (output_limit, output_limit_source) =
+            split(entry.output_limit_in_force().or_else(|| {
+                swage_provider::documented_output_limit(&protocol, &entry.model_id)
+                    .map(Sourced::protocol)
+            }));
         let (default_effort, default_effort_source) = split(entry.default_effort_in_force());
         let replay = entry.reasoning_replay_in_force(&protocol, None);
         let accepts = entry.accepts_supplied_reasoning(&protocol);
@@ -1070,6 +1076,38 @@ mod tests {
         assert_eq!(cleared["supports_tools_source"], "listing");
         let changes = provider_changes(&state).await;
         assert_eq!(changes[0].metadata["action"], "set_model_supports_tools");
+    }
+
+    /// An output limit neither the model nor its listing sets is listed as
+    /// the one its provider's adapter documents for it, as a turn's request
+    /// carries it, from `protocol_default`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_output_limit_the_adapter_documents_is_listed_as_a_turn_sends_it() {
+        let (context, state, _session_id, _home) = configured_session().await;
+        let document = serde_json::from_value(json!({
+            "default_provider": "local",
+            "providers": {
+                "local": {"protocol": "openai", "base_url": "http://127.0.0.1:65535/v1"},
+                "claude": {"protocol": "anthropic", "base_url": "http://127.0.0.1:65533"}
+            },
+            "default_model": "local:plain",
+            "models": {
+                "local:plain": {"provider_id": "local", "model_id": "plain-wire", "aliases": []},
+                "claude:opus": {"provider_id": "claude", "model_id": "claude-opus-4-5", "aliases": []}
+            },
+            "generation_presets": {},
+        }))
+        .unwrap();
+        crate::settings::save_settings(&state, document)
+            .await
+            .unwrap();
+        let listing = ModelProviderTool
+            .execute(json!({"action": "list"}), &context)
+            .await
+            .unwrap();
+        let opus = &listing["providers"]["claude"]["models"]["claude:opus"];
+        assert_eq!(opus["output_limit"], 64_000, "{opus}");
+        assert_eq!(opus["output_limit_source"], "protocol_default");
     }
 
     async fn list_plain(context: &GatewayToolContext) -> Value {
