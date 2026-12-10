@@ -133,26 +133,34 @@ fn read_openrouter(entry: &Value) -> ListedCapabilities {
         .map(|reasoning| levels(reasoning.get("supported_efforts")))
         .unwrap_or_default();
     // `architecture.modality` reads `<inputs>-><outputs>`, each joined by
-    // `+`, where a listing gives no output list of its own.
+    // `+`, for a listing that gives no list of its own on either side.
+    let modality = string(entry.pointer("/architecture/modality"));
+    let modality_side = |side: usize| {
+        modality.as_deref().and_then(|modality| {
+            let (inputs, outputs) = modality.split_once("->")?;
+            let names = if side == 0 { inputs } else { outputs };
+            Some(
+                names
+                    .split('+')
+                    .map(|name| name.trim().to_ascii_lowercase())
+                    .collect::<Vec<_>>(),
+            )
+        })
+    };
+    let input_modalities = modalities.or_else(|| modality_side(0));
     let output_modalities =
-        strings(entry.pointer("/architecture/output_modalities")).or_else(|| {
-            string(entry.pointer("/architecture/modality")).and_then(|modality| {
-                let (_, outputs) = modality.split_once("->")?;
-                Some(
-                    outputs
-                        .split('+')
-                        .map(|output| output.trim().to_ascii_lowercase())
-                        .collect(),
-                )
-            })
-        });
+        strings(entry.pointer("/architecture/output_modalities")).or_else(|| modality_side(1));
     ListedCapabilities {
         context_window: tokens(entry.pointer("/top_provider/context_length")),
         output_limit: tokens(entry.pointer("/top_provider/max_completion_tokens")),
         answers_chat: modalities_answer_chat(output_modalities)
             .filter(|answers| !answers)
-            .or_else(|| modalities_answer_chat(modalities.clone()).filter(|answers| !answers)),
-        reads_images: modalities.map(|modalities| modalities.iter().any(|m| m == "image")),
+            .or_else(|| {
+                modalities_answer_chat(input_modalities.clone()).filter(|answers| !answers)
+            }),
+        reads_images: input_modalities
+            .as_ref()
+            .map(|modalities| modalities.iter().any(|m| m == "image")),
         supports_tools: parameters.map(|parameters| parameters.iter().any(|p| p == "tools")),
         // Reasoning can be switched off unless the listing says it is
         // mandatory.
