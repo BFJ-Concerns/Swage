@@ -137,6 +137,9 @@ struct CompletionAccount {
     max_tokens: Option<u32>,
     started: Instant,
     content: String,
+    /// Reply text the stream is holding back, which a completion cut short
+    /// keeps as the end of its content.
+    held_text: swage_core::ReportedHeldText,
     reasoning: String,
     tool_calls: Vec<Value>,
     finish_reason: Option<FinishReason>,
@@ -170,6 +173,7 @@ impl CompletionAccount {
             max_tokens,
             started: Instant::now(),
             content: String::new(),
+            held_text: swage_core::ReportedHeldText::default(),
             reasoning: String::new(),
             tool_calls: Vec::new(),
             finish_reason: None,
@@ -228,8 +232,11 @@ impl CompletionAccount {
     }
 
     fn take_chunk(&mut self, chunk: &StreamChunk) {
+        self.held_text.follow(chunk);
         match chunk {
             StreamChunk::Delta { content } => self.content.push_str(content),
+            // Followed above, and counted only if the stream is cut short.
+            StreamChunk::HeldReplyText { .. } => {}
             StreamChunk::Reasoning { content, .. } => self.reasoning.push_str(content),
             StreamChunk::Usage(usage) => {
                 *self.input_tokens.get_or_insert(0) += usage.input_tokens;
@@ -454,6 +461,11 @@ impl Drop for PendingCompletion {
             // A stream its reader stops reading after `Done` has still ended;
             // one dropped before then was cut short.
             account.interrupted = account.finish_reason.is_none() && account.error.is_none();
+            if account.interrupted {
+                // What the stream still held is the reply's as far as
+                // anything said before its reader stopped.
+                account.content.push_str(account.held_text.text());
+            }
         }
         self.finish();
     }
@@ -932,6 +944,46 @@ mod tests {
         let events = completions(&storage, 1).await;
         assert_eq!(events[0].metadata["outcome"], "interrupted");
         assert_eq!(events[0].metadata["content"], "half an ");
+    }
+
+    /// Reply text a stream is holding back when its reader stops is the
+    /// end of what the completion returned. A stream read to its end has
+    /// settled what it held, so its record takes only the text it sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stream_dropped_while_it_holds_reply_text_keeps_that_text() {
+        let holding = |storage: &Arc<SqliteStorage>| {
+            let storage = Arc::clone(storage) as Arc<dyn Storage>;
+            RecordingProvider::new(
+                Arc::new(crate::test_support::MockProvider::new(vec![
+                    StreamChunk::Delta {
+                        content: "It is ".into(),
+                    },
+                    StreamChunk::HeldReplyText {
+                        content: "<thi".into(),
+                    },
+                    StreamChunk::Done {
+                        finish_reason: Some(FinishReason::Stop),
+                    },
+                ])),
+                Arc::clone(&storage),
+                SecretManager::new(storage),
+            )
+        };
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let mut stream = holding(&storage).stream(request(None));
+        stream.next().await;
+        stream.next().await;
+        drop(stream);
+        let events = completions(&storage, 1).await;
+        assert_eq!(events[0].metadata["outcome"], "interrupted");
+        assert_eq!(events[0].metadata["content"], "It is <thi");
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let _: Vec<StreamChunk> = holding(&storage).stream(request(None)).collect().await;
+        let events = completions(&storage, 1).await;
+        assert_eq!(events[0].metadata["outcome"], "finished");
+        assert_eq!(events[0].metadata["content"], "It is ");
     }
 
     #[tokio::test(flavor = "multi_thread")]

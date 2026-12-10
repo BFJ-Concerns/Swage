@@ -20,6 +20,9 @@ pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
     match chunk {
         StreamChunk::Delta { content } => !content.is_empty(),
         StreamChunk::Reasoning { .. } | StreamChunk::ToolUse { .. } => true,
+        // Held back and never shown: an attempt that fails holding it is
+        // tried again, and the wrapper lets the text go.
+        StreamChunk::HeldReplyText { .. } => false,
         // Kept for sending back, never shown, so it commits nothing.
         StreamChunk::NativeReasoning(_)
         | StreamChunk::Usage(_)
@@ -78,6 +81,10 @@ pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
         | StreamChunk::ProviderAttempt(_)
         | StreamChunk::ProviderRequestSent { .. }
         | StreamChunk::ProviderResponseWitness(_) => true,
+        // A caller that stops before the attempt commits keeps the text it
+        // holds, so the caller is told of it as it changes. A wrapper that
+        // gives up on the attempt takes it back: `ReportedHeldText::let_go`.
+        StreamChunk::HeldReplyText { .. } => true,
         // Held with the attempt's accounting: an attempt that is discarded
         // takes its reasoning with it, so none is sent back for output the
         // caller never received.
