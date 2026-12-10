@@ -175,6 +175,13 @@ struct ChatReasoning {
 }
 
 impl ChatReasoning {
+    /// `later`'s reasoning after this.
+    fn extend(&mut self, later: Self) {
+        self.reasoning.push_str(&later.reasoning);
+        self.reasoning_content.push_str(&later.reasoning_content);
+        self.reasoning_details.extend(later.reasoning_details);
+    }
+
     fn is_empty(&self) -> bool {
         self.reasoning.is_empty()
             && self.reasoning_content.is_empty()
@@ -291,6 +298,35 @@ fn text_fragment_key(detail: &serde_json::Value) -> Option<(String, String)> {
 enum OpenAiContent {
     Text(String),
     Parts(Vec<OpenAiContentPart>),
+}
+
+impl OpenAiContent {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Text(text) => text.trim().is_empty(),
+            Self::Parts(parts) => parts.is_empty(),
+        }
+    }
+
+    fn into_parts(self) -> Vec<OpenAiContentPart> {
+        match self {
+            Self::Text(text) => vec![OpenAiContentPart::Text { text }],
+            Self::Parts(parts) => parts,
+        }
+    }
+
+    /// Two messages' content as one message carries it, each part kept as
+    /// its own so that neither runs into the other.
+    fn joined(earlier: Option<Self>, later: Option<Self>) -> Option<Self> {
+        match (earlier, later) {
+            (Some(earlier), Some(later)) => {
+                let mut parts = earlier.into_parts();
+                parts.extend(later.into_parts());
+                Some(Self::Parts(parts))
+            }
+            (earlier, later) => earlier.or(later),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -527,6 +563,7 @@ impl OpenAiProvider {
     /// a step supplied where the model accepts it.
     fn wire_messages(&self, messages: &[ChatMessage], model: &str) -> Vec<OpenAiMessage> {
         let messages = self.config.messages_for_model(messages);
+        let messages = crate::transcript::portable_call_ids(&messages);
         Self::convert_messages(&messages, &|kept| {
             self.config
                 .sends_back(kept, NativeReasoningFormat::ChatCompletions, ADAPTER, model)
@@ -554,7 +591,40 @@ impl OpenAiProvider {
                 }
                 Self::convert_message(message, reasoning)
             })
-            .collect()
+            .fold(Vec::new(), Self::join_turn)
+    }
+
+    /// `messages` with `message` added as the servers behind this adapter
+    /// take it. A message that carries nothing is left out, as one holding
+    /// only another provider's reasoning is once that is taken out; and a
+    /// user or assistant message following one of its own role joins it,
+    /// since the chat templates of many local servers refuse two in a row,
+    /// which interrupted tool rounds, notices and deliveries put side by
+    /// side. An assistant message that called tools is answered by the
+    /// tool messages after it and takes nothing more.
+    fn join_turn(mut messages: Vec<OpenAiMessage>, message: OpenAiMessage) -> Vec<OpenAiMessage> {
+        let carries_nothing = message.content.as_ref().is_none_or(OpenAiContent::is_empty)
+            && message.tool_calls.is_none()
+            && message.tool_call_id.is_none()
+            && message.reasoning.is_empty();
+        if carries_nothing {
+            return messages;
+        }
+        let joins = |previous: &OpenAiMessage| {
+            previous.role == message.role
+                && matches!(message.role.as_str(), "user" | "assistant")
+                && previous.tool_calls.is_none()
+                && previous.name == message.name
+        };
+        match messages.last_mut() {
+            Some(previous) if joins(previous) => {
+                previous.content = OpenAiContent::joined(previous.content.take(), message.content);
+                previous.tool_calls = message.tool_calls;
+                previous.reasoning.extend(message.reasoning);
+            }
+            _ => messages.push(message),
+        }
+        messages
     }
 
     fn convert_message(message: &ChatMessage, reasoning: ChatReasoning) -> Vec<OpenAiMessage> {
@@ -1476,6 +1546,41 @@ mod tests {
     }
 
     // --- Message conversion ---
+
+    /// Another provider's conversation reaches a Chat Completions server as
+    /// its chat templates take one: the empty reply left out, the person's
+    /// two messages one message, and the call's id in a form the API
+    /// accepts, the same on the call and on the tool message answering it.
+    #[test]
+    fn another_providers_conversation_is_sent_as_chat_templates_take_it() {
+        let provider = OpenAiProvider::from_config(crate::test_support::local_provider_config());
+        let body = provider.provider_request_snapshot(
+            &crate::test_support::another_providers_conversation(),
+            false,
+        )["body"]
+            .clone();
+        let messages = body["messages"].as_array().unwrap();
+        let roles: Vec<&str> = messages
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            roles,
+            ["system", "user", "assistant", "tool", "user"],
+            "{body:#}"
+        );
+        let opening: Vec<&str> = messages[1]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|part| part["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(opening, ["Start.", "Read a.", "Then say what it holds."]);
+        let id = messages[2]["tool_calls"][0]["id"].as_str().unwrap();
+        assert_ne!(id, crate::test_support::FOREIGN_CALL_ID);
+        assert!(id.len() <= 40);
+        assert_eq!(messages[3]["tool_call_id"], id);
+    }
 
     #[test]
     fn convert_system_message() {
