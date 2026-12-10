@@ -347,7 +347,7 @@ one of three ways:
   "read_only"` at the top level of `config.toml`), which refuses every
   command;
 - deny the code tools, `shell` and `python_execute`, under
-  `[tools.permissions]`;
+  `[tools]`;
 - or put them under review there, as in the example below. A review
   pauses a call only in a session someone attends, though: a turn nobody
   attends, or one that skips questions, runs the call without asking.
@@ -378,7 +378,7 @@ access = "off"
 [sandbox]
 enabled = false
 
-[tools.permissions]
+[tools]
 require_approval = ["shell", "python_execute"]
 ```
 
