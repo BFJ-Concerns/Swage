@@ -15,7 +15,9 @@ use swage_storage::fixtures::new_session;
 use swage_storage::model::{NewThread, NewTopic, TurnState};
 use swage_storage::store::{AuditStore, SessionStore, Storage, ThreadStore, TopicStore, TurnStore};
 
-use super::{InstallCallWrapper, REPLY_REWRITTEN_EVENT, REWRITTEN_EVENT, STOPPED_EVENT};
+use super::{
+    ADMITTED_EVENT, InstallCallWrapper, REPLY_REWRITTEN_EVENT, REWRITTEN_EVENT, STOPPED_EVENT,
+};
 use crate::state::AppState;
 
 /// Adds `"attested": true` to each request's JSON body under a header of
@@ -430,6 +432,17 @@ async fn a_reply_a_handler_fails_to_read_is_stopped_without_the_scripts_error() 
     let stopped = events(&storage, STOPPED_EVENT).await;
     assert_eq!(stopped.len(), 1);
     assert_eq!(stopped[0].metadata["stopped_at"], "reply");
+
+    // The request it let go unchanged is recorded against the revision
+    // that let it go, under the same call.
+    let admitted = events(&storage, ADMITTED_EVENT).await;
+    assert_eq!(admitted.len(), 1, "{admitted:?}");
+    assert_eq!(admitted[0].entity_id, "throwing-calls");
+    assert_eq!(admitted[0].metadata["revision"], 1);
+    assert_eq!(
+        admitted[0].metadata["call_id"],
+        stopped[0].metadata["call_id"]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

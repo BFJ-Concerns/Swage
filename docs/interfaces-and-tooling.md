@@ -2136,7 +2136,7 @@ reads the file once as it starts and does not start on one it cannot read
 or that places a wrapper twice; an absent file places nothing. Nothing the
 gateway serves writes it: no settings route, no control in Settings, no
 file tool, even with the data root itself granted, and a sandboxed command
-that is granted the data root sees the file read-only where it exists. To place or remove a
+that is granted the data root sees the file read-only where it exists. Where the file links elsewhere, the file it leads to is the one held read-only. To place or remove a
 wrapper, edit the file at the machine and restart Swage. **Settings →
 Providers** shows what is placed, in order, and where the file is.
 
@@ -2169,7 +2169,10 @@ leaves a `provider_call_rewritten` event under the same fields with the
 body that wrapper passed on and the headers it set, so the last such event
 of a call holds the bytes that left the machine and its events together
 hold every header set on it; the turn's provider attempts record the body
-as the gateway built it. A reply a wrapper rewrote leaves one
+as the gateway built it. A request a wrapper let go unchanged leaves a
+`provider_call_admitted` event under the same fields, so every call a
+placed wrapper stood around is recorded against the revision that decided
+it. A reply a wrapper rewrote leaves one
 `provider_call_reply_rewritten` event for that wrapper, written when the
 reply ends or is stopped or abandoned, listing each part it rewrote with
 the bytes it was handed and the bytes it passed on.

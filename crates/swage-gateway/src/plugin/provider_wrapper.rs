@@ -49,6 +49,12 @@
 //! the last such event of a call holds the body sent, and the call's events
 //! in order hold every header set on it.
 //!
+//! A request a wrapper let go unchanged leaves one [`ADMITTED_EVENT`]
+//! under the same fields ([`WrappedCall::admitted`]), so every call a
+//! placed wrapper stood around is recorded against it, with the revision
+//! that decided, whatever it decided: each wrapper leaves exactly one of a
+//! stop, a rewrite or an admission for each request it is handed.
+//!
 //! A reply a wrapper rewrote leaves one [`REPLY_REWRITTEN_EVENT`] for that
 //! wrapper ([`WrappedCall::reply_rewritten`]), written when the reply ends,
 //! is stopped, or is dropped unread: each part it rewrote, in order, with
@@ -79,6 +85,10 @@ use super::{Execution, PluginService, invocation::PluginInvocations, secrets::Se
 
 /// The audit event kind of a provider call a placed wrapper stopped.
 pub(crate) const STOPPED_EVENT: &str = "provider_call_stopped";
+
+/// The audit event kind of a provider request a placed wrapper let go
+/// unchanged.
+pub(crate) const ADMITTED_EVENT: &str = "provider_call_admitted";
 
 /// The audit event kind of a provider request a placed wrapper rewrote.
 pub(crate) const REWRITTEN_EVENT: &str = "provider_call_rewritten";
@@ -275,7 +285,17 @@ impl CallWrapper for InstallCallWrapper {
                 .wrapper_request(&placed.wrapper, &request, host)
                 .await;
             match decision {
-                Ok(RequestDecision::Continue) => {}
+                Ok(RequestDecision::Continue) => {
+                    record(
+                        serving.storage.as_ref(),
+                        WrappedCall {
+                            scope: &scope,
+                            placed,
+                        }
+                        .admitted(&serving.storage.registered_secret_values().current()),
+                    )
+                    .await;
+                }
                 Ok(RequestDecision::Veto { reason }) => return Err(stop(reason).await),
                 Ok(RequestDecision::Rewrite { body, headers }) => {
                     let set = headers.clone();
@@ -709,6 +729,19 @@ impl WrappedCall<'_> {
                 },
                 "reason": reason,
             }),
+            secret_values,
+        )
+    }
+
+    /// The request let go as it was.
+    fn admitted(&self, secret_values: &[String]) -> NewAuditEvent {
+        self.event(
+            ADMITTED_EVENT,
+            format!(
+                "A request to provider {} was let go unchanged",
+                self.scope.provider
+            ),
+            json!({}),
             secret_values,
         )
     }
