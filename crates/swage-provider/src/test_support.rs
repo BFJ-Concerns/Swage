@@ -164,3 +164,41 @@ pub(crate) fn serve_sse_once(body: String) -> OneStreamServer {
         server: Some(server),
     }
 }
+
+/// The id another provider gave a tool call, in a spelling Anthropic and
+/// Chat Completions refuse.
+pub(crate) const FOREIGN_CALL_ID: &str = "functions.file_read:0";
+
+/// A conversation another provider's model held, as a turn on a model of
+/// another provider is sent it: a reply that held only its provider's own
+/// reasoning, two person's messages in a row, a tool round in the older
+/// shape whose call id that provider wrote, and a notice delivered after
+/// the round.
+pub(crate) fn another_providers_conversation() -> CompletionRequest {
+    let foreign_reasoning = swage_core::NativeReasoning {
+        format: swage_core::NativeReasoningFormat::OpenaiResponses,
+        provider: "elsewhere".into(),
+        model: "elsewhere-model".into(),
+        item: serde_json::json!({"type": "reasoning", "encrypted_content": "opaque"}),
+    };
+    CompletionRequest {
+        messages: vec![
+            ChatMessage::new(Role::System, "Be careful."),
+            ChatMessage::new(Role::User, "Start."),
+            ChatMessage::new(Role::Assistant, "").with_reasoning(vec![foreign_reasoning]),
+            ChatMessage::new(Role::User, "Read a."),
+            ChatMessage::new(Role::User, "Then say what it holds."),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![swage_core::ToolCall {
+                    call_id: FOREIGN_CALL_ID.into(),
+                    name: "file_read".into(),
+                    arguments: serde_json::json!({"path": "a"}),
+                }],
+            ),
+            ChatMessage::tool_result(FOREIGN_CALL_ID, "alpha"),
+            ChatMessage::new(Role::User, "A notice."),
+        ],
+        ..empty_completion_request()
+    }
+}

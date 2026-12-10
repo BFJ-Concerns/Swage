@@ -25,7 +25,9 @@ pub mod retry;
 // Model resolution
 pub mod registry;
 
+mod inline_thinking;
 mod tool_schema;
+mod transcript;
 
 #[cfg(test)]
 pub(crate) mod test_support;

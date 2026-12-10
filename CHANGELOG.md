@@ -350,6 +350,23 @@ All notable changes to Swage are documented in this file.
   is mandatory gives no request a way to switch it off, and a llama-swap listing's
   `reasoning: false` makes `swage.model()` answer that the model takes no
   supplied reasoning unless its own row says otherwise.
+- A conversation's later turns send what its earlier turns sent unchanged
+  ahead of what they add, so a provider's prompt cache is read from one
+  turn to the next. The time to the second no longer opens the request
+  each turn: each turn's first message carries the time the turn began.
+- A conversation carried on by another model sends a transcript that
+  model's provider accepts. A tool call's id another provider would refuse
+  is sent in a form it takes; a tool result reaches Anthropic and Gemini as
+  a tool result rather than in a role they refuse or as plain text; a
+  message left empty once another provider's reasoning is taken out is
+  left out; and messages of one role side by side go as one message to
+  Anthropic, Gemini and Chat Completions servers.
+- A local model's `<think>…</think>` block at the start of a reply is shown
+  and kept as its reasoning, and no longer sent on as what it said.
+- A summary of earlier tool rounds is written by a model that has read the
+  person's request those rounds answer. The summariser is told which of the
+  messages it reads stays after the summary, and is no longer told that a
+  message it replaces stays.
 - On a busy machine, a plugin's hook or added step is no longer cancelled
   by the stop of the entry the same plugin ran before it. Such a hook's
   rewrite was skipped, or a tool call was refused with "the plugin's
