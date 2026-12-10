@@ -193,7 +193,8 @@ pub async fn create_conversation_branch(
     Path(session_id): Path<Uuid>,
     Json(req): Json<CreateConversationBranchRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let svc = ConversationService::new(state.storage.clone(), state.topic_store);
+    let svc = ConversationService::new(state.storage.clone(), state.topic_store)
+        .with_turn_ownership(state.turn_ownership.clone());
     let resp = svc.create_branch(session_id, req).await?;
     Ok((
         StatusCode::CREATED,

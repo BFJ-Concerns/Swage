@@ -616,6 +616,7 @@ impl OpenAiProvider {
             self.config.base_url.clone(),
             self.build_headers(),
             stream,
+            self.config.call_wrapper().cloned(),
         )
     }
 
@@ -1467,14 +1468,18 @@ impl LlmProvider for OpenAiProvider {
         // The endpoint's words are kept as the stream's reason; any echo of
         // the key it was sent is taken out of them.
         let api_key = self.config.api_key.clone();
-        let without_key =
-            move |message: String| crate::provider::without_key(&message, api_key.as_deref());
+        let without_key = move |chunk: StreamChunk| match chunk {
+            StreamChunk::Error { message } => StreamChunk::Error {
+                message: crate::provider::without_key(&message, api_key.as_deref()),
+            },
+            chunk => chunk,
+        };
 
         spawn_stream_forwarder(move |tx| async move {
             let client = match client {
                 Ok(client) => client,
                 Err(error) => {
-                    let _ = tx.send(crate::http::client_build_failure(error));
+                    let _ = tx.send(crate::http::failure_chunk(error));
                     return;
                 }
             };
@@ -1484,9 +1489,7 @@ impl LlmProvider for OpenAiProvider {
             {
                 Ok(s) => s,
                 Err(e) => {
-                    let _ = tx.send(StreamChunk::Error {
-                        message: without_key(e.to_string()),
-                    });
+                    let _ = tx.send(without_key(crate::http::failure_chunk(e)));
                     return;
                 }
             };
@@ -1504,11 +1507,7 @@ impl LlmProvider for OpenAiProvider {
             let terminal = 'events: loop {
                 let event = match sse_stream.next().await {
                     Some(Ok(event)) => event,
-                    Some(Err(error)) => {
-                        break StreamChunk::Error {
-                            message: error.to_string(),
-                        };
-                    }
+                    Some(Err(error)) => break crate::http::failure_chunk(error),
                     None => {
                         break finish
                             .and_then(|chunk| output.observe(chunk))
@@ -1558,13 +1557,7 @@ impl LlmProvider for OpenAiProvider {
             {
                 return;
             }
-            let terminal = match terminal {
-                StreamChunk::Error { message } => StreamChunk::Error {
-                    message: without_key(message),
-                },
-                terminal => terminal,
-            };
-            let _ = tx.send(terminal);
+            crate::http::end_reply(&tx, sse_stream.as_mut(), without_key(terminal)).await;
         })
     }
 }

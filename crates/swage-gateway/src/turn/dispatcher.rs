@@ -913,6 +913,20 @@ pub(crate) fn build_sandbox_config(
     if shipped_skills.is_dir() {
         builder = builder.read_only_path(sandbox_path(&shipped_skills));
     }
+    // What stands around provider calls is placed only by the person at the
+    // machine: a grant that reaches the file, the data root's included,
+    // shows it read-only. A placement file that links elsewhere is read
+    // from where it leads, so that file is the one held read-only.
+    let placement = swage_config::ProviderCallPlacement::path(&roots.data_root);
+    let placement = std::fs::canonicalize(&placement).unwrap_or(placement);
+    if placement.is_file()
+        && matches!(
+            authority.resolve(&placement, LocationAccess::Write),
+            LocationDecision::Granted(_)
+        )
+    {
+        builder = builder.read_only_path(sandbox_path(&placement));
+    }
     let mut policy = builder
         .build()
         .map_err(|error| swage_core::SandboxError::SpawnFailed {
@@ -2663,10 +2677,13 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let workspace = root.path().join("workspace");
             std::fs::create_dir(&workspace).unwrap();
+            let config_root = root.path().join("config");
+            std::fs::create_dir(&config_root).unwrap();
+            std::fs::write(swage_config::ProviderCallPlacement::path(&config_root), "").unwrap();
             let (state, session_id) = crate::test_support::make_state_with_storage_and_root(
                 Vec::new(),
                 Arc::new(MockStorage::new()),
-                Some(root.path().join("config")),
+                Some(config_root),
             )
             .await;
             let mut config = swage_config::ResolvedConfig::default();

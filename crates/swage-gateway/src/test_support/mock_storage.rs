@@ -2346,11 +2346,13 @@ impl ThreadStore for MockStorage {
         Ok(self.db.lock().await.threads.remove(&id).is_some())
     }
 
-    async fn create_branch(
+    async fn create_branch_beside(
         &self,
         parent_thread_id: Uuid,
         branched_from_message_id: Uuid,
         before: bool,
+        // The mock copies no turn records, so no turn's ending is copied.
+        _unsettled_turn: Option<Uuid>,
     ) -> Result<swage_storage::ThreadBranch, StorageError> {
         let mut db = self.db.lock().await;
         let parent =

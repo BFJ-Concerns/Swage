@@ -1,0 +1,520 @@
+//! What stands around a provider's calls holds for every adapter: a stop
+//! while an error reply is read is the call's outcome, a redirect never
+//! carries a request past it, and a stop at a reply's end fails a reply
+//! whose terminal event had already arrived.
+
+#![allow(clippy::unwrap_used)]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures::StreamExt;
+use reqwest::header::HeaderMap;
+use serde_json::{Value, json};
+use swage_core::{ChatMessage, CompletionRequest, ProviderError, Role, StreamChunk};
+use swage_protocol::plugin::provider::ProviderReply;
+use swage_provider::{
+    Admitted, CallStopped, CallWrapper, EndpointRound, EndpointTranslator, LlmProvider,
+    OpenAiVoiceProvider, OutgoingCall, ProviderConfig, ReplyReader, SpeechRequest,
+    TranscriptionRequest, TranslatedProvider, VoiceModelRoutes, VoiceProvider,
+    anthropic::AnthropicProvider, google::GoogleProvider, openai::OpenAiProvider,
+    responses::ResponsesProvider,
+};
+
+const ERROR_BODY_STOP: &str = "PROBE-BODY-STOP";
+const REDIRECT_STOP: &str = "PROBE-REDIRECT-STOP";
+const END_STOP: &str = "PROBE-END-STOP";
+
+/// Stops a request to any `/redirected` address, stops a reply whose body
+/// says `endpoint failure`, and, where `stop_at_end` is set, stops every
+/// reply at its end. Records each address it is asked about.
+#[derive(Debug, Default)]
+struct Probe {
+    stop_at_end: bool,
+    asked: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl CallWrapper for Probe {
+    async fn before_send(&self, call: OutgoingCall) -> Result<Admitted, CallStopped> {
+        self.asked.lock().unwrap().push(call.url.path().to_owned());
+        if call.url.path().contains("/redirected") {
+            return Err(stopped(&call.provider, REDIRECT_STOP));
+        }
+        Ok(Admitted {
+            reply: Some(Box::new(ProbeReader {
+                provider: call.provider,
+                stop_at_end: self.stop_at_end,
+            })),
+            ..Admitted::default()
+        })
+    }
+}
+
+struct ProbeReader {
+    provider: String,
+    stop_at_end: bool,
+}
+
+#[async_trait]
+impl ReplyReader for ProbeReader {
+    async fn head(
+        &mut self,
+        _status: reqwest::StatusCode,
+        _headers: &HeaderMap,
+    ) -> Result<Bytes, CallStopped> {
+        Ok(Bytes::new())
+    }
+    async fn body(&mut self, bytes: Bytes) -> Result<Bytes, CallStopped> {
+        if String::from_utf8_lossy(&bytes).contains("endpoint failure") {
+            return Err(stopped(&self.provider, ERROR_BODY_STOP));
+        }
+        Ok(bytes)
+    }
+    async fn end(&mut self) -> Result<Bytes, CallStopped> {
+        if self.stop_at_end {
+            return Err(stopped(&self.provider, END_STOP));
+        }
+        Ok(Bytes::new())
+    }
+}
+
+fn stopped(provider: &str, reason: &str) -> CallStopped {
+    CallStopped {
+        provider: provider.to_owned(),
+        reason: reason.to_owned(),
+    }
+}
+
+/// An endpoint that answers every request with `answer(path)`, a whole
+/// HTTP response, and records each path it was sent.
+fn endpoint(answer: Answer) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let paths = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&paths);
+    std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            let Ok(mut socket) = socket else { return };
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut content_length = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = length.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; content_length];
+            let _ = reader.read_exact(&mut body);
+            drop(reader);
+            let path = request_line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_owned();
+            seen.lock().unwrap().push(path.clone());
+            let _ = socket.write_all(answer(&path).as_bytes());
+        }
+    });
+    (base_url, paths)
+}
+
+fn response(status: &str, content_type: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn failing(_path: &str) -> String {
+    response(
+        "500 Internal Server Error",
+        "text/plain",
+        "endpoint failure",
+    )
+}
+
+fn redirecting(path: &str) -> String {
+    format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation: /redirected{path}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+}
+
+fn request() -> CompletionRequest {
+    CompletionRequest {
+        messages: vec![ChatMessage::new(Role::User, "Hello")],
+        model: None,
+        effort: None,
+        max_tokens: None,
+        temperature: None,
+        stop_sequences: None,
+        metadata: None,
+        tool_definitions: vec![],
+    }
+}
+
+/// Answers nothing it is asked: the calls here end before a reply is read.
+struct Unanswered;
+
+#[async_trait]
+impl EndpointTranslator for Unanswered {
+    fn label(&self) -> &str {
+        "translated"
+    }
+    fn completion_path_hint(&self) -> Option<String> {
+        Some("/complete".to_owned())
+    }
+    async fn bind(self: Arc<Self>) -> Result<Arc<dyn EndpointRound>, ProviderError> {
+        Ok(self)
+    }
+}
+
+#[async_trait]
+impl EndpointRound for Unanswered {
+    fn completion_path(&self) -> &str {
+        "/complete"
+    }
+    async fn prepare(
+        &self,
+        _default_model: &str,
+        _request: &CompletionRequest,
+    ) -> Result<Value, ProviderError> {
+        Ok(json!({}))
+    }
+    async fn read_reply(&self, _answer: &Value) -> Result<ProviderReply, ProviderError> {
+        Err(ProviderError::ProviderAnomaly(
+            "no reply is read here".into(),
+        ))
+    }
+}
+
+type Build = fn(ProviderConfig) -> Box<dyn LlmProvider>;
+
+/// An endpoint's whole HTTP response to a request for a path.
+type Answer = fn(&str) -> String;
+
+fn adapters() -> [(&'static str, Build); 5] {
+    [
+        ("chat completions", |config| {
+            Box::new(OpenAiProvider::from_config(config))
+        }),
+        ("responses", |config| {
+            Box::new(ResponsesProvider::from_config(config))
+        }),
+        ("anthropic", |config| {
+            Box::new(AnthropicProvider::from_config(config))
+        }),
+        ("google", |config| {
+            Box::new(GoogleProvider::from_config(config))
+        }),
+        ("plugin adapter", |config| {
+            Box::new(TranslatedProvider::new(config, Arc::new(Unanswered)))
+        }),
+    ]
+}
+
+fn config(base_url: &str, probe: &Arc<Probe>) -> ProviderConfig {
+    ProviderConfig::new("test-key", "test-model", base_url)
+        .with_provider_id("hosted")
+        .with_call_wrapper(Some(Arc::clone(probe) as Arc<dyn CallWrapper>))
+}
+
+fn is_stop(error: &ProviderError, reason: &str) -> bool {
+    matches!(error, ProviderError::CallStopped { reason: given, .. } if given == reason)
+        && !error.is_retriable()
+}
+
+fn ends_on_stop(chunks: &[StreamChunk], reason: &str) -> bool {
+    matches!(chunks.last(), Some(StreamChunk::ProviderCallStopped { message }) if message.contains(reason))
+        && !chunks
+            .iter()
+            .any(|chunk| matches!(chunk, StreamChunk::Done { .. }))
+}
+
+#[tokio::test]
+async fn a_stop_while_an_error_reply_is_read_is_the_calls_outcome() {
+    for (name, build) in adapters() {
+        let (base_url, paths) = endpoint(failing);
+        let probe = Arc::new(Probe::default());
+        let provider = build(config(&base_url, &probe));
+        let error = provider.complete(request()).await.expect_err(name);
+        assert!(is_stop(&error, ERROR_BODY_STOP), "{name}: {error:?}");
+        let chunks: Vec<_> = provider.stream(request()).collect().await;
+        assert!(ends_on_stop(&chunks, ERROR_BODY_STOP), "{name}: {chunks:?}");
+        assert_eq!(paths.lock().unwrap().len(), 2, "{name}");
+    }
+
+    let (base_url, _paths) = endpoint(failing);
+    let probe = Arc::new(Probe::default());
+    let voice = OpenAiVoiceProvider::new(
+        config(&base_url, &probe),
+        VoiceModelRoutes {
+            transcription_model: Some("listen".into()),
+            speech_model: Some("speak".into()),
+        },
+    );
+    let error = voice
+        .synthesise(SpeechRequest {
+            text: "hello".into(),
+            voice: None,
+            format: None,
+        })
+        .await
+        .expect_err("speech");
+    assert!(is_stop(&error, ERROR_BODY_STOP), "speech: {error:?}");
+    let error = voice
+        .transcribe(TranscriptionRequest {
+            audio_bytes: b"RIFF".to_vec(),
+            mime_type: "audio/wav".into(),
+        })
+        .await
+        .expect_err("transcription");
+    assert!(is_stop(&error, ERROR_BODY_STOP), "transcription: {error:?}");
+}
+
+#[tokio::test]
+async fn a_wrapped_request_is_never_redirected_past_the_wrapper() {
+    for (name, build) in adapters() {
+        let (base_url, paths) = endpoint(redirecting);
+        let probe = Arc::new(Probe::default());
+        let provider = build(config(&base_url, &probe));
+        let _ = provider.complete(request()).await;
+        let _ = provider.stream(request()).collect::<Vec<_>>().await;
+        let paths = paths.lock().unwrap();
+        assert_eq!(paths.len(), 2, "{name}: {paths:?}");
+        assert!(
+            paths.iter().all(|path| !path.contains("/redirected")),
+            "{name}: {paths:?}"
+        );
+        let asked = probe.asked.lock().unwrap();
+        assert!(asked.iter().all(|path| !path.contains("/redirected")));
+    }
+
+    let (base_url, paths) = endpoint(redirecting);
+    let probe = Arc::new(Probe::default());
+    let voice = OpenAiVoiceProvider::new(
+        config(&base_url, &probe),
+        VoiceModelRoutes {
+            transcription_model: Some("listen".into()),
+            speech_model: Some("speak".into()),
+        },
+    );
+    let _ = voice
+        .synthesise(SpeechRequest {
+            text: "hello".into(),
+            voice: None,
+            format: None,
+        })
+        .await;
+    let _ = voice
+        .transcribe(TranscriptionRequest {
+            audio_bytes: b"RIFF".to_vec(),
+            mime_type: "audio/wav".into(),
+        })
+        .await;
+    let paths = paths.lock().unwrap();
+    assert!(
+        paths.iter().all(|path| !path.contains("/redirected")),
+        "voice: {paths:?}"
+    );
+}
+
+fn events(frames: &[Value], named: bool) -> String {
+    frames
+        .iter()
+        .map(|frame| match named {
+            true => format!(
+                "event: {}\ndata: {frame}\n\n",
+                frame["type"].as_str().unwrap()
+            ),
+            false => format!("data: {frame}\n\n"),
+        })
+        .collect()
+}
+
+fn streamed(body: String) -> String {
+    response("200 OK", "text/event-stream", &body)
+}
+
+#[tokio::test]
+async fn a_stop_at_a_finished_replys_end_fails_the_reply() {
+    let replies: [(&str, Build, Answer); 4] = [
+        (
+            "chat completions",
+            |config| Box::new(OpenAiProvider::from_config(config)),
+            |_| {
+                streamed(
+                    events(
+                        &[
+                            json!({"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]}),
+                        ],
+                        false,
+                    ) + "data: [DONE]\n\n",
+                )
+            },
+        ),
+        (
+            "responses",
+            |config| Box::new(ResponsesProvider::from_config(config)),
+            |_| {
+                streamed(events(
+                    &[
+                        json!({"type":"response.output_text.delta","delta":"hello"}),
+                        json!({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1,"output_tokens":1}}}),
+                    ],
+                    true,
+                ))
+            },
+        ),
+        (
+            "anthropic",
+            |config| Box::new(AnthropicProvider::from_config(config)),
+            |_| {
+                streamed(events(
+                    &[
+                        json!({"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":1}}}),
+                        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}),
+                        json!({"type":"content_block_stop","index":0}),
+                        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}),
+                        json!({"type":"message_stop"}),
+                    ],
+                    true,
+                ))
+            },
+        ),
+        (
+            "google",
+            |config| Box::new(GoogleProvider::from_config(config)),
+            |_| {
+                streamed(events(
+                    &[
+                        json!({"candidates":[{"content":{"parts":[{"text":"hello"}]},"finishReason":"STOP"}]}),
+                    ],
+                    false,
+                ))
+            },
+        ),
+    ];
+    for (name, build, answer) in replies {
+        // Unwrapped, each reply finishes: the stop below is the wrapper's.
+        let (base_url, _paths) = endpoint(answer);
+        let finished: Vec<_> = build(ProviderConfig::new("test-key", "test-model", &base_url))
+            .stream(request())
+            .collect()
+            .await;
+        assert!(
+            matches!(finished.last(), Some(StreamChunk::Done { .. })),
+            "{name}: {finished:?}"
+        );
+
+        let probe = Arc::new(Probe {
+            stop_at_end: true,
+            ..Probe::default()
+        });
+        let chunks: Vec<_> = build(config(&base_url, &probe))
+            .stream(request())
+            .collect()
+            .await;
+        assert!(ends_on_stop(&chunks, END_STOP), "{name}: {chunks:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_stop_at_the_end_of_a_reply_that_failed_part_way_is_the_calls_outcome() {
+    let replies: [(&str, Build, Answer); 7] = [
+        (
+            "chat completions error object",
+            |config| Box::new(OpenAiProvider::from_config(config)),
+            |_| {
+                streamed(events(
+                    &[json!({"error":{"message":"upstream failed","type":"server_error"}})],
+                    false,
+                ))
+            },
+        ),
+        (
+            "chat completions invalid JSON",
+            |config| Box::new(OpenAiProvider::from_config(config)),
+            |_| streamed("data: {not json\n\n".to_owned()),
+        ),
+        (
+            "responses failed",
+            |config| Box::new(ResponsesProvider::from_config(config)),
+            |_| {
+                streamed(events(
+                    &[
+                        json!({"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"upstream failed"}}}),
+                    ],
+                    true,
+                ))
+            },
+        ),
+        (
+            "responses invalid JSON",
+            |config| Box::new(ResponsesProvider::from_config(config)),
+            |_| streamed("event: response.completed\ndata: {not json\n\n".to_owned()),
+        ),
+        (
+            "anthropic error event",
+            |config| Box::new(AnthropicProvider::from_config(config)),
+            |_| {
+                streamed(events(
+                    &[
+                        json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}),
+                    ],
+                    true,
+                ))
+            },
+        ),
+        (
+            "anthropic invalid JSON",
+            |config| Box::new(AnthropicProvider::from_config(config)),
+            |_| streamed("event: message_start\ndata: {not json\n\n".to_owned()),
+        ),
+        (
+            "google invalid JSON",
+            |config| Box::new(GoogleProvider::from_config(config)),
+            |_| streamed("data: {not json\n\n".to_owned()),
+        ),
+    ];
+    for (name, build, answer) in replies {
+        // Unwrapped, each reply fails: the stop below is the wrapper's.
+        let (base_url, _paths) = endpoint(answer);
+        let failed: Vec<_> = build(ProviderConfig::new("test-key", "test-model", &base_url))
+            .stream(request())
+            .collect()
+            .await;
+        assert!(
+            matches!(
+                failed.last(),
+                Some(StreamChunk::Error { .. } | StreamChunk::ProviderAnomaly { .. })
+            ),
+            "{name}: {failed:?}"
+        );
+
+        let probe = Arc::new(Probe {
+            stop_at_end: true,
+            ..Probe::default()
+        });
+        let chunks: Vec<_> = build(config(&base_url, &probe))
+            .stream(request())
+            .collect()
+            .await;
+        assert!(ends_on_stop(&chunks, END_STOP), "{name}: {chunks:?}");
+    }
+}

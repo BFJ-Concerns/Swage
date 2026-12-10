@@ -265,8 +265,13 @@ async fn rebuild_running_providers(state: &AppState, keys: &ProviderKeys, stale:
         state.note_chat_keys_built(built.chat);
     }
     if stale.voice {
-        let voice =
-            crate::startup::create_voice_provider(&config, keys, state.storage.as_ref()).await;
+        let voice = crate::startup::create_voice_provider(
+            &config,
+            keys,
+            state.storage.as_ref(),
+            state.provider_call_wrapper(),
+        )
+        .await;
         let built = keys.built().await;
         state.replace_voice_provider(voice);
         state.note_voice_key_built(built.voice);
