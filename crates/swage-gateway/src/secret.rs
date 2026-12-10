@@ -565,6 +565,17 @@ impl SecretManager {
         }
     }
 
+    /// When the secret `reference` names last changed: its value rotated,
+    /// or it was revoked or restored. Read from the secret's record alone,
+    /// so the value is not accessed and no access is audited.
+    pub(crate) async fn last_changed(
+        &self,
+        reference: &str,
+    ) -> Result<DateTime<Utc>, GatewayError> {
+        let id = parse_secret_reference(reference)?;
+        Ok(self.required_secret(id).await?.updated_at)
+    }
+
     async fn required_secret(&self, id: Uuid) -> Result<SecretRecord, GatewayError> {
         self.storage
             .get_secret(id)

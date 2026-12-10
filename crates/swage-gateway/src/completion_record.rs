@@ -3,8 +3,8 @@
 //!
 //! The gateway builds every completion provider in one place
 //! (`startup::create_provider`), and wraps each model's adapter in
-//! [`RecordingProvider`] beneath retry and failover, so every attempt sent
-//! is recorded under the model that served it. Each call through it,
+//! [`RecordingProvider`] beneath its retry, so every attempt sent is
+//! recorded under the model that served it. Each call through it,
 //! streamed or not, becomes one `completion` event once it ends: the model,
 //! the output limit asked for, why generation stopped (a response cut off at
 //! its length limit included), the tokens and cost reported, and what came
@@ -12,8 +12,8 @@
 //! ended it, with the body sent where the adapter prepares it as it sends
 //! and no request snapshot can reproduce it. Recorded text is masked of every
 //! registered secret value before it is written. A completion that does not
-//! stream comes back naming the model that served it, so a caller behind
-//! failover can tell which candidate answered.
+//! stream comes back naming the model that served it, so a caller behind a
+//! chain of several providers can tell which one answered.
 //!
 //! A completion made inside a turn names the turn's session and the turn, read
 //! from the attribution set by the gateway during context preparation and
@@ -1035,11 +1035,11 @@ mod tests {
         );
     }
 
-    /// The production chain puts retry and failover above each recorder, and
-    /// both stream through spawned forwarders; a turn's streamed completion
-    /// still names its session and turn.
+    /// The production chain puts retry above each recorder, streaming
+    /// through a spawned forwarder, and routes between the recorders by
+    /// model; a turn's streamed completion still names its session and turn.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_streamed_completion_beneath_retry_and_failover_keeps_its_turn() {
+    async fn a_streamed_completion_beneath_retry_and_routing_keeps_its_turn() {
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         let topic = TopicStore::create(
             storage.as_ref(),
@@ -1056,14 +1056,9 @@ mod tests {
             .unwrap();
         let recorded =
             |storage: &Arc<SqliteStorage>| -> Box<dyn LlmProvider> { Box::new(recording(storage)) };
-        let chain: Arc<dyn LlmProvider> = Arc::from(
-            swage_provider::builder::ProviderChainBuilder::new()
-                .provider_boxed(recorded(&storage))
-                .with_retry(swage_provider::retry::RetryConfig::default())
-                .provider_boxed(recorded(&storage))
-                .with_retry(swage_provider::retry::RetryConfig::default())
-                .with_failover(swage_provider::failover::FailoverConfig::default())
-                .build(),
+        let chain = crate::startup::build_provider_chain(
+            vec![recorded(&storage), recorded(&storage)],
+            swage_provider::retry::RetryConfig::default(),
         );
         let turn_id = Uuid::new_v4();
         let _: Vec<StreamChunk> = COMPLETION_ATTRIBUTION
