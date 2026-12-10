@@ -1798,15 +1798,14 @@ mod tests {
                     // a schedule's or workflow's turn into a person's turn.
                     storage
                         .append_message(swage_storage::model::AppendMessage {
-                            client_id: None,
-                            thread_id: thread.id,
                             turn_id: Some(parent.id),
-                            role: Role::User,
                             origin: MessageOrigin::Delegation,
-                            delivered: false,
-                            content: "A detached child's result.".into(),
-                            attachments: Vec::new(),
                             agent_id: "lead".into(),
+                            ..swage_storage::fixtures::append_message(
+                                thread.id,
+                                Role::User,
+                                "A detached child's result.",
+                            )
                         })
                         .await
                         .unwrap();
@@ -1949,16 +1948,14 @@ mod tests {
         .await;
         storage
             .append_message(AppendMessage {
-                client_id: None,
-                thread_id: child.thread_id,
                 turn_id: Some(child.id),
-                role: Role::User,
                 origin: MessageOrigin::Platform,
-                delivered: false,
-                content: "The reply stopped early: output token limit reached (max_tokens)."
-                    .to_string(),
-                attachments: Vec::new(),
                 agent_id: "drafter".to_string(),
+                ..swage_storage::fixtures::append_message(
+                    child.thread_id,
+                    Role::User,
+                    "The reply stopped early: output token limit reached (max_tokens).".to_string(),
+                )
             })
             .await
             .unwrap();

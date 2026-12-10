@@ -1163,15 +1163,8 @@ mod branch_tests {
     ) -> Uuid {
         storage
             .create_message(NewMessage {
-                thread_id,
-                attachments: Vec::new(),
-                turn_id: None,
-                role,
                 origin: swage_storage::MessageOrigin::User,
-                delivered: false,
-                content: content.into(),
-                position,
-                agent_id: "gateway".into(),
+                ..swage_storage::fixtures::new_message(thread_id, role, content, position)
             })
             .await
             .expect("message")
@@ -1188,15 +1181,13 @@ mod branch_tests {
         say(&storage, root.root_thread_id, Role::User, "typed", 0).await;
         storage
             .create_message(NewMessage {
-                thread_id: root.root_thread_id,
-                attachments: Vec::new(),
-                turn_id: None,
-                role: Role::User,
                 origin: swage_storage::MessageOrigin::Schedule,
-                delivered: false,
-                content: "a brief".into(),
-                position: 1,
-                agent_id: "gateway".into(),
+                ..swage_storage::fixtures::new_message(
+                    root.root_thread_id,
+                    Role::User,
+                    "a brief",
+                    1,
+                )
             })
             .await
             .expect("brief");

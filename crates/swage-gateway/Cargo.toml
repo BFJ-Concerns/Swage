@@ -69,6 +69,7 @@ chromiumoxide = "0.9.1"
 jsonschema = { workspace = true }
 
 [dev-dependencies]
+swage-tool = { path = "../swage-tool", features = ["test-fixtures"] }
 swage-gateway = { path = ".", features = ["test-fixtures"] }
 swage-agent = { path = "../swage-agent", features = ["test-fixtures"] }
 swage-storage = { path = "../swage-storage", features = ["test-fixtures"] }

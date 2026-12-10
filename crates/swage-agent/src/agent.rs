@@ -1270,35 +1270,12 @@ mod approval_tests {
         }
     }
 
-    struct EchoTool;
-
-    #[async_trait::async_trait]
-    impl swage_tool::tool::Tool for EchoTool {
-        fn name(&self) -> &str {
-            "echo"
-        }
-
-        fn description(&self) -> &str {
-            "Echoes input."
-        }
-
-        fn parameters(&self) -> Value {
-            serde_json::json!({ "type": "object", "properties": { "text": { "type": "string" } } })
-        }
-
-        async fn execute(
-            &self,
-            params: Value,
-            _ctx: &dyn swage_tool::context::ToolContext,
-        ) -> Result<Value, swage_core::ToolError> {
-            Ok(params)
-        }
-    }
-
     fn approval_required_echo_dispatcher() -> ToolDispatcher {
         let mut registry = swage_tool::registry::ToolRegistry::new();
         registry
-            .register(Arc::new(EchoTool))
+            .register(Arc::new(
+                swage_tool::fixtures::EchoTool::with_optional_text(),
+            ))
             .expect("registration should succeed");
         ToolDispatcher::new(
             Arc::new(registry),

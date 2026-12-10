@@ -2076,13 +2076,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ensure_managed_secret_key_creates_local_key_when_env_is_missing() {
-        let _swage_home = SwageHomeGuard::new();
-        let previous_key = std::env::var_os(swage_storage::MANAGED_SECRET_KEY_ENV);
-        unsafe { std::env::remove_var(swage_storage::MANAGED_SECRET_KEY_ENV) };
+    #[tokio::test]
+    async fn ensure_managed_secret_key_creates_local_key_when_env_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let mut environment = crate::test_support::ProcessEnvGuard::lock().await;
+        environment.remove_managed_secret_key();
 
-        let result = ensure_managed_secret_key(_swage_home.path());
+        let result = ensure_managed_secret_key(root.path());
 
         let key_path = result.expect("managed secret key should be provisioned");
         let encoded = std::fs::read_to_string(&key_path).expect("key file should exist");
@@ -2101,23 +2101,16 @@ mod tests {
             let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
-
-        match previous_key {
-            Some(value) => unsafe {
-                std::env::set_var(swage_storage::MANAGED_SECRET_KEY_ENV, value)
-            },
-            None => unsafe { std::env::remove_var(swage_storage::MANAGED_SECRET_KEY_ENV) },
-        }
     }
 
-    #[test]
-    fn ensure_managed_secret_key_uses_existing_env_key() {
-        let _swage_home = SwageHomeGuard::new();
-        let previous_key = std::env::var_os(swage_storage::MANAGED_SECRET_KEY_ENV);
+    #[tokio::test]
+    async fn ensure_managed_secret_key_uses_existing_env_key() {
+        let root = tempfile::tempdir().unwrap();
+        let mut environment = crate::test_support::ProcessEnvGuard::lock().await;
         let explicit_key = BASE64.encode([23_u8; 32]);
-        unsafe { std::env::set_var(swage_storage::MANAGED_SECRET_KEY_ENV, &explicit_key) };
+        environment.set_managed_secret_key(23);
 
-        let result = ensure_managed_secret_key(_swage_home.path());
+        let result = ensure_managed_secret_key(root.path());
 
         let key_path = result.expect("explicit managed secret key should be accepted");
         assert!(!key_path.exists());
@@ -2125,13 +2118,6 @@ mod tests {
             std::env::var(swage_storage::MANAGED_SECRET_KEY_ENV).unwrap(),
             explicit_key
         );
-
-        match previous_key {
-            Some(value) => unsafe {
-                std::env::set_var(swage_storage::MANAGED_SECRET_KEY_ENV, value)
-            },
-            None => unsafe { std::env::remove_var(swage_storage::MANAGED_SECRET_KEY_ENV) },
-        }
     }
 
     // log_level_to_directive must map every LogLevel variant correctly.

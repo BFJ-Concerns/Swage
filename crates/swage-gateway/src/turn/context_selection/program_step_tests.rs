@@ -11,7 +11,7 @@ use super::*;
 
 use crate::subscription::SubscriptionState;
 use crate::test_support::{
-    CapturingMultiRoundProvider, EchoMockTool, MultiRoundMockProvider, provider_witness_chunks,
+    CapturingMultiRoundProvider, MultiRoundMockProvider, echo_tool, provider_witness_chunks,
     spawn_rejecting_capture_endpoint,
 };
 use crate::turn::{TurnInput, process_turn};
@@ -915,7 +915,7 @@ async fn a_step_before_the_model_call_is_handed_the_rounds_messages_masked() {
         Arc::new(provider) as Arc<dyn LlmProvider>,
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
         ]),
         None,
         root.path().to_owned(),
@@ -1063,7 +1063,7 @@ async fn a_step_before_the_model_call_edits_what_each_round_sends() {
         Arc::new(provider) as Arc<dyn LlmProvider>,
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
         ]),
         None,
         root.path().to_owned(),

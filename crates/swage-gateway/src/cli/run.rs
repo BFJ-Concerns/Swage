@@ -262,7 +262,7 @@ mod tests {
             store::{ThreadStore, TurnStore},
         };
 
-        use crate::test_support::{CapturingMultiRoundProvider, EchoMockTool};
+        use crate::test_support::{CapturingMultiRoundProvider, echo_tool};
 
         let (provider, captured) = CapturingMultiRoundProvider::new(vec![
             vec![
@@ -304,7 +304,7 @@ mod tests {
             Arc::new(provider),
             config,
             crate::tool::ToolDispatcher::allow_all(vec![
-                Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+                Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
             ]),
             None,
         );

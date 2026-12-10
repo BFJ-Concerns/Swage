@@ -563,15 +563,9 @@ async fn operator_runs_list_executions_and_keep_a_copied_requests_prefix_in_deta
     ] {
         let message = storage
             .create_message(NewMessage {
-                thread_id,
-                attachments: Vec::new(),
                 turn_id: Some(turn.id),
-                role,
                 origin,
-                delivered: false,
-                content: content.into(),
-                position,
-                agent_id: "gateway".into(),
+                ..swage_storage::fixtures::new_message(thread_id, role, content, position)
             })
             .await
             .unwrap();
