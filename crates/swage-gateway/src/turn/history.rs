@@ -684,17 +684,11 @@ fn verified_full_result(
     record: &ToolCallRecord,
     replay: &swage_core::CompactToolReplay,
 ) -> Option<String> {
-    use sha2::{Digest, Sha256};
-
     let original = record.result.as_deref()?;
     let matches_replay = |text: &str| {
         text.len() == replay.bytes
             && text.starts_with(replay.preview.as_str())
-            && Sha256::digest(text.as_bytes())
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
-                == replay.sha256
+            && swage_core::replay_digest(text) == replay.sha384
     };
     if matches_replay(original) {
         return Some(original.to_owned());

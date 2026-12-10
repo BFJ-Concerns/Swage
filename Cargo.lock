@@ -3714,6 +3714,7 @@ dependencies = [
  "swage-config",
  "swage-core",
  "swage-protocol",
+ "swage-safety",
  "swage-storage",
  "tempfile",
  "thiserror",

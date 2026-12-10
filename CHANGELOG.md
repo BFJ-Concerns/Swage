@@ -364,6 +364,7 @@ All notable changes to Swage are documented in this file.
 - Structured-output turns now provide the configured JSON Schema to the model on initial requests and validation retries, keeping responses aligned with the declared shape.
 - Session orientation now explains what activity is recorded and that managed secret values are redacted from the local record.
 - Interrupted timer waits now resume with their remaining duration instead of restarting from the full delay.
+- A digest that protects something is SHA-384: the digest a long tool result's replay checks a stored result against (its field is now `sha384`), the fingerprint by which a managed secret names its encryption key, and the pin `just fetch-v8` checks the V8 archive against (`sha384` in `v8-archive.toml`). Content addresses and identifiers keep SHA-256. Upgrading from 0.0.3 takes each stored digest again with SHA-384 and records what it did in the audit trail. A replay whose whole result was scanned for credentials before it was digested cannot be checked again, because the store kept only the unscanned result, so it replays its preview alone.
 
 ### Removed
 

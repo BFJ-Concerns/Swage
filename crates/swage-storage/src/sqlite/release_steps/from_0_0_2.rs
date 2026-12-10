@@ -8,6 +8,10 @@
 //! (`sessions.unmatched_model_choice`). Which model a name meant is in the
 //! data root's configuration and not in the store, so the step reads it
 //! there.
+//!
+//! Both releases also took with SHA-256 two stored digests that protect
+//! something, which the next form takes with SHA-384; the step takes them
+//! again ([`protecting_digests`]).
 
 use std::collections::HashMap;
 
@@ -18,10 +22,19 @@ use swage_core::ScopeLocation;
 use super::super::carry::Failure;
 use super::{DataRoot, Step};
 
+mod protecting_digests;
+
 pub(super) const STEP: Step = Step {
-    from_data_root: Some(key_chosen_models),
+    from_data_root: Some(from_data_root),
     ..Step::BY_NAME
 };
+
+/// What the next form holds that the release's rows give only with the data
+/// root beside them or a digest taken again.
+fn from_data_root(conn: &Connection, data_root: &dyn DataRoot) -> Result<(), Failure> {
+    key_chosen_models(conn, data_root)?;
+    protecting_digests::take_again(conn, data_root)
+}
 
 /// A session with a model chosen for it, as 0.0.2 stored the choice.
 struct Chosen {
@@ -222,6 +235,10 @@ mod tests {
                     .insert("alloys/assay".into(), model(&["quick"]));
             }
             Ok(models)
+        }
+
+        fn managed_secret_key(&self) -> Result<Option<String>, String> {
+            Ok(None)
         }
     }
 

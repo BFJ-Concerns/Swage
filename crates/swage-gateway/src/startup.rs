@@ -1042,6 +1042,21 @@ impl swage_storage::sqlite::DataRoot for DataRootAtStart<'_> {
                 }),
         )
     }
+
+    fn managed_secret_key(&self) -> Result<Option<String>, String> {
+        if let Ok(encoded) = std::env::var(swage_storage::MANAGED_SECRET_KEY_ENV) {
+            return Ok(Some(encoded));
+        }
+        let key_path = managed_secret_key_path(self.root);
+        match std::fs::read_to_string(&key_path) {
+            Ok(encoded) => Ok(Some(encoded)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!(
+                "failed to read managed secret key at {}: {error}",
+                key_path.display()
+            )),
+        }
+    }
 }
 
 fn storage_open_error(path: &std::path::Path, error: &swage_core::StorageError) -> String {
@@ -1325,12 +1340,18 @@ fn python_execute_tool(
     }
 }
 
+/// Where the data root at `root` keeps the managed secret key the gateway
+/// uses when `SWAGE_MANAGED_SECRET_KEY` is not set.
+fn managed_secret_key_path(root: &std::path::Path) -> PathBuf {
+    root.join("secrets").join("managed-secret.key")
+}
+
 fn ensure_managed_secret_key(root: &std::path::Path) -> Result<PathBuf, String> {
+    let key_path = managed_secret_key_path(root);
     if std::env::var_os(swage_storage::MANAGED_SECRET_KEY_ENV).is_some() {
-        return Ok(root.join("secrets").join("managed-secret.key"));
+        return Ok(key_path);
     }
 
-    let key_path = root.join("secrets").join("managed-secret.key");
     let encoded = if key_path.exists() {
         std::fs::read_to_string(&key_path).map_err(|error| {
             format!(

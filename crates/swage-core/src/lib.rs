@@ -84,7 +84,8 @@ pub use tool::{
     build_tool_round_messages, build_tool_round_messages_with_reasoning,
     compact_delivered_tool_result_for_model, compact_tool_arguments_for_model,
     compact_tool_result_for_model, compact_tool_result_for_model_with_reference,
-    extract_tool_result_metadata, parse_tool_result_reference, tool_result_reference,
+    extract_tool_result_metadata, parse_tool_result_reference, replay_digest,
+    tool_result_reference,
 };
 
 pub use swage_protocol::client::context::{

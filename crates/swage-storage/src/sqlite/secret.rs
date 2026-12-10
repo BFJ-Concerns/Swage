@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, params};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha384};
 use std::fmt::Write as _;
 use uuid::Uuid;
 
@@ -88,7 +88,7 @@ impl ManagedSecretEncryptor {
         })?;
         Ok(Self {
             cipher,
-            key_source: format!("env:{MANAGED_SECRET_KEY_ENV}:{}", key_fingerprint(&bytes)),
+            key_source: key_source_of(&bytes),
         })
     }
 
@@ -157,12 +157,19 @@ impl ManagedSecretEncryptor {
     }
 }
 
-fn key_fingerprint(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    digest[..8].iter().fold(String::new(), |mut output, byte| {
-        let _ = write!(output, "{byte:02x}");
-        output
-    })
+/// The `key_source` a managed secret encrypted with `key` records: where the
+/// key is read from and its fingerprint, the opening eight bytes of its
+/// SHA-384 digest in lowercase hex. A row is decrypted only where its
+/// `key_source` is the current key's, so the fingerprint is a decision about
+/// a secret and is SHA-384.
+pub(super) fn key_source_of(key: &[u8]) -> String {
+    let fingerprint = Sha384::digest(key)[..8]
+        .iter()
+        .fold(String::new(), |mut output, byte| {
+            let _ = write!(output, "{byte:02x}");
+            output
+        });
+    format!("env:{MANAGED_SECRET_KEY_ENV}:{fingerprint}")
 }
 
 fn managed_secret_encryptor() -> Result<ManagedSecretEncryptor, StorageError> {

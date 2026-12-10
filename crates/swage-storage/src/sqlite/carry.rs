@@ -756,6 +756,10 @@ mod tests {
                 ..Default::default()
             })
         }
+
+        fn managed_secret_key(&self) -> Result<Option<String>, String> {
+            Ok(None)
+        }
     }
 
     const MADE_BY: &[Release] = &[Release {
