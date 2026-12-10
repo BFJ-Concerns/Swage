@@ -3432,20 +3432,12 @@ mod tests {
         let now = Utc::now();
         let msg = Message {
             id,
-            client_id: None,
-            thread_id,
-            attachments: Vec::new(),
             turn_id: Some(Uuid::new_v4()),
-            role: Role::User,
-            origin: MessageOrigin::User,
-            delivered: false,
-            history: MessageHistory::Replay,
-            content: "hello".to_string(),
-            position: 0,
             agent_id: "agent-1".to_string(),
             tool_call_id: Some("call_abc123".to_string()),
             tool_name: Some("shell".to_string()),
             created_at: now,
+            ..crate::fixtures::message(thread_id, Role::User, "hello", 0)
         };
 
         let json = serde_json::to_string(&msg).expect("serialisation should succeed");
@@ -3468,20 +3460,10 @@ mod tests {
         let now = Utc::now();
         let msg = Message {
             id,
-            client_id: None,
-            thread_id,
-            attachments: Vec::new(),
-            turn_id: None,
-            role: Role::Assistant,
             origin: MessageOrigin::User,
-            delivered: false,
-            history: MessageHistory::Replay,
-            content: "sure".to_string(),
-            position: 1,
             agent_id: "agent-1".to_string(),
-            tool_call_id: None,
-            tool_name: None,
             created_at: now,
+            ..crate::fixtures::message(thread_id, Role::Assistant, "sure", 1)
         };
 
         let json = serde_json::to_string(&msg).expect("serialisation should succeed");
@@ -3495,15 +3477,8 @@ mod tests {
     fn new_message_carries_thread_id_and_agent_id() {
         let thread_id = Uuid::new_v4();
         let nm = NewMessage {
-            thread_id,
-            attachments: Vec::new(),
-            turn_id: None,
-            role: Role::User,
-            origin: crate::model::MessageOrigin::User,
-            delivered: false,
-            content: "test".to_string(),
-            position: 0,
             agent_id: "agent-x".to_string(),
+            ..crate::fixtures::new_message(thread_id, Role::User, "test", 0)
         };
         assert_eq!(nm.thread_id, thread_id);
         assert_eq!(nm.agent_id, "agent-x");
@@ -3512,15 +3487,9 @@ mod tests {
     #[test]
     fn new_message_is_debug_clone() {
         let original = NewMessage {
-            thread_id: Uuid::new_v4(),
-            attachments: Vec::new(),
             turn_id: Some(Uuid::new_v4()),
-            role: Role::User,
-            origin: crate::model::MessageOrigin::User,
-            delivered: false,
-            content: "hi".to_string(),
-            position: 0,
             agent_id: "agent-y".to_string(),
+            ..crate::fixtures::new_message(Uuid::new_v4(), Role::User, "hi", 0)
         };
         let cloned = original.clone();
         let _ = format!("{cloned:?}");

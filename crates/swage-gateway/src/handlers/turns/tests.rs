@@ -16,7 +16,9 @@ use crate::{
     },
     server::build_router,
     state::AppState,
-    test_support::{CapturingMultiRoundProvider, MockProvider, MockStorage},
+    test_support::{
+        CapturingMultiRoundProvider, HANG_BOUND, MockProvider, MockStorage, observe_until,
+    },
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -30,7 +32,7 @@ async fn async_turn_focus_reaches_compaction_prompt_and_snapshot() {
         CompletionRequest, CompletionResponse, FinishReason, ProviderError, Role, StreamChunk,
         ToolCompletionRequest, ToolCompletionResponse,
     };
-    use swage_storage::model::AppendMessage;
+    use swage_storage::fixtures::append_message;
     use swage_storage::store::{MessageStore, ThreadStore};
 
     struct CompactionCapturingProvider {
@@ -105,26 +107,17 @@ async fn async_turn_focus_reaches_compaction_prompt_and_snapshot() {
         .expect("default thread exists");
 
     for index in 0..101 {
+        let role = if index % 2 == 0 {
+            Role::User
+        } else {
+            Role::Assistant
+        };
         storage
-            .append_message(AppendMessage {
-                client_id: None,
-                thread_id: thread.id,
-                attachments: Vec::new(),
-                turn_id: None,
-                role: if index % 2 == 0 {
-                    Role::User
-                } else {
-                    Role::Assistant
-                },
-                origin: if index % 2 == 0 {
-                    swage_storage::MessageOrigin::User
-                } else {
-                    swage_storage::MessageOrigin::Assistant
-                },
-                delivered: false,
-                content: format!("history message {index}"),
-                agent_id: "gateway".to_string(),
-            })
+            .append_message(append_message(
+                thread.id,
+                role,
+                format!("history message {index}"),
+            ))
             .await
             .expect("seed history message");
     }
@@ -172,14 +165,31 @@ async fn async_turn_focus_reaches_compaction_prompt_and_snapshot() {
         );
     }
 
-    let context = reqwest::get(format!("{base_url}/api/turns/{turn_id}/context"))
-        .await
-        .expect("fetch focused turn context")
-        .error_for_status()
-        .expect("focused context response succeeds")
-        .json::<swage_protocol::client::context::TurnContextResponse>()
-        .await
-        .expect("focused context matches protocol");
+    let context_url = format!("{base_url}/api/turns/{turn_id}/context");
+    let http = reqwest::Client::builder()
+        .timeout(HANG_BOUND)
+        .build()
+        .expect("context HTTP client");
+    let context = observe_until(async || {
+        let response = http
+            .get(&context_url)
+            .send()
+            .await
+            .expect("fetch focused turn context");
+        if response.status() == StatusCode::NOT_FOUND {
+            return None;
+        }
+        let context = response
+            .error_for_status()
+            .expect("focused context response succeeds")
+            .json::<swage_protocol::client::context::TurnContextResponse>()
+            .await
+            .expect("focused context matches protocol");
+        (!context.report.compaction_applied.is_empty()).then_some(context)
+    })
+    .await
+    .expect("focused compaction reaches the context snapshot");
+    assert_eq!(context.turn_id, turn_id);
     assert_eq!(context.report.compaction_applied.len(), 1);
     assert_eq!(
         context.report.compaction_applied[0].focus.as_deref(),

@@ -680,15 +680,9 @@ mod tests {
             .unwrap();
         storage
             .create_message(NewMessage {
-                thread_id: parent_thread.id,
-                attachments: Vec::new(),
                 turn_id: Some(parent_turn.id),
-                role: Role::User,
-                origin: swage_storage::MessageOrigin::User,
-                delivered: false,
-                content: "read it".into(),
-                position: 0,
                 agent_id: "agent-a".into(),
+                ..swage_storage::fixtures::new_message(parent_thread.id, Role::User, "read it", 0)
             })
             .await
             .unwrap();
@@ -702,15 +696,9 @@ mod tests {
             .unwrap();
         let assistant_message = storage
             .create_message(NewMessage {
-                thread_id: parent_thread.id,
-                attachments: Vec::new(),
                 turn_id: Some(parent_turn.id),
-                role: Role::Assistant,
-                origin: swage_storage::MessageOrigin::Assistant,
-                delivered: false,
-                content: "done".into(),
-                position: 1,
                 agent_id: "agent-a".into(),
+                ..swage_storage::fixtures::new_message(parent_thread.id, Role::Assistant, "done", 1)
             })
             .await
             .unwrap();
