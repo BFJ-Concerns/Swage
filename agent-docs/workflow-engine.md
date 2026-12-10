@@ -65,6 +65,34 @@ only when the update carries `source`; its `description` then overrides
 the supplied one. The header is parsed at save time and never exposed to
 the caged runtime.
 
+### Worker model roles
+
+`meta.modelRoles` maps a role name to a `ModelRole` (`swage-workflow/src/model_role.rs`, unknown
+fields refused): `defaultModel` (required; Settings catalogue key or unique
+alias), `overrideFrom` (optional RFC 6901 JSON Pointer into the original
+arguments) and `when` (optional JSON Schema matched against the original
+arguments; omitted means every run).
+
+Before the script runs, `capture_models` (`workflow/staffing.rs`) skips each
+role whose `when` does not match, takes the value at `overrideFrom` when
+present (it must be a non-blank string, or the start is refused) and
+`defaultModel` otherwise, and resolves it against the catalogue
+(`resolve_requested_turn_model`; catalogue keys before unique aliases). A
+role that does not resolve refuses the start with
+"model role '<name>': <reason>". Resolved keys are stored in the run's
+`models.roles`, apart from the arguments, and reused on resume; each child
+run captures its own roles. A saved graph workflow resolves against the
+calling turn's catalogue and records the turn's selected key as
+`models.inherited`, used by calls with no model; a start whose inherited key
+is no longer configured is refused.
+
+`workerModel(role)` returns a captured key and is defined before the
+defaults header is evaluated, so the header may call it. A name that is not
+a string or not captured throws `InvalidAgentOptionError`
+("no configured worker model for '<name>' at run start"). The bindings are
+read as `run.models` in the run detail response and as `metadata.models` in
+the `workflow_run` start event.
+
 ### Defaults header
 
 A script may open with `export const defaults = { ... };` before its body. These

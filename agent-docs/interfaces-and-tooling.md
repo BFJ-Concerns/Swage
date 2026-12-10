@@ -2146,7 +2146,7 @@ a non-truncated stream is reported inline and the artefact file is removed.
 With screenshots enabled, `browser_act` can capture the page after a click,
 selection or scroll. It skips capture after typing. The executor identifies
 registered secrets it resolved (`GatewayToolContext::is_resolved_secret`).
-A secret the tool typed is kept for the page's lifetime (`PageSession::typed_secrets`), and a
+A secret the tool typed is kept for the page's lifetime (`SiteGate::typed_secrets`, held through `PageSession.sites`), and a
 capture is discarded when the browser's own DOM snapshot
 (`DOMSnapshot.captureSnapshot`, which page scripts cannot change) holds it
 in any string, before or after the capture. The snapshot covers in-process
@@ -2293,6 +2293,7 @@ whose grant is absent is not defined:
 | `tools` | `swage.callTool(name, arguments)`; a name any plugin provides is refused with `HostCapabilityError` (`GatewayPluginHost::call_tool`), from a tool handler and a reply control alike |
 | `model` | `swage.complete({ messages, model?, max_tokens?, temperature? })`, recorded as `plugin_completion` |
 | `context` | `swage.context(request)` |
+| `run_turn` | `swage.runTurn({ message, instructions? })`: one agent turn in the session the plugin's slot was invoked for, as that session's agent, recorded as the session's own. A manifest with this grant and no slot is refused; only the memory curator's host serves it, any other answering `HostCapabilityError` "this host runs no turns" |
 
 Slot and hook hosts refuse `swage.callTool` with `HostCapabilityError` even
 when the plugin has the `tools` grant.

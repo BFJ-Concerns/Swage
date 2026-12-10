@@ -31,10 +31,11 @@ The overlay:
 - **Instructions** are appended after the configuration's own instructions
   (the merged `instructions/` content), extending them.
 - **Tool permissions** can only narrow the config's grants. A wildcard
-  allow list defers to the other list. Otherwise Swage keeps the names
-  that appear in both lists before expanding bundles. For example,
-  `browsing` on one list and `browser_navigate` on the other have no name
-  in common. Denies from either side stand.
+  allow list defers to the other list. Otherwise Swage expands each list's
+  bundles into the tools they hold and keeps the tools both lists then
+  name. For example, `browsing` on one list and `browser_navigate` on the
+  other keep `browser_navigate`, since the `browsing` bundle holds it.
+  Denies from either side stand.
 - **Skills** are set directly from the definition. **Output schema** and
   **output retry limit** replace the configuration's only when the
   definition sets them; left empty, the configuration's stand.
@@ -261,10 +262,11 @@ The resolution rules are:
 | Adapter | Levels | Can disable |
 |---|---|---|
 | Anthropic | Per model, as Anthropic documents it: `low` to `max` with `xhigh` on Fable 5, 5.1 and 5.2, Mythos 5, 5.1 and 5.2, Opus 5 and 5.5, Sonnet 5 and 5.5, Haiku 5.5, and Opus 4.7 and 4.8; `low` to `max` without `xhigh` on Mythos Preview, Opus 4.6 and Sonnet 4.6; `low` to `high` on Opus 4.5. A Claude model not on Anthropic's list has no control | Yes, except on Fable, Mythos (Preview included), Opus 5.5 and Sonnet 5.5 |
-| Chat Completions (OpenAI), OpenRouter | `minimal`, `low`, `medium`, `high`, `xhigh` | Yes (OpenAI's reasoning models only: ids starting `gpt-5`, `gpt-6`, `o1`, `o3` or `o4`; other models declare no control) |
+| Chat Completions (OpenAI), OpenRouter | `minimal`, `low`, `medium`, `high`, `xhigh` | Yes (OpenAI's reasoning models only: ids starting `gpt-5`, `o1`, `o3` or `o4`, and `gpt-6` itself or ids starting `gpt-6.` or `gpt-6-`; other models declare no control) |
 | Responses (OpenAI) | Same as Chat Completions | Same |
-| Google | Budget: Gemini 2.5 Flash `1`–`24576` tokens, Flash Lite `512`–`24576` tokens | Yes (Flash families only; other Google models declare no control) |
+| Google | Budget: ids starting `gemini-2.5-flash-lite` `512`–`24576` tokens, other ids starting `gemini-2.5-flash` `1`–`24576` tokens | Yes (those ids only; other Google models declare no control) |
 | Codex | `low`, `medium`, `high`, `xhigh` | No (GPT-5.x models only; others declare no control) |
+| Plugin | None of its own: a plugin adapter's `models()` declares each model's control, as a listing does | — |
 
 A catalogue entry's `capabilities.effort` overrides both the listing's
 declaration and the adapter's for that model, so an operator can declare a
@@ -673,7 +675,8 @@ The inner layer applies Landlock — a kernel-enforced, per-path filesystem
 access-control mechanism — with the same write set: everything is readable
 and executable, and only the paths above are writable. It supports ABI 1
 (Linux 5.13+), ABI 2 (5.19+, adding the `REFER` permission), and ABI 3
-(6.2+, adding `TRUNCATE`), and degrades gracefully on kernels that predate
+(6.2+, adding `TRUNCATE`) and ABI 5 (6.12+, adding `IOCTL_DEV`, which
+restricts device ioctls), and degrades gracefully on kernels that predate
 it. Landlock restrictions are irrevocable within the process.
 
 ### Configuration

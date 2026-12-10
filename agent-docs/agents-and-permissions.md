@@ -45,8 +45,11 @@ general scope has no topic layer.
 
 1. Instructions are appended to the configuration's `instructions`
    (`apply_agent_definition` in `turn/configuration.rs`).
-2. `allow` lists intersect by literal entries before bundle expansion.
-   A wildcard list defers to the other list. `deny` lists are unioned.
+2. `allow` lists intersect after bundle expansion: each side is expanded
+   with its own `bundles` (`expanded_allow`, `apply_tool_permission_bound`)
+   and the concrete names are intersected, so `browsing` against
+   `browser_navigate` keeps `browser_navigate`. A wildcard list defers to
+   the other list. `deny` lists are unioned.
    A malformed overlay is logged and ignored (the config's own grants
    stand).
 3. `declared_skills` is replaced by the definition's skills; `output.schema`
@@ -229,7 +232,9 @@ levels, mandatory reasoning, or a named switch field still decide.
 A default effort is sent only where the model is served a control; over
 `None` it is sent as none and the turn's record says so. Load validation
 refuses `default_effort` only where `owner_effort` (the row's own
-`capabilities.effort`, as its protocol carries it) is `None`. A Settings
+`capabilities.effort`, as its protocol carries it) is
+`Some(EffortCapability::None)`; a row with no control of its own
+(`owner_effort` returns `Option::None`) is not refused there. A Settings
 save or `model_provider` update that sets or changes `default_effort` on a
 row whose `served_effort` is `None` is refused
 (`unserved_new_default_efforts`); an unchanged one is kept.
@@ -281,10 +286,10 @@ The built-in adapters declare:
 
 | Adapter | Capability |
 |---|---|
-| Anthropic | Per model id, exact or with a `-YYYYMMDD` snapshot suffix (`anthropic_effort_capability`, `swage-config/src/effort_control.rs`); any other id returns `None`. `low`–`max` with `xhigh`: `claude-fable-5`, `-5-1`, `-5-2`, `claude-mythos-5`, `-5-1`, `-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5` (`can_disable: false`); `claude-opus-5`, `claude-sonnet-5`, `claude-haiku-5-5`, `claude-opus-4-8`, `claude-opus-4-7` (`can_disable: true`). `low`, `medium`, `high`, `max`: `claude-mythos-preview` (`false`); `claude-opus-4-6`, `claude-sonnet-4-6` (`true`). `low`, `medium`, `high`: `claude-opus-4-5` (`true`). |
+| Anthropic | Per model id, exact or with a `-YYYYMMDD` snapshot suffix (`anthropic_effort_capability`, `swage-config/src/effort_control.rs`); any other id returns `None`. `low`–`max` with `xhigh`: `claude-fable-5`, `-5-1`, `-5-2`, `claude-mythos-5`, `-5-1`, `-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5` (`can_disable: false`); `claude-opus-5`, `claude-sonnet-5`, `claude-haiku-5-5`, `claude-opus-4-8`, `claude-opus-4-7` (`can_disable: true`). `low`, `medium`, `high`, `max`: `claude-mythos-preview` (`false`); `claude-opus-4-6`, `claude-sonnet-4-6` (`true`). `low`, `medium`, `high`: `claude-opus-4-5` and `claude-opus-4-5@20251101`, a separate id (`true`). |
 | Chat Completions (OpenAI), OpenRouter | Levels: `minimal`, `low`, `medium`, `high`, `xhigh`; `can_disable: true` for ids (lower-cased) starting `gpt-5`, `o1`, `o3` or `o4`, equal to `gpt-6`, or starting `gpt-6.` or `gpt-6-` (`is_openai_reasoning_model`); any other id returns `None` |
 | Responses (OpenAI) | Same as Chat Completions |
-| Google | Budget: Gemini 2.5 Flash `1`–`24576` tokens, Flash Lite `512`–`24576` tokens; `can_disable: true`. Non-Flash Google models return `None`. |
+| Google | Budget (`google_effort_capability`, id trimmed and lower-cased): prefix `gemini-2.5-flash-lite` `512`–`24576` tokens, other prefix `gemini-2.5-flash` `1`–`24576` tokens; `can_disable: true`. Any other id returns `None`. |
 | Codex | Levels: `low`, `medium`, `high`, `xhigh`; `can_disable: false` for ids starting `gpt-5.`; others return `None` |
 | Plugin | `None` from the adapter's own account; a plugin adapter's `models()` declares controls as a listing |
 
@@ -422,8 +427,12 @@ resolved config carries the session's preset.
 call after the grants, through the `TurnCallPolicy` attached to the main,
 plugin and nested Python dispatchers:
 
-- A tool's `CallEffect` is `Observe`, `Act` or `Run` (shell,
-  `python_execute`). Read-only refuses anything but `Observe`.
+- A tool's `CallEffect` is `Observe`, `Act`, `Run` (shell,
+  `python_execute`) or `Admit` (admitting code that runs outside the
+  turn's sandbox in later turns, such as installing or enabling a
+  plugin). Read-only refuses anything but `Observe`. An attended `Admit`
+  call in a session that reviews calls is always treated as unconfined
+  and asks, whatever the sandbox, unless a remembered answer covers it.
 - Workspace asks per call for every `Act` and `Run` tool — anything that
   can change state outside the conversation — when the configuration enables
   the sandbox and the call runs outside it (the sandbox could not start).
@@ -536,8 +545,9 @@ in the allow set. An entry for a tool outside `allow` is inert.
 
 ### Defaults
 
-The file-config default (`ToolPermissionConfig::default()` in
-`swage-config/src/model.rs`) is:
+The file-config default (`ToolPermissionConfig::default()`, declared in
+`swage-protocol/src/client/runtime_settings/tool_settings.rs` and
+re-exported by `swage-config/src/model.rs`) is:
 
 - `allow: ["*"]` — all tools permitted
 - `deny: []`
@@ -662,8 +672,10 @@ sandbox (`swage-sandbox`):
 2. **Landlock** — kernel-enforced per-path filesystem access control,
    applied inside the child process with the same write set; everything
    else is readable and executable. Supports ABI 1 (Linux 5.13+), ABI 2
-   (5.19+, adds `REFER`), ABI 3 (6.2+, adds `TRUNCATE`). Degrades
-   gracefully on older kernels. Restrictions are irrevocable within the
+   (5.19+, adds `REFER`), ABI 3 (6.2+, adds `TRUNCATE`), ABI 5 (6.12+,
+   handles `ACCESS_FS_IOCTL_DEV`, never granted on writable paths; ABI 3
+   and 4 use the ABI 3 flags, and below ABI 5 the device-ioctl restriction
+   is reported missing). Degrades gracefully on older kernels. Restrictions are irrevocable within the
    process.
 
 The policy is built per turn in `build_sandbox_config`
