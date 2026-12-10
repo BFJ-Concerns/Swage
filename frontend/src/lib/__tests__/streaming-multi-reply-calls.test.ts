@@ -61,3 +61,30 @@ it.each(["records first", "records last"] as const)(
     ]);
   },
 );
+
+it("a reused call id settles the call it ends, live and as recorded", async () => {
+  vi.mocked(getConversation).mockResolvedValue({
+    id: "conversation", agent_id: "gateway", agent_display_name: "Swage default",
+    topic_id: "topic-1", root_thread_id: "thread-1",
+    created_at: "2026-12-10T05:00:00Z", last_activity: "2026-12-10T05:00:00Z",
+    messages: [],
+  });
+  vi.mocked(listBranches).mockResolvedValue([]);
+  const conversations = createConversationStore();
+  await conversations.selectConversation("conversation");
+  const streaming = createStreamingStore({ conversationStore: conversations });
+  const send = (event: ServerEvent) => streaming.handleServerEvent(event, "conversation");
+
+  send({ type: "turn_started", turn_id: "turn-1", thread_id: "thread-1" });
+  for (const output of ["call-1", "call-2"]) {
+    send({ type: "tool_start", call_id: "reused", tool: "shell", arguments: { output } } as ServerEvent);
+    send({
+      type: "tool_end", call_id: "reused", tool: "shell", result: output, status: "success",
+      duration_ms: 1, truncated: false,
+    } as ServerEvent);
+  }
+  expect(streaming.activeToolCalls.map((call) => [call.arguments, call.result])).toEqual([
+    [{ output: "call-1" }, "call-1"],
+    [{ output: "call-2" }, "call-2"],
+  ]);
+});

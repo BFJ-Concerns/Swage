@@ -333,7 +333,7 @@
   <!-- ---- Sub-calls: tools invoked within this call (e.g. from python_execute) ---- -->
   {#if toolCall.sub_calls && toolCall.sub_calls.length > 0}
     <div class="sub-calls">
-      {#each toolCall.sub_calls as subCall (subCall.call_id)}
+      {#each toolCall.sub_calls as subCall, index (`${index}:${subCall.call_id}`)}
         <!-- Each sub-call has its own independent expand/collapse and elapsed timer. -->
         <ToolCallDisplay toolCall={subCall} {isLive} />
       {/each}
