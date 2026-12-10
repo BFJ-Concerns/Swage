@@ -73,14 +73,18 @@ async fn rebuild_thread_history(
 ) -> Result<Vec<ChatMessage>, GatewayError> {
     let mut stored_history = storage.list_messages_by_thread(thread_id).await?;
     stored_history.retain(|message| message.history == swage_storage::MessageHistory::Replay);
-    // Each turn's opening message carries the time the turn began, the
-    // current turn's included, as it did on the turn's own requests.
-    let mut turn_began: HashMap<Uuid, chrono::DateTime<chrono::Utc>> = storage
-        .list_turns_by_thread(thread_id)
-        .await?
+    // Each message a turn was sent carries the time the turn began, the
+    // current turn's included, as it did on the turn's own requests: every
+    // one of them, so that whichever a compaction or a cut keeps still says
+    // it. A platform notice carries none, since no turn opened with it: one
+    // left in place of a vetoed message stands for a turn that never ran.
+    let turns = storage.list_turns_by_thread(thread_id).await?;
+    let latest_turn = turns.last().map(|turn| (turn.id, turn.created_at));
+    let turn_began: HashMap<Uuid, chrono::DateTime<chrono::Utc>> = turns
         .into_iter()
         .map(|turn| (turn.id, turn.created_at))
         .collect();
+    let mut dated_turns = HashSet::new();
     let mut rebuilt = Vec::new();
     let mut replay_inserted_for_turn = HashSet::new();
 
@@ -172,9 +176,12 @@ async fn rebuild_thread_history(
                     ChatMessage::new_parts(role, super::content_parts(text, &attachments))
                         .with_reasoning(reasoning);
                 if role == Role::User
-                    && let Some(began) = message.turn_id.and_then(|id| turn_began.remove(&id))
+                    && message.origin != swage_storage::MessageOrigin::Platform
+                    && let Some(turn_id) = message.turn_id
+                    && let Some(&began) = turn_began.get(&turn_id)
                 {
                     rebuilt_message = swage_context::turn_time::stamped(rebuilt_message, began);
+                    dated_turns.insert(turn_id);
                 }
                 rebuilt.push(rebuilt_message);
             }
@@ -196,6 +203,20 @@ async fn rebuild_thread_history(
                 },
             )?);
         }
+    }
+
+    // The latest turn was sent nothing of its own where it retries an
+    // earlier attempt's input, as a workflow call's fallback model does: the
+    // request that turn sends opens with that input, so the input carries
+    // the retry's time in place of the attempt's.
+    if let Some((turn_id, began)) = latest_turn
+        && !dated_turns.contains(&turn_id)
+        && let Some(request) = rebuilt
+            .iter_mut()
+            .rev()
+            .find(|message| message.is_from_person())
+    {
+        *request = swage_context::turn_time::restamped(request.clone(), began);
     }
 
     Ok(rebuilt)

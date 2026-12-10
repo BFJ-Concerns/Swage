@@ -252,6 +252,13 @@ impl ChatMessage {
         })
     }
 
+    /// This message without the content parts `drop` picks out.
+    #[must_use]
+    pub fn without_parts(mut self, drop: impl Fn(&ContentPart) -> bool) -> Self {
+        self.0.content.retain(|part| !drop(part));
+        self
+    }
+
     /// This message with `text` as a further part after its content.
     pub fn with_text_part(mut self, text: impl Into<String>) -> Self {
         self.0.content.push(ContentPart::Text { text: text.into() });

@@ -466,3 +466,133 @@ async fn assistantless_delegated_round_follows_the_delegated_task() {
         "tool round at {round_index} precedes delegated task at {task_index}"
     );
 }
+
+async fn turn_in(storage: &MockStorage, thread_id: Uuid) -> swage_storage::model::Turn {
+    use swage_storage::store::TurnStore;
+    storage
+        .create_turn(swage_storage::model::NewTurn {
+            thread_id,
+            agent_id: "gateway".into(),
+            state: swage_storage::TurnState::Completed,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap()
+}
+
+async fn user_row(
+    storage: &MockStorage,
+    thread_id: Uuid,
+    turn_id: Uuid,
+    origin: swage_storage::MessageOrigin,
+    content: &str,
+) {
+    storage
+        .append_message(AppendMessage {
+            client_id: None,
+            thread_id,
+            attachments: Vec::new(),
+            turn_id: Some(turn_id),
+            role: Role::User,
+            origin,
+            delivered: origin == swage_storage::MessageOrigin::Platform,
+            content: content.into(),
+            agent_id: "gateway".into(),
+        })
+        .await
+        .unwrap();
+}
+
+/// The times `message` says its turn began, in the words it carries them.
+fn times_in(message: &ChatMessage) -> Vec<String> {
+    message
+        .content()
+        .iter()
+        .filter(|part| swage_context::turn_time::turn_time_in(part).is_some())
+        .map(|part| match part {
+            swage_core::ContentPart::Text { text } => text.trim().to_owned(),
+            swage_core::ContentPart::ImageUrl { .. } => unreachable!(),
+        })
+        .collect()
+}
+
+/// Every message a turn was sent carries the time it began, so that
+/// whichever a compaction or a cut keeps still says it; a platform notice
+/// carries none, as the one a vetoed message leaves stands for a turn that
+/// never ran.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_message_a_turn_was_sent_carries_its_time_and_a_notice_none() {
+    use swage_storage::MessageOrigin;
+    let storage = MockStorage::new();
+    let thread_id = Uuid::new_v4();
+    let drained = turn_in(&storage, thread_id).await;
+    user_row(
+        &storage,
+        thread_id,
+        drained.id,
+        MessageOrigin::User,
+        "first",
+    )
+    .await;
+    user_row(
+        &storage,
+        thread_id,
+        drained.id,
+        MessageOrigin::User,
+        "second",
+    )
+    .await;
+    let vetoed = turn_in(&storage, thread_id).await;
+    user_row(
+        &storage,
+        thread_id,
+        vetoed.id,
+        MessageOrigin::Platform,
+        "a notice",
+    )
+    .await;
+    let next = turn_in(&storage, thread_id).await;
+    user_row(&storage, thread_id, next.id, MessageOrigin::User, "third").await;
+
+    let rebuilt = rebuild_thread_history_messages(&storage, thread_id)
+        .await
+        .unwrap();
+    let time = |turn: &swage_storage::model::Turn| {
+        vec![swage_context::turn_time::turn_time_text(turn.created_at)]
+    };
+    let times: Vec<Vec<String>> = rebuilt.iter().map(times_in).collect();
+    assert_eq!(
+        times,
+        [time(&drained), time(&drained), Vec::new(), time(&next)],
+        "{rebuilt:?}"
+    );
+}
+
+/// A turn that retries an earlier attempt's input, sent nothing of its
+/// own, dates that input with its own time in place of the attempt's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_dates_the_input_it_reuses_with_its_own_time() {
+    let storage = MockStorage::new();
+    let thread_id = Uuid::new_v4();
+    let attempt = turn_in(&storage, thread_id).await;
+    user_row(
+        &storage,
+        thread_id,
+        attempt.id,
+        swage_storage::MessageOrigin::Workflow,
+        "answer",
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let retry = turn_in(&storage, thread_id).await;
+
+    let rebuilt = rebuild_thread_history_messages(&storage, thread_id)
+        .await
+        .unwrap();
+    assert_eq!(rebuilt.len(), 1);
+    assert_eq!(
+        times_in(&rebuilt[0]),
+        [swage_context::turn_time::turn_time_text(retry.created_at)]
+    );
+}

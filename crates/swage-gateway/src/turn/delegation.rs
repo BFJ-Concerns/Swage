@@ -312,9 +312,11 @@ impl GatewayDelegatedContextAssembler {
             AgentError::InvalidConfig(format!("delegated turn {turn_id} is missing"))
         })?;
         // The brief closes the delegated history and is already stored
-        // against this turn. Its first stored message takes the time the
-        // turn began, as the history rebuild stamps it when the child is
-        // continued later; earlier turns carry theirs from that rebuild.
+        // against this turn. Each person's message stored with it, the
+        // task and any context handed down ahead of it, takes the time the
+        // turn began, as the history rebuild stamps them when the child is
+        // continued later, so that the task carries it wherever the budget
+        // cuts; earlier turns carry theirs from that rebuild.
         let brief_len = self
             .state
             .storage
@@ -325,7 +327,7 @@ impl GatewayDelegatedContextAssembler {
             .count();
         let opening = delegated_history.len().saturating_sub(brief_len);
         let delegated_history =
-            swage_context::turn_time::opening_stamped(delegated_history, opening, turn.created_at);
+            swage_context::turn_time::turn_stamped(delegated_history, opening, turn.created_at);
         let conversation_position = crate::plugin::conversation_position::for_turn(
             self.state.storage.as_ref(),
             session,
