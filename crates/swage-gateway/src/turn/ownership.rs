@@ -180,6 +180,14 @@ impl SessionTurns {
         !matches!(*self.slot.lock().await, Slot::Available(_))
     }
 
+    /// The turn holding this session, running or delivering its ending.
+    pub async fn held_turn(&self) -> Option<Uuid> {
+        match &*self.slot.lock().await {
+            Slot::Running { turn_id, .. } | Slot::Ending { turn_id, .. } => Some(*turn_id),
+            Slot::Available(_) => None,
+        }
+    }
+
     /// Remember how the session's last turn let it go, keeping the slot
     /// while that ending was a Stop.
     fn record_release(&self, slot: &mut Slot, released: Released) {

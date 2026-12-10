@@ -40,11 +40,12 @@ pub(super) fn is_empty(conn: &Connection) -> Result<bool, StorageError> {
     .map_err(schema_failed)
 }
 
-/// The refusal of a store that neither this definition nor a carried
-/// release's built, naming the release that made it where it is known.
-pub(super) fn unknown_schema(made_by: Option<&str>) -> StorageError {
+/// The refusal of a store whose schema is neither this definition nor a
+/// carried release's, naming the past release whose schema it has where it
+/// is one.
+pub(super) fn unknown_schema(release_schema: Option<&str>) -> StorageError {
     StorageError::UnknownSchema {
-        made_by: made_by.map(str::to_owned),
+        release_schema: release_schema.map(str::to_owned),
     }
 }
 
@@ -298,8 +299,13 @@ mod tests {
             .err()
             .expect("the store lacks a table this build reads");
         assert!(
-            matches!(error, StorageError::UnknownSchema { made_by: None }),
-            "a store no release made is refused without naming one: {error:?}"
+            matches!(
+                error,
+                StorageError::UnknownSchema {
+                    release_schema: None
+                }
+            ),
+            "a store in no release's form is refused without naming one: {error:?}"
         );
     }
 
@@ -765,7 +771,7 @@ mod tests {
         let result = swage_core::compact_tool_result_for_model_with_reference(
             "command not found",
             true,
-            swage_core::tool_result_reference(&turn_id, call_id),
+            swage_core::tool_result_reference(&turn_id, call_id, None),
         );
         conn.execute(
             "INSERT INTO tool_calls
@@ -798,7 +804,7 @@ mod tests {
         assert_eq!(result.kind, "tool_result");
         assert_eq!(result.preview, "command not found");
         assert_eq!(result.is_error, Some(true));
-        let expected_ref = swage_core::tool_result_reference(&turn_id, call_id);
+        let expected_ref = swage_core::tool_result_reference(&turn_id, call_id, None);
         assert_eq!(
             result.full_result_ref.as_deref(),
             Some(expected_ref.as_str())

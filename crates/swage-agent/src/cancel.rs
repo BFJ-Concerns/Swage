@@ -473,11 +473,12 @@ mod tests {
             unimplemented!()
         }
 
-        async fn create_branch(
+        async fn create_branch_beside(
             &self,
             _parent_thread_id: Uuid,
             _branched_from_message_id: Uuid,
             _before: bool,
+            _unsettled_turn: Option<Uuid>,
         ) -> Result<swage_storage::ThreadBranch, StorageError> {
             unimplemented!()
         }

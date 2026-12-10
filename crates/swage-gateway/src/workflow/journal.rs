@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::{state::AppState, websocket::ServerEvent};
 
-use super::budget::{FailedCallSpend, recorded_failed_call_spend};
+use super::budget::{RecordedCallSpend, recorded_failed_call_spend};
 
 impl AppState {
     pub(super) async fn create_workflow_journal_intent(
@@ -81,7 +81,7 @@ impl AppState {
         error: &str,
         request: Option<Value>,
         liveness: Option<swage_workflow::WorkerLiveness>,
-        spend: FailedCallSpend,
+        spend: RecordedCallSpend,
     ) -> Result<(), StorageError> {
         let mut metadata = serde_json::json!({ "failed_call_spend": spend });
         if let Some(liveness) = liveness {
@@ -95,7 +95,7 @@ impl AppState {
         Ok(())
     }
 
-    fn broadcast_terminal_workflow_entry(&self, entry: &WorkflowJournalRecord) {
+    pub(super) fn broadcast_terminal_workflow_entry(&self, entry: &WorkflowJournalRecord) {
         if let Ok(wire) = journal_wire(entry.clone(), None) {
             let _ = self.broadcast.send(ServerEvent::WorkflowEntryCompleted {
                 event: swage_protocol::client::workflow::WorkflowEntryEvent {
@@ -129,7 +129,7 @@ pub(super) async fn settle_agent_call_refusal(
     state: &AppState,
     entry: &WorkflowJournalRecord,
     error: &str,
-) -> Result<FailedCallSpend, String> {
+) -> Result<RecordedCallSpend, String> {
     let turns = agent_call_attempt_turns(entry)?;
     interrupt_outstanding_rounds(state.storage.as_ref(), turns.into_iter().flatten())
         .await
@@ -153,8 +153,8 @@ pub(super) async fn settle_agent_call_refusal(
 pub(super) async fn failed_worker_spend(
     storage: &dyn Storage,
     entry: &WorkflowJournalRecord,
-) -> FailedCallSpend {
-    let mut spend = FailedCallSpend::default();
+) -> RecordedCallSpend {
+    let mut spend = RecordedCallSpend::default();
     let turns = match agent_call_attempt_turns(entry) {
         Ok(turns) => turns
             .into_iter()
@@ -162,15 +162,13 @@ pub(super) async fn failed_worker_spend(
             .collect::<std::collections::BTreeSet<_>>(),
         Err(error) => {
             tracing::warn!(journal_entry_id = %entry.id, %error, "could not read worker attempts for token accounting");
-            return FailedCallSpend::from_usage(None);
+            return RecordedCallSpend::from_usage(None);
         }
     };
     for turn_id in turns {
         match worker_turn_spend(storage, turn_id).await {
             Ok(usage) => {
-                spend.tokens = spend.tokens.saturating_add(usage.tokens);
-                spend.incomplete |= usage.incomplete;
-                spend.reported_usage |= usage.reported_usage;
+                spend = spend.with_attempt(usage);
             }
             Err(error) => {
                 tracing::warn!(%turn_id, %error, "could not read worker turn spend");
@@ -181,10 +179,10 @@ pub(super) async fn failed_worker_spend(
     spend
 }
 
-async fn worker_turn_spend(
+pub(super) async fn worker_turn_spend(
     storage: &dyn Storage,
     turn_id: Uuid,
-) -> Result<FailedCallSpend, StorageError> {
+) -> Result<RecordedCallSpend, StorageError> {
     use swage_protocol::client::context::{ProviderAttemptOutcome, ProviderAttemptRecord};
 
     let rounds = storage.list_provider_rounds_by_turn(turn_id).await?;
@@ -197,13 +195,13 @@ async fn worker_turn_spend(
             let attempts: Vec<ProviderAttemptRecord> = serde_json::from_value(attempts.take())
                 .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
             if !attempts.is_empty() {
-                let mut spend = FailedCallSpend {
+                let mut spend = RecordedCallSpend {
                     incomplete: rounds.iter().any(|round| {
                         !attempts
                             .iter()
                             .any(|attempt| Some(attempt.round) == usize::try_from(round.round).ok())
                     }),
-                    ..FailedCallSpend::default()
+                    ..RecordedCallSpend::default()
                 };
                 for attempt in attempts {
                     if attempt.outcome == ProviderAttemptOutcome::NotSent {
@@ -229,19 +227,19 @@ async fn worker_turn_spend(
     if let Some(turn) = turn
         && let (Some(input), Some(output)) = (turn.input_tokens, turn.output_tokens)
     {
-        return Ok(FailedCallSpend {
+        return Ok(RecordedCallSpend {
             incomplete: rounds
                 .iter()
                 .any(|round| round.outcome["outcome"] != "responded"),
-            ..FailedCallSpend::from_usage(Some(
+            ..RecordedCallSpend::from_usage(Some(
                 (input.max(0) as u64).saturating_add(output.max(0) as u64),
             ))
         });
     }
     Ok(if rounds.is_empty() {
-        FailedCallSpend::default()
+        RecordedCallSpend::default()
     } else {
-        FailedCallSpend::from_usage(None)
+        RecordedCallSpend::from_usage(None)
     })
 }
 

@@ -14,6 +14,7 @@
 //! from the same script. One plugin's exhaustion is its own.
 
 mod provider;
+mod provider_wrapper;
 
 use std::sync::{Arc, Mutex};
 
@@ -185,6 +186,8 @@ pub enum InvocationKind {
     ProviderModels,
     ProviderRequest,
     ProviderReply,
+    WrapperRequest,
+    WrapperReply,
 }
 
 impl InvocationKind {
@@ -197,6 +200,8 @@ impl InvocationKind {
             InvocationKind::ProviderModels => "providerModels",
             InvocationKind::ProviderRequest => "providerRequest",
             InvocationKind::ProviderReply => "providerReply",
+            InvocationKind::WrapperRequest => "wrapperRequest",
+            InvocationKind::WrapperReply => "wrapperReply",
         }
     }
 }
@@ -570,6 +575,7 @@ impl PluginRuntime {
 #[derive(Deserialize)]
 struct ProvidedHandlers {
     providers: Vec<String>,
+    provider_wrappers: Vec<String>,
     tools: Vec<String>,
     slots: Vec<String>,
     hooks: Vec<String>,
@@ -617,6 +623,14 @@ fn load_program(
             return Err(PluginError::Script(format!(
                 "the manifest declares provider '{}' but the script did not register it with swage.provide.provider",
                 provider.name
+            )));
+        }
+    }
+    for wrapper in &manifest.provides.provider_wrappers {
+        if !provided.provider_wrappers.contains(&wrapper.name) {
+            return Err(PluginError::Script(format!(
+                "the manifest declares provider wrapper '{}' but the script did not register it with swage.provide.providerWrapper",
+                wrapper.name
             )));
         }
     }
@@ -698,6 +712,8 @@ fn host_shim(manifest: &PluginManifest) -> String {
     const models = Object.create(null);
     const requests = Object.create(null);
     const replies = Object.create(null);
+    const wrapperRequests = Object.create(null);
+    const wrapperReplies = Object.create(null);
     const register = (table, what, name, handler) => {
         if (typeof name !== "string" || typeof handler !== "function") {
             throw new TypeError(`swage.provide.${what}(name, handler) takes a name and a function`);
@@ -715,6 +731,14 @@ fn host_shim(manifest: &PluginManifest) -> String {
                 models[name] = list;
                 requests[name] = request;
                 replies[name] = reply;
+            },
+            providerWrapper(name, wrapper) {
+                const { request, reply } = wrapper;
+                if (typeof name !== "string" || [request, reply].some(fn => typeof fn !== "function")) {
+                    throw new TypeError("swage.provide.providerWrapper requires a name and request and reply functions");
+                }
+                wrapperRequests[name] = request;
+                wrapperReplies[name] = reply;
             },
             slot(name, handler) { register(slots, "slot", name, handler); },
             hook(point, handler) { register(hooks, "hook", point, handler); },
@@ -777,9 +801,12 @@ fn host_shim(manifest: &PluginManifest) -> String {
             providerModels(name, input, context) { return run(models, "provider", name, input, context); },
             providerRequest(name, input, context) { return run(requests, "provider", name, input, context); },
             providerReply(name, input, context) { return run(replies, "provider", name, input, context); },
+            wrapperRequest(name, input, context) { return run(wrapperRequests, "provider wrapper", name, input, context); },
+            wrapperReply(name, input, context) { return run(wrapperReplies, "provider wrapper", name, input, context); },
             provided() {
                 return JSON.stringify({
-                    providers: Object.keys(models), reply_controls: Object.keys(replyControls),
+                    providers: Object.keys(models), provider_wrappers: Object.keys(wrapperRequests),
+                    reply_controls: Object.keys(replyControls),
                     tools: Object.keys(handlers), slots: Object.keys(slots), hooks: Object.keys(hooks),
                 });
             },
@@ -1521,6 +1548,116 @@ mod tests {
             read(runtime, host).await,
             json!({ "word": "hi", "loud": false })
         );
+    }
+
+    /// A provider wrapper answers a request before it is sent and each part
+    /// of its reply, keeping what it needs between the two under the call's
+    /// id.
+    #[tokio::test]
+    async fn a_provider_wrapper_decides_a_request_and_reads_its_reply() {
+        use swage_protocol::plugin::provider_call::{
+            CallBytes, ProviderCallReply, ProviderCallRequest, ReplyDecision, ReplyPart,
+            RequestDecision,
+        };
+
+        let manifest = PluginManifest::parse(
+            r#"
+            name = "sealed-calls"
+            version = "1"
+            description = "Seals each request to a provider."
+            script = "plugin.js"
+            [[provides.provider_wrappers]]
+            name = "sealed"
+            "#,
+        )
+        .expect("manifest");
+        let runtime = PluginRuntime::start(
+            manifest,
+            r#"const open = Object.create(null);
+            swage.provide.providerWrapper("sealed", {
+                request(call) {
+                    if (!call.url.startsWith("https://")) {
+                        return { action: "veto", reason: "This provider is not reached over TLS." };
+                    }
+                    open[call.call_id] = call.provider;
+                    return {
+                        action: "rewrite",
+                        body: { text: `sealed(${call.body.text})` },
+                        headers: { "x-sealed": "1" },
+                    };
+                },
+                reply({ call_id, part }) {
+                    if (part.kind === "body") {
+                        return { action: "rewrite", bytes: { text: `${open[call_id]}:${part.bytes.text}` } };
+                    }
+                    if (part.kind === "end") delete open[call_id];
+                    return { action: "continue" };
+                },
+            });"#
+                .to_owned(),
+        )
+        .await
+        .expect("starts");
+        let call_id = uuid::Uuid::new_v4();
+        let request = |url: &str| ProviderCallRequest {
+            call_id,
+            provider: "hosted".to_owned(),
+            method: "POST".to_owned(),
+            url: url.to_owned(),
+            headers: std::collections::BTreeMap::new(),
+            body: CallBytes::Text("{}".to_owned()),
+            session_id: None,
+            turn_id: None,
+        };
+
+        let stopped = runtime
+            .wrapper_request("sealed", &request("http://hosted.example/v1/chat"), None)
+            .await
+            .expect("answers");
+        assert_eq!(
+            stopped,
+            RequestDecision::Veto {
+                reason: "This provider is not reached over TLS.".to_owned()
+            }
+        );
+
+        let sent = runtime
+            .wrapper_request("sealed", &request("https://hosted.example/v1/chat"), None)
+            .await
+            .expect("answers");
+        assert_eq!(
+            sent,
+            RequestDecision::Rewrite {
+                body: Some(CallBytes::Text("sealed({})".to_owned())),
+                headers: std::collections::BTreeMap::from([(
+                    "x-sealed".to_owned(),
+                    "1".to_owned()
+                )]),
+            }
+        );
+
+        let part = |part| ProviderCallReply { call_id, part };
+        let read = runtime
+            .wrapper_reply(
+                "sealed",
+                &part(ReplyPart::Body {
+                    bytes: CallBytes::Text("answer".to_owned()),
+                }),
+                None,
+            )
+            .await
+            .expect("answers");
+        assert_eq!(
+            read,
+            ReplyDecision::Rewrite {
+                bytes: CallBytes::Text("hosted:answer".to_owned())
+            }
+        );
+        let ended = runtime
+            .wrapper_reply("sealed", &part(ReplyPart::End), None)
+            .await
+            .expect("answers");
+        assert_eq!(ended, ReplyDecision::Continue);
     }
 
     /// A provider adapter has no session, and still reads its plugin's

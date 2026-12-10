@@ -29,7 +29,7 @@ mod tests {
         let (_directory, path) = made_by_release::store("0.0.2", ROWS);
         // Carried directly: `open` carries a store only where its schema
         // differs from this build's, and the step is checked either way.
-        carry::forward(&path, 0).expect("a 0.0.2 store carries forward");
+        carry::forward(&path, super::super::CARRIED, 0).expect("a 0.0.2 store carries forward");
 
         let storage = SqliteStorage::open(&path).expect("the carried store opens");
         let (topics, turn_thread): (i64, String) = storage

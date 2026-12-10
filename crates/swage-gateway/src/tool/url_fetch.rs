@@ -416,7 +416,7 @@ fn capture_hint(ctx: &dyn ToolContext) -> Option<Value> {
     Some(json!({
         "tool": "knowledge_record",
         "arguments": {
-            "fetch_call": tool_result_reference(&turn_id.to_string(), call_id),
+            "fetch_call": tool_result_reference(&turn_id.to_string(), call_id, ctx.tool_call_record_id()),
         },
     }))
 }

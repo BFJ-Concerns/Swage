@@ -1242,25 +1242,6 @@ pub(crate) fn default_delegated_effort(
     ))
 }
 
-/// The output limit a delegated child's requests carry, resolved as an
-/// ordinary turn's is: its generation preset's `max_tokens`, else its
-/// model's own limit, else its listing's, else the adapter's account of the
-/// model. Set on `agent_config`, which the child's requests are built from.
-pub(crate) fn delegated_output_limit(
-    resolved: &swage_config::ResolvedConfig,
-    provider: &dyn swage_provider::LlmProvider,
-    agent_config: &mut swage_agent::AgentConfig,
-) -> Option<swage_core::ResolvedOutputLimit> {
-    let limit = super::runtime_launch::output_limit_for_model(
-        agent_config.max_tokens,
-        resolved,
-        &resolved.models.default,
-        provider,
-    )?;
-    agent_config.max_tokens = Some(limit.tokens);
-    Some(limit)
-}
-
 pub(crate) fn admit_delegation(state: AppState) -> swage_agent::delegation::AdmitDelegation {
     Arc::new(move |session_id, preset, stop| {
         let state = state.clone();
@@ -1432,6 +1413,7 @@ impl DelegationHandler for GatewayDelegationHandler {
             (target_resolved, browser)
         };
         let mut prompt_decision = None;
+        let mut task_names_model = false;
         let mut target_resolved = match task_definition.as_deref() {
             Some(id) => {
                 let mut definition =
@@ -1453,6 +1435,10 @@ impl DelegationHandler for GatewayDelegationHandler {
                     .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
                     prompt_decision = Some(decision);
                 }
+                task_names_model = definition
+                    .model_id
+                    .as_deref()
+                    .is_some_and(|model| !model.trim().is_empty());
                 super::apply_task_definition(target_resolved, &definition)
                     .map_err(|error| AgentError::InvalidConfig(error.to_string()))?
             }
@@ -1474,6 +1460,20 @@ impl DelegationHandler for GatewayDelegationHandler {
         let mut selection = match fixed_selection {
             Some(selection) => selection,
             None => {
+                // A new child takes its agent's chosen model; one the
+                // catalogue no longer offers refuses the delegation rather
+                // than run it on the default model.
+                if !task_names_model
+                    && let Some(refusal) = super::unavailable_definition_model(
+                        &self.state,
+                        target_agent_id,
+                        topic_id,
+                        &target_resolved.models,
+                    )
+                    .await
+                {
+                    return Err(AgentError::InvalidConfig(refusal));
+                }
                 let model = target_resolved
                     .models
                     .default_model()
@@ -1577,7 +1577,7 @@ impl DelegationHandler for GatewayDelegationHandler {
         )
         .await;
         target_agent_config.model_id = Some(selection.model_id.clone());
-        let output_limit = delegated_output_limit(
+        let output_limit = super::runtime_launch::settle_output_limit(
             &target_resolved,
             child_provider.as_ref(),
             &mut target_agent_config,

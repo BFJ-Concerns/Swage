@@ -5,17 +5,11 @@
 //! it caught in flight and writes the run's terminal records.
 
 use axum::extract::State;
-use swage_protocol::client::workflow::{WorkflowRun, WorkflowRunEnding};
+use swage_protocol::client::workflow::WorkflowRun;
 use swage_storage::{NewAuditEvent, Storage};
 use uuid::Uuid;
 
-use super::budget::record_terminal_budget_from_journal;
-use super::ending::{
-    CANCELLED_JOURNAL_SETTLEMENT, cut_short_termination, cut_short_worker_metadata,
-    interrupt_cut_short_worker_rounds, refine_ending, retained_placements,
-    terminal_account_from_journal,
-};
-use super::held_worker::close_open_held_workers;
+use super::ending::{WorkflowRunOutcome, finalise_workflow_run};
 use super::internal;
 use super::run_projection::{budget_wire, run_wire};
 
@@ -25,7 +19,7 @@ use crate::websocket::ServerEvent;
 
 #[cfg(test)]
 use super::staged_pauses::{
-    PAUSE_BEFORE_CANCELLATION_CLAIM, workflow_cleanup_test_hook, workflow_pause_test_hook,
+    PAUSE_AFTER_PARKED_CANCELLATION, PAUSE_BEFORE_CANCELLATION_CLAIM, workflow_pause_test_hook,
     workflow_test_hook,
 };
 
@@ -132,58 +126,22 @@ pub(crate) async fn cancel_workflow_run(
     if run.state == "parked" {
         #[cfg(test)]
         workflow_pause_test_hook::pause(PAUSE_BEFORE_CANCELLATION_CLAIM, id).await;
-        close_open_held_workers(state.storage.as_ref(), id).await;
-        let journal = state
-            .storage
-            .list_workflow_journal(id)
-            .await
-            .map_err(internal)?;
-        let ending = refine_ending(WorkflowRunEnding::Cancelled, &journal);
-        let journal_error =
-            matches!(ending, WorkflowRunEnding::Cancelled).then_some(CANCELLED_JOURNAL_SETTLEMENT);
-        let cut_short = cut_short_termination(&ending);
-        let journal_termination = cut_short
-            .clone()
-            .map(|termination| serde_json::to_value(termination).expect("termination serialises"));
-        let mut account =
-            terminal_account_from_journal(&journal, ending, cut_short).map_err(internal)?;
-        if matches!(account.ending, WorkflowRunEnding::Cancelled) {
-            account.cancellation = Some(cancellation.clone());
-        }
-        let placements = retained_placements(&account);
-        let claim = state.worktree_host.retain(id, &placements).await;
-        #[cfg(test)]
-        workflow_cleanup_test_hook::pause_at(
+        let claimed = finalise_workflow_run(
+            state,
             id,
-            workflow_cleanup_test_hook::Point::ParkedCancellationRetained,
+            &budget_wire(&run.budget),
+            WorkflowRunOutcome {
+                expected_state: "parked",
+                state: "cancelled",
+                output: None,
+                handover: None,
+                error: None,
+                cancellation: Some(cancellation.clone()),
+            },
         )
-        .await;
-        let account = serde_json::to_value(account).expect("terminal account serialises to JSON");
-        let mut journal_metadata = std::collections::HashMap::new();
-        if journal_error.is_some() {
-            for entry in journal.iter().filter(|entry| entry.status == "started") {
-                if let Some(metadata) =
-                    cut_short_worker_metadata(state.storage.as_ref(), entry).await
-                {
-                    journal_metadata.insert(entry.id, metadata);
-                }
-            }
-        }
-        let claimed = state
-            .storage
-            .try_cancel_parked_workflow_run(
-                id,
-                account,
-                journal_error,
-                journal_termination,
-                journal_metadata,
-            )
-            .await
-            .map_err(internal)?;
+        .await
+        .map_err(internal)?;
         if !claimed {
-            if let Some(claim) = claim {
-                state.worktree_host.withdraw(id, claim).await;
-            }
             let run = state
                 .storage
                 .get_workflow_run(id)
@@ -201,17 +159,9 @@ pub(crate) async fn cancel_workflow_run(
                 "workflow run {id} is no longer parked; not cancelling"
             )));
         }
+        #[cfg(test)]
+        workflow_pause_test_hook::pause(PAUSE_AFTER_PARKED_CANCELLATION, id).await;
         record_cancellation_request(state.storage.as_ref(), id, &cancellation).await?;
-        if placements.is_empty() {
-            state.worktree_host.release(id).await;
-        }
-        if journal_error.is_some() {
-            interrupt_cut_short_worker_rounds(state.storage.as_ref(), id, &journal).await;
-        }
-        let budget = budget_wire(&run.budget);
-        if let Err(problem) = record_terminal_budget_from_journal(state, id, &budget).await {
-            tracing::warn!(%id, %problem, "could not record terminal budget audit entry");
-        }
         // The parked cancellation claim also closed its open holds atomically.
         let cancelled = state
             .storage

@@ -45,6 +45,12 @@ pub trait ToolContext: Send + Sync {
         None
     }
 
+    /// The record of the current tool invocation in its turn: what tells
+    /// two calls of one turn apart where they share a call id.
+    fn tool_call_record_id(&self) -> Option<uuid::Uuid> {
+        None
+    }
+
     /// The [`Admission`](crate::admission::Admission) of the raised call
     /// this context serves, which the dispatcher hands the call to when it
     /// has passed every gate — as raised, or as a hook left it — and whose

@@ -2333,21 +2333,7 @@ async fn map_schedule(
     state: &AppState,
     schedule: Schedule,
 ) -> Result<wire::Schedule, GatewayError> {
-    let session = match schedule.session_policy {
-        SessionPolicy::Fresh { topic_id, agent_id } => {
-            let scope_id = topic_id.expect("stored fresh policy has a scope id");
-            let scope = state
-                .topic_store
-                .get(scope_id)
-                .await?
-                .ok_or(GatewayError::TopicNotFound { id: scope_id })?;
-            SessionPolicy::Fresh {
-                topic_id: scope.client_topic_id(),
-                agent_id,
-            }
-        }
-        continuation => continuation,
-    };
+    let session = project_session_policy(state, schedule.session_policy).await?;
     Ok(wire::Schedule {
         id: schedule.id,
         message: schedule.message,
@@ -2369,6 +2355,30 @@ async fn map_schedule(
         created_at: schedule.created_at,
         updated_at: schedule.updated_at,
     })
+}
+
+/// Project a stored schedule policy into the public topic namespace.
+pub(crate) async fn project_session_policy(
+    state: &AppState,
+    policy: SessionPolicy,
+) -> Result<SessionPolicy, GatewayError> {
+    match policy {
+        SessionPolicy::Fresh {
+            topic_id: Some(scope_id),
+            agent_id,
+        } => {
+            let scope = state
+                .topic_store
+                .get(scope_id)
+                .await?
+                .ok_or(GatewayError::TopicNotFound { id: scope_id })?;
+            Ok(SessionPolicy::Fresh {
+                topic_id: scope.client_topic_id(),
+                agent_id,
+            })
+        }
+        policy => Ok(policy),
+    }
 }
 
 /// The flags a gate declaration raises, derived from the gate as stored so

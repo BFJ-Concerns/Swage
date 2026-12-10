@@ -3,42 +3,82 @@
 //!
 //! Each release's form is reached by rebuilding: the next definitions are
 //! built whole into a new file beside the store, every table takes the rows
-//! of its namesake by column name, the release's [`Step`] decides what names
-//! alone cannot, and the new file then replaces the store in one rename. So a
-//! carried store has exactly the schema a new one has, and a rebuild that
-//! fails or is cut off leaves the store the release made in place.
+//! of its namesake by column name, and the release's [`Step`] decides what
+//! names alone cannot. A store more than one release behind is rebuilt once
+//! for each step, each rebuild reading the one before, and the store itself
+//! is only ever read: through its own file where it is whole, or through a
+//! copy of it and its write-ahead log where a killed gateway left rows in
+//! the log. So a carry that fails at any step, or is cut off while it
+//! builds, leaves every byte the release wrote.
+//!
+//! The finished store then replaces the release's in one SQLite
+//! transaction: it is copied into the store page by page through SQLite's
+//! backup, which commits whole or not at all, through the store's own
+//! write-ahead log or journal. Until that commit the store's own file is
+//! not written and its rows are the release's; a switch that fails puts the
+//! release's `-wal` and `-shm` files back as they were, so the store keeps
+//! every byte, and one cut off leaves only frames the commit never sealed,
+//! which SQLite ignores, so the release still reads its store as it left it.
+//! Once the commit is made the store is this build's, and its log is folded
+//! into its file.
+//!
+//! Nothing here holds the data root: whoever opens the store holds it, so
+//! that no two carries run on one store and no gateway is writing to a store
+//! being carried.
 //!
 //! What is carried is the rows of every table, under the rowids they had. No
 //! trigger runs on a carried row, and a full-text index is rebuilt from the
 //! table it indexes. Nothing of the previous store is kept once it is
 //! replaced.
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use rusqlite::backup::{Backup, StepResult};
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 use swage_core::StorageError;
 
-use super::release_steps::{CARRIED, Step};
-use super::schema;
+use super::release_steps::{Release, Step};
+use super::{schema, standing};
 
-/// Carry the store at `path`, made by the release at `from` in [`CARRIED`],
+/// Carry the store at `path`, made by the release at `from` in `carried`,
 /// through each later release's form to this build's.
-pub(super) fn forward(path: &Path, from: usize) -> Result<(), StorageError> {
-    for (index, release) in CARRIED.iter().enumerate().skip(from) {
-        let next = CARRIED
-            .get(index + 1)
-            .map_or(schema::SCHEMA, |next| next.definitions);
-        tracing::info!(
-            store = %path.display(),
-            release = release.version,
-            "carrying the store forward from the release that made it"
-        );
-        rebuild(path, next, release.step).map_err(|Failure(reason)| {
-            StorageError::SchemaFailed(format!(
-                "the store could not be carried forward from release {}, and is as that release left it: {reason}",
-                release.version
-            ))
-        })?;
+pub(super) fn forward(path: &Path, carried: &[Release], from: usize) -> Result<(), StorageError> {
+    forward_to(path, carried, from, schema::SCHEMA)
+}
+
+/// [`forward`] to the form `current` defines.
+fn forward_to(
+    path: &Path,
+    carried: &[Release],
+    from: usize,
+    current: &str,
+) -> Result<(), StorageError> {
+    let release = carried[from].version;
+    discard_transient(path).map_err(|Failure(reason)| {
+        StorageError::SchemaFailed(format!(
+            "an earlier carry's files beside the store could not be removed: {reason}"
+        ))
+    })?;
+    let built = build_all(path, carried, from, current).map_err(|Failure(reason)| {
+        // The files a failed carry built are no use to the next attempt.
+        let _ = discard_transient(path);
+        StorageError::SchemaFailed(format!(
+            "the store could not be carried forward from release {release}, and is as that release left it: {reason}"
+        ))
+    })?;
+    let switched = switch(path, &built);
+    // Nothing a carry built is needed once the switch has run, whatever
+    // became of it.
+    let _ = discard_transient(path);
+    switched.map_err(|Failure(reason)| {
+        StorageError::SchemaFailed(format!(
+            "the store carried forward from release {release} could not replace it, and is as that release left it: {reason}"
+        ))
+    })?;
+    for release in &carried[from..] {
         for left in release.step.left_behind {
             tracing::info!(
                 release = release.version,
@@ -52,7 +92,7 @@ pub(super) fn forward(path: &Path, from: usize) -> Result<(), StorageError> {
 }
 
 /// Why a rebuild did not finish.
-struct Failure(String);
+pub(super) struct Failure(pub(super) String);
 
 impl From<rusqlite::Error> for Failure {
     fn from(error: rusqlite::Error) -> Self {
@@ -66,61 +106,78 @@ impl From<std::io::Error> for Failure {
     }
 }
 
-/// Replace the store at `path` with one built from `definitions` that holds
-/// its rows.
-fn rebuild(path: &Path, definitions: &str, step: &Step) -> Result<(), Failure> {
-    let beside = beside(path);
-    // A rebuild cut off before its rename left its file behind.
-    discard(&beside)?;
-    if let Err(failure) = build_beside(path, &beside, definitions, step) {
-        discard(&beside)?;
-        return Err(failure);
+impl From<StorageError> for Failure {
+    fn from(error: StorageError) -> Self {
+        Self(error.to_string())
     }
-    fold_log(path)?;
-    std::fs::rename(&beside, path)?;
-    let directory = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    std::fs::File::open(directory)?.sync_all()?;
-    Ok(())
 }
 
-/// Where the next store is built: beside the one it replaces, so the rename
-/// stays within one filesystem.
-fn beside(path: &Path) -> PathBuf {
-    let mut beside = path.as_os_str().to_owned();
-    beside.push(".carrying");
-    PathBuf::from(beside)
-}
-
-fn discard(beside: &Path) -> Result<(), Failure> {
-    let mut journal = beside.as_os_str().to_owned();
-    journal.push("-journal");
-    for file in [beside, Path::new(&journal)] {
-        match std::fs::remove_file(file) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+/// Build each step from `from` on, each into a file of its own, and return
+/// the last. The release's store is read and never written.
+fn build_all(
+    path: &Path,
+    carried: &[Release],
+    from: usize,
+    current: &str,
+) -> Result<PathBuf, Failure> {
+    let mut source = readable_source(path)?;
+    for (index, release) in carried.iter().enumerate().skip(from) {
+        let next = carried
+            .get(index + 1)
+            .map_or(current, |next| next.definitions);
+        tracing::info!(
+            store = %path.display(),
+            release = release.version,
+            "carrying the store forward from the release that made it"
+        );
+        let target = transient(path, &index.to_string());
+        build(&source, &target, next, release.step)?;
+        if source != path {
+            remove_store_files(&source)?;
         }
+        source = target;
     }
-    Ok(())
+    Ok(source)
 }
 
-fn build_beside(path: &Path, beside: &Path, definitions: &str, step: &Step) -> Result<(), Failure> {
-    let previous = path
-        .to_str()
-        .ok_or_else(|| Failure("the store's path is not UTF-8".into()))?;
-    super::create_private_file(beside)?;
-    // No URI reading of names: the store is attached by its path as written.
-    let conn = Connection::open_with_flags(
-        beside,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+/// The store to read rows from: the release's own file where it is whole,
+/// or a copy of it with its write-ahead log, opened once so that the log's
+/// rows are in the copy, where a killed gateway left rows in the log.
+fn readable_source(path: &Path) -> Result<PathBuf, Failure> {
+    let log = suffixed(path, "-wal");
+    if !std::fs::metadata(&log).is_ok_and(|log| log.len() > 0) {
+        return Ok(path.to_path_buf());
+    }
+    let copy = transient(path, "source");
+    super::create_private_file(&copy)?;
+    std::fs::copy(path, &copy)?;
+    std::fs::copy(&log, suffixed(&copy, "-wal"))?;
+    let conn = open_uri(&copy, "mode=rw")?;
+    conn.query_row("PRAGMA journal_mode=DELETE", [], |row| {
+        row.get::<_, String>(0)
+    })?;
+    conn.close().map_err(|(_, error)| error)?;
+    Ok(copy)
+}
+
+/// Build `definitions` into `target` holding the rows of the store at
+/// `source`, which is attached read-only.
+fn build(source: &Path, target: &Path, definitions: &str, step: &Step) -> Result<(), Failure> {
+    super::create_private_file(target)?;
+    let conn = open_uri(target, "mode=rw")?;
     // Tables are filled in no particular order; every reference is checked
     // once all of them hold their rows.
     conn.execute_batch("PRAGMA foreign_keys=OFF;")?;
-    conn.execute("ATTACH DATABASE ?1 AS previous", [previous])?;
+    // Read as immutable: nothing writes the store while it is carried, and
+    // no file beside it is created or changed by the reading.
+    conn.execute(
+        "ATTACH DATABASE ?1 AS previous",
+        [standing::uri(source, "mode=ro&immutable=1")],
+    )?;
+    // The release's page size, which the switch's page-by-page copy into
+    // its store needs.
+    let page_size: i64 = conn.query_row("PRAGMA previous.page_size", [], |row| row.get(0))?;
+    conn.execute_batch(&format!("PRAGMA main.page_size={page_size};"))?;
     let transaction = conn.unchecked_transaction()?;
     transaction.execute_batch(definitions)?;
     let copies = plan(&transaction, step)?;
@@ -138,6 +195,176 @@ fn build_beside(path: &Path, beside: &Path, definitions: &str, step: &Step) -> R
     conn.execute_batch("DETACH DATABASE previous;")?;
     conn.close().map_err(|(_, error)| error)?;
     Ok(())
+}
+
+/// Replace the rows of the store at `path` with those of the store `built`,
+/// in one transaction of the store's own. Where it fails, the store's `-wal`
+/// and `-shm` files are put back as they were, so the store keeps every byte.
+fn switch(path: &Path, built: &Path) -> Result<(), Failure> {
+    let sidecars = Sidecars::keep(path)?;
+    let conn = open_uri(path, "mode=rw")?;
+    // No checkpoint writes the store's file before the commit, nor on the
+    // close that follows a failure.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    conn.execute_batch("PRAGMA wal_autocheckpoint=0;")?;
+    match replace_rows(conn, built) {
+        Ok(()) => {
+            sidecars.discard();
+            Ok(())
+        }
+        Err(failure) => {
+            sidecars.restore()?;
+            Err(failure)
+        }
+    }
+}
+
+/// Copy `built` into the store `conn` has open, then fold its log in. The
+/// copy is the commit; a failure in folding the log leaves this build's
+/// store, and is not one.
+fn replace_rows(mut conn: Connection, built: &Path) -> Result<(), Failure> {
+    let source = Connection::open_with_flags(
+        standing::uri(built, "mode=ro&immutable=1"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    {
+        let backup = Backup::new(&source, &mut conn)?;
+        match backup.step(-1)? {
+            StepResult::Done => {}
+            other => {
+                return Err(Failure(format!(
+                    "the store was in use while it was being replaced ({other:?})"
+                )));
+            }
+        }
+    }
+    // The store is this build's from here on.
+    let folded = conn
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
+        .and_then(|_| conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);"))
+        .and_then(|()| conn.close().map_err(|(_, error)| error));
+    if let Err(error) = folded {
+        tracing::warn!(%error, "the carried store's log was not folded into its file");
+    }
+    Ok(())
+}
+
+/// Copies of a store's `-wal` and `-shm` files, kept while its rows are
+/// replaced so a failed replacement can put them back.
+struct Sidecars {
+    kept: Vec<(PathBuf, Option<PathBuf>)>,
+}
+
+impl Sidecars {
+    fn keep(path: &Path) -> Result<Self, Failure> {
+        let mut kept = Vec::new();
+        for suffix in ["-wal", "-shm"] {
+            let file = suffixed(path, suffix);
+            let copy = transient(path, &format!("release{suffix}"));
+            let copied = match std::fs::copy(&file, &copy) {
+                Ok(_) => Some(copy),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            kept.push((file, copied));
+        }
+        Ok(Self { kept })
+    }
+
+    /// Put each file back as it was, or remove it where there was none.
+    fn restore(self) -> Result<(), Failure> {
+        for (file, copy) in self.kept {
+            match copy {
+                Some(copy) => std::fs::rename(copy, &file)?,
+                None => remove_if_present(&file)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn discard(self) {
+        for (_, copy) in self.kept {
+            if let Some(copy) = copy {
+                let _ = std::fs::remove_file(copy);
+            }
+        }
+    }
+}
+
+/// Open the store file at `path` through a URI, so a path that is not UTF-8
+/// or that reads as URI syntax names the file it is.
+fn open_uri(path: &Path, access: &str) -> Result<Connection, Failure> {
+    Ok(Connection::open_with_flags(
+        standing::uri(path, access),
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?)
+}
+
+/// `path` with `suffix` added to its file name.
+fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+    let mut name: OsString = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// A file a carry builds while it runs, beside the store so a rename stays
+/// within one filesystem.
+fn transient(path: &Path, which: &str) -> PathBuf {
+    suffixed(path, &format!(".carrying.{which}"))
+}
+
+/// Whether a carry of the store at `path` is running: the files it builds
+/// are there. Opening a store removes any a carry cut off left, so under a
+/// gateway that has opened its store they mean a carry under way.
+pub(super) fn in_progress(path: &Path) -> bool {
+    transient_files(path).is_ok_and(|files| !files.is_empty())
+}
+
+/// Remove every file a carry builds while it runs: those a carry cut off
+/// left, or those a failed one built.
+pub(super) fn discard_transient(path: &Path) -> Result<(), Failure> {
+    for file in transient_files(path)? {
+        remove_if_present(&file)?;
+    }
+    Ok(())
+}
+
+fn transient_files(path: &Path) -> Result<Vec<PathBuf>, Failure> {
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let mut prefix = path.file_name().unwrap_or_default().to_owned();
+    prefix.push(".carrying.");
+    let prefix = prefix.as_encoded_bytes();
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_name().as_encoded_bytes().starts_with(prefix) {
+            files.push(entry.path());
+        }
+    }
+    Ok(files)
+}
+
+/// Remove a store file built while carrying, with any journal beside it.
+fn remove_store_files(path: &Path) -> Result<(), Failure> {
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        remove_if_present(&suffixed(path, suffix))?;
+    }
+    Ok(())
+}
+
+fn remove_if_present(path: &Path) -> Result<(), Failure> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// A table that holds rows of its own: not a virtual table, nor the shadow
@@ -202,9 +429,10 @@ fn plan(conn: &Connection, step: &Step) -> Result<Vec<String>, Failure> {
     let previous = tables(conn, "previous")?;
     let mut undecided = Vec::new();
     let mut copies = Vec::new();
-    // What of the previous form no table or column of the next takes.
-    let mut left: Vec<String> = Vec::new();
-    let mut sources = Vec::new();
+    // Each previous table any table of the next reads from, with every
+    // column read from it by any of them: a table split in two leaves behind
+    // only what neither half reads.
+    let mut read: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
 
     for table in &next {
         let renamed = step
@@ -221,11 +449,10 @@ fn plan(conn: &Connection, step: &Step) -> Result<Vec<String>, Failure> {
             }
             continue;
         };
-        sources.push(source.name.as_str());
+        let read = read.entry(source.name.as_str()).or_default();
 
         let mut into = Vec::new();
         let mut from = Vec::new();
-        let mut read = Vec::new();
         if table.has_rowid && source.has_rowid {
             into.push("rowid".to_owned());
             from.push("rowid".to_owned());
@@ -266,13 +493,6 @@ fn plan(conn: &Connection, step: &Step) -> Result<Vec<String>, Failure> {
             into.push(quoted(&column.name));
             from.push(value);
         }
-        left.extend(
-            source
-                .columns
-                .iter()
-                .filter(|column| !read.contains(&column.name.as_str()))
-                .map(|column| format!("{}.{}", source.name, column.name)),
-        );
         copies.push(format!(
             "INSERT INTO main.{} ({}) SELECT {} FROM previous.{};",
             quoted(&table.name),
@@ -281,12 +501,19 @@ fn plan(conn: &Connection, step: &Step) -> Result<Vec<String>, Failure> {
             quoted(&source.name)
         ));
     }
-    left.extend(
-        previous
-            .iter()
-            .filter(|table| !sources.contains(&table.name.as_str()))
-            .map(|table| table.name.clone()),
-    );
+    // What of the previous form no table or column of the next takes.
+    let left: Vec<String> = previous
+        .iter()
+        .flat_map(|table| match read.get(table.name.as_str()) {
+            None => vec![table.name.clone()],
+            Some(read) => table
+                .columns
+                .iter()
+                .filter(|column| !read.contains(&column.name.as_str()))
+                .map(|column| format!("{}.{}", table.name, column.name))
+                .collect(),
+        })
+        .collect();
 
     for what in &left {
         if !step.left_behind.iter().any(|entry| entry.what == what) {
@@ -418,27 +645,19 @@ fn check_references(conn: &Connection) -> Result<(), Failure> {
     )))
 }
 
-/// Fold the write-ahead log of the store being replaced into its file and
-/// remove it: left beside the new store, it would be replayed over it.
-fn fold_log(path: &Path) -> Result<(), Failure> {
-    let conn = Connection::open(path)?;
-    let mode: String = conn.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
-    if mode != "delete" {
-        return Err(Failure(
-            "the store is open elsewhere, so its write-ahead log cannot be folded in".into(),
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
 
     use rusqlite::Connection;
+    use swage_core::StorageError;
 
-    use super::super::release_steps::{ColumnValue, LeftBehind, RenamedColumn, RenamedTable, Step};
-    use super::{Failure, rebuild};
+    use super::super::SqliteStorage;
+    use super::super::release_steps::{
+        ColumnValue, LeftBehind, Release, RenamedColumn, RenamedTable, Step,
+    };
+    use super::{build_all, forward_to, switch};
 
     // A small store in two forms, differing in each way a step decides.
     const PREVIOUS: &str = "
@@ -511,22 +730,43 @@ mod tests {
                      SELECT id, 'draft' FROM previous.notes WHERE draft = 1;",
     };
 
+    const MADE_BY: &[Release] = &[Release {
+        version: "0.0.1-test",
+        definitions: PREVIOUS,
+        step: &STEP,
+    }];
+
+    const PREVIOUS_ROWS: &str = "
+        INSERT INTO notes (id, body, colour, draft) VALUES
+            ('first', 'buy flour', NULL, 0),
+            ('removed', 'never mind', NULL, 0),
+            ('third', 'ring the plumber', 'red', 1);
+        DELETE FROM notes WHERE id = 'removed';
+        INSERT INTO labels VALUES ('first', 'shopping');
+        INSERT INTO search_cache VALUES ('flour', '[\"first\"]');
+    ";
+
+    /// A store in `root` built from `definitions` holding `rows`, left as a
+    /// killed gateway leaves it when `killed`: the write-ahead log holding
+    /// every row, beside the `-shm` file. Otherwise in its one file.
+    fn store_in(root: &Path, definitions: &str, rows: &str, killed: bool) -> PathBuf {
+        let building = tempfile::tempdir().unwrap();
+        let conn = Connection::open(building.path().join("swage.db")).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        conn.execute_batch(definitions).unwrap();
+        conn.execute_batch(rows).unwrap();
+        if !killed {
+            drop(conn);
+        }
+        for (name, _) in files(building.path()) {
+            std::fs::copy(building.path().join(&name), root.join(&name)).unwrap();
+        }
+        root.join("swage.db")
+    }
+
     fn previous_store() -> (tempfile::TempDir, PathBuf) {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("swage.db");
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
-        conn.execute_batch(PREVIOUS).unwrap();
-        conn.execute_batch(
-            "INSERT INTO notes (id, body, colour, draft) VALUES
-                 ('first', 'buy flour', NULL, 0),
-                 ('removed', 'never mind', NULL, 0),
-                 ('third', 'ring the plumber', 'red', 1);
-             DELETE FROM notes WHERE id = 'removed';
-             INSERT INTO labels VALUES ('first', 'shopping');
-             INSERT INTO search_cache VALUES ('flour', '[\"first\"]');",
-        )
-        .unwrap();
+        let path = store_in(directory.path(), PREVIOUS, PREVIOUS_ROWS, false);
         (directory, path)
     }
 
@@ -539,22 +779,36 @@ mod tests {
             .unwrap()
     }
 
-    fn file_names(directory: &Path) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(directory)
+    /// Every file in `directory`, by name, with its bytes.
+    fn files(directory: &Path) -> BTreeMap<String, Vec<u8>> {
+        std::fs::read_dir(directory)
             .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        names
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(entry.path()).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn file_names(directory: &Path) -> Vec<String> {
+        files(directory).into_keys().collect()
+    }
+
+    fn reason(error: StorageError) -> String {
+        match error {
+            StorageError::SchemaFailed(reason) => reason,
+            other => panic!("expected a failed carry, got {other:?}"),
+        }
     }
 
     #[test]
-    fn a_rebuilt_store_holds_the_rows_in_the_next_form() {
+    fn a_carried_store_holds_the_rows_in_the_next_form() {
         let (directory, path) = previous_store();
 
-        rebuild(&path, NEXT, &STEP)
-            .map_err(|Failure(reason)| reason)
-            .expect("the step decides every difference");
+        forward_to(&path, MADE_BY, 0, NEXT).expect("the step decides every difference");
 
         assert_eq!(file_names(directory.path()), ["swage.db"]);
         let conn = Connection::open(&path).unwrap();
@@ -599,13 +853,16 @@ mod tests {
     }
 
     #[test]
-    fn a_step_that_leaves_a_difference_undecided_rebuilds_nothing() {
+    fn a_step_that_leaves_a_difference_undecided_carries_nothing() {
         let (directory, path) = previous_store();
-        drop(Connection::open(&path).unwrap());
-        let before = std::fs::read(&path).unwrap();
+        let before = files(directory.path());
+        let by_name = &[Release {
+            step: &Step::BY_NAME,
+            ..MADE_BY[0]
+        }];
 
-        let Failure(reason) =
-            rebuild(&path, NEXT, &Step::BY_NAME).expect_err("names alone do not decide it");
+        let reason =
+            reason(forward_to(&path, by_name, 0, NEXT).expect_err("names alone do not decide it"));
 
         for undecided in [
             "notes.text is NOT NULL with no default",
@@ -617,27 +874,302 @@ mod tests {
         ] {
             assert!(reason.contains(undecided), "{undecided}: {reason}");
         }
-        assert_eq!(file_names(directory.path()), ["swage.db"]);
-        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(
+            files(directory.path()) == before,
+            "every file keeps its bytes, and nothing else is left"
+        );
     }
 
     #[test]
     fn a_step_entry_that_names_nothing_is_reported() {
         let (_directory, path) = previous_store();
-        let step = Step {
-            left_behind: &[LeftBehind {
-                what: "notes.colour",
-                because: "still carried by name, so this entry is wrong",
-            }],
-            ..STEP
-        };
+        let wrong = &[Release {
+            step: &Step {
+                left_behind: &[LeftBehind {
+                    what: "notes.colour",
+                    because: "still carried by name, so this entry is wrong",
+                }],
+                ..STEP
+            },
+            ..MADE_BY[0]
+        }];
 
-        let Failure(reason) = rebuild(&path, NEXT, &step).expect_err("an entry is wrong");
+        let reason = reason(forward_to(&path, wrong, 0, NEXT).expect_err("an entry is wrong"));
 
         assert!(
             reason.contains("`left_behind` names notes.colour"),
             "{reason}"
         );
         assert!(reason.contains("notes.draft of the previous form is carried nowhere"));
+    }
+
+    /// A table split in two leaves behind only what neither half reads.
+    #[test]
+    fn a_table_split_in_two_names_nothing_left_behind() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = store_in(
+            directory.path(),
+            "CREATE TABLE people (id TEXT PRIMARY KEY, name TEXT, email TEXT);",
+            "INSERT INTO people VALUES ('ann', 'Ann', 'ann@example.org');",
+            false,
+        );
+        let split = &[Release {
+            version: "0.0.1-test",
+            definitions: "",
+            step: &Step {
+                renamed_tables: &[RenamedTable {
+                    table: "contacts",
+                    was: "people",
+                }],
+                ..Step::BY_NAME
+            },
+        }];
+
+        forward_to(
+            &path,
+            split,
+            0,
+            "CREATE TABLE people (id TEXT PRIMARY KEY, name TEXT);
+             CREATE TABLE contacts (id TEXT PRIMARY KEY, email TEXT);",
+        )
+        .expect("each column is read by one half");
+
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(
+            column::<String>(
+                &conn,
+                "SELECT name || ' ' || email FROM people JOIN contacts USING (id)"
+            ),
+            ["Ann ann@example.org"]
+        );
+    }
+
+    /// The form between the two steps below: notes gain a column.
+    const MIDDLE: &str = "
+        CREATE TABLE notes (
+            id     TEXT NOT NULL PRIMARY KEY,
+            body   TEXT NOT NULL,
+            colour TEXT,
+            draft  INTEGER NOT NULL DEFAULT 0,
+            seen   INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE labels (
+            note_id TEXT NOT NULL REFERENCES notes(id),
+            label   TEXT NOT NULL
+        );
+        CREATE TABLE search_cache (query TEXT NOT NULL, note_ids TEXT NOT NULL);
+    ";
+
+    /// A store two steps behind whose second step fails once its rows are
+    /// copied, and whose newest rows only its log holds, keeps every byte
+    /// its release wrote, and the next attempt finds no file of this one.
+    #[test]
+    fn a_carry_whose_later_step_fails_late_leaves_every_byte_the_release_wrote() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = store_in(directory.path(), PREVIOUS, PREVIOUS_ROWS, true);
+        let before = files(directory.path());
+        assert_eq!(before.len(), 3, "the store, its log and its -shm file");
+        let two_steps = &[
+            Release {
+                version: "0.0.1-test",
+                definitions: PREVIOUS,
+                step: &Step::BY_NAME,
+            },
+            Release {
+                version: "0.0.2-test",
+                definitions: MIDDLE,
+                step: &Step {
+                    left_behind: &[
+                        LeftBehind {
+                            what: "notes.draft",
+                            because: "carried as a tag",
+                        },
+                        LeftBehind {
+                            what: "notes.seen",
+                            because: "not kept",
+                        },
+                        LeftBehind {
+                            what: "search_cache",
+                            because: "derived",
+                        },
+                    ],
+                    // A reference to a note that was never carried, which
+                    // only the check of references once every row is in finds.
+                    afterwards: "INSERT INTO tags (note_id, label) VALUES ('gone', 'x');",
+                    ..STEP
+                },
+            },
+        ];
+
+        let reason = reason(
+            forward_to(&path, two_steps, 0, NEXT).expect_err("the second step breaks a reference"),
+        );
+
+        assert!(reason.contains("release 0.0.1-test"), "{reason}");
+        assert!(
+            reason.contains("refer to rows that were not carried"),
+            "{reason}"
+        );
+        assert!(
+            files(directory.path()) == before,
+            "the store, its log and its -shm file keep their bytes, and nothing else is left"
+        );
+    }
+
+    /// Rows a killed gateway left only in the log are carried, and the log
+    /// is not left beside the carried store.
+    #[test]
+    fn rows_only_the_log_holds_are_carried() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = store_in(directory.path(), PREVIOUS, PREVIOUS_ROWS, true);
+
+        forward_to(&path, MADE_BY, 0, NEXT).expect("carried");
+
+        assert_eq!(file_names(directory.path()), ["swage.db"]);
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(
+            column::<String>(&conn, "SELECT id FROM notes ORDER BY id"),
+            ["first", "third"]
+        );
+    }
+
+    /// A data root on a path that is not UTF-8 is carried like any other.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_on_a_path_that_is_not_utf8_is_carried() {
+        use std::os::unix::ffi::OsStrExt;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"root \xff #1?"));
+        std::fs::create_dir(&root).unwrap();
+        let path = store_in(&root, PREVIOUS, PREVIOUS_ROWS, true);
+
+        forward_to(&path, MADE_BY, 0, NEXT).expect("carried");
+
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(column::<i64>(&conn, "SELECT COUNT(*) FROM notes"), [2]);
+    }
+
+    // A release whose form is this build's but for one table, as a store a
+    // schema change would meet, carried through the store's own opening.
+    const RELEASE_FORM: &str = concat!(
+        include_str!("release_steps/0.0.2.sql"),
+        "CREATE TABLE retired_notes (id TEXT NOT NULL PRIMARY KEY, topic_id TEXT REFERENCES topics(id));"
+    );
+    const RELEASE_ROWS: &str = "
+        INSERT INTO topics (id, name, is_general, slug, created_at, updated_at)
+        VALUES ('topic-general', 'general', 1, 'general', '2026-12-01T09:00:00Z', '2026-12-01T09:00:00Z');
+        INSERT INTO retired_notes VALUES ('old', 'topic-general');
+        INSERT INTO sessions (id, topic_id, agent_id, created_at, updated_at)
+        VALUES ('session-1', 'topic-general', 'agent-1', '2026-12-01T09:01:00Z', '2026-12-01T09:01:00Z');
+    ";
+    const RETIRED: &[LeftBehind] = &[LeftBehind {
+        what: "retired_notes",
+        because: "no longer kept",
+    }];
+    const RELEASE: &[Release] = &[Release {
+        version: "0.0.9-test",
+        definitions: RELEASE_FORM,
+        step: &Step {
+            left_behind: RETIRED,
+            ..Step::BY_NAME
+        },
+    }];
+
+    async fn sessions(storage: &SqliteStorage) -> Vec<String> {
+        storage
+            .with_conn(|conn| {
+                let mut statement = conn.prepare("SELECT id FROM sessions ORDER BY id")?;
+                statement.query_map([], |row| row.get(0))?.collect()
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn opening_a_store_in_a_release_form_carries_it_with_the_rows_its_log_holds() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = store_in(directory.path(), RELEASE_FORM, RELEASE_ROWS, true);
+
+        let storage = SqliteStorage::open_among(&path, RELEASE).expect("carried on opening");
+
+        assert_eq!(sessions(&storage).await, ["session-1"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn opening_a_store_whose_step_fails_late_leaves_its_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = store_in(directory.path(), RELEASE_FORM, RELEASE_ROWS, true);
+        let before = files(directory.path());
+        let failing = &[Release {
+            step: &Step {
+                left_behind: RETIRED,
+                afterwards: "INSERT INTO sessions (id, topic_id, agent_id, created_at, updated_at)
+                             VALUES ('stray', 'no-topic', 'agent-1', 'x', 'x');",
+                ..Step::BY_NAME
+            },
+            ..RELEASE[0]
+        }];
+
+        let error = SqliteStorage::open_among(&path, failing)
+            .err()
+            .expect("refused");
+
+        assert!(reason(error).contains("as that release left it"));
+        assert!(
+            files(directory.path()) == before,
+            "every file keeps its bytes, and nothing else is left"
+        );
+    }
+
+    /// A switch that fails, here because another connection holds the
+    /// store's write lock, leaves the release's store, its log and its
+    /// `-shm` file with their bytes, and its rows as the release wrote them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_switch_that_fails_leaves_every_byte_the_release_wrote() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = store_in(directory.path(), RELEASE_FORM, RELEASE_ROWS, true);
+        let built = build_all(&path, RELEASE, 0, super::schema::SCHEMA)
+            .map_err(|super::Failure(reason)| reason)
+            .unwrap();
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        let before: BTreeMap<_, _> = files(directory.path())
+            .into_iter()
+            .filter(|(name, _)| !name.contains(".carrying."))
+            .collect();
+
+        let super::Failure(reason) = switch(&path, &built).expect_err("the store is locked");
+
+        assert!(reason.contains("in use"), "{reason}");
+        let after: BTreeMap<_, _> = files(directory.path())
+            .into_iter()
+            .filter(|(name, _)| !name.contains(".carrying."))
+            .collect();
+        assert!(after == before, "the release's files keep their bytes");
+        writer.execute_batch("ROLLBACK;").unwrap();
+        drop(writer);
+        let release = Connection::open(&path).unwrap();
+        assert_eq!(
+            column::<String>(&release, "SELECT id FROM retired_notes"),
+            ["old"],
+            "the release's rows, the log's included"
+        );
+    }
+
+    /// Opening a store removes the files a cut-off carry left, so their
+    /// presence means a carry is running.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn opening_a_store_removes_what_a_cut_off_carry_left() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("swage.db");
+        drop(SqliteStorage::open(&path).unwrap());
+        std::fs::write(directory.path().join("swage.db.carrying.0"), "cut off").unwrap();
+        assert!(super::in_progress(&path));
+
+        drop(SqliteStorage::open(&path).unwrap());
+
+        assert!(!super::in_progress(&path));
     }
 }

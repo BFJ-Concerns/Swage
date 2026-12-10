@@ -870,7 +870,9 @@ pub trait ToolCallStore: Send + Sync {
     /// Fetch a single tool call by id. Returns `None` if not found.
     async fn get_tool_call(&self, id: Uuid) -> Result<Option<ToolCallRecord>, StorageError>;
 
-    /// Fetch a single tool call by provider call id, scoped to the owning turn.
+    /// Fetch a single tool call by provider call id, scoped to the owning
+    /// turn. A call id can recur within a turn; this is the first call of
+    /// it, and [`get_tool_call`](Self::get_tool_call) reads any one call.
     async fn get_tool_call_by_turn_and_call_id(
         &self,
         turn_id: Uuid,
@@ -935,20 +937,14 @@ pub trait ToolCallStore: Send + Sync {
             if record.status.is_some() {
                 continue;
             }
-            let model_result = swage_core::compact_tool_result_for_model_with_reference(
+            let (model_result, execution) = started_call_settled_record(
+                turn_id,
+                &record.call_id,
+                record.id,
+                record.execution,
                 result,
-                true,
-                swage_core::tool_result_reference(&turn_id.to_string(), &record.call_id),
+                status,
             );
-            let execution = (status == CANCELLED_TOOL_STATUS).then(|| {
-                record
-                    .execution
-                    .unwrap_or(swage_protocol::client::conversation::ToolExecution {
-                        outcome: swage_protocol::client::conversation::ToolOutcome::Cancelled,
-                        stage: swage_protocol::client::conversation::ToolExecutionStage::Unknown,
-                        completion: swage_protocol::client::conversation::ToolCompletion::Unknown,
-                    })
-            });
             self.update_tool_call_result(
                 record.id,
                 result,
@@ -965,6 +961,36 @@ pub trait ToolCallStore: Send + Sync {
         }
         Ok(settled)
     }
+}
+
+/// The model-facing result and the execution a started call records when it
+/// is settled with `result` and `status`: a cancelled call keeps any
+/// execution it had already reported, and otherwise records an unknown stage
+/// and completion; every other settlement records no execution.
+pub fn started_call_settled_record(
+    turn_id: Uuid,
+    call_id: &str,
+    record_id: Uuid,
+    execution: Option<swage_protocol::client::conversation::ToolExecution>,
+    result: &str,
+    status: &str,
+) -> (
+    String,
+    Option<swage_protocol::client::conversation::ToolExecution>,
+) {
+    let model_result = swage_core::compact_tool_result_for_model_with_reference(
+        result,
+        true,
+        swage_core::tool_result_reference(&turn_id.to_string(), call_id, Some(record_id)),
+    );
+    let execution = (status == CANCELLED_TOOL_STATUS).then(|| {
+        execution.unwrap_or(swage_protocol::client::conversation::ToolExecution {
+            outcome: swage_protocol::client::conversation::ToolOutcome::Cancelled,
+            stage: swage_protocol::client::conversation::ToolExecutionStage::Unknown,
+            completion: swage_protocol::client::conversation::ToolCompletion::Unknown,
+        })
+    });
+    (model_result, execution)
 }
 
 /// Status for a started call with no recorded result when its turn is interrupted.
@@ -987,6 +1013,18 @@ pub const TOOL_RESULT_UNAVAILABLE_STATUS: &str = "result_unavailable";
 
 /// Result replayed when a completed turn has a call with no recorded result.
 pub const TOOL_RESULT_UNAVAILABLE: &str = "tool call ran, but its result could not be recorded";
+
+/// The result and status a started call that never reported settles with
+/// once its turn has ended in `state`: a completed turn's call ran without
+/// its result being recorded, a stopped turn's call was cancelled with it,
+/// and any other ending cut the call off with its outcome unknown.
+pub fn started_call_settlement(state: &TurnState) -> (&'static str, &'static str) {
+    match state {
+        TurnState::Completed => (TOOL_RESULT_UNAVAILABLE, TOOL_RESULT_UNAVAILABLE_STATUS),
+        TurnState::Cancelled => (CANCELLED_TOOL_RESULT, CANCELLED_TOOL_STATUS),
+        _ => (INTERRUPTED_TOOL_RESULT, INTERRUPTED_TOOL_STATUS),
+    }
+}
 
 /// Store for context assembly report snapshots.
 ///
@@ -1066,12 +1104,30 @@ pub trait ThreadStore: Send + Sync {
     /// Delete a thread. Returns `true` if it existed and was removed.
     async fn delete(&self, id: Uuid) -> Result<bool, StorageError>;
 
-    /// Create a branch from `parent_thread_id` at `branched_from_message_id`.
+    /// Create a branch from `parent_thread_id` at `branched_from_message_id`,
+    /// with no turn of the source still writing its ending.
     async fn create_branch(
         &self,
         parent_thread_id: Uuid,
         branched_from_message_id: Uuid,
         before: bool,
+    ) -> Result<ThreadBranch, StorageError> {
+        self.create_branch_beside(parent_thread_id, branched_from_message_id, before, None)
+            .await
+    }
+
+    /// Create a branch from `parent_thread_id` at `branched_from_message_id`.
+    ///
+    /// `unsettled_turn` names a turn that still holds its conversation: its
+    /// ending, recorded or not, may yet be missing the account of why it
+    /// ended, so the branch copies it as work up to the cut and not as an
+    /// ended turn.
+    async fn create_branch_beside(
+        &self,
+        parent_thread_id: Uuid,
+        branched_from_message_id: Uuid,
+        before: bool,
+        unsettled_turn: Option<Uuid>,
     ) -> Result<ThreadBranch, StorageError>;
 
     /// List branch lineage rows for a session ordered by creation time.
@@ -1606,17 +1662,13 @@ pub trait WorkflowStore: Send + Sync {
         id: Uuid,
         account: serde_json::Value,
     ) -> Result<(), StorageError>;
-    /// Atomically cancel a parked run, attach its account, and settle any
-    /// journal entries the cancellation caught in flight. `false` means a
-    /// waker or another canceller moved the run first.
-    async fn try_cancel_parked_workflow_run(
+    /// Publish the outcome, account, and settled journal together.
+    /// A lost state claim leaves every record untouched.
+    async fn try_finalise_workflow_run(
         &self,
         id: Uuid,
-        account: serde_json::Value,
-        journal_error: Option<&str>,
-        journal_termination: Option<serde_json::Value>,
-        journal_metadata: std::collections::HashMap<Uuid, serde_json::Value>,
-    ) -> Result<bool, StorageError>;
+        finalisation: crate::model::WorkflowRunFinalisation,
+    ) -> Result<Option<Vec<WorkflowJournalRecord>>, StorageError>;
     /// A boot's interruption pass, in one transaction: every run still
     /// `running` is marked `interrupted` (the process that ran it is gone;
     /// the waker relaunches it by replay), and every run that was running
@@ -1826,13 +1878,6 @@ pub trait WorkflowStore: Send + Sync {
         id: Uuid,
         resolution: serde_json::Value,
     ) -> Result<(), StorageError>;
-    async fn cut_short_workflow_journal_entry(
-        &self,
-        id: Uuid,
-        termination: serde_json::Value,
-        error_message: &str,
-        terminal_metadata: Option<serde_json::Value>,
-    ) -> Result<WorkflowJournalRecord, StorageError>;
     async fn list_workflow_journal(
         &self,
         run_id: Uuid,
@@ -3301,11 +3346,12 @@ mod tests {
         async fn delete(&self, _: Uuid) -> Result<bool, StorageError> {
             unimplemented!()
         }
-        async fn create_branch(
+        async fn create_branch_beside(
             &self,
             _: Uuid,
             _: Uuid,
             _: bool,
+            _: Option<Uuid>,
         ) -> Result<ThreadBranch, StorageError> {
             unimplemented!()
         }
@@ -3771,14 +3817,11 @@ mod tests {
         ) -> Result<(), StorageError> {
             unimplemented!()
         }
-        async fn try_cancel_parked_workflow_run(
+        async fn try_finalise_workflow_run(
             &self,
             _: Uuid,
-            _: serde_json::Value,
-            _: Option<&str>,
-            _: Option<serde_json::Value>,
-            _: std::collections::HashMap<Uuid, serde_json::Value>,
-        ) -> Result<bool, StorageError> {
+            _: crate::model::WorkflowRunFinalisation,
+        ) -> Result<Option<Vec<WorkflowJournalRecord>>, StorageError> {
             unimplemented!()
         }
         async fn record_gateway_interruption(
@@ -3977,15 +4020,6 @@ mod tests {
             _: Uuid,
             _: serde_json::Value,
         ) -> Result<(), StorageError> {
-            unimplemented!()
-        }
-        async fn cut_short_workflow_journal_entry(
-            &self,
-            _: Uuid,
-            _: serde_json::Value,
-            _: &str,
-            _: Option<serde_json::Value>,
-        ) -> Result<WorkflowJournalRecord, StorageError> {
             unimplemented!()
         }
     }
