@@ -44,9 +44,15 @@
 //!
 //! A request a wrapper rewrote leaves one [`REWRITTEN_EVENT`] under the
 //! same fields ([`WrappedCall::rewritten`]), with the body as that wrapper
-//! passed it on in place of the reason, so the record of a turn's provider
-//! request still says what left the machine: the last such event of a call
-//! holds the body sent.
+//! passed it on and the headers it set in place of the reason, so the
+//! record of a turn's provider request still says what left the machine:
+//! the last such event of a call holds the body sent, and the call's events
+//! in order hold every header set on it.
+//!
+//! A reply a wrapper rewrote leaves one [`REPLY_REWRITTEN_EVENT`] for that
+//! wrapper ([`WrappedCall::reply_rewritten`]), written when the reply ends,
+//! is stopped, or is dropped unread: each part it rewrote, in order, with
+//! the bytes it was handed and the bytes it passed on in their place.
 //!
 //! A placement that cannot be met says which wrapper and plugin it is and
 //! what is wrong, since the person who placed it is the one to mend it;
@@ -76,6 +82,9 @@ pub(crate) const STOPPED_EVENT: &str = "provider_call_stopped";
 
 /// The audit event kind of a provider request a placed wrapper rewrote.
 pub(crate) const REWRITTEN_EVENT: &str = "provider_call_rewritten";
+
+/// The audit event kind of a provider reply a placed wrapper rewrote.
+pub(crate) const REPLY_REWRITTEN_EVENT: &str = "provider_call_reply_rewritten";
 
 /// The install's placed wrappers, standing as one [`CallWrapper`] around
 /// every provider call the gateway makes.
@@ -269,6 +278,7 @@ impl CallWrapper for InstallCallWrapper {
                 Ok(RequestDecision::Continue) => {}
                 Ok(RequestDecision::Veto { reason }) => return Err(stop(reason).await),
                 Ok(RequestDecision::Rewrite { body, headers }) => {
+                    let set = headers.clone();
                     if let Err(what) = rewrite(&mut request, &mut admitted, body, headers) {
                         return Err(stop(answered(placed, what)).await);
                     }
@@ -280,6 +290,7 @@ impl CallWrapper for InstallCallWrapper {
                         }
                         .rewritten(
                             &request.body,
+                            &set,
                             &serving.storage.registered_secret_values().current(),
                         ),
                     )
@@ -302,6 +313,7 @@ impl CallWrapper for InstallCallWrapper {
                 scope: scope.clone(),
                 storage: Arc::clone(&serving.storage),
                 invocations: serving.invocations.clone(),
+                rewrites: Vec::new(),
             });
         }
         // The reply passes the wrappers in reverse: the last placed, nearest
@@ -435,15 +447,43 @@ struct PluginReplyReader {
     scope: CallScope,
     storage: Arc<dyn Storage>,
     invocations: PluginInvocations,
+    /// The parts this wrapper has rewritten and not yet recorded.
+    rewrites: Vec<serde_json::Value>,
 }
 
 impl PluginReplyReader {
     /// Hand the wrapper `part` and return the bytes read in its place: the
     /// part's own where it continues, what it rewrote them to otherwise.
-    async fn read(&self, part: ReplyPart) -> Result<Bytes, CallStopped> {
+    async fn read(&mut self, part: ReplyPart) -> Result<Bytes, CallStopped> {
+        let result = self.decide(part).await;
+        let ended = matches!(result, Ok((ReplyPartKind::End, _)) | Err(_));
+        if ended && let Some(event) = self.take_rewrites() {
+            record(self.storage.as_ref(), event).await;
+        }
+        match result {
+            Ok((_, bytes)) => Ok(bytes),
+            Err(reason) => Err(stop(
+                self.storage.as_ref(),
+                &self.scope,
+                &self.wrapper.placed,
+                StoppedAt::Reply,
+                reason,
+            )
+            .await),
+        }
+    }
+
+    /// The bytes passed on for `part`, with the part's kind; or the reason
+    /// the reply is stopped.
+    async fn decide(&mut self, part: ReplyPart) -> Result<(ReplyPartKind, Bytes), String> {
+        let kind = ReplyPartKind::of(&part);
         let own = match &part {
             ReplyPart::Body { bytes } => bytes_of(bytes).unwrap_or_default(),
             ReplyPart::Head { .. } | ReplyPart::End => Bytes::new(),
+        };
+        let handed = match &part {
+            ReplyPart::Body { bytes } => Some(bytes.clone()),
+            ReplyPart::Head { .. } | ReplyPart::End => None,
         };
         let placed = &self.wrapper.placed;
         let reply = ProviderCallReply {
@@ -462,21 +502,19 @@ impl PluginReplyReader {
                     .wrapper_reply(&placed.wrapper, &reply, host)
                     .await
             }
-            Err(reason) => {
-                return Err(stop(
-                    self.storage.as_ref(),
-                    &self.scope,
-                    placed,
-                    StoppedAt::Reply,
-                    reason,
-                )
-                .await);
-            }
+            Err(reason) => return Err(reason),
         };
         let reason = match decision {
-            Ok(ReplyDecision::Continue) => return Ok(own),
+            Ok(ReplyDecision::Continue) => return Ok((kind, own)),
             Ok(ReplyDecision::Rewrite { bytes }) => match bytes_of(&bytes) {
-                Some(bytes) => return Ok(bytes),
+                Some(passed) => {
+                    let mut rewritten = json!({ "part": kind.name(), "passed": bytes });
+                    if let Some(handed) = handed {
+                        rewritten["handed"] = json!(handed);
+                    }
+                    self.rewrites.push(rewritten);
+                    return Ok((kind, passed));
+                }
                 None => answered(placed, "a reply that is not valid base64"),
             },
             Ok(ReplyDecision::Veto { reason }) => reason,
@@ -491,14 +529,62 @@ impl PluginReplyReader {
                 .await
             }
         };
-        Err(stop(
-            self.storage.as_ref(),
-            &self.scope,
-            placed,
-            StoppedAt::Reply,
-            reason,
+        Err(reason)
+    }
+
+    /// The record of the parts rewritten since the last one, if any were.
+    fn take_rewrites(&mut self) -> Option<NewAuditEvent> {
+        if self.rewrites.is_empty() {
+            return None;
+        }
+        Some(
+            WrappedCall {
+                scope: &self.scope,
+                placed: &self.wrapper.placed,
+            }
+            .reply_rewritten(
+                std::mem::take(&mut self.rewrites),
+                &self.storage.registered_secret_values().current(),
+            ),
         )
-        .await)
+    }
+}
+
+impl Drop for PluginReplyReader {
+    /// A reply dropped before its end still leaves the rewrites made to it.
+    fn drop(&mut self) {
+        if let Some(event) = self.take_rewrites()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let storage = Arc::clone(&self.storage);
+            runtime.spawn(async move { record(storage.as_ref(), event).await });
+        }
+    }
+}
+
+/// Which part of a reply a wrapper was handed, as its record names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplyPartKind {
+    Head,
+    Body,
+    End,
+}
+
+impl ReplyPartKind {
+    fn of(part: &ReplyPart) -> Self {
+        match part {
+            ReplyPart::Head { .. } => Self::Head,
+            ReplyPart::Body { .. } => Self::Body,
+            ReplyPart::End => Self::End,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Head => "head",
+            Self::Body => "body",
+            Self::End => "end",
+        }
     }
 }
 
@@ -516,7 +602,7 @@ impl ReplyReader for ChainedReplies {
         headers: &HeaderMap,
     ) -> Result<Bytes, CallStopped> {
         let mut carried = Bytes::new();
-        for reader in &self.readers {
+        for reader in &mut self.readers {
             let mut passed = reader
                 .read(ReplyPart::Head {
                     status: status.as_u16(),
@@ -534,7 +620,7 @@ impl ReplyReader for ChainedReplies {
 
     async fn body(&mut self, bytes: Bytes) -> Result<Bytes, CallStopped> {
         let mut carried = bytes;
-        for reader in &self.readers {
+        for reader in &mut self.readers {
             if carried.is_empty() {
                 // A wrapper nearer the endpoint is holding what it read.
                 break;
@@ -546,7 +632,7 @@ impl ReplyReader for ChainedReplies {
 
     async fn end(&mut self) -> Result<Bytes, CallStopped> {
         let mut carried = Bytes::new();
-        for reader in &self.readers {
+        for reader in &mut self.readers {
             let mut passed = if carried.is_empty() {
                 Vec::new()
             } else {
@@ -627,15 +713,38 @@ impl WrappedCall<'_> {
         )
     }
 
-    /// The rewrite, with the body as sent.
-    fn rewritten(&self, body: &CallBytes, secret_values: &[String]) -> NewAuditEvent {
+    /// The rewrite, with the body as passed on and the headers set.
+    fn rewritten(
+        &self,
+        body: &CallBytes,
+        headers: &std::collections::BTreeMap<String, String>,
+        secret_values: &[String],
+    ) -> NewAuditEvent {
         self.event(
             REWRITTEN_EVENT,
             format!(
                 "A request to provider {} was rewritten",
                 self.scope.provider
             ),
-            json!({ "body": body }),
+            json!({ "body": body, "headers": headers }),
+            secret_values,
+        )
+    }
+
+    /// The parts of a reply rewritten, each with what was handed and what
+    /// was passed on.
+    fn reply_rewritten(
+        &self,
+        parts: Vec<serde_json::Value>,
+        secret_values: &[String],
+    ) -> NewAuditEvent {
+        self.event(
+            REPLY_REWRITTEN_EVENT,
+            format!(
+                "A reply from provider {} was rewritten",
+                self.scope.provider
+            ),
+            json!({ "parts": parts }),
             secret_values,
         )
     }

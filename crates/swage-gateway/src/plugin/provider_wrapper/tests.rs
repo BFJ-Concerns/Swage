@@ -15,7 +15,7 @@ use swage_storage::fixtures::new_session;
 use swage_storage::model::{NewThread, NewTopic, TurnState};
 use swage_storage::store::{AuditStore, SessionStore, Storage, ThreadStore, TopicStore, TurnStore};
 
-use super::{InstallCallWrapper, REWRITTEN_EVENT, STOPPED_EVENT};
+use super::{InstallCallWrapper, REPLY_REWRITTEN_EVENT, REWRITTEN_EVENT, STOPPED_EVENT};
 use crate::state::AppState;
 
 /// Adds `"attested": true` to each request's JSON body under a header of
@@ -291,11 +291,42 @@ async fn a_request_passes_the_placed_wrappers_in_order_and_its_reply_in_reverse(
         Some(requests[0].1.as_str())
     );
     assert_eq!(rewritten[0].entity_id, "attested-calls");
+    assert_eq!(rewritten[0].metadata["headers"]["X-Attested"], "hosted");
+    assert_eq!(rewritten[1].metadata["headers"]["x-sealed"], "1");
     assert_eq!(rewritten[0].metadata["provider"], "hosted");
     assert_eq!(
         rewritten[0].metadata["url"],
         format!("{base_url}/chat/completions")
     );
+
+    // Each wrapper's rewrites of each reply are recorded once, part by
+    // part, with what it was handed and what it passed on.
+    let replies = events(&storage, REPLY_REWRITTEN_EVENT).await;
+    assert_eq!(replies.len(), 4, "{replies:?}");
+    let attested: Vec<_> = replies
+        .iter()
+        .filter(|event| event.entity_id == "attested-calls")
+        .collect();
+    assert_eq!(attested.len(), 2);
+    for event in attested {
+        let parts = event.metadata["parts"].as_array().expect("parts");
+        assert!(
+            parts.iter().any(|part| part["part"] == "body"
+                && part["handed"]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("\"hello\""))
+                && part["passed"]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("hello, attested"))),
+            "{parts:?}"
+        );
+    }
+    let sealed = replies
+        .iter()
+        .find(|event| event.entity_id == "sealed-calls")
+        .expect("sealed");
+    let parts = sealed.metadata["parts"].as_array().expect("parts");
+    assert_eq!(parts.last().unwrap()["part"], "end");
 }
 
 #[tokio::test(flavor = "multi_thread")]
