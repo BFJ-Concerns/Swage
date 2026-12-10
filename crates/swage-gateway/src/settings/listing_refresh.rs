@@ -67,7 +67,7 @@ pub(crate) async fn follow_listing(
     }
     let mut superseded = false;
     let mut changed = false;
-    let followed = change_catalogue(
+    let followed = Box::pin(change_catalogue(
         state,
         ConfigChangeCaller::MODEL_LISTING,
         SettingsEntity::ModelProvider(provider_id),
@@ -110,7 +110,7 @@ pub(crate) async fn follow_listing(
                 ),
             })
         },
-    )
+    ))
     .await;
     match followed {
         Ok(_) => Ok(changed),
@@ -552,7 +552,17 @@ mod tests {
         let config = state.active_config();
         assert_eq!(config.models.default, "local/a");
         assert!(config.models.entries.contains_key("local/b"));
-        assert!(read_config_file(&home).contains("[models.entries.\"local/a\"]"));
+        // Swage's choice is kept with the listings, not written as the
+        // owner's, and serves again when the configuration is loaded.
+        let written = read_config_file(&home);
+        assert!(!written.contains("local/a"), "{written}");
+        let reloaded = swage_config::load_resolved_config_from(
+            home.path(),
+            &ScopeLocation::General,
+            "default",
+        )
+        .unwrap();
+        assert_eq!(reloaded.models.default, "local/a");
         server.abort();
     }
 
@@ -1081,6 +1091,121 @@ mod tests {
             reloaded.models.entries["local:vision"].default_effort,
             Some(swage_core::Effort::High)
         );
+    }
+
+    /// `config.toml` as an owner writes it by hand: a comment, and an
+    /// alias the running gateway has not been restarted into.
+    fn write_owners_file(home: &SwageHomeGuard, base_url: &str, models: &str) -> String {
+        let body = format!(
+            "# Written by hand; the gateway is restarted later.\n\
+             [providers]\ndefault = \"local\"\n\n\
+             [providers.entries.local]\nprotocol = \"openai\"\nbase_url = \"{base_url}\"\n\n\
+             {models}"
+        );
+        std::fs::write(home.path().join("config.toml"), &body).unwrap();
+        body
+    }
+
+    async fn read_listing_again(state: &AppState) {
+        refresh_every_listing(state, &CancellationToken::new()).await;
+    }
+
+    /// A listing read that changes nothing of the owner's leaves
+    /// `config.toml` as the owner wrote it, comment and unapplied edit
+    /// included, and writes only the saved listings.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listing_read_leaves_the_owners_file_as_written() {
+        let listing = Arc::new(Mutex::new(Some(json!({"data": [{"id": "vision"}]}))));
+        let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+        let (state, home) = configured(&base_url).await;
+        let owners = write_owners_file(
+            &home,
+            &base_url,
+            "[models]\ndefault = \"local:vision\"\n\n\
+             [models.entries.\"local:vision\"]\nprovider_id = \"local\"\nmodel_id = \"vision\"\n\
+             aliases = [\"eyes\"]\n",
+        );
+
+        read_listing_again(&state).await;
+        *listing.lock().unwrap() = Some(json!({"data": [{"id": "vision"}, {"id": "coder"}]}));
+        read_listing_again(&state).await;
+        *listing.lock().unwrap() = Some(json!({"data": [{"id": "coder"}]}));
+        read_listing_again(&state).await;
+
+        assert!(
+            state
+                .active_config()
+                .models
+                .entries
+                .contains_key("local/coder")
+        );
+        assert_eq!(state.active_config().models.default, "local:vision");
+        assert_eq!(read_config_file(&home), owners);
+        assert!(
+            swage_config::ModelListings::path(home.path()).exists(),
+            "the listing is saved apart from the configuration"
+        );
+        server.abort();
+    }
+
+    /// A default Swage chose from a listing is chosen again from what the
+    /// listing still offers once it drops that model, without writing
+    /// `config.toml`; the default the owner chose stays though its listing
+    /// drops it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_default_swage_chose_follows_the_listing_and_the_owners_stays() {
+        let listing = Arc::new(Mutex::new(Some(
+            json!({"data": [{"id": "a"}, {"id": "b"}]}),
+        )));
+        let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+        let (state, home) = configured(&base_url).await;
+        change_settings(
+            &state,
+            ConfigChangeCaller::OPERATOR_HTTP,
+            SettingsEntity::Document,
+            |document| {
+                document.models.clear();
+                document.default_model.clear();
+                Ok(super::super::SettingsEdit {
+                    action: "save_settings",
+                    summary: "emptied".into(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+        let owners = write_owners_file(&home, &base_url, "");
+
+        read_listing_again(&state).await;
+        assert_eq!(state.active_config().models.default, "local/a");
+        *listing.lock().unwrap() = Some(json!({"data": [{"id": "b"}, {"id": "c"}]}));
+        read_listing_again(&state).await;
+        let config = state.active_config();
+        assert_eq!(config.models.default, "local/b");
+        assert!(!config.models.entries.contains_key("local/a"));
+        assert_eq!(read_config_file(&home), owners);
+        let reloaded = swage_config::load_resolved_config_from(
+            home.path(),
+            &ScopeLocation::General,
+            "default",
+        )
+        .unwrap();
+        assert_eq!(reloaded.models.default, "local/b");
+
+        // The owner chooses the default: it is written, and stays when the
+        // listing drops its model.
+        save_edit(&state, |document| {
+            document.default_model = "local/c".into();
+        })
+        .await
+        .unwrap();
+        assert!(read_config_file(&home).contains("local/c"));
+        *listing.lock().unwrap() = Some(json!({"data": [{"id": "b"}]}));
+        read_listing_again(&state).await;
+        let config = state.active_config();
+        assert_eq!(config.models.default, "local/c");
+        assert!(config.models.entries["local/c"].missing_from_listing);
+        server.abort();
     }
 
     fn listed(name: &str) -> ListedCapabilities {

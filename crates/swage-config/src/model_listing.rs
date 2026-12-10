@@ -45,11 +45,17 @@ pub fn listing_key(provider_id: &str, model_id: &str) -> String {
 }
 
 /// What every provider's endpoint offered when its listing was last read,
-/// keyed by provider id.
+/// keyed by provider id, and the default model Swage chose from it.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ModelListings {
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderListing>,
+    /// The catalogue key of the default model Swage chose from what was
+    /// offered, while the owner has chosen none. It is kept here and not in
+    /// `config.toml`, which holds only the owner's choice, and is chosen
+    /// again when what is offered no longer includes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_default: Option<String>,
 }
 
 /// One provider's listing, and the endpoint it was read from.
