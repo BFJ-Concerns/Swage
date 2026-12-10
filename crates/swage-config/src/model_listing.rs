@@ -316,7 +316,12 @@ impl ModelCatalogConfig {
                 withheld.insert(key, row);
             }
         }
-        for (provider_id, provider) in &providers.entries {
+        // By provider id, so where two providers' listings yield one key
+        // (`local`'s `sub/alpha` and `local/sub`'s `alpha`) the same one is
+        // served on every load.
+        let mut listed_providers: Vec<_> = providers.entries.iter().collect();
+        listed_providers.sort_by_key(|(provider_id, _)| *provider_id);
+        for (provider_id, provider) in listed_providers {
             let Some(listing) = self.listings.for_provider(provider_id, provider) else {
                 continue;
             };
@@ -351,17 +356,19 @@ impl ModelCatalogConfig {
         // A default no listing names, its listings lost or never read, is
         // still served under its listing key, marked missing, until a
         // listing names it again: a listing that cannot be read leaves the
-        // owner's choice standing.
+        // owner's choice standing. A key more than one provider could have
+        // written is not guessed at; validation names the providers.
         if !self.default.is_empty()
             && !entries.contains_key(&self.default)
             && !withheld.contains_key(&self.default)
-            && let Some((provider_id, model_id)) = split_listing_key(&self.default, providers)
+            && let [(provider_id, model_id)] =
+                listing_key_readings(&self.default, providers).as_slice()
         {
             entries.insert(
                 self.default.clone(),
                 ModelEndpointConfig {
-                    provider_id: provider_id.to_owned(),
-                    model_id: model_id.to_owned(),
+                    provider_id: (*provider_id).to_owned(),
+                    model_id: (*model_id).to_owned(),
                     missing_from_listing: true,
                     from_listing: true,
                     ..ModelEndpointConfig::default()
@@ -417,17 +424,20 @@ impl ModelCatalogConfig {
     }
 }
 
-/// The provider and model a listing key names, for a provider `providers`
-/// holds. A provider id may itself hold `/`, so each split is tried.
-fn split_listing_key<'a>(
+/// Each provider `providers` holds, with its model id, that could have
+/// written `key` as a listing key. A provider id may itself hold `/`, so
+/// `local/sub/alpha` is `local`'s `sub/alpha` or `local/sub`'s `alpha`
+/// where both providers exist.
+pub fn listing_key_readings<'a>(
     key: &'a str,
     providers: &ProviderCatalogConfig,
-) -> Option<(&'a str, &'a str)> {
+) -> Vec<(&'a str, &'a str)> {
     key.match_indices('/')
         .map(|(at, _)| (&key[..at], &key[at + 1..]))
-        .find(|(provider_id, model_id)| {
+        .filter(|(provider_id, model_id)| {
             !model_id.is_empty() && providers.entries.contains_key(*provider_id)
         })
+        .collect()
 }
 
 #[cfg(test)]
@@ -532,6 +542,53 @@ mod tests {
         models.default = "elsewhere/model".into();
         models.serve(&providers("http://a/v1"));
         assert!(!models.entries.contains_key("elsewhere/model"));
+    }
+
+    /// A default key two providers could have written, `local`'s
+    /// `sub/alpha` or `local/sub`'s `alpha`, is not served by a guess when
+    /// no listing names it; the load refuses it, naming both readings.
+    #[test]
+    fn a_default_key_two_providers_could_have_written_is_not_guessed() {
+        let mut both = providers("http://a/v1");
+        both.entries
+            .insert("local/sub".into(), provider("http://b/v1"));
+        let mut config = crate::ResolvedConfig {
+            providers: both.clone(),
+            models: catalogue(&[], ModelListings::default()),
+            ..Default::default()
+        };
+        config.models.default = "local/sub/alpha".into();
+        config.models.serve(&both);
+        assert!(!config.models.entries.contains_key("local/sub/alpha"));
+        let problems = crate::validation::validate_resolved_catalog_references(
+            &config,
+            std::path::Path::new("config.toml"),
+        );
+        let message = problems
+            .iter()
+            .map(ToString::to_string)
+            .find(|message| message.contains("models.default"))
+            .expect("the default is refused");
+        assert!(
+            message.contains("'local''s model 'sub/alpha'")
+                && message.contains("'local/sub''s model 'alpha'"),
+            "{message}"
+        );
+
+        // A listing that names the model settles which provider it is.
+        let mut listings = ModelListings::default();
+        listings.follow(
+            "local/sub",
+            &provider("http://b/v1"),
+            [("alpha".to_owned(), named("ALPHA"))],
+        );
+        config.models.listings = listings;
+        config.models.serve(&both);
+        let served = &config.models.entries["local/sub/alpha"];
+        assert_eq!(
+            (served.provider_id.as_str(), served.model_id.as_str()),
+            ("local/sub", "alpha")
+        );
     }
 
     /// With no default of the owner's, Swage settles one from what is

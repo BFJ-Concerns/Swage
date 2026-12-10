@@ -898,10 +898,30 @@ pub fn validate_resolved_catalog_references(
                 config.models.default
             )
         } else {
-            format!(
-                "models.default references missing model entry '{}'",
-                config.models.default
-            )
+            let readings = crate::model_listing::listing_key_readings(
+                &config.models.default,
+                &config.providers,
+            );
+            if readings.len() > 1 {
+                let readings: Vec<String> = readings
+                    .iter()
+                    .map(|(provider_id, model_id)| {
+                        format!("provider '{provider_id}''s model '{model_id}'")
+                    })
+                    .collect();
+                format!(
+                    "models.default '{default}' could name {readings}, and no saved listing says \
+                     which; add a [models.entries.\"{default}\"] row naming its provider_id and \
+                     model_id",
+                    default = config.models.default,
+                    readings = readings.join(" or "),
+                )
+            } else {
+                format!(
+                    "models.default references missing model entry '{}'",
+                    config.models.default
+                )
+            }
         };
         problems.push(make_problem(
             file_path,
