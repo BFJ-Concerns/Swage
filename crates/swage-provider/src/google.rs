@@ -474,6 +474,7 @@ impl GoogleProvider {
         let response = crate::call_wrapper::send(
             self.config.call_wrapper(),
             self.config.provider_id_or(ADAPTER),
+            &self.config.base_url,
             request,
         )
         .await
@@ -481,7 +482,7 @@ impl GoogleProvider {
 
         let status = response.status().as_u16();
         if !response.status().is_success() {
-            let body_text = self.redact_api_key_in_text(crate::http::failure_text(response).await?);
+            let body_text = self.redact_api_key_in_text(crate::http::failure_text(response, &self.config.base_url).await?);
             return Err(crate::http::map_http_error(
                 self.config.provider_id_or(ADAPTER),
                 status,
@@ -1280,6 +1281,7 @@ impl LlmProvider for GoogleProvider {
         let provider_id = self.config.provider_id_or(ADAPTER).to_owned();
         let origin = self.config.reasoning_origin(ADAPTER, model);
         let wrapper = self.config.call_wrapper().cloned();
+        let address = self.config.base_url.clone();
 
         spawn_stream_forwarder(move |tx| async move {
             let request = match request {
@@ -1290,7 +1292,9 @@ impl LlmProvider for GoogleProvider {
                 }
             };
             let response =
-                match crate::call_wrapper::send(wrapper.as_ref(), &provider_id, request).await {
+                match crate::call_wrapper::send(wrapper.as_ref(), &provider_id, &address, request)
+                    .await
+                {
                     Ok(r) => r,
                     Err(error) => {
                         let _ = tx.send(crate::http::failure_chunk(GoogleProvider::redact_error(
@@ -1303,7 +1307,7 @@ impl LlmProvider for GoogleProvider {
 
             if !response.status().is_success() {
                 let status = response.status().as_u16();
-                let body_text = match crate::http::failure_text(response).await {
+                let body_text = match crate::http::failure_text(response, &address).await {
                     Ok(text) => GoogleProvider::redact_api_key(&text, api_key.as_deref()),
                     Err(stopped) => {
                         let _ = tx.send(crate::http::failure_chunk(stopped.into()));

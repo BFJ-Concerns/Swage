@@ -2368,7 +2368,12 @@ A request passes the wrappers in file order and its reply in reverse
 header's values are joined with `, `. The URL carries the endpoint origin
 alone. Credential headers and sensitive values are withheld. Other
 headers and body bytes are shown with known transport credential values
-masked. Continuing or returning the visible body bytes unchanged passes
+masked (`call_wrapper::credential_values`): credential headers, the
+address's user and password, and `address_credentials` of the configured
+address `send` is given — each query value and each path segment of at
+least `SHORTEST_ADDRESS_KEY` (16) bytes — which `request_destination` and
+`failure_text` mask too. A value shorter than `SHORTEST_MASKED` (8) bytes is
+withheld as its header only and not searched for. Continuing or returning the visible body bytes unchanged passes
 the original. A change to a masked body or reply part stops the call.
 Request rewrites that set a protected credential, routing, connection,
 framing or masked header stop before the request is sent. A package with

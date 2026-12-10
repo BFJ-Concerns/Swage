@@ -94,13 +94,17 @@ pub(crate) fn failure_chunk(error: ProviderError) -> StreamChunk {
 const FAILURE_DRAIN_LIMIT: Duration = Duration::from_secs(2);
 const FAILURE_BODY_LIMIT: usize = 64 * 1024;
 
-/// Read enough of a failure body to describe it. If a wrapper is reading
-/// the reply, give it a bounded opportunity to reach EOF or stop the call.
-pub async fn failure_text(response: reqwest::Response) -> Result<String, CallStopped> {
+/// Read enough of a failure body to describe it, within a bound wrapped or
+/// not, with any key the provider's configured `address` carries masked.
+/// A wrapper reading the reply may stop the call within that bound.
+pub async fn failure_text(
+    response: reqwest::Response,
+    address: &str,
+) -> Result<String, CallStopped> {
     let (body, error) = read_failure_body(response).await;
     match error.as_ref().and_then(stopped_in) {
         Some(stopped) => Err(stopped),
-        None => Ok(body),
+        None => Ok(crate::call_wrapper::mask_address_credentials(&body, address)),
     }
 }
 
@@ -160,9 +164,10 @@ pub struct StreamResponseMetadata {
 /// Where a request to `path` under `base_url` goes, as an adapter states it
 /// for an attempt's record: the URL the client requests, which joins the base
 /// URL and the path as written, without any credentials it carries or the
-/// fragment, which is never sent. A query is part of the destination and
-/// stays. An address that does not read as a URL has no destination to
-/// state, since nothing says what it holds.
+/// fragment, which is never sent, and with any key the base URL carries
+/// masked (`call_wrapper::address_credentials`). The rest of a query is part
+/// of the destination and stays. An address that does not read as a URL has
+/// no destination to state, since nothing says what it holds.
 pub(crate) fn request_destination(
     base_url: &str,
     path: &str,
@@ -171,7 +176,9 @@ pub(crate) fn request_destination(
     let _ = url.set_username("");
     let _ = url.set_password(None);
     url.set_fragment(None);
-    Some(ProviderAttemptDestination { url: url.into() })
+    Some(ProviderAttemptDestination {
+        url: crate::call_wrapper::mask_address_credentials(url.as_str(), base_url),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -224,6 +231,7 @@ impl HttpClient {
         let response = crate::call_wrapper::send(
             self.wrapper.as_ref(),
             &self.provider_id,
+            &self.base_url,
             self.client
                 .post(&url)
                 .headers(self.default_headers.clone())
@@ -234,7 +242,7 @@ impl HttpClient {
         let status = response.status().as_u16();
 
         if !response.status().is_success() {
-            let body_text = failure_text(response).await?;
+            let body_text = failure_text(response, &self.base_url).await?;
             return Err(map_http_error(&self.provider_id, status, body_text, None));
         }
 
@@ -265,6 +273,7 @@ impl HttpClient {
         let response = crate::call_wrapper::send(
             self.wrapper.as_ref(),
             &self.provider_id,
+            &self.base_url,
             self.client.post(&url).headers(headers).json(body),
         )
         .await?;
@@ -278,7 +287,7 @@ impl HttpClient {
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok());
-            let body_text = failure_text(response).await?;
+            let body_text = failure_text(response, &self.base_url).await?;
             return Err(map_http_error(
                 &self.provider_id,
                 status,

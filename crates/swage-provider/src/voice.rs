@@ -203,7 +203,12 @@ impl OpenAiVoiceProvider {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, ProviderError> {
-        crate::call_wrapper::send(self.call_wrapper.as_ref(), &self.provider, request)
+        crate::call_wrapper::send(
+            self.call_wrapper.as_ref(),
+            &self.provider,
+            &self.base_url,
+            request,
+        )
             .await
             .map_err(|error| match error {
                 crate::call_wrapper::SendError::Transport(error) => ProviderError::Network {
@@ -270,7 +275,7 @@ impl OpenAiVoiceProvider {
             }
             return Err(ProviderError::HttpError {
                 status: status.as_u16(),
-                body,
+                body: crate::call_wrapper::mask_address_credentials(&body, &self.base_url),
             });
         }
 
@@ -385,7 +390,7 @@ impl VoiceProvider for OpenAiVoiceProvider {
 
         let status = response.status();
         if !status.is_success() {
-            let body = crate::http::failure_text(response).await?;
+            let body = crate::http::failure_text(response, &self.base_url).await?;
             return Err(ProviderError::HttpError {
                 status: status.as_u16(),
                 body,

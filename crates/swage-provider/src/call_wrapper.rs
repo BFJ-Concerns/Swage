@@ -158,10 +158,13 @@ impl From<SendError> for ProviderError {
     }
 }
 
-/// Send `request` for `provider`, through `wrapper` where there is one.
+/// Send `request` for `provider`, whose configured address is `address`,
+/// through `wrapper` where there is one. A key the address carries is
+/// masked in what the wrapper reads ([`address_credentials`]).
 pub async fn send(
     wrapper: Option<&Arc<dyn CallWrapper>>,
     provider: &str,
+    address: &str,
     request: reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, SendError> {
     let withdrawn = crate::withdrawal::current();
@@ -189,7 +192,7 @@ pub async fn send(
             stopped("the request's body is not held in memory, so it cannot be handed to what stands around this provider's calls")
         })?),
     };
-    let secrets = credential_values(&request);
+    let secrets = credential_values(&request, address);
     let masked_body = if secrets.is_empty() {
         body.clone()
     } else {
@@ -253,7 +256,7 @@ pub async fn send(
     if response.status().is_redirection() {
         let status = response.status().as_u16();
         if response.extensions().get::<WrappedReply>().is_some() {
-            crate::http::failure_text(response)
+            crate::http::failure_text(response, address)
                 .await
                 .map_err(SendError::ReplyStopped)?;
         }
@@ -323,7 +326,58 @@ fn protected_header(name: &HeaderName) -> bool {
         || name.as_str().starts_with("x-forwarded-")
 }
 
-fn credential_values(request: &reqwest::Request) -> Vec<Bytes> {
+/// The shortest credential value looked for in what a wrapper reads. A
+/// shorter one — a placeholder key such as `EMPTY` or `ollama` — matches
+/// ordinary text, so masking it would hide that text from the wrapper and
+/// refuse any rewrite of it; such a value is withheld only where it is the
+/// whole of a credential header.
+const SHORTEST_MASKED: usize = 8;
+
+/// The shortest path segment or query value of a provider's configured
+/// address taken for a key. The ordinary parts of an address (`v1`,
+/// `openai`, `chat`) are shorter; a key is not.
+const SHORTEST_ADDRESS_KEY: usize = 16;
+
+/// What in a provider's configured `address` may be a key: its user and
+/// password, each query value, and each path segment of at least
+/// [`SHORTEST_ADDRESS_KEY`] bytes, as written and decoded. Whoever records
+/// the address masks these as a wrapper's view does.
+pub fn address_credentials(address: &str) -> Vec<String> {
+    let Ok(url) = url::Url::parse(address.trim()) else {
+        return Vec::new();
+    };
+    let mut parts = vec![url.username().to_owned()];
+    parts.extend(url.password().map(str::to_owned));
+    let segments = url.path_segments().into_iter().flatten();
+    let values = url
+        .query()
+        .into_iter()
+        .flat_map(|query| query.split('&'))
+        .filter_map(|pair| pair.split_once('=').map(|(_, value)| value));
+    for raw in segments.chain(values) {
+        if raw.len() < SHORTEST_ADDRESS_KEY {
+            continue;
+        }
+        parts.push(raw.to_owned());
+        let decoded = url::form_urlencoded::parse(format!("v={raw}").as_bytes())
+            .next()
+            .map(|(_, value)| value.into_owned());
+        parts.extend(decoded.filter(|decoded| decoded != raw));
+    }
+    parts.retain(|part| part.len() >= SHORTEST_MASKED);
+    parts.sort_unstable_by_key(|part| std::cmp::Reverse(part.len()));
+    parts.dedup();
+    parts
+}
+
+/// `text` with every key [`address_credentials`] finds in `address` masked.
+pub fn mask_address_credentials(text: &str, address: &str) -> String {
+    address_credentials(address)
+        .iter()
+        .fold(text.to_owned(), |text, part| text.replace(part.as_str(), "REDACTED"))
+}
+
+fn credential_values(request: &reqwest::Request, address: &str) -> Vec<Bytes> {
     let mut secrets = Vec::new();
     for (name, value) in request.headers() {
         if value.is_sensitive() || credential_header(name) {
@@ -342,8 +396,10 @@ fn credential_values(request: &reqwest::Request) -> Vec<Bytes> {
     {
         secrets.push(Bytes::copy_from_slice(part.as_bytes()));
     }
-    secrets.retain(|secret| !secret.is_empty());
+    secrets.extend(address_credentials(address).into_iter().map(Bytes::from));
+    secrets.retain(|secret| secret.len() >= SHORTEST_MASKED);
     secrets.sort_unstable_by_key(|secret| std::cmp::Reverse(secret.len()));
+    secrets.dedup();
     secrets
 }
 
@@ -609,11 +665,11 @@ mod tests {
     }
 
     fn request(base_url: &str, path: &str) -> reqwest::RequestBuilder {
-        let mut key = reqwest::header::HeaderValue::from_static("key");
+        let mut key = reqwest::header::HeaderValue::from_static("sealing-key");
         key.set_sensitive(true);
         reqwest::Client::new()
             .post(format!("{base_url}{path}"))
-            .bearer_auth("key")
+            .bearer_auth("sealing-key")
             .header("x-goog-api-key", key)
             .body("abc")
     }
@@ -623,9 +679,7 @@ mod tests {
         let (base_url, received) = serve_once("hello");
         let wrapper: Arc<dyn CallWrapper> = Arc::new(Sealing);
 
-        let response = send(
-            Some(&wrapper),
-            "hosted",
+        let response = send(Some(&wrapper), "hosted", "",
             request(&base_url, "/path-key?token=query-key"),
         )
         .await
@@ -637,7 +691,7 @@ mod tests {
         assert!(received.ends_with("cba"), "{received}");
         assert!(received.contains("x-sealed: 1\r\n"), "{received}");
         assert!(
-            received.contains("authorization: Bearer key\r\n"),
+            received.contains("authorization: Bearer sealing-key\r\n"),
             "{received}"
         );
     }
@@ -682,7 +736,7 @@ mod tests {
     async fn a_reply_stopped_part_way_ends_on_the_wrappers_reason() {
         let (base_url, _received) = serve_once("hello");
         let wrapper: Arc<dyn CallWrapper> = Arc::new(RefusingReplies);
-        let response = send(Some(&wrapper), "hosted", request(&base_url, "/sealed"))
+        let response = send(Some(&wrapper), "hosted", "", request(&base_url, "/sealed"))
             .await
             .expect("sent");
         let error = response.text().await.expect_err("the reply is stopped");
@@ -699,9 +753,7 @@ mod tests {
     async fn a_stopped_call_sends_nothing_and_is_not_retriable() {
         let wrapper: Arc<dyn CallWrapper> = Arc::new(Sealing);
         // Nothing listens here: a request that left would fail as transport.
-        let error = send(
-            Some(&wrapper),
-            "hosted",
+        let error = send(Some(&wrapper), "hosted", "",
             request("http://user:pass@127.0.0.1:9", "/open").header("x-stop", "1"),
         )
         .await
@@ -740,7 +792,7 @@ mod tests {
             "x-forwarded-host",
         ] {
             let wrapper: Arc<dyn CallWrapper> = Arc::new(SetHeader(header));
-            let error = send(Some(&wrapper), "hosted", request("http://127.0.0.1:9", "/"))
+            let error = send(Some(&wrapper), "hosted", "", request("http://127.0.0.1:9", "/"))
                 .await
                 .expect_err("a protected rewrite stops before transport");
             assert!(
@@ -756,13 +808,11 @@ mod tests {
     #[tokio::test]
     async fn rewriting_a_header_with_a_masked_value_stops_before_send() {
         let wrapper: Arc<dyn CallWrapper> = Arc::new(SetHeader("x-note"));
-        let error = send(
-            Some(&wrapper),
-            "hosted",
+        let error = send(Some(&wrapper), "hosted", "",
             reqwest::Client::new()
                 .post("http://127.0.0.1:9")
-                .header("x-goog-api-key", "EMPTY")
-                .header("x-note", "say EMPTY"),
+                .header("x-goog-api-key", "placeholder-key")
+                .header("x-note", "say placeholder-key"),
         )
         .await
         .expect_err("stopped before transport");
@@ -808,7 +858,7 @@ mod tests {
             Ok(Bytes::new())
         }
         async fn body(&mut self, bytes: Bytes) -> Result<Bytes, CallStopped> {
-            assert!(!bytes.windows(b"ollama".len()).any(|part| part == b"ollama"));
+            assert!(!bytes.windows(b"local-ollama-key".len()).any(|part| part == b"local-ollama-key"));
             Ok(bytes)
         }
         async fn end(&mut self) -> Result<Bytes, CallStopped> {
@@ -818,36 +868,32 @@ mod tests {
 
     #[tokio::test]
     async fn accepting_the_masked_request_and_reply_preserves_the_original_bytes() {
-        let (base_url, received) = serve_once("echoed ollama");
+        let (base_url, received) = serve_once("echoed local-ollama-key");
         let wrapper: Arc<dyn CallWrapper> = Arc::new(InspectMasked { rewrite: false });
-        let response = send(
-            Some(&wrapper),
-            "hosted",
+        let response = send(Some(&wrapper), "hosted", "",
             reqwest::Client::new()
                 .post(base_url)
-                .bearer_auth("ollama")
-                .header("x-test", "say ollama")
-                .body("say ollama"),
+                .bearer_auth("local-ollama-key")
+                .header("x-test", "say local-ollama-key")
+                .body("say local-ollama-key"),
         )
         .await
         .expect("sent");
-        assert_eq!(response.text().await.expect("reply"), "echoed ollama");
+        assert_eq!(response.text().await.expect("reply"), "echoed local-ollama-key");
         let received = received.recv().expect("request");
-        assert!(received.contains("x-test: say ollama\r\n"));
-        assert!(received.ends_with("say ollama"));
+        assert!(received.contains("x-test: say local-ollama-key\r\n"));
+        assert!(received.ends_with("say local-ollama-key"));
     }
 
     #[tokio::test]
     async fn a_changed_request_body_cannot_send_its_masked_view() {
         let wrapper: Arc<dyn CallWrapper> = Arc::new(InspectMasked { rewrite: true });
-        let error = send(
-            Some(&wrapper),
-            "hosted",
+        let error = send(Some(&wrapper), "hosted", "",
             reqwest::Client::new()
                 .post("http://127.0.0.1:9")
-                .header("x-api-key", "ollama")
-                .header("x-test", "say ollama")
-                .body("say ollama"),
+                .header("x-api-key", "local-ollama-key")
+                .header("x-test", "say local-ollama-key")
+                .body("say local-ollama-key"),
         )
         .await
         .expect_err("stopped before transport");
@@ -859,8 +905,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_masked_reply_preserves_a_credential_split_across_reads() {
-        let secrets = [Bytes::from_static(b"ollama")];
-        let mut pending = bytes::BytesMut::from(&b"echoed olla"[..]);
+        let secrets = [Bytes::from_static(b"local-ollama-key")];
+        let mut pending = bytes::BytesMut::from(&b"echoed local-olla"[..]);
         let mut reader = EchoMasked;
         assert_eq!(
             read_body_part(&mut reader, &mut pending, &secrets, false, "test")
@@ -868,22 +914,22 @@ mod tests {
                 .unwrap(),
             "echoed "
         );
-        assert_eq!(&pending[..], b"olla");
-        pending.extend_from_slice(b"ma");
+        assert_eq!(&pending[..], b"local-olla");
+        pending.extend_from_slice(b"ma-key");
         assert_eq!(
             read_body_part(&mut reader, &mut pending, &secrets, false, "test")
                 .await
                 .unwrap(),
-            "ollama"
+            "local-ollama-key"
         );
         assert!(pending.is_empty());
     }
 
     #[tokio::test]
     async fn a_changed_reply_part_cannot_pass_on_its_masked_view() {
-        let (base_url, _received) = serve_once("echoed key");
+        let (base_url, _received) = serve_once("echoed sealing-key");
         let wrapper: Arc<dyn CallWrapper> = Arc::new(Sealing);
-        let response = send(Some(&wrapper), "hosted", request(&base_url, "/"))
+        let response = send(Some(&wrapper), "hosted", "", request(&base_url, "/"))
             .await
             .expect("sent");
         let error = response
@@ -937,5 +983,122 @@ mod tests {
         let received = received.recv().expect("request");
         assert!(received.contains("anthropic-version: 2023-06-01\r\n"));
         assert!(received.contains("x-api-key: key\r\n"));
+    }
+    /// Reads one reply and keeps each body part it was handed.
+    #[derive(Debug, Default)]
+    struct Recording {
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    struct RecordingReader(Arc<std::sync::Mutex<Vec<String>>>);
+
+    #[async_trait]
+    impl CallWrapper for Recording {
+        async fn before_send(&self, call: OutgoingCall) -> Result<Admitted, CallStopped> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&call.body).into_owned());
+            Ok(Admitted {
+                reply: Some(Box::new(RecordingReader(Arc::clone(&self.seen)))),
+                ..Admitted::default()
+            })
+        }
+    }
+
+    #[async_trait]
+    impl ReplyReader for RecordingReader {
+        async fn head(
+            &mut self,
+            _: reqwest::StatusCode,
+            headers: &HeaderMap,
+        ) -> Result<Bytes, CallStopped> {
+            for value in headers.values() {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(value.as_bytes()).into_owned());
+            }
+            Ok(Bytes::new())
+        }
+        async fn body(&mut self, bytes: Bytes) -> Result<Bytes, CallStopped> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&bytes).into_owned());
+            Ok(bytes)
+        }
+        async fn end(&mut self) -> Result<Bytes, CallStopped> {
+            Ok(Bytes::new())
+        }
+    }
+
+    /// A key configured in the path or the query of a provider's address
+    /// is masked in what a wrapper reads, as an endpoint echoing the
+    /// request's address hands it back, and in the recorded destination.
+    #[tokio::test]
+    async fn a_key_anywhere_in_the_address_reaches_no_wrapper_and_no_record() {
+        let (base_url, _received) =
+            serve_once("not found: /proxy/path-key-0123456789abcdef/v1?key=query-key-0123456789");
+        let address = format!("{base_url}/proxy/path-key-0123456789abcdef/v1?key=query-key-0123456789");
+        let wrapper = Recording::default();
+        let seen = Arc::clone(&wrapper.seen);
+        let wrapper: Arc<dyn CallWrapper> = Arc::new(wrapper);
+        let response = send(
+            Some(&wrapper),
+            "hosted",
+            &address,
+            reqwest::Client::new()
+                .post(&address)
+                .body("say path-key-0123456789abcdef"),
+        )
+        .await
+        .expect("sent");
+        assert!(response.text().await.unwrap().contains("path-key-0123456789abcdef"));
+        let seen = seen.lock().unwrap().join("\n");
+        assert!(!seen.contains("path-key"), "{seen}");
+        assert!(!seen.contains("query-key"), "{seen}");
+        assert!(seen.contains("REDACTED"), "{seen}");
+
+        let destination = crate::http::request_destination(&address, "/chat/completions")
+            .unwrap()
+            .url;
+        assert!(!destination.contains("path-key"), "{destination}");
+        assert!(!destination.contains("query-key"), "{destination}");
+        assert!(destination.contains("/v1"), "{destination}");
+    }
+
+    /// A credential shorter than the masking rule allows is withheld as a
+    /// credential header and nowhere else: text that happens to match it
+    /// reaches the wrapper as it is, and the wrapper may rewrite it.
+    #[tokio::test]
+    async fn a_credential_too_short_to_mask_is_withheld_only_as_its_header() {
+        #[derive(Debug)]
+        struct Rewriting;
+        #[async_trait]
+        impl CallWrapper for Rewriting {
+            async fn before_send(&self, call: OutgoingCall) -> Result<Admitted, CallStopped> {
+                assert_eq!(call.body, "say ollama");
+                assert!(!call.headers.contains_key(reqwest::header::AUTHORIZATION));
+                Ok(Admitted {
+                    body: Some(Bytes::from_static(b"please say ollama")),
+                    ..Admitted::default()
+                })
+            }
+        }
+        let (base_url, received) = serve_once("ok");
+        let wrapper: Arc<dyn CallWrapper> = Arc::new(Rewriting);
+        send(
+            Some(&wrapper),
+            "hosted",
+            &base_url,
+            reqwest::Client::new()
+                .post(&base_url)
+                .bearer_auth("ollama")
+                .body("say ollama"),
+        )
+        .await
+        .expect("sent");
+        assert!(received.recv().unwrap().ends_with("please say ollama"));
     }
 }

@@ -133,8 +133,13 @@ impl TranslatedProvider {
         post: reqwest::RequestBuilder,
     ) -> Result<Exchange, ProviderError> {
         let response =
-            crate::call_wrapper::send(config.call_wrapper(), config.provider_id_or(label), post)
-                .await?;
+            crate::call_wrapper::send(
+                config.call_wrapper(),
+                config.provider_id_or(label),
+                &config.base_url,
+                post,
+            )
+            .await?;
         let http_status = response.status().as_u16();
         let request_id = response
             .headers()
@@ -148,7 +153,7 @@ impl TranslatedProvider {
                 .get("retry-after")
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.parse::<u64>().ok());
-            let text = crate::http::failure_text(response).await?;
+            let text = crate::http::failure_text(response, &config.base_url).await?;
             return Err(map_http_error(
                 config.provider_id_or(label),
                 http_status,

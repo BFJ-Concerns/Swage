@@ -456,7 +456,12 @@ async fn a_call_before_the_wrappers_are_served_is_stopped_not_sent_unwrapped() {
     let request = reqwest::Client::new()
         .post("http://127.0.0.1:9/v1/chat/completions")
         .body("{}");
-    let error = swage_provider::call_wrapper::send(Some(&wrapper), "hosted", request)
+    let error = swage_provider::call_wrapper::send(
+        Some(&wrapper),
+        "hosted",
+        "http://127.0.0.1:9/v1",
+        request,
+    )
         .await
         .expect_err("stopped");
     assert!(

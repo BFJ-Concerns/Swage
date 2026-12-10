@@ -57,7 +57,12 @@ impl ListingCall {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, ApiError> {
-        swage_provider::call_wrapper::send(self.wrapper.as_ref(), &self.provider_id, request)
+        swage_provider::call_wrapper::send(
+            self.wrapper.as_ref(),
+            &self.provider_id,
+            &self.endpoint,
+            request,
+        )
             .await
             .map_err(|error| match error {
                 SendError::Stopped(stopped) | SendError::ReplyStopped(stopped) => {
@@ -92,7 +97,7 @@ impl ListingCall {
     pub(super) async fn failed_status(&self, response: reqwest::Response) -> ApiError {
         let status = response.status();
         if swage_provider::http::reply_is_wrapped(&response)
-            && let Err(stopped) = swage_provider::http::failure_text(response).await
+            && let Err(stopped) = swage_provider::http::failure_text(response, &self.endpoint).await
         {
             return self.stopped(&stopped.reason);
         }
