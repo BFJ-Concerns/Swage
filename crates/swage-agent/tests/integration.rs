@@ -1443,7 +1443,12 @@ async fn output_schema_uses_the_last_valid_json_value() {
     let (storage, topic, session, thread) = setup_conversation("agent-a").await;
     let provider = Arc::new(StreamingProvider::new(vec![vec![
         StreamChunk::Delta {
-            content: "```json\n{\"answer\":\"draft\"}\n```\nFinal: {\"answer\":\"ok\"}".into(),
+            content: concat!(
+                "```json\n{\"answer\":\"draft\"}\n```\n",
+                "Final: {\"answer\":\"ok\"}\n",
+                "Extra: {\"answer\":42}",
+            )
+            .into(),
         },
         StreamChunk::Done {
             finish_reason: Some(FinishReason::Stop),
@@ -1477,7 +1482,7 @@ async fn output_schema_uses_the_last_valid_json_value() {
     assert_eq!(
         provider.call_count(),
         1,
-        "the later valid value avoids a retry"
+        "the later schema-invalid value does not cause a retry"
     );
 }
 
