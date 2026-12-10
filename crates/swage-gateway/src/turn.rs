@@ -671,6 +671,21 @@ async fn coordinate_turn(
     )
     .await?;
     let effective_model_source = model_source.unwrap_or(effective_model_source);
+    // A conversation that has no model of its own keeps the one its first
+    // turn runs on, so that a later change of the default, or a listing
+    // dropping that model, does not move it to another model unasked.
+    if model_key.is_none()
+        && session
+            .selected_model_id
+            .as_deref()
+            .is_none_or(|model| model.trim().is_empty())
+        && config.models.entries.contains_key(&config.models.default)
+    {
+        state
+            .storage
+            .set_session_selected_model(session_id, Some(config.models.default.clone()))
+            .await?;
+    }
 
     // Skill discovery, topic memory loading, and assembly search paths all use
     // the root retained when this application state was constructed.

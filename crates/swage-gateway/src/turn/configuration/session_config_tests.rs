@@ -621,3 +621,40 @@ async fn an_agent_whose_chosen_model_has_gone_is_not_run_on_the_default() {
     );
     assert!(!asked, "the default model is not asked in its place");
 }
+
+/// A conversation started with no model of its own keeps the one its first
+/// turn ran on: once that model leaves the catalogue, its next message is
+/// refused rather than sent to the model that became the default.
+#[tokio::test]
+async fn a_conversation_without_a_chosen_model_keeps_the_one_it_started_on() {
+    let (storage, session_id) = make_storage_with_session().await;
+    let first = catalogue_with_switched_off_model();
+
+    let (outcome, asked) = send_under(Arc::clone(&storage), session_id, first.clone()).await;
+    outcome.expect("the first turn runs on the default");
+    assert!(asked);
+    let session = storage
+        .get_session(session_id)
+        .await
+        .expect("read session")
+        .expect("session exists");
+    assert_eq!(session.selected_model_id.as_deref(), Some("default"));
+
+    let mut later = first;
+    later.models.entries.remove("default");
+    later.models.default = "replacement".to_string();
+    later.models.entries.insert(
+        "replacement".to_string(),
+        swage_config::ModelEndpointConfig {
+            model_id: "replacement-wire".to_string(),
+            ..Default::default()
+        },
+    );
+    let (outcome, asked) = send_under(storage, session_id, later).await;
+    let error = outcome.expect_err("the next turn is refused");
+    assert!(
+        matches!(&error, GatewayError::ValidationError(reason) if reason.contains("'default'")),
+        "{error}"
+    );
+    assert!(!asked, "the new default is not asked in its place");
+}

@@ -359,6 +359,13 @@ impl ConversationService {
             selected_model_id.as_deref(),
             request.effort,
         );
+        // The conversation keeps the model it starts on, as one in a topic
+        // does: the one asked for, else its agent's or the default.
+        let selected_model_id = selected_model_id.or_else(|| {
+            config
+                .as_ref()
+                .and_then(|config| normalise_selected_model_id(Some(config.models.default.clone())))
+        });
         let active_workspace_attachment_id = self.default_workspace_for_topic(topic.id).await?;
         let mut session = self
             .storage
@@ -1061,6 +1068,32 @@ mod branch_tests {
                 .permission_preset,
             PermissionPreset::ReadOnly
         );
+    }
+
+    /// A conversation opened without a model keeps the one it starts on,
+    /// so that the default changing later does not move it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_conversation_opened_without_a_model_keeps_the_default_it_starts_on() {
+        let storage = Arc::new(SqliteStorage::in_memory().expect("sqlite"));
+        let root = tempfile::tempdir().expect("configuration root");
+        let mut config = swage_config::ResolvedConfig::default();
+        config.models.default = "house".into();
+        config.models.entries.insert(
+            "house".into(),
+            swage_config::ModelEndpointConfig {
+                model_id: "house-wire".into(),
+                ..Default::default()
+            },
+        );
+        let service = ConversationService::new(storage.clone(), storage.clone())
+            .with_config(config, root.path().into());
+        let general = service.create_conversation().await.unwrap();
+        assert_eq!(general.selected_model_id.as_deref(), Some("house"));
+        let chosen = service
+            .create_conversation_with_model(Some("house".into()))
+            .await
+            .unwrap();
+        assert_eq!(chosen.selected_model_id.as_deref(), Some("house"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
