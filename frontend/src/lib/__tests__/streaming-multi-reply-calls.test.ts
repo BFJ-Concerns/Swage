@@ -88,3 +88,34 @@ it("a reused call id settles the call it ends, live and as recorded", async () =
     [{ output: "call-2" }, "call-2"],
   ]);
 });
+
+it("a reused call id that a gate settles without a start leaves the earlier call as it ended", async () => {
+  vi.mocked(getConversation).mockResolvedValue({
+    id: "conversation", agent_id: "gateway", agent_display_name: "Swage default",
+    topic_id: "topic-1", root_thread_id: "thread-1",
+    created_at: "2026-12-10T05:00:00Z", last_activity: "2026-12-10T05:00:00Z",
+    messages: [],
+  });
+  vi.mocked(listBranches).mockResolvedValue([]);
+  const conversations = createConversationStore();
+  await conversations.selectConversation("conversation");
+  const streaming = createStreamingStore({ conversationStore: conversations });
+  const send = (event: ServerEvent) => streaming.handleServerEvent(event, "conversation");
+
+  send({ type: "turn_started", turn_id: "turn-1", thread_id: "thread-1" });
+  send({ type: "tool_start", call_id: "reused", tool: "shell", arguments: { output: "call-1" } } as ServerEvent);
+  send({
+    type: "tool_end", call_id: "reused", tool: "shell", result: "call-1", status: "success",
+    duration_ms: 1, truncated: false,
+  } as ServerEvent);
+  // A pre-tool hook blocks the second call: its end arrives with no start.
+  send({
+    type: "tool_end", call_id: "reused", tool: "shell", result: "blocked by a hook", status: "error",
+    duration_ms: 0, truncated: false,
+  } as ServerEvent);
+
+  expect(streaming.activeToolCalls.map((call) => [call.arguments, call.result, call.status])).toEqual([
+    [{ output: "call-1" }, "call-1", "success"],
+    [null, "blocked by a hook", "error"],
+  ]);
+});

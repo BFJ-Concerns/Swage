@@ -176,13 +176,14 @@ function settleToolCall(calls: ToolCallView[], end: Extract<ServerEvent, { type:
     parent_call_id: end.parent_call_id ?? null,
   };
   // A call id can recur within a turn: the end settles the latest call of
-  // its id still running, else the latest of its id.
+  // its id still running.
   const running = calls.findLastIndex((call) => call.call_id === end.call_id && call.status === null);
-  const target = running >= 0 ? running : calls.findLastIndex((call) => call.call_id === end.call_id);
-  if (target >= 0) {
-    return calls.map((call, index) => index === target ? { ...call, ...settled } : call);
+  if (running >= 0) {
+    return calls.map((call, index) => index === running ? { ...call, ...settled } : call);
   }
-  // A gate can settle a call before its start event.
+  // A call a gate settled — a hook that blocked it, an approval denied —
+  // ends with no start, and is a call of its own beside any settled call
+  // of its id.
   return [...calls, { arguments: null, ...settled }];
 }
 
