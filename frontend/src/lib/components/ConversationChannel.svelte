@@ -32,6 +32,8 @@
     modelOptions?: string[];
     /** The name each model's listing gives it, by catalogue key. */
     modelNames?: Record<string, string>;
+    /** The catalogue key an offered model's alias names. */
+    modelAliases?: Record<string, string>;
     modelCatalogueReady?: boolean;
     topicConfigurationError?: string | null;
     defaultModelId?: string | null;
@@ -49,6 +51,7 @@
     displayPreferences,
     modelOptions = [],
     modelNames = {},
+    modelAliases = {},
     modelCatalogueReady = false,
     topicConfigurationError = null,
     defaultModelId = null,
@@ -131,7 +134,11 @@
   const activeAgentModel = $derived(agentDefinitions.find(
     (definition) => definition.id === activeConversation?.agent_id,
   )?.model_id);
-  const sessionModel = $derived(activeConversation?.selected_model_id ?? activeAgentModel);
+  // The conversation's model by its catalogue key, where it was chosen by an alias.
+  const sessionModel = $derived.by(() => {
+    const model = activeConversation?.selected_model_id ?? activeAgentModel;
+    return model ? modelAliases[model] ?? model : model;
+  });
   const composerModel = $derived(
     sessionModel && modelOptions.includes(sessionModel) ? sessionModel : defaultModelId,
   );

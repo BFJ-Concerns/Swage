@@ -366,7 +366,10 @@
   });
 
   export function sendRequest(text: string, attachments?: MessageAttachment[]) {
-    const requestedModel = canSelectAgent && selectedAgentId ? modelOverride : selectedModel;
+    // A model is sent only where the person chose one, or where a new
+    // conversation starts on the model shown; an existing conversation
+    // otherwise runs on its own model, never on the one the menu falls back to.
+    const requestedModel = (canSelectAgent && selectedAgentId) || sessionId ? modelOverride : selectedModel;
     const model = requestedModel || null;
     const agent = selectedAgentId || null;
     const effort = selectedEffort || null;

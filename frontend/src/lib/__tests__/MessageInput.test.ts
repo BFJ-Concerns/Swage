@@ -379,9 +379,10 @@ describe("MessageInput", () => {
     expect((document.querySelector('[aria-label="Effort"]') as HTMLSelectElement).value).toBe("");
     setTextareaValue("Use the new session default");
     (document.querySelector(".action.send") as HTMLButtonElement).click();
+    // An open session runs on its own model unless another is chosen.
     expect(store.startTurn).toHaveBeenCalledWith(
       "Use the new session default",
-      "provider/model-a",
+      null,
       null,
       null,
     );
@@ -411,7 +412,7 @@ describe("MessageInput", () => {
       expect(picker.value).toBe("global");
       setTextareaValue("New default");
       flushSync(() => (document.querySelector(".action.send") as HTMLButtonElement).click());
-      expect(store.startTurn).toHaveBeenCalledWith("New default", "global", null, null);
+      expect(store.startTurn).toHaveBeenCalledWith("New default", null, null, null);
     } finally {
       input.$destroy();
     }

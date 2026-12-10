@@ -770,6 +770,64 @@ describe("AppLayout shell navigation", () => {
     expect(startTurn).toHaveBeenCalledWith("Hello", null, "researcher", null);
   });
 
+  it.each([
+    ["an alias of an offered model", "writer", false],
+    ["a model no longer offered", "gone", true],
+  ])("judges a conversation whose model is %s by the catalogue key it names", (_case, selected, asksForModel) => {
+    const startTurn = vi.fn();
+    const conversation = {
+      id: "open-conversation",
+      topic_id: "default",
+      selected_model_id: selected,
+      agent_id: "gateway",
+      agent_display_name: "Swage default",
+      created_at: "",
+      last_activity: "",
+      messages: [],
+    };
+    mount(AppLayout, {
+      target: document.body,
+      props: {
+        conversationStore: {
+          ...mockConversationStore(),
+          get activeConversation() {
+            return conversation;
+          },
+        },
+        connectionStore: mockConnectionStore(),
+        streamingStore: { ...mockStreamingStore(), startTurn },
+        topicStore: mockTopicStore(),
+        pendingStart: null,
+        onRetry: () => {},
+        activeSurface: "conversation",
+        onSelectSurface: () => {},
+        modelOptions: ["local/e", "local/f"],
+        modelAliases: { writer: "local/e" },
+        modelCatalogueReady: true,
+        defaultModelId: "local/f",
+        agentDefinitions: [],
+      },
+    });
+    flushSync();
+    const picker = document.querySelector('[aria-label="Model"]') as HTMLSelectElement;
+    const message = document.querySelector('textarea[aria-label="Message"]') as HTMLTextAreaElement;
+    message.value = "Carry on";
+    message.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    const send = document.querySelector("button.send") as HTMLButtonElement;
+    if (asksForModel) {
+      expect(picker.value).toBe("");
+      expect(document.querySelector(".model-guidance")?.textContent).toContain("gone");
+      expect(send.disabled).toBe(true);
+    } else {
+      expect(picker.value).toBe("local/e");
+      expect(document.querySelector(".model-guidance")).toBeNull();
+      send.click();
+      // The conversation's own model is not overwritten by the menu's.
+      expect(startTurn).toHaveBeenCalledWith("Carry on", null, null, null);
+    }
+  });
+
   it("clears effort after the active conversation changes before the next new conversation", () => {
     const startTurn = vi.fn();
     const firstConversation = {
