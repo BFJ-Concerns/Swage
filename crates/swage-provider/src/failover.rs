@@ -17,8 +17,8 @@ use swage_core::{
 use tokio::time::Instant;
 
 use crate::provider::{
-    CallReport, LlmProvider, contains_user_visible_content, may_forward_before_attempt_commits,
-    spawn_stream_forwarder,
+    CallReport, LlmProvider, chain_route_id, contains_user_visible_content,
+    may_forward_before_attempt_commits, spawn_stream_forwarder,
 };
 
 // ---------------------------------------------------------------------------
@@ -160,6 +160,28 @@ impl FailoverProvider {
     }
 }
 
+/// In a chain that can change destinations, resolve the original intent for
+/// the adapter that will send this attempt. A pinned request keeps its
+/// catalogue resolution, including any model-specific wire parameters.
+fn request_for_attempt(
+    request: &CompletionRequest,
+    provider: &dyn LlmProvider,
+    may_fail_over: bool,
+) -> CompletionRequest {
+    let mut request = request.clone();
+    if may_fail_over && let Some(effort) = &request.effort {
+        let model = request
+            .model
+            .as_deref()
+            .unwrap_or_else(|| provider.model_id());
+        let capability = provider
+            .effort_capability(model)
+            .unwrap_or(EffortCapability::None);
+        request.effort = Some(swage_core::resolve_effort(effort.requested, &capability));
+    }
+    request
+}
+
 // ---------------------------------------------------------------------------
 // LlmProvider implementation
 // ---------------------------------------------------------------------------
@@ -191,7 +213,11 @@ impl LlmProvider for FailoverProvider {
                     "body": request,
                 })
             },
-            |&idx| self.providers[idx].provider_request_snapshot(request, stream),
+            |&idx| {
+                let provider = self.providers[idx].as_ref();
+                let request = request_for_attempt(request, provider, order.len() > 1);
+                provider.provider_request_snapshot(&request, stream)
+            },
         )
     }
 
@@ -202,20 +228,23 @@ impl LlmProvider for FailoverProvider {
     ) -> Option<ProviderAttemptDestination> {
         let order = self.compute_try_order(request.model.as_deref());
         let &first = order.first()?;
-        self.providers[first].provider_request_destination(request, stream)
+        let provider = self.providers[first].as_ref();
+        let request = request_for_attempt(request, provider, order.len() > 1);
+        provider.provider_request_destination(&request, stream)
     }
 
     fn sends_requests(&self, request: &CompletionRequest) -> bool {
         // As for the destination: the provider a request would try first.
         let order = self.compute_try_order(request.model.as_deref());
-        order
-            .first()
-            .is_none_or(|&first| self.providers[first].sends_requests(request))
+        order.first().is_none_or(|&idx| {
+            let provider = self.providers[idx].as_ref();
+            provider.sends_requests(&request_for_attempt(request, provider, order.len() > 1))
+        })
     }
 
     fn effort_capability(&self, model: &str) -> Option<EffortCapability> {
-        // The capability of the provider a completion would try first —
-        // the one whose control the resolved effort will reach.
+        // The capability at the head of the current order. Each attempt
+        // resolves effort again when the request can move between providers.
         let order = self.compute_try_order(Some(model));
         order
             .first()
@@ -240,7 +269,11 @@ impl LlmProvider for FailoverProvider {
         // for an advisory read — the caller's estimate is the fallback.
         let order = self.compute_try_order(request.model.as_deref());
         match order.first() {
-            Some(&idx) => self.providers[idx].count_tokens(request).await,
+            Some(&idx) => {
+                let provider = self.providers[idx].as_ref();
+                let request = request_for_attempt(request, provider, order.len() > 1);
+                provider.count_tokens(&request).await
+            }
             None => Ok(None),
         }
     }
@@ -269,11 +302,11 @@ impl LlmProvider for FailoverProvider {
 
         let mut last_error: Option<ProviderError> = None;
 
+        let may_fail_over = order.len() > 1;
         for idx in order {
-            match self.providers[idx]
-                .complete_reporting(request.clone(), report)
-                .await
-            {
+            let provider = self.providers[idx].as_ref();
+            let attempt = request_for_attempt(&request, provider, may_fail_over);
+            match provider.complete_reporting(attempt, report).await {
                 Ok(response) => {
                     // Success — clear any prior cooldown and return.
                     self.clear_cooldown(idx);
@@ -404,11 +437,14 @@ impl LlmProvider for FailoverProvider {
 
             let mut last_error_msg: Option<(String, bool)> = None;
 
+            let may_fail_over = order.len() > 1;
             for idx in order {
                 if tx.is_closed() {
                     return;
                 }
-                let mut stream = providers[idx].stream(request.clone());
+                let provider = providers[idx].as_ref();
+                let attempt = request_for_attempt(&request, provider, may_fail_over);
+                let mut stream = provider.stream(attempt);
                 let mut output_started = false;
                 let mut pending_chunks = Vec::new();
                 let mut retryable_error = None;
@@ -421,11 +457,7 @@ impl LlmProvider for FailoverProvider {
                         StreamChunk::ProviderAttempt(mut record) => {
                             // Use the configured slot, not the current try order:
                             // cooldowns must not rename a provider's route.
-                            record.route_id = if record.route_id == "direct" {
-                                idx.to_string()
-                            } else {
-                                format!("{idx}/{}", record.route_id)
-                            };
+                            record.route_id = chain_route_id(idx, &record.route_id);
                             if tx.send(StreamChunk::ProviderAttempt(record)).is_err() {
                                 return;
                             }
@@ -1702,6 +1734,131 @@ mod tests {
     fn model_id_empty_providers_returns_empty_string() {
         let failover = FailoverProvider::with_defaults(vec![]);
         assert_eq!(failover.model_id(), "");
+    }
+
+    struct EffortProbe {
+        model: &'static str,
+        capability: Option<EffortCapability>,
+        fails: bool,
+        requests: StdMutex<Vec<CompletionRequest>>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for EffortProbe {
+        fn model_id(&self) -> &str {
+            self.model
+        }
+
+        fn effort_capability(&self, model: &str) -> Option<EffortCapability> {
+            assert_eq!(model, self.model);
+            self.capability.clone()
+        }
+
+        async fn complete(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            self.requests.lock().unwrap().push(request);
+            if self.fails {
+                Err(ProviderError::RateLimited {
+                    provider: self.model.into(),
+                    retry_after: None,
+                })
+            } else {
+                Ok(ok_completion(self.model))
+            }
+        }
+
+        async fn complete_with_tools(
+            &self,
+            _: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, ProviderError> {
+            unreachable!("tool completion has no effort field")
+        }
+
+        fn stream(
+            &self,
+            request: CompletionRequest,
+        ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+            self.requests.lock().unwrap().push(request);
+            let chunks = if self.fails {
+                vec![StreamChunk::Error {
+                    message: "primary failed".into(),
+                }]
+            } else {
+                vec![
+                    StreamChunk::Delta {
+                        content: self.model.into(),
+                    },
+                    StreamChunk::Done {
+                        finish_reason: None,
+                    },
+                ]
+            };
+            Box::pin(futures::stream::iter(chunks))
+        }
+    }
+
+    #[tokio::test]
+    async fn each_attempt_resolves_effort_for_its_serving_provider() {
+        use swage_core::{Effort, EffortControl};
+
+        for stream in [false, true] {
+            let primary = Arc::new(EffortProbe {
+                model: "primary",
+                capability: Some(EffortCapability::Levels {
+                    levels: vec![Effort::Low],
+                    can_disable: false,
+                }),
+                fails: true,
+                requests: StdMutex::default(),
+            });
+            let secondary = Arc::new(EffortProbe {
+                model: "secondary",
+                capability: Some(EffortCapability::Switch),
+                fails: false,
+                requests: StdMutex::default(),
+            });
+            let failover =
+                FailoverProvider::with_defaults(vec![primary.clone(), secondary.clone()]);
+            let mut request = completion_req();
+            let original = swage_core::resolve_effort(Effort::High, &EffortCapability::None);
+            request.effort = Some(original.clone());
+
+            if stream {
+                let chunks: Vec<_> = failover.stream(request.clone()).collect().await;
+                assert!(chunks.iter().any(|chunk| matches!(chunk, StreamChunk::Delta { content } if content == "secondary")));
+            } else {
+                assert_eq!(
+                    failover.complete(request.clone()).await.unwrap().content,
+                    "secondary"
+                );
+            }
+            let controls = |provider: &EffortProbe| {
+                provider
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|request| request.effort.clone().unwrap().control)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                controls(&primary),
+                [EffortControl::Level { level: Effort::Low }]
+            );
+            assert_eq!(controls(&secondary), [EffortControl::Enabled]);
+
+            // Cooldown can change the first destination on a later request.
+            let snapshot = failover.provider_request_snapshot(&request, stream);
+            assert_eq!(
+                snapshot["body"]["effort"]["control"],
+                serde_json::json!({"kind":"enabled"})
+            );
+            request.model = Some("secondary".into());
+            failover.complete(request).await.unwrap();
+            assert_eq!(secondary.requests.lock().unwrap()[1].effort, Some(original));
+        }
     }
 
     struct CountingProbe(&'static str);

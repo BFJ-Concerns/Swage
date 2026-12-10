@@ -310,9 +310,7 @@ impl Sandbox for BubblewrapSandbox {
     /// Dispatch a tool call to the sandboxed agent.
     ///
     /// Sends a `ToolCallRequest` and runs a dispatch loop until a
-    /// `ToolCallResult` arrives. Interleaved `LlmRequest` messages are
-    /// handled transparently: the host proxies each request to the provider
-    /// and returns the `LlmResponse` before resuming the wait.
+    /// `ToolCallResult` arrives. Any model request receives a protocol error.
     async fn execute_tool(
         &self,
         tool_name: &str,
@@ -467,7 +465,6 @@ mod tests {
             .working_directory(std::env::temp_dir())
             .tool_call_timeout(Duration::from_secs(5))
             .shutdown_grace_period(Duration::from_secs(2))
-            .llm_request_timeout(Duration::from_secs(5))
             .build()
             .unwrap()
     }
@@ -477,7 +474,6 @@ mod tests {
             .working_directory(std::env::temp_dir())
             .tool_call_timeout(Duration::from_millis(50))
             .shutdown_grace_period(Duration::from_millis(250))
-            .llm_request_timeout(Duration::from_secs(5))
             .build()
             .unwrap()
     }
@@ -977,7 +973,6 @@ sys.exit(1)
             .working_directory(std::env::temp_dir())
             .shutdown_grace_period(Duration::from_millis(50))
             .tool_call_timeout(Duration::from_secs(5))
-            .llm_request_timeout(Duration::from_secs(5))
             .build()
             .unwrap();
 

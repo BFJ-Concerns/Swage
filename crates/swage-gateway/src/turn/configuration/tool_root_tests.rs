@@ -307,7 +307,7 @@ fn general_session_fallback_uses_general_scratch_without_a_topics_segment() {
 /// session's own.
 #[test]
 fn a_recorded_tool_output_directory_is_taken_only_among_the_managed_ones() {
-    let root = std::path::Path::new("/data/swage");
+    let root = std::path::Path::new("/data/install/../swage");
     let scope = swage_core::ScopeLocation::topic("notes");
     let session_id = Uuid::new_v4();
     let own = managed_scratch_workspace(root, &scope, session_id);

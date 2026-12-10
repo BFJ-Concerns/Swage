@@ -2,8 +2,7 @@
 //!
 //! Connects to the host via the Unix socket path from the SWAGE_IPC_SOCKET
 //! environment variable, sends a ready signal, then processes incoming
-//! messages: tool call requests are executed locally, LLM requests are
-//! proxied through the host.
+//! messages. Tools execute in the child process.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

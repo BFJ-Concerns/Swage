@@ -593,6 +593,10 @@ mod tests {
             ))
             .await
             .unwrap();
+        storage
+            .update_turn_state(current_turn_id, TurnState::Completed)
+            .await
+            .unwrap();
         let other_thread = ThreadStore::create(
             storage.as_ref(),
             NewThread {

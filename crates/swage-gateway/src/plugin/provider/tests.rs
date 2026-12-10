@@ -222,8 +222,12 @@ async fn gateway_with_package_config(
     let state = AppState::for_test(
         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
         Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
-        crate::startup::create_provider(&config, &secret_manager, &(Arc::clone(&storage) as _))
-            .await,
+        crate::startup::create_provider(
+            &config,
+            &crate::provider_keys::ProviderKeys::new(&secret_manager),
+            &(Arc::clone(&storage) as _),
+        )
+        .await,
         config.clone(),
         crate::tool::ToolDispatcher::allow_all(vec![Arc::new(
             swage_tool::fixtures::EchoTool::requiring_text().returning_text_under("output"),
@@ -239,7 +243,14 @@ async fn gateway_with_package_config(
         .set_enablement("catalogue-provider", None, true, None)
         .await
         .unwrap();
-    state.replace_provider(crate::startup::create_state_provider(&state, &config).await);
+    state.replace_provider(
+        crate::startup::create_state_provider(
+            &state,
+            &config,
+            &crate::provider_keys::ProviderKeys::new(&state.secret_manager),
+        )
+        .await,
+    );
     (state, storage, session_id)
 }
 
@@ -1269,7 +1280,14 @@ deny = ["variant_hidden"]
         .experimentation
         .enabled = false;
     let config = state.active_config();
-    state.replace_provider(crate::startup::create_state_provider(&state, &config).await);
+    state.replace_provider(
+        crate::startup::create_state_provider(
+            &state,
+            &config,
+            &crate::provider_keys::ProviderKeys::new(&state.secret_manager),
+        )
+        .await,
+    );
     // Disable the selected tool in its topic. Its recorded owner is
     // unavailable even though the alternative remains enabled.
     state

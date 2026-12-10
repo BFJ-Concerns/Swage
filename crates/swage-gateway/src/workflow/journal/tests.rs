@@ -539,6 +539,31 @@ async fn get_run_keeps_liveness_across_live_to_durable_handoff() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_that_failed_before_sending_has_zero_recorded_spend() {
+    let provider = Arc::new(ScriptedRecordingProvider {
+        outputs: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    let (storage, state, run) = worker_call_record_fixture(provider).await;
+    let (run_id, entry_id) = journalled_agent_call(&storage, run.topic_id).await;
+    let journal = storage.list_workflow_journal(run_id).await.unwrap();
+    let turns_spend = failed_worker_spend(storage.as_ref(), &journal[0]).await;
+    state
+        .fail_workflow_worker(entry_id, "could not set up worker", None, None, turns_spend)
+        .await
+        .unwrap();
+
+    let detail = get_run(State(state), Path(run_id)).await.unwrap().0;
+    assert_eq!(
+        only_agent_call(&detail).usage,
+        WorkflowCallUsage::RecordedSpend {
+            tokens: 0,
+            incomplete: false,
+        }
+    );
+}
+
 /// One journal entry, two turns: the attempt the run's end interrupted
 /// and the attempt replay re-dispatched. The record has to carry both
 /// attempts' rounds — reading only the settled turn hides everything the

@@ -62,8 +62,8 @@ pub struct AgentConfig {
     /// Configured model key or provider model identifier for this turn.
     ///
     /// When unset, providers use their own default model. Gateway-created
-    /// agents set this from the effective conversation model so failover can
-    /// route to the matching provider before trying fallbacks.
+    /// agents set this from the effective conversation model so the request
+    /// is routed to that model's provider.
     pub model_id: Option<String>,
     /// When true, the turn loop pre-approves every gate so tool, location,
     /// and hook approval prompts are bypassed. Mirrors the gateway-level

@@ -71,7 +71,7 @@ async fn selected_responses_entry_sharing_an_upstream_id_is_served_by_its_own_pr
     );
     let runtime_provider = crate::startup::create_provider(
         &config,
-        &secret_manager,
+        &crate::provider_keys::ProviderKeys::new(&secret_manager),
         &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
     )
     .await;
@@ -196,7 +196,12 @@ async fn boundary_hooks_and_turn_steps_route_named_and_implicit_completions() {
     }
     let storage_for_provider: Arc<dyn swage_storage::store::Storage> = storage.clone();
     let secrets = crate::secret::SecretManager::new(storage_for_provider.clone());
-    let runtime = crate::startup::create_provider(&config, &secrets, &storage_for_provider).await;
+    let runtime = crate::startup::create_provider(
+        &config,
+        &crate::provider_keys::ProviderKeys::new(&secrets),
+        &storage_for_provider,
+    )
+    .await;
     let root = tempfile::tempdir().unwrap();
     let state = AppState::new_with_config_root(
         storage.clone(),
@@ -407,7 +412,7 @@ async fn assert_topic_provider_route(override_kind: &str) {
     let secret_manager = crate::secret::SecretManager::new(storage.clone());
     let runtime_provider = crate::startup::create_provider(
         &config,
-        &secret_manager,
+        &crate::provider_keys::ProviderKeys::new(&secret_manager),
         &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
     )
     .await;
@@ -602,7 +607,7 @@ async fn turn_against_single_provider(
     );
     let runtime_provider = crate::startup::create_provider(
         &config,
-        &secret_manager,
+        &crate::provider_keys::ProviderKeys::new(&secret_manager),
         &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
     )
     .await;

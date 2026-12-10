@@ -1857,9 +1857,11 @@ async fn parent_cancellation_wins_over_a_configured_agent_call_timeout() {
         .find(|entry| entry.kind == "terminal_budget")
         .expect("terminal budget entry");
     assert_eq!(terminal.status, "completed");
-    assert_eq!(terminal.result.as_ref().unwrap()["spent"], 0);
-    assert_eq!(terminal.result.as_ref().unwrap()["remaining"], 10);
-    assert_eq!(terminal.result.as_ref().unwrap()["closing_remaining"], 4);
+    let reading = terminal.result.as_ref().expect("terminal budget reading");
+    assert_eq!(reading["spent"], 0);
+    assert_eq!(reading["usage_unavailable_calls"], 1);
+    assert_eq!(reading["remaining"], Value::Null);
+    assert_eq!(reading["closing_remaining"], Value::Null);
     assert_eq!(
         journal
             .iter()

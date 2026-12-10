@@ -6,8 +6,8 @@
 
   Read-only by design: the journal is the record of what already happened,
   read through the run view's refresh path, so what renders is always what was
-  durably recorded. Absence is rendered as absence — a call whose usage was
-  never reported reads "not recorded" with its reason, never as zero spend.
+  durably recorded. Unknown usage carries its reason. Reported usage from
+  an incomplete call gives a lower bound.
 -->
 <script lang="ts">
   import { describeRedispatchCause } from "../run-attempts";
@@ -50,7 +50,7 @@
     }
     if (usage.availability === "recorded_spend") {
       return usage.incomplete
-        ? `${usage.tokens} tokens recorded (total unknown)`
+        ? `At least ${usage.tokens} tokens (partial usage)`
         : `${usage.tokens} tokens`;
     }
     if (usage.reason === "provider_reported_no_usage") {

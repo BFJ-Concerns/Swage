@@ -12,7 +12,6 @@ use swage_core::SandboxError;
 
 mod agent_loop;
 mod bubblewrap;
-pub mod completion;
 mod config;
 pub mod egress;
 mod environment;
@@ -21,9 +20,7 @@ mod fallback;
 pub mod fixtures;
 pub mod ipc;
 mod landlock;
-pub mod llm_handler;
 mod process;
-mod provider;
 mod sandbox;
 mod socket;
 
@@ -91,7 +88,6 @@ pub use environment::{
 };
 pub use fallback::FallbackSandbox;
 pub use process::{ChildProcessManager, cleanup_failed_startup_process};
-pub use provider::IpcCompletionProvider;
 pub use sandbox::{Sandbox, ToolCallResult};
 pub use socket::SocketManager;
 
