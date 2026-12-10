@@ -23,6 +23,9 @@ use tokio_util::sync::CancellationToken;
 
 const CODEX_COMPLETION_UNSUPPORTED_REASON: &str = "Codex turns run through the App Server harness";
 
+/// The store's file name under the data root.
+const STORE_FILE: &str = "swage.db";
+
 pub(crate) fn gateway_bind_address(
     host: &str,
     port: u16,
@@ -50,6 +53,11 @@ pub(crate) fn gateway_bind_address(
 ///
 /// Errors during startup are printed to stderr and the process exits.
 pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
+    if let Err(refusal) = check_data_root_store(&swage_config::discovery::effective_root_path()) {
+        eprintln!("{refusal}");
+        std::process::exit(1);
+    }
+
     // Step 1: Load the running configuration. Errors go to stderr — no
     // logging yet. This is the global layer, read from disk here and at no
     // later point: settings saves replace it in place, and each turn overlays
@@ -124,7 +132,7 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
     if let Err(error) = crate::shipped_plugins::regenerate(&root).await {
         warn!(%error, "failed to regenerate shipped plugin packages");
     }
-    let db_path = root.join("swage.db");
+    let db_path = root.join(STORE_FILE);
 
     // Step 4: Open persistent storage.
     let raw_storage = open_storage(&db_path);
@@ -856,13 +864,60 @@ fn open_storage(path: &std::path::Path) -> Arc<swage_storage::SqliteStorage> {
 }
 
 fn storage_open_error(path: &std::path::Path, error: &swage_core::StorageError) -> String {
-    if matches!(error, swage_core::StorageError::UnknownSchema { .. }) {
-        return format!(
-            "The database at {} has a schema that differs from this build's. Rebuild this data root, or point SWAGE_HOME at another one. Data migration is unavailable during the private alpha.",
-            path.display()
-        );
+    match error {
+        swage_core::StorageError::UnknownSchema { made_by } => {
+            unknown_store_refusal(path, made_by.as_deref())
+        }
+        _ => format!("Failed to open database at {}: {error}", path.display()),
     }
-    format!("Failed to open database at {}: {error}", path.display())
+}
+
+/// Refuse the data root at `root` where its store is one this build will
+/// not open, before anything under the root is written: the store and every
+/// file beside it are left as the build that made it expects to find them.
+/// Every start asks this first, the CLI's before it writes its log or
+/// clears stale runtime metadata.
+pub(crate) fn check_data_root_store(root: &std::path::Path) -> Result<(), String> {
+    let store = root.join(STORE_FILE);
+    swage_storage::SqliteStorage::check_known(&store)
+        .map_err(|error| storage_open_error(&store, &error))
+}
+
+/// What an operator is told of a store this build will not open: which
+/// build made it, as far as its schema says, and what to do about it.
+fn unknown_store_refusal(store: &std::path::Path, made_by: Option<&str>) -> String {
+    let this = env!("CARGO_PKG_VERSION");
+    let origin = match made_by {
+        Some(release) => {
+            let step = match (line_of(release), line_of(this)) {
+                (Some(made), Some(running)) if made + 1 < running => {
+                    " To keep its data, upgrade it through a release of each 0.x line in between."
+                }
+                _ => "",
+            };
+            format!(
+                "It was made by release {release}, which this build does not carry forward from; release {release} still opens it.{step}"
+            )
+        }
+        None => "It was made by a build this one does not carry forward from: a build of main between releases, or a release or build later than this one. The build that made it still opens it; a build of main promises no upgrade.".to_owned(),
+    };
+    let carried: Vec<&str> = swage_storage::SqliteStorage::carried_releases().collect();
+    let carries = match carried.as_slice() {
+        [] => String::new(),
+        releases => format!(
+            " This build ({this}) carries forward a data root made by release {}.",
+            releases.join(" or ")
+        ),
+    };
+    format!(
+        "Swage will not open the store at {}. {origin} The data root is left as it was.{carries} To start afresh instead, point SWAGE_HOME at a new directory.",
+        store.display()
+    )
+}
+
+/// The 0.x line a version belongs to: its second number.
+fn line_of(version: &str) -> Option<u64> {
+    version.split('.').nth(1)?.parse().ok()
 }
 
 /// The tools that act on a workspace — shell and files — with the
@@ -1142,7 +1197,7 @@ fn write_managed_secret_key(path: &std::path::Path, encoded: &str) -> Result<(),
 
 #[cfg(test)]
 fn swage_database_path() -> Result<PathBuf, swage_config::ConfigProblem> {
-    swage_config::discovery::resolve_root().map(|root| root.join("swage.db"))
+    swage_config::discovery::resolve_root().map(|root| root.join(STORE_FILE))
 }
 
 /// The provider that serves a turn for the configuration's selected model.
@@ -1936,8 +1991,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn store_with_another_schema_reports_rebuild_instruction() {
-        let directory = tempfile::tempdir().expect("obsolete data root");
+    async fn a_store_no_release_made_is_refused_as_another_builds() {
+        let directory = tempfile::tempdir().expect("data root");
         let path = directory.path().join("swage.db");
         let storage = swage_storage::SqliteStorage::open(&path).expect("seed current database");
         storage
@@ -1946,20 +2001,54 @@ mod tests {
             .expect("strip workflow schema from database");
         drop(storage);
 
-        let error = swage_storage::SqliteStorage::open(&path)
-            .err()
-            .expect("a store whose definitions differ from this build's is refused at open");
-        assert!(matches!(
-            error,
-            swage_core::StorageError::UnknownSchema { .. }
-        ));
+        let refusal = check_data_root_store(directory.path())
+            .expect_err("a store whose definitions differ from this build's is refused");
 
-        let message = storage_open_error(&path, &error);
+        assert!(refusal.contains(&path.display().to_string()), "{refusal}");
+        assert!(
+            refusal.contains("a build of main between releases, or a release or build later"),
+            "{refusal}"
+        );
+        assert!(refusal.contains("left as it was"), "{refusal}");
+        assert!(
+            refusal.contains("carries forward a data root made by release 0.0.2"),
+            "{refusal}"
+        );
+        assert!(
+            refusal.contains("point SWAGE_HOME at a new directory"),
+            "{refusal}"
+        );
+    }
 
-        assert!(message.contains(&path.display().to_string()));
-        assert!(message.contains("schema that differs from this build's"));
-        assert_eq!(message.matches("Rebuild this data root").count(), 1);
-        assert!(message.contains("Data migration is unavailable"));
+    #[test]
+    fn a_store_a_past_release_made_is_refused_by_its_name() {
+        let path = std::path::Path::new("/data/swage.db");
+        let refusal = storage_open_error(
+            path,
+            &swage_core::StorageError::UnknownSchema {
+                made_by: Some("0.0.1".into()),
+            },
+        );
+
+        assert!(
+            refusal.contains("made by release 0.0.1, which this build does not carry forward from"),
+            "{refusal}"
+        );
+        assert!(
+            refusal.contains("release 0.0.1 still opens it"),
+            "{refusal}"
+        );
+        assert!(
+            !refusal.contains("each 0.x line in between"),
+            "a release of the line before is not told to step through lines: {refusal}"
+        );
+    }
+
+    #[test]
+    fn a_line_is_the_versions_second_number() {
+        assert_eq!(line_of("0.0.1"), Some(0));
+        assert_eq!(line_of("0.12.3"), Some(12));
+        assert_eq!(line_of("dev"), None);
     }
 
     #[test]
