@@ -626,6 +626,23 @@ mod tests {
         ToolCompletionResponse,
     };
 
+    /// Retained history opens on a person's message, never on delivered
+    /// material or a platform notice in the person's role.
+    #[test]
+    fn retained_history_does_not_open_on_delivered_material() {
+        use swage_core::Role;
+        let history = [
+            ChatMessage::new(Role::User, "compare the reports"),
+            ChatMessage::new(Role::Assistant, "on it"),
+            ChatMessage::new(Role::User, "Delegated agent finished: ...").with_delivered(true),
+            ChatMessage::new(Role::Assistant, "read it"),
+            ChatMessage::new(Role::User, "now the second"),
+            ChatMessage::new(Role::Assistant, "done"),
+        ];
+        assert_eq!(retained_boundary(&history, 2).unwrap(), 4);
+        assert_eq!(retained_boundary(&history, 5).unwrap(), 4);
+    }
+
     /// A provider that answers with a fixed summary and keeps the request it
     /// was asked, so a test can read what the summariser was shown.
     struct RecordingProvider {

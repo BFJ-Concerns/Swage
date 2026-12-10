@@ -1918,6 +1918,72 @@ mod tests {
         );
     }
 
+    /// Material delivered in the person's role after their request — a
+    /// delegated agent's result, a platform notice — is not their request:
+    /// the summary marks the request as staying, and every cut keeps it.
+    #[tokio::test]
+    async fn delivered_material_never_stands_in_for_the_persons_request() {
+        for delivered in [
+            "Delegated agent researcher completed: three sources.",
+            "[Platform notice: a queued message was refused.]",
+        ] {
+            let round = |id: &str| {
+                let call = swage_core::ToolCall {
+                    call_id: id.into(),
+                    name: "file_read".into(),
+                    arguments: serde_json::json!({"path": id}),
+                };
+                vec![
+                    ChatMessage::assistant_tool_calls("", vec![call]),
+                    ChatMessage::tool_result(id, format!("contents of {id}")),
+                ]
+            };
+            let mut messages = vec![
+                text_msg(Role::User, "compare the reports"),
+                text_msg(Role::Assistant, "starting"),
+                text_msg(Role::User, delivered).with_delivered(true),
+            ];
+            for id in ["a", "b", "c", "d"] {
+                messages.extend(round(id));
+            }
+            let provider = SummaryProvider::new("summary");
+            let outcome =
+                try_summarise(messages.clone(), provider.as_ref(), None, None, None).await;
+            let request = provider.requests.lock().unwrap()[0].messages[0].text_content();
+            assert!(
+                request.contains(
+                    "<message_that_stays>\n[user] compare the reports\n</message_that_stays>"
+                ),
+                "{request}"
+            );
+            for kept in [
+                truncate(
+                    outcome.messages.clone(),
+                    &CompactionThreshold::MessageCount(7),
+                    outcome.staying,
+                ),
+                aggressive_truncate(outcome.messages.clone(), outcome.staying),
+            ] {
+                let first = kept
+                    .iter()
+                    .find(|message| message.role() != Role::System)
+                    .map(ChatMessage::text_content);
+                assert_eq!(first.as_deref(), Some("compare the reports"), "{kept:?}");
+            }
+            // Without a summary, a cut still opens on the request.
+            for kept in [
+                truncate(
+                    messages.clone(),
+                    &CompactionThreshold::MessageCount(7),
+                    None,
+                ),
+                aggressive_truncate(messages.clone(), None),
+            ] {
+                assert_eq!(kept[0].text_content(), "compare the reports", "{kept:?}");
+            }
+        }
+    }
+
     /// A message that spells the request's tags marks nothing: only the
     /// message that stays is wrapped in them.
     #[tokio::test]

@@ -174,7 +174,8 @@ async fn rebuild_thread_history(
                 };
                 let mut rebuilt_message =
                     ChatMessage::new_parts(role, super::content_parts(text, &attachments))
-                        .with_reasoning(reasoning);
+                        .with_reasoning(reasoning)
+                        .with_delivered(message.delivered);
                 if role == Role::User
                     && message.origin != swage_storage::MessageOrigin::Platform
                     && let Some(turn_id) = message.turn_id

@@ -380,7 +380,10 @@ All notable changes to Swage are documented in this file.
   person's request those rounds answer. The summariser is told which of the
   messages it reads stays after the summary, and is no longer told that a
   message it replaces stays; that message is kept by any later cut, and
-  a message that spells the summary request's tags marks nothing.
+  a message that spells the summary request's tags marks nothing. A
+  delegated agent's result, a platform notice, background handed to a
+  delegated agent and the platform's own requests within a turn are never
+  kept or marked in place of the person's request.
 - On a busy machine, a plugin's hook or added step is no longer cancelled
   by the stop of the entry the same plugin ran before it. Such a hook's
   rewrite was skipped, or a tool call was refused with "the plugin's

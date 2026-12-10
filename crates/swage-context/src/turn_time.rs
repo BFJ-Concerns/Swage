@@ -77,8 +77,10 @@ pub fn restamped(message: ChatMessage, began: DateTime<Utc>) -> ChatMessage {
         .with_text_part(stamp(began))
 }
 
-/// `history` with each person's message from `first` on that does not
-/// already carry it carrying the time the turn they were sent in began.
+/// `history` with each user-role message from `first` on that does not
+/// already carry it carrying the time the turn they were sent in began:
+/// material handed down with a task as well as the task, as the history
+/// rebuild dates every message stored with a turn.
 pub fn turn_stamped(
     mut history: Vec<ChatMessage>,
     first: usize,
@@ -89,7 +91,8 @@ pub fn turn_stamped(
         let carries = message.content().last().is_some_and(
             |part| matches!(part, swage_core::ContentPart::Text { text } if *text == stamp),
         );
-        if message.is_from_person() && !carries {
+        let sent = message.role() == swage_core::Role::User && !message.carries_tool_result();
+        if sent && !carries {
             *message = message.clone().with_text_part(stamp.clone());
         }
     }

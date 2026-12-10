@@ -567,6 +567,10 @@ async fn each_message_a_turn_was_sent_carries_its_time_and_a_notice_none() {
         [time(&drained), time(&drained), Vec::new(), time(&next)],
         "{rebuilt:?}"
     );
+    // The notice is delivered material, which a cut never keeps in place of
+    // the person's request.
+    let from_person: Vec<bool> = rebuilt.iter().map(ChatMessage::is_from_person).collect();
+    assert_eq!(from_person, [true, true, false, true]);
 }
 
 /// A turn that retries an earlier attempt's input, sent nothing of its
