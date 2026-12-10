@@ -354,8 +354,19 @@ impl StoppedNavigation {
     /// How a refusal no call was failed with is told beside what the
     /// browser returns next.
     fn note(mut self, secrets: &[String]) -> String {
+        let (tried_url, tried_host) = (self.url.clone(), self.host.clone());
         mask_browser_address(&mut self.url, secrets);
         mask_browser_text(&mut self.host, secrets);
+        // A note offers the model only an address it can open as written:
+        // masked text names no destination, and opening it would send the
+        // page somewhere the note never meant.
+        let nameable = if self.host != tried_host {
+            Nameable::Nothing
+        } else if self.url != tried_url {
+            Nameable::Site
+        } else {
+            Nameable::Address
+        };
         match self.refusal {
             SiteRefusal::Rejected(mut reason) => {
                 mask_browser_text(&mut reason, secrets);
@@ -367,16 +378,43 @@ impl StoppedNavigation {
             SiteRefusal::Cancelled => {
                 format!("The navigation to {} was cancelled.\n\n", self.host)
             }
-            SiteRefusal::Unanswered => format!(
-                "The page tried to go on to {}, nobody answered whether it might, and it stayed here; open {} with browser_navigate to ask again.\n\n",
-                self.host, self.url
-            ),
-            SiteRefusal::NoDecision => format!(
-                "The page tried to go on to {} after the last action had finished, and stayed here; open {} with browser_navigate to ask.\n\n",
-                self.host, self.url
-            ),
+            SiteRefusal::Unanswered => match nameable {
+                Nameable::Address => format!(
+                    "The page tried to go on to {}, nobody answered whether it might, and it stayed here; open {} with browser_navigate to ask again.\n\n",
+                    self.host, self.url
+                ),
+                Nameable::Site => format!(
+                    "The page tried to go on to {host}, nobody answered whether it might, and it stayed here. The address it tried contains a secret, so it is not shown; to ask again whether the browser may open {host}, open a page on it with browser_navigate.\n\n",
+                    host = self.host
+                ),
+                Nameable::Nothing => "The page tried to go on to a site, nobody answered whether it might, and it stayed here. The site's address contains a secret, so it is not shown.\n\n".to_string(),
+            },
+            SiteRefusal::NoDecision => match nameable {
+                Nameable::Address => format!(
+                    "The page tried to go on to {} after the last action had finished, and stayed here; open {} with browser_navigate to ask.\n\n",
+                    self.host, self.url
+                ),
+                Nameable::Site => format!(
+                    "The page tried to go on to {host} after the last action had finished, and stayed here. The address it tried contains a secret, so it is not shown; to ask whether the browser may open {host}, open a page on it with browser_navigate.\n\n",
+                    host = self.host
+                ),
+                Nameable::Nothing => "After the last action had finished, the page tried to go on to a site this session has not allowed, and stayed here. The site's address contains a secret, so it is not shown.\n\n".to_string(),
+            },
         }
     }
+}
+
+/// How much of a stopped navigation's destination its note can name once
+/// secrets are masked.
+enum Nameable {
+    /// Nothing was masked: the address is given as the one to open.
+    Address,
+    /// The address holds a secret and the host does not: the host is named
+    /// as the site to ask about, and the address is left out.
+    Site,
+    /// The host holds a secret: neither is named, and nothing is offered to
+    /// open.
+    Nothing,
 }
 
 /// A site question can outlive the future that awaits its answer.
