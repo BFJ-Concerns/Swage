@@ -345,6 +345,7 @@ impl swage_storage::WorkflowStore for MockStorage {
         _: Uuid,
         _: serde_json::Value,
         _: &str,
+        _: Option<serde_json::Value>,
     ) -> Result<swage_storage::WorkflowJournalRecord, StorageError> {
         unimplemented!()
     }
@@ -377,6 +378,7 @@ impl swage_storage::WorkflowStore for MockStorage {
         _: serde_json::Value,
         _: Option<&str>,
         _: Option<serde_json::Value>,
+        _: std::collections::HashMap<Uuid, serde_json::Value>,
     ) -> Result<bool, StorageError> {
         unimplemented!()
     }

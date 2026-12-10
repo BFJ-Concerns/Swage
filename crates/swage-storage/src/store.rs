@@ -1595,6 +1595,7 @@ pub trait WorkflowStore: Send + Sync {
         account: serde_json::Value,
         journal_error: Option<&str>,
         journal_termination: Option<serde_json::Value>,
+        journal_metadata: std::collections::HashMap<Uuid, serde_json::Value>,
     ) -> Result<bool, StorageError>;
     /// A boot's interruption pass, in one transaction: every run still
     /// `running` is marked `interrupted` (the process that ran it is gone;
@@ -1810,6 +1811,7 @@ pub trait WorkflowStore: Send + Sync {
         id: Uuid,
         termination: serde_json::Value,
         error_message: &str,
+        terminal_metadata: Option<serde_json::Value>,
     ) -> Result<WorkflowJournalRecord, StorageError>;
     async fn list_workflow_journal(
         &self,
@@ -3745,6 +3747,7 @@ mod tests {
             _: serde_json::Value,
             _: Option<&str>,
             _: Option<serde_json::Value>,
+            _: std::collections::HashMap<Uuid, serde_json::Value>,
         ) -> Result<bool, StorageError> {
             unimplemented!()
         }
@@ -3951,6 +3954,7 @@ mod tests {
             _: Uuid,
             _: serde_json::Value,
             _: &str,
+            _: Option<serde_json::Value>,
         ) -> Result<WorkflowJournalRecord, StorageError> {
             unimplemented!()
         }

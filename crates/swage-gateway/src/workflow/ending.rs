@@ -262,6 +262,7 @@ pub(super) async fn account_for_run_end(
                     entry.id,
                     termination.clone(),
                     run_end_settlement_detail(&ending),
+                    cut_short_worker_metadata(storage, entry).await,
                 )
                 .await
             {
@@ -276,6 +277,24 @@ pub(super) async fn account_for_run_end(
         }
     }
     Some(account)
+}
+
+/// Capture the spend from every started worker's recorded attempts before
+/// committing its cut-short termination. Other journal intents have no spend.
+pub(super) async fn cut_short_worker_metadata(
+    storage: &dyn Storage,
+    entry: &WorkflowJournalRecord,
+) -> Option<serde_json::Value> {
+    if entry.kind != "agent_call" {
+        return None;
+    }
+    let spend = super::journal::failed_worker_spend(storage, entry).await;
+    let mut metadata = entry
+        .terminal_metadata
+        .clone()
+        .unwrap_or_else(|| serde_json::json!({}));
+    metadata["failed_call_spend"] = serde_json::json!(spend);
+    Some(metadata)
 }
 
 /// End the provider requests belonging to workers the run cut short. The
