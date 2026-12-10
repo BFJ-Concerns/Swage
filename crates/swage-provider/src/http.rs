@@ -104,7 +104,9 @@ pub async fn failure_text(
     let (body, error) = read_failure_body(response).await;
     match error.as_ref().and_then(stopped_in) {
         Some(stopped) => Err(stopped),
-        None => Ok(crate::call_wrapper::mask_address_credentials(&body, address)),
+        None => Ok(crate::call_wrapper::mask_address_credentials(
+            &body, address,
+        )),
     }
 }
 

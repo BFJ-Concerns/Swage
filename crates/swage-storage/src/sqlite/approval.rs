@@ -889,9 +889,21 @@ mod tests {
             .unwrap();
         assert_eq!(recorded, 2);
         for (id, state, reason) in [
-            (pending, ApprovalState::Expired, Some("stopped by the person")),
-            (cancelled, ApprovalState::Expired, Some("stopped by the person")),
-            (timed_out, ApprovalState::Expired, Some("approval timed out")),
+            (
+                pending,
+                ApprovalState::Expired,
+                Some("stopped by the person"),
+            ),
+            (
+                cancelled,
+                ApprovalState::Expired,
+                Some("stopped by the person"),
+            ),
+            (
+                timed_out,
+                ApprovalState::Expired,
+                Some("approval timed out"),
+            ),
             (approved, ApprovalState::Approved, Some("lgtm")),
         ] {
             let question = storage.get_approval(id).await.unwrap().unwrap();

@@ -63,21 +63,21 @@ impl ListingCall {
             &self.endpoint,
             request,
         )
-            .await
-            .map_err(|error| match error {
-                SendError::Stopped(stopped) | SendError::ReplyStopped(stopped) => {
-                    self.stopped(&stopped.reason)
-                }
-                SendError::Redirect { status, .. } => ApiError::validation(format!(
-                    "model discovery at {} returned a redirect (HTTP {status})",
-                    self.endpoint
-                )),
-                SendError::Withdrawn { .. } => ApiError::validation(format!(
-                    "model discovery at {} was withdrawn before it was sent",
-                    self.endpoint
-                )),
-                SendError::Transport(error) => self.failed(error),
-            })
+        .await
+        .map_err(|error| match error {
+            SendError::Stopped(stopped) | SendError::ReplyStopped(stopped) => {
+                self.stopped(&stopped.reason)
+            }
+            SendError::Redirect { status, .. } => ApiError::validation(format!(
+                "model discovery at {} returned a redirect (HTTP {status})",
+                self.endpoint
+            )),
+            SendError::Withdrawn { .. } => ApiError::validation(format!(
+                "model discovery at {} was withdrawn before it was sent",
+                self.endpoint
+            )),
+            SendError::Transport(error) => self.failed(error),
+        })
     }
 
     /// A reply that could not be read: stopped part-way, or not a listing.

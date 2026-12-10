@@ -462,8 +462,8 @@ async fn a_call_before_the_wrappers_are_served_is_stopped_not_sent_unwrapped() {
         "http://127.0.0.1:9/v1",
         request,
     )
-        .await
-        .expect_err("stopped");
+    .await
+    .expect_err("stopped");
     assert!(
         matches!(error, swage_provider::call_wrapper::SendError::Stopped(_)),
         "{error:?}"

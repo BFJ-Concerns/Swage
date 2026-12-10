@@ -487,7 +487,9 @@ impl GoogleProvider {
 
         let status = response.status().as_u16();
         if !response.status().is_success() {
-            let body_text = self.redact_api_key_in_text(crate::http::failure_text(response, &self.config.base_url).await?);
+            let body_text = self.redact_api_key_in_text(
+                crate::http::failure_text(response, &self.config.base_url).await?,
+            );
             return Err(crate::http::map_http_error(
                 self.config.provider_id_or(ADAPTER),
                 status,
@@ -1297,30 +1299,29 @@ impl LlmProvider for GoogleProvider {
                     return;
                 }
             };
-            let response =
-                match crate::call_wrapper::send_observed(
-                    wrapper.as_ref(),
-                    &provider_id,
-                    &address,
-                    request,
-                    {
-                        let tx = tx.clone();
-                        move |rewritten| {
-                            crate::call_wrapper::report_rewritten(&tx, document, rewritten);
-                        }
-                    },
-                )
-                .await
+            let response = match crate::call_wrapper::send_observed(
+                wrapper.as_ref(),
+                &provider_id,
+                &address,
+                request,
                 {
-                    Ok(r) => r,
-                    Err(error) => {
-                        let _ = tx.send(crate::http::failure_chunk(GoogleProvider::redact_error(
-                            error.into(),
-                            api_key.as_deref(),
-                        )));
-                        return;
+                    let tx = tx.clone();
+                    move |rewritten| {
+                        crate::call_wrapper::report_rewritten(&tx, document, rewritten);
                     }
-                };
+                },
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(error) => {
+                    let _ = tx.send(crate::http::failure_chunk(GoogleProvider::redact_error(
+                        error.into(),
+                        api_key.as_deref(),
+                    )));
+                    return;
+                }
+            };
 
             if !response.status().is_success() {
                 let status = response.status().as_u16();

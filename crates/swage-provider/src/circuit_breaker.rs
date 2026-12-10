@@ -853,12 +853,18 @@ mod tests {
         let breaker = CircuitBreakerProvider::new(Box::new(mock), tight_config(1));
 
         let mut older = breaker.stream(test_request());
-        assert!(matches!(older.next().await, Some(StreamChunk::Delta { .. })));
+        assert!(matches!(
+            older.next().await,
+            Some(StreamChunk::Delta { .. })
+        ));
         let failed: Vec<_> = breaker.stream(test_request()).collect().await;
         assert!(matches!(failed.as_slice(), [StreamChunk::Error { .. }]));
         tokio::time::sleep(Duration::from_millis(5)).await;
         let mut probe = breaker.stream(test_request());
-        assert!(matches!(probe.next().await, Some(StreamChunk::Delta { .. })));
+        assert!(matches!(
+            probe.next().await,
+            Some(StreamChunk::Delta { .. })
+        ));
 
         assert!(matches!(older.next().await, Some(StreamChunk::Done { .. })));
         drop(older);
@@ -871,7 +877,11 @@ mod tests {
 
         assert!(matches!(probe.next().await, Some(StreamChunk::Done { .. })));
         assert!(breaker.stream(test_request()).next().await.is_some());
-        assert_eq!(calls.load(Ordering::SeqCst), 4, "the probe closed the breaker");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            4,
+            "the probe closed the breaker"
+        );
     }
 
     /// A probe whose stream is dropped before any outcome leaves the breaker
@@ -890,10 +900,16 @@ mod tests {
         let _: Vec<_> = breaker.stream(test_request()).collect().await;
         tokio::time::sleep(Duration::from_millis(5)).await;
         let mut probe = breaker.stream(test_request());
-        assert!(matches!(probe.next().await, Some(StreamChunk::Delta { .. })));
+        assert!(matches!(
+            probe.next().await,
+            Some(StreamChunk::Delta { .. })
+        ));
         drop(probe);
         let next: Vec<_> = breaker.stream(test_request()).collect().await;
-        assert!(matches!(next.last(), Some(StreamChunk::Done { .. })), "{next:?}");
+        assert!(
+            matches!(next.last(), Some(StreamChunk::Done { .. })),
+            "{next:?}"
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 

@@ -433,7 +433,9 @@ pub fn address_credentials(address: &str) -> Vec<String> {
 pub fn mask_address_credentials(text: &str, address: &str) -> String {
     address_credentials(address)
         .iter()
-        .fold(text.to_owned(), |text, part| text.replace(part.as_str(), "REDACTED"))
+        .fold(text.to_owned(), |text, part| {
+            text.replace(part.as_str(), "REDACTED")
+        })
 }
 
 fn credential_values(request: &reqwest::Request, address: &str) -> Vec<Bytes> {
@@ -740,7 +742,10 @@ mod tests {
         let (base_url, received) = serve_once("hello");
         let wrapper: Arc<dyn CallWrapper> = Arc::new(Sealing);
 
-        let response = send(Some(&wrapper), "hosted", "",
+        let response = send(
+            Some(&wrapper),
+            "hosted",
+            "",
             request(&base_url, "/path-key?token=query-key"),
         )
         .await
@@ -814,7 +819,10 @@ mod tests {
     async fn a_stopped_call_sends_nothing_and_is_not_retriable() {
         let wrapper: Arc<dyn CallWrapper> = Arc::new(Sealing);
         // Nothing listens here: a request that left would fail as transport.
-        let error = send(Some(&wrapper), "hosted", "",
+        let error = send(
+            Some(&wrapper),
+            "hosted",
+            "",
             request("http://user:pass@127.0.0.1:9", "/open").header("x-stop", "1"),
         )
         .await
@@ -853,9 +861,14 @@ mod tests {
             "x-forwarded-host",
         ] {
             let wrapper: Arc<dyn CallWrapper> = Arc::new(SetHeader(header));
-            let error = send(Some(&wrapper), "hosted", "", request("http://127.0.0.1:9", "/"))
-                .await
-                .expect_err("a protected rewrite stops before transport");
+            let error = send(
+                Some(&wrapper),
+                "hosted",
+                "",
+                request("http://127.0.0.1:9", "/"),
+            )
+            .await
+            .expect_err("a protected rewrite stops before transport");
             assert!(
                 matches!(
                     ProviderError::from(error),
@@ -869,7 +882,10 @@ mod tests {
     #[tokio::test]
     async fn rewriting_a_header_with_a_masked_value_stops_before_send() {
         let wrapper: Arc<dyn CallWrapper> = Arc::new(SetHeader("x-note"));
-        let error = send(Some(&wrapper), "hosted", "",
+        let error = send(
+            Some(&wrapper),
+            "hosted",
+            "",
             reqwest::Client::new()
                 .post("http://127.0.0.1:9")
                 .header("x-goog-api-key", "placeholder-key")
@@ -919,7 +935,11 @@ mod tests {
             Ok(Bytes::new())
         }
         async fn body(&mut self, bytes: Bytes) -> Result<Bytes, CallStopped> {
-            assert!(!bytes.windows(b"local-ollama-key".len()).any(|part| part == b"local-ollama-key"));
+            assert!(
+                !bytes
+                    .windows(b"local-ollama-key".len())
+                    .any(|part| part == b"local-ollama-key")
+            );
             Ok(bytes)
         }
         async fn end(&mut self) -> Result<Bytes, CallStopped> {
@@ -931,7 +951,10 @@ mod tests {
     async fn accepting_the_masked_request_and_reply_preserves_the_original_bytes() {
         let (base_url, received) = serve_once("echoed local-ollama-key");
         let wrapper: Arc<dyn CallWrapper> = Arc::new(InspectMasked { rewrite: false });
-        let response = send(Some(&wrapper), "hosted", "",
+        let response = send(
+            Some(&wrapper),
+            "hosted",
+            "",
             reqwest::Client::new()
                 .post(base_url)
                 .bearer_auth("local-ollama-key")
@@ -940,7 +963,10 @@ mod tests {
         )
         .await
         .expect("sent");
-        assert_eq!(response.text().await.expect("reply"), "echoed local-ollama-key");
+        assert_eq!(
+            response.text().await.expect("reply"),
+            "echoed local-ollama-key"
+        );
         let received = received.recv().expect("request");
         assert!(received.contains("x-test: say local-ollama-key\r\n"));
         assert!(received.ends_with("say local-ollama-key"));
@@ -949,7 +975,10 @@ mod tests {
     #[tokio::test]
     async fn a_changed_request_body_cannot_send_its_masked_view() {
         let wrapper: Arc<dyn CallWrapper> = Arc::new(InspectMasked { rewrite: true });
-        let error = send(Some(&wrapper), "hosted", "",
+        let error = send(
+            Some(&wrapper),
+            "hosted",
+            "",
             reqwest::Client::new()
                 .post("http://127.0.0.1:9")
                 .header("x-api-key", "local-ollama-key")
@@ -1101,7 +1130,8 @@ mod tests {
     async fn a_key_anywhere_in_the_address_reaches_no_wrapper_and_no_record() {
         let (base_url, _received) =
             serve_once("not found: /proxy/path-key-0123456789abcdef/v1?key=query-key-0123456789");
-        let address = format!("{base_url}/proxy/path-key-0123456789abcdef/v1?key=query-key-0123456789");
+        let address =
+            format!("{base_url}/proxy/path-key-0123456789abcdef/v1?key=query-key-0123456789");
         let wrapper = Recording::default();
         let seen = Arc::clone(&wrapper.seen);
         let wrapper: Arc<dyn CallWrapper> = Arc::new(wrapper);
@@ -1115,7 +1145,13 @@ mod tests {
         )
         .await
         .expect("sent");
-        assert!(response.text().await.unwrap().contains("path-key-0123456789abcdef"));
+        assert!(
+            response
+                .text()
+                .await
+                .unwrap()
+                .contains("path-key-0123456789abcdef")
+        );
         let seen = seen.lock().unwrap().join("\n");
         assert!(!seen.contains("path-key"), "{seen}");
         assert!(!seen.contains("query-key"), "{seen}");

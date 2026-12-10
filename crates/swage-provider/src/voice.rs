@@ -209,14 +209,14 @@ impl OpenAiVoiceProvider {
             &self.base_url,
             request,
         )
-            .await
-            .map_err(|error| match error {
-                crate::call_wrapper::SendError::Transport(error) => ProviderError::Network {
-                    provider: self.provider.clone(),
-                    message: error.to_string(),
-                },
-                stopped => stopped.into(),
-            })
+        .await
+        .map_err(|error| match error {
+            crate::call_wrapper::SendError::Transport(error) => ProviderError::Network {
+                provider: self.provider.clone(),
+                message: error.to_string(),
+            },
+            stopped => stopped.into(),
+        })
     }
 
     fn auth_headers(&self) -> HeaderMap {

@@ -3817,8 +3817,21 @@ A request passes the wrappers in file order and its reply in reverse
 header's values are joined with `, `. The URL carries the endpoint origin
 alone. Credential headers and sensitive values are withheld. Other
 headers and body bytes are shown with known transport credential values
-masked. Continuing or returning the visible body bytes unchanged passes
-the original. A change to a masked body or reply part stops the call.
+masked (`call_wrapper::credential_values`): credential headers, the
+address's user and password, and `address_credentials` of the configured
+address `send` is given — each query value and each path segment of at
+least `SHORTEST_ADDRESS_KEY` (16) bytes — which `request_destination` and
+`failure_text` mask too. A value shorter than `SHORTEST_MASKED` (8) bytes is
+withheld as its header only and not searched for. Continuing or returning the visible body bytes unchanged passes
+the original. A change to a masked body or reply part stops the call. Such a refusal
+is told to the call's reader (`ReplyReader::refused`), which records
+`provider_call_stopped` against the last wrapper whose rewrite was taken,
+after the rewrite records. An adapter reports the request it sent
+(`CallObservation::RequestSent`, and for a stream
+`StreamChunk::ProviderRequestSent` where a wrapper replaced the body) only
+as it is handed to the transport (`call_wrapper::send_observed`), with the
+body a wrapper replaced it with (`as_sent`), so a vetoed request is never
+recorded as sent and the inspector shows a rewritten one as it left.
 Request rewrites that set a protected credential, routing, connection,
 framing or masked header stop before the request is sent. A package with
 a wrapper holds no grants, provides nothing else an isolate serves, and
@@ -3842,7 +3855,8 @@ as its failure message; at shutdown the turns are recorded interrupted
 before plugin invocations stop. Each stop records `provider_call_stopped`
 (`stopped_at` `request` or `reply`, `reason`), each request let go
 unchanged `provider_call_admitted`, each request rewrite
-`provider_call_rewritten` (`body` as passed on, `headers` set) and each
+`provider_call_rewritten` (`body` as passed on where the rewrite replaced
+it, otherwise null; `headers` set) and each
 wrapper's reply rewrites one `provider_call_reply_rewritten` (`parts`:
 `part`, `handed`, `passed`); a call that ended with none of these saying
 how — its caller went away, the request could not be sent, the reply
@@ -3855,11 +3869,16 @@ decoding (`masked_run`), so a secret in base64 or cut across two reply
 parts is masked. A client built under a
 wrapper follows no redirect (`http::under_wrapper`, applied by
 `build_provider_client` and `ListingCall::client`). A failure reply's body
-is read through the wrappers within a two-second deadline
-(`http::failure_text`). An adapter gives a wrapper the same time to finish
-a stream whose failure is already known. A successful wrapped stream waits
-for EOF, including after `[DONE]`, and a stop while draining replaces the
-outcome. `GET /api/plugins` carries `provider_calls` (file path, each
+is read within a two-second deadline (`http::failure_text`), wrapped or
+not. Once a stream's provider has given its last word (`[DONE]`,
+`message_stop`, `response.completed`/`incomplete`/`failed`, a Gemini
+finish reason), `http::end_reply` settles it: unwrapped at once; wrapped,
+after reading the rest of the body for up to `WRAPPED_END_LIMIT` (ten
+seconds) when the reply finished, or `FAILURE_DRAIN_LIMIT` (two seconds)
+when the adapter already knows it failed. Only a wrapper's stop met in
+that rest, past any other read error, replaces the outcome; a read that
+fails or runs out of time leaves the provider's word, so a finished reply
+is never retried or failed over for what followed it. `GET /api/plugins` carries `provider_calls` (file path, each
 placed wrapper with `problem`) for Settings → Providers, read-only.
 `require_runtime_read_only` refuses file-tool writes to the file's path
 under any grant, whether or not it exists, and to the same file under

@@ -477,7 +477,9 @@ async fn a_stop_at_a_finished_replys_end_fails_the_reply() {
 #[tokio::test]
 async fn a_filtered_reply_cut_short_after_its_end_is_not_sent_again() {
     let body = events(
-        &[json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"}}})],
+        &[
+            json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"}}}),
+        ],
         true,
     );
     let (base_url, paths) = endpoint(move |_| {
@@ -498,7 +500,9 @@ async fn a_filtered_reply_cut_short_after_its_end_is_not_sent_again() {
     .await;
     assert_eq!(paths.lock().unwrap().len(), 1, "{chunks:?}");
     assert!(
-        !chunks.iter().any(|chunk| matches!(chunk, StreamChunk::Error { .. })),
+        !chunks
+            .iter()
+            .any(|chunk| matches!(chunk, StreamChunk::Error { .. })),
         "{chunks:?}"
     );
 }
@@ -635,12 +639,10 @@ async fn a_known_failure_is_reported_while_the_body_is_held_open() {
         true,
     ));
     let provider = AnthropicProvider::from_config(config(&base_url, &Arc::new(Probe::default())));
-    let chunks: Vec<_> = tokio::time::timeout(
-        Duration::from_secs(6),
-        provider.stream(request()).collect(),
-    )
-    .await
-    .expect("the known failure is reported within its bound");
+    let chunks: Vec<_> =
+        tokio::time::timeout(Duration::from_secs(6), provider.stream(request()).collect())
+            .await
+            .expect("the known failure is reported within its bound");
     assert!(
         matches!(chunks.last(), Some(StreamChunk::Error { .. })),
         "{chunks:?}"
@@ -657,12 +659,10 @@ async fn a_gemini_finish_reason_settles_a_reply_held_open() {
     ));
     let provider =
         GoogleProvider::from_config(ProviderConfig::new("test-key", "test-model", &base_url));
-    let chunks: Vec<_> = tokio::time::timeout(
-        Duration::from_secs(6),
-        provider.stream(request()).collect(),
-    )
-    .await
-    .expect("the finish reason settles the reply");
+    let chunks: Vec<_> =
+        tokio::time::timeout(Duration::from_secs(6), provider.stream(request()).collect())
+            .await
+            .expect("the finish reason settles the reply");
     assert!(
         matches!(chunks.last(), Some(StreamChunk::Done { .. })),
         "{chunks:?}"
@@ -723,7 +723,10 @@ async fn a_withdrawn_call_sends_nothing_after_its_wrapper_lets_it_go() {
         if !drop_stream {
             let chunks = reading.await.unwrap();
             assert!(
-                matches!(chunks.last(), Some(StreamChunk::ProviderCallStopped { sent: false, .. })),
+                matches!(
+                    chunks.last(),
+                    Some(StreamChunk::ProviderCallStopped { sent: false, .. })
+                ),
                 "{chunks:?}"
             );
         }

@@ -1648,10 +1648,9 @@ impl LlmProvider for AnthropicProvider {
     ) -> Result<Option<u64>, ProviderError> {
         let body = self.build_count_request(request);
         let client = self.make_http_client(false)?;
-        let response: CountTokensResponse =
-            client
-                .post_json(ANTHROPIC_COUNT_TOKENS_PATH, &body, |_| {})
-                .await?;
+        let response: CountTokensResponse = client
+            .post_json(ANTHROPIC_COUNT_TOKENS_PATH, &body, |_| {})
+            .await?;
         Ok(Some(response.input_tokens))
     }
 
