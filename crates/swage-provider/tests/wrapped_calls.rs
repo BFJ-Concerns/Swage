@@ -1059,14 +1059,22 @@ async fn keyed_call(
     (sent.into_inner().unwrap(), format!("{outcome:?}"), chunks)
 }
 
+/// An address that refuses every connection, and the socket holding its
+/// port: bound but never listening, so no other test's endpoint can take
+/// the port while it is held.
+fn refusing() -> (tokio::net::TcpSocket, String) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let base_url = format!("http://{}", socket.local_addr().unwrap());
+    (socket, base_url)
+}
+
 /// A request that could not reach its endpoint is never reported as sent,
 /// and its failure names where it went with no key the address carries,
 /// wrapped or not.
 #[tokio::test]
 async fn an_unreachable_endpoint_is_not_sent_to_and_its_failure_names_no_key() {
-    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base_url = format!("http://{}", closed.local_addr().unwrap());
-    drop(closed);
+    let (_closed, base_url) = refusing();
     for (name, build) in adapters() {
         for wrapped in [false, true] {
             let (sent, outcome, chunks) = keyed_call(build, &base_url, wrapped).await;
@@ -1161,9 +1169,7 @@ async fn a_reply_echoing_its_address_hands_on_no_key() {
 /// not sent, by every adapter, wrapped or not.
 #[tokio::test]
 async fn an_unreachable_attempt_is_recorded_as_not_sent() {
-    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base_url = format!("http://{}", closed.local_addr().unwrap());
-    drop(closed);
+    let (_closed, base_url) = refusing();
     for (name, build) in adapters() {
         for wrapped in [false, true] {
             let provider = swage_provider::retry::RetryProvider::new_erased(
