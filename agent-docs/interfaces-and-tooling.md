@@ -2193,6 +2193,7 @@ declared item needs its handler, or loading fails naming it:
 |---|---|
 | `tools` (`name`, `description`, `parameters`) | `swage.provide.tool(name, handler)` |
 | `providers` (`name`, `models_path`, `completion_path`) | `swage.provide.provider(name, { models, request, reply })` |
+| `provider_wrappers` (`name`) | `swage.provide.providerWrapper(name, { request, reply })` |
 | `slots` (`name`) | `swage.provide.slot(name, handler)` |
 | `hooks` (`point`, `mode`: `observe`, `rewrite` or `veto`) | `swage.provide.hook(point, handler)` |
 | `reply_controls` (`name`, `label`, optional `text_label`) | `swage.provide.replyControl(name, handler)` |
@@ -2228,6 +2229,46 @@ installed, serving and enabled there fails the round with `InvalidConfig`
 and sends nothing. A translation that throws is a `ProviderAnomaly`. A
 completion a plugin requests through `swage.complete` cannot be served by
 that plugin's own adapter and is refused.
+
+### Plugin provider call wrappers
+
+A wrapper stands around every HTTP request the gateway sends to a provider
+(`swage_provider::call_wrapper::send`, the one place adapters send from):
+turn rounds, summaries, `swage.complete`, pinned routes, voice, and every
+model listing (`settings/listing_call.rs`, `plugin::provider::discover_models`).
+Codex App Server turns pass none. `provider-calls.toml` in the data root
+(`swage_config::ProviderCallPlacement`: `[[wrappers]]` of `plugin`,
+`wrapper`, `revision`) places them, read once at start; an unreadable file
+or a wrapper placed twice stops the start, an absent one places nothing.
+Startup builds one `plugin::provider_wrapper::InstallCallWrapper` from it,
+sets it on every `ProviderConfig` (`with_call_wrapper`) and on
+`AppState::provider_calls`, and serves it from the plugins once the state
+exists; a call before that is stopped.
+
+A request passes the wrappers in file order and its reply in reverse
+(`ChainedReplies`). Handlers get the `plugin-provider-call` schema's
+`ProviderCallRequest` and `ProviderCallReply` (head, body parts, end, under
+one `call_id`) and answer `continue`, `rewrite` or `veto`; bytes are
+`{ text }` or `{ base64 }`. The URL loses user name, password and fragment;
+headers lose `Authorization`, `Proxy-Authorization`, `Cookie` and any value
+marked sensitive, so an adapter carrying a key under its own header name
+marks it. A package with a wrapper holds no grants and provides nothing
+else an isolate serves; its handlers get a `SecretOnlyHost` where it
+declares secrets.
+
+Any failure stops the call (`ProviderError::CallStopped`, stream chunk
+`ProviderCallStopped`: not retried, not failed over, not counted by the
+circuit breaker): a placement that cannot be met (`placement_problem`:
+not installed, another revision serving, wrapper not declared, did not
+load; enablement is ignored), a handler that throws or answers no decision
+(script error to the log only), or a `veto`. A turn fails with the reason
+as its failure message. Each stop records `provider_call_stopped` and each
+rewrite `provider_call_rewritten` (body as passed on) against the plugin,
+with `call_id`, `wrapper`, `revision`, `provider`, `url`, `turn_id` and
+the session. `GET /api/plugins` carries `provider_calls` (file path, each
+placed wrapper with `problem`) for Settings → Providers, read-only.
+`require_runtime_read_only` refuses file-tool writes to the file under any
+grant; the sandbox binds it read-only where a write grant reaches it.
 
 ### Plugin conversation position
 
