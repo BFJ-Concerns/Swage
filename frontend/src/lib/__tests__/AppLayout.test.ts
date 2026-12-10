@@ -771,8 +771,8 @@ describe("AppLayout shell navigation", () => {
   });
 
   it.each([
-    ["an alias of an offered model", "writer", false, "local/e"],
-    ["a catalogue key another model has as an alias", "local/f", false, "local/f"],
+    ["a switched-off model", "writer", true, ""],
+    ["an offered catalogue key", "local/f", false, "local/f"],
     ["a model no longer offered", "gone", true, ""],
   ])("judges a conversation whose model is %s by the catalogue key it names", (_case, selected, asksForModel, shown) => {
     const startTurn = vi.fn();
@@ -803,7 +803,7 @@ describe("AppLayout shell navigation", () => {
         activeSurface: "conversation",
         onSelectSurface: () => {},
         modelOptions: ["local/e", "local/f"],
-        modelAliases: { writer: "local/e", "local/f": "local/e" },
+        switchedOffModels: ["writer"],
         modelCatalogueReady: true,
         defaultModelId: "local/f",
         agentDefinitions: [],
@@ -818,7 +818,10 @@ describe("AppLayout shell navigation", () => {
     const send = document.querySelector("button.send") as HTMLButtonElement;
     if (asksForModel) {
       expect(picker.value).toBe("");
-      expect(document.querySelector(".model-guidance")?.textContent).toContain("gone");
+      expect(document.querySelector(".model-guidance")?.textContent).toContain(
+        selected === "writer" ? "switched off in Settings" : "no longer offered",
+      );
+      expect(document.querySelector(".model-guidance")?.textContent).toContain(selected);
       expect(send.disabled).toBe(true);
     } else {
       expect(picker.value).toBe(shown);
@@ -920,7 +923,7 @@ describe("AppLayout shell navigation", () => {
 
     expect(startTurn).toHaveBeenCalledWith(
       "Use the new conversation default",
-      "e2e-model",
+      null,
       null,
       null,
     );

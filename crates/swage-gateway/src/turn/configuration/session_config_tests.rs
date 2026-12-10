@@ -276,7 +276,7 @@ fn effective_session_config_uses_known_selected_model_as_default() {
 }
 
 #[test]
-fn effective_session_config_resolves_aliased_selected_model_as_default() {
+fn effective_session_config_does_not_resolve_a_stored_key_as_an_alias() {
     let mut config = swage_config::ResolvedConfig::default();
     config.models.default = "global".to_string();
     config.models.entries.insert(
@@ -297,8 +297,8 @@ fn effective_session_config_resolves_aliased_selected_model_as_default() {
 
     let effective = effective_session_config(config, Some("friendly-conversation"));
 
-    assert_eq!(effective.models.default, "conversation");
-    assert_eq!(effective.default_model_id(), "conversation-wire");
+    assert_eq!(effective.models.default, "friendly-conversation");
+    assert!(effective.models.default_model().is_none());
 }
 
 #[tokio::test]
@@ -572,30 +572,9 @@ async fn a_conversation_on_a_switched_off_model_is_told_so() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_whose_chosen_model_has_gone_is_not_run_on_the_default() {
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("storage"));
-    let topic = storage.general_scope().await.expect("general scope");
-    let session = storage
-        .create_session(swage_storage::NewSession {
-            topic_id: topic.id,
-            agent_id: "reviewer".into(),
-            origin: swage_storage::SessionOrigin::Direct,
-            metadata: None,
-            active_workspace_attachment_id: None,
-        })
-        .await
-        .expect("create session");
-    let session_id = session.id;
-    ThreadStore::create(
-        storage.as_ref(),
-        NewThread {
-            session_id,
-            agent_id: "reviewer".into(),
-        },
-    )
-    .await
-    .expect("create thread");
     storage
         .upsert_agent_definition(swage_storage::NewAgentDefinition {
-            id: session.agent_id.clone(),
+            id: "reviewer".into(),
             topic_id: None,
             display_name: "Agent".into(),
             description: String::new(),
@@ -609,17 +588,82 @@ async fn an_agent_whose_chosen_model_has_gone_is_not_run_on_the_default() {
         .await
         .expect("store the definition");
 
-    let (outcome, asked) =
-        send_under(storage, session_id, catalogue_with_switched_off_model()).await;
+    let root = tempfile::tempdir().unwrap();
+    let config = catalogue_with_switched_off_model();
+    let session = crate::service::ConversationService::new(storage.clone(), storage.clone())
+        .with_config(config.clone(), root.path().into())
+        .create_conversation_from_request(
+            swage_protocol::client::conversation::CreateConversationRequest {
+                agent_id: Some("reviewer".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create an unpinned conversation");
+    assert!(session.selected_model_id.is_none());
+    let (outcome, asked) = send_under(storage, session.id, config).await;
 
     let error = outcome.expect_err("the turn is refused");
     assert!(
         matches!(&error, GatewayError::ValidationError(reason)
-            if reason.contains("'gone'") && reason.contains(&session.agent_id)
+            if reason.contains("'gone'") && reason.contains("reviewer")
                 && reason.contains("no longer offered")),
         "{error}"
     );
     assert!(!asked, "the default model is not asked in its place");
+}
+
+#[tokio::test]
+async fn a_withdrawn_configured_default_cannot_send_a_first_turn_to_an_alias() {
+    let (storage, session_id) = make_storage_with_session().await;
+    let mut config = catalogue_with_switched_off_model();
+    config.models.default = "withdrawn".into();
+    config.models.entries.get_mut("default").unwrap().aliases = vec!["withdrawn".into()];
+
+    let (outcome, asked) = send_under(storage, session_id, config).await;
+    assert!(matches!(outcome,
+        Err(GatewayError::ValidationError(reason)) if reason.contains("'withdrawn'") && reason.contains("no longer offered")
+    ));
+    assert!(!asked);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_definition_read_failure_refuses_the_turn() {
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let general = storage.general_scope().await.unwrap();
+    let session = storage
+        .create_session(swage_storage::NewSession {
+            topic_id: general.id,
+            agent_id: "reviewer".into(),
+            origin: swage_storage::SessionOrigin::Direct,
+            metadata: None,
+            active_workspace_attachment_id: None,
+        })
+        .await
+        .unwrap();
+    ThreadStore::create(
+        storage.as_ref(),
+        NewThread {
+            session_id: session.id,
+            agent_id: session.agent_id,
+        },
+    )
+    .await
+    .unwrap();
+    storage
+        .with_conn(|conn| {
+            conn.execute_batch("ALTER TABLE agent_definitions RENAME TO unavailable_definitions")
+        })
+        .await
+        .unwrap();
+
+    let (outcome, asked) =
+        send_under(storage, session.id, catalogue_with_switched_off_model()).await;
+    assert!(
+        matches!(outcome, Err(GatewayError::Storage(_))),
+        "{outcome:?}"
+    );
+    assert!(!asked);
 }
 
 /// A conversation started with no model of its own keeps the one its first
@@ -647,6 +691,7 @@ async fn a_conversation_without_a_chosen_model_keeps_the_one_it_started_on() {
         "replacement".to_string(),
         swage_config::ModelEndpointConfig {
             model_id: "replacement-wire".to_string(),
+            aliases: vec!["default".into()],
             ..Default::default()
         },
     );

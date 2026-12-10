@@ -498,9 +498,8 @@ pub(crate) fn load_session_config(
 /// delegation from a conversation and one sent through the messages API
 /// select the same model and provider for the same agent.
 ///
-/// A definition that fails to resolve falls open to the file configuration:
-/// a broken definition must not brick the agent. A present but invalid scope
-/// file still fails.
+/// A definition that fails to resolve or a scope file that fails to load
+/// prevents the agent from running.
 ///
 /// `instructions`, when given, stand in for the definition's own for this
 /// one run (a plugin's turn that names its own); with no definition to
@@ -513,41 +512,34 @@ pub(crate) async fn load_agent_config(
     instructions: Option<&str>,
 ) -> Result<swage_config::ResolvedConfig, GatewayError> {
     let config = load_session_config(state, scope, agent_id)?;
+    apply_stored_agent_definition(state, config, agent_id, topic_id, instructions).await
+}
+
+pub(crate) async fn apply_stored_agent_definition(
+    state: &AppState,
+    config: swage_config::ResolvedConfig,
+    agent_id: &str,
+    topic_id: Uuid,
+    instructions: Option<&str>,
+) -> Result<swage_config::ResolvedConfig, GatewayError> {
     let resolved = crate::service::resolve_effective_agent_definition(
         state.storage.as_ref(),
         agent_id,
         topic_id,
     )
-    .await;
-    if let Some(instructions) = instructions {
-        let mut definition = match resolved {
-            Ok(Some(definition)) => definition.definition,
-            Ok(None) => {
-                return Err(GatewayError::ConfigError(format!(
-                    "agent {agent_id} has no definition whose instructions this turn could replace"
-                )));
-            }
-            Err(error) => {
-                return Err(GatewayError::ConfigError(format!(
-                    "agent {agent_id}'s definition could not be read, so this turn's instructions cannot stand in for it: {error}"
-                )));
-            }
-        };
-        instructions.clone_into(&mut definition.instructions);
-        return Ok(apply_agent_definition(config, &definition));
-    }
-    match resolved {
-        Ok(Some(definition)) => Ok(apply_agent_definition(config, &definition.definition)),
-        Ok(None) => Ok(config),
-        Err(error) => {
-            tracing::warn!(
-                agent_id,
-                %error,
-                "failed to resolve the agent definition; using file config alone"
-            );
-            Ok(config)
+    .await?;
+    if let Some(mut resolved) = resolved {
+        if let Some(instructions) = instructions {
+            instructions.clone_into(&mut resolved.definition.instructions);
         }
+        return Ok(apply_agent_definition(config, &resolved.definition));
     }
+    if instructions.is_some() {
+        return Err(GatewayError::ConfigError(format!(
+            "agent {agent_id} has no definition whose instructions this turn could replace"
+        )));
+    }
+    Ok(config)
 }
 
 /// Model settings shared by workflow admission and the turn it dispatches.
@@ -576,6 +568,7 @@ impl WorkflowModelCatalogue {
 pub(crate) struct WorkflowTurnModel {
     pub(crate) catalogue: WorkflowModelCatalogue,
     pub(crate) key: Option<String>,
+    pub(crate) refusal: Option<GatewayError>,
     pub(crate) source: &'static str,
 }
 
@@ -625,15 +618,7 @@ pub(crate) fn apply_agent_definition(
         .as_deref()
         .filter(|id| !id.trim().is_empty())
     {
-        if config.models.entries.contains_key(model_id) {
-            config.models.default = model_id.to_string();
-        } else {
-            tracing::warn!(
-                agent_id = %definition.id,
-                model_id,
-                "agent definition prefers an unconfigured model; keeping the resolved default"
-            );
-        }
+        config.models.default = model_id.to_owned();
     }
 
     let overlay = definition.tool_permissions.as_ref().and_then(|value| {
@@ -692,12 +677,12 @@ pub(crate) fn apply_task_definition(
         .as_deref()
         .filter(|v| !v.trim().is_empty())
     {
-        if !config.models.entries.contains_key(model) {
-            return Err(GatewayError::ValidationError(format!(
-                "task definition '{}' prefers unconfigured model '{model}'",
-                definition.id
-            )));
-        }
+        ensure_model_offered(
+            &config.models,
+            model,
+            &format!("The model configured for task '{}'", definition.id),
+            "Choose an offered model in the task definition.",
+        )?;
         config.models.default = model.to_owned();
     }
     if let Some(value) = &definition.tool_permissions {
@@ -908,6 +893,11 @@ pub(crate) fn resolve_requested_turn_model(
     config: &swage_config::ResolvedConfig,
     requested_model: &str,
 ) -> Result<String, GatewayError> {
+    if config.models.withheld.contains_key(requested_model) {
+        return Err(GatewayError::ValidationError(format!(
+            "unknown model '{requested_model}': it is switched off in Settings. Choose an offered model."
+        )));
+    }
     config
         .models
         .lookup(requested_model)
@@ -927,87 +917,56 @@ pub(crate) fn resolve_requested_turn_model(
         })
 }
 
+/// Use the stored catalogue key as the default. An offered model's alias
+/// cannot take over a stored selection.
 pub(crate) fn effective_session_config(
     mut config: swage_config::ResolvedConfig,
     selected_model_id: Option<&str>,
 ) -> swage_config::ResolvedConfig {
-    let Some(selected_model_id) = selected_model_id.filter(|model_id| !model_id.trim().is_empty())
-    else {
-        return config;
-    };
-
-    if let Some(model_id) = resolve_model_catalogue_entry(&config.models, selected_model_id)
-        .map(|(model_id, _)| model_id.to_string())
-    {
-        config.models.default = model_id;
-    } else {
-        tracing::warn!(
-            selected_model_id,
-            default_model_id = %config.models.default,
-            "Conversation selected an unknown model; falling back to the configured default"
-        );
+    if let Some(key) = selected_model_id.filter(|key| !key.trim().is_empty()) {
+        config.models.default = key.to_owned();
     }
     config
 }
 
-pub(super) fn ensure_selected_model_available(
-    state: &AppState,
-    config: &swage_config::ResolvedConfig,
-    selected_model_id: Option<&str>,
-    session_id: Uuid,
+pub(crate) fn ensure_model_offered(
+    models: &swage_config::ModelCatalogConfig,
+    key: &str,
+    subject: &str,
+    remedy: &str,
 ) -> Result<(), GatewayError> {
-    let Some(selected_model_id) = selected_model_id.filter(|model_id| !model_id.trim().is_empty())
-    else {
-        return Ok(());
-    };
-
-    if resolve_model_catalogue_entry(&config.models, selected_model_id).is_some() {
+    if models.entries.contains_key(key) {
         return Ok(());
     }
-
-    if state.restart_required() {
-        return Err(GatewayError::ConfigError(format!(
-            "Conversation {session_id} selected model '{selected_model_id}', but the running gateway has not loaded that model. Restart the gateway to apply the saved provider/model settings, or choose a model that existed before the last settings save."
-        )));
-    }
-
-    // The conversation's model is not sent on to another one nobody chose.
     Err(GatewayError::ValidationError(format!(
-        "This conversation's model '{selected_model_id}' is {}. Choose another model for the \
-         conversation and send the message again.",
-        model_unavailable_reason(&config.models, selected_model_id)
+        "{subject} '{key}' is {}. {remedy}",
+        model_unavailable_reason(models, key)
     )))
 }
 
-/// The refusal owed where `agent_id`'s definition chooses a model the
-/// catalogue no longer offers, so that its turn is not served by the
-/// default model in its place. A definition that cannot be read is judged
-/// where the turn's configuration is loaded.
-pub(crate) async fn unavailable_definition_model(
-    state: &AppState,
-    agent_id: &str,
-    topic_id: Uuid,
-    models: &swage_config::ModelCatalogConfig,
-) -> Option<String> {
-    let definition = crate::service::resolve_effective_agent_definition(
-        state.storage.as_ref(),
-        agent_id,
-        topic_id,
-    )
-    .await
-    .ok()
-    .flatten()?;
-    let model = definition
-        .definition
-        .model_id
-        .filter(|model| !model.trim().is_empty())?;
-    (!models.entries.contains_key(&model)).then(|| {
-        format!(
-            "Agent '{agent_id}' is set to use model '{model}', which is {}. Choose another \
-             model for the agent, or for this conversation, and send the message again.",
-            model_unavailable_reason(models, &model)
-        )
-    })
+pub(crate) fn conversation_model_config(
+    config: swage_config::ResolvedConfig,
+    session: &swage_storage::Session,
+) -> Result<swage_config::ResolvedConfig, GatewayError> {
+    let selected = session
+        .selected_model_id
+        .as_deref()
+        .filter(|key| !key.trim().is_empty());
+    let config = effective_session_config(config, selected);
+    if !config.models.default.is_empty() {
+        let subject = if selected.is_some() {
+            "This conversation's model".to_owned()
+        } else {
+            format!("The model configured for agent '{}'", session.agent_id)
+        };
+        ensure_model_offered(
+            &config.models,
+            &config.models.default,
+            &subject,
+            "Choose another model for the conversation and send the message again.",
+        )?;
+    }
+    Ok(config)
 }
 
 /// Why the catalogue does not offer `model_key`, in words that end a
@@ -1019,7 +978,7 @@ pub(crate) fn model_unavailable_reason(
     if models.withheld.contains_key(model_key) {
         "switched off in Settings"
     } else {
-        "no longer offered: its provider's listing no longer names it, or it was removed"
+        "no longer offered"
     }
 }
 
@@ -1387,16 +1346,12 @@ mod tests {
     }
 
     #[test]
-    fn unconfigured_model_preference_is_ignored() {
+    fn an_unoffered_agent_model_remains_the_configured_choice() {
         let config = swage_config::ResolvedConfig::default();
-        let default_before = config.models.default.clone();
-
         let applied =
             apply_agent_definition(config, &definition_with("", Some("no-such-model"), None));
-        assert_eq!(
-            applied.models.default, default_before,
-            "a preference for an absent model must not break the session"
-        );
+        assert_eq!(applied.models.default, "no-such-model");
+        assert!(applied.models.default_model().is_none());
     }
 
     #[test]

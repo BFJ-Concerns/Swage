@@ -587,6 +587,41 @@
       ],
       "type": "object"
     },
+    "ConversationModelCatalogue": {
+      "description": "The model choices and default available to a conversation in this scope.",
+      "properties": {
+        "configuration_error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "default_model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "offered": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Offered catalogue keys and their display names.",
+          "type": "object"
+        },
+        "switched_off": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "offered",
+        "switched_off"
+      ],
+      "type": "object"
+    },
     "CreateAgentDefinitionRequest": {
       "description": "Whole definition supplied when creating a durable agent.",
       "properties": {
@@ -946,6 +981,16 @@
         },
         "is_builtin": {
           "type": "boolean"
+        },
+        "model_catalogue": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConversationModelCatalogue"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "model_id": {
           "type": [

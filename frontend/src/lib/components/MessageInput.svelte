@@ -22,6 +22,7 @@
     modelNames?: Record<string, string>;
     /** The conversation's own model where the catalogue no longer offers it. */
     unavailableModel?: string | null;
+    switchedOffModels?: string[];
     modelCatalogueReady?: boolean;
     topicConfigurationError?: string | null;
     onNavigate?: (path: string) => void;
@@ -37,6 +38,7 @@
     modelOptions = [],
     modelNames = {},
     unavailableModel = null,
+    switchedOffModels = [],
     modelCatalogueReady = false,
     topicConfigurationError = null,
     onNavigate,
@@ -48,8 +50,10 @@
 
   let modelOverride = $state("");
   const hasNoConfiguredModels = $derived(modelCatalogueReady && modelOptions.length === 0);
-  // A conversation whose model has gone sends nothing until another is chosen.
-  const modelChoiceNeeded = $derived(unavailableModel !== null && !modelOverride);
+  const offeredOverride = $derived(modelOptions.includes(modelOverride) ? modelOverride : "");
+  const missingModel = $derived(modelOverride ? (offeredOverride ? null : modelOverride) : unavailableModel);
+  const modelChoiceNeeded = $derived(missingModel !== null);
+  const modelSwitchedOff = $derived(missingModel !== null && switchedOffModels.includes(missingModel));
   const modelUnavailable = $derived(topicConfigurationError !== null || hasNoConfiguredModels || modelChoiceNeeded);
 
   /** Each model by its listing's name, with its key beside a name two models share. */
@@ -70,12 +74,12 @@
   const preferredModel = $derived(canSelectAgent
     ? agentDefinitions.find((definition) => definition.id === selectedAgentId)?.model_id
     : undefined);
-  const modelFallback = $derived(unavailableModel ? "" : preferredModel && modelOptions.includes(preferredModel)
+  const modelFallback = $derived(modelChoiceNeeded ? "" : preferredModel && modelOptions.includes(preferredModel)
     ? preferredModel
     : selectedModelId ?? modelOptions[0] ?? "");
-  const selectedModel = $derived(modelOverride || modelFallback);
+  const selectedModel = $derived(offeredOverride || modelFallback);
   let modelSessionId = $state<string | null | undefined>(undefined);
-  let modelDefaultId = $state<string | null | undefined>(undefined);
+  let modelAgentId = $state<string | undefined>(undefined);
 
   // The composer's attachments. Images are a draft that travels with the
   // next message. Files, and the text files of a chosen folder, register at
@@ -188,10 +192,10 @@
   // The session files register against: the one in view, or one created
   // for them when the composer stands on none.
   async function targetSession(): Promise<string | null> {
+    if (modelUnavailable) return null;
     if (sessionId) return sessionId;
     creatingSession = true;
-    const requestedModel = canSelectAgent && selectedAgentId ? modelOverride : selectedModel;
-    const created = await store?.ensureConversation?.(requestedModel || null, selectedAgentId || null, selectedEffort || null) ?? null;
+    const created = await store?.ensureConversation?.(offeredOverride || null, selectedAgentId || null, selectedEffort || null) ?? null;
     await tick();
     settleCreation(created);
     return created;
@@ -323,11 +327,12 @@
   });
 
   $effect(() => {
-    if (sessionId !== modelSessionId || (!canSelectAgent && selectedModelId !== modelDefaultId) ||
-        (modelOverride && !modelOptions.includes(modelOverride))) {
+    if (sessionId !== modelSessionId || (canSelectAgent && selectedAgentId !== modelAgentId)) {
       modelOverride = "";
       modelSessionId = sessionId;
-      modelDefaultId = selectedModelId;
+      modelAgentId = selectedAgentId;
+    } else if (sessionId && offeredOverride === selectedModelId) {
+      modelOverride = "";
     }
   });
 
@@ -366,11 +371,8 @@
   });
 
   export function sendRequest(text: string, attachments?: MessageAttachment[]) {
-    // A model is sent only where the person chose one, or where a new
-    // conversation starts on the model shown; an existing conversation
-    // otherwise runs on its own model, never on the one the menu falls back to.
-    const requestedModel = (canSelectAgent && selectedAgentId) || sessionId ? modelOverride : selectedModel;
-    const model = requestedModel || null;
+    if (modelUnavailable) return;
+    const model = offeredOverride || null;
     const agent = selectedAgentId || null;
     const effort = selectedEffort || null;
     return attachments?.length
@@ -528,7 +530,8 @@
       <p class="model-guidance configuration-error" role="alert">{topicConfigurationError}</p>
     {:else if modelChoiceNeeded}
       <p class="model-guidance configuration-error" role="alert">
-        This conversation's model, {unavailableModel}, is no longer offered. Choose another model to send your message.
+        Model {missingModel} is {modelSwitchedOff ? "switched off in Settings" : "no longer offered"}.
+        {hasNoConfiguredModels ? "Offer a model in Settings to send your message." : "Choose another model to send your message."}
       </p>
     {:else if hasNoConfiguredModels}
       <p class="model-guidance">

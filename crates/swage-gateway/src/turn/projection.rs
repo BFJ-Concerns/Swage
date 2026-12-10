@@ -38,6 +38,7 @@ pub(super) struct TurnProjection<'a> {
     pub(super) activity_tracker: &'a ActivityTracker,
     pub(super) pricing_config: &'a PricingConfig,
     pub(super) model_name: &'a str,
+    pub(super) initial_model: Option<&'a str>,
     /// The configured provider and endpoint serving the turn, named in the
     /// error a provider failure shows.
     pub(super) provider_route: Option<&'a str>,
@@ -89,6 +90,7 @@ pub(super) async fn project_agent_events(
         activity_tracker,
         pricing_config,
         model_name,
+        initial_model,
         provider_route,
         workflow_observer,
     } = projection;
@@ -110,6 +112,23 @@ pub(super) async fn project_agent_events(
             AgentEvent::TurnStarted {
                 turn_id: started_id,
             } => {
+                if let Some(model) = initial_model.filter(|_| turn_id.is_none()) {
+                    match state
+                        .storage
+                        .initialise_session_selected_model(session_id, model.to_owned())
+                        .await
+                    {
+                        Ok(true) => {
+                            crate::service::announce_session_updated(&state.broadcast, session_id)
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            record_integrity_lost.get_or_insert(format!(
+                                "could not pin the conversation's first model: {error}"
+                            ));
+                        }
+                    }
+                }
                 turn_id = Some(started_id);
                 // Record the turn_id in the tracing span now that the agent
                 // has created the Turn record.

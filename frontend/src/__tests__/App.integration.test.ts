@@ -1365,7 +1365,7 @@ describe("App", () => {
     expect(surfaceNavigation?.parentElement?.textContent).toContain("MANAGED");
   });
 
-  it.each(["topic-a", "topic-b"])("preselects and submits %s's model for a fresh session", async (model) => {
+  it.each(["topic-a", "topic-b"])("shows %s's default without requesting it explicitly", async (model) => {
     const selectedTopic = makeTopic({ effective_default_model: model });
     vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([selectedTopic]);
     vi.mocked(conversationsApi.listConversations).mockResolvedValue([]);
@@ -1373,6 +1373,16 @@ describe("App", () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(makeSettings({
       global: entry, "topic-a": entry,
     }));
+    vi.mocked(agentDefinitionsApi.listEffectiveAgentDefinitions).mockResolvedValue([
+      makeAgentDefinition({
+        id: "gateway",
+        model_catalogue: {
+          offered: { global: "Global", [model]: "Topic default", "scoped-alternative": "Scoped alternative" },
+          default_model: model,
+          switched_off: [],
+        },
+      }),
+    ]);
     vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
       id: "created-topic-session", topic_id: selectedTopic.id, agent_id: "gateway",
       agent_display_name: "Swage default",
@@ -1383,6 +1393,7 @@ describe("App", () => {
     await startSessionInTopic(selectedTopic.id);
     const picker = document.querySelector<HTMLSelectElement>('[aria-label="Model"]');
     expect(picker?.value).toBe(model);
+    expect(Array.from(picker!.options, (option) => option.value)).toContain("scoped-alternative");
     const textarea = document.querySelector("textarea")!;
     flushSync(() => {
       textarea.value = "Use the topic model";
@@ -1390,7 +1401,7 @@ describe("App", () => {
     });
     flushSync(() => (document.querySelector(".action.send") as HTMLButtonElement).click());
     await settleUi();
-    expect(conversationsApi.createConversation).toHaveBeenCalledWith(selectedTopic.id, model, null, null);
+    expect(conversationsApi.createConversation).toHaveBeenCalledWith(selectedTopic.id, null, null, null);
   });
 
   it.each([
@@ -1435,7 +1446,7 @@ describe("App", () => {
     flushSync(() => send.click());
     flushSync(() => textarea.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
     await settleUi();
-    if (model) expect(conversationsApi.createConversation).toHaveBeenCalledWith(selectedTopic.id, "global", null, null);
+    if (model) expect(conversationsApi.createConversation).toHaveBeenCalledWith(selectedTopic.id, null, null, null);
     else expect(conversationsApi.createConversation).not.toHaveBeenCalled();
   });
 
@@ -1476,7 +1487,7 @@ describe("App", () => {
     });
     flushSync(() => document.querySelector<HTMLButtonElement>(".action.send")!.click());
     await settleUi();
-    expect(conversationsApi.createConversation).toHaveBeenCalledWith(topic.id, "new-model", null, null);
+    expect(conversationsApi.createConversation).toHaveBeenCalledWith(topic.id, null, null, null);
   });
 
   function sendDraft() {
@@ -1535,7 +1546,7 @@ describe("App", () => {
 
     await settleUi();
     expect(conversationsApi.createConversation).toHaveBeenCalledWith(
-      defaultTopic.id, "local:reasoning", null, null,
+      defaultTopic.id, null, null, null,
     );
     expect(websocketHarness.client.connect).toHaveBeenCalledTimes(1);
     expect(websocketHarness.client.connect).toHaveBeenCalledWith("conv-new");

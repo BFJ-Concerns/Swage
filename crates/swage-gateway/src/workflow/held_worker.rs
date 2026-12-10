@@ -131,18 +131,10 @@ pub(super) async fn resolve_held_worker_open(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("topic {topic_id} no longer exists"))?;
-    let mut config = crate::turn::load_session_config(state, &topic.location(), agent_id)
-        .map_err(|error| error.to_string())?;
-    if let Some(definition) = crate::service::resolve_effective_agent_definition(
-        state.storage.as_ref(),
-        agent_id,
-        topic_id,
-    )
-    .await
-    .map_err(|error| error.to_string())?
-    {
-        config = crate::turn::apply_agent_definition(config, &definition.definition);
-    }
+    let mut config =
+        crate::turn::load_agent_config(state, &topic.location(), agent_id, topic_id, None)
+            .await
+            .map_err(|error| error.to_string())?;
     if let Some(task) = open.task.as_deref() {
         let definition = crate::service::resolve_task_definition(state.storage.as_ref(), task)
             .await
@@ -159,7 +151,17 @@ pub(super) async fn resolve_held_worker_open(
             crate::turn::resolve_requested_turn_model(&config, model)
                 .map_err(|error| error.to_string())?,
         ),
-        None => Some(config.models.default.clone()).filter(|model| !model.is_empty()),
+        None if config.models.default.is_empty() => None,
+        None => {
+            crate::turn::ensure_model_offered(
+                &config.models,
+                &config.models.default,
+                "The held worker's configured model",
+                "Open a worker with an offered model.",
+            )
+            .map_err(|error| error.to_string())?;
+            Some(config.models.default.clone())
+        }
     };
     open.fallback_model = open
         .fallback_model

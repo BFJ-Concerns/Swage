@@ -927,6 +927,26 @@ impl SessionStore for MockStorage {
         Ok(s)
     }
 
+    async fn create_conversation_session(
+        &self,
+        session: NewSession,
+        selected_model_id: Option<String>,
+    ) -> Result<Session, StorageError> {
+        let session = self.create_session(session).await?;
+        let session = self
+            .set_session_selected_model(session.id, selected_model_id)
+            .await?;
+        ThreadStore::create(
+            self,
+            NewThread {
+                session_id: session.id,
+                agent_id: session.agent_id.clone(),
+            },
+        )
+        .await?;
+        Ok(session)
+    }
+
     async fn list_recent_sessions(
         &self,
         listing: swage_storage::SessionListing,
@@ -1183,6 +1203,27 @@ impl SessionStore for MockStorage {
         session.selected_model_id = selected_model_id;
         session.updated_at = chrono::Utc::now();
         Ok(session.clone())
+    }
+
+    async fn initialise_session_selected_model(
+        &self,
+        id: Uuid,
+        model_key: String,
+    ) -> Result<bool, StorageError> {
+        let mut db = self.db.lock().await;
+        let Some(session) = db.sessions.get_mut(&id) else {
+            return Ok(false);
+        };
+        if session
+            .selected_model_id
+            .as_deref()
+            .is_some_and(|key| !key.trim().is_empty())
+        {
+            return Ok(false);
+        }
+        session.selected_model_id = Some(model_key);
+        session.updated_at = chrono::Utc::now();
+        Ok(true)
     }
 
     async fn set_session_permission_preset(

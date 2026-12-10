@@ -283,6 +283,45 @@ pub(super) fn mask_metadata(json: &mut String, secrets: &[String]) {
 // SessionStore
 // ---------------------------------------------------------------------------
 
+fn insert_session(
+    conn: &rusqlite::Connection,
+    session: &NewSession,
+    metadata_json: Option<String>,
+    dispatch_bounds_json: String,
+    selection_json: Option<String>,
+    selected_model_id: Option<String>,
+) -> rusqlite::Result<Session> {
+    let id = Uuid::new_v4();
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+
+    conn.execute(
+        "INSERT INTO sessions (id, topic_id, agent_id, metadata_json, active_workspace_attachment_id, created_at, updated_at, origin_kind, origin_source_id, dispatch_bounds_json, delegated_selection_json, selected_model_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            id.to_string(),
+            session.topic_id.to_string(),
+            &session.agent_id,
+            &metadata_json,
+            session
+                .active_workspace_attachment_id
+                .map(|id| id.to_string()),
+            &now_str,
+            session.origin.kind(),
+            session.origin.source_id().map(|id| id.to_string()),
+            dispatch_bounds_json,
+            selection_json,
+            selected_model_id,
+        ],
+    )?;
+
+    conn.query_row(
+        &format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1"),
+        [id.to_string()],
+        row_to_session,
+    )
+}
+
 #[async_trait]
 impl SessionStore for SqliteStorage {
     async fn create_session_with_runtime(
@@ -295,34 +334,45 @@ impl SessionStore for SqliteStorage {
         let selection_json = serialise_optional(runtime.delegated_selection.as_ref())?;
         let metadata_json = serialise_optional(session.metadata.as_ref())?;
         self.with_conn(|conn| {
-            let id = Uuid::new_v4();
-            let now = Utc::now();
-            let now_str = now.to_rfc3339();
-
-            conn.execute(
-                "INSERT INTO sessions (id, topic_id, agent_id, metadata_json, active_workspace_attachment_id, created_at, updated_at, origin_kind, origin_source_id, dispatch_bounds_json, delegated_selection_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, ?10)",
-                params![
-                    id.to_string(),
-                    session.topic_id.to_string(),
-                    &session.agent_id,
-                    &metadata_json,
-                    session
-                        .active_workspace_attachment_id
-                        .map(|id| id.to_string()),
-                    &now_str,
-                    session.origin.kind(),
-                    session.origin.source_id().map(|id| id.to_string()),
-                    dispatch_bounds_json,
-                    selection_json,
-                ],
-            )?;
-
-            conn.query_row(
-                &format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1"),
-                [id.to_string()],
-                row_to_session,
+            insert_session(
+                conn,
+                &session,
+                metadata_json,
+                dispatch_bounds_json,
+                selection_json,
+                None,
             )
+        })
+        .await
+    }
+
+    async fn create_conversation_session(
+        &self,
+        session: NewSession,
+        selected_model_id: Option<String>,
+    ) -> Result<Session, StorageError> {
+        let dispatch_bounds_json = serde_json::to_string(&crate::SessionDispatchBounds::default())
+            .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
+        let metadata_json = serialise_optional(session.metadata.as_ref())?;
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let inserted = insert_session(
+                &tx,
+                &session,
+                metadata_json,
+                dispatch_bounds_json,
+                None,
+                selected_model_id,
+            )?;
+            super::thread::insert_thread(
+                &tx,
+                crate::NewThread {
+                    session_id: inserted.id,
+                    agent_id: session.agent_id,
+                },
+            )?;
+            tx.commit()?;
+            Ok(inserted)
         })
         .await
     }
@@ -613,6 +663,22 @@ impl SessionStore for SqliteStorage {
             })
     }
 
+    async fn initialise_session_selected_model(
+        &self,
+        id: Uuid,
+        model_key: String,
+    ) -> Result<bool, StorageError> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE sessions SET selected_model_id = ?2, updated_at = ?3
+                 WHERE id = ?1 AND (selected_model_id IS NULL OR trim(selected_model_id) = '')",
+                params![id.to_string(), model_key, Utc::now().to_rfc3339()],
+            )
+            .map(|affected| affected != 0)
+        })
+        .await
+    }
+
     async fn set_session_permission_preset(
         &self,
         id: Uuid,
@@ -710,6 +776,55 @@ mod tests {
             .await
             .unwrap();
         (storage, topic.id)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn conversation_creation_rolls_back_when_the_root_thread_cannot_be_inserted() {
+        let (storage, topic_id) = make_storage_with_topic().await;
+        storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER refuse_thread BEFORE INSERT ON threads
+             BEGIN SELECT RAISE(ABORT, 'thread insert refused'); END;",
+                )
+            })
+            .await
+            .unwrap();
+
+        assert!(
+            storage
+                .create_conversation_session(new_session(topic_id), Some("chosen".into()))
+                .await
+                .is_err()
+        );
+        assert!(storage.list_by_topic(topic_id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn initialising_the_first_model_preserves_a_newer_choice() {
+        let (storage, topic_id) = make_storage_with_topic().await;
+        let session = storage.create_session(new_session(topic_id)).await.unwrap();
+        storage
+            .set_session_selected_model(session.id, Some("newer".into()))
+            .await
+            .unwrap();
+
+        assert!(
+            !storage
+                .initialise_session_selected_model(session.id, "first-turn".into())
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            storage
+                .get_session(session.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .selected_model_id
+                .as_deref(),
+            Some("newer")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

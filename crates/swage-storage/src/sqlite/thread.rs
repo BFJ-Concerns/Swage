@@ -298,38 +298,42 @@ impl std::error::Error for StrError {}
 // ThreadStore
 // ---------------------------------------------------------------------------
 
+pub(super) fn insert_thread(
+    conn: &rusqlite::Connection,
+    thread: NewThread,
+) -> rusqlite::Result<Thread> {
+    let id = Uuid::new_v4();
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+    // New threads always start idle; callers transition state explicitly.
+    let state = ThreadState::Idle;
+
+    conn.execute(
+        "INSERT INTO threads (id, session_id, agent_id, state, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+        params![
+            id.to_string(),
+            thread.session_id.to_string(),
+            &thread.agent_id,
+            state.to_string(),
+            &now_str,
+        ],
+    )?;
+
+    Ok(Thread {
+        id,
+        session_id: thread.session_id,
+        agent_id: thread.agent_id,
+        state,
+        created_at: now,
+        updated_at: now,
+    })
+}
+
 #[async_trait]
 impl ThreadStore for SqliteStorage {
     async fn create(&self, thread: NewThread) -> Result<Thread, StorageError> {
-        self.with_conn(|conn| {
-            let id = Uuid::new_v4();
-            let now = Utc::now();
-            let now_str = now.to_rfc3339();
-            // New threads always start idle; callers transition state explicitly.
-            let state = ThreadState::Idle;
-
-            conn.execute(
-                "INSERT INTO threads (id, session_id, agent_id, state, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-                params![
-                    id.to_string(),
-                    thread.session_id.to_string(),
-                    &thread.agent_id,
-                    state.to_string(),
-                    &now_str,
-                ],
-            )?;
-
-            Ok(Thread {
-                id,
-                session_id: thread.session_id,
-                agent_id: thread.agent_id,
-                state,
-                created_at: now,
-                updated_at: now,
-            })
-        })
-        .await
+        self.with_conn(|conn| insert_thread(conn, thread)).await
     }
 
     async fn get(&self, id: Uuid) -> Result<Option<Thread>, StorageError> {

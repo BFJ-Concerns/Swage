@@ -478,6 +478,17 @@ pub enum EffectiveAgentDefinitionSourceScope {
     Topic,
 }
 
+/// The model choices and default available to a conversation in this scope.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ConversationModelCatalogue {
+    /// Offered catalogue keys and their display names.
+    pub offered: std::collections::BTreeMap<String, String>,
+    pub switched_off: Vec<String>,
+    pub default_model: Option<String>,
+    pub configuration_error: Option<String>,
+}
+
 /// An agent definition available when creating a session in one topic.
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
@@ -498,6 +509,7 @@ pub struct EffectiveAgentDefinitionResponse {
     /// Whether the picker offers it for a new session; a platform agent that
     /// runs only where the platform runs it is listed but not offered.
     pub selectable: bool,
+    pub model_catalogue: Option<ConversationModelCatalogue>,
     pub source_scope: EffectiveAgentDefinitionSourceScope,
 }
 

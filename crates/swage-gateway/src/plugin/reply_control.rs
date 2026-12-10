@@ -593,8 +593,8 @@ async fn session_config(
         crate::turn::resolve_turn_admission_config(state, &topic.location(), session, None)
             .await
             .map_err(|error| ReplyControlError::Internal(error.to_string()))?;
-    let config =
-        crate::turn::effective_session_config(config, session.selected_model_id.as_deref());
+    let config = crate::turn::conversation_model_config(config, session)
+        .map_err(|error| ReplyControlError::Internal(error.to_string()))?;
     Ok((topic, config))
 }
 

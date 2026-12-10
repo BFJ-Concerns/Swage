@@ -558,8 +558,20 @@ export function createConversationStore(
 
   async function readConversationList(topicId: string | null): Promise<void> {
     const generation = ++listGeneration;
+    const opened = get(activeConversationStore);
     const list = await api.listConversations(topicId);
-    if (generation === listGeneration) conversationsStore.set(sortByRecency(list));
+    if (generation !== listGeneration) return;
+    conversationsStore.set(sortByRecency(list));
+
+    // The list receives the session's pin even while the socket owns the
+    // open transcript. Keep its model in step without replacing its messages.
+    const summary = list.find((row) => row.id === opened?.id);
+    const active = get(activeConversationStore);
+    if (summary && active && active.id === summary.id &&
+        active.selected_model_id === opened?.selected_model_id &&
+        (active.selected_model_id ?? null) !== (summary.selected_model_id ?? null)) {
+      activeConversationStore.set({ ...active, selected_model_id: summary.selected_model_id ?? null });
+    }
   }
 
   return {

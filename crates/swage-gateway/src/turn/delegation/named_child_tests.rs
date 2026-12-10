@@ -872,6 +872,43 @@ async fn continue_child_after_selection_change(invalid_pin: bool, registered: Op
                 .any(|model| model.provider_id == "second")
         );
     }
+    let before_withdrawal = captured.lock().unwrap().len();
+    state
+        .runtime_config
+        .write()
+        .unwrap()
+        .models
+        .entries
+        .remove("original-route");
+    let error = handler
+        .handle_delegation(
+            "a",
+            "continue after withdrawal",
+            Some("retained"),
+            None,
+            None,
+            None,
+            None,
+            Some("held"),
+            DispatchContextComposition::default(),
+            "withdrawn",
+            "root",
+            parent_turn,
+            topic,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+        )
+        .await
+        .err()
+        .expect("withdrawn child model must fail before dispatch");
+    assert!(
+        error
+            .to_string()
+            .contains("The named child's model 'original-route' is no longer offered"),
+        "{error}"
+    );
+    assert_eq!(captured.lock().unwrap().len(), before_withdrawal);
+
     let child = storage
         .list_sessions_by_agent_id("a")
         .await
