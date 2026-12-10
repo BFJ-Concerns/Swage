@@ -159,6 +159,62 @@ impl InstallCallWrapper {
     }
 }
 
+/// The entity kind under which the record keeps what the install placed
+/// around provider calls.
+pub(crate) const PLACEMENT_ENTITY: &str = "provider_call_placement";
+
+/// Record the placement a start read where it is not the one the record
+/// last holds: one `configuration_change` with the prior placement and the
+/// new, so a change made by editing the file between two starts is in the
+/// record as any change of configuration is. A record that holds no
+/// placement stands for one that places nothing, so a root that has never
+/// placed a wrapper records nothing.
+///
+/// A start the record cannot be read or written at goes on, with the
+/// failure in the log: the file, not the record, says what is placed.
+pub(crate) async fn record_placement_read_at_start(
+    storage: &dyn Storage,
+    placement: &ProviderCallPlacement,
+) {
+    let new = serde_json::to_value(placement).expect("a placement serialises");
+    let last = storage
+        .list_audit_events_filtered(swage_storage::model::AuditEventFilter {
+            entity_kind: Some(PLACEMENT_ENTITY.to_owned()),
+            event_kind: Some("configuration_change".to_owned()),
+            limit: 1,
+            ..Default::default()
+        })
+        .await;
+    let prior = match last {
+        Ok(events) => events
+            .into_iter()
+            .next()
+            .map(|event| event.metadata["new_state"].clone())
+            .unwrap_or_else(|| {
+                serde_json::to_value(ProviderCallPlacement::default())
+                    .expect("a placement serialises")
+            }),
+        Err(error) => {
+            tracing::warn!(%error, "the last recorded provider call placement could not be read");
+            return;
+        }
+    };
+    if prior == new {
+        return;
+    }
+    let event = crate::config_change::config_change_event(crate::config_change::ConfigChange {
+        entity_kind: PLACEMENT_ENTITY,
+        entity_id: swage_config::PROVIDER_CALLS_FILE,
+        action: "read_at_start",
+        source: "gateway_start",
+        session_id: None,
+        summary: "What stands around provider calls changed between starts",
+        prior_state: Some(prior),
+        new_state: Some(new),
+    });
+    record(storage, event).await;
+}
+
 /// One placed wrapper as it serves a call.
 struct ServingWrapper {
     placed: PlacedWrapper,

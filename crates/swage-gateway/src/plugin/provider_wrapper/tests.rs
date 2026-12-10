@@ -543,3 +543,48 @@ async fn a_turn_whose_call_is_stopped_fails_with_the_wrappers_reason() {
     assert_eq!(stopped[0].session_id, Some(session_id));
     assert_eq!(stopped[0].metadata["turn_id"], json!(turn.id));
 }
+
+/// A start records the placement it read only where it differs from the
+/// one the record last holds, with the prior and the new.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_records_a_change_of_placement_with_the_prior_and_the_new() {
+    let storage = SqliteStorage::in_memory().unwrap();
+    let changes = || async {
+        let mut changes: Vec<_> = storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.entity_kind == super::PLACEMENT_ENTITY)
+            .collect();
+        changes.sort_by_key(|event| event.created_at);
+        changes
+    };
+    let attested = ProviderCallPlacement {
+        wrappers: vec![placed("attested-calls", "attested", 1)],
+    };
+
+    // A root that has never placed a wrapper records nothing.
+    super::record_placement_read_at_start(&storage, &ProviderCallPlacement::default()).await;
+    assert!(changes().await.is_empty());
+
+    super::record_placement_read_at_start(&storage, &attested).await;
+    super::record_placement_read_at_start(&storage, &attested).await;
+    let recorded = changes().await;
+    assert_eq!(recorded.len(), 1, "an unchanged placement adds nothing");
+    assert_eq!(recorded[0].event_kind, "configuration_change");
+    assert_eq!(recorded[0].metadata["prior_state"], json!({ "wrappers": [] }));
+    assert_eq!(
+        recorded[0].metadata["new_state"]["wrappers"][0]["plugin"],
+        "attested-calls"
+    );
+
+    super::record_placement_read_at_start(&storage, &ProviderCallPlacement::default()).await;
+    let recorded = changes().await;
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[1].metadata["prior_state"],
+        recorded[0].metadata["new_state"]
+    );
+    assert_eq!(recorded[1].metadata["new_state"], json!({ "wrappers": [] }));
+}
