@@ -4391,6 +4391,27 @@ impl swage_storage::store::AuditStore for MockStorage {
         Ok(event)
     }
 
+    async fn create_audit_events(
+        &self,
+        events: Vec<swage_storage::NewAuditEvent>,
+    ) -> Result<Vec<swage_storage::AuditEvent>, StorageError> {
+        let refused = *self.fail_audit_writes_of_kind.lock().unwrap();
+        if self.fail_audit_writes.load(Ordering::SeqCst)
+            || events
+                .iter()
+                .any(|event| Some(event.event_kind.as_str()) == refused)
+        {
+            return Err(StorageError::QueryFailed(
+                "injected audit write failure".into(),
+            ));
+        }
+        let mut recorded = Vec::with_capacity(events.len());
+        for event in events {
+            recorded.push(self.create_audit_event(event).await?);
+        }
+        Ok(recorded)
+    }
+
     async fn list_audit_events(&self) -> Result<Vec<swage_storage::AuditEvent>, StorageError> {
         Ok(self.db.lock().await.audit_events.clone())
     }

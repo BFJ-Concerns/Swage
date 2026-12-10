@@ -397,15 +397,14 @@ impl CompletionRecorder {
             })
             .ok();
         let id = Uuid::new_v4();
+        // The completion and what its request left out are one account: both
+        // are written, or neither is.
         let left_out = account.left_out_event(id);
-        let event = account.event(id, secret_values.as_deref(), duration_ms);
-        if let Err(error) = self.storage.create_audit_event(event).await {
+        let events = std::iter::once(account.event(id, secret_values.as_deref(), duration_ms))
+            .chain(left_out)
+            .collect();
+        if let Err(error) = self.storage.create_audit_events(events).await {
             tracing::warn!(%error, "failed to record a completion in the audit record");
-        }
-        if let Some(left_out) = left_out
-            && let Err(error) = self.storage.create_audit_event(left_out).await
-        {
-            tracing::warn!(%error, "failed to record supplied reasoning left out of a request");
         }
     }
 
@@ -1249,5 +1248,45 @@ mod tests {
         let event = account.event(Uuid::new_v4(), Some(&[]), 0);
         assert_eq!(event.metadata["input_tokens"], 40);
         assert_eq!(event.metadata["output_tokens"], 5);
+    }
+
+    /// A completion's record and the account of the reasoning its request
+    /// left out are written together: a write that cannot keep the one
+    /// keeps neither, so no completion stands recorded without it.
+    #[tokio::test]
+    async fn a_completion_is_never_recorded_without_the_reasoning_it_left_out() {
+        for refused in [false, true] {
+            let storage = Arc::new(crate::test_support::MockStorage::new());
+            if refused {
+                storage.fail_audit_writes_of("supplied_reasoning_left_out");
+            }
+            let shared = Arc::clone(&storage) as Arc<dyn Storage>;
+            let recorder = CompletionRecorder {
+                storage: Arc::clone(&shared),
+                secret_manager: SecretManager::new(shared),
+            };
+            let mut account = CompletionAccount::new(&CutOffProvider::default(), None, None, false);
+            account.left_out_reasoning = Some(LeftOutReasoning {
+                refused: RefusedReasoning {
+                    model: "fixture-model".into(),
+                    why: "it takes no supplied reasoning".into(),
+                },
+                messages: vec![1],
+            });
+            recorder.record(account, 1).await;
+            let kinds: Vec<String> = storage
+                .list_audit_events()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|event| event.event_kind)
+                .collect();
+            let expected: &[&str] = if refused {
+                &[]
+            } else {
+                &["completion", "supplied_reasoning_left_out"]
+            };
+            assert_eq!(kinds, expected, "refused: {refused}");
+        }
     }
 }

@@ -289,6 +289,11 @@ pub trait DeliveryStore: Send + Sync {
 #[async_trait]
 pub trait AuditStore: Send + Sync {
     async fn create_audit_event(&self, event: NewAuditEvent) -> Result<AuditEvent, StorageError>;
+    /// Record `events` together: every one of them is kept, or none is.
+    async fn create_audit_events(
+        &self,
+        events: Vec<NewAuditEvent>,
+    ) -> Result<Vec<AuditEvent>, StorageError>;
     async fn list_audit_events(&self) -> Result<Vec<AuditEvent>, StorageError>;
     async fn list_audit_events_by_session(
         &self,
@@ -2499,6 +2504,12 @@ mod tests {
     #[async_trait]
     impl AuditStore for StubStorage {
         async fn create_audit_event(&self, _: NewAuditEvent) -> Result<AuditEvent, StorageError> {
+            unimplemented!()
+        }
+        async fn create_audit_events(
+            &self,
+            _: Vec<NewAuditEvent>,
+        ) -> Result<Vec<AuditEvent>, StorageError> {
             unimplemented!()
         }
         async fn list_audit_events(&self) -> Result<Vec<AuditEvent>, StorageError> {
