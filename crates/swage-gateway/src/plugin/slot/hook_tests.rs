@@ -960,3 +960,105 @@ async fn a_hook_whose_variant_cannot_be_chosen_is_recorded_as_that() {
         skipped[0].metadata
     );
 }
+
+/// A hook on a tool call dropped with the call's dispatch, as the agent
+/// drops it at a Stop, has an outcome in the audit trail.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_call_hook_dropped_with_its_call_is_recorded() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let busy = Arc::new(WaitingProvider {
+        started: Notify::new(),
+        attributed: std::sync::Mutex::new(None),
+    });
+    let provider: Arc<dyn LlmProvider> = busy.clone();
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(MockProvider::new(Vec::new())),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    let attachment = HookAttachment {
+        plugin: "call-guard".into(),
+        point: HookPoint::ToolCall,
+        mode: HookMode::Veto,
+        function: None,
+        placed_by: None,
+    };
+    install(
+        &state,
+        &root.path().join("hook"),
+        1,
+        &attachment,
+        r#"swage.provide.hook("tool_call", async () => {
+            await swage.complete({ messages: [{ role: "user", content: "hold" }] });
+            return { action: "continue" };
+        });"#,
+    )
+    .await;
+    state
+        .plugins
+        .set_enablement("call-guard", None, true, None)
+        .await
+        .unwrap();
+    let graph = graph(&state, attachment).await;
+    let config = state.active_config();
+    let context = slot_context(Some(session.id), &session.agent_id, root.path());
+    let stop = CancellationToken::new();
+    let turn_id = Uuid::new_v4();
+    let hooks = hooks_for_turn(
+        &state,
+        &graph,
+        HookPoint::ToolCall,
+        &context,
+        &HookTurn {
+            topic_id: Some(topic.id),
+            config: &config,
+            turn_id: Some(turn_id),
+            provider: &provider,
+            stop: Some(&stop),
+        },
+    )
+    .await;
+    let (_, slot) = &hooks.attached[0];
+    tokio::select! {
+        _ = slot.hook(
+            "tool_call",
+            HookMode::Veto,
+            json!({ "name": "read_file", "arguments": {} }),
+        ) => panic!("the hook waits on its host call"),
+        () = busy.started.notified() => {}
+    }
+    let failed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let events = storage
+                .list_audit_events_by_session(session.id)
+                .await
+                .unwrap();
+            if let Some(failed) = events
+                .into_iter()
+                .find(|event| event.event_kind == "plugin_hook_failed")
+            {
+                return failed;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the dropped hook is recorded");
+    assert_eq!(failed.entity_id, "call-guard");
+    assert_eq!(failed.metadata["point"], "tool_call");
+    assert_eq!(failed.metadata["turn_id"], json!(turn_id));
+    assert_eq!(
+        failed.metadata["reason"],
+        "the call it served was stopped before the hook came to an outcome"
+    );
+}

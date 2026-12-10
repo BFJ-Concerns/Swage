@@ -788,8 +788,21 @@ impl PluginSlot {
     /// with no location that was stopped before its handler started leaves
     /// `plugin_hook_failed` saying so. Every one of these but
     /// `plugin_hook_admitted` leaves the event as it was; an answer given as
-    /// the turn was stopped is not applied.
+    /// the turn was stopped is not applied. A hook dropped before it came to
+    /// an outcome — its caller gone, as a tool call's dispatch goes at a
+    /// Stop — leaves `plugin_hook_failed` saying so.
     pub async fn hook(&self, point: &str, mode: HookMode, event: Value) -> HookAction {
+        let mut unsettled = UnsettledHook {
+            slot: self,
+            point,
+            settled: false,
+        };
+        let action = self.hook_outcome(point, mode, event).await;
+        unsettled.settled = true;
+        action
+    }
+
+    async fn hook_outcome(&self, point: &str, mode: HookMode, event: Value) -> HookAction {
         let result = match &self.host {
             SlotHostSource::Gateway { state, provider } => {
                 if let Some(hook) = &self.turn_scope {
@@ -1023,6 +1036,35 @@ impl PluginSlot {
         {
             tracing::warn!(plugin = %self.plugin, %error, event_kind, "a hook's outcome could not be recorded");
         }
+    }
+}
+
+/// A hook on its way to an outcome. Dropped before it settles, it records
+/// the hook as failed, so a hook whose caller went has an outcome too.
+struct UnsettledHook<'a> {
+    slot: &'a PluginSlot,
+    point: &'a str,
+    settled: bool,
+}
+
+impl Drop for UnsettledHook<'_> {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!(plugin = %self.slot.plugin, point = self.point, "a dropped hook's outcome could not be recorded outside a runtime");
+            return;
+        };
+        let (slot, point) = (self.slot.clone(), self.point.to_owned());
+        // Drop is synchronous; the record awaits storage.
+        std::mem::drop(runtime.spawn(async move {
+            slot.record_hook_failure(
+                &point,
+                "the call it served was stopped before the hook came to an outcome",
+            )
+            .await;
+        }));
     }
 }
 
