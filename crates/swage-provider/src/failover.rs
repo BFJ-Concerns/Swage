@@ -18,7 +18,7 @@ use tokio::time::Instant;
 
 use crate::provider::{
     CallReport, LlmProvider, chain_route_id, contains_user_visible_content,
-    may_forward_before_attempt_commits, spawn_stream_forwarder,
+    may_forward_before_attempt_commits, provider_for_model, spawn_stream_forwarder,
 };
 
 // ---------------------------------------------------------------------------
@@ -538,10 +538,7 @@ fn route_to_requested_model(
         return order;
     };
 
-    match providers
-        .iter()
-        .position(|provider| provider.model_id() == requested_model)
-    {
+    match provider_for_model(providers, requested_model) {
         Some(idx) => vec![idx],
         None => order,
     }

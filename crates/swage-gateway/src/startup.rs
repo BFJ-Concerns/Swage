@@ -1239,6 +1239,20 @@ pub(crate) async fn catalogue_entry_provider(
     config: &swage_config::ResolvedConfig,
     entry_key: &str,
 ) -> Arc<dyn swage_provider::LlmProvider> {
+    // A Codex entry has no completion adapter; built as the selected entry
+    // it would leave the request to another provider's, under Codex's id.
+    if let Some(model) = config.models.entries.get(entry_key)
+        && config
+            .providers
+            .entries
+            .get(&model.provider_id)
+            .is_some_and(|provider| provider.protocol == swage_config::Protocol::Codex)
+    {
+        return Arc::new(swage_provider::UnsupportedLlmProvider::for_model(
+            CODEX_COMPLETION_UNSUPPORTED_REASON,
+            &model.model_id,
+        ));
+    }
     if config.models.default == entry_key {
         return selected_model_provider(state, config).await;
     }
@@ -1646,8 +1660,9 @@ fn concrete_provider(
 
 /// One provider handle over the models' adapters, the first leading, each
 /// retried on its own. A request is answered by the adapter for the model
-/// it names, or by the lead, and by no other: there is no fallback to a model
-/// the request did not name.
+/// it names, or by the lead where it names none, and by no other: there is
+/// no fallback to a model the request did not name, and a request naming a
+/// model no adapter serves is refused.
 pub(crate) fn build_provider_chain(
     providers: Vec<Box<dyn swage_provider::LlmProvider>>,
     retry: swage_provider::retry::RetryConfig,
@@ -1665,14 +1680,9 @@ pub(crate) fn build_provider_chain(
     let lead = retried
         .next()
         .expect("provider chain is non-empty after default provider validation");
-    let others: Vec<_> = retried.collect();
-    if others.is_empty() {
-        lead
-    } else {
-        Arc::new(swage_provider::model_router::ModelRouterProvider::new(
-            lead, others,
-        ))
-    }
+    Arc::new(swage_provider::model_router::ModelRouterProvider::new(
+        lead, retried,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -2705,7 +2715,7 @@ mod tests {
         )
         .await;
         let response = provider
-            .complete(selected_model_request("lan-model"))
+            .complete(selected_model_request("lan-wire"))
             .await
             .expect("a loopback endpoint is never plaintext, whatever the policy");
 
@@ -2743,7 +2753,7 @@ mod tests {
             )
             .await;
             let error = provider
-                .complete(selected_model_request("lan-model"))
+                .complete(selected_model_request("lan-wire"))
                 .await
                 .expect_err("the refuse policy sends nothing");
             assert!(
@@ -2801,7 +2811,7 @@ mod tests {
             )
             .await;
             let response = provider
-                .complete(selected_model_request("lan-model"))
+                .complete(selected_model_request("lan-wire"))
                 .await
                 .expect("the warn policy sends");
             assert_eq!(response.content, "remote reply");
@@ -2835,7 +2845,7 @@ mod tests {
         )
         .await;
         provider
-            .complete(selected_model_request("lan-model"))
+            .complete(selected_model_request("lan-wire"))
             .await
             .expect("the allow policy sends");
         assert_eq!(calls.load(Ordering::SeqCst), 3);
@@ -3105,6 +3115,74 @@ mod tests {
         assert_eq!(reply.content, "subscription reply");
         assert_eq!(subscription_calls.load(Ordering::SeqCst), 1);
         assert_eq!(key_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// A completion asking for a Codex entry, such as a gate's or a
+    /// judge's, is refused: no other provider is sent it under Codex's id.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_codex_entry_asked_for_a_completion_reaches_no_other_provider() {
+        let storage =
+            Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+        let secret_manager = crate::secret::SecretManager::new(
+            Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let url =
+            spawn_openai_compatible_server(Arc::clone(&calls), StatusCode::OK, "local reply").await;
+        let config = swage_config::ResolvedConfig {
+            providers: ProviderCatalogConfig {
+                default: "local".to_string(),
+                entries: [
+                    ("local".to_string(), endpoint(Protocol::OpenAi, url)),
+                    (
+                        "codex".to_string(),
+                        endpoint(Protocol::Codex, "http://127.0.0.1:9".into()),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            },
+            models: ModelCatalogConfig {
+                default: "local:m".to_string(),
+                entries: [
+                    ("local:m".to_string(), model("local", "m")),
+                    ("codex:gpt".to_string(), model("codex", "gpt")),
+                ]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let runtime = create_provider_with_retry(
+            &config,
+            &crate::provider_keys::ProviderKeys::new(&secret_manager),
+            &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
+            None,
+            no_retry(),
+        )
+        .await;
+        let state = crate::state::AppState::for_test(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            runtime,
+            config.clone(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+        );
+
+        let error = catalogue_entry_provider(&state, &config, "codex:gpt")
+            .await
+            .complete(selected_model_request("gpt"))
+            .await
+            .expect_err("a Codex entry serves no completion");
+        assert!(
+            error
+                .to_string()
+                .contains(CODEX_COMPLETION_UNSUPPORTED_REASON),
+            "{error}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]

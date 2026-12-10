@@ -2211,7 +2211,10 @@ provider configured for the model it names, or to the selected model's
 when it names none, and no other provider answers it
 (`ModelRouterProvider`, `crates/swage-provider/src/model_router.rs`), so
 another model's answer never stands under it; each `completion` event names
-the model that served. Like every
+the model that served. A request naming a model no provider is configured
+for is refused rather than sent to any provider under that name, and a
+completion asking for a Codex entry is refused, since Codex serves no
+completions. Like every
 host call, it is refused once the invocation has read a secret. It answers
 in a slot, step or hook using the turn's captured configuration,
 including a context-program body (`CompositionHost` forwards to its slot
