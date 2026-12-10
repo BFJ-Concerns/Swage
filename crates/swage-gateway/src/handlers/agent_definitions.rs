@@ -1,6 +1,8 @@
 //! Agent definitions: the stored ones of a scope and their creation, update
 //! and deletion, and the effective set a session would be offered.
 
+use std::collections::HashSet;
+
 use axum::extract::{Query, State};
 use uuid::Uuid;
 
@@ -60,7 +62,8 @@ pub async fn list_effective_agent_definitions(
 
 /// `GET /api/agent-definitions` — the agent definitions a session started
 /// without a topic can run under: the global definitions and the built-in
-/// default, resolved against the general scope.
+/// default, resolved against the general scope. The catalogue also covers
+/// agents that own existing sessions there.
 pub async fn list_general_agent_definitions(
     State(state): State<AppState>,
 ) -> Result<Json<EffectiveAgentDefinitionListResponse>, ApiError> {
@@ -84,23 +87,63 @@ async fn effective_agent_definitions_for_scope(
         .ok_or_else(|| ApiError::not_found("topic", scope_id))?;
     let scope = topic.location();
     let running = state.active_config();
-    let definitions = crate::service::effective_agent_definitions(state.storage.as_ref(), scope_id)
-        .await?
-        .into_iter()
-        .map(|effective| {
-            let config = crate::turn::load_session_config_from_root(
-                &state.config_root,
-                running.clone(),
-                &scope,
-                &effective.definition.id,
-            )
-            .map(|config| crate::turn::apply_agent_definition(config, &effective.definition));
-            effective_agent_definition_response(
-                effective,
-                Some(conversation_model_catalogue(config)),
-            )
-        })
-        .collect();
+    let mut definitions: Vec<_> =
+        crate::service::effective_agent_definitions(state.storage.as_ref(), scope_id)
+            .await?
+            .into_iter()
+            .map(|effective| {
+                let config = crate::turn::load_session_config_from_root(
+                    &state.config_root,
+                    running.clone(),
+                    &scope,
+                    &effective.definition.id,
+                )
+                .map(|config| crate::turn::apply_agent_definition(config, &effective.definition));
+                effective_agent_definition_response(
+                    effective,
+                    Some(conversation_model_catalogue(config)),
+                )
+            })
+            .collect();
+    // A session can outlive its agent definition, and workflow workers
+    // can have a session without one. Resolve their current file layers too.
+    let mut known: HashSet<_> = definitions.iter().map(|agent| agent.id.clone()).collect();
+    let sessions = state
+        .storage
+        .list_by_topic(scope_id)
+        .await
+        .map_err(GatewayError::from)?;
+    for session in sessions {
+        let id = session.agent_id;
+        if !known.insert(id.clone()) {
+            continue;
+        }
+        let config = crate::turn::load_session_config_from_root(
+            &state.config_root,
+            running.clone(),
+            &scope,
+            &id,
+        );
+        definitions.push(EffectiveAgentDefinitionResponse {
+            display_name: id.clone(),
+            id,
+            description: String::new(),
+            instructions: String::new(),
+            model_id: None,
+            tool_permissions: None,
+            skills: Vec::new(),
+            output_schema: None,
+            output_max_retries: None,
+            is_builtin: false,
+            selectable: false,
+            source_scope: if scope.is_general() {
+                EffectiveAgentDefinitionSourceScope::Global
+            } else {
+                EffectiveAgentDefinitionSourceScope::Topic
+            },
+            model_catalogue: Some(conversation_model_catalogue(config)),
+        });
+    }
     Ok(Json(EffectiveAgentDefinitionListResponse { definitions }))
 }
 
