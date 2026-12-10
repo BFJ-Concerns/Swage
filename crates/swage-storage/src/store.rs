@@ -361,10 +361,15 @@ pub trait TurnQueueStore: Send + Sync {
     ) -> Result<QueuedTurnInput, StorageError>;
     /// Atomically interrupt a delegating parent and enqueue its continuation,
     /// transferring only its named presented inbox rows back to pending and
-    /// claiming them for the queued input. A failed claim changes nothing.
+    /// claiming them for the queued input. The interruption is the parent's
+    /// whole ending: `reason` becomes its failure message unless an earlier
+    /// one stands, its started calls are settled as interrupted, and its
+    /// thread, if still processing, goes idle. A failed claim changes
+    /// nothing.
     async fn enqueue_delegation_continuation(
         &self,
         parent_turn_id: Uuid,
+        reason: &str,
         input: NewQueuedTurnInput,
     ) -> Result<QueuedTurnInput, StorageError>;
     /// What became of the API request queued under this reserved turn ID,
@@ -2646,6 +2651,7 @@ mod tests {
         async fn enqueue_delegation_continuation(
             &self,
             _: Uuid,
+            _: &str,
             _: NewQueuedTurnInput,
         ) -> Result<QueuedTurnInput, StorageError> {
             unimplemented!()

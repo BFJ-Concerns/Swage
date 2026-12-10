@@ -205,6 +205,7 @@ async fn recover_orphaned_turns_with_lifetime(
     for topic in topic_store.list_scopes().await? {
         for session in storage.list_by_topic(topic.id).await? {
             for thread in storage.list_by_session(session.id).await? {
+                let mut holds_open_parent = false;
                 for turn in storage.list_turns_by_thread(thread.id).await? {
                     if !seen_turn_ids.insert(turn.id) {
                         continue;
@@ -224,18 +225,17 @@ async fn recover_orphaned_turns_with_lifetime(
                         delegating_parents.push((session.clone(), turn.clone()));
                     }
 
-                    if turn.state.is_terminal() || delegating {
+                    if delegating && !turn.state.is_terminal() {
+                        // A delegating parent stays open until it resumes:
+                        // its ending — reason, calls and thread with it — is
+                        // written with its continuation
+                        // (resume_delegating_parent).
+                        holds_open_parent = true;
+                    } else if turn.state.is_terminal() {
                         // A settlement may have failed after a turn ended;
                         // its calls are settled as its ending settles them.
-                        // A delegating parent stays open until its
-                        // continuation is queued, which ends it.
-                        let ending = if turn.state.is_terminal() {
-                            &turn.state
-                        } else {
-                            &TurnState::Interrupted
-                        };
                         let (result, status) =
-                            swage_storage::store::started_call_settlement(ending);
+                            swage_storage::store::started_call_settlement(&turn.state);
                         storage
                             .settle_started_tool_calls(turn.id, result, status)
                             .await?;
@@ -243,11 +243,8 @@ async fn recover_orphaned_turns_with_lifetime(
                         // whoever owned it: one shutdown interrupted says so
                         // (a store from before that write kept the reason may
                         // lack it).
-                        let reason = match turn.state {
-                            TurnState::Interrupted => Some(TURN_SHUTDOWN_REASON),
-                            ref state if !state.is_terminal() => Some(TURN_RECOVERY_REASON),
-                            _ => None,
-                        };
+                        let reason =
+                            (turn.state == TurnState::Interrupted).then_some(TURN_SHUTDOWN_REASON);
                         if let Some(reason) = reason.filter(|_| turn.failure_message.is_none()) {
                             storage.record_turn_failure_message(turn.id, reason).await?;
                         }
@@ -297,8 +294,10 @@ async fn recover_orphaned_turns_with_lifetime(
                 // its last turn was marked ended before the process went: an
                 // orphaned worker can only be replayed after its Processing →
                 // Idle transition. An open turn's ending released its thread
-                // above; one whose turns had all ended is released here.
+                // above, and an open delegating parent's releases it when it
+                // resumes; one whose turns had all ended is released here.
                 if thread.state == ThreadState::Processing
+                    && !holds_open_parent
                     && storage
                         .get(thread.id)
                         .await?
@@ -449,9 +448,16 @@ async fn resume_delegating_parent(
     }
 
     if parent.attribution.automation_owned {
-        // Automation recovery owns the next step for this turn.
+        // Automation recovery owns the next step for this turn, which ends
+        // here in one write with its reason, its calls and its thread.
         storage
-            .update_turn_state(parent.id, TurnState::Interrupted)
+            .end_turn(
+                parent.thread_id,
+                parent.id,
+                None,
+                Vec::new(),
+                TurnEnding::Interrupted(TURN_RECOVERY_REASON.to_owned()),
+            )
             .await?;
         return Ok(());
     }
@@ -481,6 +487,7 @@ async fn resume_delegating_parent(
     storage
         .enqueue_delegation_continuation(
             parent.id,
+            TURN_RECOVERY_REASON,
             NewQueuedTurnInput {
                 own_turn: false,
                 requested_model: None,
@@ -2759,6 +2766,19 @@ mod tests {
     /// the next start-up.
     #[tokio::test(flavor = "multi_thread")]
     async fn recovery_that_cannot_end_a_turn_leaves_its_calls_and_thread() {
+        unended_recovery_leaves_the_turn(TurnState::Processing, false).await;
+    }
+
+    /// A delegating parent's ending is written with its continuation, or
+    /// with automation's interruption: when it cannot be, its calls and its
+    /// thread are left as they were too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recovery_that_cannot_end_a_delegating_parent_leaves_its_calls_and_thread() {
+        unended_recovery_leaves_the_turn(TurnState::Delegating, false).await;
+        unended_recovery_leaves_the_turn(TurnState::Delegating, true).await;
+    }
+
+    async fn unended_recovery_leaves_the_turn(state: TurnState, automation_owned: bool) {
         use swage_storage::store::ToolCallStore;
         let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
         let topic = storage.general_scope().await.unwrap();
@@ -2780,13 +2800,19 @@ mod tests {
             .await
             .unwrap();
         let turn = storage
-            .create_turn(NewTurn {
-                thread_id: thread.id,
-                agent_id: "gateway".to_string(),
-                state: TurnState::Processing,
-                user_input: Some("work".to_string()),
-                parent_turn_id: None,
-            })
+            .create_attributed_turn(
+                NewTurn {
+                    thread_id: thread.id,
+                    agent_id: "gateway".to_string(),
+                    state: state.clone(),
+                    user_input: Some("work".to_string()),
+                    parent_turn_id: None,
+                },
+                TurnAttribution {
+                    automation_owned,
+                    ..TurnAttribution::default()
+                },
+            )
             .await
             .unwrap();
         storage
@@ -2831,14 +2857,21 @@ mod tests {
         .expect_err("the ending cannot be written");
 
         let turn = storage.get_turn(turn.id).await.unwrap().unwrap();
-        assert_eq!(turn.state, TurnState::Processing);
+        assert_eq!(turn.state, state, "automation-owned: {automation_owned}");
         let calls = storage.list_tool_calls_by_turn(turn.id).await.unwrap();
-        assert_eq!(calls[0].status, None);
+        assert_eq!(
+            calls[0].status, None,
+            "{state:?}, automation-owned: {automation_owned}"
+        );
         let thread = ThreadStore::get(&*storage, thread.id)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(thread.state, ThreadState::Processing);
+        assert_eq!(
+            thread.state,
+            ThreadState::Processing,
+            "{state:?}, automation-owned: {automation_owned}"
+        );
     }
 
     #[tokio::test]

@@ -4620,9 +4620,11 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
     async fn enqueue_delegation_continuation(
         &self,
         parent_turn_id: Uuid,
+        reason: &str,
         input: swage_storage::NewQueuedTurnInput,
     ) -> Result<swage_storage::QueuedTurnInput, StorageError> {
         use swage_storage::ChannelInboundMessageState::{Pending, Presented};
+        let thread_id = input.thread_id;
         let mut db = self.db.lock().await;
         let parent_valid = db.turns.get(&parent_turn_id).is_some_and(|parent| {
             (parent.state == TurnState::Delegating || parent.resume_delegation)
@@ -4662,7 +4664,24 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         parent.state = TurnState::Interrupted;
         parent.resume_delegation = false;
         parent.completed_at = Some(chrono::Utc::now());
-        Ok(enqueue_mock_turn_input(&mut db, input))
+        parent
+            .failure_message
+            .get_or_insert_with(|| reason.to_owned());
+        let queued = enqueue_mock_turn_input(&mut db, input);
+        drop(db);
+        self.settle_started_tool_calls(
+            parent_turn_id,
+            swage_storage::store::INTERRUPTED_TOOL_RESULT,
+            swage_storage::store::INTERRUPTED_TOOL_STATUS,
+        )
+        .await?;
+        if ThreadStore::get(self, thread_id)
+            .await?
+            .is_some_and(|thread| thread.state == ThreadState::Processing)
+        {
+            self.update_state(thread_id, ThreadState::Idle).await?;
+        }
+        Ok(queued)
     }
 
     async fn queued_api_request(
