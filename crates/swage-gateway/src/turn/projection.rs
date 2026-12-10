@@ -345,7 +345,8 @@ pub(super) async fn project_agent_events(
             }
             event @ (AgentEvent::ProviderReasoningCaptured { .. }
             | AgentEvent::ProviderResponseCaptured { .. }
-            | AgentEvent::ProviderAttempt { .. }) => {
+            | AgentEvent::ProviderAttempt { .. }
+            | AgentEvent::RuntimeModelServed { .. }) => {
                 let (snapshot_turn_id, record_kind) = match &event {
                     AgentEvent::ProviderReasoningCaptured { turn_id, .. } => {
                         (*turn_id, "provider_reasoning_snapshot")
@@ -355,6 +356,9 @@ pub(super) async fn project_agent_events(
                     }
                     AgentEvent::ProviderAttempt { turn_id, .. } => {
                         (*turn_id, "provider_attempt_snapshot")
+                    }
+                    AgentEvent::RuntimeModelServed { turn_id, .. } => {
+                        (*turn_id, "runtime_serving_model")
                     }
                     _ => unreachable!(),
                 };

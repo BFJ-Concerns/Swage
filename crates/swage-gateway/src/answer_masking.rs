@@ -120,6 +120,11 @@ pub(crate) fn mask_turn_poll(response: &mut TurnPollResponse, secrets: &[String]
     mask_optional_text(&mut response.failure_message, secrets);
     mask_optional_text(&mut response.assistant_response, secrets);
     mask_optional_payload(&mut response.structured_output, secrets);
+    for model in response.serving_models.iter_mut().flatten() {
+        mask_record_text(&mut model.model_id, secrets);
+        mask_record_text(&mut model.provider, secrets);
+        mask_optional_text(&mut model.provider_id, secrets);
+    }
     if let Some(TurnIsolationView::Degraded { reason }) = &mut response.execution_isolation {
         mask_record_text(reason, secrets);
     }

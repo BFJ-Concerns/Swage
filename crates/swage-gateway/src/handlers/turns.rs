@@ -10,6 +10,10 @@ use axum::{
 use uuid::Uuid;
 
 use swage_core::GatewayError;
+use swage_protocol::client::{
+    context::{ProviderAttemptOutcome, ProviderAttemptRecord},
+    turn::TurnServingModel,
+};
 
 use crate::{
     answer_masking::{mask_turn_list, mask_turn_poll, mask_turn_submission, typed_response},
@@ -288,7 +292,14 @@ pub async fn get_turn(
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
     let response = match turn {
-        Some(turn) => turn_poll_response(turn),
+        Some(turn) => {
+            let settled = turn.state.is_terminal();
+            let mut response = turn_poll_response(turn);
+            if settled {
+                response.serving_models = read_serving_models(&state, turn_id).await;
+            }
+            response
+        }
         None => match queued {
             Some(swage_storage::QueuedApiRequest::Waiting) => TurnPollResponse {
                 turn_id,
@@ -312,6 +323,65 @@ pub async fn get_turn(
     ))
 }
 
+/// A missing diagnostic does not keep the client's turn result from it.
+async fn read_serving_models(state: &AppState, turn_id: Uuid) -> Option<Vec<TurnServingModel>> {
+    match state.storage.get_snapshot(turn_id).await {
+        Ok(Some(snapshot)) => match serving_models(&snapshot) {
+            Ok(models) => Some(models),
+            Err(error) => {
+                tracing::warn!(%turn_id, %error, "could not read serving models from turn snapshot");
+                None
+            }
+        },
+        Ok(None) => Some(Vec::new()),
+        Err(error) => {
+            tracing::warn!(%turn_id, %error, "could not read turn snapshot for serving models");
+            None
+        }
+    }
+}
+
+/// Read only the serving evidence from the snapshot. Selection and request
+/// metadata can describe a model that never supplied anything to this turn.
+fn serving_models(snapshot: &str) -> Result<Vec<TurnServingModel>, serde_json::Error> {
+    #[derive(serde::Deserialize)]
+    struct ServingEvidence {
+        #[serde(default)]
+        provider_attempts: Vec<ProviderAttemptRecord>,
+        provider_visible: Option<RuntimeEvidence>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct RuntimeEvidence {
+        #[serde(default)]
+        runtime_serving_models: Vec<TurnServingModel>,
+    }
+
+    let evidence: ServingEvidence = serde_json::from_str(snapshot)?;
+    let native_models = evidence
+        .provider_attempts
+        .into_iter()
+        .filter_map(|attempt| {
+            let served = attempt.outcome == ProviderAttemptOutcome::Succeeded
+                || (attempt.contributed_output
+                    && attempt.outcome != ProviderAttemptOutcome::NotSent);
+            served.then_some(TurnServingModel {
+                model_id: attempt.model_id,
+                provider: attempt.provider,
+                provider_id: attempt.provider_id,
+            })
+        });
+    let runtime_models = evidence
+        .provider_visible
+        .into_iter()
+        .flat_map(|runtime| runtime.runtime_serving_models);
+    let mut seen = std::collections::HashSet::new();
+    Ok(native_models
+        .chain(runtime_models)
+        .filter(|model| seen.insert(model.clone()))
+        .collect())
+}
+
 fn turn_poll_response(turn: swage_storage::Turn) -> TurnPollResponse {
     TurnPollResponse {
         turn_id: turn.id,
@@ -325,6 +395,7 @@ fn turn_poll_response(turn: swage_storage::Turn) -> TurnPollResponse {
         delegated_output_tokens: turn.delegated_output_tokens,
         parent_turn_id: turn.parent_turn_id,
         execution_isolation: turn.execution_isolation.map(isolation_view),
+        serving_models: None,
     }
 }
 

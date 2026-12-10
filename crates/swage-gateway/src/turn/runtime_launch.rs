@@ -326,6 +326,10 @@ pub(super) async fn launch_turn_runtime(
             turn_id: prepared_turn_id,
             agent_id: agent_id.to_owned(),
             model: model_name.to_owned(),
+            provider_id: config
+                .models
+                .default_model()
+                .map(|model| model.provider_id.clone()),
             effort,
             user_message,
             assembled_context: assembled_messages,
