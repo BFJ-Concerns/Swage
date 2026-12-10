@@ -168,6 +168,9 @@ fn typescript_bindings_are_regenerated() {
     client::settings::SettingsResponse::export_all(&cfg).expect("export settings");
     client::settings::EffortCapability::export_all(&cfg).expect("export effort capability");
     client::settings::SaveSettingsRequest::export_all(&cfg).expect("export save settings");
+    client::settings::ModelDiscoveryQuery::export_all(&cfg).expect("export model discovery query");
+    client::host::WorkflowCapabilitiesResponse::export_all(&cfg)
+        .expect("export workflow capabilities");
     client::settings::ModelDiscoveryResponse::export_all(&cfg).expect("export model discovery");
     client::settings::ProviderCapabilitiesRequest::export_all(&cfg)
         .expect("export provider capabilities request");
@@ -261,6 +264,9 @@ fn typescript_bindings_are_regenerated() {
     hosting::ApprovalDecisionRequest::export_all(&cfg).expect("export hosting approval decision");
     hosting::OperatorOverviewResponse::export_all(&cfg).expect("export operator overview");
     hosting::OperatorHistoryResponse::export_all(&cfg).expect("export operator history");
+    hosting::RunListQuery::export_all(&cfg).expect("export supervised run query");
+    hosting::RunListResponse::export_all(&cfg).expect("export supervised run list");
+    hosting::RunDetailResponse::export_all(&cfg).expect("export supervised run detail");
     hosting::AuditEventListResponse::export_all(&cfg).expect("export audit events");
     hosting::AgentDefinitionScopeQuery::export_all(&cfg).expect("export agent definition query");
     hosting::CreateAgentDefinitionRequest::export_all(&cfg)

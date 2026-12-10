@@ -1907,6 +1907,127 @@
       },
       "type": "object"
     },
+    "RunDetailResponse": {
+      "properties": {
+        "detail": {
+          "description": "Additional fields specific to the run kind."
+        },
+        "run": {
+          "$ref": "#/$defs/RunSummary"
+        }
+      },
+      "required": [
+        "run",
+        "detail"
+      ],
+      "type": "object"
+    },
+    "RunListQuery": {
+      "description": "Filters for the operator's list of supervised runs.",
+      "properties": {
+        "active_only": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "RunListResponse": {
+      "properties": {
+        "runs": {
+          "items": {
+            "$ref": "#/$defs/RunSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "runs"
+      ],
+      "type": "object"
+    },
+    "RunStatus": {
+      "enum": [
+        "running",
+        "stuck",
+        "awaiting_approval",
+        "delegating",
+        "completed",
+        "refused",
+        "incomplete",
+        "failed",
+        "interrupted",
+        "cancelled",
+        "branch_prefix",
+        "skipped"
+      ],
+      "type": "string"
+    },
+    "RunSummary": {
+      "properties": {
+        "completed_at": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "session_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "started_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/RunStatus"
+        },
+        "title": {
+          "type": "string"
+        },
+        "topic_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "updated_at": {
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "status",
+        "title",
+        "started_at",
+        "updated_at"
+      ],
+      "type": "object"
+    },
     "SandboxPolicy": {
       "description": "Per-turn sandbox policy and timeouts.\n\nSerialised to the sandboxed child, which applies the write set and the\nbroad read through Landlock; the host applies the same policy through\nbubblewrap's mounts, where the masks and the read-only paths are enforced.",
       "properties": {
@@ -2688,6 +2809,15 @@
     "rotate_secret_request": {
       "$ref": "#/$defs/RotateSecretRequest"
     },
+    "run_detail": {
+      "$ref": "#/$defs/RunDetailResponse"
+    },
+    "run_list": {
+      "$ref": "#/$defs/RunListResponse"
+    },
+    "run_list_query": {
+      "$ref": "#/$defs/RunListQuery"
+    },
     "sandbox": {
       "$ref": "#/$defs/SandboxPolicy"
     },
@@ -2714,6 +2844,9 @@
     "approval_decision",
     "operator_overview",
     "operator_history",
+    "run_list_query",
+    "run_list",
+    "run_detail",
     "audit_events",
     "agent_definition_scope",
     "agent_definition_list",
