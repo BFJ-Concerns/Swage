@@ -67,6 +67,7 @@ pub mod handlers;
 pub mod host_sandbox;
 pub mod knowledge;
 pub mod knowledge_mirror;
+pub mod launch;
 pub mod lifecycle;
 pub mod material;
 pub mod memory;
