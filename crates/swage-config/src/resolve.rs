@@ -170,12 +170,19 @@ fn resolve_layers(
         ),
         None => (String::new(), Vec::new(), Vec::new()),
     };
+    // Each layer file loaded over a running base, with its place in the
+    // chain, so a catalogue refusal can be named against the file that
+    // brought it.
+    let mut overlay_files: Vec<(usize, PathBuf)> = Vec::new();
     for (level, directory) in layers {
         let path = directory.join("config.toml");
         match load_config_layer(&path, level) {
             Ok(Some(partial)) => {
                 has_layer_config = true;
                 config_chain.push(partial);
+                if has_base {
+                    overlay_files.push((config_chain.len(), path.clone()));
+                }
                 if *level != HierarchyLevel::Global {
                     problems.extend(scoped_overlay_problems(&config_chain, &path));
                 }
@@ -208,6 +215,7 @@ fn resolve_layers(
         return Err(ConfigError::new(problems));
     }
 
+    let overlay_chain = (!overlay_files.is_empty()).then(|| config_chain.clone());
     let mut resolved = merge::resolve(merge::merge_chain(config_chain));
     // A full load starts with a default whatever the files hold: with none
     // the owner chose and no choice of Swage's still offered, Swage settles
@@ -220,8 +228,12 @@ fn resolve_layers(
     // by an in-process caller. Only a configuration file can change its
     // catalogue: instruction-only overlays must take that base as given.
     if !has_base || has_layer_config {
-        let reference_problems = validation::validate_resolved_catalog_references(&resolved, root);
+        let mut reference_problems =
+            validation::validate_resolved_catalog_references(&resolved, root);
         if !reference_problems.is_empty() {
+            if let Some(chain) = overlay_chain {
+                name_layer_files(&mut reference_problems, &chain, &overlay_files, root);
+            }
             return Err(ConfigError::new(reference_problems));
         }
     }
@@ -250,12 +262,107 @@ fn resolve_layers(
     Ok(resolved)
 }
 
+/// Name each catalogue refusal of an overlay against the layer files that
+/// bring it. A file brings a refusal that it makes alone, laid over the
+/// running base (`chain[0]`) where the base alone does not, or whose field
+/// it sets itself ([`layer_sets`]): so a topic file and an agent file
+/// beneath it that each break the same way are both named, and so is a
+/// file that sets the same broken value as the base. A refusal the base
+/// alone makes is still named against the data root as well. One no file
+/// brings is named against the first file whose chain makes it. Each of
+/// `files` carries the length of `chain` that ends with it.
+fn name_layer_files(
+    problems: &mut Vec<ConfigProblem>,
+    chain: &[PartialConfig],
+    files: &[(usize, PathBuf)],
+    root: &Path,
+) {
+    let key = |problem: &ConfigProblem| (problem.field_path.clone(), problem.kind.to_string());
+    let refused = |layers: Vec<PartialConfig>| -> Vec<_> {
+        let resolved = merge::resolve(merge::merge_chain(layers));
+        validation::validate_resolved_catalog_references(&resolved, root)
+            .iter()
+            .map(key)
+            .collect()
+    };
+    let base = refused(chain[..1].to_vec());
+    let alone: Vec<(&PathBuf, &PartialConfig, Vec<_>)> = files
+        .iter()
+        .map(|(length, file)| {
+            let layer = &chain[length - 1];
+            (file, layer, refused(vec![chain[0].clone(), layer.clone()]))
+        })
+        .collect();
+    let cumulative: Vec<(&PathBuf, Vec<_>)> = files
+        .iter()
+        .map(|(length, file)| (file, refused(chain[..*length].to_vec())))
+        .collect();
+    let mut named = Vec::new();
+    for problem in problems.drain(..) {
+        let problem_key = key(&problem);
+        let base_refuses = base.contains(&problem_key);
+        let mut bringing: Vec<&PathBuf> = alone
+            .iter()
+            .filter(|(_, layer, refused)| {
+                (!base_refuses && refused.contains(&problem_key))
+                    || problem
+                        .field_path
+                        .as_deref()
+                        .is_some_and(|field| layer_sets(layer, field))
+            })
+            .map(|(file, _, _)| *file)
+            .collect();
+        if bringing.is_empty() && !base_refuses {
+            bringing.extend(
+                cumulative
+                    .iter()
+                    .find(|(_, refused)| refused.contains(&problem_key))
+                    .map(|(file, _)| *file),
+            );
+        }
+        let copies = bringing.iter().map(|file| ConfigProblem {
+            file_path: (*file).clone(),
+            ..problem.clone()
+        });
+        if base_refuses || bringing.is_empty() {
+            named.push(problem.clone());
+        }
+        named.extend(copies);
+    }
+    *problems = named;
+}
+
+/// Whether `layer` sets the field a refusal names by its dotted
+/// `field_path` (`models.entries.<id>.capabilities.short_replies`). A key
+/// may itself hold dots, as a model id can, so each step takes whichever
+/// run of the remaining segments names a key that is there.
+pub(crate) fn layer_sets(layer: &PartialConfig, field_path: &str) -> bool {
+    fn sets(value: &serde_json::Value, segments: &[&str]) -> bool {
+        if segments.is_empty() {
+            return !value.is_null();
+        }
+        let Some(object) = value.as_object() else {
+            return false;
+        };
+        (1..=segments.len()).any(|taken| {
+            object
+                .get(&segments[..taken].join("."))
+                .is_some_and(|child| sets(child, &segments[taken..]))
+        })
+    }
+    serde_json::to_value(layer)
+        .is_ok_and(|value| sets(&value, &field_path.split('.').collect::<Vec<_>>()))
+}
+
 /// What the chain's last layer makes the declared sections refuse once
 /// merged over the layers beneath it, named against that layer's file. A
 /// topic or agent file is sparse: a field it leaves out is inherited, so its
 /// values are judged only in the configuration they produce. A refusal the
-/// layers beneath already held belongs to them, not to this file. The chain
-/// includes the overlay under test as its last element.
+/// layers beneath already held belongs to them, unless this file makes it
+/// alone over the chain's first layer, which the first layer alone does
+/// not, or sets the refused field itself ([`layer_sets`]): an agent file
+/// that breaks as its topic's or the install's does is named too. The
+/// chain includes the overlay under test as its last element.
 pub fn scoped_overlay_problems(chain: &[PartialConfig], path: &Path) -> Vec<ConfigProblem> {
     let runtime_problems = |layers: &[PartialConfig]| {
         layers
@@ -267,13 +374,27 @@ pub fn scoped_overlay_problems(chain: &[PartialConfig], path: &Path) -> Vec<Conf
             .resolve()
             .problems()
     };
-    let Some((_, ancestors)) = chain.split_last() else {
+    let Some((overlay, ancestors)) = chain.split_last() else {
         return Vec::new();
     };
     let inherited = runtime_problems(ancestors);
+    let made_alone = match ancestors {
+        [first, _, ..] => {
+            let first_alone = runtime_problems(std::slice::from_ref(first));
+            runtime_problems(&[first.clone(), overlay.clone()])
+                .into_iter()
+                .filter(|problem| !first_alone.contains(problem))
+                .collect()
+        }
+        _ => Vec::new(),
+    };
     runtime_problems(chain)
         .into_iter()
-        .filter(|problem| !inherited.contains(problem))
+        .filter(|problem| {
+            !inherited.contains(problem)
+                || made_alone.contains(problem)
+                || layer_sets(overlay, &problem.field)
+        })
         .map(|problem| ConfigProblem {
             file_path: path.to_path_buf(),
             field_path: Some(problem.field),

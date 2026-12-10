@@ -392,7 +392,7 @@ impl ConversationService {
                 .models
                 .entries
                 .get(selected_model_id?)
-                .and_then(|model| model.default_effort_in_force())
+                .and_then(|model| config.model_default_effort(model))
                 .map(|default| default.value)
         })
     }

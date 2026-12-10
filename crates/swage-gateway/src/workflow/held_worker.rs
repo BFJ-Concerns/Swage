@@ -173,7 +173,7 @@ pub(super) async fn resolve_held_worker_open(
         open.effort = model
             .as_ref()
             .and_then(|model| config.models.entries.get(model))
-            .and_then(swage_config::ModelEndpointConfig::default_effort_in_force)
+            .and_then(|model| config.model_default_effort(model))
             .map(|default| default.value);
     }
     open.model = model;

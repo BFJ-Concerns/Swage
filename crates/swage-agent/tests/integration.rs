@@ -1665,6 +1665,154 @@ async fn a_stopped_turn_keeps_the_usage_already_reported() {
     );
 }
 
+/// The turn's events, read as they arrive, noting the two a stop test waits
+/// on.
+struct EventWatch {
+    receiver: Mutex<mpsc::UnboundedReceiver<AgentEvent>>,
+    token_seen: std::sync::atomic::AtomicBool,
+    round_settled: std::sync::atomic::AtomicBool,
+}
+
+impl EventWatch {
+    fn drain(&self) {
+        let mut receiver = self
+            .receiver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while let Ok(event) = receiver.try_recv() {
+            match event {
+                AgentEvent::Token { .. } => self.token_seen.store(true, Ordering::SeqCst),
+                AgentEvent::ProviderRoundSettled { .. } => {
+                    self.round_settled.store(true, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Held by a provider's stream: when the stream is dropped, notes whether
+/// the turn had already settled the round.
+struct NotesItsDrop {
+    watch: Arc<EventWatch>,
+    settled_at_drop: Arc<Mutex<Option<bool>>>,
+}
+
+impl Drop for NotesItsDrop {
+    fn drop(&mut self) {
+        self.watch.drain();
+        *self
+            .settled_at_drop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(self.watch.round_settled.load(Ordering::SeqCst));
+    }
+}
+
+/// Streams the start of a reply and holds it open, as a provider does
+/// while it would send a request again; its stream notes when it is
+/// dropped.
+struct DropNotingProvider {
+    watch: Arc<EventWatch>,
+    settled_at_drop: Arc<Mutex<Option<bool>>>,
+}
+
+#[async_trait]
+impl LlmProvider for DropNotingProvider {
+    fn model_id(&self) -> &str {
+        "drop-noting-mock"
+    }
+
+    async fn complete(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        unreachable!("streaming tests should not call complete()")
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _request: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unreachable!("streaming tests should not call complete_with_tools()")
+    }
+
+    fn stream(
+        &self,
+        _request: CompletionRequest,
+    ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+        let guard = NotesItsDrop {
+            watch: Arc::clone(&self.watch),
+            settled_at_drop: Arc::clone(&self.settled_at_drop),
+        };
+        Box::pin(
+            stream::iter(vec![StreamChunk::Delta {
+                content: "Partial".into(),
+            }])
+            .chain(stream::pending())
+            .map(move |chunk| {
+                let _held = &guard;
+                chunk
+            }),
+        )
+    }
+}
+
+/// A Stop ends the provider's stream before the stop is settled, so
+/// nothing the stream would still send — a request sent again at a limit
+/// the endpoint stated, a retry after a transient failure — leaves once
+/// the turn is stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_turn_ends_its_provider_stream_before_settling() {
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let watch = Arc::new(EventWatch {
+        receiver: Mutex::new(event_rx),
+        token_seen: Default::default(),
+        round_settled: Default::default(),
+    });
+    let settled_at_drop = Arc::new(Mutex::new(None));
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(Arc::new(DropNotingProvider {
+            watch: Arc::clone(&watch),
+            settled_at_drop: Arc::clone(&settled_at_drop),
+        }))
+        .storage(storage.clone())
+        .build()
+        .expect("agent");
+    let request = test_request(topic.id, session.id, thread.id, "Hello", None);
+    let cancel = request.cancellation_token.clone();
+    let running =
+        tokio::spawn(async move { agent.process_turn_streaming(request, event_tx).await });
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            watch.drain();
+            if watch.token_seen.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the provider streams a reply");
+    cancel.cancel();
+
+    let error = tokio::time::timeout(std::time::Duration::from_secs(30), running)
+        .await
+        .expect("the stopped turn settles")
+        .unwrap()
+        .expect_err("Stop ends the turn");
+    assert!(matches!(error, AgentError::Cancelled), "{error:?}");
+    assert_eq!(
+        *settled_at_drop.lock().unwrap(),
+        Some(false),
+        "the stream is dropped before the stopped round is settled"
+    );
+    watch.drain();
+    assert!(watch.round_settled.load(Ordering::SeqCst));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_round_keeps_the_usage_already_reported() {
     for failure in [

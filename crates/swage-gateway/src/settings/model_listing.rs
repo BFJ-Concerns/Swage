@@ -30,20 +30,21 @@ const READERS: &[Reader] = &[
 ];
 
 /// Every model an OpenAI-shaped listing names, with what it declares, or
-/// `None` where the body holds no `data` list and so cannot say which
-/// models are present. An entry without a string `id` is skipped.
+/// `None` where the body cannot say which models are present: it holds no
+/// `data` list, or its list has entries and none of them names a model by
+/// a string `id` that is not blank. An entry without one is skipped.
 pub(crate) fn read_listing(body: &Value) -> Option<Vec<DiscoveredModel>> {
-    Some(
-        body.get("data")?
-            .as_array()?
-            .iter()
-            .filter_map(read_entry)
-            .collect(),
-    )
+    let entries = body.get("data")?.as_array()?;
+    let models: Vec<DiscoveredModel> = entries.iter().filter_map(read_entry).collect();
+    (entries.is_empty() || !models.is_empty()).then_some(models)
 }
 
 fn read_entry(entry: &Value) -> Option<DiscoveredModel> {
-    let id = entry.get("id")?.as_str()?.to_owned();
+    let id = entry
+        .get("id")?
+        .as_str()
+        .filter(|id| !id.trim().is_empty())?
+        .to_owned();
     let mut listed = ListedCapabilities::default();
     for reader in READERS {
         listed.fill_from(reader(entry));
@@ -160,12 +161,12 @@ fn read_openrouter(entry: &Value) -> ListedCapabilities {
         modality.as_deref().and_then(|modality| {
             let (inputs, outputs) = modality.split_once("->")?;
             let names = if side == 0 { inputs } else { outputs };
-            Some(
-                names
-                    .split('+')
-                    .map(|name| name.trim().to_ascii_lowercase())
-                    .collect::<Vec<_>>(),
-            )
+            let names: Vec<String> = names
+                .split('+')
+                .map(|name| name.trim().to_ascii_lowercase())
+                .filter(|name| !name.is_empty())
+                .collect();
+            (!names.is_empty()).then_some(names)
         })
     };
     let input_modalities = modalities.or_else(|| modality_side(0));
@@ -323,9 +324,10 @@ fn string(value: Option<&Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The strings a listing's list holds, lower-cased; `None` where the field
-/// is not a list, or is a list holding items none of which is a string
-/// (`[null]`), which is malformed and says nothing. An empty list is kept:
+/// The names a listing's list holds, trimmed and lower-cased; `None` where
+/// the field is not a list, or is a list holding items none of which is a
+/// name (`[null]`, `[" "]`), which is malformed and says nothing. A blank
+/// item is no name and is left out. An empty list is kept:
 /// `supported_parameters: []` says the model takes none, tools among them.
 fn strings(value: Option<&Value>) -> Option<Vec<String>> {
     let items = value.and_then(Value::as_array)?;
@@ -333,6 +335,7 @@ fn strings(value: Option<&Value>) -> Option<Vec<String>> {
         .iter()
         .filter_map(Value::as_str)
         .map(|item| item.trim().to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
         .collect();
     (items.is_empty() || !names.is_empty()).then_some(names)
 }
@@ -387,14 +390,27 @@ mod tests {
         assert_eq!(vllm.listed.name, None);
         let window = only(json!({"data": [{"id": "w", "context_window": 1024}]}));
         assert_eq!(window.listed.context_window, Some(1024));
+        // An entry without an id is skipped beside one that has one.
         assert_eq!(
-            read_listing(&json!({"data": [{"name": "no id"}]})),
-            Some(Vec::new())
+            read_listing(&json!({"data": [{"name": "no id"}, {"id": "named"}]}))
+                .map(|models| models.into_iter().map(|model| model.id).collect::<Vec<_>>()),
+            Some(vec!["named".to_owned()])
         );
         // A body with no list of models says nothing about which are
-        // present, unlike an empty list.
+        // present, unlike an empty list, and nor does a list whose entries
+        // name no model.
+        assert_eq!(read_listing(&json!({"data": []})), Some(Vec::new()));
         assert_eq!(read_listing(&json!({"error": "busy"})), None);
         assert_eq!(read_listing(&json!({"data": {}})), None);
+        assert_eq!(read_listing(&json!({"data": [{}]})), None);
+        assert_eq!(
+            read_listing(&json!({"data": [{"name": "no id"}, {"id": 7}]})),
+            None
+        );
+        assert_eq!(
+            read_listing(&json!({"data": [{"id": ""}, {"id": "  "}]})),
+            None
+        );
     }
 
     #[test]
@@ -655,18 +671,28 @@ mod tests {
             answers(json!({"id": "t", "architecture": {"modality": "text+image->text"}})),
             None
         );
-        // A modality list holding no string says nothing, on either side.
+        // A modality list holding no name says nothing, on either side,
+        // and a blank name beside a real one is left out.
         for architecture in [
             json!({"output_modalities": [null]}),
             json!({"input_modalities": [null, 3]}),
             json!({"input_modalities": [], "output_modalities": []}),
+            json!({"input_modalities": ["", " "], "output_modalities": ["  "]}),
+            json!({"modality": " -> "}),
+            json!({"modality": "+->+"}),
         ] {
             let model = only(json!({"data": [{"id": "x", "architecture": architecture}]}));
             assert_eq!(model.listed.answers_chat, None, "{architecture}");
             assert_eq!(model.listed.reads_images, None, "{architecture}");
         }
+        for input in [json!([null]), json!([" ", ""])] {
+            assert_eq!(
+                answers(json!({"id": "l", "meta": {"llamaswap": {"input": input}}})),
+                None
+            );
+        }
         assert_eq!(
-            answers(json!({"id": "l", "meta": {"llamaswap": {"input": [null]}}})),
+            answers(json!({"id": "a", "architecture": {"output_modalities": ["", "text"]}})),
             None
         );
         // A list of parameters that is empty says the model takes none,
@@ -675,6 +701,9 @@ mod tests {
         assert_eq!(none.listed.supports_tools, Some(false));
         let malformed = only(json!({"data": [{"id": "m", "supported_parameters": [null]}]}));
         assert_eq!(malformed.listed.supports_tools, None);
+        let blank = only(json!({"data": [{"id": "b", "supported_parameters": [" "]}]}));
+        assert_eq!(blank.listed.supports_tools, None);
+        assert_eq!(blank.listed.reasons, None);
         // A server naming each model's kind under `type`.
         assert_eq!(answers(json!({"id": "r", "type": "rerank"})), Some(false));
         assert_eq!(answers(json!({"id": "c", "type": "chat"})), Some(true));

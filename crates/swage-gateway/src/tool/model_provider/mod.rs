@@ -93,7 +93,7 @@ struct InForce {
     context_window: Option<u32>,
     context_window_source: Option<CapabilitySource>,
     output_limit: Option<u32>,
-    output_limit_source: Option<CapabilitySource>,
+    output_limit_source: Option<OutputLimitSource>,
     default_effort: Option<Effort>,
     default_effort_source: Option<CapabilitySource>,
     /// Set where the model's reasoning only switches on or off.
@@ -111,9 +111,28 @@ struct InForce {
     supports_tools_source: CapabilitySource,
 }
 
+/// Where a model's output limit comes from: [`CapabilitySource`]'s three,
+/// and the running provider, which gives a lower limit than the protocol
+/// documents for a model where the model's endpoint has stated one.
+#[derive(Serialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum OutputLimitSource {
+    Model,
+    Listing,
+    Provider,
+    ProtocolDefault,
+}
+
 impl InForce {
-    /// The answers a turn on `model` reads (`swage_config::ModelEndpointConfig`).
-    fn of(settings: &SettingsResponse, model: &ModelSettings) -> Result<Self, ApiError> {
+    /// The answers a turn on catalogue model `key` (`model`) reads
+    /// (`swage_config::ModelEndpointConfig`). `adapter_limit` is the
+    /// output limit the provider adapter serving the model gives it
+    /// (`crate::startup::adapter_output_limit`).
+    fn of(
+        settings: &SettingsResponse,
+        model: &ModelSettings,
+        adapter_limit: Option<u32>,
+    ) -> Result<Self, ApiError> {
         let provider = settings.providers.get(&model.provider_id).ok_or_else(|| {
             ApiError::internal(format!(
                 "model's provider '{}' is not configured",
@@ -124,25 +143,31 @@ impl InForce {
         let entry = swage_config::ModelEndpointConfig::from(model.clone());
         let (context_window, context_window_source) = split(entry.context_window_in_force());
         // A turn's request carries its model's generation preset's limit,
-        // else the model's own, else its listing's, else what its
-        // provider's adapter documents for it.
+        // else the model's own, else its listing's, else what the provider
+        // serving it gives: the running provider where it serves the model,
+        // which may have learned a lower limit from the model's endpoint,
+        // else what the protocol's adapter documents.
         let preset_limit = model
             .generation_preset
             .as_deref()
             .and_then(|preset| settings.generation_presets.get(preset))
-            .and_then(|preset| preset.max_tokens)
-            .and_then(|tokens| Sourced::first(Some(tokens), None));
-        let (output_limit, output_limit_source) = split(
-            preset_limit
-                .or_else(|| entry.output_limit_in_force())
-                .or_else(|| {
-                    swage_provider::documented_output_limit(&protocol, &entry.model_id)
-                        .map(Sourced::protocol)
-                }),
-        );
+            .and_then(|preset| preset.max_tokens);
+        let documented = swage_provider::documented_output_limit(&protocol, &entry.model_id);
+        let resolved = crate::turn::model_output_limit(preset_limit, Some(&entry), adapter_limit);
+        let output_limit = resolved.map(|limit| limit.tokens);
+        let output_limit_source = resolved.map(|limit| match limit.source {
+            swage_core::OutputLimitSource::Caller | swage_core::OutputLimitSource::Catalogue => {
+                OutputLimitSource::Model
+            }
+            swage_core::OutputLimitSource::Listing => OutputLimitSource::Listing,
+            swage_core::OutputLimitSource::Adapter if adapter_limit != documented => {
+                OutputLimitSource::Provider
+            }
+            swage_core::OutputLimitSource::Adapter => OutputLimitSource::ProtocolDefault,
+        });
         let served_effort = entry.served_effort(&protocol);
         let (default_effort, default_effort_source) =
-            served_default_effort(entry.default_effort_in_force(), &served_effort);
+            served_default_effort(entry.default_effort_in_force(&protocol), &served_effort);
         let effort_switches_reasoning = served_effort.choices().switch_on.is_some();
         let replay = entry.reasoning_replay_in_force(&protocol, None);
         let accepts = entry.accepts_supplied_reasoning(&protocol);
@@ -260,7 +285,11 @@ impl super::Tool for ModelProviderTool {
                                         capabilities: &model.capabilities,
                                         offered: model.offered,
                                         missing_from_listing: model.missing_from_listing,
-                                        in_force: InForce::of(&settings, model)?,
+                                        in_force: InForce::of(
+                                            &settings,
+                                            model,
+                                            crate::startup::adapter_output_limit(state, model_id),
+                                        )?,
                                     },
                                 ))
                             })
@@ -364,7 +393,7 @@ impl super::Tool for ModelProviderTool {
                             summary.push(match answer {
                                 Some(true) => format!("Supplied reasoning of model {model} set to accepted"),
                                 Some(false) => format!("Supplied reasoning of model {model} set to not accepted"),
-                                None => format!("Supplied reasoning of model {model} returned to the protocol default"),
+                                None => format!("Supplied reasoning of model {model} returned to its listing or protocol default"),
                             });
                             actions.push("set_model_accepts_supplied_reasoning");
                         }
@@ -422,8 +451,12 @@ impl super::Tool for ModelProviderTool {
                         ApiError::internal(format!("model '{model}' is missing after its update")),
                     )
                 })?;
-                let in_force = InForce::of(&settings, entry)
-                    .map_err(|error| super::configuration_call_error(NAME, error))?;
+                let in_force = InForce::of(
+                    &settings,
+                    entry,
+                    crate::startup::adapter_output_limit(state, &model),
+                )
+                .map_err(|error| super::configuration_call_error(NAME, error))?;
                 let mut result = json!({
                     "provider": provider,
                     "model": model,
@@ -1275,6 +1308,62 @@ mod tests {
         let opus = &listing["providers"]["claude"]["models"]["claude:opus"];
         assert_eq!(opus["output_limit"], 64_000, "{opus}");
         assert_eq!(opus["output_limit_source"], "protocol_default");
+    }
+
+    /// The running provider, which has learned an output limit its
+    /// endpoint stated for `fast-wire` and knows none for any other model.
+    struct StatedLimitProvider;
+
+    #[async_trait]
+    impl swage_provider::LlmProvider for StatedLimitProvider {
+        fn model_id(&self) -> &str {
+            "plain-wire"
+        }
+
+        fn output_limit(&self, model: &str) -> Option<u32> {
+            (model == "fast-wire").then_some(16_000)
+        }
+
+        async fn complete(
+            &self,
+            _request: swage_core::CompletionRequest,
+        ) -> Result<swage_core::CompletionResponse, swage_core::ProviderError> {
+            unreachable!("listing models sends no request")
+        }
+
+        async fn complete_with_tools(
+            &self,
+            _request: swage_core::ToolCompletionRequest,
+        ) -> Result<swage_core::ToolCompletionResponse, swage_core::ProviderError> {
+            unreachable!("listing models sends no request")
+        }
+
+        fn stream(
+            &self,
+            _request: swage_core::CompletionRequest,
+        ) -> std::pin::Pin<Box<dyn futures::Stream<Item = swage_core::StreamChunk> + Send>>
+        {
+            unreachable!("listing models sends no request")
+        }
+    }
+
+    /// A limit the running provider has learned for a model it serves is the
+    /// one a turn sends, and is listed as the provider's; a model it knows no
+    /// limit for is listed with none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_output_limit_the_running_provider_learned_is_listed_as_its() {
+        let (context, state, _session_id, _home) = configured_session().await;
+        state.replace_provider(Arc::new(StatedLimitProvider));
+        let listing = ModelProviderTool
+            .execute(json!({"action": "list"}), &context)
+            .await
+            .unwrap();
+        let fast = &listing["providers"]["local"]["models"]["local:fast"];
+        assert_eq!(fast["output_limit"], 16_000, "{fast}");
+        assert_eq!(fast["output_limit_source"], "provider");
+        let other = &listing["providers"]["other"]["models"]["other:fast"];
+        assert_eq!(other["output_limit"], Value::Null, "{other}");
+        assert_eq!(other["output_limit_source"], Value::Null);
     }
 
     /// A model whose generation preset sets a limit is listed with that
