@@ -1331,7 +1331,7 @@ impl LlmProvider for OpenAiProvider {
             {
                 return;
             }
-            let _ = tx.send(terminal);
+            crate::http::end_reply(&tx, sse_stream.as_mut(), terminal).await;
         })
     }
 }

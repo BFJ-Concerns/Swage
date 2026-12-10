@@ -3713,8 +3713,9 @@ or on drop) against the plugin, with `call_id`, `wrapper`, `revision`,
 wrapper follows no redirect (`http::under_wrapper`, applied by
 `build_provider_client` and `ListingCall::client`). A failure reply's body
 is read through the wrappers (`http::failure_text`), and a stream reads
-its body to the end after the terminal event (`http::read_to_end`, and
-past `[DONE]`) before it counts as finished. `GET /api/plugins` carries `provider_calls` (file path, each
+its body to the end before its terminal chunk, completion or failure
+alike (`http::end_reply`, `http::read_to_end`, and past `[DONE]` or bad
+UTF-8 in the SSE parser), so a stop at the reply's end replaces it. `GET /api/plugins` carries `provider_calls` (file path, each
 placed wrapper with `problem`) for Settings → Providers, read-only.
 `require_runtime_read_only` refuses file-tool writes to the file under any
 grant; the sandbox binds it read-only where a write grant reaches it.

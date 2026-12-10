@@ -433,3 +433,88 @@ async fn a_stop_at_a_finished_replys_end_fails_the_reply() {
         assert!(ends_on_stop(&chunks, END_STOP), "{name}: {chunks:?}");
     }
 }
+
+#[tokio::test]
+async fn a_stop_at_the_end_of_a_reply_that_failed_part_way_is_the_calls_outcome() {
+    let replies: [(&str, Build, Answer); 7] = [
+        (
+            "chat completions error object",
+            |config| Box::new(OpenAiProvider::from_config(config)),
+            |_| {
+                streamed(events(
+                    &[json!({"error":{"message":"upstream failed","type":"server_error"}})],
+                    false,
+                ))
+            },
+        ),
+        (
+            "chat completions invalid JSON",
+            |config| Box::new(OpenAiProvider::from_config(config)),
+            |_| streamed("data: {not json\n\n".to_owned()),
+        ),
+        (
+            "responses failed",
+            |config| Box::new(ResponsesProvider::from_config(config)),
+            |_| {
+                streamed(events(
+                    &[
+                        json!({"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"upstream failed"}}}),
+                    ],
+                    true,
+                ))
+            },
+        ),
+        (
+            "responses invalid JSON",
+            |config| Box::new(ResponsesProvider::from_config(config)),
+            |_| streamed("event: response.completed\ndata: {not json\n\n".to_owned()),
+        ),
+        (
+            "anthropic error event",
+            |config| Box::new(AnthropicProvider::from_config(config)),
+            |_| {
+                streamed(events(
+                    &[
+                        json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}),
+                    ],
+                    true,
+                ))
+            },
+        ),
+        (
+            "anthropic invalid JSON",
+            |config| Box::new(AnthropicProvider::from_config(config)),
+            |_| streamed("event: message_start\ndata: {not json\n\n".to_owned()),
+        ),
+        (
+            "google invalid JSON",
+            |config| Box::new(GoogleProvider::from_config(config)),
+            |_| streamed("data: {not json\n\n".to_owned()),
+        ),
+    ];
+    for (name, build, answer) in replies {
+        // Unwrapped, each reply fails: the stop below is the wrapper's.
+        let (base_url, _paths) = endpoint(answer);
+        let failed: Vec<_> = build(ProviderConfig::new("test-key", "test-model", &base_url))
+            .stream(request())
+            .collect()
+            .await;
+        assert!(
+            matches!(
+                failed.last(),
+                Some(StreamChunk::Error { .. } | StreamChunk::ProviderAnomaly { .. })
+            ),
+            "{name}: {failed:?}"
+        );
+
+        let probe = Arc::new(Probe {
+            stop_at_end: true,
+            ..Probe::default()
+        });
+        let chunks: Vec<_> = build(config(&base_url, &probe))
+            .stream(request())
+            .collect()
+            .await;
+        assert!(ends_on_stop(&chunks, END_STOP), "{name}: {chunks:?}");
+    }
+}

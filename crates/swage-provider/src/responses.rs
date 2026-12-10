@@ -1076,8 +1076,12 @@ async fn forward_responses_stream(
                 } else {
                     error.to_string()
                 };
-                let _ = tx.send(StreamChunk::Error { message });
-                return;
+                return crate::http::end_reply(
+                    &tx,
+                    sse_stream.as_mut(),
+                    StreamChunk::Error { message },
+                )
+                .await;
             }
             Ok(mut event) => {
                 if event
@@ -1110,17 +1114,18 @@ async fn forward_responses_stream(
         }
         for chunk in ResponsesProvider::parse_stream_event_chunks(&event, &mut saw_tool_call) {
             let settles = matches!(chunk, StreamChunk::Done { .. } | StreamChunk::Error { .. });
-            if matches!(chunk, StreamChunk::Done { .. })
-                && let Err(error) = crate::http::read_to_end(sse_stream.as_mut()).await
-            {
-                let _ = tx.send(crate::http::failure_chunk(error));
-                return;
-            }
             let Some(chunk) = output.observe(chunk) else {
-                let _ = tx.send(output.anomaly("Responses"));
-                return;
+                return crate::http::end_reply(
+                    &tx,
+                    sse_stream.as_mut(),
+                    output.anomaly("Responses"),
+                )
+                .await;
             };
-            if tx.send(chunk).is_err() || settles {
+            if settles {
+                return crate::http::end_reply(&tx, sse_stream.as_mut(), chunk).await;
+            }
+            if tx.send(chunk).is_err() {
                 return;
             }
         }

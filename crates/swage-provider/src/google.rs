@@ -1289,13 +1289,13 @@ impl LlmProvider for GoogleProvider {
                         return;
                     }
                     Err(error) => {
-                        let _ = tx.send(StreamChunk::Error {
+                        let error = StreamChunk::Error {
                             message: GoogleProvider::redact_api_key(
                                 &error.to_string(),
                                 api_key.as_deref(),
                             ),
-                        });
-                        return;
+                        };
+                        return crate::http::end_reply(&tx, events.as_mut(), error).await;
                     }
                 };
                 for chunk in chunks {

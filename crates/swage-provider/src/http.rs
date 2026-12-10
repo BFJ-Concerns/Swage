@@ -307,6 +307,7 @@ pub(crate) fn sse_stream_from_bytes(
                         let _ = tx.send(Err(ProviderError::StreamError(format!(
                             "invalid UTF-8 in stream: {error}"
                         ))));
+                        read_bytes_to_end(&mut byte_stream, &tx).await;
                         break 'outer;
                     }
                 };
@@ -318,14 +319,7 @@ pub(crate) fn sse_stream_from_bytes(
                     // What follows it is read but not passed on, so that
                     // what stands around the call reads the reply to its end.
                     if event.data == "[DONE]" {
-                        while let Some(chunk) = byte_stream.next().await {
-                            if let Err(error) = chunk {
-                                if let Some(stopped) = stopped_in(&error) {
-                                    let _ = tx.send(Err(stopped.into()));
-                                }
-                                break;
-                            }
-                        }
+                        read_bytes_to_end(&mut byte_stream, &tx).await;
                         break 'outer;
                     }
                     if tx.send(Ok(event)).is_err() {
@@ -335,6 +329,42 @@ pub(crate) fn sse_stream_from_bytes(
             }
         }
     })
+}
+
+/// Read what is left of a reply's bytes once its events are over, passing
+/// on only a stop by what stands around the call, which may come at the
+/// reply's very end.
+async fn read_bytes_to_end(
+    bytes: &mut (impl Stream<Item = Result<Bytes, reqwest::Error>> + Unpin),
+    tx: &tokio::sync::mpsc::UnboundedSender<Result<SseEvent, ProviderError>>,
+) {
+    while let Some(chunk) = bytes.next().await {
+        if let Err(error) = chunk {
+            if let Some(stopped) = stopped_in(&error) {
+                let _ = tx.send(Err(stopped.into()));
+            }
+            return;
+        }
+    }
+}
+
+/// End a reply's chunks on `terminal` — its completion or its failure —
+/// once what stands around the call has read the rest of the reply: a stop
+/// there ends them in its place, since an adapter that settles a reply
+/// early would otherwise leave the wrapper unread at its end. Where the
+/// caller is gone, nothing is read or sent.
+pub(crate) async fn end_reply(
+    tx: &tokio::sync::mpsc::UnboundedSender<StreamChunk>,
+    events: impl Stream<Item = Result<SseEvent, ProviderError>> + Unpin,
+    terminal: StreamChunk,
+) {
+    if tx.is_closed() {
+        return;
+    }
+    let _ = tx.send(match read_to_end(events).await {
+        Err(stopped) => failure_chunk(stopped),
+        Ok(()) => terminal,
+    });
 }
 
 /// Read what is left of a reply's events once its terminal event has
