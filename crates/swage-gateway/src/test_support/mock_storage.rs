@@ -1679,6 +1679,14 @@ impl SessionStore for MockStorage {
 
 #[async_trait]
 impl WorkspaceAttachmentStore for MockStorage {
+    async fn change_workspace_attachment(
+        &self,
+        _: swage_storage::store::WorkspaceAttachmentChange,
+        _: swage_storage::store::WorkspaceAttachmentAudit,
+    ) -> Result<WorkspaceAttachment, swage_storage::store::WorkspaceAttachmentChangeError> {
+        unimplemented!("operator workspace changes use SQLite in gateway tests")
+    }
+
     async fn create_workspace_attachment(
         &self,
         workspace: NewWorkspaceAttachment,

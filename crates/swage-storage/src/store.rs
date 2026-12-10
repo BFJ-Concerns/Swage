@@ -72,8 +72,63 @@ pub trait TopicStore: Send + Sync {
     async fn delete(&self, id: Uuid) -> Result<bool, StorageError>;
 }
 
+/// An operator mutation of a topic's workspace attachment.
+pub enum WorkspaceAttachmentChange {
+    Attach {
+        workspace: NewWorkspaceAttachment,
+        set_as_default: bool,
+        active_session_id: Option<Uuid>,
+    },
+    Edit {
+        topic_id: Uuid,
+        id: Uuid,
+        edit: WorkspaceAttachmentEdit,
+    },
+}
+
+pub enum WorkspaceAttachmentEdit {
+    SetTrust(bool),
+    Relink(String),
+    Detach,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum WorkspaceAttachmentChangeError {
+    #[error("topic {0} not found")]
+    TopicNotFound(Uuid),
+    #[error("session {0} not found")]
+    SessionNotFound(Uuid),
+    #[error("session {session_id} does not belong to topic {topic_id}")]
+    SessionOutsideTopic { session_id: Uuid, topic_id: Uuid },
+    #[error("workspace attachment {0} not found")]
+    AttachmentNotFound(Uuid),
+    #[error("workspace attachment {id} does not belong to topic {topic_id}")]
+    AttachmentOutsideTopic { id: Uuid, topic_id: Uuid },
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+}
+
+pub type WorkspaceAttachmentAudit = Box<
+    dyn FnOnce(
+            &WorkspaceAttachment,
+            Option<&WorkspaceAttachment>,
+            Option<&WorkspaceAttachment>,
+        ) -> Result<NewAuditEvent, StorageError>
+        + Send,
+>;
+
 #[async_trait]
 pub trait WorkspaceAttachmentStore: Send + Sync {
+    /// Apply an operator change and write its audit event in one transaction.
+    /// The event builder receives the affected attachment and its before and
+    /// after snapshots. An absent snapshot means the attachment did not exist.
+    /// On detach the returned attachment is the one that was removed.
+    async fn change_workspace_attachment(
+        &self,
+        change: WorkspaceAttachmentChange,
+        audit: WorkspaceAttachmentAudit,
+    ) -> Result<WorkspaceAttachment, WorkspaceAttachmentChangeError>;
+
     async fn create_workspace_attachment(
         &self,
         workspace: NewWorkspaceAttachment,
@@ -2922,6 +2977,14 @@ mod tests {
 
     #[async_trait]
     impl WorkspaceAttachmentStore for StubStorage {
+        async fn change_workspace_attachment(
+            &self,
+            _: WorkspaceAttachmentChange,
+            _: WorkspaceAttachmentAudit,
+        ) -> Result<WorkspaceAttachment, WorkspaceAttachmentChangeError> {
+            unimplemented!()
+        }
+
         async fn create_workspace_attachment(
             &self,
             _: NewWorkspaceAttachment,
