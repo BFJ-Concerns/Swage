@@ -4,6 +4,11 @@
 //! own. The block is the model's reasoning, not what it said: it is read
 //! out of the reply's text so that the reply is kept, shown and sent to the
 //! next model without it.
+//!
+//! A provider stream only adds to what it has sent, so the reading stands
+//! once any of the block has gone out as reasoning: reasoning the server
+//! gives in a field of its own after that is recorded as reasoning as it
+//! comes, and the block still goes back to the model as the server sent it.
 
 const OPEN: &str = "<think>";
 const CLOSE: &str = "</think>";
@@ -30,6 +35,9 @@ pub(crate) struct InlineThinking {
     /// The text read out of the reply ahead of its first word, block and
     /// surrounding whitespace, exactly as it came.
     opening: String,
+    /// Whether any of the block has gone out as reasoning, after which the
+    /// reading stands.
+    gave_reasoning: bool,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -71,14 +79,14 @@ impl InlineThinking {
                         let reasoning = self.pending[..end].to_owned();
                         self.opening.push_str(&self.pending[..end + CLOSE.len()]);
                         self.pending.drain(..end + CLOSE.len());
-                        push_piece(&mut pieces, ReplyPiece::Reasoning(reasoning));
+                        self.give_reasoning(&mut pieces, reasoning);
                         self.state = State::Closed;
                     } else {
                         let keep = partial_suffix(&self.pending, CLOSE);
                         let split = self.pending.len() - keep;
                         let reasoning: String = self.pending.drain(..split).collect();
                         self.opening.push_str(&reasoning);
-                        push_piece(&mut pieces, ReplyPiece::Reasoning(reasoning));
+                        self.give_reasoning(&mut pieces, reasoning);
                         return pieces;
                     }
                 }
@@ -100,17 +108,19 @@ impl InlineThinking {
     }
 
     /// The server gave reasoning in a field of its own: what is held back
-    /// is the reply's, and so is everything after it.
+    /// is the reply's, and so is everything after it, unless some of the
+    /// block has already gone out as reasoning, which stands.
     pub(crate) fn reasoning_given_apart(&mut self) -> Vec<ReplyPiece> {
-        if self.state != State::Opening {
+        let unread =
+            self.state == State::Opening || (self.state == State::Thinking && !self.gave_reasoning);
+        if !unread {
             return Vec::new();
         }
         self.state = State::Reply;
+        let mut held = std::mem::take(&mut self.opening);
+        held.push_str(&std::mem::take(&mut self.pending));
         let mut pieces = Vec::new();
-        push_piece(
-            &mut pieces,
-            ReplyPiece::Text(std::mem::take(&mut self.pending)),
-        );
+        push_piece(&mut pieces, ReplyPiece::Text(held));
         pieces
     }
 
@@ -185,6 +195,15 @@ pub(crate) fn split_reply(text: &str) -> SplitReply {
         }
     }
     split
+}
+
+impl InlineThinking {
+    /// `pieces` with `reasoning` added, noting that the block has begun to
+    /// go out as reasoning.
+    fn give_reasoning(&mut self, pieces: &mut Vec<ReplyPiece>, reasoning: String) {
+        self.gave_reasoning |= !reasoning.is_empty();
+        push_piece(pieces, ReplyPiece::Reasoning(reasoning));
+    }
 }
 
 fn push_piece(pieces: &mut Vec<ReplyPiece>, piece: ReplyPiece) {
@@ -312,6 +331,41 @@ mod tests {
             ]
         );
         assert_eq!(splitter.opening(), "");
+    }
+
+    /// A tag read but nothing yet given out as reasoning is still the
+    /// reply's when the server then gives reasoning apart; once reasoning
+    /// has gone out, the reading stands.
+    #[test]
+    fn reasoning_given_apart_settles_only_what_has_not_gone_out() {
+        let mut splitter = InlineThinking::default();
+        let mut pieces = splitter.push("<think>");
+        pieces.extend(splitter.reasoning_given_apart());
+        pieces.extend(splitter.push("a tag</think> shown"));
+        pieces.extend(splitter.finish());
+        assert_eq!(
+            pieces,
+            [
+                ReplyPiece::Text("<think>".to_owned()),
+                ReplyPiece::Text("a tag</think> shown".to_owned()),
+            ]
+        );
+        assert_eq!(splitter.opening(), "");
+
+        let mut splitter = InlineThinking::default();
+        let mut pieces = splitter.push("<think>weigh");
+        pieces.extend(splitter.reasoning_given_apart());
+        pieces.extend(splitter.push(" it</think>Answer"));
+        pieces.extend(splitter.finish());
+        assert_eq!(
+            pieces,
+            [
+                ReplyPiece::Reasoning("weigh".to_owned()),
+                ReplyPiece::Reasoning(" it".to_owned()),
+                ReplyPiece::Text("Answer".to_owned()),
+            ]
+        );
+        assert_eq!(splitter.opening(), "<think>weigh it</think>");
     }
 
     #[test]

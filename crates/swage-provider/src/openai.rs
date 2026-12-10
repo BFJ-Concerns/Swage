@@ -1768,6 +1768,50 @@ mod tests {
         }
     }
 
+    /// A stream only adds: reasoning given in a field after the reply's
+    /// opening block has gone out as reasoning leaves that reading standing,
+    /// is recorded as reasoning as it comes, and the block still goes back
+    /// as the server sent it.
+    #[tokio::test]
+    async fn reasoning_given_apart_after_an_inline_block_leaves_the_reading_standing() {
+        for late in [
+            serde_json::json!({"reasoning": "Later."}),
+            serde_json::json!({"reasoning_content": "Later."}),
+            serde_json::json!({"reasoning_details": [{"type": "reasoning.text", "text": "Later."}]}),
+        ] {
+            let chunks = streamed(&[
+                content_frame("<think>literal example</think>Answer"),
+                format!(
+                    "data: {}\n\n",
+                    serde_json::json!({"choices": [{"delta": late, "finish_reason": null}]})
+                ),
+                STOP_FRAMES.to_owned(),
+            ])
+            .await;
+            assert_eq!(reply_of(&chunks), "Answer", "{late}");
+            let shown = chunks
+                .iter()
+                .filter(|chunk| matches!(chunk, StreamChunk::Reasoning { .. }))
+                .count();
+            assert!(
+                reasoning_of(&chunks).starts_with("literal example"),
+                "{late}"
+            );
+            assert_eq!(shown, 2, "the late reasoning is shown as it comes: {late}");
+            let kept = chunks
+                .iter()
+                .find_map(|chunk| match chunk {
+                    StreamChunk::NativeReasoning(kept) => Some(kept.item.clone()),
+                    _ => None,
+                })
+                .expect("the round's reasoning is kept");
+            assert_eq!(
+                kept["reply_opening"], "<think>literal example</think>",
+                "{late}"
+            );
+        }
+    }
+
     /// A refusal's words are the provider's, not the model's reasoning,
     /// even when they follow a block the model never closed.
     #[tokio::test]
