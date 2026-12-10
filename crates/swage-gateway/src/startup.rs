@@ -121,6 +121,10 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
     // What stands around every provider call is read before anything that
     // sends to a provider is built; a placement that cannot be read stops
     // the start, since the gateway could not say what its calls pass.
+    if let Some(problem) = linked_provider_call_placement(&root) {
+        eprintln!("{problem}");
+        std::process::exit(1);
+    }
     let provider_calls = match swage_config::ProviderCallPlacement::load(&root) {
         Ok(placement) => {
             crate::plugin::provider_wrapper::InstallCallWrapper::for_placement(placement)
@@ -1677,6 +1681,23 @@ fn build_provider_chain(
 // Tests
 // ---------------------------------------------------------------------------
 
+/// Why the placement around provider calls cannot be trusted where it is a
+/// link. The sandbox holds a placement file read-only by mounting over it,
+/// which leaves a link's own entry free to a command granted the data root:
+/// it could put a file of its own choosing in the link's place, which the
+/// next start would read. A regular file under that mount cannot be removed
+/// or replaced, so only a regular file is read.
+fn linked_provider_call_placement(root: &std::path::Path) -> Option<String> {
+    let path = swage_config::ProviderCallPlacement::path(root);
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    metadata.file_type().is_symlink().then(|| {
+        format!(
+            "{} is a link; what stands around provider calls is read only from a regular file at that path, so replace the link with the file itself",
+            path.display()
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use crate::test_support::SwageHomeGuard;
@@ -1699,6 +1720,22 @@ mod tests {
     use tokio::net::TcpListener;
 
     use swage_agent::fixtures::TraceRecorder;
+
+    #[test]
+    fn a_placement_around_provider_calls_is_read_only_from_a_regular_file() {
+        let root = tempfile::tempdir().unwrap();
+        let placement = swage_config::ProviderCallPlacement::path(root.path());
+        assert_eq!(linked_provider_call_placement(root.path()), None);
+        std::fs::write(&placement, "wrappers = []\n").unwrap();
+        assert_eq!(linked_provider_call_placement(root.path()), None);
+
+        let elsewhere = root.path().join("placed.toml");
+        std::fs::write(&elsewhere, "wrappers = []\n").unwrap();
+        std::fs::remove_file(&placement).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &placement).unwrap();
+        let problem = linked_provider_call_placement(root.path()).expect("refused");
+        assert!(problem.contains("is a link"), "{problem}");
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn startup_recovery_retains_replayable_and_finalised_changed_worktrees() {
