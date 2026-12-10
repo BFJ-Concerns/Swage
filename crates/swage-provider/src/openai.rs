@@ -601,32 +601,25 @@ impl OpenAiProvider {
     /// an image part switches the message to the typed-parts array, every
     /// part in its original order. Empty content is omitted.
     fn convert_content(parts: &[ContentPart]) -> Option<OpenAiContent> {
-        let has_image = parts
-            .iter()
-            .any(|part| matches!(part, ContentPart::ImageUrl { .. }));
-        if has_image {
-            return Some(OpenAiContent::Parts(
-                parts
-                    .iter()
-                    .map(|part| match part {
-                        ContentPart::Text { text } => {
-                            OpenAiContentPart::Text { text: text.clone() }
-                        }
-                        ContentPart::ImageUrl { url } => OpenAiContentPart::ImageUrl {
-                            image_url: OpenAiImageUrl { url: url.clone() },
-                        },
-                    })
-                    .collect(),
-            ));
+        let mut text = String::new();
+        for part in parts {
+            let ContentPart::Text { text: part } = part else {
+                return Some(OpenAiContent::Parts(
+                    parts
+                        .iter()
+                        .map(|part| match part {
+                            ContentPart::Text { text } => {
+                                OpenAiContentPart::Text { text: text.clone() }
+                            }
+                            ContentPart::ImageUrl { url } => OpenAiContentPart::ImageUrl {
+                                image_url: OpenAiImageUrl { url: url.clone() },
+                            },
+                        })
+                        .collect(),
+                ));
+            };
+            text.push_str(part);
         }
-        let text: String = parts
-            .iter()
-            .filter_map(|part| match part {
-                ContentPart::Text { text } => Some(text.as_str()),
-                ContentPart::ImageUrl { .. } => None,
-            })
-            .collect::<Vec<_>>()
-            .join("");
         (!text.is_empty()).then_some(OpenAiContent::Text(text))
     }
 
