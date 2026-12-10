@@ -3486,6 +3486,7 @@ mod tests {
             &crate::provider_keys::ProviderKeys::new(&secret_manager),
             &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
             None,
+            None,
             no_retry(),
         )
         .await;

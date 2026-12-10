@@ -1154,7 +1154,7 @@ pub(crate) async fn change_catalogue_with_keys(
     // since installing this change clears the mark that would rebuild it.
     let voice_provider = if !state.provider_keys_unread()
         && crate::startup::voice_route(&runtime_config)
-        == crate::startup::voice_route(&previous_config)
+            == crate::startup::voice_route(&previous_config)
         && requested_providers
             .values()
             .all(|provider| provider.api_key.as_deref().is_none_or(str::is_empty))

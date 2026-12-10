@@ -165,7 +165,13 @@ async fn rebuild_running_providers(state: &AppState) {
     let keys = &ProviderKeys::new(&state.secret_manager);
     let config = state.active_config();
     let provider = crate::startup::create_state_provider(state, &config, keys).await;
-    let voice = crate::startup::create_voice_provider(&config, keys, state.storage.as_ref()).await;
+    let voice = crate::startup::create_voice_provider(
+        &config,
+        keys,
+        state.storage.as_ref(),
+        state.provider_call_wrapper(),
+    )
+    .await;
     state.replace_provider(provider);
     state.replace_voice_provider(voice);
     state.note_provider_keys_unread(keys.any_failed().await);
