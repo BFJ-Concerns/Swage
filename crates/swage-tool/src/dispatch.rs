@@ -22,7 +22,7 @@ use crate::rate_limit::{RateLimitConfig, RateLimitDecision, RateLimiter};
 use crate::registry::ToolRegistry;
 use crate::session_policy::TurnCallPolicy;
 use crate::tool::Tool;
-use crate::validation::validate_tool_schema;
+use crate::validation::validate_action_tool_schema;
 
 type ToolAdvertisementFilter = dyn Fn(&dyn Tool) -> bool + Send + Sync;
 
@@ -644,7 +644,7 @@ impl ToolDispatcher {
 
         // Step 4: Schema validation — invalid params never reach execute().
         let schema = tool.parameters();
-        validate_tool_schema(tool_name, &schema, &params)?;
+        validate_action_tool_schema(tool_name, &schema, &params, tool.approval_action_argument())?;
         tool.validate_call(&params)?;
 
         // The call has passed every gate. Its admission is handed what goes
