@@ -47,7 +47,7 @@ use crate::tool_executor::{GatewayExecutionStrategy, SandboxedExecutor};
 
 use crate::{state::AppState, subscription::SubscriptionState, websocket::ServerEvent};
 
-pub(crate) use delegation::admit_delegation;
+pub(crate) use delegation::{ChildTurnEnds, admit_delegation};
 
 mod configuration;
 mod context;
