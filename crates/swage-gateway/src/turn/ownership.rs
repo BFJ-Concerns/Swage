@@ -435,10 +435,8 @@ mod tests {
 
     #[tokio::test]
     async fn stop_signals_execution_before_recording_questions() {
-        let session = SessionTurns {
-            id: Uuid::new_v4(),
-            slot: Arc::new(Mutex::new(Slot::Available(None))),
-        };
+        let ownership = TurnOwnership::default();
+        let session = ownership.session(Uuid::new_v4());
         let turn_id = Uuid::new_v4();
         let token = CancellationToken::new();
         let owner = session.claim().await.unwrap().start(turn_id, token.clone());
