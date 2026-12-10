@@ -333,6 +333,30 @@ impl TurnStore for SqliteStorage {
         .await
     }
 
+    async fn list_turn_ids_in_written_order(
+        &self,
+        thread_id: Uuid,
+    ) -> Result<Vec<Uuid>, StorageError> {
+        self.with_conn(move |conn| {
+            // A row's rowid grows with each row written, whatever the clock
+            // said; carrying a store forward copies the rows in that order.
+            let mut stmt =
+                conn.prepare("SELECT id FROM turns WHERE thread_id = ?1 ORDER BY rowid ASC")?;
+            let ids = stmt.query_map(params![thread_id.to_string()], |row| {
+                let id: String = row.get(0)?;
+                Uuid::parse_str(&id).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })
+            })?;
+            ids.collect()
+        })
+        .await
+    }
+
     async fn list_child_turns(&self, parent_turn_id: Uuid) -> Result<Vec<Turn>, StorageError> {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
@@ -1225,6 +1249,45 @@ mod tests {
 
         let updated = storage.get_turn(turn.id).await.unwrap().unwrap();
         assert_eq!(updated.structured_output, Some(output));
+    }
+
+    /// A turn written after another stands after it in written order even
+    /// where its clock read earlier.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn turns_keep_the_order_they_were_written_in_when_the_clock_stepped_back() {
+        let (storage, thread_id) = make_thread().await;
+        let first = storage.create_turn(new_turn(thread_id)).await.unwrap();
+        storage
+            .update_turn_state(first.id, TurnState::Completed)
+            .await
+            .unwrap();
+        let second = storage.create_turn(new_turn(thread_id)).await.unwrap();
+        let stepped_back = (first.created_at - chrono::Duration::minutes(30)).to_rfc3339();
+        let second_id = second.id;
+        storage
+            .with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE turns SET created_at = ?1 WHERE id = ?2",
+                    params![stepped_back, second_id.to_string()],
+                )
+            })
+            .await
+            .unwrap();
+        let by_clock: Vec<Uuid> = storage
+            .list_turns_by_thread(thread_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|turn| turn.id)
+            .collect();
+        assert_eq!(by_clock, [second.id, first.id]);
+        assert_eq!(
+            storage
+                .list_turn_ids_in_written_order(thread_id)
+                .await
+                .unwrap(),
+            [first.id, second.id]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

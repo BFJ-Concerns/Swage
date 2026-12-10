@@ -611,6 +611,8 @@ pub(crate) struct InMemoryDb {
     pub(crate) codex_thread_ids: HashMap<Uuid, String>,
     pub(crate) codex_tools_json: HashMap<Uuid, String>,
     pub(crate) turns: HashMap<Uuid, Turn>,
+    /// Each turn's id in the order it was written.
+    pub(crate) turns_written: Vec<Uuid>,
     pub(crate) messages: Vec<Message>,
     pub(crate) tool_calls: Vec<ToolCallRecord>,
     /// When each tool call was settled, which the SQLite store keeps in a
@@ -801,6 +803,7 @@ impl InMemoryDb {
             branch_source_turn_id: parent.branch_source_turn_id.or(Some(turn_id)),
         };
         self.turns.insert(child_turn_id, child);
+        self.turns_written.push(child_turn_id);
         if self.history_compacted.contains(&turn_id) {
             self.history_compacted.insert(child_turn_id);
         }
@@ -3119,7 +3122,9 @@ impl MockStorage {
             attribution,
             resume_delegation: false,
         };
-        self.db.lock().await.turns.insert(t.id, t.clone());
+        let mut db = self.db.lock().await;
+        db.turns.insert(t.id, t.clone());
+        db.turns_written.push(t.id);
         Ok(t)
     }
 }
@@ -3195,6 +3200,23 @@ impl TurnStore for MockStorage {
             db.turns.remove(&id);
         }
         Ok(db.turns.get(&id).cloned())
+    }
+
+    async fn list_turn_ids_in_written_order(
+        &self,
+        thread_id: Uuid,
+    ) -> Result<Vec<Uuid>, StorageError> {
+        let db = self.db.lock().await;
+        Ok(db
+            .turns_written
+            .iter()
+            .filter(|id| {
+                db.turns
+                    .get(id)
+                    .is_some_and(|turn| turn.thread_id == thread_id)
+            })
+            .copied()
+            .collect())
     }
 
     async fn list_turns_by_thread(&self, thread_id: Uuid) -> Result<Vec<Turn>, StorageError> {
@@ -4524,6 +4546,27 @@ impl swage_storage::store::AuditStore for MockStorage {
         };
         self.db.lock().await.audit_events.push(event.clone());
         Ok(event)
+    }
+
+    async fn create_audit_events(
+        &self,
+        events: Vec<swage_storage::NewAuditEvent>,
+    ) -> Result<Vec<swage_storage::AuditEvent>, StorageError> {
+        let refused = *self.fail_audit_writes_of_kind.lock().unwrap();
+        if self.fail_audit_writes.load(Ordering::SeqCst)
+            || events
+                .iter()
+                .any(|event| Some(event.event_kind.as_str()) == refused)
+        {
+            return Err(StorageError::QueryFailed(
+                "injected audit write failure".into(),
+            ));
+        }
+        let mut recorded = Vec::with_capacity(events.len());
+        for event in events {
+            recorded.push(self.create_audit_event(event).await?);
+        }
+        Ok(recorded)
     }
 
     async fn list_audit_events(&self) -> Result<Vec<swage_storage::AuditEvent>, StorageError> {

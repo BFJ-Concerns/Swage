@@ -2741,7 +2741,9 @@ workflow:
   keeps the mark when handed back as it came. A step sets it on a user
   message it writes that nobody sent the agent, such as reference
   material, and leaves a request unmarked. A conversation cut down to fit
-  is kept from an unmarked user message on. The mark is refused on a
+  opens on an unmarked user message, kept ahead of the latest messages
+  where the cut falls after it, and on a marked one only where no user
+  message is unmarked. The mark is refused on a
   message under another role, and no provider is sent it.
   A before step runs on every round, the first
   included, after the steps after `context_program`. On the Codex runtime

@@ -374,6 +374,8 @@ impl LlmProvider for RetryProvider {
                 let mut output_started = false;
                 let mut pending_chunks = Vec::new();
                 let mut failure = None;
+                // The reply text this attempt has told the caller it holds.
+                let mut held_text = swage_core::ReportedHeldText::default();
 
                 while let Some(chunk) = tokio::select! {
                     () = tx.closed() => return,
@@ -459,6 +461,7 @@ impl LlmProvider for RetryProvider {
                             return;
                         }
                         chunk => {
+                            held_text.follow(&chunk);
                             if output_started {
                                 if tx.send(chunk).is_err() {
                                     return;
@@ -524,6 +527,14 @@ impl LlmProvider for RetryProvider {
                     }
                     return;
                 };
+
+                // The attempt failed, so what it held is not the reply's:
+                // the caller is told before anything follows the failure.
+                if let Some(let_go) = held_text.let_go()
+                    && tx.send(let_go).is_err()
+                {
+                    return;
+                }
 
                 if matches!(terminal, StreamChunk::Error { .. })
                     && !resent_at_learned_limit
@@ -1641,6 +1652,109 @@ mod tests {
         assert!(chunks.iter().any(
             |chunk| matches!(chunk, StreamChunk::Delta { content } if content == "recovered")
         ));
+    }
+
+    /// Held reply text reaches the caller before its attempt commits and
+    /// commits nothing: the attempt that failed holding it is tried again,
+    /// and the caller is told the text went with it before the wait starts.
+    #[tokio::test]
+    async fn stream_takes_back_the_held_text_of_an_attempt_it_retries() {
+        let call_count = Arc::new(Mutex::new(0));
+        let retry = RetryProvider::new(
+            SequencedStreamProvider {
+                call_count: Arc::clone(&call_count),
+                attempts: Mutex::new(vec![
+                    vec![
+                        StreamChunk::HeldReplyText {
+                            content: "<thi".into(),
+                        },
+                        StreamChunk::Error {
+                            message: "connection reset".into(),
+                        },
+                    ],
+                    vec![
+                        StreamChunk::Delta {
+                            content: "recovered".into(),
+                        },
+                        StreamChunk::Done {
+                            finish_reason: None,
+                        },
+                    ],
+                ]),
+            },
+            zero_backoff(),
+        );
+
+        let chunks: Vec<_> = retry.stream(completion_req()).collect().await;
+
+        assert_eq!(*call_count.lock().unwrap(), 2);
+        let reply: Vec<_> = chunks
+            .iter()
+            .filter(|chunk| {
+                matches!(
+                    chunk,
+                    StreamChunk::HeldReplyText { .. }
+                        | StreamChunk::Delta { .. }
+                        | StreamChunk::ProviderRetryStarted { .. }
+                )
+            })
+            .collect();
+        assert!(
+            matches!(
+                reply.as_slice(),
+                [
+                    StreamChunk::HeldReplyText { content: held },
+                    StreamChunk::HeldReplyText { content: let_go },
+                    StreamChunk::ProviderRetryStarted { .. },
+                    StreamChunk::Delta { content: reply },
+                ] if held == "<thi" && let_go.is_empty() && reply == "recovered"
+            ),
+            "{reply:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_keeps_no_whitespace_from_an_attempt_it_retries() {
+        let call_count = Arc::new(Mutex::new(0));
+        let retry = RetryProvider::new(
+            SequencedStreamProvider {
+                call_count: Arc::clone(&call_count),
+                attempts: Mutex::new(vec![
+                    vec![
+                        StreamChunk::Delta {
+                            content: "\n  ".into(),
+                        },
+                        StreamChunk::Error {
+                            message: "connection reset".into(),
+                        },
+                    ],
+                    vec![
+                        StreamChunk::Delta {
+                            content: "  ".into(),
+                        },
+                        StreamChunk::Delta {
+                            content: "recovered".into(),
+                        },
+                        StreamChunk::Done {
+                            finish_reason: None,
+                        },
+                    ],
+                ]),
+            },
+            zero_backoff(),
+        );
+
+        let chunks: Vec<_> = retry.stream(completion_req()).collect().await;
+
+        assert_eq!(*call_count.lock().unwrap(), 2);
+        let reply: String = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                StreamChunk::Delta { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reply, "  recovered");
     }
 
     #[tokio::test]

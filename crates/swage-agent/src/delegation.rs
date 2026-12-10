@@ -410,7 +410,11 @@ impl DelegationExecutor {
             .map(|continuation| continuation.history)
             .unwrap_or_default();
         let new_delegated_history = build_delegated_history(&transferred_context, task_description);
-        delegated_history.extend(new_delegated_history.iter().cloned());
+        delegated_history.extend(
+            new_delegated_history
+                .iter()
+                .map(|message| as_first_sent(message, &target_config.delivered_material_frame)),
+        );
         let turn = self
             .storage
             .create_turn(NewTurn {
@@ -488,7 +492,7 @@ impl DelegationExecutor {
                         turn_id: Some(turn_id),
                         role: message.role(),
                         origin: swage_storage::MessageOrigin::Delegation,
-                        delivered: false,
+                        delivered: message.is_delivered(),
                         content: message.text_content(),
                         agent_id: target_agent_id.clone(),
                     })
@@ -769,6 +773,17 @@ impl DelegationExecutor {
     }
 }
 
+/// `message`, one of a delegated turn's own messages, as the child is first
+/// sent it: delivered material inside `frame`, the frame the history rebuild
+/// puts it in when the child is returned to, so that both requests carry it
+/// alike.
+fn as_first_sent(message: &ChatMessage, frame: &swage_core::DeliveredMaterialFrame) -> ChatMessage {
+    if !message.is_delivered() {
+        return message.clone();
+    }
+    ChatMessage::new(message.role(), frame.wrap(&message.text_content())).with_delivered(true)
+}
+
 fn build_delegated_history(
     transferred_context: &[ChatMessage],
     task_description: &str,
@@ -779,8 +794,8 @@ fn build_delegated_history(
         let inherited = transcript_for_model_context(transferred_context);
         // Material from the delegating agent, not a request to the child:
         // a cut keeps the task, not this, as what was asked. It is recorded
-        // as one of the child's own messages, so a later return to the child
-        // sends it again unframed, unmarked.
+        // as delivered, so a later return to the child sends it again marked
+        // and framed as it was first sent ([`as_first_sent`]).
         context.push(
             ChatMessage::new(
                 Role::User,

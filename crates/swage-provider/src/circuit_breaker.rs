@@ -421,6 +421,7 @@ impl LlmProvider for CircuitBreakerProvider {
                                     drop(unsettled.take());
                                 }
                                 StreamChunk::Delta { .. }
+                                | StreamChunk::HeldReplyText { .. }
                                 | StreamChunk::Reasoning { .. }
                                 | StreamChunk::NativeReasoning(_)
                                 | StreamChunk::Usage(_)

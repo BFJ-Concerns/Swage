@@ -145,6 +145,9 @@ struct CompletionAccount {
     max_tokens: Option<u32>,
     started: Instant,
     content: String,
+    /// Reply text the stream is holding back, which a completion cut short
+    /// keeps as the end of its content.
+    held_text: swage_core::ReportedHeldText,
     reasoning: String,
     tool_calls: Vec<Value>,
     finish_reason: Option<FinishReason>,
@@ -178,6 +181,7 @@ impl CompletionAccount {
             max_tokens,
             started: Instant::now(),
             content: String::new(),
+            held_text: swage_core::ReportedHeldText::default(),
             reasoning: String::new(),
             tool_calls: Vec::new(),
             finish_reason: None,
@@ -236,8 +240,11 @@ impl CompletionAccount {
     }
 
     fn take_chunk(&mut self, chunk: &StreamChunk) {
+        self.held_text.follow(chunk);
         match chunk {
             StreamChunk::Delta { content } => self.content.push_str(content),
+            // Followed above, and counted only if the stream is cut short.
+            StreamChunk::HeldReplyText { .. } => {}
             StreamChunk::Reasoning { content, .. } => self.reasoning.push_str(content),
             StreamChunk::Usage(usage) => {
                 *self.input_tokens.get_or_insert(0) += usage.input_tokens;
@@ -405,15 +412,14 @@ impl CompletionRecorder {
             })
             .ok();
         let id = Uuid::new_v4();
+        // The completion and what its request left out are one account: both
+        // are written, or neither is.
         let left_out = account.left_out_event(id);
-        let event = account.event(id, secret_values.as_deref(), duration_ms);
-        if let Err(error) = self.storage.create_audit_event(event).await {
+        let events = std::iter::once(account.event(id, secret_values.as_deref(), duration_ms))
+            .chain(left_out)
+            .collect();
+        if let Err(error) = self.storage.create_audit_events(events).await {
             tracing::warn!(%error, "failed to record a completion in the audit record");
-        }
-        if let Some(left_out) = left_out
-            && let Err(error) = self.storage.create_audit_event(left_out).await
-        {
-            tracing::warn!(%error, "failed to record supplied reasoning left out of a request");
         }
     }
 
@@ -462,6 +468,11 @@ impl Drop for PendingCompletion {
             // A stream its reader stops reading after `Done` has still ended;
             // one dropped before then was cut short.
             account.interrupted = account.finish_reason.is_none() && account.error.is_none();
+            if account.interrupted {
+                // What the stream still held is the reply's as far as
+                // anything said before its reader stopped.
+                account.content.push_str(account.held_text.text());
+            }
         }
         self.finish();
     }
@@ -948,6 +959,46 @@ mod tests {
         assert_eq!(events[0].metadata["content"], "half an ");
     }
 
+    /// Reply text a stream is holding back when its reader stops is the
+    /// end of what the completion returned. A stream read to its end has
+    /// settled what it held, so its record takes only the text it sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stream_dropped_while_it_holds_reply_text_keeps_that_text() {
+        let holding = |storage: &Arc<SqliteStorage>| {
+            let storage = Arc::clone(storage) as Arc<dyn Storage>;
+            RecordingProvider::new(
+                Arc::new(crate::test_support::MockProvider::new(vec![
+                    StreamChunk::Delta {
+                        content: "It is ".into(),
+                    },
+                    StreamChunk::HeldReplyText {
+                        content: "<thi".into(),
+                    },
+                    StreamChunk::Done {
+                        finish_reason: Some(FinishReason::Stop),
+                    },
+                ])),
+                Arc::clone(&storage),
+                SecretManager::new(storage),
+            )
+        };
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let mut stream = holding(&storage).stream(request(None));
+        stream.next().await;
+        stream.next().await;
+        drop(stream);
+        let events = completions(&storage, 1).await;
+        assert_eq!(events[0].metadata["outcome"], "interrupted");
+        assert_eq!(events[0].metadata["content"], "It is <thi");
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let _: Vec<StreamChunk> = holding(&storage).stream(request(None)).collect().await;
+        let events = completions(&storage, 1).await;
+        assert_eq!(events[0].metadata["outcome"], "finished");
+        assert_eq!(events[0].metadata["content"], "It is ");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_registered_value_returned_inside_json_text_is_masked() {
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
@@ -1263,5 +1314,45 @@ mod tests {
         let event = account.event(Uuid::new_v4(), Some(&[]), 0);
         assert_eq!(event.metadata["input_tokens"], 40);
         assert_eq!(event.metadata["output_tokens"], 5);
+    }
+
+    /// A completion's record and the account of the reasoning its request
+    /// left out are written together: a write that cannot keep the one
+    /// keeps neither, so no completion stands recorded without it.
+    #[tokio::test]
+    async fn a_completion_is_never_recorded_without_the_reasoning_it_left_out() {
+        for refused in [false, true] {
+            let storage = Arc::new(crate::test_support::MockStorage::new());
+            if refused {
+                storage.fail_audit_writes_of("supplied_reasoning_left_out");
+            }
+            let shared = Arc::clone(&storage) as Arc<dyn Storage>;
+            let recorder = CompletionRecorder {
+                storage: Arc::clone(&shared),
+                secret_manager: SecretManager::new(shared),
+            };
+            let mut account = CompletionAccount::new(&CutOffProvider::default(), None, None, false);
+            account.left_out_reasoning = Some(LeftOutReasoning {
+                refused: RefusedReasoning {
+                    model: "fixture-model".into(),
+                    why: "it takes no supplied reasoning".into(),
+                },
+                messages: vec![1],
+            });
+            recorder.record(account, 1).await;
+            let kinds: Vec<String> = storage
+                .list_audit_events()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|event| event.event_kind)
+                .collect();
+            let expected: &[&str] = if refused {
+                &[]
+            } else {
+                &["completion", "supplied_reasoning_left_out"]
+            };
+            assert_eq!(kinds, expected, "refused: {refused}");
+        }
     }
 }

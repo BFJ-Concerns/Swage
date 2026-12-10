@@ -301,6 +301,11 @@ pub trait DeliveryStore: Send + Sync {
 #[async_trait]
 pub trait AuditStore: Send + Sync {
     async fn create_audit_event(&self, event: NewAuditEvent) -> Result<AuditEvent, StorageError>;
+    /// Record `events` together: every one of them is kept, or none is.
+    async fn create_audit_events(
+        &self,
+        events: Vec<NewAuditEvent>,
+    ) -> Result<Vec<AuditEvent>, StorageError>;
     async fn list_audit_events(&self) -> Result<Vec<AuditEvent>, StorageError>;
     async fn list_audit_events_by_session(
         &self,
@@ -749,6 +754,13 @@ pub trait TurnStore: Send + Sync {
     }
     /// List all turns for a thread ordered by created_at ascending.
     async fn list_turns_by_thread(&self, thread_id: Uuid) -> Result<Vec<Turn>, StorageError>;
+    /// The ids of a thread's turns in the order they were written, which
+    /// stands where a clock stepped back between two of them and
+    /// `created_at` does not.
+    async fn list_turn_ids_in_written_order(
+        &self,
+        thread_id: Uuid,
+    ) -> Result<Vec<Uuid>, StorageError>;
     /// The turns a delegating turn started — its children by
     /// `parent_turn_id` — in creation order.
     async fn list_child_turns(&self, parent_turn_id: Uuid) -> Result<Vec<Turn>, StorageError>;
@@ -2582,6 +2594,12 @@ mod tests {
         async fn create_audit_event(&self, _: NewAuditEvent) -> Result<AuditEvent, StorageError> {
             unimplemented!()
         }
+        async fn create_audit_events(
+            &self,
+            _: Vec<NewAuditEvent>,
+        ) -> Result<Vec<AuditEvent>, StorageError> {
+            unimplemented!()
+        }
         async fn list_audit_events(&self) -> Result<Vec<AuditEvent>, StorageError> {
             unimplemented!()
         }
@@ -3263,6 +3281,12 @@ mod tests {
             unimplemented!()
         }
         async fn get_turn(&self, _: Uuid) -> Result<Option<Turn>, StorageError> {
+            unimplemented!()
+        }
+        async fn list_turn_ids_in_written_order(
+            &self,
+            _thread_id: Uuid,
+        ) -> Result<Vec<Uuid>, StorageError> {
             unimplemented!()
         }
         async fn list_turns_by_thread(&self, _thread_id: Uuid) -> Result<Vec<Turn>, StorageError> {
