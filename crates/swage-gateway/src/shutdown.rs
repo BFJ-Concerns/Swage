@@ -35,11 +35,15 @@ use swage_storage::MessageOrigin;
 use swage_storage::model::{
     ApprovalState, NewAgentMessage, NewQueuedTurnInput, Session, ThreadState, Turn, TurnState,
 };
-use swage_storage::store::{INTERRUPTED_TOOL_RESULT, INTERRUPTED_TOOL_STATUS, Storage, TopicStore};
+use swage_storage::store::{Storage, TopicStore};
 
 use crate::state::AppState;
 
 pub(crate) const TURN_SHUTDOWN_REASON: &str = "The gateway shut down while the turn was running.";
+
+/// Why start-up recovery interrupted a turn: the gateway stopped under it
+/// without recording its ending.
+pub(crate) const TURN_RECOVERY_REASON: &str = "The gateway stopped while the turn was running, and the turn was interrupted when it started again.";
 
 pub(crate) const SCHEDULE_INTERRUPTION_REASON: &str =
     "gateway stopped while schedule run was running";
@@ -204,11 +208,12 @@ async fn recover_orphaned_turns_with_lifetime(
                     // A settlement may have failed after a turn completed;
                     // otherwise an outstanding call was cut off. Replay the
                     // explanation that matches the persisted turn state.
-                    let (result, status) = if turn.state.is_terminal() {
-                        swage_storage::store::started_call_settlement(&turn.state)
+                    let ending = if turn.state.is_terminal() {
+                        &turn.state
                     } else {
-                        (INTERRUPTED_TOOL_RESULT, INTERRUPTED_TOOL_STATUS)
+                        &TurnState::Interrupted
                     };
+                    let (result, status) = swage_storage::store::started_call_settlement(ending);
                     storage
                         .settle_started_tool_calls(turn.id, result, status)
                         .await?;
@@ -227,6 +232,9 @@ async fn recover_orphaned_turns_with_lifetime(
                     // Enqueueing the continuation consumes the delegation
                     // recovery mark. Until then the turn remains recoverable.
                     if !delegating {
+                        storage
+                            .record_turn_failure_message(turn.id, TURN_RECOVERY_REASON)
+                            .await?;
                         storage
                             .update_turn_state(turn.id, TurnState::Interrupted)
                             .await?;
@@ -804,7 +812,10 @@ mod tests {
                     swage_storage::store::CANCELLED_TOOL_RESULT,
                     swage_storage::store::CANCELLED_TOOL_STATUS,
                 ),
-                _ => (INTERRUPTED_TOOL_RESULT, INTERRUPTED_TOOL_STATUS),
+                _ => (
+                    swage_storage::store::INTERRUPTED_TOOL_RESULT,
+                    swage_storage::store::INTERRUPTED_TOOL_STATUS,
+                ),
             };
             assert_eq!(
                 call.status.as_deref(),
@@ -2508,6 +2519,11 @@ mod tests {
         assert_eq!(count, 1, "pending channel placeholder should be recovered");
         let recovered = storage.get_turn(pending_turn.id).await.unwrap().unwrap();
         assert_eq!(recovered.state, TurnState::Interrupted);
+        assert_eq!(
+            recovered.failure_message.as_deref(),
+            Some(TURN_RECOVERY_REASON),
+            "the record, not only the process log, says why the turn ended"
+        );
     }
 
     #[tokio::test]
