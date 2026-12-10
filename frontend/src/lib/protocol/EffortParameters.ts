@@ -14,7 +14,8 @@ export type EffortParameters = {
 level?: RequestParameter | null,
 /**
  * The field sent `true` when reasoning is on and `false` when it is
- * off; absent, nothing switches reasoning and `off` is sent as a level.
+ * off; absent, `off` is sent as a level, and reasoning is switched on
+ * only by an endpoint's own switch (OpenRouter's `reasoning.enabled`).
  */
 switch?: RequestParameter | null,
 /**

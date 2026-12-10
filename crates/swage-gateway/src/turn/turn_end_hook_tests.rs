@@ -257,9 +257,15 @@ async fn every_turn_a_queued_batch_ends_in_is_told_to_the_end_hook() {
             .occupy_session(session_id, tokio_util::sync::CancellationToken::new())
             .await;
         for text in batch {
-            crate::turn_queue::queue_input(&state, session_id, thread.id, TurnInput::text(text))
-                .await
-                .expect("queued");
+            crate::turn_queue::queue_input(
+                &state,
+                session_id,
+                thread.id,
+                TurnInput::text(text),
+                None,
+            )
+            .await
+            .expect("queued");
         }
         state.vacate_session(session_id).await;
         let _ = crate::turn_queue::drain_queue(&state, session_id).await;

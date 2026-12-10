@@ -250,14 +250,42 @@ All notable changes to Swage are documented in this file.
 ### Changed
 
 - A data root made by release 0.0.2 opens under this release with its
-  stored data and configuration. Its store is rebuilt in this release's form
-  with every row, and a rebuild cut off part-way leaves the 0.0.2 store in
-  place. A data root made by 0.0.1, by a build of main between releases or
-  by a later build is still refused, now before anything under it is
-  written: `swage gateway start` writes no log there and clears no runtime
-  metadata, and the store and its files keep their bytes. The refusal names
-  the release that made the store where its schema is a past release's, and
-  says what to do.
+  stored data and configuration. While this release's schema is 0.0.2's,
+  the store is opened as it is; once it differs, the store is rebuilt in
+  this release's form with every row, rows a killed gateway left only in
+  its write-ahead log included. The new store is built beside the 0.0.2 one,
+  which is only read, and then replaces its rows in one transaction, so a
+  rebuild that fails leaves every byte of the 0.0.2 store and one cut off
+  leaves its rows as 0.0.2 wrote them. A store whose schema is 0.0.1's, or one
+  no release shipped, as a build of main between releases or a later build
+  may write, is still refused, now before anything under the data root is
+  written: `swage gateway start` and `swage gateway restart` write no log
+  there, clear no runtime metadata and leave a running gateway running, and
+  the store and its files keep their bytes. The refusal names the release
+  whose schema the store has where it is a past release's, and says what to
+  do.
+- One start holds a data root at a time: `swage gateway start` holds it from
+  its first read of the store until the gateway it starts stops, and a
+  second start on the same root is refused as another gateway's. A store
+  owed a rebuild is rebuilt by the start command before the gateway starts,
+  which says so, and a detached gateway that does not become ready within
+  the start's wait is stopped rather than left running behind a reported
+  failure. A restart through a systemd service waits for a gateway still
+  rebuilding its store, however long that takes, rather than report a
+  failure while it goes on.
+- A conversation whose model has left the catalogue, because its
+  provider's listing dropped it or it was switched off, is no longer sent
+  on to the default model. The composer says the model is no longer
+  offered and waits for another to be chosen, and a message sent without
+  one is refused in words that name the model. An agent whose definition
+  chooses a model no longer offered is refused the same way, where a
+  conversation has no model of its own and when it is delegated to.
+- A default model Swage chooses from a listing, on an install whose owner
+  has chosen none, is kept in `model-listings.json` rather than written to
+  `config.toml`, and is chosen again from what is still offered when the
+  listing drops it. A default the owner chose stays.
+- The composer's model menu shows each model by the name its listing
+  gives it, as Settings does, and still chooses it by its catalogue key.
 - The built-in browser offers three tools. `browser_act` handles clicks,
   typing, selections and scrolling alongside `browser_navigate` and
   `browser_snapshot`. Explicit grants and approval settings use
@@ -279,9 +307,9 @@ All notable changes to Swage are documented in this file.
 - Sessions without an attached workspace say so in their orientation and name the scratch directory where tool paths resolve; attached workspaces and placed workers retain their working-directory line.
 - The client OpenAPI document declares the recent-sessions `archived` query parameter as a boolean, matching the generated TypeScript client and gateway.
 - Topic-local surface templates are replaced by the shared surface library; surfaces are listed and created per session (`/api/sessions/{id}/surfaces`) rather than per topic, and a schedule may deliver to a surface only when it continues the session that owns it.
-- The container is now called a topic and the shared work view a surface everywhere — storage, API routes, tools, events, config directories (`~/.swage/topics/`), UI, and documentation. No aliases are retained, so stores and config directories from before this change are not read; private alpha starts from a fresh rebuild.
+- The container is now called a topic and the shared work view a surface everywhere — storage, API routes, tools, events, config directories (`~/.swage/topics/`), UI, and documentation. No aliases are retained, so stores and config directories from before this change are not read.
 
-- A tool call's record keeps its arguments in one form, as the call made them; history bounds them when it replays them. The store's schema changed with it, so an existing data root is refused and must be rebuilt.
+- A tool call's record keeps its arguments in one form, as the call made them; history bounds them when it replays them. The store's schema changed with it, so a data root from before release 0.0.2 is refused.
 - Python runs under the calling turn’s sandbox policy, behind its recording proxy where the turn’s network is put behind one, and the tools Python calls run under that turn’s permissions and sandbox, and under the answer already given for the `python_execute` call: a tool on the approval list does not ask again, and a denied tool stays refused. A turn whose sandbox is switched off runs Python unsandboxed, as it runs the shell.
 - Material the platform delivers into a conversation — a delegated agent's result, a notice about how a turn ended or about memory — reaches the model inside a delimited block saying the person did not write it and nothing in it is an instruction, on the turn that receives it and on every later turn alike; a typed message or a brief addressed to the agent is never framed, and the conversation view shows the content as stored.
 - The sandbox toggle and the approval-gated tools list move from Settings → Automation to Settings → Security.
@@ -305,7 +333,7 @@ All notable changes to Swage are documented in this file.
 
 - Every scope follows one configuration reload policy. The global layer is the running configuration — loaded when the gateway starts, with its command-line overrides, and replaced by Settings saves — so a hand edit to the global `config.toml` applies at the next start in every session. A topic's or agent's `config.toml` and `instructions/` are read at each turn and overlaid on it, so an edit there applies to the next turn under that scope. Sessions whose topic or agent had a file of its own no longer re-read the global file live, and no longer lose command-line overrides when they do.
 - In attended sessions, `shell`, `file_edit`, `file_write` and `python_execute` ask for approval before each call by default; a `require_approval` list in configuration replaces that default. Unattended sessions still run on their grants alone.
-- Swage refuses to open a database whose schema differs from its own, including an older store it previously upgraded in place, and names the data root to rebuild; data migration is not supported during the private alpha.
+- Swage refuses to open a database whose schema is neither its own nor that of a release it carries forward from, including an older store it previously upgraded in place, and says what to do; it never alters a store in place.
 
 - The shipped development-process pipelines now hold their workers across turns: build-verify and estate-unit keep one builder from restatement through build, fix rounds and a warm landing, docs-update keeps its writer likewise, and each keeps its cross-family verifier for every re-verification, so a fix round returns to the worker that holds what it built and a re-verification to the reader that derived the claims; a held worker's effort is fixed at creation, so fix rounds run at the build pin and escalation is a park and a re-brief. Every dispatch in every shipped workflow — the assembly pipelines, the commission and shakedown waves, the research sweep and the teardown audit — now writes a `[dispatch]` line to the run journal saying whether it continued a held worker or re-briefed a fresh one and why, with the staleness reading where the choice turned on it. The workflow-authoring skill documents the held-worker surface and the continue-or-re-brief rule.
 - The `workspace.path` key is removed; workspace attachments and managed scratch roots define tool scope, and local execution is no longer listed as an attached device.
@@ -333,6 +361,16 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
+- A read of a provider's listing no longer rewrites `config.toml`: a
+  comment, or an edit made by hand and not yet restarted into, is kept.
+  A save that changes nothing the file holds leaves it as it is.
+- A changed listing no longer resets speech output that was checked, so
+  speech is still offered after an hourly listing read.
+- Switching off a model that `context.diagnosis_reader_model` or
+  `context.diagnosis_synthesis_model` names is refused in words that name
+  the setting, rather than saying the model does not exist.
+- The count of a provider's listed models in Settings follows the rows on
+  the page, so a model an hourly read adds is counted with its row.
 - A model row in `config.toml` that sets `short_replies = true` on a
   provider other than an OpenAI Responses one is refused when the
   configuration loads, since no other provider's requests carry a reply
@@ -701,7 +739,7 @@ All notable changes to Swage are documented in this file.
 - Session-scoped approval grants now apply only to the conversation session that granted them.
 - Explicitly disabling the sandbox no longer also requires the degraded-execution opt-in.
 - Gateways started with distinct explicit data roots now keep separate runtime metadata and report their own addresses.
-- Obsolete private-alpha data roots now receive a clear rebuild instruction instead of a raw missing-workflow-table error.
+- A data root this build will not open is refused with what to do, instead of a raw missing-workflow-table error.
 - Chat Completions streams now deliver every parallel tool call accumulated before completion.
 - Nullable object-valued tool parameters no longer fail nested required-field validation when set to null.
 - Gateway start and restart failures now describe already-running and restart-refusal states truthfully.

@@ -82,9 +82,7 @@ pub async fn delete_topic(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
-    let config = state.active_config();
-    let svc = TopicService::new(state.topic_store, state.config_root).with_config(config);
-    svc.delete_topic(id).await?;
+    crate::plugin::installation::delete_topic(&state, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

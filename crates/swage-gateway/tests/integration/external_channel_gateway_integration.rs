@@ -940,6 +940,7 @@ async fn busy_channel_messages_join_the_shared_queue_and_deliver_its_single_repl
         session_id,
         thread,
         swage_gateway::turn::TurnInput::text("third, from HTTP"),
+        None,
     )
     .await
     .unwrap();

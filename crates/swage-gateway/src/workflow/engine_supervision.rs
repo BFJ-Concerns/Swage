@@ -17,12 +17,11 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::budget::{record_terminal_budget, terminal_budget_accounting_from_journal};
+use super::budget::terminal_budget_accounting_from_journal;
 use super::captured_sources::captured_sources_grant_for_run;
 use super::command_loop::{PARK_TIMER_THRESHOLD_MS, run_host_commands_with_budget};
-use super::ending::{account_for_run_end, ending_of_terminal_state, record_terminal_account};
+use super::ending::{WorkflowRunOutcome, finalise_workflow_run};
 use super::handover::{degraded_failed_run_handover, durable_failed_agent_call_handover};
-use super::held_worker::close_open_held_workers;
 use super::host::{ChannelWorkflowHost, HostCommandAdmission};
 use super::internal;
 use super::journal::{is_agent_call_admission_refusal, is_positional_journal_entry};
@@ -75,11 +74,6 @@ pub(super) async fn launch_existing_run_for_start(
     let captured_sources_grant = captured_sources_grant_for_run(&state, &record).await?;
     let topic_id = record.topic_id;
     let started = run_wire(record.clone())?;
-    let _ = state.broadcast.send(ServerEvent::WorkflowRunStarted {
-        event: swage_protocol::client::workflow::WorkflowRunStartedEvent {
-            run: started.clone(),
-        },
-    });
     state
         .storage
         .create_audit_event(NewAuditEvent {
@@ -93,12 +87,29 @@ pub(super) async fn launch_existing_run_for_start(
         })
         .await
         .map_err(internal)?;
+    let run_budget = budget_wire(&record.budget);
+    let journal = state
+        .storage
+        .list_workflow_journal(record.id)
+        .await
+        .map_err(internal)?;
     let cancellation = CancellationToken::new();
     state
         .active_workflow_runs
         .lock()
         .await
         .insert(record.id, cancellation.clone());
+    let _ = state.broadcast.send(ServerEvent::WorkflowRunStarted {
+        event: swage_protocol::client::workflow::WorkflowRunStartedEvent {
+            run: started.clone(),
+        },
+    });
+    #[cfg(test)]
+    super::staged_pauses::workflow_pause_test_hook::pause(
+        super::staged_pauses::PAUSE_AFTER_START_ANNOUNCEMENT,
+        record.id,
+    )
+    .await;
     // Parking halts the engine without marking the run cancelled. The
     // engine (and the per-call tokens derived from it) watch the combined
     // halt; the park guard admits no in-flight work or armed timers, so a
@@ -108,12 +119,16 @@ pub(super) async fn launch_existing_run_for_start(
     // parent: see `AppState::workflow_shutdown`.
     let park = CancellationToken::new();
     let halt = state.workflow_shutdown.child_token();
+    let engine_finished = CancellationToken::new();
     {
+        let engine_finished = engine_finished.clone();
         let cancellation = cancellation.clone();
         let park = park.clone();
         let halt = halt.clone();
         tokio::spawn(async move {
             tokio::select! {
+                biased;
+                () = engine_finished.cancelled() => return,
                 () = cancellation.cancelled() => {}
                 () = park.cancelled() => {}
             }
@@ -122,12 +137,6 @@ pub(super) async fn launch_existing_run_for_start(
     }
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
     let (host_tx, host_rx) = mpsc::unbounded_channel();
-    let run_budget = budget_wire(&record.budget);
-    let journal = state
-        .storage
-        .list_workflow_journal(record.id)
-        .await
-        .map_err(internal)?;
     // Terminal budget rows are audit records, not script commands. Keeping
     // them out of positional replay preserves the command sequence when a
     // failed or cancelled run is later resumed for recovery.
@@ -140,11 +149,6 @@ pub(super) async fn launch_existing_run_for_start(
         .iter()
         .filter(|entry| entry.kind == "agent_call" && !is_agent_call_admission_refusal(entry))
         .count() as u32;
-    let replayed_through = replay
-        .iter()
-        .filter_map(|entry| entry.completed_order)
-        .max()
-        .unwrap_or(0);
     let initial_accounting = terminal_budget_accounting_from_journal(&replay, &run_budget);
     let live_budget = Arc::new(StdMutex::new(initial_accounting.live_reading(&run_budget)));
     let agent_calls = Arc::new(AtomicU32::new(initial_agent_calls));
@@ -213,6 +217,8 @@ pub(super) async fn launch_existing_run_for_start(
         {
             return Err(error);
         }
+    }
+    if cancellation.is_cancelled() {
         drop(host);
         let _ = result_tx.send(Err(swage_workflow::WorkflowEngineError::Cancelled));
     } else {
@@ -240,9 +246,7 @@ pub(super) async fn launch_existing_run_for_start(
     let storage = Arc::clone(&state.storage);
     let active = Arc::clone(&state.active_workflow_runs);
     let worktree_host = Arc::clone(&state.worktree_host);
-    let terminal_budget_state = Arc::clone(&token_budget);
     let terminal_budget = run_budget;
-    let terminal_budget_state_owner = state.clone();
     let run_id = record.id;
     let broadcast = state.broadcast.clone();
     let shutdown = state.workflow_shutdown.clone();
@@ -252,15 +256,35 @@ pub(super) async fn launch_existing_run_for_start(
         // an error included, ended on its own even if the gateway stops
         // while its outstanding calls drain.
         let halted_by_shutdown = shutdown.is_cancelled();
+        // Stop records and signals under the active-run lock. Close
+        // admission to Stop as soon as the engine result is received so a
+        // later Stop cannot replace it while host commands are draining.
+        let stopped = {
+            let _active = active.lock().await;
+            let stopped = cancellation.is_cancelled();
+            if !stopped {
+                // Mark the token closed to Stop without signalling a halt
+                // to host work that still needs to drain.
+                engine_finished.cancel();
+            }
+            cancellation.cancel();
+            stopped
+        };
         // The engine drops its host sender before producing the result. Drain the
         // command loop so fire-and-forget log/phase records are durable before the
         // run becomes terminal and visible to trace readers.
+        #[cfg(test)]
+        super::staged_pauses::workflow_pause_test_hook::pause(
+            super::staged_pauses::PAUSE_BEFORE_HOST_DRAIN,
+            run_id,
+        )
+        .await;
         let _ = host_task.await;
         // A parked run is not terminal: the loop already recorded state
         // `parked` and its wake time, the engine halted on the park token,
         // and the waker will relaunch by replay. Leave the record alone —
         // the ordinary state update would erase wake_at.
-        if park.is_cancelled() && !cancellation.is_cancelled() {
+        if park.is_cancelled() && !stopped {
             let _ = storage
                 .create_audit_event(NewAuditEvent {
                     id: Uuid::new_v4().to_string(),
@@ -281,8 +305,7 @@ pub(super) async fn launch_existing_run_for_start(
         // marks it interrupted and resumes it from the journal, as it would
         // after a hard stop. A person's Stop, or an engine that returned
         // before the gateway began stopping, still settles below.
-        if halted_by_shutdown && !cancellation.is_cancelled() && !matches!(engine_result, Ok(Ok(_)))
-        {
+        if halted_by_shutdown && !stopped && !matches!(engine_result, Ok(Ok(_))) {
             tracing::info!(%run_id, "workflow run left to resume after the gateway stopped");
             remove_active_workflow_generation(&active, run_id, &cancellation).await;
             return;
@@ -295,15 +318,6 @@ pub(super) async fn launch_existing_run_for_start(
                 Some(host_reference.clone())
             }
             _ => None,
-        };
-        // Stop requests record and signal cancellation under this lock.
-        // Take the terminal decision under the same lock, then close the
-        // token to further requests while the terminal account is written.
-        let stopped = {
-            let _active = active.lock().await;
-            let stopped = cancellation.is_cancelled();
-            cancellation.cancel();
-            stopped
         };
         let (run_state, output, error) = match engine_result {
             _ if stopped => ("cancelled", None, None),
@@ -330,9 +344,6 @@ pub(super) async fn launch_existing_run_for_start(
             Ok(Err(problem)) => ("failed", None, Some(problem.to_string())),
             Err(problem) => ("failed", None, Some(problem.to_string())),
         };
-        // Every terminal path reaches here — the park case returned above —
-        // so no outcome leaves a worker held.
-        close_open_held_workers(storage.as_ref(), run_id).await;
         let handover = if run_state == "failed" && output.is_none() {
             match terminal_failed_call_reference {
                 Some(host_reference) => {
@@ -364,46 +375,41 @@ pub(super) async fn launch_existing_run_for_start(
         let handover = handover.map(|handover| {
             serde_json::to_value(&handover).expect("workflow handover serialises to JSON")
         });
-        // Every ending accounts for itself, and the account lands before the
-        // run reaches its terminal state: a reader that sees the run has
-        // ended sees the account of how, not a run that is briefly over with
-        // nothing to say for itself. It is also assembled before any worktree
-        // is reclaimed, since it names the directories the workers ran in.
-        let ending = ending_of_terminal_state(run_state, error.as_deref());
-        let account_error = match account_for_run_end(storage.as_ref(), run_id, ending).await {
-            Some(account) => {
-                record_terminal_account(storage.as_ref(), &worktree_host, run_id, account)
-                    .await
-                    .err()
-                    .map(|error| error.to_string())
-            }
-            None => Some("could not read the journal to record the run's terminal account".into()),
-        };
-        if let Err(problem) = record_terminal_budget(
-            &terminal_budget_state_owner,
+        let state_update = finalise_workflow_run(
+            &state,
             run_id,
             &terminal_budget,
-            &terminal_budget_state,
-            replayed_through,
+            WorkflowRunOutcome {
+                expected_state: "running",
+                state: run_state,
+                output,
+                handover,
+                error,
+                cancellation: None,
+            },
         )
-        .await
-        {
-            tracing::warn!(%run_id, %problem, "could not record terminal budget audit entry");
-        }
-        let (run_state, output, handover, error) = match account_error {
-            Some(account_error) => {
-                tracing::warn!(%run_id, %account_error, "leaving workflow run interrupted until its terminal account can be recorded");
-                ("interrupted", None, None, Some(account_error))
+        .await;
+        match state_update {
+            Ok(true) => {}
+            Ok(false) => {
+                remove_active_workflow_generation(&active, run_id, &cancellation).await;
+                return;
             }
-            None => (run_state, output, handover, error),
-        };
-        // The state write closes open holds in the same transaction that
-        // publishes the terminal run.
-        let state_update = storage
-            .update_workflow_run_state(run_id, run_state, output, handover, error.as_deref())
-            .await;
+            Err(problem) => {
+                tracing::warn!(%run_id, %problem, "could not publish workflow ending");
+                let error = problem.to_string();
+                if let Err(problem) = storage
+                    .update_workflow_run_state(run_id, "interrupted", None, None, Some(&error))
+                    .await
+                {
+                    tracing::warn!(%run_id, %problem, "could not mark workflow run interrupted");
+                }
+                remove_active_workflow_generation(&active, run_id, &cancellation).await;
+                return;
+            }
+        }
         #[cfg(test)]
-        let returned_cleanup_pause = if state_update.is_ok() && run_state == "completed" {
+        let returned_cleanup_pause = if run_state == "completed" {
             workflow_cleanup_test_hook::pause_at(
                 run_id,
                 workflow_cleanup_test_hook::Point::ReturnedCleanup,
@@ -412,7 +418,7 @@ pub(super) async fn launch_existing_run_for_start(
         } else {
             None
         };
-        if state_update.is_ok() && run_state == "completed" {
+        if run_state == "completed" {
             worktree_host.cleanup_owner(run_id).await;
         }
         #[cfg(test)]

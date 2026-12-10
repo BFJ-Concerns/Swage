@@ -37,6 +37,18 @@ pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
     }
 }
 
+/// The position of the provider that serves a request naming `model`: the
+/// first one configured for it. A request naming a model is answered by
+/// that provider alone, never by one configured for another model.
+pub(crate) fn provider_for_model(
+    providers: &[std::sync::Arc<dyn LlmProvider>],
+    model: &str,
+) -> Option<usize> {
+    providers
+        .iter()
+        .position(|provider| provider.model_id() == model)
+}
+
 /// The route id an attempt is recorded under when it was opened by the
 /// provider in `slot` of a chain: the slot alone for a provider that routes
 /// nothing itself (`direct`), else the slot ahead of its own route. The slot

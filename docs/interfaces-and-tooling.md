@@ -108,7 +108,8 @@ in `gateway-pairings.json` in its profile directory, and the browser as its
 cookie. Nothing is asked again.
 
 If a turn started by `swage run` needs approval, the command exits with an
-error that gives the question and a link to the conversation. Opening that
+error that gives the question, the call it is about with that call's
+arguments, and a link to the conversation. Opening that
 conversation in Swage lets you answer and continue the turn.
 
 The gate is one setting for the whole install, `[server] access`, set under
@@ -618,7 +619,7 @@ specific first; a value one format gives is not replaced by another:
 |---|---|---|
 | llama-swap model metadata | `meta.llamaswap` on each entry | `name`; `input` (a list naming `image` for a model that reads images; one without `text` marks a model that answers no chat); `type` (`embedding`, `rerank`, `asr`, `tts` and the like mark a model that answers no chat); `context`; `output`; `tools`; `reasoning` (false for a model that does not reason); `reasoning_levels` (a list, or one comma-separated string); `reasoning_default`; `reasoning_key`, the chat-template field the level goes in; `reasoning_toggle`, the chat-template field that switches reasoning on or off; `reasoning_replay` (`always`, `tool_rounds` or `never`) |
 | OpenRouter | `architecture`, `top_provider`, `supported_parameters` and `reasoning` on each entry | Images from `architecture.input_modalities`; tools from `supported_parameters` naming `tools`; context window and output limit from `top_provider.context_length` and `top_provider.max_completion_tokens`; levels and the default level from `reasoning.supported_efforts` and `reasoning.default_effort`, switchable off unless `reasoning.mandatory` is true; a model with no text among `architecture.output_modalities` (or after the `->` of `architecture.modality`) or `input_modalities` answers no chat |
-| A listing that says a model reasons and names no levels | Chutes's `supported_features` or OpenRouter's `supported_parameters` naming `reasoning`, or Phala's `reasoning.default_enabled` | That the model reasons, with a reasoning switch; where `reasoning.mandatory` is true (said with or without the other signals), no effort control, so no request switches it off. On an `openrouter` provider the switch goes in OpenRouter's own `reasoning.enabled`; on an `openai` one, which documents no such field, it is carried only once a request field for it is named, by the owner or a listing |
+| A listing that says a model reasons and names no levels | Chutes's `supported_features` or OpenRouter's `supported_parameters` naming `reasoning`, or Phala's `reasoning.default_enabled` | That the model reasons, with a reasoning switch that starts on or off as `default_enabled` says, where it says; a model whose levels Swage documents for its id (an OpenAI reasoning model, say) keeps those levels in place of the switch; where `reasoning.mandatory` is true (said with or without the other signals), no effort control, so no request switches it off. On an `openrouter` provider the switch goes in OpenRouter's own `reasoning.enabled`; on an `openai` one, which documents no such field, it is carried only once a request field for it is named, by the owner or a listing |
 | Any OpenAI-compatible server | The entry itself | `name`, the context window from `context_length`, `context_window` or `max_model_len`, and the model's kind from `type` where a server names it (`chat`, `language` or `code` answer chat; `embedding`, `rerank`, `transcribe`, `moderation`, `image` and the like do not) |
 
 Effort levels are read by Swage's names (`minimal`, `low`, `medium`,
@@ -685,9 +686,21 @@ model the listing still names is then offered from the listing again.
 
 A listing describes the endpoint it was read from. Pointing a provider at
 another address, adapter or credential sets its last listing aside until
-the new endpoint's listing is read. An install with no default model takes
-the first model offered, by key, once a listing offers one; a listing read
-never offers a switched-off model again or changes what is set on it.
+the new endpoint's listing is read. An install whose default you have not
+chosen takes the first model offered, by key, once a listing offers one,
+and keeps that choice in `model-listings.json`, not in `config.toml`. When
+a listing drops the model Swage chose, the first model still offered
+becomes the default in its place; a default you chose stays, marked
+missing, until you choose another. A listing read never offers a
+switched-off model again or changes what is set on it.
+
+A conversation keeps the model it was started on, or the one last chosen
+for it. When that model leaves the catalogue, because its listing drops it
+or you switch it off, the composer says so and asks for another model, and
+a message sent to the conversation without one is refused rather than
+sent to the default model. An agent whose definition chooses a model the
+catalogue no longer offers is refused the same way, in conversations that
+have no model of their own and when it is delegated to.
 
 #### When the listing is read again
 
@@ -705,9 +718,9 @@ with their display name and input and output token limits.
 
 A listing that names a new model, or declares something new about one,
 changes the saved listing and nothing you set: what you set stays as it is,
-and goes on overriding it. The one row a listing read writes is the
-default's: on an install with no default model, the first model offered
-becomes the default and its row is written. Each change is written to the audit trail as a change to the
+and goes on overriding it. A listing read writes `model-listings.json`
+alone and leaves `config.toml` as it is on disk, an edit you have made by
+hand and not yet restarted into included. Each change is written to the audit trail as a change to the
 provider's configuration by `model_listing`, with the provider's models
 before and after. A listing that cannot be read changes nothing; its models
 keep what was last listed, and the gateway logs a warning.
@@ -751,10 +764,11 @@ is switched on through OpenRouter's `reasoning.enabled`, and switched off
 as a level, with `none` in `reasoning_effort`.
 Since a switched-on model serves none of the named levels, Settings offers
 its default effort as **Off** or **On** (On is saved as `medium`, and a
-level saved earlier is kept and shown as On), `model_list` and
-`model_provider` give it `effort_switches_reasoning: true` beside
-`effort_levels: ["off"]`, a workflow call's attempt records no level for
-it, and a call's `minEffort` refuses it unless the floor is `off`. A
+level saved earlier is kept and shown as On), `model_list` gives it `effort_switches_reasoning: true`
+beside `effort_levels: ["off"]` and `model_provider` gives it
+`effort_switches_reasoning: true`, a workflow call's attempt records no level for
+it, and a call that sets an effort other than `off` is refused by any
+`minEffort` above `off`. A
 listing's default for a switch is kept, and `model_provider` lists a
 default effort as a turn starting on the model is served it: a level the
 model lacks as its clamp, and null beside its source where no request
@@ -777,8 +791,9 @@ switch = { key = "enable_thinking", placement = "chat_template_kwargs" }
 refuses effort fields on any other protocol, a field that would overwrite
 one the request already carries, and a switch-only control whose own
 fields name no switch. A switch-only control that names no fields of its
-own takes its switch field from the provider's listing, and is served no
-effort control while no listing names one. A turn's effort record names, under `parameters`, the fields the
+own takes its switch field from the provider's listing; on an `openai`
+provider it is served no effort control while no listing names one, and on
+an `openrouter` provider it is switched through `reasoning.enabled`. A turn's effort record names, under `parameters`, the fields the
 model names for its effort; which of them a request writes follows from the
 control the record gives (a switched-off model with a switch field is sent
 only the switch, for instance), and a level the model names no field for
@@ -1844,16 +1859,25 @@ route stand outside any topic, so they enable for the whole install; the
 install form offers the topic selected in Settings, or leaving enablement
 as it is, beside it.
 A request naming a topic that does not exist is refused before anything is
-installed. The revision, enablement and their audit events
-(`plugin_installed` and `plugin_enabled`) commit together. If any write
-fails, the previous revision and enablement still apply. `PUT /api/plugins/{name}/enablement` changes one scope's
-answer afterwards: with a `topic_id`, that topic's own answer; with none,
-the install's. The enablement event records the prior and new decisions.
-Settings → Plugins has a switch for the install and one for the selected
-topic. A session started without a topic is in the general
-scope, which is not a topic and has no switch in Settings: it takes the
-install's answer, unless a request has given the general scope an answer
-of its own by naming the general scope's stored ID as `topic_id`.
+installed. Every revision commits with its `plugin_installed` event. If
+the request chooses an enablement scope, the decision and its
+`plugin_enabled` event commit in the same transaction. Shipped plugins use
+this transaction to enable themselves for the install when there is no
+saved decision.
+If any write fails, the previous revision and enablement still apply.
+
+`PUT /api/plugins/{name}/enablement` changes one scope's answer afterwards.
+With a `topic_id`, it changes that scope's answer. With none, it changes the
+install's. The audit record's `enablement_changes` lists the scope and switch
+label with the prior and new saved decisions. A null decision means the
+scope has no saved answer. Deleting a topic records a
+`plugin_enablement_cleared` event for each saved plugin decision it clears.
+
+Settings → Plugins labels its switches **Enabled for the install** and
+**Enabled in this topic**. The general scope has no Settings switch.
+It applies to sessions started without a topic and inherits the install's
+answer unless a request uses its stored ID as `topic_id`. The audit record
+labels that decision **Enabled in the general scope**.
 
 `DELETE /api/plugins/{name}` uninstalls the plugin and stops its
 execution. It returns HTTP 204 on success, 404 for a name that is not
@@ -1862,12 +1886,13 @@ plugin's enablement in every scope, its secret bindings and its saved
 settings. The secret inventory, revision history, archived package copies
 and earlier audit events remain available. The gateway records a
 `plugin_removed` audit event with the cleared decisions, settings and bindings
-and their prior values. The event names the install scope explicitly and
-uses the settings section and field labels. Registered secret material is
-masked. A removed plugin is not in Settings → Plugins or `GET /api/plugins`, where a plugin
-with only inactive revisions is. Reinstalling the same name takes the next
-revision and uses the new package's defaults and the new install request's
-enablement.
+and their prior values. Each cleared switch has a null new decision in
+`enablement_changes`. Saved values use their current settings labels where
+Settings still shows the values, and the labels from the revision that saved
+them otherwise. The record masks registered secret material. Settings →
+Plugins and `GET /api/plugins` hide removed plugins and show plugins with
+only inactive revisions. Reinstalling the same name takes the next revision
+and uses the new package's defaults and the new install request's enablement.
 
 The install response, each enablement change and `GET /api/plugins` give
 each plugin's `placements`: every placement its manifest declares (see
@@ -1896,9 +1921,10 @@ the whole install for a conversation outside any topic. Each change returns
 the plugin as `list` shows it, with a sentence saying what changed.
 
 The tool calls the service the HTTP routes call, so its installs meet the
-same checks and leave the same `plugin_installed`, `plugin_enabled` and
-`plugin_disabled` audit events, attributed to the calling session. `list`
-is an observation. `install` and `enable` bring in code that runs outside
+same checks and follow the same rules for `plugin_installed`,
+`plugin_enabled` and `plugin_disabled` events. Those events name the
+calling session. `list` is an observation. `install` and `enable` bring in
+code that runs outside
 the sandbox, so in a session that reviews actions the person is asked
 before each one runs, even in a sandboxed turn; `disable` is reviewed like
 any other action. An unattended turn, or a session that skips questions,

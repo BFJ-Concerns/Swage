@@ -72,11 +72,11 @@ pub async fn install(
             "source_path must name the package directory".to_owned(),
         ));
     }
+    let reserved = super::built_in_tool_names(state);
+    let installing = state.plugins.install_lock.lock().await;
     if let PluginInstallEnablement::Topic { topic_id } = enable {
         require_topic(state, topic_id).await?;
     }
-    let reserved = super::built_in_tool_names(state);
-    let installing = state.plugins.install_lock.lock().await;
     let summary = state
         .plugins
         .install_from(
@@ -100,6 +100,7 @@ pub async fn set_enablement(
     enabled: bool,
     session_id: Option<Uuid>,
 ) -> Result<PluginSummary, PluginServiceError> {
+    let installing = state.plugins.install_lock.lock().await;
     if let Some(topic_id) = topic_id {
         if !state.plugins.read().contains_key(name) {
             return Err(PluginServiceError::NotFound(name.to_owned()));
@@ -108,9 +109,26 @@ pub async fn set_enablement(
     }
     let summary = state
         .plugins
-        .set_enablement(name, topic_id, enabled, session_id)
+        .set_enablement_locked(name, topic_id, enabled, session_id)
         .await?;
+    drop(installing);
     Ok(with_placements(state, summary).await)
+}
+
+/// Delete a topic and discard its in-memory plugin decisions.
+pub(crate) async fn delete_topic(
+    state: &AppState,
+    id: Uuid,
+) -> Result<(), swage_core::GatewayError> {
+    let _installing = state.plugins.install_lock.lock().await;
+    crate::service::TopicService::for_gateway(state)
+        .delete_topic(id)
+        .await?;
+    for plugin in state.plugins.write().values_mut() {
+        plugin.enabled_topics.remove(&id);
+        plugin.disabled_topics.remove(&id);
+    }
+    Ok(())
 }
 
 /// `summary` with what became of each placement its package declares,

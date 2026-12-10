@@ -567,7 +567,8 @@ Anthropic and Google base URLs precede the protocol paths the adapter adds
 not select Responses. Native OpenAI kinds default to `https://api.openai.com/v1`.
 
 After the provider is saved, every model its listing names is offered
-without being added (key `<provider>/<model>`); **Read listing** reads it
+without being added (key `<provider>/<model>`), less any the listing says
+cannot answer chat; **Read listing** reads it
 again now, and a model the listing does not name can be entered by its
 upstream ID beside **Add model**. Each row's **Offered** switch withholds a
 model everywhere a model is chosen while keeping what is set on it. Use
@@ -728,7 +729,7 @@ A provider entry in `config.toml` has two credential fields
 | `api_key_secret_ref` | Resolved through `SecretManager` using `secret://{backend}/{id}` | Secret-access audit; active values redact captured provider requests and provider-attempt errors |
 | `api_key_env` | Direct `std::env::var` read when the provider runtime is built; legacy path with a warning | No secret-access audit or value-based redaction; pattern-based safety filtering still applies |
 
-`provider_api_key` in `swage-gateway/src/startup.rs` checks
+`read_provider_api_key` in `swage-gateway/src/startup.rs` checks
 `api_key_secret_ref` first; if absent, it falls back to `api_key_env`. The
 resolved secret must have `material_kind` `"provider_key"`. OAuth-token
 records are not provider-key secrets. The gateway's start, a settings save
@@ -737,12 +738,23 @@ the gateway starts belongs to the start) each read a provider's key once,
 through a `ProviderKeys` (`swage-gateway/src/provider_keys.rs`) the
 operation holds: every model's adapter, the voice provider and the listing
 request share that read, so a listing of hundreds of models makes one secret
-access per operation. A save that writes a provider credential reads afresh
-after the write. A listing read whose catalogue change waited behind another
-change reuses its keys for the rebuild only if no governed secret they read
-has been rotated, revoked or restored since (`ProviderKeys::still_current`,
-which reads the secret's record and not its value). Each operation's keys
-are dropped with it.
+access per operation. Two providers naming one governed secret share its
+read however they spell the reference, and a read that failed is not kept:
+the next part of the operation that asks reads it again. Before a catalogue
+change builds the providers, any governed secret the operation read that has
+been rotated, revoked or restored since — by the change's own credential
+writes or anywhere else — is read again, alone
+(`ProviderKeys::forget_changed`, which reads the secret's record and not its
+value); the operation's other keys are kept. Each operation's keys are
+dropped with it.
+
+Rotating, revoking or restoring a governed secret through
+`/api/secrets/{id}/rotate`, `revoke` or `restore` builds the running
+providers again before the route answers wherever a configured provider
+sends that secret, holding the lock every configuration change holds, so
+the providers never keep the old value. Providers built while a key could
+not be read are built again by the next hourly listing sweep, once the key
+reads.
 
 For credentials sent over `http://` to a non-loopback address,
 `plaintext_credentials` applies to provider requests and model discovery.
@@ -1344,12 +1356,25 @@ Keep reading the socket and send `POST /api/turns` with
 `Content-Type: application/json` and a body such as
 `{"conversation_id":"<id>","message":"Summarise this conversation."}`.
 The HTTP response is `202 Accepted`. Its `turn_id` identifies the submitted
-turn, including when `status` is `queued`. Polling that ID returns
-`state: "queued"` while the request waits. When the queue drains, an API
+turn, including when `status` is `queued`, and polling it always says what
+became of the request. Polling returns `state: "queued"` while the request
+waits behind a running turn or earlier messages; requests from every route
+reach turns in the order they were accepted. When the queue drains, an API
 submission starts its own unattended turn with the same ID and the options
 supplied in the request. The `queue_drained` event names that turn, and
 `queued_message_sent` maps the original queued message ID to the recorded
-message ID.
+message ID. A request that turn refuses ends it `failed`, with
+`failure_message` saying why:
+
+- Refused at admission, or by an inbound hook that refuses: the message is
+  kept on the failed turn, and `request_recorded` carries it; read it in
+  `GET /api/conversations/<id>` (`ConversationDetail.messages`).
+- Vetoed by a plugin's `message_inbound` hook: the message is deleted
+  (`messages_removed` names its `id`), and a platform-origin message saying
+  the request was refused and not kept stands for it on the failed turn.
+
+A request removed before it ran, because its conversation or topic was
+deleted, polls as `state: "discarded"` with `failure_message` saying how.
 
 Each event is a JSON text frame with a `type` field. An immediate HTTP
 submission emits `turn_started` with the turn and thread IDs before the
@@ -2186,7 +2211,10 @@ provider configured for the model it names, or to the selected model's
 when it names none, and no other provider answers it
 (`ModelRouterProvider`, `crates/swage-provider/src/model_router.rs`), so
 another model's answer never stands under it; each `completion` event names
-the model that served. Like every
+the model that served. A request naming a model no provider is configured
+for is refused rather than sent to any provider under that name, and a
+completion asking for a Codex entry is refused, since Codex serves no
+completions. Like every
 host call, it is refused once the invocation has read a secret. It answers
 in a slot, step or hook using the turn's captured configuration,
 including a context-program body (`CompositionHost` forwards to its slot

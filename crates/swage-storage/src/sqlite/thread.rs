@@ -584,9 +584,16 @@ impl ThreadStore for SqliteStorage {
     }
 
     async fn delete(&self, id: Uuid) -> Result<bool, StorageError> {
-        self.with_conn(|conn| {
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            crate::sqlite::turn_queue::record_discarded_api_requests(
+                &tx,
+                crate::sqlite::turn_queue::QueueRemoval::Thread,
+                id,
+            )?;
             let affected =
-                conn.execute("DELETE FROM threads WHERE id = ?1", params![id.to_string()])?;
+                tx.execute("DELETE FROM threads WHERE id = ?1", params![id.to_string()])?;
+            tx.commit()?;
             Ok(affected > 0)
         })
         .await

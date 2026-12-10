@@ -479,6 +479,23 @@ mod tests {
         .await
         .unwrap();
         started.notified().await;
+        host.send(&IpcMessage::ErrorMessage {
+            request_id: Some("req-hang".into()),
+            category: ErrorCategory::ToolExecution,
+            description: "host-side diagnostic".into(),
+        })
+        .await
+        .unwrap();
+        let reply = host.receive_timeout(Duration::from_secs(5)).await.unwrap();
+        assert!(matches!(
+            reply,
+            IpcMessage::ErrorMessage {
+                category: ErrorCategory::Protocol,
+                ..
+            }
+        ));
+        assert!(!dropped.load(Ordering::SeqCst));
+
         host.send(&IpcMessage::ToolCallCancel {
             request_id: "req-hang".into(),
         })
