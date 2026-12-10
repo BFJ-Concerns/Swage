@@ -3737,8 +3737,19 @@ impl ApprovalStore for MockStorage {
         Ok(result)
     }
 
-    async fn list_pending_by_session(&self, _: Uuid) -> Result<Vec<ApprovalRequest>, StorageError> {
-        unimplemented!()
+    async fn list_pending_by_session(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<ApprovalRequest>, StorageError> {
+        let db = self.db.lock().await;
+        let mut result: Vec<_> = db
+            .approvals
+            .values()
+            .filter(|a| a.state == ApprovalState::Pending && a.session_id == Some(session_id))
+            .cloned()
+            .collect();
+        result.sort_by_key(|a| a.created_at);
+        Ok(result)
     }
 
     async fn list_all_pending(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
