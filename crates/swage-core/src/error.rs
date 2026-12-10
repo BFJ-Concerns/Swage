@@ -202,14 +202,15 @@ pub enum StorageError {
     QueryFailed(String),
 
     /// The schema could not be built into an empty store or read from an
-    /// existing one (permanent).
+    /// existing one, or a store an earlier release made could not be carried
+    /// forward to it (permanent).
     #[error("schema failed: {0}")]
     SchemaFailed(String),
 
-    /// The store was not built from this build's schema definition
-    /// (permanent for this binary): its object definitions differ from the
-    /// ones this build creates. The store belongs to another build and is
-    /// refused before any query runs.
+    /// The store was built neither from this build's schema definition nor
+    /// by a release this build carries forward from (permanent for this
+    /// binary). The store belongs to another build and is refused before
+    /// anything is written to it.
     #[error("store schema is not one this build knows: {message}")]
     UnknownSchema { message: String },
 

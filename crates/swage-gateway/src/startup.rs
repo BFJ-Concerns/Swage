@@ -23,6 +23,9 @@ use tokio_util::sync::CancellationToken;
 
 const CODEX_COMPLETION_UNSUPPORTED_REASON: &str = "Codex turns run through the App Server harness";
 
+/// The store's file name under the data root.
+const STORE_FILE: &str = "swage.db";
+
 pub(crate) fn gateway_bind_address(
     host: &str,
     port: u16,
@@ -50,6 +53,15 @@ pub(crate) fn gateway_bind_address(
 ///
 /// Errors during startup are printed to stderr and the process exits.
 pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
+    // Before this start writes anything under the data root: a store that
+    // neither this build nor a release it carries from made is refused with
+    // the root as it was, so the build that made it still opens it.
+    let store = swage_config::discovery::effective_root_path().join(STORE_FILE);
+    if let Err(error) = swage_storage::SqliteStorage::check_known(&store) {
+        eprintln!("{}", storage_open_error(&store, &error));
+        std::process::exit(1);
+    }
+
     // Step 1: Load the running configuration. Errors go to stderr — no
     // logging yet. This is the global layer, read from disk here and at no
     // later point: settings saves replace it in place, and each turn overlays
@@ -124,7 +136,7 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
     if let Err(error) = crate::shipped_plugins::regenerate(&root).await {
         warn!(%error, "failed to regenerate shipped plugin packages");
     }
-    let db_path = root.join("swage.db");
+    let db_path = root.join(STORE_FILE);
 
     // Step 4: Open persistent storage.
     let raw_storage = open_storage(&db_path);
@@ -1142,7 +1154,7 @@ fn write_managed_secret_key(path: &std::path::Path, encoded: &str) -> Result<(),
 
 #[cfg(test)]
 fn swage_database_path() -> Result<PathBuf, swage_config::ConfigProblem> {
-    swage_config::discovery::resolve_root().map(|root| root.join("swage.db"))
+    swage_config::discovery::resolve_root().map(|root| root.join(STORE_FILE))
 }
 
 /// The provider that serves a turn for the configuration's selected model.
