@@ -643,20 +643,22 @@ async fn forward_anthropic_stream(
                 if tx.send(witness.witness_chunk()).is_err() {
                     return;
                 }
-                let _ = tx.send(StreamChunk::Error {
-                    message: error.to_string(),
-                });
-                return;
+                return crate::http::end_reply(
+                    &tx,
+                    sse_stream.as_mut(),
+                    crate::http::failure_chunk(error),
+                )
+                .await;
             }
             Ok(event) => event,
         };
 
         if let Err(error) = witness.observe(&event) {
             let _ = tx.send(witness.witness_chunk());
-            let _ = tx.send(StreamChunk::Error {
+            let error = StreamChunk::Error {
                 message: format!("failed to parse Anthropic SSE payload: {error}"),
-            });
-            return;
+            };
+            return crate::http::end_reply(&tx, sse_stream.as_mut(), error).await;
         }
         if let Some(growth) = witness.witness.usage.clone().and_then(|u| usage.growth(u))
             && tx.send(StreamChunk::Usage(growth)).is_err()
@@ -678,8 +680,7 @@ async fn forward_anthropic_stream(
                 if tx.send(witness.witness_chunk()).is_err() {
                     return;
                 }
-                let _ = tx.send(chunk);
-                return;
+                return crate::http::end_reply(&tx, sse_stream.as_mut(), chunk).await;
             }
             if tx.send(chunk).is_err() {
                 return;
@@ -697,13 +698,18 @@ async fn forward_anthropic_stream(
                 if tx.send(witness.witness_chunk()).is_err() {
                     return;
                 }
-                let _ = tx.send(chunk);
-                return;
+                return crate::http::end_reply(&tx, sse_stream.as_mut(), chunk).await;
             }
             if tx.send(chunk).is_err() {
                 return;
             }
         }
+    }
+
+    if stopped && let Err(error) = crate::http::read_to_end(sse_stream.as_mut()).await {
+        let _ = tx.send(witness.witness_chunk());
+        let _ = tx.send(crate::http::failure_chunk(error));
+        return;
     }
 
     // A tool call the output limit cut off ends with its block left open, or
@@ -997,6 +1003,7 @@ impl AnthropicProvider {
             self.config.base_url.clone(),
             self.build_headers(),
             stream,
+            self.config.call_wrapper().cloned(),
         )
     }
 
@@ -1738,7 +1745,7 @@ impl LlmProvider for AnthropicProvider {
             let client = match client {
                 Ok(client) => client,
                 Err(error) => {
-                    let _ = tx.send(crate::http::client_build_failure(error));
+                    let _ = tx.send(crate::http::failure_chunk(error));
                     return;
                 }
             };
@@ -1747,11 +1754,9 @@ impl LlmProvider for AnthropicProvider {
                 .await
             {
                 Ok(s) => s,
-                Err(e) => {
-                    stated_output_limits.learn_from_refusal(caller, &body, &e);
-                    let _ = tx.send(StreamChunk::Error {
-                        message: e.to_string(),
-                    });
+                Err(error) => {
+                    stated_output_limits.learn_from_refusal(caller, &body, &error);
+                    let _ = tx.send(crate::http::failure_chunk(error));
                     return;
                 }
             };

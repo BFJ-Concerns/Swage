@@ -86,6 +86,45 @@ struct BranchMessage {
     branch_input_source_id: Option<String>,
 }
 
+/// Whether a cut through `turn_id` at `last_position` reaches the turn's
+/// settlement: the cut is at the turn's last reply or inside the ending
+/// account after it, and everything the turn recorded after the cut is
+/// that account.
+fn reaches_settlement_at(
+    messages: &[BranchMessage],
+    turn_id: &str,
+    last_position: i32,
+) -> rusqlite::Result<bool> {
+    let rows = messages
+        .iter()
+        .filter(|message| message.turn_id.as_deref() == Some(turn_id))
+        .map(|message| {
+            let origin = message.origin.parse().map_err(|error: String| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    9,
+                    rusqlite::types::Type::Text,
+                    Box::new(StrError(error)),
+                )
+            })?;
+            Ok((
+                message.position,
+                crate::model::TurnRow {
+                    reply: message.role == "assistant",
+                    origin,
+                    delivered: message.delivered,
+                },
+            ))
+        })
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let retained = rows
+        .iter()
+        .take_while(|(position, _)| *position <= last_position)
+        .count();
+    let account = crate::model::ending_account_start(&rows, |(_, row)| *row);
+    let last_reply = rows.iter().rposition(|(_, row)| row.reply);
+    Ok(last_reply.is_some_and(|reply| reply < retained) && account <= retained)
+}
+
 /// Queued requests record the batch as joined input and its individual
 /// messages in order. A cut through the batch can only keep its prefix.
 fn retained_input(
@@ -226,6 +265,7 @@ fn copy_tool_calls_for_branch(
     {
         // Keep the source's model-safe replay and point its envelope at the
         // branch's copy. Calls with only a raw result stay out of model history.
+        let record_id = Uuid::new_v4();
         let model_result = source_model_result.map(|stored| {
             let (account, envelope) = match stored.rsplit_once('\n') {
                 Some((account, envelope)) => (Some(account), envelope),
@@ -234,7 +274,11 @@ fn copy_tool_calls_for_branch(
             let Ok(mut replay) = serde_json::from_str::<CompactToolReplay>(envelope) else {
                 return stored;
             };
-            replay.full_result_ref = Some(tool_result_reference(child_turn_id, &call_id));
+            replay.full_result_ref = Some(tool_result_reference(
+                child_turn_id,
+                &call_id,
+                Some(record_id),
+            ));
             let envelope = replay.to_stable_json();
             match account {
                 Some(account) => format!("{account}\n{envelope}"),
@@ -250,7 +294,7 @@ fn copy_tool_calls_for_branch(
                   admitted_tool, admitted_arguments, settled_at)
 	             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             params![
-                Uuid::new_v4().to_string(),
+                record_id.to_string(),
                 child_turn_id,
                 agent_id,
                 call_id,
@@ -275,6 +319,65 @@ fn copy_tool_calls_for_branch(
         )?;
     }
 
+    Ok(())
+}
+
+/// Settle the calls a copied ending left unsettled as that ending settles
+/// them, stamped `settled_at`: the time the source's ending stood, so a later
+/// cut through the copy reads the settlement as part of the ending and not
+/// as work done after it.
+fn settle_copied_calls(
+    conn: &rusqlite::Connection,
+    child_turn_id: &str,
+    state: &TurnState,
+    settled_at: &str,
+) -> rusqlite::Result<()> {
+    let (result, status) = crate::store::started_call_settlement(state);
+    let turn_id = parse_uuid(child_turn_id)?;
+    let mut stmt = conn.prepare(
+        "SELECT id, call_id, execution FROM tool_calls WHERE turn_id = ?1 AND status IS NULL",
+    )?;
+    let started = stmt
+        .query_map(params![child_turn_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    for (id, call_id, execution) in started {
+        let execution = execution
+            .map(|encoded| serde_json::from_str(&encoded))
+            .transpose()
+            .map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+        let (model_result, execution) = crate::store::started_call_settled_record(
+            turn_id,
+            &call_id,
+            parse_uuid(&id)?,
+            execution,
+            result,
+            status,
+        );
+        let execution = execution
+            .map(|value| serde_json::to_string(&value))
+            .transpose()
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        conn.execute(
+            "UPDATE tool_calls
+             SET result = ?1, model_result = ?2, status = ?3, duration_ms = 0, truncated = 0,
+                 total_bytes = NULL, execution = ?4, settled_at = ?5
+             WHERE id = ?6",
+            params![result, model_result, status, execution, settled_at, id],
+        )?;
+    }
     Ok(())
 }
 
@@ -489,12 +592,14 @@ impl ThreadStore for SqliteStorage {
         .await
     }
 
-    async fn create_branch(
+    async fn create_branch_beside(
         &self,
         parent_thread_id: Uuid,
         branched_from_message_id: Uuid,
         before: bool,
+        unsettled_turn: Option<Uuid>,
     ) -> Result<ThreadBranch, StorageError> {
+        let unsettled_turn = unsettled_turn.map(|id| id.to_string());
         let parent = self
             .get(parent_thread_id)
             .await?
@@ -503,19 +608,19 @@ impl ThreadStore for SqliteStorage {
                 id: parent_thread_id.to_string(),
             })?;
 
-        self.with_conn(move |conn| {
+        let branch = self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
             let anchor = tx
                 .query_row(
-                    "SELECT position, created_at FROM messages WHERE id = ?1 AND thread_id = ?2",
+                    "SELECT position, created_at, turn_id FROM messages WHERE id = ?1 AND thread_id = ?2",
                     params![
                         branched_from_message_id.to_string(),
                         parent_thread_id.to_string()
                     ],
-                    |row| Ok((row.get::<_, i32>(0)?, row.get::<_, String>(1)?)),
+                    |row| Ok((row.get::<_, i32>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?)),
                 )
                 .optional()?;
-            let Some((source_position, source_created_at)) = anchor else {
+            let Some((source_position, source_created_at, source_turn_id)) = anchor else {
                 return Ok(None);
             };
             // For an exclusive cut, effects stamped at the anchor belong
@@ -544,17 +649,21 @@ impl ThreadStore for SqliteStorage {
                 ],
             )?;
 
+            // The anchor's turn is fetched whole: rows after the cut are
+            // copied only where they are the turn's ending account.
             let mut stmt = tx.prepare(
                 "SELECT m.turn_id, m.role, m.content, m.position, m.agent_id, m.tool_call_id,
                         m.tool_name, m.created_at, m.attachments, m.origin, m.delivered,
                         m.transcript_only, m.client_id, COALESCE(m.branch_input_source_id, a.message_id)
                  FROM messages m
                  LEFT JOIN turn_input_accounts a ON a.message_id = m.id AND a.outcome = 'awaiting'
-                 WHERE m.thread_id = ?1 AND m.position <= ?2
+                 WHERE m.thread_id = ?1 AND (
+                     m.position <= ?2 OR m.turn_id = ?3
+                 )
                  ORDER BY m.position ASC",
             )?;
             let rows = stmt.query_map(
-                params![parent_thread_id.to_string(), last_position],
+                params![parent_thread_id.to_string(), last_position, source_turn_id.as_deref().filter(|_| !before)],
                 |row| {
                     Ok(BranchMessage {
                         turn_id: row.get(0)?,
@@ -578,38 +687,44 @@ impl ThreadStore for SqliteStorage {
             drop(stmt);
 
             let mut retained_messages = HashMap::<&str, Vec<_>>::new();
-            for message in &messages {
+            for message in messages.iter().take_while(|message| message.position <= last_position) {
                 if let Some(turn_id) = message.turn_id.as_deref() {
                     retained_messages.entry(turn_id).or_default().push(message);
                 }
             }
+            let settled_at_cut = match source_turn_id.as_deref().filter(|_| !before) {
+                Some(turn_id) if reaches_settlement_at(&messages, turn_id, last_position)? => Some(turn_id),
+                _ => None,
+            };
             let mut turn_id_map: HashMap<String, String> = HashMap::new();
+            let mut ending_notice_turn = None;
             for original_turn_id in messages.iter().filter_map(|message| message.turn_id.as_deref()) {
                 let Some(retained) = retained_messages.remove(original_turn_id) else {
                     continue;
                 };
                 let retained_reply = retained.iter().rev().find(|message| message.role == "assistant");
 
+                let reaches_settlement = settled_at_cut == Some(original_turn_id);
                 let child_turn_id = Uuid::new_v4().to_string();
                 let turn = tx
                     .query_row(
                         "SELECT agent_id, user_input, inbound_audit, assistant_response,
                                 input_tokens, output_tokens, state, created_at, completed_at,
-                                cost_microcents, structured_output, parent_turn_id, failure_message,
-                                NOT EXISTS(SELECT 1 FROM messages
-                                           WHERE turn_id = turns.id AND position > ?2),
+                                cost_microcents, structured_output, failure_message,
+                                ?4 OR NOT EXISTS(SELECT 1 FROM messages
+                                                 WHERE turn_id = turns.id AND position > ?2),
                                 EXISTS(SELECT 1 FROM messages
                                        WHERE turn_id = turns.id AND position > ?2
                                          AND role = 'user' AND NOT delivered),
                                 EXISTS(SELECT 1 FROM tool_calls WHERE turn_id = turns.id
-                                       AND (created_at > ?3 OR settled_at > ?3))
+                                       AND (created_at > ?3 OR (settled_at > ?3 AND NOT ?4)))
                                 OR EXISTS(SELECT 1 FROM provider_round_text
                                           WHERE turn_id = turns.id AND recorded_at > ?3)
                                 OR EXISTS(SELECT 1 FROM json_each(step_failure_notices)
                                           WHERE value ->> 'recorded_at' > ?3),
                                 step_failure_notices, branch_source_turn_id
                          FROM turns WHERE id = ?1",
-                        params![original_turn_id, last_position, through_text],
+                        params![original_turn_id, last_position, through_text, reaches_settlement],
                         |row| {
                             Ok((
                                 row.get::<_, String>(0)?,
@@ -624,12 +739,11 @@ impl ThreadStore for SqliteStorage {
                                 row.get::<_, Option<i64>>(9)?,
                                 row.get::<_, Option<String>>(10)?,
                                 row.get::<_, Option<String>>(11)?,
-                                row.get::<_, Option<String>>(12)?,
+                                row.get::<_, bool>(12)?,
                                 row.get::<_, bool>(13)?,
                                 row.get::<_, bool>(14)?,
-                                row.get::<_, bool>(15)?,
-                                row.get::<_, String>(16)?,
-                                row.get::<_, Option<String>>(17)?,
+                                row.get::<_, String>(15)?,
+                                row.get::<_, Option<String>>(16)?,
                             ))
                         },
                     )
@@ -647,7 +761,6 @@ impl ThreadStore for SqliteStorage {
                     completed_at,
                     cost_microcents,
                     structured_output,
-                    parent_turn_id,
                     failure_message,
                     all_messages_retained,
                     omitted_input,
@@ -670,19 +783,23 @@ impl ThreadStore for SqliteStorage {
                         continue;
                     }
                     let ended_at = completed_at.as_deref().map(parse_dt).transpose()?;
-                    let ends_on_reply = retained.last().is_some_and(|message| {
-                        message.role == "assistant"
-                            && assistant_response.as_ref().is_none_or(|text| text == &message.content)
+                    let ends_on_reply = retained_reply.is_some_and(|reply| {
+                        (reaches_settlement || retained.last().is_some_and(|last| last.position == reply.position))
+                            && assistant_response.as_ref().is_none_or(|text| text == &reply.content)
                     });
-                    // The last reply carries its own settlement, normally
-                    // written just after the message. Further recorded work
-                    // makes it an intermediate reply even if it was the last
-                    // transcript row the turn wrote.
+                    // The final reply carries the turn's settlement: the
+                    // ending account recorded after it and the settling of
+                    // calls already started. Other later work makes this a
+                    // prefix.
                     let keeps_turn_outcome = recorded_state.is_terminal()
                         && recorded_state != TurnState::BranchPrefix
+                        && unsettled_turn.as_deref() != Some(original_turn_id)
                         && all_messages_retained
                         && !later_activity
                         && (ended_at.is_some_and(|ended| ended <= through) || ends_on_reply);
+                    if keeps_turn_outcome && reaches_settlement {
+                        ending_notice_turn = Some(original_turn_id.to_owned());
+                    }
                     let child_state = if keeps_turn_outcome {
                         recorded_state
                     } else {
@@ -736,7 +853,9 @@ impl ThreadStore for SqliteStorage {
                             completed_at.filter(|_| keeps_turn_outcome),
                             cost_microcents.filter(|_| keeps_turn_outcome),
                             structured_output.filter(|_| keeps_turn_outcome),
-                            parent_turn_id.filter(|_| keeps_turn_outcome),
+                            // A copy is nobody's delegated child: the
+                            // parent that delegated never waits on it.
+                            None::<String>,
                             failure_message.filter(|_| keeps_turn_outcome),
                             step_failure_notices,
                             branch_source_turn_id.as_deref().unwrap_or(original_turn_id),
@@ -758,11 +877,23 @@ impl ThreadStore for SqliteStorage {
                         copy_tool_calls_for_branch(&tx, original_turn_id, &child_turn_id, activity_cut)?;
                         copy_round_reasoning_for_branch(&tx, original_turn_id, &child_turn_id, activity_cut)?;
                     }
+                    if keeps_turn_outcome {
+                        // A copy keeps its turn's ending, so a call the
+                        // source had yet to settle at the cut is settled
+                        // here as that ending settles it, in the same
+                        // write as the branch: start-up recovery leaves
+                        // copies as they are.
+                        let settled_at = ended_at.map_or(through, |ended| ended.min(through));
+                        settle_copied_calls(&tx, &child_turn_id, &child_state, &settled_at.to_rfc3339())?;
+                    }
                     turn_id_map.insert(original_turn_id.to_owned(), child_turn_id);
                 }
             }
 
             for row in messages {
+                if row.position > last_position && row.turn_id != ending_notice_turn {
+                    continue;
+                }
                 let BranchMessage {
                     turn_id,
                     role,
@@ -830,7 +961,8 @@ impl ThreadStore for SqliteStorage {
         .ok_or_else(|| StorageError::NotFound {
             entity: "Message".into(),
             id: branched_from_message_id.to_string(),
-        })
+        })?;
+        Ok(branch)
     }
 
     async fn list_branches_by_session(
@@ -1255,29 +1387,15 @@ mod tests {
 
         let first = storage
             .create_message(NewMessage {
-                thread_id: parent.id,
-                attachments: Vec::new(),
-                turn_id: None,
-                role: Role::User,
-                origin: crate::model::MessageOrigin::User,
-                delivered: false,
-                content: "hello".into(),
-                position: 0,
                 agent_id: "agent-1".into(),
+                ..crate::fixtures::new_message(parent.id, Role::User, "hello", 0)
             })
             .await
             .unwrap();
         storage
             .create_message(NewMessage {
-                thread_id: parent.id,
-                attachments: Vec::new(),
-                turn_id: None,
-                role: Role::Assistant,
-                origin: crate::model::MessageOrigin::Assistant,
-                delivered: false,
-                content: "world".into(),
-                position: 1,
                 agent_id: "agent-1".into(),
+                ..crate::fixtures::new_message(parent.id, Role::Assistant, "world", 1)
             })
             .await
             .unwrap();
@@ -1341,15 +1459,9 @@ mod tests {
             .unwrap();
         let reply = storage
             .create_message(NewMessage {
-                thread_id: parent.id,
-                attachments: Vec::new(),
                 turn_id: Some(failed.id),
-                role: Role::Assistant,
-                origin: crate::model::MessageOrigin::Assistant,
-                delivered: false,
-                content: "partial".into(),
-                position: 0,
                 agent_id: "agent-1".into(),
+                ..crate::fixtures::new_message(parent.id, Role::Assistant, "partial", 0)
             })
             .await
             .unwrap();
@@ -1370,6 +1482,532 @@ mod tests {
         );
     }
 
+    /// How a turn's started call stands when the turn ends.
+    #[derive(Clone, Copy, PartialEq)]
+    enum CallAtEnd {
+        None,
+        /// Settled after the reply, as the turn's ending settles it.
+        SettledByEnding,
+        /// Not yet settled: the ending's settling is still to come.
+        Unsettled,
+    }
+
+    /// A turn in `thread` that wrote a partial reply and then ended in
+    /// `state`, recording `notice` after the reply as its ending account.
+    async fn ended_turn(
+        storage: &SqliteStorage,
+        thread: &Thread,
+        state: TurnState,
+        notice: Option<&str>,
+        call: CallAtEnd,
+    ) -> (
+        crate::model::Turn,
+        crate::model::Message,
+        Option<crate::model::Message>,
+    ) {
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: thread.agent_id.clone(),
+                state: TurnState::Processing,
+                user_input: Some("ask".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        if call != CallAtEnd::None {
+            storage
+                .create_tool_call(NewToolCall {
+                    turn_id: turn.id,
+                    agent_id: thread.agent_id.clone(),
+                    call_id: "running".into(),
+                    tool: "lookup".into(),
+                    arguments: "{}".into(),
+                    result: None,
+                    model_result: None,
+                    execution: None,
+                    status: None,
+                    duration_ms: None,
+                    truncated: false,
+                    total_bytes: None,
+                    provider_round: 0,
+                    position: 0,
+                    parent_call_id: None,
+                    display_summary: None,
+                })
+                .await
+                .unwrap();
+        }
+        let position = storage
+            .list_messages_by_thread(thread.id)
+            .await
+            .unwrap()
+            .len() as i32;
+        let reply = storage
+            .create_message(NewMessage {
+                thread_id: thread.id,
+                attachments: vec![],
+                turn_id: Some(turn.id),
+                role: Role::Assistant,
+                origin: crate::model::MessageOrigin::Assistant,
+                delivered: false,
+                content: "partial reply".into(),
+                position,
+                agent_id: thread.agent_id.clone(),
+            })
+            .await
+            .unwrap();
+        storage
+            .update_response(turn.id, &reply.content)
+            .await
+            .unwrap();
+        storage.update_tokens(turn.id, 9, 3).await.unwrap();
+        storage.update_cost(turn.id, 42).await.unwrap();
+        storage
+            .update_turn_state(turn.id, state.clone())
+            .await
+            .unwrap();
+        if call == CallAtEnd::SettledByEnding {
+            let (result, status) = crate::store::started_call_settlement(&state);
+            storage
+                .settle_started_tool_calls(turn.id, result, status)
+                .await
+                .unwrap();
+        }
+        let notice = match notice {
+            Some(notice) => Some(
+                storage
+                    .create_message(NewMessage {
+                        thread_id: thread.id,
+                        attachments: vec![],
+                        turn_id: Some(turn.id),
+                        role: Role::User,
+                        origin: crate::model::MessageOrigin::Platform,
+                        delivered: true,
+                        content: notice.into(),
+                        position: position + 1,
+                        agent_id: thread.agent_id.clone(),
+                    })
+                    .await
+                    .unwrap(),
+            ),
+            None => None,
+        };
+        let turn = storage.get_turn(turn.id).await.unwrap().unwrap();
+        (turn, reply, notice)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_branch_at_the_final_reply_keeps_how_the_turn_ended() {
+        for (state, notice, call) in [
+            (
+                TurnState::Incomplete,
+                Some("The reply stopped early: output token limit reached (length)."),
+                CallAtEnd::None,
+            ),
+            (
+                TurnState::Incomplete,
+                Some(
+                    "The reply stopped early: the provider's content filter stopped the response (content_filter).",
+                ),
+                CallAtEnd::None,
+            ),
+            (
+                TurnState::Refused,
+                Some(
+                    "The model refused this request. You can amend your request in the message box or retry it.",
+                ),
+                CallAtEnd::None,
+            ),
+            (
+                TurnState::Failed,
+                Some(
+                    "The provider could not complete this response: the stream ended early. You can amend your request in the message box or retry it.",
+                ),
+                CallAtEnd::None,
+            ),
+            (TurnState::Cancelled, None, CallAtEnd::SettledByEnding),
+            // The gateway's shutdown, with a call waiting on approval.
+            (TurnState::Interrupted, None, CallAtEnd::SettledByEnding),
+        ] {
+            let (storage, _, session_id) = make_session().await;
+            let parent = ThreadStore::create(&storage, new_thread(session_id))
+                .await
+                .unwrap();
+            let (turn, reply, _) = ended_turn(&storage, &parent, state.clone(), notice, call).await;
+
+            let branch = storage
+                .create_branch(parent.id, reply.id, false)
+                .await
+                .unwrap();
+            let copied = storage
+                .list_turns_by_thread(branch.child_thread_id)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(copied.state, state);
+            assert_eq!(copied.input_tokens, Some(9));
+            assert_eq!(copied.output_tokens, Some(3));
+            assert_eq!(copied.cost_microcents, Some(42));
+            assert_eq!(copied.failure_message, turn.failure_message);
+            assert!(copied.completed_at.is_some());
+            let messages = storage
+                .list_messages_by_thread(branch.child_thread_id)
+                .await
+                .unwrap();
+            assert_eq!(messages.len(), 1 + usize::from(notice.is_some()), "{state}");
+            assert_eq!(messages[0].content, reply.content);
+            if let Some(notice) = notice {
+                assert_eq!(messages[1].content, notice);
+                assert_eq!(messages[1].turn_id, Some(copied.id));
+                assert_eq!(messages[1].origin, crate::model::MessageOrigin::Platform);
+                assert!(messages[1].delivered);
+            }
+            if call != CallAtEnd::None {
+                let calls = storage.list_tool_calls_by_turn(copied.id).await.unwrap();
+                let source = storage.list_tool_calls_by_turn(turn.id).await.unwrap();
+                assert_eq!(calls[0].status, source[0].status, "{state}");
+                assert_eq!(calls[0].result, source[0].result, "{state}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_branch_at_the_ending_account_keeps_how_the_turn_ended() {
+        let (storage, _, session_id) = make_session().await;
+        let parent = ThreadStore::create(&storage, new_thread(session_id))
+            .await
+            .unwrap();
+        let notice_text = "The reply stopped early: output token limit reached (length).";
+        let (_, _, notice) = ended_turn(
+            &storage,
+            &parent,
+            TurnState::Incomplete,
+            Some(notice_text),
+            CallAtEnd::None,
+        )
+        .await;
+
+        let branch = storage
+            .create_branch(parent.id, notice.unwrap().id, false)
+            .await
+            .unwrap();
+        let copied = storage
+            .list_turns_by_thread(branch.child_thread_id)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(copied.state, TurnState::Incomplete);
+        let messages = storage
+            .list_messages_by_thread(branch.child_thread_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>(),
+            ["partial reply", notice_text]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_branch_cut_before_a_stopped_turns_calls_settle_settles_them_as_the_stop_does() {
+        use crate::store::{CANCELLED_TOOL_RESULT, CANCELLED_TOOL_STATUS};
+
+        let (storage, _, session_id) = make_session().await;
+        let parent = ThreadStore::create(&storage, new_thread(session_id))
+            .await
+            .unwrap();
+        let (turn, reply, _) = ended_turn(
+            &storage,
+            &parent,
+            TurnState::Cancelled,
+            None,
+            CallAtEnd::Unsettled,
+        )
+        .await;
+
+        let branch = storage
+            .create_branch(parent.id, reply.id, false)
+            .await
+            .unwrap();
+        let copied = storage
+            .list_turns_by_thread(branch.child_thread_id)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(copied.state, TurnState::Cancelled);
+        let calls = storage.list_tool_calls_by_turn(copied.id).await.unwrap();
+        assert_eq!(calls[0].status.as_deref(), Some(CANCELLED_TOOL_STATUS));
+        assert_eq!(calls[0].result.as_deref(), Some(CANCELLED_TOOL_RESULT));
+        // The source's own settling is still the stop's to write.
+        let source = storage.list_tool_calls_by_turn(turn.id).await.unwrap();
+        assert!(source[0].status.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_branch_of_a_branch_keeps_the_ending_the_first_branch_copied() {
+        use crate::store::{CANCELLED_TOOL_RESULT, CANCELLED_TOOL_STATUS};
+
+        let (storage, _, session_id) = make_session().await;
+        let parent = ThreadStore::create(&storage, new_thread(session_id))
+            .await
+            .unwrap();
+        let (_, stopped_reply, _) = ended_turn(
+            &storage,
+            &parent,
+            TurnState::Cancelled,
+            None,
+            CallAtEnd::Unsettled,
+        )
+        .await;
+        let (_, later_reply, _) = ended_turn(
+            &storage,
+            &parent,
+            TurnState::Completed,
+            None,
+            CallAtEnd::None,
+        )
+        .await;
+
+        let first = storage
+            .create_branch(parent.id, later_reply.id, false)
+            .await
+            .unwrap();
+        let first_messages = storage
+            .list_messages_by_thread(first.child_thread_id)
+            .await
+            .unwrap();
+        // Cut the first branch again at the stopped turn's reply and at
+        // the later turn's: nothing has run on it between the two cuts.
+        for anchor in [&stopped_reply, &later_reply] {
+            let copied_anchor = first_messages
+                .iter()
+                .find(|message| message.position == anchor.position)
+                .unwrap();
+            let second = storage
+                .create_branch(first.child_thread_id, copied_anchor.id, false)
+                .await
+                .unwrap();
+            let stopped = storage
+                .list_turns_by_thread(second.child_thread_id)
+                .await
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap();
+            assert_eq!(
+                stopped.state,
+                TurnState::Cancelled,
+                "cut at {}",
+                anchor.position
+            );
+            let calls = storage.list_tool_calls_by_turn(stopped.id).await.unwrap();
+            assert_eq!(calls[0].status.as_deref(), Some(CANCELLED_TOOL_STATUS));
+            assert_eq!(calls[0].result.as_deref(), Some(CANCELLED_TOOL_RESULT));
+        }
+    }
+
+    /// A branch's copy of each call names that copy's own record as its
+    /// full result, so two calls sharing an id stay apart in every
+    /// generation of branch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_copied_call_names_its_own_record_as_its_full_result() {
+        let (storage, _, session_id) = make_session().await;
+        let parent = ThreadStore::create(&storage, new_thread(session_id))
+            .await
+            .unwrap();
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: parent.id,
+                agent_id: parent.agent_id.clone(),
+                state: TurnState::Processing,
+                user_input: Some("ask".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        for result in ["FIRST", "SECOND"] {
+            let call = storage
+                .create_tool_call(NewToolCall {
+                    turn_id: turn.id,
+                    agent_id: parent.agent_id.clone(),
+                    call_id: "same".into(),
+                    tool: "lookup".into(),
+                    arguments: "{}".into(),
+                    result: None,
+                    model_result: None,
+                    execution: None,
+                    status: None,
+                    duration_ms: None,
+                    truncated: false,
+                    total_bytes: None,
+                    provider_round: 0,
+                    position: 0,
+                    parent_call_id: None,
+                    display_summary: None,
+                })
+                .await
+                .unwrap();
+            let model_result = swage_core::compact_tool_result_for_model_with_reference(
+                result,
+                false,
+                tool_result_reference(&turn.id.to_string(), "same", Some(call.id)),
+            );
+            storage
+                .update_tool_call_result(
+                    call.id,
+                    result,
+                    &model_result,
+                    "success",
+                    1,
+                    false,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let reply = storage
+            .create_message(NewMessage {
+                thread_id: parent.id,
+                attachments: vec![],
+                turn_id: Some(turn.id),
+                role: Role::Assistant,
+                origin: crate::model::MessageOrigin::Assistant,
+                delivered: false,
+                content: "done".into(),
+                position: 0,
+                agent_id: parent.agent_id.clone(),
+            })
+            .await
+            .unwrap();
+        storage.update_response(turn.id, "done").await.unwrap();
+        storage
+            .update_turn_state(turn.id, TurnState::Completed)
+            .await
+            .unwrap();
+
+        let mut thread_id = parent.id;
+        let mut anchor = reply.id;
+        for generation in 1..=2 {
+            let branch = storage
+                .create_branch(thread_id, anchor, false)
+                .await
+                .unwrap();
+            let copied = storage
+                .list_turns_by_thread(branch.child_thread_id)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            let calls = storage.list_tool_calls_by_turn(copied.id).await.unwrap();
+            assert_eq!(calls.len(), 2);
+            for call in &calls {
+                let envelope: CompactToolReplay =
+                    serde_json::from_str(call.model_result.as_deref().unwrap()).unwrap();
+                let reference =
+                    swage_core::parse_tool_result_reference(&envelope.full_result_ref.unwrap())
+                        .unwrap();
+                assert_eq!(reference.turn_id, copied.id, "generation {generation}");
+                assert_eq!(
+                    reference.record_id,
+                    Some(call.id),
+                    "generation {generation}"
+                );
+            }
+            thread_id = branch.child_thread_id;
+            anchor = storage
+                .list_messages_by_thread(thread_id)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|message| message.position == reply.position)
+                .unwrap()
+                .id;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_branch_of_a_delegated_turn_is_no_child_of_its_parent() {
+        let (storage, topic_id, session_id) = make_session().await;
+        let parent_thread = ThreadStore::create(&storage, new_thread(session_id))
+            .await
+            .unwrap();
+        // A delegated child runs in a conversation of its own.
+        let child_session = storage
+            .create_session(crate::fixtures::new_session(topic_id))
+            .await
+            .unwrap();
+        let child_thread = ThreadStore::create(&storage, new_thread(child_session.id))
+            .await
+            .unwrap();
+        let parent_turn = storage
+            .create_turn(NewTurn {
+                thread_id: parent_thread.id,
+                agent_id: parent_thread.agent_id.clone(),
+                state: TurnState::Delegating,
+                user_input: Some("delegate".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let child_turn = storage
+            .create_turn(NewTurn {
+                thread_id: child_thread.id,
+                agent_id: child_thread.agent_id.clone(),
+                state: TurnState::Processing,
+                user_input: Some("brief".into()),
+                parent_turn_id: Some(parent_turn.id),
+            })
+            .await
+            .unwrap();
+        let reply = storage
+            .create_message(NewMessage {
+                thread_id: child_thread.id,
+                attachments: vec![],
+                turn_id: Some(child_turn.id),
+                role: Role::Assistant,
+                origin: crate::model::MessageOrigin::Assistant,
+                delivered: false,
+                content: "done".into(),
+                position: 0,
+                agent_id: child_thread.agent_id.clone(),
+            })
+            .await
+            .unwrap();
+        storage
+            .update_response(child_turn.id, "done")
+            .await
+            .unwrap();
+        storage
+            .update_turn_state(child_turn.id, TurnState::Completed)
+            .await
+            .unwrap();
+
+        let branch = storage
+            .create_branch(child_thread.id, reply.id, false)
+            .await
+            .unwrap();
+        let copied = storage
+            .list_turns_by_thread(branch.child_thread_id)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(copied.state, TurnState::Completed);
+        assert_eq!(copied.parent_turn_id, None);
+        let children = storage.list_child_turns(parent_turn.id).await.unwrap();
+        assert_eq!(
+            children.iter().map(|turn| turn.id).collect::<Vec<_>>(),
+            [child_turn.id]
+        );
+    }
     #[tokio::test(flavor = "multi_thread")]
     async fn a_branch_at_a_request_keeps_compaction_without_the_turn_outcome() {
         let (storage, _, session_id) = make_session().await;
@@ -1388,29 +2026,17 @@ mod tests {
             .unwrap();
         let request = storage
             .create_message(NewMessage {
-                thread_id: parent.id,
-                attachments: Vec::new(),
                 turn_id: Some(turn.id),
-                role: Role::User,
-                origin: crate::model::MessageOrigin::User,
-                delivered: false,
-                content: "ask".into(),
-                position: 0,
                 agent_id: "agent-1".into(),
+                ..crate::fixtures::new_message(parent.id, Role::User, "ask", 0)
             })
             .await
             .unwrap();
         storage
             .create_message(NewMessage {
-                thread_id: parent.id,
-                attachments: Vec::new(),
                 turn_id: Some(turn.id),
-                role: Role::Assistant,
-                origin: crate::model::MessageOrigin::Assistant,
-                delivered: false,
-                content: "answer".into(),
-                position: 1,
                 agent_id: "agent-1".into(),
+                ..crate::fixtures::new_message(parent.id, Role::Assistant, "answer", 1)
             })
             .await
             .unwrap();
@@ -1513,15 +2139,9 @@ mod tests {
             display_summary: None,
         };
         let reply = |position, text: &str| NewMessage {
-            thread_id: parent.id,
-            attachments: Vec::new(),
             turn_id: Some(turn.id),
-            role: Role::Assistant,
-            origin: crate::model::MessageOrigin::Assistant,
-            delivered: false,
-            content: text.into(),
-            position,
             agent_id: parent.agent_id.clone(),
+            ..crate::fixtures::new_message(parent.id, Role::Assistant, text, position)
         };
         let reasoning = swage_core::NativeReasoning {
             format: swage_core::NativeReasoningFormat::AnthropicMessages,
@@ -1708,15 +2328,9 @@ mod tests {
             .unwrap();
         storage
             .create_message(NewMessage {
-                thread_id: parent.id,
-                attachments: Vec::new(),
                 turn_id: Some(parent_turn.id),
-                role: Role::User,
-                origin: crate::model::MessageOrigin::User,
-                delivered: false,
-                content: "use a tool".into(),
-                position: 0,
                 agent_id: "agent-1".into(),
+                ..crate::fixtures::new_message(parent.id, Role::User, "use a tool", 0)
             })
             .await
             .unwrap();
@@ -1779,15 +2393,9 @@ mod tests {
 
         let assistant_message = storage
             .create_message(NewMessage {
-                thread_id: parent.id,
-                attachments: Vec::new(),
                 turn_id: Some(parent_turn.id),
-                role: Role::Assistant,
-                origin: crate::model::MessageOrigin::Assistant,
-                delivered: false,
-                content: "done".into(),
-                position: 1,
                 agent_id: "agent-1".into(),
+                ..crate::fixtures::new_message(parent.id, Role::Assistant, "done", 1)
             })
             .await
             .unwrap();
@@ -1846,7 +2454,11 @@ mod tests {
         let expected_model_result = compact_tool_result_for_model_with_reference(
             "workspace",
             false,
-            tool_result_reference(&child_turns[0].id.to_string(), "call_1"),
+            tool_result_reference(
+                &child_turns[0].id.to_string(),
+                "call_1",
+                Some(child_tool_calls[0].id),
+            ),
         );
         assert_eq!(child_tool_calls[0].call_id, "call_1");
         assert_eq!(child_tool_calls[0].arguments, r#"{"cmd":"pwd"}"#);
@@ -1910,15 +2522,10 @@ mod tests {
         {
             storage
                 .create_message(NewMessage {
-                    thread_id: parent.id,
-                    attachments: Vec::new(),
                     turn_id: Some(turn.id),
-                    role,
                     origin,
-                    delivered: false,
-                    content: "text".into(),
-                    position: position as i32,
                     agent_id: "agent-1".into(),
+                    ..crate::fixtures::new_message(parent.id, role, "text", position as i32)
                 })
                 .await
                 .unwrap();
@@ -1998,7 +2605,11 @@ mod tests {
                     swage_core::compact_delivered_tool_result_for_model(
                         "the child's answer",
                         false,
-                        Some(tool_result_reference(&parent_turn.id.to_string(), "call_1")),
+                        Some(tool_result_reference(
+                            &parent_turn.id.to_string(),
+                            "call_1",
+                            None
+                        )),
                     )
                 )),
                 status: Some("success".into()),
@@ -2015,15 +2626,9 @@ mod tests {
 
         let assistant_message = storage
             .create_message(NewMessage {
-                thread_id: parent.id,
-                attachments: Vec::new(),
                 turn_id: Some(parent_turn.id),
-                role: Role::Assistant,
-                origin: crate::model::MessageOrigin::Assistant,
-                delivered: false,
-                content: "done".into(),
-                position: 0,
                 agent_id: "agent-1".into(),
+                ..crate::fixtures::new_message(parent.id, Role::Assistant, "done", 0)
             })
             .await
             .unwrap();
@@ -2037,20 +2642,23 @@ mod tests {
             .await
             .unwrap()
             .remove(0);
-        let copied = storage
+        let copied_call = storage
             .list_tool_calls_by_turn(child_turn.id)
             .await
             .unwrap()
-            .remove(0)
-            .model_result
-            .expect("copied replay");
+            .remove(0);
+        let copied = copied_call.model_result.clone().expect("copied replay");
         let (copied_account, envelope) = copied.rsplit_once('\n').expect("account kept");
         assert_eq!(copied_account, account);
         let replay: CompactToolReplay = serde_json::from_str(envelope).unwrap();
         assert!(replay.delivered, "the delivered flag survives the branch");
         assert_eq!(
             replay.full_result_ref,
-            Some(tool_result_reference(&child_turn.id.to_string(), "call_1"))
+            Some(tool_result_reference(
+                &child_turn.id.to_string(),
+                "call_1",
+                Some(copied_call.id)
+            ))
         );
     }
 
@@ -2086,15 +2694,10 @@ mod tests {
         ] {
             let message = storage
                 .create_message(NewMessage {
-                    thread_id: parent.id,
-                    attachments: Vec::new(),
                     turn_id: Some(turn.id),
-                    role,
                     origin,
-                    delivered: false,
-                    content: content.into(),
-                    position,
                     agent_id: "agent-1".into(),
+                    ..crate::fixtures::new_message(parent.id, role, content, position)
                 })
                 .await
                 .unwrap();
@@ -2149,15 +2752,9 @@ mod tests {
         ] {
             let message = storage
                 .create_message(NewMessage {
-                    thread_id: parent.id,
-                    attachments: Vec::new(),
                     turn_id: Some(turn_id),
-                    role: Role::User,
-                    origin: crate::model::MessageOrigin::User,
-                    delivered: false,
-                    content: content.into(),
-                    position,
                     agent_id: "agent-1".into(),
+                    ..crate::fixtures::new_message(parent.id, Role::User, content, position)
                 })
                 .await
                 .unwrap();
@@ -2231,29 +2828,17 @@ mod tests {
             .unwrap();
         let user_message = storage
             .create_message(NewMessage {
-                thread_id: parent.id,
-                attachments: Vec::new(),
                 turn_id: Some(parent_turn.id),
-                role: Role::User,
-                origin: crate::model::MessageOrigin::User,
-                delivered: false,
-                content: "use a tool".into(),
-                position: 0,
                 agent_id: "agent-1".into(),
+                ..crate::fixtures::new_message(parent.id, Role::User, "use a tool", 0)
             })
             .await
             .unwrap();
         storage
             .create_message(NewMessage {
-                thread_id: parent.id,
-                attachments: Vec::new(),
                 turn_id: Some(parent_turn.id),
-                role: Role::Assistant,
-                origin: crate::model::MessageOrigin::Assistant,
-                delivered: false,
-                content: "done".into(),
-                position: 1,
                 agent_id: "agent-1".into(),
+                ..crate::fixtures::new_message(parent.id, Role::Assistant, "done", 1)
             })
             .await
             .unwrap();
@@ -2318,29 +2903,15 @@ mod tests {
 
         let msg_a = storage
             .create_message(NewMessage {
-                thread_id: parent_a.id,
-                attachments: Vec::new(),
-                turn_id: None,
-                role: Role::User,
-                origin: crate::model::MessageOrigin::User,
-                delivered: false,
-                content: "a".into(),
-                position: 0,
                 agent_id: "agent-1".into(),
+                ..crate::fixtures::new_message(parent_a.id, Role::User, "a", 0)
             })
             .await
             .unwrap();
         let msg_b = storage
             .create_message(NewMessage {
-                thread_id: parent_b.id,
-                attachments: Vec::new(),
-                turn_id: None,
-                role: Role::User,
-                origin: crate::model::MessageOrigin::User,
-                delivered: false,
-                content: "b".into(),
-                position: 0,
                 agent_id: "agent-1".into(),
+                ..crate::fixtures::new_message(parent_b.id, Role::User, "b", 0)
             })
             .await
             .unwrap();

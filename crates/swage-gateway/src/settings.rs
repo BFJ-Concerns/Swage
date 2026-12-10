@@ -15,6 +15,7 @@ use crate::state::AppState;
 
 mod anthropic_discovery;
 mod google_discovery;
+mod listing_call;
 pub(crate) mod listing_refresh;
 mod model_listing;
 mod scope_files;
@@ -677,6 +678,29 @@ pub(crate) async fn change_catalogue(
         &mut swage_config::ModelListings,
     ) -> Result<SettingsEdit, ApiError>,
 ) -> Result<SettingsResponse, ApiError> {
+    let keys = crate::provider_keys::ProviderKeys::new(&state.secret_manager);
+    // Boxed: the change is a large future, and every settings surface
+    // awaits it.
+    Box::pin(change_catalogue_with_keys(
+        state, &keys, caller, entity, edit,
+    ))
+    .await
+}
+
+/// [`change_catalogue`] within an operation that has already read provider
+/// keys, such as a listing read, so applying the change reads none of them
+/// again. A change that writes a provider credential, or that finds a
+/// credential the keys read rotated since, reads afresh.
+pub(crate) async fn change_catalogue_with_keys(
+    state: &AppState,
+    keys: &crate::provider_keys::ProviderKeys,
+    caller: ConfigChangeCaller<'_>,
+    entity: SettingsEntity<'_>,
+    edit: impl FnOnce(
+        &mut SaveSettingsRequest,
+        &mut swage_config::ModelListings,
+    ) -> Result<SettingsEdit, ApiError>,
+) -> Result<SettingsResponse, ApiError> {
     // Serialise with every other writer of the configuration: settings
     // saves, security saves and permanent approvals.
     let _config_update = state.config_updates.lock().await;
@@ -935,6 +959,13 @@ pub(crate) async fn change_catalogue(
     };
     // An existing credential is rotated only once the configuration naming
     // it is written; a failed write leaves it as it was.
+    // Keys read before this change waited for the lock are reused only if
+    // no credential they read has changed since, here or anywhere else.
+    let keys = if credentials.is_empty() && keys.still_current().await {
+        keys.clone()
+    } else {
+        crate::provider_keys::ProviderKeys::new(&state.secret_manager)
+    };
     let mut failed_credentials = Vec::new();
     let mut rotations = HashMap::new();
     for (provider_id, write) in credentials {
@@ -949,7 +980,7 @@ pub(crate) async fn change_catalogue(
             )),
         }
     }
-    let provider = crate::startup::create_state_provider(state, &runtime_config).await;
+    let provider = crate::startup::create_state_provider(state, &runtime_config, &keys).await;
     let tool_dispatcher =
         crate::startup::build_tool_dispatcher(&runtime_config, state.storage.clone());
     // Keep observed speech failures until the voice configuration changes or a
@@ -965,8 +996,9 @@ pub(crate) async fn change_catalogue(
     } else {
         crate::startup::create_voice_provider(
             &runtime_config,
-            &state.secret_manager,
+            &keys,
             state.storage.as_ref(),
+            state.provider_call_wrapper(),
         )
         .await
     };
@@ -1074,9 +1106,12 @@ pub async fn discover_models(
     };
     let follows_listing = draft_api_key.is_none() && names_saved_endpoint(&provider);
 
-    let mut models = list_models(state, &provider_id, &provider, draft_api_key).await?;
+    // The listing request and the rebuild that follows it share one read
+    // of the provider's key.
+    let keys = crate::provider_keys::ProviderKeys::new(&state.secret_manager);
+    let mut models = list_models(state, &keys, &provider_id, &provider, draft_api_key).await?;
     if follows_listing {
-        listing_refresh::follow_listing(state, &provider_id, &provider, &models).await?;
+        listing_refresh::follow_listing(state, &keys, &provider_id, &provider, &models).await?;
     }
 
     if let Some(query) = query.filter(|q| !q.trim().is_empty()) {
@@ -1111,6 +1146,7 @@ pub(crate) fn same_endpoint(
 /// credential otherwise.
 pub(crate) async fn list_models(
     state: &AppState,
+    keys: &crate::provider_keys::ProviderKeys,
     provider_id: &str,
     provider: &swage_config::ProviderEndpointConfig,
     draft_api_key: Option<String>,
@@ -1124,13 +1160,19 @@ pub(crate) async fn list_models(
             let base_url = provider.request_base_url();
             let api_key = discovery_credential_for_endpoint(
                 state,
+                keys,
                 &provider_id,
                 &provider,
                 base_url,
                 draft_api_key,
             )
             .await?;
-            discover_openai_compatible_models(&provider, api_key.as_deref()).await?
+            discover_openai_compatible_models(
+                &provider,
+                api_key.as_deref(),
+                listing_call(state, &provider_id, &provider)?,
+            )
+            .await?
         }
         swage_config::Protocol::Plugin => {
             let adapter = provider
@@ -1154,6 +1196,7 @@ pub(crate) async fn list_models(
                 })?;
             let api_key = discovery_credential_for_endpoint(
                 state,
+                keys,
                 &provider_id,
                 &provider,
                 base_url,
@@ -1162,6 +1205,7 @@ pub(crate) async fn list_models(
             .await?;
             crate::plugin::provider::discover_models(
                 state,
+                &provider_id,
                 &adapter,
                 &state.active_config().experimentation,
                 base_url,
@@ -1174,25 +1218,37 @@ pub(crate) async fn list_models(
             let base_url = provider.request_base_url();
             let api_key = discovery_credential_for_endpoint(
                 state,
+                keys,
                 &provider_id,
                 &provider,
                 base_url,
                 draft_api_key,
             )
             .await?;
-            anthropic_discovery::discover_models(&provider, api_key.as_deref()).await?
+            anthropic_discovery::discover_models(
+                &provider,
+                api_key.as_deref(),
+                listing_call(state, &provider_id, &provider)?,
+            )
+            .await?
         }
         swage_config::Protocol::Google => {
             let base_url = provider.request_base_url();
             let api_key = discovery_credential_for_endpoint(
                 state,
+                keys,
                 &provider_id,
                 &provider,
                 base_url,
                 draft_api_key,
             )
             .await?;
-            google_discovery::discover_models(&provider, api_key.as_deref()).await?
+            google_discovery::discover_models(
+                &provider,
+                api_key.as_deref(),
+                listing_call(state, &provider_id, &provider)?,
+            )
+            .await?
         }
         swage_config::Protocol::Codex => {
             let response = state
@@ -1606,6 +1662,7 @@ async fn read_partial_config(
 
 async fn discovery_credential_for_endpoint(
     state: &AppState,
+    keys: &crate::provider_keys::ProviderKeys,
     provider_id: &str,
     provider: &swage_config::ProviderEndpointConfig,
     base_url: &str,
@@ -1613,7 +1670,8 @@ async fn discovery_credential_for_endpoint(
 ) -> Result<Option<String>, ApiError> {
     let api_key = match draft_api_key {
         Some(key) => Some(key),
-        None => crate::startup::provider_api_key(provider, &state.secret_manager)
+        None => keys
+            .key(provider)
             .await
             .map_err(|error| ApiError::validation(error.to_string()))?,
     };
@@ -1627,38 +1685,39 @@ async fn discovery_credential_for_endpoint(
     Ok(api_key)
 }
 
+/// The listing of `provider`'s models as `state` sends it.
+fn listing_call(
+    state: &AppState,
+    provider_id: &str,
+    provider: &swage_config::ProviderEndpointConfig,
+) -> Result<listing_call::ListingCall, ApiError> {
+    Ok(listing_call::ListingCall::new(
+        provider_id,
+        &listing_url(provider)?,
+        state.provider_call_wrapper(),
+    ))
+}
+
 async fn discover_openai_compatible_models(
     provider: &swage_config::ProviderEndpointConfig,
     api_key: Option<&str>,
+    call: listing_call::ListingCall,
 ) -> Result<Vec<DiscoveredModel>, ApiError> {
     let url = listing_url(provider)?;
-    let endpoint = endpoint_origin(&url);
-    let client = swage_provider::http::build_client_for(url.as_str(), reqwest::Client::builder)
-        .map_err(|reason| {
-            ApiError::validation(format!("model discovery at {endpoint} failed: {reason}"))
-        })?;
+    let endpoint = call.endpoint();
+    let client = call.client(&url, reqwest::Client::builder)?;
     let mut request = client.get(url).timeout(std::time::Duration::from_secs(30));
     if let Some(api_key) = api_key {
         request = request.bearer_auth(api_key);
     }
-    let response = request.send().await.map_err(|error| {
-        ApiError::validation(format!(
-            "model discovery at {endpoint} failed: {}",
-            error.without_url()
-        ))
-    })?;
+    let response = call.send(request).await?;
     if !response.status().is_success() {
-        return Err(ApiError::validation(format!(
-            "model discovery at {endpoint} returned HTTP {}",
-            response.status()
-        )));
+        return Err(call.failed_status(response).await);
     }
-    let body: serde_json::Value = response.json().await.map_err(|error| {
-        ApiError::validation(format!(
-            "model discovery at {endpoint} answered with an unreadable listing: {}",
-            error.without_url()
-        ))
-    })?;
+    let body: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|error| call.unreadable(error))?;
     model_listing::read_listing(&body).ok_or_else(|| {
         ApiError::validation(format!(
             "model discovery at {endpoint} answered without a list of models"

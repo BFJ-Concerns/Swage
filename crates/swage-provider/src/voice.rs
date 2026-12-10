@@ -130,6 +130,9 @@ pub struct VoiceModelRoutes {
 pub struct OpenAiVoiceProvider {
     api_key: Option<MaskedString>,
     base_url: String,
+    /// The provider by its configured id, as the call wrapper is told it.
+    provider: String,
+    call_wrapper: Option<std::sync::Arc<dyn crate::call_wrapper::CallWrapper>>,
     routes: VoiceModelRoutes,
     speech_status: RwLock<SpeechStatus>,
 }
@@ -145,6 +148,8 @@ impl OpenAiVoiceProvider {
     /// the audio model routes. The endpoint config's chat model is not used.
     pub fn new(endpoint: ProviderConfig, routes: VoiceModelRoutes) -> Self {
         Self {
+            provider: endpoint.provider_id_or(VOICE_ADAPTER).to_owned(),
+            call_wrapper: endpoint.call_wrapper().cloned(),
             api_key: endpoint.api_key,
             base_url: endpoint.base_url,
             routes,
@@ -185,7 +190,28 @@ impl OpenAiVoiceProvider {
     }
 
     fn http_client(&self) -> Result<reqwest::Client, ProviderError> {
-        crate::http::build_provider_client("openai-voice", &self.base_url, reqwest::Client::builder)
+        crate::http::build_provider_client(
+            &self.provider,
+            &self.base_url,
+            self.call_wrapper.as_ref(),
+            reqwest::Client::builder,
+        )
+    }
+
+    /// Send `request` through what stands around the provider's calls.
+    async fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, ProviderError> {
+        crate::call_wrapper::send(self.call_wrapper.as_ref(), &self.provider, request)
+            .await
+            .map_err(|error| match error {
+                crate::call_wrapper::SendError::Transport(error) => ProviderError::Network {
+                    provider: self.provider.clone(),
+                    message: error.to_string(),
+                },
+                stopped => stopped.into(),
+            })
     }
 
     fn auth_headers(&self) -> HeaderMap {
@@ -217,7 +243,7 @@ impl OpenAiVoiceProvider {
         }
         .to_string();
 
-        let response = self
+        let request = self
             .http_client()?
             .post(format!(
                 "{}/audio/speech",
@@ -233,30 +259,19 @@ impl OpenAiVoiceProvider {
                 "input": request.text,
                 "voice": voice,
                 "response_format": format,
-            }))
-            .send()
-            .await
-            .map_err(|error| ProviderError::Network {
-                provider: "openai-voice".to_string(),
-                message: error.to_string(),
-            })?;
+            }));
+        let response = self.send(request).await?;
 
         let status = response.status();
         if !status.is_success() {
-            let body = response
-                .text()
-                .await
-                .map_err(|error| ProviderError::InvalidResponse(error.to_string()))?;
+            let body = response.text().await.map_err(read_failure)?;
             return Err(ProviderError::HttpError {
                 status: status.as_u16(),
                 body,
             });
         }
 
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|error| ProviderError::InvalidResponse(error.to_string()))?;
+        let bytes = response.bytes().await.map_err(read_failure)?;
 
         Ok(SpeechResponse {
             audio_bytes: bytes.to_vec(),
@@ -273,6 +288,52 @@ impl OpenAiVoiceProvider {
         .map(str::to_string)
         .collect()
     }
+}
+
+/// The adapter's name, where the provider's configuration gives no id.
+const VOICE_ADAPTER: &str = "openai-voice";
+
+/// A reply that could not be read: stopped by what stands around the call,
+/// or not what the endpoint should have sent.
+fn read_failure(error: reqwest::Error) -> ProviderError {
+    crate::call_wrapper::stopped_in(&error).map_or_else(
+        || ProviderError::InvalidResponse(error.to_string()),
+        Into::into,
+    )
+}
+
+/// The transcription request's `multipart/form-data` body, held whole in
+/// memory so that what stands around the call can be handed it, and its
+/// `Content-Type`.
+fn transcription_form(
+    model: &str,
+    mime_type: &str,
+    audio: &[u8],
+) -> Result<(HeaderValue, Vec<u8>), ProviderError> {
+    let invalid_mime = || ProviderError::InvalidRequest {
+        message: format!("invalid audio mime type: {mime_type}"),
+    };
+    if !mime_type.contains('/') || HeaderValue::from_str(mime_type).is_err() {
+        return Err(invalid_mime());
+    }
+    let boundary = format!("swage-{}", uuid::Uuid::new_v4().simple());
+    let mut body = Vec::with_capacity(audio.len() + model.len() + 512);
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"input-audio\"\r\nContent-Type: {mime_type}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(audio);
+    body.extend_from_slice(
+        format!(
+            "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n--{boundary}--\r\n"
+        )
+        .as_bytes(),
+    );
+    let content_type = HeaderValue::from_str(&format!("multipart/form-data; boundary={boundary}"))
+        .map_err(|_| invalid_mime())?;
+    Ok((content_type, body))
 }
 
 #[derive(Deserialize)]
@@ -305,48 +366,29 @@ impl VoiceProvider for OpenAiVoiceProvider {
         request: TranscriptionRequest,
     ) -> Result<TranscriptionResponse, ProviderError> {
         let model = self.route_model(&self.routes.transcription_model)?;
-        let file_part = reqwest::multipart::Part::bytes(request.audio_bytes)
-            .mime_str(&request.mime_type)
-            .map_err(|error| ProviderError::InvalidRequest {
-                message: format!("invalid audio mime type: {error}"),
-            })?
-            .file_name("input-audio");
-
-        let form = reqwest::multipart::Form::new()
-            .part("file", file_part)
-            .text("model", model.to_string());
-
-        let response = self
+        let (content_type, form) =
+            transcription_form(model, &request.mime_type, &request.audio_bytes)?;
+        let request = self
             .http_client()?
             .post(format!(
                 "{}/audio/transcriptions",
                 self.base_url.trim_end_matches('/')
             ))
             .headers(self.auth_headers())
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|error| ProviderError::Network {
-                provider: "openai-voice".to_string(),
-                message: error.to_string(),
-            })?;
+            .header(CONTENT_TYPE, content_type)
+            .body(form);
+        let response = self.send(request).await?;
 
         let status = response.status();
         if !status.is_success() {
-            let body = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "<failed to read body>".to_string());
+            let body = crate::http::failure_text(response).await?;
             return Err(ProviderError::HttpError {
                 status: status.as_u16(),
                 body,
             });
         }
 
-        let parsed: OpenAiTranscriptionResponse = response
-            .json()
-            .await
-            .map_err(|error| ProviderError::InvalidResponse(error.to_string()))?;
+        let parsed: OpenAiTranscriptionResponse = response.json().await.map_err(read_failure)?;
         Ok(TranscriptionResponse { text: parsed.text })
     }
 

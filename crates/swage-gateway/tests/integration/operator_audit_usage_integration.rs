@@ -195,15 +195,12 @@ async fn operator_search_queries_sessions_messages_approvals_runs_and_deliveries
         .unwrap();
     let message = storage
         .append_message(AppendMessage {
-            client_id: None,
-            thread_id,
-            attachments: Vec::new(),
             turn_id: Some(turn.id),
-            role: swage_core::Role::User,
-            origin: swage_storage::MessageOrigin::User,
-            delivered: false,
-            content: "message needle".into(),
-            agent_id: "gateway".into(),
+            ..swage_storage::fixtures::append_message(
+                thread_id,
+                swage_core::Role::User,
+                "message needle",
+            )
         })
         .await
         .unwrap();

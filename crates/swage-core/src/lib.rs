@@ -7,6 +7,7 @@
 //! This crate has no internal dependencies on other Swage crates. It serves
 //! as the foundation that all other crates build upon.
 
+pub mod action_argument;
 pub mod config;
 pub mod delivered_material;
 pub mod dispatch;

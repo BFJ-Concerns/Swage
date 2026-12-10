@@ -6,8 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use serde_json::{Value, json};
+use serde_json::json;
 use swage_protocol::client::turn_graph::{
     DeclaredPlacement, GraphPlacement, HookAttachment, HookMode, HookPoint, PlacementOutcome,
     PlacementSource, RevisionActivation, StepFiller, StepPosition, TurnBranch, TurnGraph,
@@ -17,7 +16,6 @@ use swage_provider::LlmProvider;
 use swage_storage::model::AuditEvent;
 use swage_storage::store::{AuditStore, SessionStore, Storage, TopicStore};
 use swage_storage::{NewTopic, SqliteStorage, Topic};
-use swage_tool::context::ToolContext;
 use swage_tool::dispatch::ToolDispatcher;
 use uuid::Uuid;
 
@@ -183,28 +181,6 @@ fn refusal<'a>(placements: &'a [DeclaredPlacement], plugin: &str) -> &'a str {
     }
 }
 
-struct Echo;
-
-#[async_trait]
-impl swage_tool::tool::Tool for Echo {
-    fn name(&self) -> &str {
-        "echo"
-    }
-    fn description(&self) -> &str {
-        "Echo the text back."
-    }
-    fn parameters(&self) -> Value {
-        json!({ "type": "object", "properties": { "text": { "type": "string" } } })
-    }
-    async fn execute(
-        &self,
-        arguments: Value,
-        _: &dyn ToolContext,
-    ) -> Result<Value, swage_core::ToolError> {
-        Ok(json!({ "echoed": arguments["text"] }))
-    }
-}
-
 /// An installed package's declared step and hook serve without anyone
 /// writing a revision: the active revision is unchanged, the composed graph
 /// carries both marked with the package revision that placed them, a turn's
@@ -334,11 +310,13 @@ mode = "observe"
         .expect("the placed step runs at tool dispatch");
     let mut ctx = swage_tool::context::MockToolContext::new("gateway", "session");
     ctx.call_id = Some("call-1".into());
-    let output = ToolDispatcher::allow_all(vec![Arc::new(Echo) as Arc<dyn swage_tool::tool::Tool>])
-        .with_call_hook(site)
-        .dispatch("echo", json!({ "text": "quiet" }), &ctx, "gateway")
-        .await
-        .unwrap();
+    let output = ToolDispatcher::allow_all(vec![Arc::new(
+        swage_tool::fixtures::EchoTool::with_optional_text().returning_text_under("echoed"),
+    ) as Arc<dyn swage_tool::tool::Tool>])
+    .with_call_hook(site)
+    .dispatch("echo", json!({ "text": "quiet" }), &ctx, "gateway")
+    .await
+    .unwrap();
     assert_eq!(output.result, json!({ "echoed": "QUIET" }));
     let step = fixture
         .storage

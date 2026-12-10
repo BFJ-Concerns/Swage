@@ -249,6 +249,15 @@ All notable changes to Swage are documented in this file.
 
 ### Changed
 
+- A data root made by release 0.0.2 opens under this release with its
+  stored data and configuration. Its store is rebuilt in this release's form
+  with every row, and a rebuild cut off part-way leaves the 0.0.2 store in
+  place. A data root made by 0.0.1, by a build of main between releases or
+  by a later build is still refused, now before anything under it is
+  written: `swage gateway start` writes no log there and clears no runtime
+  metadata, and the store and its files keep their bytes. The refusal names
+  the release that made the store where its schema is a past release's, and
+  says what to do.
 - The built-in browser offers three tools. `browser_act` handles clicks,
   typing, selections and scrolling alongside `browser_navigate` and
   `browser_snapshot`. Explicit grants and approval settings use
@@ -421,6 +430,8 @@ All notable changes to Swage are documented in this file.
 - A turn that ended without a reply can be opened in the turn inspector from its last message, so a turn that failed before the model answered can still be looked into.
 - A turn that fails before its agent runs — refused at admission because a configuration file cannot be read, or stopped by a draw, delivery or assembly failure — keeps the message it was asked and the cause it was shown, so the conversation reads the same after a reload and `GET /api/turns/{id}` carries the cause in `failure_message`. A memory curation pass whose topic configuration cannot be read fails its turn instead of leaving it pending, so the next pass runs once the file is mended.
 - A branch taken from a failed reply says why the turn failed, as the conversation it was taken from does.
+- A branch shows each copied turn's ending with its calls settled from the moment it is listed, and a branch of that branch shows the same endings. A branch taken while a turn is still recording why it ended copies that turn as unfinished rather than as an ending with no cause. A turn the gateway was running when it stopped says so in the conversation once the gateway starts again. A reply cut off by Stop while a tool ran is saved before the turn is recorded as stopped.
+- Where two calls of a turn share a call id, each call's sub-calls are shown under it once its reply is recorded and go back to the model with it on the next turn, `tool_result_read` reads each call's own full result and outcome by the reference its replay gives, in the conversation and in its branches, and a call a hook blocked or a person denied is shown as a call of its own while the turn runs, not as the outcome of the earlier call.
 - A message sent while another turn is running is admitted as a message sent directly is when its turn comes: its attachments are checked against the provider, the inbound hooks see it, and their rewrite is what the model reads and the conversation keeps. One that is refused stays in the conversation without reaching the model or memory, keeping only its text; one an inbound hook vetoes is not kept, as the refusal notice says.
 - A message whose turn ended before any reply takes its recorded turn, text and cause in the open conversation at once — a slash command or an inbound rewrite included — so its turn record opens without a reload.
 - The turn context inspector shows what a turn actually ran: the model selected apart from the attempt that served it, the endpoint each request went to (the URL requested, without any credentials in its base URL), a request prepared before its round labelled as not yet sent, the tool permissions and workspace root the turn ran with, an element's tool calls and results in its full text, and each succession summary's request and reply; a running turn's record refreshes until the turn ends. A summary the provider refuses or filters fails the succession pass as a cut one does, with the reason recorded, instead of standing in for the older history. An attempt whose settlement cannot be redacted keeps the request recorded when it left.

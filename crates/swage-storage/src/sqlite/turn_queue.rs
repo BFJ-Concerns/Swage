@@ -251,6 +251,17 @@ impl TurnQueueStore for SqliteStorage {
         }).await
     }
 
+    async fn is_queued_api_turn(&self, turn_id: Uuid) -> Result<bool, StorageError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turn_queue WHERE id = ?1 AND unattended_only = 1)",
+                params![turn_id.to_string()],
+                |row| row.get(0),
+            )
+        })
+        .await
+    }
+
     async fn list_queued_turn_inputs(
         &self,
         session_id: Uuid,
@@ -297,13 +308,13 @@ impl TurnQueueStore for SqliteStorage {
             let group_len = queued.iter()
                 .take_while(|item| item.shares_turn_with(first))
                 .count();
+            let turn_id = first.reserved_turn_id().unwrap_or_else(Uuid::new_v4);
             queued.truncate(group_len);
             let now = Utc::now();
             let now_str = now.to_rfc3339();
 
             // The claim: the thread's one-live-turn index refuses a second
             // live turn, in which case nothing here happened.
-            let turn_id = Uuid::new_v4();
             let user_input = queued
                 .iter()
                 .map(|item| item.content.as_str())
@@ -1056,6 +1067,19 @@ mod tests {
             })
             .await
             .unwrap();
+        let sibling_start = storage
+            .create_turn(NewTurn {
+                thread_id: thread,
+                agent_id: "gateway".into(),
+                state: TurnState::Pending,
+                user_input: None,
+                parent_turn_id: None,
+            })
+            .await;
+        assert!(matches!(
+            sibling_start,
+            Err(StorageError::ConstraintViolation(_))
+        ));
         storage
             .enqueue_turn_input(queued(session, thread, "waiting"))
             .await
@@ -1134,14 +1158,19 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn api_and_attended_requests_keep_separate_execution() {
         let (storage, session_id, thread_id) = session_and_thread().await;
-        storage
-            .enqueue_turn_input(NewQueuedTurnInput {
-                attended: false,
-                unattended_only: true,
-                ..queued(session_id, thread_id, "API request")
-            })
-            .await
-            .unwrap();
+        let mut api_ids = Vec::new();
+        for text in ["API request", "Next API request"] {
+            let input = storage
+                .enqueue_turn_input(NewQueuedTurnInput {
+                    attended: false,
+                    unattended_only: true,
+                    ..queued(session_id, thread_id, text)
+                })
+                .await
+                .unwrap();
+            assert!(storage.is_queued_api_turn(input.id).await.unwrap());
+            api_ids.push(input.id);
+        }
         storage
             .enqueue_turn_input(queued(session_id, thread_id, "Browser request"))
             .await
@@ -1155,10 +1184,14 @@ mod tests {
         assert!(!drained.attended);
         assert_eq!(drained.inputs.len(), 1);
         assert_eq!(drained.inputs[0].content, "API request");
+        assert_eq!(drained.turn.id, api_ids[0]);
+        assert!(!storage.is_queued_api_turn(api_ids[0]).await.unwrap());
+        assert!(storage.is_queued_api_turn(api_ids[1]).await.unwrap());
         let waiting = storage.list_queued_turn_inputs(session_id).await.unwrap();
-        assert_eq!(waiting.len(), 1);
-        assert_eq!(waiting[0].content, "Browser request");
-        assert!(waiting[0].attended);
+        assert_eq!(waiting.len(), 2);
+        assert_eq!(waiting[1].content, "Browser request");
+        assert!(waiting[1].attended);
+        assert!(!storage.is_queued_api_turn(waiting[1].id).await.unwrap());
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -2,12 +2,31 @@
 
 ## Status
 
-Private alpha — internal dogfooding, no external users. Don't build
-backward-compatibility or data-migration paths for schema and format
-changes; change them freely and let the fresh migration rebuild. Where the
-schema or format you are changing still carries a step or branch that exists
-only to bring older data forward, remove it in the same change. This is a
-deliberate "for now": it lifts the day there are users with data to migrate.
+Alpha at version 0.x, with people other than the owner running its releases
+and holding data in them. Releases that share a 0.x number form a line. An
+upgrade to a later release of the same line, or into the next line, keeps a
+data root's stored data and configuration; nothing further back is carried.
+A build of main between releases promises nothing, so carrying a data root
+forward is owed once for each release and never for each change: change the
+stored schema and the formats under a data root freely, and write no
+compatibility branch for one change's sake. What a release owes is kept in
+one place for each kind of data:
+
+- **The store.** A change to `schema.sql` says what it owes the latest
+  release's stores in that release's step, under
+  `crates/swage-storage/src/sqlite/release_steps/`, whose module
+  documentation says how. Copying rows by table and column name carries most
+  changes with nothing added; the step's test fails, naming each difference,
+  until the step decides the rest.
+- **Configuration.** The files the latest release writes beside the store
+  are kept as it wrote them under
+  `crates/swage-config/tests/release_data_roots/`, and keep loading. A change
+  that refuses something a release accepted is named in `CHANGELOG.md` as a
+  thing to check before upgrading.
+- **A break.** Data the new form needs that the old store never recorded, or
+  has no place for, may be left behind only by the release that opens a new
+  line. Say so in your report and in `CHANGELOG.md`; everything a break does
+  not name is carried.
 
 ## Build and Verification
 

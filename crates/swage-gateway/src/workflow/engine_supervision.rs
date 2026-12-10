@@ -140,6 +140,11 @@ pub(super) async fn launch_existing_run_for_start(
         .iter()
         .filter(|entry| entry.kind == "agent_call" && !is_agent_call_admission_refusal(entry))
         .count() as u32;
+    let replayed_through = replay
+        .iter()
+        .filter_map(|entry| entry.completed_order)
+        .max()
+        .unwrap_or(0);
     let initial_accounting = terminal_budget_accounting_from_journal(&replay, &run_budget);
     let live_budget = Arc::new(StdMutex::new(initial_accounting.live_reading(&run_budget)));
     let agent_calls = Arc::new(AtomicU32::new(initial_agent_calls));
@@ -328,16 +333,6 @@ pub(super) async fn launch_existing_run_for_start(
         // Every terminal path reaches here — the park case returned above —
         // so no outcome leaves a worker held.
         close_open_held_workers(storage.as_ref(), run_id).await;
-        if let Err(problem) = record_terminal_budget(
-            &terminal_budget_state_owner,
-            run_id,
-            &terminal_budget,
-            &terminal_budget_state,
-        )
-        .await
-        {
-            tracing::warn!(%run_id, %problem, "could not record terminal budget audit entry");
-        }
         let handover = if run_state == "failed" && output.is_none() {
             match terminal_failed_call_reference {
                 Some(host_reference) => {
@@ -384,6 +379,17 @@ pub(super) async fn launch_existing_run_for_start(
             }
             None => Some("could not read the journal to record the run's terminal account".into()),
         };
+        if let Err(problem) = record_terminal_budget(
+            &terminal_budget_state_owner,
+            run_id,
+            &terminal_budget,
+            &terminal_budget_state,
+            replayed_through,
+        )
+        .await
+        {
+            tracing::warn!(%run_id, %problem, "could not record terminal budget audit entry");
+        }
         let (run_state, output, handover, error) = match account_error {
             Some(account_error) => {
                 tracing::warn!(%run_id, %account_error, "leaving workflow run interrupted until its terminal account can be recorded");

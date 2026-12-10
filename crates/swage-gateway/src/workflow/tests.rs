@@ -251,7 +251,7 @@ impl crate::tool::Tool for RetainingFetchStub {
             "capture": {
                 "tool": "knowledge_record",
                 "arguments": {
-                    "fetch_call": swage_core::tool_result_reference(&turn_id.to_string(), call_id),
+                    "fetch_call": swage_core::tool_result_reference(&turn_id.to_string(), call_id, None),
                 },
             },
             "url": params["url"],
