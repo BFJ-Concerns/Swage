@@ -883,27 +883,20 @@ fn make_base32_secret(minimum_length: usize) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
 
-    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-    use swage_storage::{AuditStore, MANAGED_SECRET_KEY_ENV, SqliteStorage, store::SecretStore};
-    use tokio::sync::{Mutex, MutexGuard};
+    use swage_storage::{AuditStore, SqliteStorage, store::SecretStore};
 
     use super::*;
+    use crate::test_support::ProcessEnvGuard;
 
-    // Secret resolution reads process-wide env vars. Hold this guard across
-    // awaits so concurrent secret tests cannot race the managed key value.
-    static SECRET_ENV_LOCK: Mutex<()> = Mutex::const_new(());
-
-    pub(crate) async fn with_secret_env() -> MutexGuard<'static, ()> {
-        let guard = SECRET_ENV_LOCK.lock().await;
-        unsafe {
-            env::set_var(MANAGED_SECRET_KEY_ENV, BASE64.encode([9_u8; 32]));
-        }
+    pub(crate) async fn with_secret_env() -> ProcessEnvGuard {
+        let mut guard = ProcessEnvGuard::lock().await;
+        guard.set_managed_secret_key(9);
         guard
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn managed_and_env_backends_resolve_through_same_model() {
-        let _guard = with_secret_env().await;
+        let mut guard = with_secret_env().await;
         let storage = Arc::new(SqliteStorage::in_memory().unwrap());
         let manager = SecretManager::new(storage.clone());
         let managed = manager
@@ -921,9 +914,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        unsafe {
-            env::set_var("SWAGE_ENV_SECRET_TEST", "env-key");
-        }
+        guard.set_var("SWAGE_ENV_SECRET_TEST", "env-key");
         let env_secret = manager
             .create_secret(CreateSecretRequest {
                 name: "Env provider key".into(),
@@ -956,10 +947,6 @@ pub(crate) mod tests {
             }),
             "audit trail must not leak secret values: {audits:?}"
         );
-
-        unsafe {
-            env::remove_var("SWAGE_ENV_SECRET_TEST");
-        }
     }
 
     fn file_secret(name: &str, path: &Path, pointer: Option<&str>) -> CreateSecretRequest {
