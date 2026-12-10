@@ -237,8 +237,10 @@ checked against the floor.
 run's `composition` capability is enabled. Child runs have composition
 disabled, so nesting stops after one level. Each child receives a copy of
 the parent's budget settings and spends against its own ledger.
-If the parent sees the child parked on a timer, hold or event wait, its
-call rejects with `WorkflowCompositionError`.
+The call waits while the child runs, is parked on a timer, hold or event
+wait, or is interrupted and waiting to resume, and returns the child's
+output once it completes; a child that fails or is cancelled rejects the
+call with `WorkflowCompositionError`.
 
 ### Utilities
 
@@ -450,11 +452,15 @@ If further timers drain from the queue while parking is in progress, they join:
 
 ### The wake loop
 
-A background loop ticks every five seconds. Each pass lists interrupted runs
-and parked runs whose `wake_at` has arrived, and relaunches each by replaying
-its journal. The first pass runs immediately at gateway startup — the boot
-resume — picking up both stale interrupted runs and any parked runs that
-became due while the gateway was down.
+A background loop ticks every five seconds. Each pass first ends every
+parked run owed a cancellation, whether or not it is due (see
+Cancellation). It then lists interrupted runs and parked runs whose
+`wake_at` has arrived, ends those owed a cancellation and relaunches the
+rest by replaying their journals. A relaunch that fails before the script
+starts leaves the run interrupted for the next pass. The first pass runs
+immediately at gateway startup — the boot resume — picking up both stale
+interrupted runs and any parked runs that became due while the gateway was
+down.
 
 ### Timer replay
 
@@ -546,14 +552,17 @@ A parked run, or one a gateway stop interrupted and that has not resumed yet,
 has no engine to signal. The gateway ends it in its record: it writes the
 account, settles open entries, records who cancelled it and changes the state
 to `cancelled` in one transaction, so the run never wakes. A cancelled
-parent ends its composed child the same way, parked or not.
+parent ends its composed child the same way, parked or not, and its own
+ending waits until the child's Stop is written.
 
-A cancelled run whose ending could not be written — the write failed, or the
-gateway stopped first — is ended as cancelled the next time it is taken up,
-and its script never runs again; until that write succeeds the run keeps the
-state it was left in. A composed child whose parent has ended is ended the
-same way rather than woken. A run stopped only during its drain is taken up
-again to the ending its script reached.
+A run whose ending fails to write keeps the outcome its script reached and
+writes it again until it succeeds; meanwhile the run stays `running`, with
+nothing of its ending visible, and open views are told it changed. If the
+gateway stops first, a cancelled run is ended as cancelled the next time it
+is taken up, and its script never runs again; a run stopped only during its
+drain is taken up again to the ending its script reached. A composed child
+whose parent has been stopped or has ended is ended rather than woken or
+resumed.
 
 ## Failure attribution and handover records
 
