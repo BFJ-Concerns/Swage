@@ -4,7 +4,7 @@ use rusqlite::{OptionalExtension, params};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-use swage_core::{CompactToolReplay, StorageError, tool_result_reference};
+use swage_core::StorageError;
 
 use crate::model::{InboundAudit, NewThread, Thread, ThreadBranch, ThreadState, TurnState};
 use crate::sqlite::SqliteStorage;
@@ -86,8 +86,7 @@ struct BranchMessage {
     branch_input_source_id: Option<String>,
 }
 
-/// Queued requests record the batch as joined input and its individual
-/// messages in order. A cut through the batch can only keep its prefix.
+/// [`crate::branch_copy::retained_batch_input`] over stored rows.
 fn retained_input(
     messages: &[&BranchMessage],
     inbound_audit: Option<&str>,
@@ -95,33 +94,20 @@ fn retained_input(
     let inputs: Vec<_> = messages
         .iter()
         .filter(|message| message.role == "user" && !message.delivered)
+        .map(|message| (message.content.as_str(), message.origin == "user"))
         .collect();
-    if inputs.is_empty() {
-        return Ok((None, None));
-    }
-    let canonical_input = inputs
-        .iter()
-        .map(|message| message.content.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let to_sql =
+        |error: serde_json::Error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
     let audit = inbound_audit
-        .map(|audit| {
-            let mut audit: InboundAudit = serde_json::from_str(audit)?;
-            audit.canonical_input.clone_from(&canonical_input);
-            // Rewrites are indexed by person-authored input. The aggregate hook
-            // names cannot be attributed to a particular retained message.
-            audit.submitted_inputs.truncate(
-                inputs
-                    .iter()
-                    .filter(|message| message.origin == "user")
-                    .count(),
-            );
-            audit.modified_by_hooks.clear();
-            serde_json::to_string(&audit)
-        })
+        .map(serde_json::from_str::<InboundAudit>)
         .transpose()
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-    Ok((Some(canonical_input), audit))
+        .map_err(to_sql)?;
+    let (input, audit) = crate::branch_copy::retained_batch_input(&inputs, audit);
+    let audit = audit
+        .map(|audit| serde_json::to_string(&audit))
+        .transpose()
+        .map_err(to_sql)?;
+    Ok((input, audit))
 }
 
 /// Copy the replay records whose round had returned by the cut. A missing
@@ -226,21 +212,8 @@ fn copy_tool_calls_for_branch(
     {
         // Keep the source's model-safe replay and point its envelope at the
         // branch's copy. Calls with only a raw result stay out of model history.
-        let model_result = source_model_result.map(|stored| {
-            let (account, envelope) = match stored.rsplit_once('\n') {
-                Some((account, envelope)) => (Some(account), envelope),
-                None => (None, stored.as_str()),
-            };
-            let Ok(mut replay) = serde_json::from_str::<CompactToolReplay>(envelope) else {
-                return stored;
-            };
-            replay.full_result_ref = Some(tool_result_reference(child_turn_id, &call_id));
-            let envelope = replay.to_stable_json();
-            match account {
-                Some(account) => format!("{account}\n{envelope}"),
-                None => envelope,
-            }
-        });
+        let model_result = source_model_result
+            .map(|stored| crate::branch_copy::branch_model_replay(stored, child_turn_id, &call_id));
 
         conn.execute(
             "INSERT INTO tool_calls
@@ -1985,7 +1958,7 @@ mod tests {
             .expect("copied replay");
         let (copied_account, envelope) = copied.rsplit_once('\n').expect("account kept");
         assert_eq!(copied_account, account);
-        let replay: CompactToolReplay = serde_json::from_str(envelope).unwrap();
+        let replay: swage_core::CompactToolReplay = serde_json::from_str(envelope).unwrap();
         assert!(replay.delivered, "the delivered flag survives the branch");
         assert_eq!(
             replay.full_result_ref,
