@@ -256,6 +256,54 @@ async fn a_saved_surface_keeps_its_content_within_its_topic_and_its_shape_beyond
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn library_catalogue_detail_and_save_audit_record_the_origin() {
+    let (router, storage) = make_test_router();
+    let topic = make_topic(&router, "Origin").await;
+    for topic in [Some(topic.as_str()), None] {
+        let session = make_session(&router, topic).await;
+        let surface = make_populated_surface(&router, &session).await;
+        let entry_id = save(&router, &surface, &["standup"]).await;
+
+        let (status, catalogue) = http_json(&router, "GET", "/api/surface-library", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let summary = catalogue["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == entry_id)
+            .unwrap();
+        let (status, detail) = http_json(
+            &router,
+            "GET",
+            &format!("/api/surface-library/{entry_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        for projection in [summary, &detail] {
+            assert_eq!(
+                projection.get("origin_topic_id"),
+                topic.map(Value::from).as_ref()
+            );
+            assert_eq!(projection["origin_topic_deleted"], false);
+        }
+
+        let events = storage.list_audit_events().await.unwrap();
+        let event = events
+            .iter()
+            .find(|event| {
+                event.event_kind == "surface_saved_to_library" && event.entity_id == entry_id
+            })
+            .expect("save records the returned library entry");
+        assert_eq!(event.metadata["surface_id"], surface);
+        assert_eq!(event.metadata["author"], "user");
+        assert_eq!(event.metadata["name"], detail["name"]);
+        assert_eq!(event.metadata["description"], detail["description"]);
+        assert_eq!(event.metadata["tags"], detail["tags"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_catalogue_lists_descriptions_and_tags_and_narrows_by_tag_without_content() {
     let (router, _storage) = make_test_router();
     let topic_id = make_topic(&router, "Catalogue").await;
