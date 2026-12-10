@@ -14,6 +14,9 @@ pub(super) struct ListingCall {
     provider_id: String,
     /// The endpoint by its origin alone, as an error names it.
     endpoint: String,
+    /// The listing's whole address, whose keys are masked in what a
+    /// wrapper reads and in what a failure reply says.
+    address: String,
     wrapper: Option<Arc<dyn CallWrapper>>,
 }
 
@@ -26,6 +29,7 @@ impl ListingCall {
         Self {
             provider_id: provider_id.to_owned(),
             endpoint: super::endpoint_origin(url),
+            address: url.to_string(),
             wrapper,
         }
     }
@@ -60,7 +64,7 @@ impl ListingCall {
         swage_provider::call_wrapper::send(
             self.wrapper.as_ref(),
             &self.provider_id,
-            &self.endpoint,
+            &self.address,
             request,
         )
         .await
@@ -97,7 +101,7 @@ impl ListingCall {
     pub(super) async fn failed_status(&self, response: reqwest::Response) -> ApiError {
         let status = response.status();
         if swage_provider::http::reply_is_wrapped(&response)
-            && let Err(stopped) = swage_provider::http::failure_text(response, &self.endpoint).await
+            && let Err(stopped) = swage_provider::http::failure_text(response, &self.address).await
         {
             return self.stopped(&stopped.reason);
         }
@@ -267,6 +271,78 @@ mod tests {
         .await
         .expect("listing failure settles before the body ends");
         assert!(error.to_string().contains("HTTP 500"));
+        server.abort();
+    }
+
+    /// Keeps each body part its reply's reader is handed.
+    #[derive(Debug, Default)]
+    struct Reading(Arc<Mutex<Vec<String>>>);
+
+    struct ReadingReader(Arc<Mutex<Vec<String>>>);
+
+    #[async_trait]
+    impl CallWrapper for Reading {
+        async fn before_send(&self, _call: OutgoingCall) -> Result<Admitted, CallStopped> {
+            Ok(Admitted {
+                reply: Some(Box::new(ReadingReader(Arc::clone(&self.0)))),
+                ..Admitted::default()
+            })
+        }
+    }
+
+    #[async_trait]
+    impl ReplyReader for ReadingReader {
+        async fn head(
+            &mut self,
+            _status: reqwest::StatusCode,
+            _headers: &HeaderMap,
+        ) -> Result<Bytes, CallStopped> {
+            Ok(Bytes::new())
+        }
+        async fn body(&mut self, bytes: Bytes) -> Result<Bytes, CallStopped> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&bytes).into_owned());
+            Ok(bytes)
+        }
+        async fn end(&mut self) -> Result<Bytes, CallStopped> {
+            Ok(Bytes::new())
+        }
+    }
+
+    /// A key in the path of the address a listing is read from reaches no
+    /// wrapper, though the endpoint's failure reply repeats the address.
+    #[tokio::test]
+    async fn a_key_in_a_listings_address_reaches_no_wrapper() {
+        const KEY: &str = "sk-discovery-0123456789abcdef";
+        let endpoint = axum::Router::new().route(
+            "/proxy/{key}/v1/models",
+            axum::routing::get(
+                |axum::extract::Path(key): axum::extract::Path<String>| async move {
+                    (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        format!("no listing at /proxy/{key}/v1/models"),
+                    )
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+        let wrapper = Reading::default();
+        let seen = Arc::clone(&wrapper.0);
+        let url = reqwest::Url::parse(&format!("{base_url}/proxy/{KEY}/v1/models")).unwrap();
+        let call = ListingCall::new("hosted", &url, Some(Arc::new(wrapper)));
+        let client = call.client(&url, reqwest::Client::builder).unwrap();
+        let response = call.send(client.get(url)).await.unwrap();
+        let error = call.failed_status(response).await;
+        let seen = seen.lock().unwrap().join("");
+        assert!(seen.contains("no listing at /proxy/"), "{seen}");
+        assert!(!seen.contains(KEY), "{seen}");
+        assert!(!error.to_string().contains(KEY), "{error}");
         server.abort();
     }
 }
