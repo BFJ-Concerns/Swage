@@ -32,8 +32,8 @@ use crate::workflow::test_support::{
     WorkflowTestApi, active_workflow_run_release, answer_open_hold, grant_workspace,
     parked_on_a_hold, scripted_state, scripted_text_output_with_usage, seed_git_repo,
     terminal_account_of, wait_for_active_workflow_run_release, wait_for_run_state,
-    wait_for_terminal, wait_for_workflow_thread_exit, workflow_journey, workflow_thread_exit,
-    workflow_worker_test_config,
+    wait_for_terminal, wait_for_workflow_thread_exit, workflow_journey, workflow_test_config,
+    workflow_thread_exit,
 };
 
 struct ReleasableProvider {
@@ -132,7 +132,7 @@ async fn cancelling_a_parked_run_settles_journal_and_records_terminal_budget() {
             Arc::clone(&storage) as Arc<dyn Storage>,
             Arc::clone(&storage) as Arc<dyn TopicStore>,
             provider,
-            workflow_worker_test_config(),
+            workflow_test_config(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
             root.path().to_path_buf(),

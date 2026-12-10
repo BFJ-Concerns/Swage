@@ -41,7 +41,7 @@ use crate::workflow::test_support::{
     scripted_state, scripted_text_output, scripted_text_output_with_usage, send_worker_call,
     spawn_worker_call_host, stored_worker_liveness, wait_for_provider_requests, wait_for_run_state,
     wait_for_terminal, wait_for_worker_turn_cancelled, worker_call_record_fixture,
-    worker_call_request, workflow_journey, workflow_test_state, workflow_worker_test_config,
+    worker_call_request, workflow_journey, workflow_test_config, workflow_test_state,
 };
 
 #[test]
@@ -3085,7 +3085,7 @@ async fn cancelled_worker_persists_liveness_after_live_overlay_is_evicted() {
             Arc::new(PendingWithoutEvidenceProvider {
                 pending: Arc::clone(&pending),
             }),
-            workflow_worker_test_config(),
+            workflow_test_config(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
             root.path().to_path_buf(),
