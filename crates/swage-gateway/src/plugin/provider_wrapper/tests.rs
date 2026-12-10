@@ -710,13 +710,18 @@ async fn a_call_whose_request_cannot_be_sent_is_recorded_and_its_wrappers_told()
         .complete(request("hi"))
         .await
         .expect_err("nothing answers");
-    let abandoned = || {
-        let storage = Arc::clone(&storage);
-        async move { !events(&storage, super::ABANDONED_EVENT).await.is_empty() }
-    };
-    eventually(abandoned).await;
-    let abandoned = events(&storage, super::ABANDONED_EVENT).await;
+    // Every attempt's rewrite is written before the attempt is sent; its
+    // abandonment is written as the attempt is dropped, after `complete`
+    // may already have returned.
     let admitted = events(&storage, REWRITTEN_EVENT).await;
+    assert!(!admitted.is_empty(), "the wrapper let the request go");
+    let each_recorded = || {
+        let storage = Arc::clone(&storage);
+        let attempts = admitted.len();
+        async move { events(&storage, super::ABANDONED_EVENT).await.len() >= attempts }
+    };
+    eventually(each_recorded).await;
+    let abandoned = events(&storage, super::ABANDONED_EVENT).await;
     assert_eq!(abandoned[0].entity_id, "closing-calls");
     assert_eq!(abandoned[0].metadata["stopped_at"], "request");
     assert_eq!(
