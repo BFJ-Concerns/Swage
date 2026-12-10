@@ -118,6 +118,21 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
         eprintln!("{problem}");
         std::process::exit(1);
     }
+    // What stands around every provider call is read before anything that
+    // sends to a provider is built; a placement that cannot be read stops
+    // the start, since the gateway could not say what its calls pass.
+    let provider_calls = match swage_config::ProviderCallPlacement::load(&root) {
+        Ok(placement) => {
+            crate::plugin::provider_wrapper::InstallCallWrapper::for_placement(placement)
+        }
+        Err(problem) => {
+            eprintln!("{problem}");
+            std::process::exit(1);
+        }
+    };
+    let provider_call_wrapper = provider_calls
+        .clone()
+        .map(|wrapper| wrapper as Arc<dyn swage_provider::CallWrapper>);
     if let Err(error) = crate::shipped_skill_projection::regenerate(&root).await {
         warn!(%error, "failed to regenerate shipped skill resources");
     }
@@ -133,14 +148,22 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
     let startup_secret_manager = crate::secret::SecretManager::new(
         Arc::clone(&raw_storage) as Arc<dyn swage_storage::store::Storage>
     );
-    let provider = create_provider(
+    let provider = create_provider_with_retry(
         &config,
         &startup_secret_manager,
         &(Arc::clone(&raw_storage) as Arc<dyn swage_storage::store::Storage>),
+        None,
+        provider_call_wrapper.clone(),
+        swage_provider::retry::RetryConfig::default(),
     )
     .await;
-    let voice_provider =
-        create_voice_provider(&config, &startup_secret_manager, raw_storage.as_ref()).await;
+    let voice_provider = create_voice_provider(
+        &config,
+        &startup_secret_manager,
+        raw_storage.as_ref(),
+        provider_call_wrapper,
+    )
+    .await;
     let telegram = create_telegram_client(&config, &startup_secret_manager).await;
 
     // Step 6: Build the tool dispatch pipeline from the root selected above.
@@ -165,6 +188,11 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
     );
     state.replace_voice_provider(voice_provider);
     state.telegram = telegram;
+    // The wrappers are served from the plugins this state holds, loaded
+    // below; a call made before they load is stopped, never sent unwrapped.
+    if let Some(wrapper) = provider_calls {
+        state.place_provider_wrappers(wrapper);
+    }
     // The token gate for this binding: a loopback binding is never gated; a
     // private-network binding asks every request from beyond loopback for the
     // token in the data root, generated now if absent.
@@ -588,6 +616,7 @@ pub(crate) async fn create_voice_provider(
     config: &swage_config::ResolvedConfig,
     secret_manager: &crate::secret::SecretManager,
     storage: &dyn swage_storage::store::Storage,
+    call_wrapper: Option<Arc<dyn swage_provider::CallWrapper>>,
 ) -> Arc<dyn swage_provider::VoiceProvider> {
     let Some((provider_endpoint, model_endpoint)) = default_provider_model(config) else {
         return Arc::new(swage_provider::UnsupportedVoiceProvider::new(
@@ -622,7 +651,9 @@ pub(crate) async fn create_voice_provider(
         swage_config::Protocol::OpenAi
         | swage_config::Protocol::OpenAiResponses
         | swage_config::Protocol::OpenRouter => Arc::new(swage_provider::OpenAiVoiceProvider::new(
-            provider_config,
+            provider_config
+                .with_provider_id(&model_endpoint.provider_id)
+                .with_call_wrapper(call_wrapper),
             swage_provider::VoiceModelRoutes {
                 transcription_model: config.runtime.voice.transcription_model.clone(),
                 speech_model: config.runtime.voice.speech_model.clone(),
@@ -1170,6 +1201,7 @@ pub(crate) async fn selected_model_provider(
         &state.secret_manager,
         &state.storage,
         Some((state, false)),
+        state.provider_call_wrapper(),
         swage_provider::retry::RetryConfig::default(),
     )
     .await
@@ -1234,7 +1266,7 @@ pub(crate) async fn pinned_completion_provider(
         resolve_provider_config(route.endpoint, route.model, &state.secret_manager).await?;
     let provider = recorded_completion_adapter(
         route,
-        provider_config,
+        provider_config.with_call_wrapper(state.provider_call_wrapper()),
         &state.secret_manager,
         &state.storage,
         Some((state, false)),
@@ -1348,6 +1380,7 @@ pub(crate) fn selected_provider_route(config: &swage_config::ResolvedConfig) -> 
 /// `storage` takes the audit record of a credential that would travel in
 /// plaintext, and of every completion made through the provider
 /// (`completion_record`).
+#[cfg(test)]
 pub(crate) async fn create_provider(
     config: &swage_config::ResolvedConfig,
     secret_manager: &crate::secret::SecretManager,
@@ -1357,6 +1390,7 @@ pub(crate) async fn create_provider(
         config,
         secret_manager,
         storage,
+        None,
         None,
         swage_provider::retry::RetryConfig::default(),
     )
@@ -1374,6 +1408,7 @@ pub(crate) async fn create_state_provider(
         &state.secret_manager,
         &state.storage,
         Some((state, true)),
+        state.provider_call_wrapper(),
         swage_provider::retry::RetryConfig::default(),
     )
     .await
@@ -1384,6 +1419,7 @@ async fn create_provider_with_retry(
     secret_manager: &crate::secret::SecretManager,
     storage: &Arc<dyn swage_storage::store::Storage>,
     plugin_host: Option<(&crate::state::AppState, bool)>,
+    call_wrapper: Option<Arc<dyn swage_provider::CallWrapper>>,
     retry: swage_provider::retry::RetryConfig,
 ) -> Arc<dyn swage_provider::LlmProvider> {
     use swage_provider::ProviderConfig;
@@ -1464,7 +1500,7 @@ async fn create_provider_with_retry(
                     endpoint: provider_endpoint,
                     model: model_endpoint,
                 },
-                provider_config,
+                provider_config.with_call_wrapper(call_wrapper.clone()),
                 secret_manager,
                 storage,
                 plugin_host,
@@ -2200,6 +2236,7 @@ mod tests {
             &secret_manager,
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
             None,
+            None,
             retry,
         )
         .await;
@@ -2422,7 +2459,7 @@ mod tests {
                     &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
                 )
                 .await;
-                create_voice_provider(&config, &secret_manager, storage.as_ref()).await;
+                create_voice_provider(&config, &secret_manager, storage.as_ref(), None).await;
                 resolve_telegram_token(&telegram, &secret_manager)
                     .await
                     .expect("legacy Telegram environment credential should still resolve")
@@ -2629,6 +2666,7 @@ mod tests {
             &secret_manager,
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
             None,
+            None,
             no_retry(),
         )
         .await;
@@ -2660,6 +2698,7 @@ mod tests {
             &config,
             &secret_manager,
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
+            None,
             None,
             no_retry(),
         )
@@ -2698,6 +2737,7 @@ mod tests {
                 &secret_manager,
                 &(std::sync::Arc::clone(&storage)
                     as std::sync::Arc<dyn swage_storage::store::Storage>),
+                None,
                 None,
                 no_retry(),
             )
@@ -2757,6 +2797,7 @@ mod tests {
                 &(std::sync::Arc::clone(&storage)
                     as std::sync::Arc<dyn swage_storage::store::Storage>),
                 None,
+                None,
                 no_retry(),
             )
             .await;
@@ -2791,6 +2832,7 @@ mod tests {
             &(std::sync::Arc::clone(&allow_storage)
                 as std::sync::Arc<dyn swage_storage::store::Storage>),
             None,
+            None,
             no_retry(),
         )
         .await;
@@ -2817,7 +2859,7 @@ mod tests {
             swage_config::PlaintextCredentialPolicy::Refuse,
         );
 
-        let voice = create_voice_provider(&config, &secret_manager, storage.as_ref()).await;
+        let voice = create_voice_provider(&config, &secret_manager, storage.as_ref(), None).await;
         let error = voice
             .synthesise(swage_provider::SpeechRequest {
                 text: "hello".into(),
@@ -2914,6 +2956,7 @@ mod tests {
                         Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>
                     ),
                     &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
+                    None,
                     None,
                     no_retry(),
                 )
@@ -3031,6 +3074,7 @@ mod tests {
             &secret_manager,
             &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
             None,
+            None,
             no_retry(),
         )
         .await;
@@ -3129,6 +3173,7 @@ mod tests {
             &secret_manager,
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
             None,
+            None,
             no_retry(),
         )
         .await;
@@ -3224,6 +3269,7 @@ mod tests {
             &secret_manager,
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
             None,
+            None,
             no_retry(),
         )
         .await;
@@ -3296,6 +3342,7 @@ mod tests {
             &config,
             &secret_manager,
             &(std::sync::Arc::clone(&storage) as std::sync::Arc<dyn swage_storage::store::Storage>),
+            None,
             None,
             no_retry(),
         )
