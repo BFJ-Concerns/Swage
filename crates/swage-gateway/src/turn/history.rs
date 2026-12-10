@@ -102,19 +102,20 @@ async fn rebuild_thread_history(
         .collect();
     // A turn that left no row at all, as a retry stopped before it answered
     // does, still replays the rounds it ran, where it stands among the
-    // turns: before the rows of the first turn after it.
+    // turns: before the rows of the first turn after it. One still running
+    // is the turn being sent, which stands after every row whatever its
+    // clock said when it began.
     let turns_with_rows: HashSet<Uuid> = stored_history
         .iter()
         .filter_map(|message| message.turn_id)
         .collect();
-    let mut rowless_turns = turns
+    let (rowless_ended, rowless_running): (Vec<_>, Vec<_>) = turns
         .iter()
         .enumerate()
         .filter(|(_, turn)| !turns_with_rows.contains(&turn.id))
-        .map(|(position, turn)| (position, turn.id))
-        .collect::<Vec<_>>()
-        .into_iter()
-        .peekable();
+        .map(|(position, turn): (usize, &swage_storage::model::Turn)| (position, turn.id))
+        .partition(|&(position, _)| turns[position].state.is_terminal());
+    let mut rowless_turns = rowless_ended.into_iter().peekable();
     // Where each message from the person sits in the rebuild, and where
     // each turn's own part of it begins.
     let mut person_messages: Vec<usize> = Vec::new();
@@ -270,7 +271,10 @@ async fn rebuild_thread_history(
         }
     }
 
-    for (_, turn_id) in rowless_turns {
+    for turn_id in rowless_turns
+        .map(|(_, turn_id)| turn_id)
+        .chain(rowless_running.into_iter().map(|(_, turn_id)| turn_id))
+    {
         turn_starts.insert(turn_id, rebuilt.len());
         rebuilt.extend(
             rowless_turn_rounds(

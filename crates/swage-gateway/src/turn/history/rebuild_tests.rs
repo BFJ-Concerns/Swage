@@ -1006,3 +1006,68 @@ async fn a_turn_failed_before_its_input_redates_nothing() {
         .unwrap();
     assert_eq!(times_in(&rebuilt[0]), time_of(&asked), "{rebuilt:?}");
 }
+
+/// A retry still running with nothing of its own written yet, as a fallback
+/// is when it first assembles its request, is the turn being sent: it dates
+/// the input it reuses even when the clock stepped back before it began.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_retry_begun_on_a_clock_that_stepped_back_dates_the_input_it_reuses() {
+    use swage_storage::MessageOrigin;
+    let storage = MockStorage::new();
+    let thread_id = Uuid::new_v4();
+    let earlier = turn_in(&storage, thread_id).await;
+    row(
+        &storage,
+        thread_id,
+        earlier.id,
+        Role::User,
+        MessageOrigin::User,
+        false,
+        "first",
+    )
+    .await;
+    row(
+        &storage,
+        thread_id,
+        earlier.id,
+        Role::Assistant,
+        MessageOrigin::Assistant,
+        false,
+        "first answer",
+    )
+    .await;
+    let attempt = turn_in_state(&storage, thread_id, swage_storage::TurnState::Failed).await;
+    let attempt = began_at(
+        &storage,
+        &attempt,
+        earlier.created_at + chrono::Duration::hours(1),
+    )
+    .await;
+    row(
+        &storage,
+        thread_id,
+        attempt.id,
+        Role::User,
+        MessageOrigin::Workflow,
+        false,
+        "answer",
+    )
+    .await;
+    let retry = turn_in_state(&storage, thread_id, swage_storage::TurnState::Processing).await;
+    let retry = began_at(
+        &storage,
+        &retry,
+        attempt.created_at - chrono::Duration::minutes(30),
+    )
+    .await;
+
+    let rebuilt = rebuild_thread_history_messages(&storage, thread_id)
+        .await
+        .unwrap();
+    let times: Vec<Vec<String>> = rebuilt.iter().map(times_in).collect();
+    assert_eq!(
+        times,
+        [time_of(&earlier), Vec::new(), time_of(&retry)],
+        "{rebuilt:?}"
+    );
+}
