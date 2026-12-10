@@ -1415,7 +1415,7 @@ async fn create_provider_with_retry(
         };
 
         // Codex is thread/turn-shaped and runs below the provider-parity
-        // selection surface. It must never enter the completion failover chain.
+        // selection surface. It must never enter the completion router.
         if provider_endpoint.protocol == swage_config::Protocol::Codex {
             continue;
         }
@@ -1521,7 +1521,7 @@ async fn recorded_completion_adapter(
             &model.model_id,
         )),
     };
-    // Record each adapter's attempts inside retry and failover.
+    // Record each adapter's attempts inside its retry.
     Box::new(
         crate::completion_record::RecordingProvider::new(
             Arc::from(provider),
@@ -1608,33 +1608,35 @@ fn concrete_provider(
     }
 }
 
-fn build_provider_chain(
+/// One provider handle over the models' adapters, the first leading, each
+/// retried on its own. A request is answered by the adapter for the model
+/// it names, or by the lead, and by no other: there is no fallback to a model
+/// the request did not name.
+pub(crate) fn build_provider_chain(
     providers: Vec<Box<dyn swage_provider::LlmProvider>>,
     retry: swage_provider::retry::RetryConfig,
 ) -> Arc<dyn swage_provider::LlmProvider> {
     use swage_provider::builder::ProviderChainBuilder;
-    use swage_provider::failover::FailoverConfig;
 
-    let mut providers = providers.into_iter();
-    let first = providers
+    let mut retried = providers.into_iter().map(|provider| {
+        Arc::<dyn swage_provider::LlmProvider>::from(
+            ProviderChainBuilder::new()
+                .provider_boxed(provider)
+                .with_retry(retry.clone())
+                .build(),
+        )
+    });
+    let lead = retried
         .next()
         .expect("provider chain is non-empty after default provider validation");
-
-    let mut chain = ProviderChainBuilder::new()
-        .provider_boxed(first)
-        .with_retry(retry.clone());
-    let mut count = 1usize;
-    for provider in providers {
-        chain = chain.provider_boxed(provider).with_retry(retry.clone());
-        count += 1;
-    }
-
-    let provider = if count > 1 {
-        chain.with_failover(FailoverConfig::default()).build()
+    let others: Vec<_> = retried.collect();
+    if others.is_empty() {
+        lead
     } else {
-        chain.build()
-    };
-    Arc::from(provider)
+        Arc::new(swage_provider::model_router::ModelRouterProvider::new(
+            lead, others,
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2113,7 +2115,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn create_provider_uses_configured_models_as_failover_candidates() {
+    async fn a_request_that_fails_on_its_model_is_not_answered_by_another() {
         let storage =
             Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
         let secret_manager = crate::secret::SecretManager::new(
@@ -2203,7 +2205,7 @@ mod tests {
             retry,
         )
         .await;
-        let response = provider
+        let error = provider
             .complete(swage_core::CompletionRequest {
                 effort: None,
                 messages: vec![],
@@ -2215,52 +2217,45 @@ mod tests {
                 tool_definitions: vec![],
             })
             .await
-            .expect("secondary provider should satisfy the request");
+            .expect_err("the default model's failure is the request's");
 
         assert_eq!(provider.model_id(), "primary-wire");
-        assert_eq!(response.content, "secondary response");
-        assert_eq!(response.model.as_deref(), Some("mock-model"));
+        assert!(error.to_string().contains("primary unavailable"), "{error}");
         assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(secondary_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(secondary_calls.load(Ordering::SeqCst), 0);
 
-        // The secondary reports its serving model. The failed primary
-        // supplied no model identity, so its record names the requested model.
-        let mut recorded = Vec::new();
-        for _ in 0..200 {
-            recorded = storage
-                .list_audit_events_filtered(swage_storage::AuditEventFilter {
-                    event_kind: Some("completion".into()),
-                    ..Default::default()
-                })
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|event| {
-                    (
-                        event.metadata["model"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_owned(),
-                        event.metadata["outcome"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_owned(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            if recorded.len() >= 2 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        recorded.sort();
-        assert_eq!(
-            recorded,
-            vec![
-                ("mock-model".to_owned(), "finished".to_owned()),
-                ("primary-wire".to_owned(), "failed".to_owned()),
-            ]
-        );
+        let error = provider
+            .complete(swage_core::CompletionRequest {
+                effort: None,
+                messages: vec![],
+                model: Some("primary-wire".into()),
+                max_tokens: None,
+                temperature: None,
+                stop_sequences: None,
+                metadata: None,
+                tool_definitions: vec![],
+            })
+            .await
+            .expect_err("the named model's failure is the request's");
+        assert!(error.to_string().contains("primary unavailable"), "{error}");
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(secondary_calls.load(Ordering::SeqCst), 0);
+
+        let response = provider
+            .complete(swage_core::CompletionRequest {
+                effort: None,
+                messages: vec![],
+                model: Some("secondary-wire".into()),
+                max_tokens: None,
+                temperature: None,
+                stop_sequences: None,
+                metadata: None,
+                tool_definitions: vec![],
+            })
+            .await
+            .expect("a request naming the secondary model is served by it");
+        assert_eq!(response.content, "secondary response");
+        assert_eq!(secondary_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

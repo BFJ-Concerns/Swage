@@ -2,7 +2,8 @@
 //!
 //! Provides a unified `LlmProvider` trait with concrete implementations for
 //! OpenAI-compatible, Anthropic, and Google APIs, wrapped in composable
-//! reliability decorators (retry, circuit breaking, failover).
+//! reliability decorators (retry, circuit breaking, failover), and routed
+//! across a catalogue's models by the model each request names.
 
 // Concrete providers
 pub mod anthropic;
@@ -20,6 +21,7 @@ pub mod voice;
 pub mod builder;
 pub mod circuit_breaker;
 pub mod failover;
+pub mod model_router;
 pub mod retry;
 
 // Model resolution

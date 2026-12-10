@@ -17,8 +17,8 @@ use swage_core::{
 use tokio::time::Instant;
 
 use crate::provider::{
-    CallReport, LlmProvider, contains_user_visible_content, may_forward_before_attempt_commits,
-    spawn_stream_forwarder,
+    CallReport, LlmProvider, chain_route_id, contains_user_visible_content,
+    may_forward_before_attempt_commits, spawn_stream_forwarder,
 };
 
 // ---------------------------------------------------------------------------
@@ -421,11 +421,7 @@ impl LlmProvider for FailoverProvider {
                         StreamChunk::ProviderAttempt(mut record) => {
                             // Use the configured slot, not the current try order:
                             // cooldowns must not rename a provider's route.
-                            record.route_id = if record.route_id == "direct" {
-                                idx.to_string()
-                            } else {
-                                format!("{idx}/{}", record.route_id)
-                            };
+                            record.route_id = chain_route_id(idx, &record.route_id);
                             if tx.send(StreamChunk::ProviderAttempt(record)).is_err() {
                                 return;
                             }
