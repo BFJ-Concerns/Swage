@@ -850,18 +850,19 @@ fn generate_material(
     }
 }
 
-fn make_alphabetic_secret(prefix: &str, minimum_length: usize) -> String {
-    let mut value = format!("{prefix}-{}", Uuid::new_v4().simple());
-    while value.len() < minimum_length {
-        value.push_str(&Uuid::new_v4().simple().to_string());
-    }
-    value.truncate(minimum_length);
-    value
+fn make_alphabetic_secret(prefix: &str, length: usize) -> String {
+    fill_secret(format!("{prefix}-"), length)
 }
 
-fn make_password(minimum_length: usize) -> String {
-    let mut value = format!("Pw!{}-{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    value.truncate(minimum_length);
+fn make_password(length: usize) -> String {
+    fill_secret(format!("Pw!{}-", Uuid::new_v4().simple()), length)
+}
+
+fn fill_secret(mut value: String, length: usize) -> String {
+    while value.len() < length {
+        value.push_str(&Uuid::new_v4().simple().to_string());
+    }
+    value.truncate(length);
     value
 }
 
