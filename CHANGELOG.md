@@ -331,10 +331,14 @@ All notable changes to Swage are documented in this file.
   such as a misspelt `offerred`, is refused too, rather than dropped with
   the setting it meant left unset.
 - A model whose only effort control is a reasoning switch is no longer
-  counted as serving a named level. Settings and `model_list` offer it
-  `off` alone, a workflow call's attempt on it records no level, and a
-  call's `minEffort` above `off` is refused with the reason, since
-  switched on it reasons at its own depth.
+  counted as serving a named level. Settings offers its default effort as
+  Off or On, `model_list` and `model_provider` mark it with
+  `effort_switches_reasoning: true`, a workflow call's attempt on it
+  records no level, and a call's `minEffort` above `off` is refused with
+  the reason, since switched on it reasons at its own depth.
+- `model_provider` lists a model's default effort as a turn starting on it
+  is served it: a level the model lacks as its clamp, and null beside its
+  source where no request carries it.
 - A delegated turn whose model sets no output limit in a generation preset
   sends the model's own limit, else its listing's, as an ordinary turn
   does, and records it in its snapshot.

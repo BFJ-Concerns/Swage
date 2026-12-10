@@ -96,6 +96,9 @@ struct InForce {
     output_limit_source: Option<CapabilitySource>,
     default_effort: Option<Effort>,
     default_effort_source: Option<CapabilitySource>,
+    /// Set where the model's reasoning only switches on or off.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    effort_switches_reasoning: bool,
     reasoning_replay: ReasoningReplay,
     reasoning_replay_source: CapabilitySource,
     accepts_supplied_reasoning: bool,
@@ -127,7 +130,10 @@ impl InForce {
                 swage_provider::documented_output_limit(&protocol, &entry.model_id)
                     .map(Sourced::protocol)
             }));
-        let (default_effort, default_effort_source) = split(entry.default_effort_in_force());
+        let served_effort = entry.served_effort(&protocol);
+        let (default_effort, default_effort_source) =
+            served_default_effort(entry.default_effort_in_force(), &served_effort);
+        let effort_switches_reasoning = served_effort.choices().switch_on.is_some();
         let replay = entry.reasoning_replay_in_force(&protocol, None);
         let accepts = entry.accepts_supplied_reasoning(&protocol);
         let drops = entry.drops_earlier_reasoning(&protocol);
@@ -140,6 +146,7 @@ impl InForce {
             output_limit_source,
             default_effort,
             default_effort_source,
+            effort_switches_reasoning,
             reasoning_replay: replay.value,
             reasoning_replay_source: replay.source,
             accepts_supplied_reasoning: accepts.answer,
@@ -152,6 +159,26 @@ impl InForce {
             supports_tools_source: supports_tools.source,
         })
     }
+}
+
+/// A model's default effort as a turn that starts on it is served it,
+/// beside the source that holds it: a level the model lacks as the level it
+/// is clamped to, null where no request carries it, and for a reasoning
+/// switch the level asked, which reads as on unless it is `off`.
+fn served_default_effort(
+    default: Option<Sourced<Effort>>,
+    served: &swage_core::EffortCapability,
+) -> (Option<Effort>, Option<CapabilitySource>) {
+    let Some(Sourced { value, source }) = default else {
+        return (None, None);
+    };
+    let resolved = swage_core::resolve_effort(value, served);
+    let level = match resolved.control {
+        swage_core::EffortControl::Omitted => None,
+        swage_core::EffortControl::Enabled => Some(resolved.requested),
+        _ => resolved.served_level(),
+    };
+    (level, Some(source))
 }
 
 /// A value and its source as two fields, each null where no source gives one.
@@ -1076,6 +1103,82 @@ mod tests {
         assert_eq!(cleared["supports_tools_source"], "listing");
         let changes = provider_changes(&state).await;
         assert_eq!(changes[0].metadata["action"], "set_model_supports_tools");
+    }
+
+    /// `list` gives a default effort as a turn starting on the model is
+    /// served it: a level the model lacks as its clamp, null beside the
+    /// source still holding one no request carries, and the level asked of
+    /// a reasoning switch, which is marked as one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_default_effort_is_listed_as_a_turn_is_served_it() {
+        use swage_protocol::client::settings::{
+            EffortParameters, ParameterPlacement, RequestParameter,
+        };
+
+        let (context, state, _session_id, _home) = configured_session().await;
+        let clamped = ModelProviderTool
+            .execute(
+                json!({"action": "update", "provider": "local", "model": "local:fast", "default_effort": "max"}),
+                &context,
+            )
+            .await
+            .unwrap();
+        assert_eq!(clamped["default_effort"], "high");
+        assert_eq!(clamped["default_effort_source"], "model");
+        assert!(clamped.get("effort_switches_reasoning").is_none());
+
+        let config = state.active_config();
+        let provider = config.providers.entries["local"].clone();
+        let listed_with = |listed: swage_config::ListedCapabilities| {
+            let provider = provider.clone();
+            let state = state.clone();
+            async move {
+                crate::settings::change_catalogue(
+                    &state,
+                    ConfigChangeCaller::MODEL_LISTING,
+                    SettingsEntity::ModelProvider("local"),
+                    |_, listings| {
+                        listings.follow("local", &provider, [("plain-wire".to_owned(), listed)]);
+                        Ok(SettingsEdit {
+                            action: "follow_model_listing",
+                            summary: "listing".into(),
+                        })
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        };
+
+        // A listed default over no effort control: no request carries it.
+        listed_with(swage_config::ListedCapabilities {
+            default_effort: Some(Effort::High),
+            ..Default::default()
+        })
+        .await;
+        let plain = list_plain(&context).await;
+        assert_eq!(plain["default_effort"], Value::Null);
+        assert_eq!(plain["default_effort_source"], "listing");
+
+        // A listed switch with its field: the level asked reads as on.
+        listed_with(swage_config::ListedCapabilities {
+            effort: Some(swage_core::EffortCapability::Switch),
+            effort_parameters: Some(EffortParameters {
+                level: None,
+                switch: Some(RequestParameter {
+                    key: "enable_thinking".into(),
+                    placement: ParameterPlacement::ChatTemplateKwargs,
+                }),
+                off_level: None,
+            }),
+            default_effort: Some(Effort::High),
+            ..Default::default()
+        })
+        .await;
+        let switched = list_plain(&context).await;
+        assert_eq!(switched["default_effort"], "high");
+        assert_eq!(switched["default_effort_source"], "listing");
+        assert_eq!(switched["effort_switches_reasoning"], true);
     }
 
     /// An output limit neither the model nor its listing sets is listed as

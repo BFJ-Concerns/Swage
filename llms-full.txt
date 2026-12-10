@@ -1930,7 +1930,11 @@ Settings discovery and a plugin adapter's `models()` both return.
   `openai` only with a switch field, and on `openrouter` without one, where
   `ProviderConfig::with_own_reasoning_switch` (set by `concrete_provider`)
   has `chat_effort_fields` write `Enabled` as `reasoning: {enabled: true}`. `levels_served_as_asked` gives a switch `[off]`
-  alone, and `ResolvedEffort::served_level` is `None` for `Enabled` as for
+  alone; `EffortCapability::choices()` (`EffortChoices { levels, switch_on }`)
+  is what Settings (`model_effort_choices`, `effort_choices`), `model_list`
+  and `model_provider` (`effort_switches_reasoning`) and
+  `ListedCapabilities::validated` (`EffortChoices::serves`) read, with
+  `switch_on` the level written for On (`Effort::SWITCH_ON`); and `ResolvedEffort::served_level` is `None` for `Enabled` as for
   `Omitted`: the workflow attempt record and the `minEffort` check
   (`workflow/agent_call.rs`) read it, so a switched-on request counts as
   no named level. `runtime_launch::resolve_turn_effort` puts the

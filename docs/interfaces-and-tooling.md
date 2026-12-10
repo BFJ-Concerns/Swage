@@ -745,10 +745,16 @@ Its turns record the control as switched on, noting that no level was sent.
 On an `openrouter` provider a switch whose model names no field of its own
 is switched on through OpenRouter's `reasoning.enabled`, and switched off
 as a level, with `none` in `reasoning_effort`.
-Since a switched-on model serves none of the named levels, Settings and the
-`model_list` tool offer only `off` for it, a workflow call's attempt records
-no level for it, and a call's `minEffort` refuses it unless the floor is
-`off`.
+Since a switched-on model serves none of the named levels, Settings offers
+its default effort as **Off** or **On** (On is saved as `medium`, and a
+level saved earlier is kept and shown as On), `model_list` and
+`model_provider` give it `effort_switches_reasoning: true` beside
+`effort_levels: ["off"]`, a workflow call's attempt records no level for
+it, and a call's `minEffort` refuses it unless the floor is `off`. A
+listing's default for a switch is kept, and `model_provider` lists a
+default effort as a turn starting on the model is served it: a level the
+model lacks as its clamp, and null beside its source where no request
+carries it.
 
 These usually come from the provider's listing. To set them by hand:
 
