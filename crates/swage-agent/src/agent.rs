@@ -2553,6 +2553,16 @@ impl Agent {
                             provider_failure: false,
                         });
                     }
+                    // The turn ends once its reply and its calls are in
+                    // the record, so nothing reads it as ended without them.
+                    let _ = self
+                        .storage
+                        .update_turn_state(turn.id, TurnState::Cancelled)
+                        .await;
+                    let _ = self
+                        .storage
+                        .update_state(thread_id, ThreadState::Idle)
+                        .await;
                     return Err(AgentError::Cancelled);
                 }
                 Err(error) => {
@@ -3615,14 +3625,8 @@ impl Agent {
                 }
             }
         }
-        let _ = self
-            .storage
-            .update_turn_state(execution.turn_id, TurnState::Cancelled)
-            .await;
-        let _ = self
-            .storage
-            .update_state(execution.thread_id, ThreadState::Idle)
-            .await;
+        // The turn's ending is recorded by whoever holds its partial reply,
+        // once that reply is saved (`process_turn_streaming`'s stop arm).
         let execution_outcome = swage_protocol::client::conversation::ToolExecution::cancelled(
             ctx.execution_started
                 .load(std::sync::atomic::Ordering::SeqCst),
