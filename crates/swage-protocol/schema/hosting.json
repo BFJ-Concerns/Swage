@@ -1936,45 +1936,12 @@
       "type": "object"
     },
     "RunDetail": {
-      "oneOf": [
+      "anyOf": [
         {
-          "$ref": "#/$defs/TurnRunDetail",
-          "properties": {
-            "kind": {
-              "const": "user_turn",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "type": "object"
+          "$ref": "#/$defs/TurnRunDetail"
         },
         {
-          "$ref": "#/$defs/TurnRunDetail",
-          "properties": {
-            "kind": {
-              "const": "delegated_turn",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "type": "object"
-        },
-        {
-          "$ref": "#/$defs/ScheduleRunDetail",
-          "properties": {
-            "kind": {
-              "const": "schedule_run",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "type": "object"
+          "$ref": "#/$defs/ScheduleRunDetail"
         }
       ]
     },

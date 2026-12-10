@@ -318,10 +318,9 @@ pub struct RunDetailResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(untagged)]
 pub enum RunDetail {
-    UserTurn(TurnRunDetail),
-    DelegatedTurn(TurnRunDetail),
+    Turn(TurnRunDetail),
     ScheduleRun(ScheduleRunDetail),
 }
 
