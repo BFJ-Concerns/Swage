@@ -450,6 +450,31 @@ impl ApprovalStore for SqliteStorage {
         .await
     }
 
+    async fn record_turn_questions_stopped(
+        &self,
+        turn_id: Uuid,
+        reason: &str,
+        unattributed: &str,
+    ) -> Result<u64, StorageError> {
+        let reason = reason.to_owned();
+        let unattributed = unattributed.to_owned();
+        self.with_conn(move |conn| {
+            let now_str = Utc::now().to_rfc3339();
+            let rows_changed = conn.execute(
+                "UPDATE approval_requests
+                 SET state = 'expired',
+                     decision_reason = ?1,
+                     decided_at = CASE WHEN state = 'pending' THEN ?2 ELSE decided_at END
+                 WHERE turn_id = ?3
+                   AND (state = 'pending'
+                        OR (state = 'expired' AND decision_reason = ?4))",
+                params![&reason, &now_str, turn_id.to_string(), &unattributed],
+            )?;
+            Ok(rows_changed as u64)
+        })
+        .await
+    }
+
     async fn cleanup_orphaned_approvals(&self) -> Result<u64, StorageError> {
         self.with_conn(|conn| {
             let rows_changed = conn.execute(
@@ -826,6 +851,53 @@ mod tests {
         // State must still be Approved — the second attempt must not overwrite.
         let fetched = storage.get_approval(req.id).await.unwrap().unwrap();
         assert_eq!(fetched.state, ApprovalState::Approved);
+    }
+
+    /// A Stop's reason reaches every question its turn left unanswered,
+    /// one the turn's own cancellation expired first included, and no
+    /// question answered or expired for another reason.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_records_its_reason_whichever_side_reaches_a_question_first() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        let turn_id = make_turn(&storage).await;
+        let mut ids = Vec::new();
+        for _ in 0..4 {
+            ids.push(
+                storage
+                    .create_approval(tool_request(turn_id))
+                    .await
+                    .unwrap()
+                    .id,
+            );
+        }
+        let [pending, cancelled, timed_out, approved] = ids[..] else {
+            unreachable!()
+        };
+        for (id, state, reason) in [
+            (cancelled, ApprovalState::Expired, "stopped unattributed"),
+            (timed_out, ApprovalState::Expired, "approval timed out"),
+            (approved, ApprovalState::Approved, "lgtm"),
+        ] {
+            storage
+                .update_approval_state(id, state, Some(reason))
+                .await
+                .unwrap();
+        }
+        let recorded = storage
+            .record_turn_questions_stopped(turn_id, "stopped by the person", "stopped unattributed")
+            .await
+            .unwrap();
+        assert_eq!(recorded, 2);
+        for (id, state, reason) in [
+            (pending, ApprovalState::Expired, Some("stopped by the person")),
+            (cancelled, ApprovalState::Expired, Some("stopped by the person")),
+            (timed_out, ApprovalState::Expired, Some("approval timed out")),
+            (approved, ApprovalState::Approved, Some("lgtm")),
+        ] {
+            let question = storage.get_approval(id).await.unwrap().unwrap();
+            assert_eq!(question.state, state);
+            assert_eq!(question.decision_reason.as_deref(), reason);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
