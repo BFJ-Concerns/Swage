@@ -1505,11 +1505,12 @@ mod tests {
 
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
-        // Queued inputs are separate message rows in the same request.
+        // Queued inputs are separate message rows in the same request; the
+        // first, which opens the turn, carries the time it began.
         let second_prompt = requests[1]
             .messages
             .iter()
-            .map(|message| message.text_content())
+            .map(crate::test_support::said)
             .collect::<Vec<_>>()
             .join("\n\n");
         assert!(
