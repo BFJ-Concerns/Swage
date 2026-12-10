@@ -752,24 +752,20 @@ async fn resolve_telegram_token(
 }
 
 /// What [`create_voice_provider`] builds the voice route from: the voice
-/// settings, and the endpoint and model of the default. Two configurations
-/// alike in these serve the same route, whatever else differs, such as what
-/// a provider's listing says of its models.
+/// settings, and the endpoint of the default model's provider, whose
+/// address and credential the audio requests use. The chat model itself is
+/// not part of it, so two configurations alike in these serve the same
+/// route whichever model is the default.
 pub(crate) fn voice_route(
     config: &swage_config::ResolvedConfig,
 ) -> (
     &swage_config::VoiceConfig,
-    Option<(&swage_config::ProviderEndpointConfig, &str, &str)>,
+    Option<(&swage_config::ProviderEndpointConfig, &str)>,
 ) {
     (
         &config.runtime.voice,
-        default_provider_model(config).map(|(provider, model)| {
-            (
-                provider,
-                model.provider_id.as_str(),
-                model.model_id.as_str(),
-            )
-        }),
+        default_provider_model(config)
+            .map(|(provider, model)| (provider, model.provider_id.as_str())),
     )
 }
 
@@ -1977,6 +1973,52 @@ mod tests {
         assert!(message.contains("schema that differs from this build's"));
         assert_eq!(message.matches("Rebuild this data root").count(), 1);
         assert!(message.contains("Data migration is unavailable"));
+    }
+
+    /// The voice route is the voice settings and the default's provider
+    /// endpoint: another default model on the same provider serves the same
+    /// route, a default on another provider does not.
+    #[test]
+    fn the_voice_route_follows_the_default_provider_not_its_model() {
+        let mut config = swage_config::ResolvedConfig::default();
+        for (id, url) in [("speech", "http://a/v1"), ("other", "http://b/v1")] {
+            config.providers.entries.insert(
+                id.into(),
+                swage_config::ProviderEndpointConfig {
+                    protocol: swage_config::Protocol::OpenAi,
+                    base_url: Some(url.into()),
+                    ..Default::default()
+                },
+            );
+        }
+        for (key, provider, model) in [
+            ("speech/first", "speech", "first"),
+            ("speech/added", "speech", "added"),
+            ("other/model", "other", "model"),
+        ] {
+            config.models.entries.insert(
+                key.into(),
+                swage_config::ModelEndpointConfig {
+                    provider_id: provider.into(),
+                    model_id: model.into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let with_default = |key: &str| {
+            let mut config = config.clone();
+            config.models.default = key.into();
+            config
+        };
+        let first = with_default("speech/first");
+        assert_eq!(
+            voice_route(&first),
+            voice_route(&with_default("speech/added"))
+        );
+        assert_ne!(
+            voice_route(&first),
+            voice_route(&with_default("other/model"))
+        );
     }
 
     #[test]
