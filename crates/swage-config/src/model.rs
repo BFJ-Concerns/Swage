@@ -270,11 +270,27 @@ impl ModelEndpointConfig {
         &self,
         protocol: &Protocol,
     ) -> Option<Sourced<swage_core::Effort>> {
-        let listed = self.listed.default_effort.filter(|_| {
+        Sourced::first(self.default_effort, self.listed_default_effort(protocol))
+    }
+
+    /// The default effort the model's listing gives that a turn on
+    /// `protocol` takes where the model's own row names none
+    /// ([`Self::default_effort_in_force`]).
+    pub fn listed_default_effort(&self, protocol: &Protocol) -> Option<swage_core::Effort> {
+        self.listed.default_effort.filter(|_| {
             self.listed.effort != Some(swage_core::EffortCapability::Switch)
                 || self.served_effort(protocol) == swage_core::EffortCapability::Switch
-        });
-        Sourced::first(self.default_effort, listed)
+        })
+    }
+
+    /// What the model's effort control offers someone choosing its effort
+    /// on `protocol`, with the default its listing gives
+    /// ([`swage_core::EffortChoices`]).
+    pub fn effort_choices(&self, protocol: &Protocol) -> swage_core::EffortChoices {
+        swage_core::EffortChoices {
+            listed_default: self.listed_default_effort(protocol),
+            ..self.served_effort(protocol).choices()
+        }
     }
 
     /// The effort control the model declares: its own setting, else its

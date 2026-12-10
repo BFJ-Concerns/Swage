@@ -448,7 +448,7 @@ describe("SettingsPage", () => {
   it("names a reasoning switch's listed default as off or on, not as a level", async () => {
     const settings = configuredProvider();
     const model = "proxy:MixedCase-Model";
-    settings.model_effort_choices[model] = { levels: ["off"], switch_on: "medium" };
+    settings.model_effort_choices[model] = { levels: ["off"], switch_on: "medium", listed_default: "high" };
     settings.models[model].listed = { default_effort: "high" };
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
@@ -457,10 +457,25 @@ describe("SettingsPage", () => {
     expect(Array.from(select().options).map(option => option.textContent)).toEqual(["From listing (On)", "Off", "On"]);
     unmount(component);
     document.body.innerHTML = "";
+    settings.model_effort_choices[model] = { levels: ["off"], switch_on: "medium", listed_default: "off" };
     settings.models[model].listed = { default_effort: "off" };
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     expect(select().options[0].textContent).toBe("From listing (Off)");
+  });
+
+  it("shows no listed default where the listing's switch gives way to named levels", async () => {
+    const settings = configuredProvider();
+    const model = "proxy:MixedCase-Model";
+    // The gateway serves documented levels and gives no listed default: the
+    // listing said only that reasoning starts on, which names no level.
+    settings.model_effort_choices[model] = { levels: ["low", "medium", "high"] };
+    settings.models[model].listed = { effort: { control: "switch" }, default_effort: "medium" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const select = document.querySelector<HTMLSelectElement>(`select[aria-label="Default effort for ${model}"]`)!;
+    expect(select.options[0].textContent).toBe("No effort");
   });
 
   it("shows and saves whether a model's earlier reasoning is sent back", async () => {

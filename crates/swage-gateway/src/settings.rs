@@ -123,10 +123,10 @@ fn settings_from_config(
                 .providers
                 .entries
                 .get(&model.provider_id)
-                .map_or(swage_core::EffortCapability::None, |provider| {
-                    model.served_effort(&provider.protocol)
-                })
-                .choices();
+                .map_or_else(
+                    || swage_core::EffortCapability::None.choices(),
+                    |provider| model.effort_choices(&provider.protocol),
+                );
             (id.clone(), choices)
         })
         .collect();
@@ -1341,12 +1341,12 @@ pub fn describe_provider_capabilities(
                 listed: ListedCapabilities {
                     effort: model.listed_effort,
                     effort_parameters: model.listed_effort_parameters,
+                    default_effort: model.listed_default_effort,
                     ..ListedCapabilities::default()
                 },
                 ..swage_config::ModelEndpointConfig::default()
             }
-            .served_effort(&protocol)
-            .choices();
+            .effort_choices(&protocol);
             (key, choices)
         })
         .collect();
@@ -1870,6 +1870,7 @@ mod tests {
             effort_parameters: None,
             listed_effort: None,
             listed_effort_parameters: None,
+            listed_default_effort: None,
         };
         let budget = EffortCapability::Budget {
             min_tokens: 128,
@@ -1984,6 +1985,29 @@ mod tests {
             served(ProviderProtocol::OpenAiResponses),
             swage_core::EffortChoices::default()
         );
+
+        // A listing that says only that reasoning starts on gives that as
+        // the switch's position: it is the row's listed default where the
+        // switch serves the model, and none where documented levels do.
+        let starts_on = |model_id: &str| ModelCapabilitiesDraft {
+            listed_effort: Some(EffortCapability::Switch),
+            listed_default_effort: Some(swage_core::Effort::SWITCH_ON),
+            ..row(model_id, None)
+        };
+        let listed_default = |model_id: &str| {
+            describe_provider_capabilities(ProviderCapabilitiesRequest {
+                protocol: ProviderProtocol::OpenRouter,
+                models: [("row".to_string(), starts_on(model_id))].into(),
+            })
+            .unwrap()
+            .effort_choices["row"]
+                .listed_default
+        };
+        assert_eq!(
+            listed_default("glm-4.6"),
+            Some(swage_core::Effort::SWITCH_ON)
+        );
+        assert_eq!(listed_default("gpt-5"), None);
     }
 
     #[tokio::test]
