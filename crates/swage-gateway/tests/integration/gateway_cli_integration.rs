@@ -698,3 +698,82 @@ async fn gateway_start_refuses_a_data_root_another_start_holds() {
         );
     }
 }
+
+/// A restart this build would refuse leaves the running gateway running and
+/// its runtime metadata as it was, present or missing: a gateway found only
+/// by its address has no metadata written back for it.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_restart_leaves_the_gateway_running_and_its_metadata_as_it_was() {
+    use std::time::Duration;
+    use swage_client::runtime::RuntimeMetadata;
+
+    let root = crate::support::scratch_tempdir();
+    let start = isolated_cli(root.path())
+        .args(["gateway", "start", "--host", "127.0.0.1", "--port", "0"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        start.status.success(),
+        "{}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    let metadata_path = root.path().join("run/metadata.json");
+    let metadata = RuntimeMetadata::load_from(&metadata_path).unwrap();
+    let port = metadata.address.rsplit(':').next().unwrap().to_owned();
+    // A store in a form this build does not know, as a later build leaves.
+    rusqlite::Connection::open(root.path().join("swage.db"))
+        .unwrap()
+        .execute_batch("CREATE TABLE from_a_later_build (id INTEGER);")
+        .unwrap();
+    let healthy = || async {
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("{}/api/health", metadata.address))
+            .send()
+            .await
+            .is_ok_and(|response| response.status().is_success())
+    };
+
+    for metadata_present in [false, true] {
+        if !metadata_present {
+            std::fs::remove_file(&metadata_path).unwrap();
+        }
+        let output = tokio::time::timeout(
+            Duration::from_secs(30),
+            isolated_cli(root.path())
+                .args(["gateway", "restart", "--host", "127.0.0.1", "--port", &port])
+                .output(),
+        )
+        .await
+        .expect("a refused restart finishes")
+        .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(!output.status.success(), "refused: {stderr}");
+        assert!(stderr.contains("will not open the store"), "{stderr}");
+        assert_eq!(
+            metadata_path.exists(),
+            metadata_present,
+            "metadata as it was (present: {metadata_present})"
+        );
+        assert!(healthy().await, "the gateway still serves");
+        if !metadata_present {
+            metadata.save_to(&metadata_path).unwrap();
+        }
+    }
+
+    let stop = isolated_cli(root.path())
+        .args(["gateway", "stop", "--force"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        stop.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+}

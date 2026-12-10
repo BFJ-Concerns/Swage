@@ -66,14 +66,25 @@ impl GatewayService {
         command
     }
 
+    /// Restart the service, once `admit` has found nothing to refuse: it
+    /// runs before any service command, so a restart it refuses leaves the
+    /// running gateway as it is.
     pub(super) async fn restart(
         &self,
         args: &RestartArgs,
         previous: &RuntimeMetadata,
         metadata_path: &Path,
+        admit: impl FnOnce() -> Result<(), ClientError>,
     ) -> Result<(), ClientError> {
-        self.restart_with(args, previous, metadata_path, &Systemd, &HttpHealthProbe)
-            .await
+        self.restart_with(
+            args,
+            previous,
+            metadata_path,
+            admit,
+            &Systemd,
+            &HttpHealthProbe,
+        )
+        .await
     }
 
     async fn restart_with(
@@ -81,6 +92,7 @@ impl GatewayService {
         args: &RestartArgs,
         previous: &RuntimeMetadata,
         metadata_path: &Path,
+        admit: impl FnOnce() -> Result<(), ClientError>,
         manager: &impl ServiceManager,
         probe: &impl HealthProbe,
     ) -> Result<(), ClientError> {
@@ -95,6 +107,7 @@ impl GatewayService {
                 self.unit
             )));
         }
+        admit()?;
         let output = manager
             .output(self, &["restart", "--", &self.unit])
             .await
@@ -284,7 +297,12 @@ mod tests {
         };
         let previous = RuntimeMetadata::new(1, "http://127.0.0.1:9".into());
         let error = service
-            .restart(&args, &previous, Path::new("/nonexistent/metadata.json"))
+            .restart(
+                &args,
+                &previous,
+                Path::new("/nonexistent/metadata.json"),
+                || Ok(()),
+            )
             .await
             .unwrap_err();
         assert!(error.to_string().contains("without CLI overrides"));
@@ -386,6 +404,7 @@ mod tests {
                 &restart_args(),
                 &RuntimeMetadata::new(42, "http://unused".into()),
                 Path::new("/nonexistent/metadata.json"),
+                || Ok(()),
                 &manager,
                 &Probe {
                     healthy: true,
@@ -402,6 +421,40 @@ mod tests {
             manager.calls.borrow()[0],
             ["restart", "--", "swage.service"]
         );
+    }
+
+    /// A restart this build would refuse, such as one whose data root holds
+    /// a store it will not open, is refused before any service command.
+    #[tokio::test]
+    async fn a_refused_admission_runs_no_service_command() {
+        let service = GatewayService {
+            unit: "swage.service".into(),
+            user: false,
+        };
+        let manager = manager(true, 42);
+        let error = service
+            .restart_with(
+                &restart_args(),
+                &RuntimeMetadata::new(42, "http://unused".into()),
+                Path::new("/nonexistent/metadata.json"),
+                || {
+                    Err(ClientError::GatewayRestartRefused {
+                        reason: "Swage will not open the store".into(),
+                    })
+                },
+                &manager,
+                &Probe {
+                    healthy: true,
+                    delay: Duration::ZERO,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, ClientError::GatewayRestartRefused { reason } if reason.contains("will not open the store")),
+            "{error}"
+        );
+        assert!(manager.calls.borrow().is_empty());
     }
 
     #[tokio::test]
@@ -425,6 +478,7 @@ mod tests {
                     &args,
                     &RuntimeMetadata::new(42, "http://unused".into()),
                     Path::new("/nonexistent/metadata.json"),
+                    || Ok(()),
                     &manager,
                     &Probe {
                         healthy: false,
