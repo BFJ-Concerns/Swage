@@ -274,6 +274,8 @@ fn a_grant_equal_to_a_masked_path_is_carried_beside_its_mask() {
         policy.write_paths
     );
 
+    // A data root holds its placement file from the gateway's start.
+    swage_config::ProviderCallPlacement::settle(&data_root).unwrap();
     let at_root = AgentConfig::new("worker").with_tool_root(
         &data_root,
         vec![data_root.clone()],
@@ -816,6 +818,86 @@ fn the_shipped_skills_are_readable_beneath_the_masked_data_root() {
     );
 }
 
+/// What stands around provider calls is placed only at the machine: under a
+/// grant that reaches it, the data root's own included, a command sees the
+/// placement read-only; without one it stays behind the data root's mask.
+#[test]
+fn the_placement_around_provider_calls_is_never_writable_in_the_sandbox() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let home = temp_dir.path().join("home");
+    let data_root = home.join(".swage");
+    std::fs::create_dir_all(&data_root).unwrap();
+    let placement = swage_config::ProviderCallPlacement::path(&data_root);
+    std::fs::write(&placement, "wrappers = []\n").unwrap();
+    let project = home.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let roots = PolicyRoots {
+        home,
+        data_root: sandbox_path(&data_root),
+        environment: Default::default(),
+    };
+    let policy_with_root = |root: &std::path::Path| {
+        let agent_config = AgentConfig::new("worker").with_tool_root(
+            root,
+            vec![root.to_path_buf()],
+            crate::turn::ToolRootSource::ManagedScratch,
+        );
+        build_sandbox_config(
+            &agent_config,
+            None,
+            &roots,
+            &swage_config::ResolvedConfig::default(),
+        )
+        .unwrap()
+    };
+    let placement = sandbox_path(&placement);
+
+    let granted = policy_with_root(&data_root);
+    assert!(
+        granted
+            .write_paths
+            .iter()
+            .any(|path| placement.starts_with(path)),
+        "the data root is granted: {:?}",
+        granted.write_paths
+    );
+    assert!(granted.read_only_paths.contains(&placement));
+
+    let elsewhere = policy_with_root(&project);
+    assert!(elsewhere.masked_paths.contains(&sandbox_path(&data_root)));
+    assert!(!elsewhere.read_only_paths.contains(&placement));
+
+    // Where nothing can be held at the path — the file is missing, is a
+    // link, or has a second name a command could write it through — a
+    // command granted the data root is not started; one granted elsewhere
+    // still is.
+    let refused = |what: &str| {
+        let agent_config = AgentConfig::new("worker").with_tool_root(
+            &data_root,
+            vec![data_root.clone()],
+            crate::turn::ToolRootSource::ManagedScratch,
+        );
+        let error = build_sandbox_config(
+            &agent_config,
+            None,
+            &roots,
+            &swage_config::ResolvedConfig::default(),
+        )
+        .expect_err(what);
+        assert!(error.to_string().contains(what), "{error}");
+        policy_with_root(&project);
+    };
+    let linked = project.join("placed.toml");
+    std::fs::write(&linked, "wrappers = []\n").unwrap();
+    std::fs::remove_file(&placement).unwrap();
+    std::os::unix::fs::symlink(&linked, &placement).unwrap();
+    refused("is a link");
+    std::fs::remove_file(&placement).unwrap();
+    refused("is missing");
+    std::fs::hard_link(&linked, &placement).unwrap();
+    refused("has another name");
+}
+
 /// The network a sandboxed command reaches follows the setting: the host's
 /// by default, its own namespace when the person confines it or puts it
 /// behind the recording proxy.
@@ -827,6 +909,10 @@ fn the_sandbox_shares_the_host_network_unless_the_setting_confines_it() {
         data_root: workspace.path().join("data-root"),
         environment: Default::default(),
     };
+    // The grant reaches the data root, which holds its placement file from
+    // the gateway's start.
+    std::fs::create_dir_all(&roots.data_root).unwrap();
+    swage_config::ProviderCallPlacement::settle(&roots.data_root).unwrap();
     let agent_config = AgentConfig::new("worker").with_tool_root(
         workspace.path(),
         vec![workspace.path().to_path_buf()],

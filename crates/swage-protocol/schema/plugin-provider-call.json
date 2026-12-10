@@ -1,0 +1,334 @@
+{
+  "$defs": {
+    "CallBytes": {
+      "description": "Bytes as they cross an isolate's door, which carries JSON alone: as\n`{ \"text\": … }` where they are UTF-8, and as `{ \"base64\": … }` (standard\nalphabet, padded) where they are not. A wrapper may answer in either\nform, whichever it was handed.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "base64": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "base64"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ProviderCallReply": {
+      "description": "One part of the reply to the call `call_id` names: what the wrapper's\n`reply` handler receives, before the gateway reads the part.\n\nThe parts of several calls may arrive interleaved. What a wrapper keeps\nbetween parts is its script's own, under `call_id`; an isolate that\nstarted afresh part-way through a reply holds none of it.",
+      "properties": {
+        "call_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "part": {
+          "$ref": "#/$defs/ReplyPart"
+        }
+      },
+      "required": [
+        "call_id",
+        "part"
+      ],
+      "type": "object"
+    },
+    "ProviderCallRequest": {
+      "description": "A request the gateway is about to send to a provider's endpoint: what\nthe wrapper's `request` handler receives.",
+      "properties": {
+        "body": {
+          "$ref": "#/$defs/CallBytes",
+          "description": "The request body with known transport credential values masked."
+        },
+        "call_id": {
+          "description": "Names this call. Every part of the call's reply carries the same\nvalue, so a wrapper that keeps something between the request and its\nreply keeps it under this.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "The request's headers as the gateway built them, by lower-case name,\nwithout any that carries the provider's credential. A header that\nappears more than once is handed once, its values joined with `, `\nin the order they appear. A value that is not text is left out.",
+          "type": "object"
+        },
+        "method": {
+          "description": "The HTTP method, in upper case.",
+          "type": "string"
+        },
+        "provider": {
+          "description": "The provider the request is for, by its configured id: the key it\nhas under `providers` in `config.toml`, which Settings shows beside\nits name.",
+          "type": "string"
+        },
+        "session_id": {
+          "description": "The session the call serves, where it serves one.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "turn_id": {
+          "description": "The turn the call serves, where it serves one.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "description": "The endpoint origin, consisting of the scheme, host and port.\nThe path, query, user information and fragment are withheld.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "call_id",
+        "provider",
+        "method",
+        "url",
+        "headers",
+        "body"
+      ],
+      "type": "object"
+    },
+    "ReplyDecision": {
+      "description": "What the `reply` handler answers for one part.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "The gateway reads the original part, including any masked bytes.",
+          "properties": {
+            "action": {
+              "const": "continue",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The gateway reads `bytes` in place of the part's own, at this point\nin the body. A wrapper that needs more of the reply before it can\nhand any on answers with empty bytes and hands on what it held when\na later part, or the end, arrives. Answered to the head, the bytes\ncome before the body's first. A change to a masked body part stops\nthe call. Returning its visible bytes unchanged passes the original.",
+          "properties": {
+            "action": {
+              "const": "rewrite",
+              "type": "string"
+            },
+            "bytes": {
+              "$ref": "#/$defs/CallBytes"
+            }
+          },
+          "required": [
+            "action",
+            "bytes"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The gateway reads no more of the reply. The call ends with `reason`,\nas a request stopped before it was sent does.",
+          "properties": {
+            "action": {
+              "const": "veto",
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ReplyPart": {
+      "description": "One part of a reply, in the order the parts arrive: the head once, then\nthe body in as many parts as the endpoint sends it in, then the end. A\ncall that ends any other way ends in `unfinished` instead, wherever it\nhad reached.",
+      "oneOf": [
+        {
+          "description": "The reply's status and headers, by lower-case name, a repeated\nheader's values joined with `, ` as a request's are. A value that is\nnot text is left out.",
+          "properties": {
+            "headers": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "kind": {
+              "const": "head",
+              "type": "string"
+            },
+            "status": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "status",
+            "headers"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The next bytes of the body. A reply that streams arrives as many of\nthese. Known transport credential values are masked, including\nacross network chunks.",
+          "properties": {
+            "bytes": {
+              "$ref": "#/$defs/CallBytes"
+            },
+            "kind": {
+              "const": "body",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "bytes"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The body has ended.",
+          "properties": {
+            "kind": {
+              "const": "end",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The call ended before its reply was read to the end: the request\ncould not be sent or was stopped by another wrapper, the reply\nfailed or was stopped, or whoever made the call went away. Nothing\nmore of the call arrives, and the answer is not read. It reaches a\nwrapper only in the program that decided the call's request.",
+          "properties": {
+            "kind": {
+              "const": "unfinished",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "RequestDecision": {
+      "description": "What the `request` handler answers.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Send the request as built.",
+          "properties": {
+            "action": {
+              "const": "continue",
+              "type": "string"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Send the request with what the wrapper returns in place of what it\nwas handed. The method and the address are not the wrapper's to\nchange.",
+          "properties": {
+            "action": {
+              "const": "rewrite",
+              "type": "string"
+            },
+            "body": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CallBytes"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The bytes to send as the body. Omitting the body or returning its\nvisible bytes unchanged sends the original. A change to a masked\nbody stops the call before sending."
+            },
+            "headers": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "Headers to set on the request, each replacing any the request\nalready has under that name. Setting a credential, routing,\nconnection, framing or masked header stops the call before sending.",
+              "type": "object"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Send nothing. The call ends with `reason`, which is shown where the\ncall's failure is shown and kept in the record.",
+          "properties": {
+            "action": {
+              "const": "veto",
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "reply": {
+      "$ref": "#/$defs/ProviderCallReply",
+      "description": "Passed to the wrapper's `reply` handler, once for each part."
+    },
+    "reply_decision": {
+      "$ref": "#/$defs/ReplyDecision",
+      "description": "Returned by the wrapper's `reply` handler."
+    },
+    "request": {
+      "$ref": "#/$defs/ProviderCallRequest",
+      "description": "Passed to the wrapper's `request` handler."
+    },
+    "request_decision": {
+      "$ref": "#/$defs/RequestDecision",
+      "description": "Returned by the wrapper's `request` handler."
+    }
+  },
+  "required": [
+    "request",
+    "request_decision",
+    "reply",
+    "reply_decision"
+  ],
+  "title": "PluginProviderCallSurface",
+  "type": "object"
+}

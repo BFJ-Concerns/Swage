@@ -117,7 +117,8 @@ async fn later_turn_rebuilds_tool_replay_from_persisted_compact_rows() {
         envelope
             .full_result_ref
             .as_deref()
-            .is_some_and(|reference| reference.ends_with(":c1:result")),
+            .and_then(swage_core::parse_tool_result_reference)
+            .is_some_and(|reference| reference.call_id == "c1" && reference.record_id.is_some()),
         "persisted replay should include a durable full-result reference"
     );
     assert_eq!(envelope.is_error, Some(false));
@@ -833,7 +834,16 @@ async fn branch_turn_rebuilds_tool_replay_from_copied_history() {
     let envelope: swage_core::CompactToolReplay =
         serde_json::from_str(result_content).expect("tool result replay should stay compact");
     assert_eq!(envelope.preview, r#"{"output":"first"}"#);
-    let expected_ref = swage_core::tool_result_reference(&child_turn.id.to_string(), "call_1");
+    let copied_call = storage
+        .list_tool_calls_by_turn(child_turn.id)
+        .await
+        .unwrap()
+        .remove(0);
+    let expected_ref = swage_core::tool_result_reference(
+        &child_turn.id.to_string(),
+        "call_1",
+        Some(copied_call.id),
+    );
     assert_eq!(
         envelope.full_result_ref.as_deref(),
         Some(expected_ref.as_str())
@@ -1075,6 +1085,47 @@ fn compact_tool_replay_messages_includes_nested_compact_rows() {
     let envelope: swage_core::CompactToolReplay = serde_json::from_str(nested_result)
         .expect("nested result should contain compact replay JSON");
     assert_eq!(envelope.preview, r#"{"content":"workspace"}"#);
+}
+
+/// Two calls of a turn that share a call id each go back with the call
+/// nested under them, whatever round a nested call was recorded under.
+#[test]
+fn nested_calls_go_back_with_the_call_of_a_reused_id_that_made_them() {
+    let started = chrono::Utc::now();
+    let call = |call_id: &str, parent: Option<&str>, round, position, after: i64| ToolCallRecord {
+        provider_round: round,
+        position,
+        created_at: started + chrono::TimeDelta::seconds(after),
+        parent_call_id: parent.map(str::to_owned),
+        ..complete_replay_record(call_id)
+    };
+    let records = vec![
+        call("same", None, 0, 0, 0),
+        call("nested-a", Some("same"), 0, 0, 1),
+        call("same", None, 1, 1, 2),
+        call("nested-b", Some("same"), 0, 1, 3),
+    ];
+
+    let replay = compact_tool_replay_messages(&records).expect("valid replay");
+    let rounds: Vec<Vec<&str>> = replay
+        .iter()
+        .filter_map(|message| message.tool_replay())
+        .filter(|parts| {
+            parts
+                .iter()
+                .any(|part| matches!(part, swage_core::ToolReplayPart::ToolCall { .. }))
+        })
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|part| match part {
+                    swage_core::ToolReplayPart::ToolCall { call_id, .. } => Some(call_id.as_str()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect();
+    assert_eq!(rounds, [vec!["same", "nested-a"], vec!["same", "nested-b"]]);
 }
 
 fn complete_replay_record(call_id: &str) -> ToolCallRecord {
@@ -1464,7 +1515,7 @@ async fn later_replay_keeps_recovered_content() {
     let (state, session_id) = start_long_result_turn(Arc::new(echo_tool())).await;
     let thread_id = state.storage.list_by_session(session_id).await.unwrap()[0].id;
     let turn_id = state.storage.list_turns_by_thread(thread_id).await.unwrap()[0].id;
-    let reference = swage_core::tool_result_reference(&turn_id.to_string(), "c1");
+    let reference = swage_core::tool_result_reference(&turn_id.to_string(), "c1", None);
     let read_provider = MultiRoundMockProvider::new(vec![
         vec![
             StreamChunk::ToolUse {

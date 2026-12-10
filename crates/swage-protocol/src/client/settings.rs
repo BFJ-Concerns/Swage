@@ -238,7 +238,8 @@ pub struct EffortParameters {
     #[ts(optional, as = "Option<_>")]
     pub level: Option<RequestParameter>,
     /// The field sent `true` when reasoning is on and `false` when it is
-    /// off; absent, nothing switches reasoning and `off` is sent as a level.
+    /// off; absent, `off` is sent as a level, and reasoning is switched on
+    /// only by an endpoint's own switch (OpenRouter's `reasoning.enabled`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub switch: Option<RequestParameter>,

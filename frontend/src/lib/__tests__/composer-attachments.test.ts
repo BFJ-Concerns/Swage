@@ -120,7 +120,7 @@ describe("composer attachments", () => {
     const [url] = await previews(1);
     expect(url).toBe(`data:image/png;base64,${btoa("selected picture")}`);
     send();
-    expect(sendMessage).toHaveBeenCalledWith("session-one", "", "vision-model", [{ kind: "image_url", url }], null, expect.any(String));
+    expect(sendMessage).toHaveBeenCalledWith("session-one", "", null, [{ kind: "image_url", url }], null, expect.any(String));
     expect(document.querySelector(".attached-image")).toBeNull();
   });
 
@@ -243,7 +243,7 @@ describe("composer attachments", () => {
     await vi.waitFor(() => expect(document.body.textContent).toContain("note.txt · reference for this session"));
     expect(created[0].session_id).toBe("session-created");
     send("read both");
-    expect(sendMessage.mock.calls[0]?.slice(0, 4)).toEqual(["session-created", "read both", "vision-model", [{ kind: "image_url", url }]]);
+    expect(sendMessage.mock.calls[0]?.slice(0, 4)).toEqual(["session-created", "read both", null, [{ kind: "image_url", url }]]);
   });
 
   it("drops the draft when another session is chosen while the composer creates one", async () => {

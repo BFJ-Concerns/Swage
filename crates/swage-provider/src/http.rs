@@ -2,9 +2,11 @@ use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use reqwest::header::HeaderMap;
 use serde::{Serialize, de::DeserializeOwned};
+use std::sync::Arc;
 use std::time::Duration;
 use swage_core::{ProviderAttemptDestination, ProviderError, StreamChunk};
 
+use crate::call_wrapper::{CallStopped, CallWrapper, WrappedReply, stopped_in};
 use crate::provider::spawn_stream_forwarder;
 
 pub(crate) fn provider_client_builder(stream: bool) -> reqwest::ClientBuilder {
@@ -23,12 +25,30 @@ pub(crate) fn provider_client_builder(stream: bool) -> reqwest::ClientBuilder {
 pub(crate) fn build_provider_client(
     provider_id: &str,
     address: &str,
+    wrapper: Option<&Arc<dyn CallWrapper>>,
     builder: impl Fn() -> reqwest::ClientBuilder,
 ) -> Result<reqwest::Client, ProviderError> {
-    build_client_for(address, builder).map_err(|message| ProviderError::ClientUnavailable {
-        provider: provider_id.to_owned(),
-        message,
+    build_client_for(address, || under_wrapper(wrapper, builder())).map_err(|message| {
+        ProviderError::ClientUnavailable {
+            provider: provider_id.to_owned(),
+            message,
+        }
     })
+}
+
+/// `builder` for a client whose requests `wrapper` stands around. Such a
+/// client follows no redirect: the wrapper is asked about the address a
+/// request goes to, and a redirect would carry the request on to one it was
+/// never asked about. The redirect comes back as the reply instead, which
+/// the wrapper reads like any other.
+pub fn under_wrapper(
+    wrapper: Option<&Arc<dyn CallWrapper>>,
+    builder: reqwest::ClientBuilder,
+) -> reqwest::ClientBuilder {
+    match wrapper {
+        Some(_) => builder.redirect(reqwest::redirect::Policy::none()),
+        None => builder,
+    }
 }
 
 /// Make the client `builder` describes for requests to `address`, or say in
@@ -53,14 +73,57 @@ pub fn build_client_for(
     })
 }
 
-pub(crate) fn client_build_failure(error: ProviderError) -> StreamChunk {
+/// The chunk a stream ends on for `error`: the terminal kinds that no retry
+/// repeats and no failover routes round — a client this machine could not
+/// make, a call stopped by what stands around it — and otherwise an error
+/// of the stream.
+pub(crate) fn failure_chunk(error: ProviderError) -> StreamChunk {
     let message = error.to_string();
     match error {
         ProviderError::ClientUnavailable { .. } => {
             StreamChunk::ProviderClientUnavailable { message }
         }
+        ProviderError::CallStopped { sent, .. } => {
+            StreamChunk::ProviderCallStopped { message, sent }
+        }
+        ProviderError::Redirect { .. } => StreamChunk::ProviderRedirected { message },
         _ => StreamChunk::Error { message },
     }
+}
+
+const FAILURE_DRAIN_LIMIT: Duration = Duration::from_secs(2);
+const FAILURE_BODY_LIMIT: usize = 64 * 1024;
+
+/// Read enough of a failure body to describe it. If a wrapper is reading
+/// the reply, give it a bounded opportunity to reach EOF or stop the call.
+pub async fn failure_text(response: reqwest::Response) -> Result<String, CallStopped> {
+    let (body, error) = read_failure_body(response).await;
+    match error.as_ref().and_then(stopped_in) {
+        Some(stopped) => Err(stopped),
+        None => Ok(body),
+    }
+}
+
+pub(crate) async fn read_failure_body(
+    mut response: reqwest::Response,
+) -> (String, Option<reqwest::Error>) {
+    let wrapped = reply_is_wrapped(&response);
+    let mut body = Vec::new();
+    let read = async {
+        while let Some(chunk) = response.chunk().await? {
+            let remaining = FAILURE_BODY_LIMIT - body.len();
+            body.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
+            if !wrapped && body.len() == FAILURE_BODY_LIMIT {
+                break;
+            }
+        }
+        Ok::<_, reqwest::Error>(())
+    };
+    let error = tokio::time::timeout(FAILURE_DRAIN_LIMIT, read)
+        .await
+        .ok()
+        .and_then(Result::err);
+    (String::from_utf8_lossy(&body).into_owned(), error)
 }
 
 /// `error` with each cause behind it, which is where reqwest keeps the
@@ -91,6 +154,7 @@ pub struct SseEvent {
 pub struct StreamResponseMetadata {
     pub status: u16,
     pub request_id: Option<String>,
+    pub(crate) wrapped: bool,
 }
 
 /// Where a request to `path` under `base_url` goes, as an adapter states it
@@ -114,30 +178,38 @@ pub(crate) fn request_destination(
 // HttpClient
 // ---------------------------------------------------------------------------
 
-/// Thin wrapper around `reqwest::Client` for LLM API calls.
+/// Thin wrapper around `reqwest::Client` for LLM API calls. Every request
+/// it makes goes through [`crate::call_wrapper::send`].
 pub struct HttpClient {
     client: reqwest::Client,
     base_url: String,
+    default_headers: HeaderMap,
     provider_id: String,
+    wrapper: Option<Arc<dyn CallWrapper>>,
 }
 
 impl HttpClient {
     /// Build a client for the provider with its base URL and default headers,
-    /// or say why this machine cannot make one.
+    /// or say why this machine cannot make one. `wrapper` is what stands
+    /// around the provider's calls (`ProviderConfig::call_wrapper`); it is
+    /// asked for by name so that no adapter can leave it out.
     pub fn new(
         provider_id: &str,
         base_url: String,
         default_headers: HeaderMap,
         stream: bool,
+        wrapper: Option<Arc<dyn CallWrapper>>,
     ) -> Result<Self, ProviderError> {
-        let client = build_provider_client(provider_id, &base_url, || {
-            provider_client_builder(stream).default_headers(default_headers.clone())
+        let client = build_provider_client(provider_id, &base_url, wrapper.as_ref(), || {
+            provider_client_builder(stream)
         })?;
 
         Ok(Self {
             client,
             base_url,
+            default_headers,
             provider_id: provider_id.to_owned(),
+            wrapper,
         })
     }
 
@@ -149,25 +221,26 @@ impl HttpClient {
     {
         let url = format!("{}{}", self.base_url, path);
 
-        let response = self
-            .client
-            .post(&url)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| ProviderError::StreamError(e.to_string()))?;
+        let response = crate::call_wrapper::send(
+            self.wrapper.as_ref(),
+            &self.provider_id,
+            self.client
+                .post(&url)
+                .headers(self.default_headers.clone())
+                .json(body),
+        )
+        .await?;
 
         let status = response.status().as_u16();
 
         if !response.status().is_success() {
-            let body_text = response.text().await.unwrap_or_default();
+            let body_text = failure_text(response).await?;
             return Err(map_http_error(&self.provider_id, status, body_text, None));
         }
 
-        response
-            .json::<R>()
-            .await
-            .map_err(|e| ProviderError::InvalidResponse(e.to_string()))
+        response.json::<R>().await.map_err(|e| {
+            stopped_in(&e).map_or_else(|| ProviderError::InvalidResponse(e.to_string()), Into::into)
+        })
     }
 
     /// POST JSON body to `path` and return a stream of parsed SSE events.
@@ -187,14 +260,14 @@ impl HttpClient {
     > {
         let url = format!("{}{}", self.base_url, path);
 
-        let response = self
-            .client
-            .post(&url)
-            .headers(extra_headers)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| ProviderError::StreamError(e.to_string()))?;
+        let mut headers = self.default_headers.clone();
+        headers.extend(extra_headers);
+        let response = crate::call_wrapper::send(
+            self.wrapper.as_ref(),
+            &self.provider_id,
+            self.client.post(&url).headers(headers).json(body),
+        )
+        .await?;
 
         let status = response.status().as_u16();
 
@@ -205,7 +278,7 @@ impl HttpClient {
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok());
-            let body_text = response.text().await.unwrap_or_default();
+            let body_text = failure_text(response).await?;
             return Err(map_http_error(
                 &self.provider_id,
                 status,
@@ -220,9 +293,14 @@ impl HttpClient {
             .or_else(|| response.headers().get("x-request-id"))
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
+        let wrapped = reply_is_wrapped(&response);
         Ok((
-            StreamResponseMetadata { status, request_id },
-            sse_stream_from_bytes(response.bytes_stream()),
+            StreamResponseMetadata {
+                status,
+                request_id,
+                wrapped,
+            },
+            sse_stream_from_bytes(response.bytes_stream(), wrapped),
         ))
     }
 }
@@ -236,6 +314,7 @@ impl HttpClient {
 /// Frame events before decoding UTF-8, since network chunks can end anywhere.
 pub(crate) fn sse_stream_from_bytes(
     byte_stream: impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+    wrapped: bool,
 ) -> impl Stream<Item = Result<SseEvent, ProviderError>> + Send + 'static {
     spawn_stream_forwarder(move |tx| async move {
         let mut buffer = Vec::new();
@@ -245,7 +324,8 @@ pub(crate) fn sse_stream_from_bytes(
         'outer: while let Some(chunk) = byte_stream.next().await {
             let bytes = match chunk {
                 Err(e) => {
-                    let _ = tx.send(Err(ProviderError::StreamError(e.to_string())));
+                    let _ = tx.send(Err(stopped_in(&e)
+                        .map_or_else(|| ProviderError::StreamError(e.to_string()), Into::into)));
                     break;
                 }
                 Ok(b) => b,
@@ -267,6 +347,9 @@ pub(crate) fn sse_stream_from_bytes(
                         let _ = tx.send(Err(ProviderError::StreamError(format!(
                             "invalid UTF-8 in stream: {error}"
                         ))));
+                        if wrapped {
+                            read_bytes_to_end(&mut byte_stream, &tx).await;
+                        }
                         break 'outer;
                     }
                 };
@@ -275,7 +358,12 @@ pub(crate) fn sse_stream_from_bytes(
                 line_start = 0;
                 if let Some(event) = event {
                     // [DONE] is the standard LLM stream termination sentinel.
+                    // What follows it is read but not passed on, so that
+                    // what stands around the call reads the reply to its end.
                     if event.data == "[DONE]" {
+                        if wrapped {
+                            read_bytes_to_end(&mut byte_stream, &tx).await;
+                        }
                         break 'outer;
                     }
                     if tx.send(Ok(event)).is_err() {
@@ -285,6 +373,62 @@ pub(crate) fn sse_stream_from_bytes(
             }
         }
     })
+}
+
+/// Read what is left of a reply's bytes once its events are over, passing
+/// on any error that prevented the body from reaching its end.
+async fn read_bytes_to_end(
+    bytes: &mut (impl Stream<Item = Result<Bytes, reqwest::Error>> + Unpin),
+    tx: &tokio::sync::mpsc::UnboundedSender<Result<SseEvent, ProviderError>>,
+) {
+    while let Some(chunk) = bytes.next().await {
+        if let Err(error) = chunk {
+            let _ = tx.send(Err(stopped_in(&error).map_or_else(
+                || ProviderError::StreamError(error.to_string()),
+                Into::into,
+            )));
+            return;
+        }
+    }
+}
+
+/// Whether there is a reader that needs the rest of this reply.
+pub fn reply_is_wrapped(response: &reqwest::Response) -> bool {
+    response.extensions().get::<WrappedReply>().is_some()
+}
+
+/// Settle a successful wrapped reply at EOF. Give a wrapped failure a bounded
+/// drain so a reader can reach its end or stop the call.
+pub(crate) async fn end_reply(
+    tx: &tokio::sync::mpsc::UnboundedSender<StreamChunk>,
+    events: impl Stream<Item = Result<SseEvent, ProviderError>> + Unpin,
+    terminal: StreamChunk,
+    wrapped: bool,
+) {
+    let terminal = match &terminal {
+        StreamChunk::Done { .. } if wrapped => match read_to_end(events).await {
+            Err(error) => failure_chunk(error),
+            Ok(()) => terminal,
+        },
+        StreamChunk::Error { .. } | StreamChunk::ProviderAnomaly { .. } if wrapped => {
+            match tokio::time::timeout(FAILURE_DRAIN_LIMIT, read_to_end(events)).await {
+                Ok(Err(error @ ProviderError::CallStopped { .. })) => failure_chunk(error),
+                _ => terminal,
+            }
+        }
+        _ => terminal,
+    };
+    let _ = tx.send(terminal);
+}
+
+/// Read a reply until EOF or until an error prevents completion.
+pub(crate) async fn read_to_end(
+    mut events: impl Stream<Item = Result<SseEvent, ProviderError>> + Unpin,
+) -> Result<(), ProviderError> {
+    while let Some(event) = events.next().await {
+        event?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -380,7 +524,7 @@ mod tests {
     /// the cause, which a turn reports, never a panic.
     #[test]
     fn a_client_that_cannot_be_made_is_an_error_naming_the_cause() {
-        let error = build_provider_client("example", "http://127.0.0.1:1", || {
+        let error = build_provider_client("example", "http://127.0.0.1:1", None, || {
             reqwest::Client::builder().user_agent("not\na header")
         })
         .expect_err("an invalid header cannot make a client");
@@ -512,9 +656,12 @@ mod tests {
         let dropped = Arc::new(AtomicBool::new(false));
 
         {
-            let stream = sse_stream_from_bytes(PendingByteStream {
-                dropped: Arc::clone(&dropped),
-            });
+            let stream = sse_stream_from_bytes(
+                PendingByteStream {
+                    dropped: Arc::clone(&dropped),
+                },
+                false,
+            );
             tokio::pin!(stream);
             assert!(futures::poll!(stream.next()).is_pending());
             tokio::task::yield_now().await;
@@ -530,13 +677,50 @@ mod tests {
         .expect("dropping the SSE stream must cancel its pending byte stream");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn done_sentinel_finishes_an_unwrapped_stream_with_an_open_body() {
+        for wrapped in [false, true] {
+            let body =
+                futures::stream::iter([Ok(Bytes::from_static(b"data: reply\n\ndata: [DONE]\n\n"))])
+                    .chain(futures::stream::pending());
+            let stream = sse_stream_from_bytes(body, wrapped);
+            tokio::pin!(stream);
+            assert_eq!(stream.next().await.unwrap().unwrap().data, "reply");
+            let next = tokio::time::timeout(Duration::from_secs(1), stream.next()).await;
+            if wrapped {
+                assert!(next.is_err());
+            } else {
+                assert!(next.unwrap().is_none());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_terminal_event_finishes_an_unwrapped_reply_with_an_open_body() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            end_reply(
+                &tx,
+                futures::stream::pending(),
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+                false,
+            ),
+        )
+        .await
+        .expect("the terminal event settles the reply");
+        assert!(matches!(rx.try_recv(), Ok(StreamChunk::Done { .. })));
+    }
+
     #[tokio::test]
     async fn stream_keeps_utf8_split_inside_a_character() {
         let chunks = [
             Ok(Bytes::from_static(b"data: caf\xc3")),
             Ok(Bytes::from_static(b"\xa9\n\n")),
         ];
-        let events: Vec<_> = sse_stream_from_bytes(futures::stream::iter(chunks))
+        let events: Vec<_> = sse_stream_from_bytes(futures::stream::iter(chunks), false)
             .collect()
             .await;
         assert_eq!(events.into_iter().next().unwrap().unwrap().data, "café");
@@ -548,7 +732,7 @@ mod tests {
             Ok(Bytes::from_static(b"data: first\r\n\r")),
             Ok(Bytes::from_static(b"\ndata: second\r\n\r\n")),
         ];
-        let events: Vec<_> = sse_stream_from_bytes(futures::stream::iter(chunks))
+        let events: Vec<_> = sse_stream_from_bytes(futures::stream::iter(chunks), false)
             .map(|event| event.unwrap().data)
             .collect()
             .await;
@@ -578,8 +762,14 @@ mod tests {
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
             let _ = hold.recv();
         });
-        let client =
-            HttpClient::new("test", format!("http://{address}"), HeaderMap::new(), true).unwrap();
+        let client = HttpClient::new(
+            "test",
+            format!("http://{address}"),
+            HeaderMap::new(),
+            true,
+            None,
+        )
+        .unwrap();
         let body = serde_json::json!({});
         let (_, stream) = client
             .post_stream("/", &body, HeaderMap::new())
@@ -594,6 +784,34 @@ mod tests {
             matches!(result, Ok(Some(Err(ProviderError::StreamError(_))))),
             "{result:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settling_a_known_failure_does_not_wait_for_unending_events() {
+        for wrapped in [false, true] {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let started = tokio::time::Instant::now();
+            end_reply(
+                &tx,
+                futures::stream::pending(),
+                StreamChunk::Error {
+                    message: "already failed".into(),
+                },
+                wrapped,
+            )
+            .await;
+            assert_eq!(
+                started.elapsed(),
+                if wrapped {
+                    FAILURE_DRAIN_LIMIT
+                } else {
+                    Duration::ZERO
+                }
+            );
+            assert!(
+                matches!(rx.try_recv(), Ok(StreamChunk::Error { message }) if message == "already failed")
+            );
+        }
     }
 
     // --- HTTP error mapping ---

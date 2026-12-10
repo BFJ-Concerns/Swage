@@ -38,8 +38,8 @@ impl AgentConnection {
     /// Receive the next message from the host.
     ///
     /// The caller is responsible for dispatching on the variant. In normal
-    /// operation the host sends `ToolCallRequest` or `Shutdown` signals;
-    /// any other variant should be treated as a protocol error.
+    /// operation the host sends `ToolCallRequest`, `ToolCallCancel` or
+    /// `Shutdown`. Other variants receive a protocol error.
     pub async fn receive_message(&mut self) -> Result<IpcMessage, SandboxError> {
         self.transport.receive().await
     }
@@ -75,9 +75,8 @@ impl AgentConnection {
 
     /// Send an error notification to the host.
     ///
-    /// Use when a tool execution or protocol error occurs that the host needs
-    /// to know about. `request_id` should match the originating request when
-    /// one is in flight; pass `None` for connection-level errors.
+    /// Reports an execution or protocol error. Use the originating request's
+    /// ID when the error answers a specific call.
     pub async fn send_error(
         &mut self,
         request_id: Option<String>,
@@ -292,7 +291,7 @@ mod tests {
         let mut host_transport = IpcTransport::new(host_stream);
 
         agent
-            .send_error(None, ErrorCategory::Connection, "socket error".into())
+            .send_error(None, ErrorCategory::Protocol, "unexpected message".into())
             .await
             .unwrap();
 

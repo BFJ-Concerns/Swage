@@ -1611,6 +1611,10 @@ pub enum QueuedInputAdmission {
     /// An inbound hook vetoed the input: the rows are removed, as a vetoed
     /// direct message is never recorded.
     Discarded,
+    /// The turn ended before its admission decided, as a turn cut off by a
+    /// gateway that stopped does: the rows stay in the transcript only, as
+    /// they were recorded, and their accounts say they were not admitted.
+    Unreached,
 }
 
 /// What becomes of one queued message refused at admission while others
@@ -1673,6 +1677,76 @@ pub struct Message {
     /// `None` for ordinary user/assistant messages.
     pub tool_name: Option<String>,
     pub created_at: DateTime<Utc>,
+}
+
+/// How a row of a turn's transcript bears on the turn's ending account.
+#[derive(Debug, Clone, Copy)]
+pub struct TurnRow {
+    /// The row is one of the model's replies.
+    pub reply: bool,
+    pub origin: MessageOrigin,
+    pub delivered: bool,
+}
+
+/// Where a turn's ending account begins among its rows, in position order.
+///
+/// The account is the run of delivered platform messages that closes the
+/// turn's transcript after its last reply: what an output limit, a content
+/// filter, a provider's refusal or a provider's failure to finish the
+/// response records. The returned index is the account's first row, and
+/// equals `turn_rows.len()` where the turn has none. Other endings record
+/// their cause in the turn's own fields and leave no account here: an
+/// error the turn's failure_message carries, or an interruption by the
+/// gateway's shutdown or by recovery at its next start.
+pub fn ending_account_start<T>(turn_rows: &[T], row: impl Fn(&T) -> TurnRow) -> usize {
+    let after_last_reply = turn_rows
+        .iter()
+        .rposition(|message| row(message).reply)
+        .map_or(0, |index| index + 1);
+    let notices = turn_rows[after_last_reply..]
+        .iter()
+        .rev()
+        .take_while(|message| {
+            let row = row(message);
+            row.origin == MessageOrigin::Platform && row.delivered
+        })
+        .count();
+    turn_rows.len() - notices
+}
+
+/// The call the nested call at `index` was made under: among a turn's
+/// `records`, the latest call of its parent's id started at or before it,
+/// else the earliest call of that id. A call id can recur within a turn,
+/// so the parent's id alone does not say which call it was. `None` where
+/// the call names no parent or no record carries the parent's id.
+pub fn enclosing_call(records: &[ToolCallRecord], index: usize) -> Option<usize> {
+    let call = &records[index];
+    let parent = call.parent_call_id.as_deref()?;
+    let candidates = || {
+        records
+            .iter()
+            .enumerate()
+            .filter(move |(other, record)| *other != index && record.call_id == parent)
+    };
+    candidates()
+        .filter(|(_, record)| record.created_at <= call.created_at)
+        .max_by_key(|(_, record)| record.created_at)
+        .or_else(|| candidates().min_by_key(|(_, record)| record.created_at))
+        .map(|(other, _)| other)
+}
+
+/// The outermost call the call at `index` was made under, following
+/// [`enclosing_call`] outwards; a call made under none is its own. The walk
+/// is bounded, so a persisted cycle ends where the bound stops it.
+pub fn outermost_call(records: &[ToolCallRecord], index: usize) -> usize {
+    let mut owner = index;
+    for _ in 0..records.len() {
+        let Some(parent) = enclosing_call(records, owner) else {
+            break;
+        };
+        owner = parent;
+    }
+    owner
 }
 
 /// A tool call within a turn — persisted for conversation history.
@@ -2612,8 +2686,9 @@ pub struct QueuedTurnInput {
     pub client_id: Option<Uuid>,
     /// Whether the source expects a person to review tool approvals.
     pub attended: bool,
-    /// An API submission runs in its own unattended turn, with this row's ID.
-    pub unattended_only: bool,
+    /// An API request: it drains alone, as an unattended turn whose ID is
+    /// this row's. Stored in the queue's `unattended_only` column.
+    pub own_turn: bool,
     pub id: Uuid,
     pub session_id: Uuid,
     pub thread_id: Uuid,
@@ -2636,18 +2711,25 @@ pub struct QueuedTurnInput {
 impl QueuedTurnInput {
     /// The ID reserved for an independently submitted API turn.
     pub fn reserved_turn_id(&self) -> Option<Uuid> {
-        self.unattended_only.then_some(self.id)
+        self.own_turn.then_some(self.id)
     }
 
     pub fn shares_turn_with(&self, other: &Self) -> bool {
         self.thread_id == other.thread_id
             && self.requested_model == other.requested_model
-            && self.unattended_only == other.unattended_only
+            && self.own_turn == other.own_turn
             && (self.id == other.id
-                || (!self.unattended_only
-                    && self.turn_options.is_none()
-                    && other.turn_options.is_none()))
+                || (!self.own_turn && self.turn_options.is_none() && other.turn_options.is_none()))
     }
+}
+
+/// What became of an API request that has no turn yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueuedApiRequest {
+    /// It waits in its conversation's queue.
+    Waiting,
+    /// It was removed before it ran; `reason` says how.
+    Discarded { reason: String },
 }
 
 /// Input for queueing a message behind a running turn.
@@ -2656,7 +2738,8 @@ pub struct NewQueuedTurnInput {
     pub delivery_targets: Vec<serde_json::Value>,
     pub client_id: Option<Uuid>,
     pub attended: bool,
-    pub unattended_only: bool,
+    /// An API request: see `QueuedTurnInput::own_turn`.
+    pub own_turn: bool,
     pub session_id: Uuid,
     pub thread_id: Uuid,
     /// A model explicitly requested for this input.
@@ -3081,6 +3164,28 @@ pub struct ProviderRoundReasoning {
 pub struct ProviderRoundText {
     pub round: i64,
     pub text: String,
+}
+
+/// A run's outcome and the journal changes that must become visible with it.
+pub struct WorkflowRunFinalisation {
+    pub expected_state: &'static str,
+    pub state: &'static str,
+    pub output: Option<serde_json::Value>,
+    pub handover: Option<serde_json::Value>,
+    pub error: Option<String>,
+    pub account: serde_json::Value,
+    pub cut_short: Option<WorkflowCutShortSettlement>,
+    pub held_worker_closures: Vec<(NewWorkflowJournalIntent, serde_json::Value)>,
+    pub journal_len: usize,
+    pub journal_last_completion: u64,
+    pub budget_intent: NewWorkflowJournalIntent,
+    pub budget_reading: serde_json::Value,
+}
+
+pub struct WorkflowCutShortSettlement {
+    pub error: &'static str,
+    pub termination: serde_json::Value,
+    pub metadata: std::collections::HashMap<Uuid, serde_json::Value>,
 }
 
 #[derive(Clone, Debug)]

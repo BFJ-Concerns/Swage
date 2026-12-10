@@ -370,6 +370,20 @@ describe("PluginsPanel", () => {
     expect(document.querySelector('[aria-label="idle details"]')?.textContent).toContain("Inactive: the plugin is enabled nowhere");
   });
 
+  it("lists the provider call wrappers a plugin provides, and only for a plugin that provides one", async () => {
+    const sealing = plugin("sealing", { grants: [], provides: { tools: [], provider_wrappers: ["sealed"] } });
+    const plain = plugin("plain");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResponse({ plugins: [sealing, plain] }));
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+    await vi.waitFor(() => expect(document.querySelector('[aria-label="sealing details"]')).not.toBeNull());
+    expect(document.querySelector('[aria-label="Provider call wrappers"]')?.textContent).toContain("sealed");
+    expect(document.querySelector('[aria-label="sealing details"]')?.textContent).toContain("provider-calls.toml");
+
+    const plainButton = Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.includes("plain"))!;
+    flushSync(() => plainButton.click());
+    expect(document.querySelector('[aria-label="Provider call wrappers"]')).toBeNull();
+  });
+
   it("says a placement is inactive because its plugin does not load", async () => {
     const broken = plugin("broken", {
       enabled_for_install: true,

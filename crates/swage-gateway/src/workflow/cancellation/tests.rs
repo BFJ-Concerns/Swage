@@ -32,8 +32,8 @@ use crate::workflow::test_support::{
     WorkflowTestApi, active_workflow_run_release, answer_open_hold, grant_workspace,
     parked_on_a_hold, scripted_state, scripted_text_output_with_usage, seed_git_repo,
     terminal_account_of, wait_for_active_workflow_run_release, wait_for_run_state,
-    wait_for_terminal, wait_for_workflow_thread_exit, workflow_journey, workflow_thread_exit,
-    workflow_worker_test_config,
+    wait_for_terminal, wait_for_workflow_thread_exit, workflow_journey, workflow_test_config,
+    workflow_thread_exit,
 };
 
 struct ReleasableProvider {
@@ -132,7 +132,7 @@ async fn cancelling_a_parked_run_settles_journal_and_records_terminal_budget() {
             Arc::clone(&storage) as Arc<dyn Storage>,
             Arc::clone(&storage) as Arc<dyn TopicStore>,
             provider,
-            workflow_worker_test_config(),
+            workflow_test_config(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
             root.path().to_path_buf(),
@@ -208,7 +208,7 @@ async fn cancelling_a_parked_run_settles_journal_and_records_terminal_budget() {
             .expect("terminal budget entry");
         assert_eq!(terminal.status, "completed");
         assert_eq!(terminal.result.as_ref().unwrap()["spent"], 7);
-        assert_eq!(terminal.result.as_ref().unwrap()["remaining"], 3);
+        assert_eq!(terminal.result.as_ref().unwrap()["remaining"], 2);
         assert_eq!(terminal.result.as_ref().unwrap()["closing_remaining"], 2);
         let held_close = journal
             .iter()
@@ -751,4 +751,49 @@ async fn review_fix_parent_cancellation_does_not_reuse_an_unclaimed_api_request(
         account.cancellation.is_none(),
         "a later parent cancellation must not inherit the unclaimed API request"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parked_cancellation_keeps_its_terminal_reading_when_the_caller_drops() {
+    use crate::workflow::staged_pauses::PAUSE_AFTER_PARKED_CANCELLATION;
+
+    let (state, storage) = crate::workflow::test_support::workflow_test_state();
+    let topic = storage.general_scope().await.expect("topic");
+    let source = format!(
+        "return await wait({{ timerMs: {} }});",
+        PARK_TIMER_THRESHOLD_MS + 1,
+    );
+    let Json(run) = start_inline_run(
+        State(state.clone()),
+        Path(topic.id),
+        Json(StartInlineWorkflowRunRequest {
+            source,
+            args: Value::Null,
+            budget: None,
+        }),
+    )
+    .await
+    .expect("start");
+    wait_for_run_state(&storage, run.id, "parked").await;
+    wait_for_active_workflow_run_release(&state, run.id).await;
+    let pause = workflow_pause_test_hook::install(PAUSE_AFTER_PARKED_CANCELLATION, run.id);
+    let cancellation = tokio::spawn(cancel_run(State(state.clone()), Path(run.id)));
+    tokio::time::timeout(std::time::Duration::from_secs(10), pause.entered.acquire())
+        .await
+        .expect("parked cancellation committed")
+        .unwrap()
+        .forget();
+    cancellation.abort();
+    assert!(cancellation.await.unwrap_err().is_cancelled());
+
+    let cancelled = storage.get_workflow_run(run.id).await.unwrap().unwrap();
+    assert_eq!(cancelled.state, "cancelled");
+    assert!(cancelled.terminal_account.is_some());
+    let journal = storage.list_workflow_journal(run.id).await.unwrap();
+    let terminal = journal
+        .iter()
+        .find(|entry| entry.kind == "terminal_budget")
+        .unwrap();
+    assert_eq!(terminal.status, "completed");
+    assert_eq!(terminal.result.as_ref().unwrap()["spent"], 0);
 }

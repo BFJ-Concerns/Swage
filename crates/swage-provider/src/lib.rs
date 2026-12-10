@@ -8,6 +8,7 @@
 // Concrete providers
 pub mod anthropic;
 pub mod attribution;
+pub mod call_wrapper;
 pub mod credential_transport;
 pub mod google;
 pub mod http;
@@ -34,6 +35,7 @@ mod transcript;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+pub use call_wrapper::{Admitted, CallStopped, CallWrapper, OutgoingCall, ReplyReader};
 pub use credential_transport::{PlaintextCredentialVerdict, PlaintextExposure};
 pub use provider::{
     CallObservation, CallReport, LlmProvider, ProviderConfig, UnsupportedLlmProvider,

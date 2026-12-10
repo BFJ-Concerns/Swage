@@ -91,7 +91,7 @@ pub(super) fn workflow_test_state() -> (AppState, Arc<SqliteStorage>) {
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
         Arc::new(crate::test_support::MockProvider::new(vec![])),
-        swage_config::ResolvedConfig::default(),
+        workflow_test_config(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
@@ -290,7 +290,7 @@ pub(super) async fn event_gate_fixture<P: swage_provider::LlmProvider + 'static>
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
         provider,
-        swage_config::ResolvedConfig::default(),
+        workflow_test_config(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
@@ -478,7 +478,7 @@ pub(super) async fn answer_open_hold(state: &AppState, hold_id: Uuid) {
 }
 
 pub(super) fn fallback_test_config() -> swage_config::ResolvedConfig {
-    let mut config = swage_config::ResolvedConfig::default();
+    let mut config = workflow_test_config();
     config.providers.entries.insert(
         "primary-route".into(),
         swage_config::ProviderEndpointConfig {
@@ -636,7 +636,7 @@ pub(super) fn scripted_state(
         Arc::clone(storage) as Arc<dyn Storage>,
         Arc::clone(storage) as Arc<dyn TopicStore>,
         Arc::clone(&provider) as Arc<dyn swage_provider::LlmProvider>,
-        swage_config::ResolvedConfig::default(),
+        workflow_test_config(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );
@@ -793,12 +793,12 @@ pub(super) async fn stored_worker_liveness(
     serde_json::from_value(metadata.get("liveness")?.clone()).expect("stored worker liveness shape")
 }
 
-// Worker fixtures use the test-harness sandbox path, independent of the
-// product's sandbox default and its degradation audit.
-pub(super) fn workflow_worker_test_config() -> swage_config::ResolvedConfig {
-    let mut config = swage_config::ResolvedConfig::default();
-    config.sandbox.enabled = true;
-    config
+/// The posture every shared workflow builder starts from: its workers'
+/// turns run under the Workspace preset in the sandbox (the test harness's
+/// sandbox path), with every permission checked, no fallback to running
+/// unsandboxed, and no tool requiring a call approval.
+pub(super) fn workflow_test_config() -> swage_config::ResolvedConfig {
+    crate::fixtures::sandboxed_config_with_approvals(vec![])
 }
 
 /// Completion is event/state driven; this bound only diagnoses a hung journey.
@@ -991,7 +991,7 @@ pub(super) async fn worker_call_record_fixture(
         Arc::clone(&storage) as Arc<dyn Storage>,
         Arc::clone(&storage) as Arc<dyn TopicStore>,
         provider as Arc<dyn swage_provider::LlmProvider>,
-        swage_config::ResolvedConfig::default(),
+        workflow_test_config(),
         crate::tool::ToolDispatcher::allow_all(vec![]),
         None,
     );

@@ -108,7 +108,8 @@ in `gateway-pairings.json` in its profile directory, and the browser as its
 cookie. Nothing is asked again.
 
 If a turn started by `swage run` needs approval, the command exits with an
-error that gives the question and a link to the conversation. Opening that
+error that gives the question, the call it is about with that call's
+arguments, and a link to the conversation. Opening that
 conversation in Swage lets you answer and continue the turn.
 
 The gate is one setting for the whole install, `[server] access`, set under
@@ -618,7 +619,7 @@ specific first; a value one format gives is not replaced by another:
 |---|---|---|
 | llama-swap model metadata | `meta.llamaswap` on each entry | `name`; `input` (a list naming `image` for a model that reads images; one without `text` marks a model that answers no chat); `type` (`embedding`, `rerank`, `asr`, `tts` and the like mark a model that answers no chat); `context`; `output`; `tools`; `reasoning` (false for a model that does not reason); `reasoning_levels` (a list, or one comma-separated string); `reasoning_default`; `reasoning_key`, the chat-template field the level goes in; `reasoning_toggle`, the chat-template field that switches reasoning on or off; `reasoning_replay` (`always`, `tool_rounds` or `never`) |
 | OpenRouter | `architecture`, `top_provider`, `supported_parameters` and `reasoning` on each entry | Images from `architecture.input_modalities`; tools from `supported_parameters` naming `tools`; context window and output limit from `top_provider.context_length` and `top_provider.max_completion_tokens`; levels and the default level from `reasoning.supported_efforts` and `reasoning.default_effort`, switchable off unless `reasoning.mandatory` is true; a model with no text among `architecture.output_modalities` (or after the `->` of `architecture.modality`) or `input_modalities` answers no chat |
-| A listing that says a model reasons and names no levels | Chutes's `supported_features` or OpenRouter's `supported_parameters` naming `reasoning`, or Phala's `reasoning.default_enabled` | That the model reasons, with a reasoning switch; where `reasoning.mandatory` is true (said with or without the other signals), no effort control, so no request switches it off. On an `openrouter` provider the switch goes in OpenRouter's own `reasoning.enabled`; on an `openai` one, which documents no such field, it is carried only once a request field for it is named, by the owner or a listing |
+| A listing that says a model reasons and names no levels | Chutes's `supported_features` or OpenRouter's `supported_parameters` naming `reasoning`, or Phala's `reasoning.default_enabled` | That the model reasons, with a reasoning switch that starts on or off as `default_enabled` says, where it says; a model whose levels Swage documents for its id (an OpenAI reasoning model, say) keeps those levels in place of the switch; where `reasoning.mandatory` is true (said with or without the other signals), no effort control, so no request switches it off. On an `openrouter` provider the switch goes in OpenRouter's own `reasoning.enabled`; on an `openai` one, which documents no such field, it is carried only once a request field for it is named, by the owner or a listing |
 | Any OpenAI-compatible server | The entry itself | `name`, the context window from `context_length`, `context_window` or `max_model_len`, and the model's kind from `type` where a server names it (`chat`, `language` or `code` answer chat; `embedding`, `rerank`, `transcribe`, `moderation`, `image` and the like do not) |
 
 Effort levels are read by Swage's names (`minimal`, `low`, `medium`,
@@ -685,9 +686,21 @@ model the listing still names is then offered from the listing again.
 
 A listing describes the endpoint it was read from. Pointing a provider at
 another address, adapter or credential sets its last listing aside until
-the new endpoint's listing is read. An install with no default model takes
-the first model offered, by key, once a listing offers one; a listing read
-never offers a switched-off model again or changes what is set on it.
+the new endpoint's listing is read. An install whose default you have not
+chosen takes the first model offered, by key, once a listing offers one,
+and keeps that choice in `model-listings.json`, not in `config.toml`. When
+a listing drops the model Swage chose, the first model still offered
+becomes the default in its place; a default you chose stays, marked
+missing, until you choose another. A listing read never offers a
+switched-off model again or changes what is set on it.
+
+A conversation keeps the model it was started on, or the one last chosen
+for it. When that model leaves the catalogue, because its listing drops it
+or you switch it off, the composer says so and asks for another model, and
+a message sent to the conversation without one is refused rather than
+sent to the default model. An agent whose definition chooses a model the
+catalogue no longer offers is refused the same way, in conversations that
+have no model of their own and when it is delegated to.
 
 #### When the listing is read again
 
@@ -705,9 +718,9 @@ with their display name and input and output token limits.
 
 A listing that names a new model, or declares something new about one,
 changes the saved listing and nothing you set: what you set stays as it is,
-and goes on overriding it. The one row a listing read writes is the
-default's: on an install with no default model, the first model offered
-becomes the default and its row is written. Each change is written to the audit trail as a change to the
+and goes on overriding it. A listing read writes `model-listings.json`
+alone and leaves `config.toml` as it is on disk, an edit you have made by
+hand and not yet restarted into included. Each change is written to the audit trail as a change to the
 provider's configuration by `model_listing`, with the provider's models
 before and after. A listing that cannot be read changes nothing; its models
 keep what was last listed, and the gateway logs a warning.
@@ -751,10 +764,11 @@ is switched on through OpenRouter's `reasoning.enabled`, and switched off
 as a level, with `none` in `reasoning_effort`.
 Since a switched-on model serves none of the named levels, Settings offers
 its default effort as **Off** or **On** (On is saved as `medium`, and a
-level saved earlier is kept and shown as On), `model_list` and
-`model_provider` give it `effort_switches_reasoning: true` beside
-`effort_levels: ["off"]`, a workflow call's attempt records no level for
-it, and a call's `minEffort` refuses it unless the floor is `off`. A
+level saved earlier is kept and shown as On), `model_list` gives it `effort_switches_reasoning: true`
+beside `effort_levels: ["off"]` and `model_provider` gives it
+`effort_switches_reasoning: true`, a workflow call's attempt records no level for
+it, and a call that sets an effort other than `off` is refused by any
+`minEffort` above `off`. A
 listing's default for a switch is kept, and `model_provider` lists a
 default effort as a turn starting on the model is served it: a level the
 model lacks as its clamp, and null beside its source where no request
@@ -777,8 +791,9 @@ switch = { key = "enable_thinking", placement = "chat_template_kwargs" }
 refuses effort fields on any other protocol, a field that would overwrite
 one the request already carries, and a switch-only control whose own
 fields name no switch. A switch-only control that names no fields of its
-own takes its switch field from the provider's listing, and is served no
-effort control while no listing names one. A turn's effort record names, under `parameters`, the fields the
+own takes its switch field from the provider's listing; on an `openai`
+provider it is served no effort control while no listing names one, and on
+an `openrouter` provider it is switched through `reasoning.enabled`. A turn's effort record names, under `parameters`, the fields the
 model names for its effort; which of them a request writes follows from the
 control the record gives (a switched-off model with a switch field is sent
 only the switch, for instance), and a level the model names no field for
@@ -1844,16 +1859,25 @@ route stand outside any topic, so they enable for the whole install; the
 install form offers the topic selected in Settings, or leaving enablement
 as it is, beside it.
 A request naming a topic that does not exist is refused before anything is
-installed. The revision, enablement and their audit events
-(`plugin_installed` and `plugin_enabled`) commit together. If any write
-fails, the previous revision and enablement still apply. `PUT /api/plugins/{name}/enablement` changes one scope's
-answer afterwards: with a `topic_id`, that topic's own answer; with none,
-the install's. The enablement event records the prior and new decisions.
-Settings → Plugins has a switch for the install and one for the selected
-topic. A session started without a topic is in the general
-scope, which is not a topic and has no switch in Settings: it takes the
-install's answer, unless a request has given the general scope an answer
-of its own by naming the general scope's stored ID as `topic_id`.
+installed. Every revision commits with its `plugin_installed` event. If
+the request chooses an enablement scope, the decision and its
+`plugin_enabled` event commit in the same transaction. Shipped plugins use
+this transaction to enable themselves for the install when there is no
+saved decision.
+If any write fails, the previous revision and enablement still apply.
+
+`PUT /api/plugins/{name}/enablement` changes one scope's answer afterwards.
+With a `topic_id`, it changes that scope's answer. With none, it changes the
+install's. The audit record's `enablement_changes` lists the scope and switch
+label with the prior and new saved decisions. A null decision means the
+scope has no saved answer. Deleting a topic records a
+`plugin_enablement_cleared` event for each saved plugin decision it clears.
+
+Settings → Plugins labels its switches **Enabled for the install** and
+**Enabled in this topic**. The general scope has no Settings switch.
+It applies to sessions started without a topic and inherits the install's
+answer unless a request uses its stored ID as `topic_id`. The audit record
+labels that decision **Enabled in the general scope**.
 
 `DELETE /api/plugins/{name}` uninstalls the plugin and stops its
 execution. It returns HTTP 204 on success, 404 for a name that is not
@@ -1862,12 +1886,13 @@ plugin's enablement in every scope, its secret bindings and its saved
 settings. The secret inventory, revision history, archived package copies
 and earlier audit events remain available. The gateway records a
 `plugin_removed` audit event with the cleared decisions, settings and bindings
-and their prior values. The event names the install scope explicitly and
-uses the settings section and field labels. Registered secret material is
-masked. A removed plugin is not in Settings → Plugins or `GET /api/plugins`, where a plugin
-with only inactive revisions is. Reinstalling the same name takes the next
-revision and uses the new package's defaults and the new install request's
-enablement.
+and their prior values. Each cleared switch has a null new decision in
+`enablement_changes`. Saved values use their current settings labels where
+Settings still shows the values, and the labels from the revision that saved
+them otherwise. The record masks registered secret material. Settings →
+Plugins and `GET /api/plugins` hide removed plugins and show plugins with
+only inactive revisions. Reinstalling the same name takes the next revision
+and uses the new package's defaults and the new install request's enablement.
 
 The install response, each enablement change and `GET /api/plugins` give
 each plugin's `placements`: every placement its manifest declares (see
@@ -1896,9 +1921,10 @@ the whole install for a conversation outside any topic. Each change returns
 the plugin as `list` shows it, with a sentence saying what changed.
 
 The tool calls the service the HTTP routes call, so its installs meet the
-same checks and leave the same `plugin_installed`, `plugin_enabled` and
-`plugin_disabled` audit events, attributed to the calling session. `list`
-is an observation. `install` and `enable` bring in code that runs outside
+same checks and follow the same rules for `plugin_installed`,
+`plugin_enabled` and `plugin_disabled` events. Those events name the
+calling session. `list` is an observation. `install` and `enable` bring in
+code that runs outside
 the sandbox, so in a session that reviews actions the person is asked
 before each one runs, even in a sandboxed turn; `disable` is reviewed like
 any other action. An unattended turn, or a session that skips questions,
@@ -2106,6 +2132,155 @@ In `config.toml` the entry is `protocol = "plugin"` with `adapter =
 looked up at every round, so an upgrade or a change of enablement applies
 from the next one. A round whose session is in a topic where the plugin is
 not enabled fails with an error naming the plugin, and nothing is sent.
+
+#### Around every provider call
+
+A plugin can stand around the requests the gateway sends to its model
+providers: it sees each request's endpoint origin, can stop the call
+with a reason, can change the bytes sent, and reads the reply before the
+gateway does. A wrapper placed by the install stands around every request
+to every provider, one added in **Settings → Providers** included: a turn's
+rounds, a completion a plugin asks for with `swage.complete`, a summary, a
+model listing read for Settings, and speech and transcription. A retried
+request is handed to it again for each attempt. Codex conversations run in
+the Codex app server and pass no wrapper.
+
+The manifest declares the wrapper by name, and the script supplies its
+handlers with `swage.provide.providerWrapper(name, { request, reply })`;
+`reply` may be left out, and a wrapper without one reads no reply:
+
+```toml
+name = "sealed-calls"
+version = "1"
+description = "Seals each request to a provider."
+script = "plugin.js"
+secrets = [{ name = "sealing_key", description = "The key requests are sealed to." }]
+
+[[provides.provider_wrappers]]
+name = "sealed"
+```
+
+| Handler | Receives | Answers |
+|---|---|---|
+| `request` | `call_id`, `provider` (the provider's configured id, its key under `providers` in `config.toml`), `method`, `url` (endpoint origin only), `headers` (by lower-case name, without the provider's credential; a header that appears more than once comes once, its values joined with `, `), `body`, and the `session_id` and `turn_id` the call serves where it serves one | `{ action: "continue" }`; `{ action: "rewrite", body, headers }` to replace the body or set writable headers; or `{ action: "veto", reason }` to send nothing |
+| `reply` | `{ call_id, part }`, where `part` is the `head` (`status`, `headers`) once, then the `body` in parts, then `end`; a call that ends any other way ends in `unfinished` instead | `continue` to pass the part on as it arrived, `{ action: "rewrite", bytes }` to pass other bytes in its place (empty bytes hold what has arrived until a later part), or `{ action: "veto", reason }` to read no more; the answer to `unfinished` is not read |
+
+The endpoint origin gives the scheme, host and port. The gateway keeps
+the path, query and any user information private. The address and method
+are fixed. A rewrite that sets a protected header stops the request
+before sending. This includes credential headers such as `authorization`,
+`cookie`, `api-key`, `x-api-key` and `x-goog-api-key`, routing headers
+such as `host`, `forwarded` and `x-forwarded-*`, connection and framing
+headers such as `connection`, `transfer-encoding` and `content-length`,
+and headers whose original value is sensitive or masked.
+
+Known transport credential values are masked in the wrapper's view,
+including matches split across network chunks. Continuing, or returning
+the visible body bytes unchanged, passes the original bytes. Changing a
+masked request body or reply part stops the call. To change only request
+headers, omit `body` from the rewrite.
+
+Bytes cross as `{ text }` where they are UTF-8 and `{ base64 }` where they
+are not; a wrapper may answer in either form. The parts of several calls
+may arrive interleaved, so a wrapper keeps what it needs between a request
+and its reply under `call_id`, and lets it go at the call's `end` or
+`unfinished`: every call whose request a wrapper with a `reply` handler let
+go ends in one of the two, whether the reply was read, the request could
+not be sent, another wrapper stopped it, the reply failed, or whoever made
+the call went away. The exact shapes are the `plugin-provider-call` schema
+under `crates/swage-protocol/schema/`.
+
+A reply is read only by the program that let its request go. The isolate
+starts its program afresh when a handler throws, is stopped or reaches a
+limit, or reads a secret, and what the script kept goes with the old
+program; a call whose reply then arrives is stopped, with a reason saying
+the wrapper started afresh, rather than read by a program that never saw
+its request. A wrapper that reads a secret in `request` therefore has no
+program left to read that call's reply: give it no `reply` handler.
+
+A package that provides a wrapper holds no grants and provides no tools,
+adapters, slots, hooks or reply controls: its isolate is called for every
+request to a provider and serves nothing else. Its declared secrets reach
+its handlers through `swage.readSecret`, as for any plugin. Its settings
+sections hold for every call: a section that varies by model is refused
+at install, since a wrapper is not told which model a call is for.
+
+Declaring a wrapper places it nowhere. The install places wrappers in
+`provider-calls.toml` in the data root:
+
+```toml
+[[wrappers]]
+plugin = "attested-calls"
+wrapper = "attested"
+revision = 2
+
+[[wrappers]]
+plugin = "sealed-calls"
+wrapper = "sealed"
+revision = 3
+```
+
+A request passes the wrappers in the order listed, and its reply passes
+them in reverse, so the last listed is nearest the endpoint. The gateway
+reads the file once as it starts, after it has accepted the data root, and
+does not start on one it cannot read, that places a wrapper twice, or that
+is anything but a regular file with no other name: a link, a directory or
+a hard link is refused rather than read. Where there is no file, it writes
+one that places nothing, with a comment saying how to place a wrapper,
+whole or not at all. A start that reads a different placement from the
+last one records the change in the audit trail as a
+`configuration_change`, with the placement before and after.
+
+Nothing the gateway serves makes, replaces or writes the file: no settings
+route, no control in Settings, and no file tool, by the file's own name or
+another, even with the data root itself granted. A sandboxed command that
+is granted the data root sees the file read-only, and is not started while
+the file is missing or is anything but a regular file with one name; a
+restart writes a missing one again. To place or remove a wrapper, edit the
+file at the machine and restart Swage. **Settings → Providers** shows what
+is placed, in order, and where the file is.
+
+Each entry names the plugin revision it places. Installing another
+revision, removing the plugin or the plugin failing to load does not take
+the wrapper off: every provider call is then stopped, with a reason that
+names the wrapper and what is wrong, until the file or the plugin is put
+right. Whether the plugin is enabled for the install or a topic does not
+bear on it.
+
+Whatever goes wrong stops the call; nothing is ever sent round a placed
+wrapper. A wrapped request follows no redirect: a redirect comes back as
+a reply for the wrappers to read and ends the call without replaying it.
+A successful reply counts as finished only after the body reaches its end
+and the wrapper lets it pass. A stop there fails the call even after the
+provider's final event. For a known failure, the gateway gives the wrapper
+up to two seconds to finish reading the reply. A handler that throws, is stopped at a limit or answers something
+that is not a decision stops the call with a reason that names the wrapper
+and keeps the script's own error for the gateway's log. A stopped call is
+not retried and no other provider is tried in its place. A turn it stops
+fails with the reason shown in the conversation — a `veto` reason as the
+wrapper wrote it — and `swage.complete` hands the plugin that asked a
+`ProviderError` carrying it.
+
+Every event of a wrapped call is recorded against the plugin with the
+call's id, the wrapper and revision, the provider, the address and the
+turn. A `provider_call_stopped` event records each stop, with whether it
+came before the request was sent or while its reply was read, and the
+reason. A request a wrapper rewrote leaves a `provider_call_rewritten`
+event with the body that wrapper passed on and the headers it set, so the
+last such event of a call holds the bytes that left the machine and its
+events together hold every header set on it; the turn's provider attempts
+record the body as the gateway built it. A request a wrapper let go
+unchanged leaves a `provider_call_admitted` event, so every call a placed
+wrapper stood around is recorded against the revision that decided it. A
+reply a wrapper rewrote leaves one `provider_call_reply_rewritten` event
+for that wrapper, listing each part it rewrote with the bytes it was
+handed and the bytes it passed on. A call that ended with nothing else
+saying how — its caller went away, its request could not be sent, or its
+reply failed — leaves a `provider_call_abandoned` event for each wrapper
+it reached, with how far the call got. A call's events are written in
+order, and a Stop, a dropped caller or a shutdown does not cut them short.
+A registered secret is masked from recorded bytes as they decode, in
+base64 or cut across two parts of a reply.
 
 #### Reply controls and settings sections
 

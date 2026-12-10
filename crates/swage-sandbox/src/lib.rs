@@ -16,6 +16,8 @@ mod config;
 pub mod egress;
 mod environment;
 mod fallback;
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod fixtures;
 pub mod ipc;
 mod landlock;
 mod process;
@@ -45,8 +47,7 @@ pub use agent_loop::{child_sandbox_config_from_env, run_agent_loop};
 /// ([`run_sandboxed_command`]).
 pub const SANDBOX_EXEC_FLAG: &str = "--sandbox-exec";
 
-/// The environment variable that carries the sandbox config to a child.
-pub const SANDBOX_CONFIG_ENV: &str = "SWAGE_SANDBOX_CONFIG_JSON";
+pub use swage_protocol::sandbox::SANDBOX_CONFIG_ENV;
 
 /// The command that runs `program` with `args` under the Landlock rules
 /// `config` describes and nothing else: the host binary re-executes as the

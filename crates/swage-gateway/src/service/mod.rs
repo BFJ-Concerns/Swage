@@ -102,6 +102,90 @@ mod tests {
         );
     }
 
+    /// A relink whose request is dropped while the store is busy still
+    /// moves the workspace and records the old and new paths.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_relink_request_still_moves_and_records_the_workspace() {
+        let (service, storage, topic_id) = make_workspace_service().await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let before = temp.path().join("before");
+        let after = temp.path().join("after");
+        std::fs::create_dir(&before).expect("workspace dir");
+        std::fs::create_dir(&after).expect("moved dir");
+        let attached = service
+            .attach_workspace(
+                topic_id,
+                CreateWorkspaceAttachmentRequest {
+                    path: before.to_string_lossy().into_owned(),
+                    label: None,
+                    set_as_default: false,
+                    active_session_id: None,
+                    permissions: vec![],
+                },
+            )
+            .await
+            .expect("workspace should attach");
+
+        // Hold the store so the request stops at its first read, then drop it.
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let storage = Arc::clone(&storage);
+            tokio::spawn(async move {
+                storage
+                    .with_conn(move |_| {
+                        held_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        Ok(())
+                    })
+                    .await
+            })
+        };
+        tokio::task::block_in_place(|| held_rx.recv()).unwrap();
+        let mut request = Box::pin(service.relink_workspace(
+            topic_id,
+            attached.id,
+            RelinkWorkspaceAttachmentRequest {
+                path: after.to_string_lossy().into_owned(),
+            },
+        ));
+        assert!(futures::poll!(request.as_mut()).is_pending());
+        drop(request);
+        release_tx.send(()).unwrap();
+        holder.await.unwrap().unwrap();
+
+        let recorded = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let relinked = storage
+                    .list_audit_events()
+                    .await
+                    .expect("audit events")
+                    .into_iter()
+                    .find(|event| {
+                        event.entity_id == attached.id.to_string()
+                            && event.metadata["action"] == "relink_workspace"
+                    });
+                if let Some(event) = relinked {
+                    return event;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the relink is recorded");
+        let moved = swage_storage::store::WorkspaceAttachmentStore::get_workspace_attachment(
+            storage.as_ref(),
+            attached.id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let after = after.canonicalize().unwrap().to_string_lossy().into_owned();
+        assert_eq!(moved.path, after);
+        assert_eq!(recorded.metadata["prior_state"]["path"], attached.path);
+        assert_eq!(recorded.metadata["new_state"]["path"], after);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn workspace_attachment_mutations_record_audit_events() {
         let (service, storage, topic_id) = make_workspace_service().await;

@@ -239,8 +239,12 @@ impl LlmProvider for RetryProvider {
             match self.inner.complete_reporting(request.clone(), report).await {
                 Ok(response) => return Ok(response),
                 Err(error)
-                    if !matches!(error, ProviderError::ClientUnavailable { .. })
-                        && !resent_at_learned_limit
+                    if !matches!(
+                        error,
+                        ProviderError::ClientUnavailable { .. }
+                            | ProviderError::CallStopped { .. }
+                            | ProviderError::Redirect { .. }
+                    ) && !resent_at_learned_limit
                         && request.max_tokens.is_none()
                         && provider_output_limit(self.inner.as_ref(), request.model.as_deref())
                             != limit_before =>
@@ -282,8 +286,12 @@ impl LlmProvider for RetryProvider {
             {
                 Ok(response) => return Ok(response),
                 Err(error)
-                    if !matches!(error, ProviderError::ClientUnavailable { .. })
-                        && !resent_at_learned_limit
+                    if !matches!(
+                        error,
+                        ProviderError::ClientUnavailable { .. }
+                            | ProviderError::CallStopped { .. }
+                            | ProviderError::Redirect { .. }
+                    ) && !resent_at_learned_limit
                         && request.max_tokens.is_none()
                         && provider_output_limit(self.inner.as_ref(), request.model.as_deref())
                             != limit_before =>
@@ -382,7 +390,11 @@ impl LlmProvider for RetryProvider {
                         StreamChunk::ProviderClientUnavailable { message } => {
                             settle_attempt(&tx, &mut attempt_record, false, Some(message.clone()));
                         }
+                        StreamChunk::ProviderCallStopped { message, sent } => {
+                            settle_attempt(&tx, &mut attempt_record, *sent, Some(message.clone()));
+                        }
                         StreamChunk::Error { message }
+                        | StreamChunk::ProviderRedirected { message }
                         | StreamChunk::ProviderAnomaly { message } => {
                             settle_attempt(&tx, &mut attempt_record, sends, Some(message.clone()));
                         }
@@ -416,7 +428,9 @@ impl LlmProvider for RetryProvider {
                             failure = Some(chunk);
                             break;
                         }
-                        StreamChunk::ProviderClientUnavailable { .. } => {
+                        StreamChunk::ProviderClientUnavailable { .. }
+                        | StreamChunk::ProviderRedirected { .. }
+                        | StreamChunk::ProviderCallStopped { .. } => {
                             failure = Some(chunk);
                             break;
                         }
@@ -504,7 +518,9 @@ impl LlmProvider for RetryProvider {
 
                 let permanent = match &terminal {
                     StreamChunk::Error { message } => is_permanent_stream_error(message),
-                    StreamChunk::ProviderClientUnavailable { .. } => true,
+                    StreamChunk::ProviderClientUnavailable { .. }
+                    | StreamChunk::ProviderRedirected { .. }
+                    | StreamChunk::ProviderCallStopped { .. } => true,
                     _ => false,
                 };
                 if attempt >= config.max_retries || !sends || permanent {
@@ -1823,6 +1839,78 @@ mod tests {
         fn stream(&self, _: CompletionRequest) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
             unreachable!("count-only probe")
         }
+    }
+
+    #[derive(Default)]
+    struct VetoWhileLearning(std::sync::atomic::AtomicU32);
+
+    impl VetoWhileLearning {
+        fn stopped(&self) -> ProviderError {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ProviderError::CallStopped {
+                provider: "test".into(),
+                reason: "vetoed".into(),
+                sent: false,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for VetoWhileLearning {
+        fn model_id(&self) -> &str {
+            "test"
+        }
+        fn output_limit(&self, _: &str) -> Option<u32> {
+            Some(8192 - self.0.load(Ordering::SeqCst))
+        }
+        async fn complete(
+            &self,
+            _: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            Err(self.stopped())
+        }
+        async fn complete_with_tools(
+            &self,
+            _: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, ProviderError> {
+            Err(self.stopped())
+        }
+        fn stream(&self, _: CompletionRequest) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+            Box::pin(futures::stream::iter([crate::http::failure_chunk(
+                self.stopped(),
+            )]))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_newly_learned_limit_never_replays_a_vetoed_request() {
+        let provider = RetryProvider::with_defaults(VetoWhileLearning::default());
+        assert!(matches!(
+            provider.complete(count_req()).await,
+            Err(ProviderError::CallStopped { sent: false, .. })
+        ));
+        assert_eq!(provider.output_limit("test"), Some(8191));
+
+        let request = ToolCompletionRequest {
+            messages: vec![],
+            tool_definitions: vec![],
+            stop_sequences: None,
+            model: None,
+            temperature: None,
+            max_tokens: None,
+            metadata: None,
+        };
+        assert!(matches!(
+            provider.complete_with_tools(request).await,
+            Err(ProviderError::CallStopped { sent: false, .. })
+        ));
+        assert_eq!(provider.output_limit("test"), Some(8190));
+
+        let chunks: Vec<_> = provider.stream(count_req()).collect().await;
+        assert!(matches!(chunks.as_slice(),
+            [StreamChunk::ProviderAttempt(_), StreamChunk::ProviderAttempt(record), StreamChunk::ProviderCallStopped { sent: false, .. }]
+            if record.outcome == ProviderAttemptOutcome::NotSent));
+        assert_eq!(provider.output_limit("test"), Some(8189));
     }
 
     fn count_req() -> CompletionRequest {

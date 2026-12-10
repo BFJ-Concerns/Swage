@@ -1,7 +1,7 @@
 //! `MockStorage`: every store the gateway uses, held in memory, with
 //! switches a test sets to make one read or write fail or wait.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -23,7 +23,7 @@ use swage_storage::store::{
     ApprovalStore, AttachmentStore, BackgroundJobStore, ChannelLinkStore, ContextSnapshotStore,
     DeviceStore, MaterialStore, MessageStore, PluginStore, ScheduleStore, SessionStore,
     SkillActivationStore, ThreadStore, ToolCallStore, TopicStore, TurnGraphStore, TurnStore,
-    WorkspaceAttachmentStore,
+    WorkspaceAttachmentStore, started_call_settled_record, started_call_settlement,
 };
 use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
@@ -33,7 +33,10 @@ pub(crate) struct MockStorage {
     pub(crate) db: Mutex<InMemoryDb>,
     remove_completed_turn_on_read: AtomicBool,
     fail_turn_state_writes: AtomicBool,
+    fail_failure_message_writes: AtomicBool,
     turn_state_write_calls: AtomicUsize,
+    /// Each terminal state written, with what the turn's row held as it was.
+    terminal_writes: std::sync::Mutex<Vec<TerminalWrite>>,
     idle_thread_state_write_calls: AtomicUsize,
     fail_inbound_audit_writes: AtomicBool,
     fail_append_message_at: AtomicUsize,
@@ -58,6 +61,10 @@ pub(crate) struct MockStorage {
     pub(crate) approved_write_started: Notify,
     pub(crate) interrupted_turn_writes: AtomicUsize,
     pause_structured_output_writes: AtomicBool,
+    /// Hold each queued input once it is committed, until released.
+    pause_after_enqueue: AtomicBool,
+    enqueue_committed: tokio::sync::Notify,
+    enqueue_release: tokio::sync::Notify,
     structured_output_write_started: Notify,
     structured_output_write_release: Notify,
     require_result_working_directory: AtomicBool,
@@ -170,6 +177,8 @@ impl swage_storage::ProviderRoundStore for MockStorage {
             .retain(|(turn, kept)| !(*turn == turn_id && kept.round == round));
         db.provider_round_text
             .push((turn_id, swage_storage::ProviderRoundText { round, text }));
+        db.provider_round_text_recorded_at
+            .insert((turn_id, round), chrono::Utc::now());
         db.provider_round_reasoning
             .retain(|(turn, kept)| !(*turn == turn_id && kept.round == round));
         db.provider_round_reasoning
@@ -340,15 +349,6 @@ impl swage_storage::WorkflowStore for MockStorage {
         }
         Ok(())
     }
-    async fn cut_short_workflow_journal_entry(
-        &self,
-        _: Uuid,
-        _: serde_json::Value,
-        _: &str,
-        _: Option<serde_json::Value>,
-    ) -> Result<swage_storage::WorkflowJournalRecord, StorageError> {
-        unimplemented!()
-    }
     async fn list_workflow_runs(
         &self,
         _: Uuid,
@@ -372,14 +372,11 @@ impl swage_storage::WorkflowStore for MockStorage {
     ) -> Result<(), StorageError> {
         unimplemented!()
     }
-    async fn try_cancel_parked_workflow_run(
+    async fn try_finalise_workflow_run(
         &self,
         _: Uuid,
-        _: serde_json::Value,
-        _: Option<&str>,
-        _: Option<serde_json::Value>,
-        _: std::collections::HashMap<Uuid, serde_json::Value>,
-    ) -> Result<bool, StorageError> {
+        _: swage_storage::model::WorkflowRunFinalisation,
+    ) -> Result<Option<Vec<swage_storage::WorkflowJournalRecord>>, StorageError> {
         unimplemented!()
     }
     async fn record_gateway_interruption(
@@ -591,6 +588,14 @@ impl swage_storage::SessionVariableStore for MockStorage {
     }
 }
 
+/// A terminal state a turn was given, with what its row held at that moment.
+#[derive(Debug, Clone)]
+pub(crate) struct TerminalWrite {
+    pub(crate) state: TurnState,
+    pub(crate) failure_message: Option<String>,
+    pub(crate) structured_output: Option<serde_json::Value>,
+}
+
 #[derive(Default)]
 pub(crate) struct InMemoryDb {
     pub(crate) topics: HashMap<Uuid, Topic>,
@@ -605,7 +610,18 @@ pub(crate) struct InMemoryDb {
     pub(crate) turns: HashMap<Uuid, Turn>,
     pub(crate) messages: Vec<Message>,
     pub(crate) tool_calls: Vec<ToolCallRecord>,
+    /// When each tool call was settled, which the SQLite store keeps in a
+    /// column the record does not carry; a branch cut reads it.
+    pub(crate) tool_call_settled_at: HashMap<Uuid, chrono::DateTime<chrono::Utc>>,
+    /// When each provider round's reply text was recorded, by turn and
+    /// round, which SQLite keeps beside the text; a branch cut reads it.
+    pub(crate) provider_round_text_recorded_at: HashMap<(Uuid, i64), chrono::DateTime<chrono::Utc>>,
+    /// When each of a turn's step-failure notices was recorded, in the
+    /// order the turn lists them; a branch cut reads it.
+    pub(crate) step_failure_notice_recorded_at: HashMap<Uuid, Vec<chrono::DateTime<chrono::Utc>>>,
     pub(crate) snapshots: HashMap<Uuid, (String, chrono::DateTime<chrono::Utc>)>,
+    // Carried by branch copies independently of their context snapshots.
+    history_compacted: HashSet<Uuid>,
     pub(crate) approvals: HashMap<Uuid, ApprovalRequest>,
     pub(crate) audit_events: Vec<swage_storage::AuditEvent>,
     pub(crate) agent_messages: HashMap<Uuid, AgentMessage>,
@@ -629,13 +645,319 @@ pub(crate) struct InMemoryDb {
     pub(crate) channel_messages: Vec<swage_storage::ChannelInboundMessage>,
 }
 
+/// A parent turn's copy on a branch.
+struct BranchedTurn {
+    id: Uuid,
+    /// The copy keeps the parent's delivered account of how it ended, written
+    /// after the final reply the cut includes.
+    carries_ending: bool,
+}
+
+impl InMemoryDb {
+    /// Copy a turn whose reply or recorded request survives the cut. The
+    /// anchor turn can retain its ending account and call settlements.
+    /// A turn still held by the conversation can only become a prefix.
+    fn branch_turn(
+        &mut self,
+        turn_id: Uuid,
+        child_thread_id: Uuid,
+        last_position: i32,
+        through: chrono::DateTime<chrono::Utc>,
+        is_inclusive_anchor_turn: bool,
+        is_unsettled: bool,
+    ) -> Option<BranchedTurn> {
+        let parent = self.turns.get(&turn_id)?.clone();
+        let mut written: Vec<&Message> = self
+            .messages
+            .iter()
+            .filter(|message| {
+                message.thread_id == parent.thread_id && message.turn_id == Some(turn_id)
+            })
+            .collect();
+        written.sort_by_key(|message| message.position);
+        let retained_count = written.partition_point(|message| message.position <= last_position);
+        let (retained, beyond) = written.split_at(retained_count);
+        let retained_reply = retained
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+            .map(|message| message.content.clone());
+        if !parent.state.is_terminal() && retained_reply.is_none() {
+            return None;
+        }
+        let reaches_settlement = is_inclusive_anchor_turn
+            && retained_reply.is_some()
+            && swage_storage::model::ending_account_start(&written, |message| {
+                swage_storage::model::TurnRow {
+                    reply: message.role == Role::Assistant,
+                    origin: message.origin,
+                    delivered: message.delivered,
+                }
+            }) <= retained_count;
+        let is_request = |message: &Message| message.role == Role::User && !message.delivered;
+        let omitted_input = beyond.iter().any(|message| is_request(message));
+        let (user_input, inbound_audit) = if omitted_input {
+            let inputs: Vec<(&str, bool)> = retained
+                .iter()
+                .filter(|message| is_request(message))
+                .map(|message| {
+                    (
+                        message.content.as_str(),
+                        message.origin == swage_storage::MessageOrigin::User,
+                    )
+                })
+                .collect();
+            swage_storage::branch_copy::retained_batch_input(&inputs, parent.inbound_audit.clone())
+        } else {
+            (parent.user_input.clone(), parent.inbound_audit.clone())
+        };
+        let notice_times = self
+            .step_failure_notice_recorded_at
+            .get(&turn_id)
+            .cloned()
+            .unwrap_or_default();
+        let later_activity = self.tool_calls.iter().any(|call| {
+            call.turn_id == turn_id
+                && (call.created_at > through
+                    || (self
+                        .tool_call_settled_at
+                        .get(&call.id)
+                        .is_some_and(|settled| *settled > through)
+                        && !reaches_settlement))
+        }) || self
+            .provider_round_text_recorded_at
+            .iter()
+            .any(|((turn, _), recorded)| *turn == turn_id && *recorded > through)
+            || notice_times.iter().any(|recorded| *recorded > through);
+        let ends_on_reply = retained_reply.as_ref().is_some_and(|reply| {
+            (reaches_settlement
+                || retained
+                    .last()
+                    .is_some_and(|last| last.role == Role::Assistant))
+                && parent
+                    .assistant_response
+                    .as_ref()
+                    .is_none_or(|text| text == reply)
+        });
+        let keeps_turn_outcome = parent.state.is_terminal()
+            && parent.state != TurnState::BranchPrefix
+            && !is_unsettled
+            && (reaches_settlement || beyond.is_empty())
+            && !later_activity
+            && (parent.completed_at.is_some_and(|ended| ended <= through) || ends_on_reply);
+        let keeps_activity = keeps_turn_outcome || retained_reply.is_some();
+        let cut = (!keeps_turn_outcome).then_some(through);
+        let within_cut =
+            |recorded: &chrono::DateTime<chrono::Utc>| cut.is_none_or(|cut| *recorded <= cut);
+        let kept_notices: Vec<(String, chrono::DateTime<chrono::Utc>)> = if keeps_activity {
+            parent
+                .step_failure_notices
+                .iter()
+                .cloned()
+                .zip(notice_times)
+                .filter(|(_, recorded)| within_cut(recorded))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let child_turn_id = Uuid::new_v4();
+        let child = Turn {
+            id: child_turn_id,
+            thread_id: child_thread_id,
+            agent_id: parent.agent_id,
+            state: if keeps_turn_outcome {
+                parent.state.clone()
+            } else {
+                TurnState::BranchPrefix
+            },
+            user_input,
+            inbound_audit,
+            assistant_response: if keeps_turn_outcome {
+                parent.assistant_response
+            } else {
+                retained_reply
+            },
+            input_tokens: parent.input_tokens.filter(|_| keeps_turn_outcome),
+            output_tokens: parent.output_tokens.filter(|_| keeps_turn_outcome),
+            cost_microcents: parent.cost_microcents.filter(|_| keeps_turn_outcome),
+            structured_output: parent.structured_output.filter(|_| keeps_turn_outcome),
+            // A branch copy has no parent delegation or execution of its own.
+            parent_turn_id: None,
+            delegated_input_tokens: None,
+            delegated_output_tokens: None,
+            execution_isolation: None,
+            failure_message: parent.failure_message.filter(|_| keeps_turn_outcome),
+            attribution: Default::default(),
+            resume_delegation: false,
+            created_at: parent.created_at,
+            completed_at: parent.completed_at.filter(|_| keeps_turn_outcome),
+            step_failure_notices: kept_notices
+                .iter()
+                .map(|(notice, _)| notice.clone())
+                .collect(),
+            branch_source_turn_id: parent.branch_source_turn_id.or(Some(turn_id)),
+        };
+        self.turns.insert(child_turn_id, child);
+        if self.history_compacted.contains(&turn_id) {
+            self.history_compacted.insert(child_turn_id);
+        }
+        self.step_failure_notice_recorded_at.insert(
+            child_turn_id,
+            kept_notices
+                .into_iter()
+                .map(|(_, recorded)| recorded)
+                .collect(),
+        );
+        if keeps_activity {
+            self.copy_tool_calls_for_branch(turn_id, child_turn_id, cut);
+            self.copy_round_replies_for_branch(turn_id, child_turn_id, cut);
+        }
+        if keeps_turn_outcome {
+            let settled_at = parent
+                .completed_at
+                .map_or(through, |ended| ended.min(through));
+            self.settle_branch_calls(child_turn_id, &parent.state, settled_at);
+        }
+        Some(BranchedTurn {
+            id: child_turn_id,
+            carries_ending: keeps_turn_outcome && reaches_settlement,
+        })
+    }
+
+    /// The tool calls made by the cut, with the results settled by then and
+    /// each model replay pointed at the branch's copy, as SQLite copies them.
+    fn copy_tool_calls_for_branch(
+        &mut self,
+        turn_id: Uuid,
+        child_turn_id: Uuid,
+        cut: Option<chrono::DateTime<chrono::Utc>>,
+    ) {
+        let calls: Vec<ToolCallRecord> = self
+            .tool_calls
+            .iter()
+            .filter(|call| call.turn_id == turn_id && cut.is_none_or(|cut| call.created_at <= cut))
+            .cloned()
+            .collect();
+        let child = child_turn_id.to_string();
+        for call in calls {
+            let settled_at = self.tool_call_settled_at.get(&call.id).copied();
+            let keeps_result =
+                cut.is_none_or(|cut| settled_at.is_some_and(|settled| settled <= cut));
+            let id = Uuid::new_v4();
+            let copy = if keeps_result {
+                ToolCallRecord {
+                    id,
+                    turn_id: child_turn_id,
+                    model_result: call.model_result.clone().map(|stored| {
+                        swage_storage::branch_copy::branch_model_replay(
+                            stored,
+                            &child,
+                            &call.call_id,
+                            id,
+                        )
+                    }),
+                    ..call
+                }
+            } else {
+                ToolCallRecord {
+                    id,
+                    turn_id: child_turn_id,
+                    result: None,
+                    model_result: None,
+                    status: None,
+                    duration_ms: None,
+                    truncated: false,
+                    total_bytes: None,
+                    execution: None,
+                    admitted_as: None,
+                    ..call
+                }
+            };
+            if keeps_result && let Some(settled_at) = settled_at {
+                self.tool_call_settled_at.insert(id, settled_at);
+            }
+            self.tool_calls.push(copy);
+        }
+    }
+
+    /// Record missing results on a copy that keeps its turn's ending.
+    fn settle_branch_calls(
+        &mut self,
+        child_turn_id: Uuid,
+        state: &TurnState,
+        settled_at: chrono::DateTime<chrono::Utc>,
+    ) {
+        let (result, status) = started_call_settlement(state);
+        for call in self
+            .tool_calls
+            .iter_mut()
+            .filter(|call| call.turn_id == child_turn_id && call.status.is_none())
+        {
+            let (model_result, execution) = started_call_settled_record(
+                child_turn_id,
+                &call.call_id,
+                call.id,
+                call.execution.take(),
+                result,
+                status,
+            );
+            call.result = Some(result.to_owned());
+            call.model_result = Some(model_result);
+            call.status = Some(status.to_owned());
+            call.duration_ms = Some(0);
+            call.truncated = false;
+            call.total_bytes = None;
+            call.execution = execution;
+            self.tool_call_settled_at.insert(call.id, settled_at);
+        }
+    }
+
+    /// The provider round text recorded by the cut, and the reasoning of
+    /// those rounds, as SQLite copies them.
+    fn copy_round_replies_for_branch(
+        &mut self,
+        turn_id: Uuid,
+        child_turn_id: Uuid,
+        cut: Option<chrono::DateTime<chrono::Utc>>,
+    ) {
+        let rounds: Vec<(i64, chrono::DateTime<chrono::Utc>)> = self
+            .provider_round_text_recorded_at
+            .iter()
+            .filter(|((turn, _), recorded)| {
+                *turn == turn_id && cut.is_none_or(|cut| **recorded <= cut)
+            })
+            .map(|((_, round), recorded)| (*round, *recorded))
+            .collect();
+        for (round, recorded) in rounds {
+            let texts: Vec<_> = self
+                .provider_round_text
+                .iter()
+                .filter(|(turn, kept)| *turn == turn_id && kept.round == round)
+                .map(|(_, kept)| (child_turn_id, kept.clone()))
+                .collect();
+            let reasoning: Vec<_> = self
+                .provider_round_reasoning
+                .iter()
+                .filter(|(turn, kept)| *turn == turn_id && kept.round == round)
+                .map(|(_, kept)| (child_turn_id, kept.clone()))
+                .collect();
+            self.provider_round_text.extend(texts);
+            self.provider_round_reasoning.extend(reasoning);
+            self.provider_round_text_recorded_at
+                .insert((child_turn_id, round), recorded);
+        }
+    }
+}
+
 impl MockStorage {
     pub(crate) fn new() -> Self {
         Self {
             db: Mutex::new(InMemoryDb::default()),
             remove_completed_turn_on_read: AtomicBool::new(false),
             fail_turn_state_writes: AtomicBool::new(false),
+            fail_failure_message_writes: AtomicBool::new(false),
             turn_state_write_calls: AtomicUsize::new(0),
+            terminal_writes: std::sync::Mutex::new(Vec::new()),
             idle_thread_state_write_calls: AtomicUsize::new(0),
             fail_inbound_audit_writes: AtomicBool::new(false),
             fail_append_message_at: AtomicUsize::new(0),
@@ -660,6 +982,9 @@ impl MockStorage {
             approved_write_started: Notify::new(),
             interrupted_turn_writes: AtomicUsize::new(0),
             pause_structured_output_writes: AtomicBool::new(false),
+            pause_after_enqueue: AtomicBool::new(false),
+            enqueue_committed: tokio::sync::Notify::new(),
+            enqueue_release: tokio::sync::Notify::new(),
             structured_output_write_started: Notify::new(),
             structured_output_write_release: Notify::new(),
             require_result_working_directory: AtomicBool::new(false),
@@ -679,6 +1004,22 @@ impl MockStorage {
 
     pub(crate) fn fail_turn_state_writes(&self) {
         self.fail_turn_state_writes.store(true, Ordering::SeqCst);
+    }
+
+    /// Refuse every write of a turn's failure message, as a store that
+    /// cannot keep the reason would.
+    pub(crate) fn fail_failure_message_writes(&self) {
+        self.fail_failure_message_writes
+            .store(true, Ordering::SeqCst);
+    }
+
+    fn refuse_failure_message_write(&self) -> Result<(), StorageError> {
+        if self.fail_failure_message_writes.load(Ordering::SeqCst) {
+            return Err(StorageError::QueryFailed(
+                "injected failure message write failure".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn turn_state_write_calls(&self) -> usize {
@@ -737,6 +1078,26 @@ impl MockStorage {
     /// Refuse every tool-call settlement from now on.
     pub(crate) fn fail_tool_call_settlement(&self) {
         self.fail_tool_call_settlement.store(true, Ordering::SeqCst);
+    }
+
+    /// Each terminal state written so far, with what the turn's row held
+    /// as it was written: what a reader that met that state first found.
+    pub(crate) fn terminal_writes(&self) -> Vec<TerminalWrite> {
+        self.terminal_writes.lock().unwrap().clone()
+    }
+
+    /// Hold the next queued input after its row is committed, as a slow
+    /// store would, until `release_enqueue`.
+    pub(crate) fn pause_after_enqueue(&self) {
+        self.pause_after_enqueue.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) async fn wait_for_enqueue(&self) {
+        self.enqueue_committed.notified().await;
+    }
+
+    pub(crate) fn release_enqueue(&self) {
+        self.enqueue_release.notify_one();
     }
 
     pub(crate) fn pause_structured_output_writes(&self) {
@@ -2346,11 +2707,12 @@ impl ThreadStore for MockStorage {
         Ok(self.db.lock().await.threads.remove(&id).is_some())
     }
 
-    async fn create_branch(
+    async fn create_branch_beside(
         &self,
         parent_thread_id: Uuid,
         branched_from_message_id: Uuid,
         before: bool,
+        unsettled_turn: Option<Uuid>,
     ) -> Result<swage_storage::ThreadBranch, StorageError> {
         let mut db = self.db.lock().await;
         let parent =
@@ -2361,17 +2723,27 @@ impl ThreadStore for MockStorage {
                     entity: "Thread".into(),
                     id: parent_thread_id.to_string(),
                 })?;
-        let source_position = db
+        let (source_position, anchor_time, anchor_turn) = db
             .messages
             .iter()
             .find(|message| {
                 message.id == branched_from_message_id && message.thread_id == parent_thread_id
             })
-            .map(|message| message.position)
+            .map(|message| (message.position, message.created_at, message.turn_id))
             .ok_or_else(|| StorageError::NotFound {
                 entity: "Message".into(),
                 id: branched_from_message_id.to_string(),
             })?;
+        // The branch keeps what the SQLite store keeps: the messages up to
+        // the cut with their attachments, and for each turn they belong to a
+        // copy of that turn on the branch holding only the work recorded up
+        // to the cut, so the parent's later tool calls stay the parent's.
+        let through = if before {
+            anchor_time - chrono::TimeDelta::nanoseconds(1)
+        } else {
+            anchor_time
+        };
+        let last_position = source_position - i32::from(before);
         let branch = swage_storage::ThreadBranch {
             child_thread_id: Uuid::new_v4(),
             parent_thread_id,
@@ -2389,22 +2761,59 @@ impl ThreadStore for MockStorage {
                 updated_at: branch.created_at,
             },
         );
-        let messages_to_copy: Vec<_> = db
+        let mut messages_to_copy: Vec<_> = db
             .messages
             .iter()
             .filter(|message| {
-                message.thread_id == parent_thread_id
-                    && (message.position < source_position
-                        || (!before && message.position == source_position))
+                message.thread_id == parent_thread_id && message.position <= last_position
             })
             .cloned()
             .collect();
+        messages_to_copy.sort_by_key(|message| message.position);
+        let mut turn_id_map = HashMap::new();
+        let mut ending_turn = None;
+        for message in &messages_to_copy {
+            let Some(turn_id) = message.turn_id else {
+                continue;
+            };
+            if turn_id_map.contains_key(&turn_id) {
+                continue;
+            }
+            if let Some(child_turn) = db.branch_turn(
+                turn_id,
+                branch.child_thread_id,
+                last_position,
+                through,
+                !before && anchor_turn == Some(turn_id),
+                unsettled_turn == Some(turn_id),
+            ) {
+                if child_turn.carries_ending {
+                    ending_turn = Some(turn_id);
+                }
+                turn_id_map.insert(turn_id, child_turn.id);
+            }
+        }
+        if let Some(ending_turn) = ending_turn {
+            let mut ending: Vec<_> = db
+                .messages
+                .iter()
+                .filter(|message| {
+                    message.thread_id == parent_thread_id
+                        && message.position > last_position
+                        && message.turn_id == Some(ending_turn)
+                })
+                .cloned()
+                .collect();
+            ending.sort_by_key(|message| message.position);
+            messages_to_copy.extend(ending);
+        }
         for message in messages_to_copy {
-            let message_id = Uuid::new_v4();
             db.messages.push(swage_storage::Message {
-                id: message_id,
+                id: Uuid::new_v4(),
                 thread_id: branch.child_thread_id,
-                attachments: Vec::new(),
+                turn_id: message
+                    .turn_id
+                    .and_then(|turn_id| turn_id_map.get(&turn_id).copied()),
                 ..message
             });
         }
@@ -2655,6 +3064,24 @@ impl TurnStore for MockStorage {
         turn: NewTurn,
         attribution: swage_storage::model::TurnAttribution,
     ) -> Result<Turn, StorageError> {
+        // As the store does, a live turn is not registered while messages
+        // wait in its session's queue.
+        if !turn.state.is_terminal() {
+            let db = self.db.lock().await;
+            let session_id = db
+                .threads
+                .get(&turn.thread_id)
+                .map(|thread| thread.session_id);
+            if db
+                .turn_queue
+                .iter()
+                .any(|queued| Some(queued.session_id) == session_id)
+            {
+                return Err(StorageError::ConstraintViolation(
+                    "conversation already has messages waiting for its next turn".into(),
+                ));
+            }
+        }
         self.insert_turn(Uuid::new_v4(), turn, attribution).await
     }
 
@@ -2730,17 +3157,55 @@ impl TurnStore for MockStorage {
         if let Some(turn) = db.turns.get_mut(&id) {
             if state.is_terminal() {
                 turn.completed_at = Some(chrono::Utc::now());
+                self.terminal_writes.lock().unwrap().push(TerminalWrite {
+                    state: state.clone(),
+                    failure_message: turn.failure_message.clone(),
+                    structured_output: turn.structured_output.clone(),
+                });
             }
             turn.state = state;
         }
         Ok(())
     }
 
-    async fn force_turn_failure(&self, id: Uuid) -> Result<(), StorageError> {
+    async fn fail_turn(&self, id: Uuid, reason: &str) -> Result<(), StorageError> {
+        self.turn_state_write_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_turn_state_writes.load(Ordering::SeqCst) {
+            return Err(StorageError::QueryFailed(
+                "injected turn state write failure".into(),
+            ));
+        }
+        self.refuse_failure_message_write()?;
+        let mut db = self.db.lock().await;
+        if let Some(turn) = db.turns.get_mut(&id)
+            && !turn.state.is_terminal()
+        {
+            turn.completed_at = Some(chrono::Utc::now());
+            turn.failure_message
+                .get_or_insert_with(|| reason.to_owned());
+            turn.state = TurnState::Failed;
+            self.terminal_writes.lock().unwrap().push(TerminalWrite {
+                state: TurnState::Failed,
+                failure_message: turn.failure_message.clone(),
+                structured_output: turn.structured_output.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn force_turn_failure(&self, id: Uuid, reason: &str) -> Result<(), StorageError> {
+        self.refuse_failure_message_write()?;
         let mut db = self.db.lock().await;
         if let Some(turn) = db.turns.get_mut(&id) {
             turn.completed_at.get_or_insert_with(chrono::Utc::now);
+            turn.failure_message
+                .get_or_insert_with(|| reason.to_owned());
             turn.state = TurnState::Failed;
+            self.terminal_writes.lock().unwrap().push(TerminalWrite {
+                state: TurnState::Failed,
+                failure_message: turn.failure_message.clone(),
+                structured_output: turn.structured_output.clone(),
+            });
         }
         Ok(())
     }
@@ -2797,6 +3262,7 @@ impl TurnStore for MockStorage {
         id: Uuid,
         message: &str,
     ) -> Result<(), StorageError> {
+        self.refuse_failure_message_write()?;
         if let Some(t) = self.db.lock().await.turns.get_mut(&id) {
             t.failure_message.get_or_insert_with(|| message.to_owned());
         }
@@ -2808,8 +3274,13 @@ impl TurnStore for MockStorage {
         id: Uuid,
         message: &str,
     ) -> Result<(), StorageError> {
-        if let Some(turn) = self.db.lock().await.turns.get_mut(&id) {
+        let mut db = self.db.lock().await;
+        if let Some(turn) = db.turns.get_mut(&id) {
             turn.step_failure_notices.push(message.to_owned());
+            db.step_failure_notice_recorded_at
+                .entry(id)
+                .or_default()
+                .push(chrono::Utc::now());
         }
         Ok(())
     }
@@ -2850,11 +3321,28 @@ impl ContextSnapshotStore for MockStorage {
                 "injected snapshot write failure".into(),
             ));
         }
-        self.db
-            .lock()
-            .await
-            .snapshots
-            .insert(turn_id, (report_json.to_string(), chrono::Utc::now()));
+        let report: serde_json::Value = serde_json::from_str(report_json)
+            .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
+        let history_compacted = report["compaction_applied"]
+            .as_array()
+            .is_some_and(|records| {
+                records.iter().any(|record| {
+                    matches!(
+                        record["element"].as_str(),
+                        Some("history" | "agent_history")
+                    ) && record["messages_removed"]
+                        .as_u64()
+                        .is_some_and(|count| count > 0)
+                })
+            });
+        let mut db = self.db.lock().await;
+        db.snapshots
+            .insert(turn_id, (report_json.to_owned(), chrono::Utc::now()));
+        if history_compacted {
+            db.history_compacted.insert(turn_id);
+        } else {
+            db.history_compacted.remove(&turn_id);
+        }
         Ok(())
     }
 
@@ -2925,7 +3413,7 @@ impl MessageStore for MockStorage {
                 .unwrap_or(reply_position)
         });
         let mut prior_assistant_replies = 0;
-        let mut turns = std::collections::HashSet::new();
+        let mut prior_turns = HashSet::new();
         for message in db.messages.iter().filter(|message| {
             message.thread_id == thread_id
                 && message.history == swage_storage::MessageHistory::Replay
@@ -2935,27 +3423,11 @@ impl MessageStore for MockStorage {
             if message.role == Role::Assistant && !message.delivered {
                 prior_assistant_replies += 1;
             }
-            turns.extend(message.turn_id);
+            prior_turns.extend(message.turn_id);
         }
-        let prior_compacted_turns = turns
-            .into_iter()
-            .filter(|id| {
-                db.snapshots.get(id).is_some_and(|(report, _)| {
-                    let report: serde_json::Value = serde_json::from_str(report).unwrap();
-                    report["compaction_applied"]
-                        .as_array()
-                        .is_some_and(|records| {
-                            records.iter().any(|record| {
-                                matches!(
-                                    record["element"].as_str(),
-                                    Some("history" | "agent_history")
-                                ) && record["messages_removed"]
-                                    .as_u64()
-                                    .is_some_and(|count| count > 0)
-                            })
-                        })
-                })
-            })
+        let prior_compacted_turns = prior_turns
+            .iter()
+            .filter(|id| db.turns.contains_key(*id) && db.history_compacted.contains(*id))
             .count() as u32;
         Ok(swage_protocol::plugin::ConversationPosition {
             prior_assistant_replies,
@@ -3024,6 +3496,7 @@ impl MessageStore for MockStorage {
             swage_storage::QueuedInputAdmission::Discarded => {
                 db.messages.retain(|message| !awaiting(message));
             }
+            swage_storage::QueuedInputAdmission::Unreached => {}
         }
         if refused {
             for (_, account) in db
@@ -3043,6 +3516,7 @@ impl MessageStore for MockStorage {
         &self,
         message_id: Uuid,
         refusal: swage_storage::QueuedMessageRefusal,
+        explanation: &str,
     ) -> Result<Option<Uuid>, StorageError> {
         let awaiting = {
             let db = self.db.lock().await;
@@ -3083,6 +3557,9 @@ impl MessageStore for MockStorage {
             .await?;
         {
             let mut db = self.db.lock().await;
+            if let Some(turn) = db.turns.get_mut(&refused.id) {
+                turn.failure_message = Some(explanation.to_owned());
+            }
             if let Some((_, account)) = db.turn_input_accounts.iter_mut().find(|(_, account)| {
                 account.message_id == message_id
                     && account.outcome
@@ -3249,7 +3726,12 @@ impl ToolCallStore for MockStorage {
             parent_call_id: tool_call.parent_call_id,
             display_summary: None,
         };
-        self.db.lock().await.tool_calls.push(record.clone());
+        let mut db = self.db.lock().await;
+        // A call created with its result is settled as it is made.
+        if record.status.is_some() || record.result.is_some() || record.model_result.is_some() {
+            db.tool_call_settled_at.insert(record.id, record.created_at);
+        }
+        db.tool_calls.push(record.clone());
         Ok(record)
     }
 
@@ -3302,6 +3784,7 @@ impl ToolCallStore for MockStorage {
         tc.total_bytes = total_bytes;
         tc.execution = execution;
         tc.admitted_as = admitted_as;
+        db.tool_call_settled_at.insert(id, chrono::Utc::now());
         Ok(())
     }
 
@@ -3594,8 +4077,19 @@ impl ApprovalStore for MockStorage {
         Ok(result)
     }
 
-    async fn list_pending_by_session(&self, _: Uuid) -> Result<Vec<ApprovalRequest>, StorageError> {
-        unimplemented!()
+    async fn list_pending_by_session(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Vec<ApprovalRequest>, StorageError> {
+        let db = self.db.lock().await;
+        let mut result: Vec<_> = db
+            .approvals
+            .values()
+            .filter(|a| a.state == ApprovalState::Pending && a.session_id == Some(session_id))
+            .cloned()
+            .collect();
+        result.sort_by_key(|a| a.created_at);
+        Ok(result)
     }
 
     async fn list_all_pending(&self) -> Result<Vec<ApprovalRequest>, StorageError> {
@@ -3984,7 +4478,7 @@ fn enqueue_mock_turn_input(
         turn_options: input.turn_options,
         delivery_targets: input.delivery_targets,
         attended: input.attended,
-        unattended_only: input.unattended_only,
+        own_turn: input.own_turn,
         client_id: input.client_id,
         id: Uuid::new_v4(),
         session_id: input.session_id,
@@ -4018,8 +4512,12 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         &self,
         input: swage_storage::NewQueuedTurnInput,
     ) -> Result<swage_storage::QueuedTurnInput, StorageError> {
-        let mut db = self.db.lock().await;
-        Ok(enqueue_mock_turn_input(&mut db, input))
+        let queued = enqueue_mock_turn_input(&mut *self.db.lock().await, input);
+        if self.pause_after_enqueue.swap(false, Ordering::SeqCst) {
+            self.enqueue_committed.notify_one();
+            self.enqueue_release.notified().await;
+        }
+        Ok(queued)
     }
 
     async fn enqueue_delegation_continuation(
@@ -4070,14 +4568,18 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         Ok(enqueue_mock_turn_input(&mut db, input))
     }
 
-    async fn is_queued_api_turn(&self, turn_id: Uuid) -> Result<bool, StorageError> {
+    async fn queued_api_request(
+        &self,
+        turn_id: Uuid,
+    ) -> Result<Option<swage_storage::QueuedApiRequest>, StorageError> {
         Ok(self
             .db
             .lock()
             .await
             .turn_queue
             .iter()
-            .any(|input| input.reserved_turn_id() == Some(turn_id)))
+            .any(|input| input.reserved_turn_id() == Some(turn_id))
+            .then_some(swage_storage::QueuedApiRequest::Waiting))
     }
 
     async fn list_queued_turn_inputs(
@@ -4715,3 +5217,7 @@ impl swage_storage::store::AgentMessageStore for MockStorage {
         Ok(expired)
     }
 }
+
+#[cfg(test)]
+#[path = "mock_storage/branch_tests.rs"]
+mod branch_tests;

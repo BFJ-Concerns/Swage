@@ -44,6 +44,7 @@
     if (toolCall.status === "expired" && didNotRun) return "Approval expired. The call did not run.";
     if (toolCall.status === "rejected" && didNotRun) return "Approval denied. The call did not run.";
     if (didNotRun) {
+      if (toolCall.status === "interrupted") return "Interrupted before the call ran.";
       if (execution?.outcome === "cancelled") return "Cancelled before the call ran.";
       if (execution?.outcome === "refused" || toolCall.status === "blocked" || toolCall.status === "refused") {
         return "Call refused. It did not run.";
@@ -53,6 +54,7 @@
     if (execution?.outcome === "rejected" && execution.completion === "confirmed") {
       return "The call ran and its result was rejected.";
     }
+    if (toolCall.status === "interrupted") return "Call interrupted. Completion unconfirmed.";
     if (toolCall.status === "cancelled" || execution?.outcome === "cancelled") {
       return "Call cancelled. Completion unconfirmed.";
     }
@@ -331,7 +333,7 @@
   <!-- ---- Sub-calls: tools invoked within this call (e.g. from python_execute) ---- -->
   {#if toolCall.sub_calls && toolCall.sub_calls.length > 0}
     <div class="sub-calls">
-      {#each toolCall.sub_calls as subCall (subCall.call_id)}
+      {#each toolCall.sub_calls as subCall, index (`${index}:${subCall.call_id}`)}
         <!-- Each sub-call has its own independent expand/collapse and elapsed timer. -->
         <ToolCallDisplay toolCall={subCall} {isLive} />
       {/each}

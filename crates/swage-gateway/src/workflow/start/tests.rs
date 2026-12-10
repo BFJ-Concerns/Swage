@@ -1149,6 +1149,74 @@ async fn stopping_a_step_on_either_side_of_run_creation() {
     }
 }
 
+/// A step whose turn stops while its run is being prepared says the turn was
+/// stopped, whether its wait is dropped or awaited to the end, and leaves no
+/// run behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_stopped_while_its_run_starts_says_the_turn_was_stopped() {
+    use crate::workflow::staged_pauses::{
+        PAUSE_DURING_SLOT_MODEL_CAPTURE, workflow_pause_test_hook,
+    };
+    use swage_storage::SessionStore;
+    use tokio_util::sync::CancellationToken;
+
+    let (state, storage) = workflow_test_state();
+    let topic = storage.general_scope().await.unwrap();
+    storage
+        .create_workflow_script(NewWorkflowScript {
+            topic_id: topic.id,
+            name: "quick".into(),
+            description: String::new(),
+            source: r#"return await agent("should never run");"#.into(),
+            delivery_grant: None,
+            captured_sources_grant: false,
+            authoring_session_id: None,
+        })
+        .await
+        .unwrap();
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let staged = workflow_pause_test_hook::install(PAUSE_DURING_SLOT_MODEL_CAPTURE, session.id);
+    let stop = CancellationToken::new();
+    let stopper = {
+        let stop = stop.clone();
+        async move {
+            staged.entered.acquire().await.unwrap().forget();
+            stop.cancel();
+            staged.release.add_permits(1);
+        }
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(
+            super::run_saved_workflow_for_slot(
+                state.clone(),
+                "quick",
+                serde_json::Value::Null,
+                std::time::Duration::from_secs(10),
+                Some(session.id),
+                Some(topic.id),
+                None,
+                Some("quick_step"),
+                Some(&stop),
+            ),
+            stopper,
+        )
+    })
+    .await
+    .expect("the stopped start settles");
+
+    assert_eq!(result.unwrap_err().to_string(), "the turn was stopped");
+    assert!(
+        storage
+            .list_workflow_runs(topic.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// A workflow filling a step that throws says why in its own words: the
 /// step's failure carries the thrown message apart from the account that
 /// names the workflow, which only the step's record keeps.

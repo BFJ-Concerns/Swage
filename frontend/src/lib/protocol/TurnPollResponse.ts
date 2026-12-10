@@ -3,7 +3,9 @@ import type { TurnIsolationView } from "./TurnIsolationView";
 
 export type TurnPollResponse = { failure_message?: string | null, turn_id: string,
 /**
- * The turn's recorded state, or `queued` while it awaits its start.
+ * The turn's recorded state; `queued` while the request awaits its
+ * start; `discarded` when it was removed before it ran, with
+ * `failure_message` saying why.
  */
 state: string, assistant_response?: string | null, structured_output?: unknown, input_tokens?: number | null, output_tokens?: number | null,
 /**

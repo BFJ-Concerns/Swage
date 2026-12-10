@@ -2751,7 +2751,6 @@ describe("App", () => {
       type: "send_message",
       client_id: expect.any(String),
       content: "Send with the newly saved model",
-      selected_model_id: "local/new-model",
     });
     websocketHarness.acknowledgeTurn("first-model-turn");
     websocketHarness.fireEvent({
@@ -2800,7 +2799,6 @@ describe("App", () => {
       type: "send_message",
       client_id: expect.any(String),
       content: "Send after the failed catalogue refresh",
-      selected_model_id: "local/new-model",
     });
   });
 

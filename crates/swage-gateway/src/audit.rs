@@ -9,7 +9,8 @@ use swage_protocol::{
     client::context::AssemblyReport,
     hosting::{
         AssemblyHistoryEntry, AuditEventCursor, AuditEventListResponse, AuditEventView,
-        ConfigurationHistoryEvent, OperatorHistoryResponse, VariantSelectionHistoryEvent,
+        ConfigurationHistoryEvent, OperatorHistoryResponse, OperatorUsageQuery,
+        OperatorUsageResponse, RunKind, RunUsage, UsageAggregate, VariantSelectionHistoryEvent,
     },
 };
 
@@ -122,41 +123,6 @@ pub struct OperatorSearchResult {
     pub title: String,
     pub excerpt: Option<String>,
     pub occurred_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct OperatorUsageQuery {
-    pub session_id: Option<Uuid>,
-    pub schedule_id: Option<Uuid>,
-    pub run_kind: Option<String>,
-    pub run_id: Option<Uuid>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct UsageAggregate {
-    pub scope: String,
-    pub id: String,
-    pub run_count: usize,
-    pub input_tokens: i64,
-    pub output_tokens: i64,
-    pub cost_microcents: i64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct RunUsage {
-    pub kind: String,
-    pub id: String,
-    pub session_id: Option<Uuid>,
-    pub input_tokens: i64,
-    pub output_tokens: i64,
-    pub cost_microcents: i64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct OperatorUsageResponse {
-    pub run: Option<RunUsage>,
-    pub session: Option<UsageAggregate>,
-    pub schedule: Option<UsageAggregate>,
 }
 
 pub async fn operator_history(state: &AppState) -> Result<OperatorHistoryResponse, GatewayError> {
@@ -507,12 +473,10 @@ pub async fn operator_usage(
     state: &AppState,
     query: OperatorUsageQuery,
 ) -> Result<OperatorUsageResponse, GatewayError> {
-    let run = match (query.run_kind.as_deref(), query.run_id) {
-        (Some("user_turn" | "delegated_turn"), Some(run_id)) => {
+    let run = match (query.run_kind, query.run_id) {
+        (Some(kind @ (RunKind::UserTurn | RunKind::DelegatedTurn)), Some(run_id)) => {
             turn_usage(state, run_id).await?.map(|usage| RunUsage {
-                kind: query
-                    .run_kind
-                    .expect("run_kind was matched as present above"),
+                kind,
                 id: run_id.to_string(),
                 session_id: usage.0,
                 input_tokens: usage.1,
@@ -520,11 +484,11 @@ pub async fn operator_usage(
                 cost_microcents: usage.3,
             })
         }
-        (Some("schedule_run"), Some(run_id)) => {
+        (Some(kind @ RunKind::ScheduleRun), Some(run_id)) => {
             if let Some(run) = state.storage.get_schedule_run(run_id).await? {
                 match run.turn_id {
                     Some(turn_id) => turn_usage(state, turn_id).await?.map(|usage| RunUsage {
-                        kind: "schedule_run".into(),
+                        kind,
                         id: run_id.to_string(),
                         session_id: usage.0,
                         input_tokens: usage.1,

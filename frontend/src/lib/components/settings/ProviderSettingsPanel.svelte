@@ -1,13 +1,15 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { discoverModels, fetchProviderSecrets, fetchProviderSignIn, signOutProvider, startProviderSignIn } from "../../api/settings";
-  import { listPlugins } from "../../api/plugins";
-  import type { DiscoveredModel, ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
+  import { readPluginListing } from "../../api/plugins";
+  import type { ProviderCallPlacement } from "../../protocol/ProviderCallPlacement";
+  import type { ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
   import type { ProviderSignInState } from "../../protocol/ProviderSignInState";
   import { providerBaseUrlError } from "./provider-endpoint";
   import ProviderConfiguration from "./ProviderConfiguration.svelte";
   import ProviderCreation, { type EndpointDraft, type ProviderAdapterChoice, type ProviderKindDefinition } from "./ProviderCreation.svelte";
   import ProviderDefaultModel from "./ProviderDefaultModel.svelte";
+  import ProviderCallWrappers from "./ProviderCallWrappers.svelte";
 
   interface Props {
     settings: SettingsResponse;
@@ -34,7 +36,6 @@
   }: Props = $props();
   let selectedProvider = $state("");
   let modelQuery = $state("");
-  let discoveredModels = $state<DiscoveredModel[]>([]);
   // Whether the listing of the endpoint last asked has answered.
   let discovered = $state(false);
   let signInByProvider = $state<Record<string, ProviderSignInState>>({});
@@ -90,11 +91,18 @@
   // configured adapter missing from the list may yet be installed.
   let adapterListing = $state<"loading" | "failed" | "loaded">("loading");
 
-  async function loadAdapters(): Promise<void> {
+  // What stands around every provider call: shown, never edited here, and
+  // unknown until the listing is read.
+  let providerCalls = $state<ProviderCallPlacement | null>(null);
+  // The adapters and what stands around every provider call come from one
+  // reading of the installed plugins; where it fails, both are unknown and
+  // the panel says so with a way to read again.
+  async function loadPluginListing(): Promise<void> {
     adapterListing = "loading";
     try {
+      const listing = await readPluginListing();
       const choices = new Map<string, ProviderAdapterChoice>();
-      for (const plugin of await listPlugins()) {
+      for (const plugin of listing.plugins) {
         for (const provider of plugin.provides.providers ?? []) {
           const location = `providers.${provider}`;
           const shared = plugin.variant_of.includes(location);
@@ -106,9 +114,11 @@
         }
       }
       adapters = [...choices.values()];
+      providerCalls = listing.provider_calls;
       adapterListing = "loaded";
     } catch {
       adapters = [];
+      providerCalls = null;
       adapterListing = "failed";
     }
   }
@@ -117,7 +127,7 @@
   const modelIds = $derived(Object.keys(settings.models).filter((id) => settings.models[id].offered !== false).sort());
   const defaultModel = $derived(settings.models[settings.default_model] ?? null);
   onMount(() => {
-    void loadAdapters();
+    void loadPluginListing();
     const focused = focusProvider && settings.providers[focusProvider] ? focusProvider : null;
     selectedProvider = focused || settings.default_provider || providerIds[0] || "";
     if (selectedProvider) void loadModels();
@@ -167,7 +177,18 @@
     return JSON.stringify([id, discoveryFields(provider), providerCredentialRevisions[id] ?? 0, id in savedProviders]);
   }
   let discoveredFrom = $state<string | null>(null);
-  const listedCount = $derived(discoveredFrom === discoverySource(selectedProvider) && discovered ? discoveredModels.length : null);
+  // How many models the listing of a provider not yet saved names; nothing
+  // it names becomes a row until the provider is saved.
+  let unsavedListedCount = $state(0);
+  // What a saved provider's listing names, counted from the rows the page
+  // holds, so a read that adds or drops a model is counted with its rows.
+  const listedCount = $derived(discoveredFrom === discoverySource(selectedProvider) && discovered
+    ? selectedProvider in savedProviders
+      ? new Set(Object.values(settings.models)
+        .filter((model) => model.provider_id === selectedProvider && !model.missing_from_listing)
+        .map((model) => model.model_id)).size
+      : unsavedListedCount
+    : null);
   // Discover again after Settings accepts a changed endpoint or credential,
   // and as soon as a first provider is saved, so its models are offered
   // without anyone asking for its listing.
@@ -182,7 +203,6 @@
   async function loadModels(): Promise<void> {
     const request = ++discoveryRequest;
     const source = discoverySource(selectedProvider);
-    discoveredModels = [];
     discovered = false;
     discoveredFrom = source;
     if (!source) return;
@@ -207,7 +227,7 @@
       // gateway's change notice then brings them into this page.
       const response = await discoverModels(selectedProvider, undefined, discoveryDraft);
       if (request !== discoveryRequest || source !== discoverySource(selectedProvider)) return;
-      discoveredModels = response.models;
+      unsavedListedCount = response.models.length;
       discovered = true;
       error = null;
     } catch (err) {
@@ -328,7 +348,6 @@
       state_dir: null,
     };
     selectedProvider = id;
-    discoveredModels = [];
     error = null;
   }
 
@@ -355,7 +374,6 @@
       ...(kind.id === "Plugin" ? { adapter: draft.adapter } : {}),
     };
     selectedProvider = id;
-    discoveredModels = [];
     error = null;
     return null;
   }
@@ -433,10 +451,13 @@
 </script>
 
 <div class="provider-settings-surface">
+  {#if providerCalls}
+    <ProviderCallWrappers placement={providerCalls} />
+  {/if}
   <ProviderDefaultModel models={settings.models} providerName={providerDisplayName} {modelIds} defaultModel={settings.default_model} onselect={setDefaultModel} />
   <ProviderCreation kinds={offeredKinds} {adapters} onpick={pickProviderKind} onconnect={commitEndpointProvider} onclearerror={() => error = null} />
   {#if adapterListing === "failed"}
-    <p role="status">Could not list installed plugins. <button type="button" class="opt" onclick={() => void loadAdapters()}>Retry</button></p>
+    <p role="status">Could not list installed plugins or what stands around provider calls. <button type="button" class="opt" onclick={() => void loadPluginListing()}>Retry</button></p>
   {/if}
 
 {#each providerIds as id, ix (id)}
