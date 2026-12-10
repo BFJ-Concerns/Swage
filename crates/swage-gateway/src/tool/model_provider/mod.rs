@@ -399,7 +399,10 @@ impl super::Tool for ModelProviderTool {
                             actions.push("set_model_supports_tools");
                         }
                         if make_default {
+                            // Making a model the default is the owner's
+                            // choice, the model Swage chose included.
                             document.default_model.clone_from(&model);
+                            document.default_model_automatic = false;
                             document.default_provider.clone_from(&provider);
                             summary.push(format!("Default model set to {model}"));
                             actions.push("set_default_model");
@@ -659,6 +662,57 @@ mod tests {
             None
         );
         assert!(provider_changes(&state).await.is_empty());
+    }
+
+    /// Making the model Swage chose the default makes it the owner's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn making_swages_default_the_default_makes_it_the_owners() {
+        let (context, state, _session_id, _home) = configured_session().await;
+        crate::settings::change_settings(
+            &state,
+            crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+            crate::settings::SettingsEntity::Document,
+            |document| {
+                document.default_model_automatic = true;
+                Ok(crate::settings::SettingsEdit {
+                    action: "save_settings",
+                    summary: "left the default to Swage".into(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert!(state.active_config().models.default_is_automatic());
+
+        let dispatcher =
+            crate::tool::ToolDispatcher::allow_all([Arc::new(ModelProviderTool) as Arc<dyn Tool>]);
+        dispatcher
+            .dispatch(
+                NAME,
+                json!({
+                    "action": "update", "provider": "local", "model": "local:fast",
+                    "make_default": true
+                }),
+                &context,
+                context.agent_id(),
+            )
+            .await
+            .unwrap();
+        let config = state.active_config();
+        assert_eq!(config.models.default, "local:fast");
+        assert!(!config.models.default_is_automatic());
+        // The change is in the audit trail, though only whose choice the
+        // default is changed.
+        let changes = provider_changes(&state).await;
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(
+            changes[0].metadata["prior_state"]["default_model_automatic"],
+            true
+        );
+        assert_eq!(
+            changes[0].metadata["new_state"]["default_model_automatic"],
+            false
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

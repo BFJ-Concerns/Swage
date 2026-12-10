@@ -5,10 +5,13 @@
     providerName: (id: string) => string;
     modelIds: string[];
     defaultModel: string;
+    // Whether Swage chose the default from what is offered, the owner
+    // having chosen none.
+    automatic: boolean;
     onselect: (id: string) => void;
   }
 
-  let { models, providerName, modelIds, defaultModel, onselect }: Props = $props();
+  let { models, providerName, modelIds, defaultModel, automatic, onselect }: Props = $props();
   // A choice names its model and provider; where two providers share a
   // name, the provider's id tells their choices apart.
   const labels = $derived.by(() => {
@@ -31,6 +34,7 @@
   <div class="key">
     {settingsLabels["default_model"]}
     <small>The model selects the provider. There is no separate provider default.</small>
+    {#if automatic && defaultModel}<small class="automatic-default">Chosen by Swage from the models offered, and chosen again if that model stops being offered. Pick a model to make it your choice.</small>{/if}
   </div>
   <div class="val">
     {#each modelIds as id (id)}

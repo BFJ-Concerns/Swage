@@ -19,11 +19,17 @@
 //! names the model again. Each change is written through
 //! [`super::change_catalogue`], which records the provider's models before
 //! and after in the audit trail. A listing that cannot be read changes
-//! nothing, and the failure is logged.
+//! nothing, and the failure is logged. Reads are followed in the order they
+//! were asked for ([`ListingReads`]): one answered after a later read of the
+//! same provider has been followed is dropped, so a slow answer never puts
+//! back what a newer one replaced.
 //!
 //! A Codex provider's listing comes from its App Server, which a refresh
 //! does not start; it is followed when Settings discovers its models.
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
@@ -40,6 +46,40 @@ use crate::state::AppState;
 /// How often every provider's listing is read again.
 pub(crate) const REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
+/// The order in which listings were asked for, for each provider.
+#[derive(Debug, Default)]
+pub(crate) struct ListingReads {
+    asked: AtomicU64,
+    /// The latest read of each provider's listing to have been followed.
+    followed: Mutex<HashMap<String, u64>>,
+}
+
+/// One request for a provider's listing, ordered among every other.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ListingRead(u64);
+
+impl ListingReads {
+    /// Mark a listing request about to be sent.
+    pub(crate) fn begin(&self) -> ListingRead {
+        ListingRead(self.asked.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+
+    /// Whether `read` was asked for no earlier than the latest of
+    /// `provider_id`'s reads followed so far, marking it followed if so.
+    fn follow(&self, provider_id: &str, read: ListingRead) -> bool {
+        let mut followed = self
+            .followed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let latest = followed.entry(provider_id.to_owned()).or_default();
+        if read.0 < *latest {
+            return false;
+        }
+        *latest = read.0;
+        true
+    }
+}
+
 fn listing_entries(listing: &[DiscoveredModel]) -> Vec<(String, swage_config::ListedCapabilities)> {
     listing
         .iter()
@@ -51,21 +91,30 @@ fn listing_entries(listing: &[DiscoveredModel]) -> Vec<(String, swage_config::Li
 /// the audit trail. `queried` is the provider entry the listing was read
 /// from: where the saved provider no longer reaches the same endpoint by
 /// the time the listing is saved, it describes another endpoint's models
-/// and is dropped. Returns whether anything changed; a listing that matches
-/// what was saved writes nothing.
+/// and is dropped, as is a listing answered after a later `read` of the
+/// provider was followed. Returns whether anything changed; a listing that
+/// matches what was saved writes nothing.
 pub(crate) async fn follow_listing(
     state: &AppState,
     keys: &ProviderKeys,
+    read: ListingRead,
     provider_id: &str,
     queried: &swage_config::ProviderEndpointConfig,
     listing: &[DiscoveredModel],
 ) -> Result<bool, ApiError> {
-    let mut unchanged = state.active_config().models.listings;
-    if unchanged
-        .follow(provider_id, queried, listing_entries(listing))
-        .is_empty()
     {
-        return Ok(false);
+        // Judged under the configuration lock, against the listing as saved:
+        // an answer that changes nothing is still the provider's latest read
+        // followed, so an older answer arriving after it is dropped.
+        let _config_update = state.config_updates.lock().await;
+        let mut unchanged = state.active_config().models.listings;
+        if unchanged
+            .follow(provider_id, queried, listing_entries(listing))
+            .is_empty()
+        {
+            state.listing_reads.follow(provider_id, read);
+            return Ok(false);
+        }
     }
     let mut superseded = false;
     let mut changed = false;
@@ -85,6 +134,12 @@ pub(crate) async fn follow_listing(
                 superseded = true;
                 return Err(ApiError::conflict(format!(
                     "provider {provider_id} changed while its listing was read"
+                )));
+            }
+            if !state.listing_reads.follow(provider_id, read) {
+                superseded = true;
+                return Err(ApiError::conflict(format!(
+                    "a later read of provider {provider_id}'s listing was followed first"
                 )));
             }
             let changes: Vec<String> = listings
@@ -147,8 +202,8 @@ pub(crate) async fn refresh_every_listing(
             read = fetch_listing(state, keys, provider_id) => read,
         };
         if let Err(error) = match read {
-            Ok((provider, listing)) => {
-                follow_listing(state, keys, provider_id, &provider, &listing)
+            Ok((read, provider, listing)) => {
+                follow_listing(state, keys, read, provider_id, &provider, &listing)
                     .await
                     .map(|_| ())
             }
@@ -167,12 +222,20 @@ async fn fetch_listing(
     state: &AppState,
     keys: &ProviderKeys,
     provider_id: &str,
-) -> Result<(swage_config::ProviderEndpointConfig, Vec<DiscoveredModel>), ApiError> {
+) -> Result<
+    (
+        ListingRead,
+        swage_config::ProviderEndpointConfig,
+        Vec<DiscoveredModel>,
+    ),
+    ApiError,
+> {
     let config = state.active_config();
     let provider =
         provider_for_discovery(&state.config_root, &config.providers, provider_id).await?;
+    let read = state.listing_reads.begin();
     let listing = super::list_models(state, keys, provider_id, &provider, None).await?;
-    Ok((provider, listing))
+    Ok((read, provider, listing))
 }
 
 /// Follow every provider's listing as the gateway starts, then every
@@ -1073,6 +1136,88 @@ mod tests {
         server.abort();
     }
 
+    /// A listing answered after a later read of the same provider has been
+    /// followed is dropped: the older answer does not put back a model the
+    /// newer one no longer names.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listing_answered_after_a_later_read_is_dropped() {
+        let (state, _home) = configured("http://127.0.0.1:9/v1").await;
+        let queried = state.active_config().providers.entries["local"].clone();
+        let keys = ProviderKeys::new(&state.secret_manager);
+        let older = state.listing_reads.begin();
+        let newer = state.listing_reads.begin();
+        let named = |id: &str| DiscoveredModel {
+            id: id.into(),
+            listed: listed(id),
+        };
+
+        let followed = follow_listing(&state, &keys, newer, "local", &queried, &[named("fresh")])
+            .await
+            .unwrap();
+        assert!(followed, "the newer listing is followed");
+        let late = follow_listing(&state, &keys, older, "local", &queried, &[named("stale")])
+            .await
+            .unwrap();
+        assert!(!late, "the older listing, answered late, is dropped");
+        let config = state.active_config();
+        let listing = &config.models.listings.providers["local"].models;
+        assert!(listing.contains_key("fresh") && !listing.contains_key("stale"));
+
+        // A newer answer that changes nothing still outranks an older one.
+        let older = state.listing_reads.begin();
+        let newer = state.listing_reads.begin();
+        let same = follow_listing(&state, &keys, newer, "local", &queried, &[named("fresh")])
+            .await
+            .unwrap();
+        assert!(!same, "the newer listing changes nothing");
+        let late = follow_listing(&state, &keys, older, "local", &queried, &[named("stale")])
+            .await
+            .unwrap();
+        assert!(!late, "the older listing, answered after it, is dropped");
+        let config = state.active_config();
+        let listing = &config.models.listings.providers["local"].models;
+        assert!(listing.contains_key("fresh") && !listing.contains_key("stale"));
+    }
+
+    /// Settings counts what each provider's saved listing names, models
+    /// that answer no chat included and dropped ones left out, as each read
+    /// changes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settings_counts_what_the_saved_listing_names() {
+        let listing = Arc::new(Mutex::new(Some(json!({"data": [
+            {"id": "a"}, {"id": "embedder", "type": "embedding"}
+        ]}))));
+        let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+        let home = SwageHomeGuard::new();
+        write_owners_file(&home, &base_url, "");
+        let state = started_from_file(&home);
+        read_listing_again(&state).await;
+        let counts = |state: &AppState| {
+            let state = state.clone();
+            async move {
+                crate::settings::load_settings(&state)
+                    .await
+                    .unwrap()
+                    .listed_model_counts
+            }
+        };
+        assert_eq!(counts(&state).await.get("local"), Some(&2));
+        assert!(
+            !state
+                .active_config()
+                .models
+                .entries
+                .contains_key("local/embedder")
+        );
+
+        *listing.lock().unwrap() = Some(json!({"data": [
+            {"id": "a"}, {"id": "b", "type": "embedding"}, {"id": "c", "type": "rerank"}
+        ]}));
+        read_listing_again(&state).await;
+        assert_eq!(counts(&state).await.get("local"), Some(&3));
+        server.abort();
+    }
+
     /// A listing read from an endpoint the saved provider no longer reaches
     /// — the provider was edited while the listing was read — is dropped.
     #[tokio::test(flavor = "multi_thread")]
@@ -1088,6 +1233,7 @@ mod tests {
         let changed = follow_listing(
             &state,
             &ProviderKeys::new(&state.secret_manager),
+            state.listing_reads.begin(),
             "local",
             &queried,
             &listing,
@@ -1123,6 +1269,7 @@ mod tests {
             follow_listing(
                 &state,
                 &ProviderKeys::new(&state.secret_manager),
+                state.listing_reads.begin(),
                 "local",
                 &queried,
                 &listing
@@ -1187,6 +1334,7 @@ mod tests {
             follow_listing(
                 &state,
                 &ProviderKeys::new(&state.secret_manager),
+                state.listing_reads.begin(),
                 "local",
                 &queried,
                 &listing
@@ -1241,6 +1389,7 @@ mod tests {
         follow_listing(
             &state,
             &ProviderKeys::new(&state.secret_manager),
+            state.listing_reads.begin(),
             "local",
             &queried,
             &with_levels(true),
@@ -1270,6 +1419,7 @@ mod tests {
             follow_listing(
                 &state,
                 &ProviderKeys::new(&state.secret_manager),
+                state.listing_reads.begin(),
                 "local",
                 &queried,
                 &with_levels(false)
@@ -1329,8 +1479,12 @@ mod tests {
     }
 
     async fn read_listing_again(state: &AppState) {
-        let keys = ProviderKeys::new(&state.secret_manager);
-        refresh_every_listing(state, &keys, &CancellationToken::new()).await;
+        refresh_every_listing(
+            state,
+            &ProviderKeys::new(&state.secret_manager),
+            &CancellationToken::new(),
+        )
+        .await;
     }
 
     /// A listing read that changes nothing of the owner's leaves
@@ -1655,6 +1809,257 @@ mod tests {
         assert_eq!(config.models.default, "local/c");
         assert!(config.models.entries["local/c"].missing_from_listing);
         server.abort();
+    }
+
+    /// Picking in Settings the model that is already Swage's default makes
+    /// it the owner's: it is written to `config.toml` and stays when its
+    /// listing drops it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn picking_swages_default_in_settings_makes_it_the_owners() {
+        let listing = Arc::new(Mutex::new(Some(
+            json!({"data": [{"id": "a"}, {"id": "b"}]}),
+        )));
+        let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+        let home = SwageHomeGuard::new();
+        write_owners_file(&home, &base_url, "");
+        let state = started_from_file(&home);
+        read_listing_again(&state).await;
+        let page = crate::settings::load_settings(&state).await.unwrap();
+        assert_eq!(page.default_model, "local/a");
+        assert!(page.default_model_automatic);
+
+        let mut pick = super::super::saved_document(&page);
+        pick.model_baseline = Some(baseline_of(&page));
+        pick.default_model_automatic = false;
+        let saved = crate::settings::save_settings(&state, pick).await.unwrap();
+        assert!(!saved.default_model_automatic);
+        assert!(read_config_file(&home).contains("default = \"local/a\""));
+        let events = state.storage.list_audit_events().await.unwrap();
+        assert!(
+            events.iter().any(|event| {
+                event.metadata["prior_state"]["default_model_automatic"] == json!(true)
+                    && event.metadata["new_state"]["default_model_automatic"] == json!(false)
+            }),
+            "the pick is recorded as the owner taking the default"
+        );
+
+        *listing.lock().unwrap() = Some(json!({"data": [{"id": "b"}]}));
+        read_listing_again(&state).await;
+        assert_eq!(state.active_config().models.default, "local/a");
+        assert_eq!(
+            started_from_file(&home).active_config().models.default,
+            "local/a"
+        );
+        server.abort();
+    }
+
+    /// While Swage's default is in force, a save neither takes it for the
+    /// owner's nor loses a default written into `config.toml` by hand and
+    /// not yet loaded; and a save about something else leaves the default
+    /// provider as the owner set it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_save_leaves_swages_default_swages_and_the_owners_lines_as_written() {
+        let listing = Arc::new(Mutex::new(Some(
+            json!({"data": [{"id": "a"}, {"id": "b"}]}),
+        )));
+        let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+        let home = SwageHomeGuard::new();
+        let provider_only = format!(
+            "[providers.entries.local]\nprotocol = \"openai\"\nbase_url = \"{base_url}\"\n"
+        );
+        std::fs::write(home.path().join("config.toml"), &provider_only).unwrap();
+        let state = started_from_file(&home);
+        read_listing_again(&state).await;
+        assert!(state.active_config().models.default_is_automatic());
+
+        // A save from the page about something else.
+        let page = crate::settings::load_settings(&state).await.unwrap();
+        let mut rename = super::super::saved_document(&page);
+        rename.model_baseline = Some(baseline_of(&page));
+        rename.providers.get_mut("local").unwrap().display_name = Some("Local".into());
+        crate::settings::save_settings(&state, rename)
+            .await
+            .unwrap();
+        let reloaded = started_from_file(&home).active_config();
+        assert!(
+            reloaded.providers.default.is_empty(),
+            "the default provider is not written: {}",
+            read_config_file(&home)
+        );
+        assert!(reloaded.models.default_is_automatic());
+
+        // A default written by hand, then a save before any restart.
+        let mut file: toml::Table = read_config_file(&home).parse().unwrap();
+        file.entry("models")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+            .unwrap()
+            .insert("default".into(), "local/b".into());
+        std::fs::write(home.path().join("config.toml"), file.to_string()).unwrap();
+        save_edit(&state, |document| {
+            document.providers.get_mut("local").unwrap().display_name = Some("Mine".into());
+        })
+        .await
+        .unwrap();
+        let running = state.active_config();
+        assert_eq!(running.models.default, "local/a");
+        assert!(running.models.default_is_automatic());
+        assert_eq!(
+            started_from_file(&home).active_config().models.default,
+            "local/b",
+            "the hand-written default is kept for the next start"
+        );
+        server.abort();
+    }
+
+    /// With providers `local` and `local/sub`, the key `local/sub/alpha`
+    /// could be either one's model. A default written by hand under that
+    /// key with no row is refused at start whichever listing names it; one
+    /// picked in Settings is written with its row, and stays the model
+    /// picked when the other provider's listing comes to name the key too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_default_key_two_providers_could_write_is_settled_by_its_row() {
+        let outer = Arc::new(Mutex::new(Some(json!({"data": [{"id": "beta"}]}))));
+        let inner = Arc::new(Mutex::new(Some(json!({"data": [{"id": "alpha"}]}))));
+        let (outer_url, outer_server) = listing_endpoint(Arc::clone(&outer)).await;
+        let (inner_url, inner_server) = listing_endpoint(Arc::clone(&inner)).await;
+        let home = SwageHomeGuard::new();
+        let providers = format!(
+            "[providers.entries.local]\nprotocol = \"openai\"\nbase_url = \"{outer_url}\"\n\n\
+             [providers.entries.\"local/sub\"]\nprotocol = \"openai\"\nbase_url = \"{inner_url}\"\n"
+        );
+        std::fs::write(home.path().join("config.toml"), &providers).unwrap();
+        let state = started_from_file(&home);
+        read_listing_again(&state).await;
+
+        std::fs::write(
+            home.path().join("config.toml"),
+            format!("[models]\ndefault = \"local/sub/alpha\"\n\n{providers}"),
+        )
+        .unwrap();
+        let refused = swage_config::load_resolved_config_from(
+            home.path(),
+            &ScopeLocation::General,
+            "default",
+        )
+        .expect_err("a default the listing alone would decide is refused");
+        assert!(refused.to_string().contains("local/sub"), "{refused}");
+
+        // Picked in Settings instead, the default is written with its row.
+        std::fs::write(home.path().join("config.toml"), &providers).unwrap();
+        save_edit(&state, |document| {
+            document.default_model = "local/sub/alpha".into();
+        })
+        .await
+        .unwrap();
+        let state = started_from_file(&home);
+        *outer.lock().unwrap() = Some(json!({"data": [{"id": "beta"}, {"id": "sub/alpha"}]}));
+        read_listing_again(&state).await;
+        let config = state.active_config();
+        let default = &config.models.entries[&config.models.default];
+        assert_eq!(
+            (
+                config.models.default.as_str(),
+                default.provider_id.as_str(),
+                default.model_id.as_str()
+            ),
+            ("local/sub/alpha", "local/sub", "alpha")
+        );
+        outer_server.abort();
+        inner_server.abort();
+    }
+
+    /// A default written into `config.toml` by hand with a row of its own,
+    /// and not yet loaded, while Swage's default runs, blocks neither a
+    /// listing read nor a save about something else: the read leaves the
+    /// file as written, and the next start takes the hand-written default.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hand_written_default_not_yet_loaded_blocks_no_read_or_save() {
+        let listing = Arc::new(Mutex::new(Some(
+            json!({"data": [{"id": "alpha"}, {"id": "beta"}]}),
+        )));
+        let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+        let home = SwageHomeGuard::new();
+        write_owners_file(&home, &base_url, "");
+        let state = started_from_file(&home);
+        read_listing_again(&state).await;
+        assert!(state.active_config().models.default_is_automatic());
+
+        let edited = write_owners_file(
+            &home,
+            &base_url,
+            "[models]\ndefault = \"my-choice\"\n\n\
+             [models.entries.my-choice]\nprovider_id = \"local\"\nmodel_id = \"beta\"\n",
+        );
+        *listing.lock().unwrap() =
+            Some(json!({"data": [{"id": "alpha"}, {"id": "beta"}, {"id": "new-model"}]}));
+        read_listing_again(&state).await;
+        assert!(
+            state
+                .active_config()
+                .models
+                .entries
+                .contains_key("local/new-model"),
+            "the listing was followed"
+        );
+        assert_eq!(read_config_file(&home), edited, "the read leaves the file");
+        assert_eq!(
+            started_from_file(&home).active_config().models.default,
+            "my-choice"
+        );
+
+        save_edit(&state, |document| {
+            document.providers.get_mut("local").unwrap().display_name = Some("Mine".into());
+        })
+        .await
+        .expect("a save about something else is taken");
+        swage_config::load_resolved_config_from(home.path(), &ScopeLocation::General, "default")
+            .expect("the file the save wrote loads");
+        server.abort();
+    }
+
+    /// A diagnosis setting naming a model the listing has since dropped
+    /// refuses no save that leaves the setting be.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_diagnosis_model_gone_from_the_listing_refuses_no_other_save() {
+        let listing = Arc::new(Mutex::new(Some(
+            json!({"data": [{"id": "a"}, {"id": "b"}]}),
+        )));
+        let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+        let home = SwageHomeGuard::new();
+        write_owners_file(&home, &base_url, "");
+        read_listing_again(&started_from_file(&home)).await;
+        write_owners_file(
+            &home,
+            &base_url,
+            "[context]\ndiagnosis_reader_model = \"local/b\"\n",
+        );
+        let state = started_from_file(&home);
+        *listing.lock().unwrap() = Some(json!({"data": [{"id": "a"}]}));
+        read_listing_again(&state).await;
+        assert!(!state.active_config().models.entries.contains_key("local/b"));
+
+        save_edit(&state, |document| {
+            document.providers.get_mut("local").unwrap().display_name = Some("Mine".into());
+        })
+        .await
+        .expect("a save that leaves diagnosis be is taken");
+        assert!(read_config_file(&home).contains("diagnosis_reader_model = \"local/b\""));
+        server.abort();
+    }
+
+    fn baseline_of(
+        page: &swage_protocol::client::settings::SettingsResponse,
+    ) -> swage_protocol::client::settings::ModelCatalogueBaseline {
+        let document = super::super::saved_document(page);
+        swage_protocol::client::settings::ModelCatalogueBaseline {
+            default_provider: document.default_provider,
+            providers: document.providers,
+            default_model: document.default_model,
+            default_model_automatic: document.default_model_automatic,
+            models: document.models,
+            generation_presets: document.generation_presets,
+        }
     }
 
     /// A default the owner writes into `config.toml` is theirs even where it

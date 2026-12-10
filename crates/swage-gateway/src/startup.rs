@@ -152,7 +152,7 @@ pub async fn run_gateway_holding(
             config: &config,
         },
     );
-
+    log_default_model(&config.models);
     if let Err(problem) = ensure_managed_secret_key(&root) {
         eprintln!("{problem}");
         std::process::exit(1);
@@ -852,6 +852,29 @@ pub(crate) fn voice_route(
         default_provider_model(config)
             .map(|(provider, model)| (provider, model.provider_id.as_str())),
     )
+}
+
+/// Say in the log which default model the start settled, and on whose word.
+fn log_default_model(models: &swage_config::ModelCatalogConfig) {
+    let model = &models.default;
+    if model.is_empty() {
+        warn!("no model is offered, so there is no default model");
+    } else if models.default_is_automatic() {
+        info!(
+            %model,
+            "config.toml sets no default model; Swage chose this one from what the providers' listings offer"
+        );
+    } else if models
+        .default_model()
+        .is_some_and(|row| row.missing_from_listing)
+    {
+        warn!(
+            %model,
+            "the default model config.toml sets is not in its provider's saved listing; it is served as set until the listing is read again"
+        );
+    } else {
+        info!(%model, "default model as config.toml sets it");
+    }
 }
 
 fn default_provider_model(
