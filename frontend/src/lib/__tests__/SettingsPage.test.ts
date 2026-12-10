@@ -445,6 +445,24 @@ describe("SettingsPage", () => {
     expect(select.selectedOptions[0].textContent).toBe("On");
   });
 
+  it("names a reasoning switch's listed default as off or on, not as a level", async () => {
+    const settings = configuredProvider();
+    const model = "proxy:MixedCase-Model";
+    settings.model_effort_choices[model] = { levels: ["off"], switch_on: "medium" };
+    settings.models[model].listed = { default_effort: "high" };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const select = () => document.querySelector<HTMLSelectElement>(`select[aria-label="Default effort for ${model}"]`)!;
+    expect(Array.from(select().options).map(option => option.textContent)).toEqual(["From listing (On)", "Off", "On"]);
+    unmount(component);
+    document.body.innerHTML = "";
+    settings.models[model].listed = { default_effort: "off" };
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    expect(select().options[0].textContent).toBe("From listing (Off)");
+  });
+
   it("shows and saves whether a model's earlier reasoning is sent back", async () => {
     const settings = configuredProvider("stored");
     settings.models["proxy:MixedCase-Model"].capabilities = { reasoning_replay: "tool_rounds", effort: null };

@@ -618,7 +618,7 @@ specific first; a value one format gives is not replaced by another:
 |---|---|---|
 | llama-swap model metadata | `meta.llamaswap` on each entry | `name`; `input` (a list naming `image` for a model that reads images; one without `text` marks a model that answers no chat); `type` (`embedding`, `rerank`, `asr`, `tts` and the like mark a model that answers no chat); `context`; `output`; `tools`; `reasoning` (false for a model that does not reason); `reasoning_levels` (a list, or one comma-separated string); `reasoning_default`; `reasoning_key`, the chat-template field the level goes in; `reasoning_toggle`, the chat-template field that switches reasoning on or off; `reasoning_replay` (`always`, `tool_rounds` or `never`) |
 | OpenRouter | `architecture`, `top_provider`, `supported_parameters` and `reasoning` on each entry | Images from `architecture.input_modalities`; tools from `supported_parameters` naming `tools`; context window and output limit from `top_provider.context_length` and `top_provider.max_completion_tokens`; levels and the default level from `reasoning.supported_efforts` and `reasoning.default_effort`, switchable off unless `reasoning.mandatory` is true; a model with no text among `architecture.output_modalities` (or after the `->` of `architecture.modality`) or `input_modalities` answers no chat |
-| A listing that says a model reasons and names no levels | Chutes's `supported_features` or OpenRouter's `supported_parameters` naming `reasoning`, or Phala's `reasoning.default_enabled` | That the model reasons, with a reasoning switch; where `reasoning.mandatory` is true (said with or without the other signals), no effort control, so no request switches it off. On an `openrouter` provider the switch goes in OpenRouter's own `reasoning.enabled`; on an `openai` one, which documents no such field, it is carried only once a request field for it is named, by the owner or a listing |
+| A listing that says a model reasons and names no levels | Chutes's `supported_features` or OpenRouter's `supported_parameters` naming `reasoning`, or Phala's `reasoning.default_enabled` | That the model reasons, with a reasoning switch that starts on or off as `default_enabled` says, where it says; a model whose levels Swage documents for its id (an OpenAI reasoning model, say) keeps those levels in place of the switch; where `reasoning.mandatory` is true (said with or without the other signals), no effort control, so no request switches it off. On an `openrouter` provider the switch goes in OpenRouter's own `reasoning.enabled`; on an `openai` one, which documents no such field, it is carried only once a request field for it is named, by the owner or a listing |
 | Any OpenAI-compatible server | The entry itself | `name`, the context window from `context_length`, `context_window` or `max_model_len`, and the model's kind from `type` where a server names it (`chat`, `language` or `code` answer chat; `embedding`, `rerank`, `transcribe`, `moderation`, `image` and the like do not) |
 
 Effort levels are read by Swage's names (`minimal`, `low`, `medium`,
@@ -751,10 +751,11 @@ is switched on through OpenRouter's `reasoning.enabled`, and switched off
 as a level, with `none` in `reasoning_effort`.
 Since a switched-on model serves none of the named levels, Settings offers
 its default effort as **Off** or **On** (On is saved as `medium`, and a
-level saved earlier is kept and shown as On), `model_list` and
-`model_provider` give it `effort_switches_reasoning: true` beside
-`effort_levels: ["off"]`, a workflow call's attempt records no level for
-it, and a call's `minEffort` refuses it unless the floor is `off`. A
+level saved earlier is kept and shown as On), `model_list` gives it `effort_switches_reasoning: true`
+beside `effort_levels: ["off"]` and `model_provider` gives it
+`effort_switches_reasoning: true`, a workflow call's attempt records no level for
+it, and a call that sets an effort other than `off` is refused by any
+`minEffort` above `off`. A
 listing's default for a switch is kept, and `model_provider` lists a
 default effort as a turn starting on the model is served it: a level the
 model lacks as its clamp, and null beside its source where no request
@@ -777,8 +778,9 @@ switch = { key = "enable_thinking", placement = "chat_template_kwargs" }
 refuses effort fields on any other protocol, a field that would overwrite
 one the request already carries, and a switch-only control whose own
 fields name no switch. A switch-only control that names no fields of its
-own takes its switch field from the provider's listing, and is served no
-effort control while no listing names one. A turn's effort record names, under `parameters`, the fields the
+own takes its switch field from the provider's listing; on an `openai`
+provider it is served no effort control while no listing names one, and on
+an `openrouter` provider it is switched through `reasoning.enabled`. A turn's effort record names, under `parameters`, the fields the
 model names for its effort; which of them a request writes follows from the
 control the record gives (a switched-off model with a switch field is sent
 only the switch, for instance), and a level the model names no field for
