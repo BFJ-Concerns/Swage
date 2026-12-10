@@ -9,7 +9,7 @@ use swage_storage::model::{
 };
 use swage_storage::store::{
     MessageStore, ProviderRoundStore, SessionStore, ThreadStore, ToolCallStore, TopicStore,
-    TurnStore,
+    TurnStore, started_call_settlement,
 };
 use uuid::Uuid;
 
@@ -36,7 +36,17 @@ struct BranchTurn {
     notices: Vec<String>,
     round_text: Vec<String>,
     reasoning: usize,
-    calls: Vec<(String, Option<String>, Option<String>)>,
+    calls: Vec<BranchCall>,
+}
+
+#[derive(Debug, PartialEq)]
+struct BranchCall {
+    call_id: String,
+    result: Option<String>,
+    replay: Option<String>,
+    status: Option<String>,
+    duration_ms: Option<i64>,
+    execution: Option<swage_protocol::client::conversation::ToolExecution>,
 }
 
 trait BranchStore:
@@ -184,14 +194,12 @@ async fn branch_contents(
         .create_branch(thread_id, message_id, before)
         .await
         .unwrap();
-    let turns = storage
-        .list_turns_by_thread(branch.child_thread_id)
-        .await
-        .unwrap();
-    let mut messages = storage
-        .list_messages_by_thread(branch.child_thread_id)
-        .await
-        .unwrap();
+    contents(storage, branch.child_thread_id).await
+}
+
+async fn contents(storage: &dyn BranchStore, thread_id: Uuid) -> BranchContents {
+    let turns = storage.list_turns_by_thread(thread_id).await.unwrap();
+    let mut messages = storage.list_messages_by_thread(thread_id).await.unwrap();
     messages.sort_by_key(|message| message.position);
     let mut turn_contents = Vec::new();
     for turn in &turns {
@@ -205,7 +213,14 @@ async fn branch_contents(
                     .model_result
                     .as_deref()
                     .map(|replay| comparable_replay(replay, &call));
-                (call.call_id, call.result, replay)
+                BranchCall {
+                    call_id: call.call_id,
+                    result: call.result,
+                    replay,
+                    status: call.status,
+                    duration_ms: call.duration_ms,
+                    execution: call.execution,
+                }
             })
             .collect();
         let round_text = storage
@@ -371,17 +386,15 @@ async fn batched_turn(storage: &dyn BranchStore, topic_id: Uuid) -> (Uuid, Vec<U
     (thread.id, messages)
 }
 
-/// One turn that ended without finishing after its only reply: either
-/// incomplete, with a delivered account of why written after the reply, or
-/// stopped, with the call it had running settled as cancelled after the
-/// reply. Returns the thread and the reply's id.
+/// A turn with a running call, a reply and, for an incomplete turn, two
+/// delivered notices. The source call can settle after the reply or remain
+/// open. Returns the thread, turn, and reply or notice anchors in order.
 async fn ended_turn(
     storage: &dyn BranchStore,
     topic_id: Uuid,
-    ending: Option<&str>,
-) -> (Uuid, Uuid) {
-    use swage_storage::store::{CANCELLED_TOOL_RESULT, CANCELLED_TOOL_STATUS};
-
+    state: TurnState,
+    settle_source_call: bool,
+) -> (Uuid, Uuid, Vec<Uuid>) {
     let session = storage
         .create_session(swage_storage::fixtures::new_session(topic_id))
         .await
@@ -405,29 +418,27 @@ async fn ended_turn(
         })
         .await
         .unwrap();
-    if ending.is_none() {
-        storage
-            .create_tool_call(NewToolCall {
-                execution: None,
-                turn_id: turn.id,
-                agent_id: session.agent_id.clone(),
-                call_id: "running".into(),
-                tool: "file_read".into(),
-                arguments: "{}".into(),
-                result: None,
-                model_result: None,
-                status: None,
-                duration_ms: None,
-                truncated: false,
-                total_bytes: None,
-                provider_round: 0,
-                position: 0,
-                parent_call_id: None,
-                display_summary: None,
-            })
-            .await
-            .unwrap();
-    }
+    storage
+        .create_tool_call(NewToolCall {
+            execution: None,
+            turn_id: turn.id,
+            agent_id: session.agent_id.clone(),
+            call_id: "running".into(),
+            tool: "file_read".into(),
+            arguments: "{}".into(),
+            result: None,
+            model_result: None,
+            status: None,
+            duration_ms: None,
+            truncated: false,
+            total_bytes: None,
+            provider_round: 0,
+            position: 0,
+            parent_call_id: None,
+            display_summary: None,
+        })
+        .await
+        .unwrap();
     let reply = storage
         .create_message(NewMessage {
             turn_id: Some(turn.id),
@@ -436,36 +447,40 @@ async fn ended_turn(
         })
         .await
         .unwrap();
-    if let Some(ending) = ending {
+    let mut anchors = vec![reply.id];
+    if state == TurnState::Incomplete {
+        for (index, text) in ["The reply stopped early.", "Output token limit reached."]
+            .into_iter()
+            .enumerate()
+        {
+            let notice = storage
+                .create_message(NewMessage {
+                    turn_id: Some(turn.id),
+                    agent_id: session.agent_id.clone(),
+                    origin: swage_storage::MessageOrigin::Platform,
+                    delivered: true,
+                    ..swage_storage::fixtures::new_message(
+                        thread.id,
+                        Role::User,
+                        text,
+                        i32::try_from(index + 1).unwrap(),
+                    )
+                })
+                .await
+                .unwrap();
+            anchors.push(notice.id);
+        }
+    }
+    if settle_source_call {
+        let (result, status) = started_call_settlement(&state);
         storage
-            .create_message(NewMessage {
-                turn_id: Some(turn.id),
-                agent_id: session.agent_id.clone(),
-                origin: swage_storage::MessageOrigin::Platform,
-                delivered: true,
-                ..swage_storage::fixtures::new_message(thread.id, Role::User, ending, 1)
-            })
-            .await
-            .unwrap();
-    } else {
-        storage
-            .settle_started_tool_calls(turn.id, CANCELLED_TOOL_RESULT, CANCELLED_TOOL_STATUS)
+            .settle_started_tool_calls(turn.id, result, status)
             .await
             .unwrap();
     }
     storage.update_response(turn.id, "partial").await.unwrap();
-    storage
-        .update_turn_state(
-            turn.id,
-            if ending.is_some() {
-                TurnState::Incomplete
-            } else {
-                TurnState::Cancelled
-            },
-        )
-        .await
-        .unwrap();
-    (thread.id, reply.id)
+    storage.update_turn_state(turn.id, state).await.unwrap();
+    (thread.id, turn.id, anchors)
 }
 
 fn native_reasoning() -> swage_core::NativeReasoning {
@@ -488,13 +503,6 @@ async fn cuts(storage: &dyn BranchStore, topic_id: Uuid) -> Vec<BranchContents> 
     for message in 0..4 {
         let (thread_id, messages) = batched_turn(storage, topic_id).await;
         branches.push(branch_contents(storage, thread_id, messages[message], false).await);
-    }
-    for ending in [
-        Some("The reply stopped early: output token limit reached."),
-        None,
-    ] {
-        let (thread_id, reply) = ended_turn(storage, topic_id, ending).await;
-        branches.push(branch_contents(storage, thread_id, reply, false).await);
     }
     branches
 }
@@ -530,7 +538,7 @@ async fn the_mock_branches_a_thread_as_sqlite_does() {
     assert_eq!(interim.reasoning, 1);
     assert_eq!(interim.notices, ["the first check failed"]);
     assert_eq!(interim.calls.len(), 1);
-    assert!(interim.calls[0].1.is_some());
+    assert!(interim.calls[0].result.is_some());
     // Work recorded after the final reply makes even that cut a prefix.
     let last = &expected[7].turns[0];
     assert_eq!(last.state, TurnState::BranchPrefix);
@@ -538,19 +546,83 @@ async fn the_mock_branches_a_thread_as_sqlite_does() {
     assert_eq!(last.round_text, ["Looking."]);
     assert_eq!(last.calls.len(), 2);
     // A copied call's replay points at the branch's copy of the call.
-    let replay = last.calls[0].2.as_deref().unwrap();
+    let replay = last.calls[0].replay.as_deref().unwrap();
     let replay: CompactToolReplay = serde_json::from_str(replay).unwrap();
     assert_eq!(
         replay.full_result_ref.as_deref(),
         Some("tool_call:<turn>:made-with-result:<record>:result")
     );
-    // A cut at the final reply keeps how the turn ended: an incomplete
-    // turn's account after the reply, and a stopped turn's cancelled call.
-    let incomplete = &expected[8];
-    assert_eq!(incomplete.turns[0].state, TurnState::Incomplete);
-    assert_eq!(incomplete.messages.len(), 2);
-    assert_eq!(incomplete.messages[1].3, Some(0));
-    let stopped = &expected[9].turns[0];
-    assert_eq!(stopped.state, TurnState::Cancelled);
-    assert_eq!(stopped.calls.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_mock_copies_ending_and_call_settlement_as_sqlite_does() {
+    let sqlite = SqliteStorage::in_memory().unwrap();
+    let mock = MockStorage::new();
+    let sqlite_topic = sqlite.general_scope().await.unwrap().id;
+    let mock_topic = mock.general_scope().await.unwrap().id;
+
+    for state in [
+        TurnState::Completed,
+        TurnState::Refused,
+        TurnState::Incomplete,
+        TurnState::Interrupted,
+        TurnState::Failed,
+        TurnState::Cancelled,
+    ] {
+        for settle_source_call in [false, true] {
+            let (sqlite_thread, sqlite_turn, sqlite_anchors) =
+                ended_turn(&sqlite, sqlite_topic, state.clone(), settle_source_call).await;
+            let (mock_thread, mock_turn, mock_anchors) =
+                ended_turn(&mock, mock_topic, state.clone(), settle_source_call).await;
+            for (index, (&sqlite_anchor, &mock_anchor)) in
+                sqlite_anchors.iter().zip(&mock_anchors).enumerate()
+            {
+                for (before, held) in [(false, false), (false, true), (true, false)] {
+                    let sqlite_branch = sqlite
+                        .create_branch_beside(
+                            sqlite_thread,
+                            sqlite_anchor,
+                            before,
+                            held.then_some(sqlite_turn),
+                        )
+                        .await
+                        .unwrap();
+                    let mock_branch = mock
+                        .create_branch_beside(
+                            mock_thread,
+                            mock_anchor,
+                            before,
+                            held.then_some(mock_turn),
+                        )
+                        .await
+                        .unwrap();
+                    let expected = contents(&sqlite, sqlite_branch.child_thread_id).await;
+                    let actual = contents(&mock, mock_branch.child_thread_id).await;
+                    assert_eq!(
+                        actual, expected,
+                        "{state}, source settled {settle_source_call}, anchor {index}, before {before}, held {held}"
+                    );
+                    if !before && !held {
+                        let turn = &actual.turns[0];
+                        let (result, status) = started_call_settlement(&state);
+                        assert_eq!(turn.state, state);
+                        assert_eq!(actual.messages.len(), mock_anchors.len());
+                        assert_eq!(turn.calls[0].status.as_deref(), Some(status));
+                        assert_eq!(turn.calls[0].result.as_deref(), Some(result));
+                    } else if before && index == 0 {
+                        assert!(actual.turns.is_empty());
+                    } else {
+                        assert_eq!(actual.turns[0].state, TurnState::BranchPrefix);
+                        assert!(actual.turns[0].calls[0].status.is_none());
+                    }
+                }
+            }
+            let source_call = mock
+                .list_tool_calls_by_turn(mock_turn)
+                .await
+                .unwrap()
+                .remove(0);
+            assert_eq!(source_call.status.is_some(), settle_source_call);
+        }
+    }
 }

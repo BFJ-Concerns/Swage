@@ -23,7 +23,7 @@ use swage_storage::store::{
     ApprovalStore, AttachmentStore, BackgroundJobStore, ChannelLinkStore, ContextSnapshotStore,
     DeviceStore, MaterialStore, MessageStore, PluginStore, ScheduleStore, SessionStore,
     SkillActivationStore, ThreadStore, ToolCallStore, TopicStore, TurnGraphStore, TurnStore,
-    WorkspaceAttachmentStore,
+    WorkspaceAttachmentStore, started_call_settled_record, started_call_settlement,
 };
 use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
@@ -649,39 +649,29 @@ struct BranchedTurn {
 }
 
 impl InMemoryDb {
-    /// Copy the parent turn `turn_id` onto the branch thread as the SQLite
-    /// store does, returning the copy's id, or `None` where the store leaves
-    /// the turn behind (a live request whose reply is not in the prefix).
-    ///
-    /// The turn keeps its recorded outcome only when every message it wrote
-    /// is in the prefix and it recorded nothing after the cut: no tool call
-    /// made or settled, no provider round text, no step-failure notice. A
-    /// cut that includes the turn's final reply also keeps the ending
-    /// recorded after it: an incomplete turn's delivered account of why it
-    /// ended, which the copy carries (`carries_ending`), and a stopped
-    /// turn's running calls settled as cancelled. Otherwise it becomes a branch prefix carrying the reply the prefix
-    /// holds, the request text of the inputs the prefix holds, and the work
-    /// recorded by the cut: tool calls made by then, with results settled by
-    /// then, provider round text and reasoning, and step-failure notices.
+    /// Copy a turn whose reply or recorded request survives the cut. The
+    /// anchor turn can retain its ending account and call settlements.
+    /// A turn still held by the conversation can only become a prefix.
     fn branch_turn(
         &mut self,
         turn_id: Uuid,
         child_thread_id: Uuid,
         last_position: i32,
         through: chrono::DateTime<chrono::Utc>,
-        inclusive: bool,
+        is_inclusive_anchor_turn: bool,
+        is_unsettled: bool,
     ) -> Option<BranchedTurn> {
         let parent = self.turns.get(&turn_id)?.clone();
         let mut written: Vec<&Message> = self
             .messages
             .iter()
-            .filter(|message| message.turn_id == Some(turn_id))
+            .filter(|message| {
+                message.thread_id == parent.thread_id && message.turn_id == Some(turn_id)
+            })
             .collect();
         written.sort_by_key(|message| message.position);
-        let (retained, beyond): (Vec<&Message>, Vec<&Message>) =
-            written.iter().copied().partition(|message| {
-                message.thread_id == parent.thread_id && message.position <= last_position
-            });
+        let retained_count = written.partition_point(|message| message.position <= last_position);
+        let (retained, beyond) = written.split_at(retained_count);
         let retained_reply = retained
             .iter()
             .rev()
@@ -690,16 +680,15 @@ impl InMemoryDb {
         if !parent.state.is_terminal() && retained_reply.is_none() {
             return None;
         }
-        let anchor_is_reply = inclusive
-            && retained.last().is_some_and(|message| {
-                message.position == last_position && message.role == Role::Assistant
-            });
-        let is_ending_account = |message: &Message| {
-            anchor_is_reply
-                && parent.state == TurnState::Incomplete
-                && message.origin == swage_storage::MessageOrigin::Platform
-                && message.delivered
-        };
+        let reaches_settlement = is_inclusive_anchor_turn
+            && retained_reply.is_some()
+            && swage_storage::model::ending_account_start(&written, |message| {
+                swage_storage::model::TurnRow {
+                    reply: message.role == Role::Assistant,
+                    origin: message.origin,
+                    delivered: message.delivered,
+                }
+            }) <= retained_count;
         let is_request = |message: &Message| message.role == Role::User && !message.delivered;
         let omitted_input = beyond.iter().any(|message| is_request(message));
         let (user_input, inbound_audit) = if omitted_input {
@@ -722,11 +711,6 @@ impl InMemoryDb {
             .get(&turn_id)
             .cloned()
             .unwrap_or_default();
-        let settled_by_stop = |call: &ToolCallRecord| {
-            anchor_is_reply
-                && parent.state == TurnState::Cancelled
-                && call.status.as_deref() == Some(swage_storage::store::CANCELLED_TOOL_STATUS)
-        };
         let later_activity = self.tool_calls.iter().any(|call| {
             call.turn_id == turn_id
                 && (call.created_at > through
@@ -734,22 +718,26 @@ impl InMemoryDb {
                         .tool_call_settled_at
                         .get(&call.id)
                         .is_some_and(|settled| *settled > through)
-                        && !settled_by_stop(call)))
+                        && !reaches_settlement))
         }) || self
             .provider_round_text_recorded_at
             .iter()
             .any(|((turn, _), recorded)| *turn == turn_id && *recorded > through)
             || notice_times.iter().any(|recorded| *recorded > through);
-        let ends_on_reply = retained.last().is_some_and(|message| {
-            message.role == Role::Assistant
+        let ends_on_reply = retained_reply.as_ref().is_some_and(|reply| {
+            (reaches_settlement
+                || retained
+                    .last()
+                    .is_some_and(|last| last.role == Role::Assistant))
                 && parent
                     .assistant_response
                     .as_ref()
-                    .is_none_or(|text| text == &message.content)
+                    .is_none_or(|text| text == reply)
         });
         let keeps_turn_outcome = parent.state.is_terminal()
             && parent.state != TurnState::BranchPrefix
-            && beyond.iter().all(|message| is_ending_account(message))
+            && !is_unsettled
+            && (reaches_settlement || beyond.is_empty())
             && !later_activity
             && (parent.completed_at.is_some_and(|ended| ended <= through) || ends_on_reply);
         let keeps_activity = keeps_turn_outcome || retained_reply.is_some();
@@ -812,11 +800,15 @@ impl InMemoryDb {
             self.copy_tool_calls_for_branch(turn_id, child_turn_id, cut);
             self.copy_round_replies_for_branch(turn_id, child_turn_id, cut);
         }
+        if keeps_turn_outcome {
+            let settled_at = parent
+                .completed_at
+                .map_or(through, |ended| ended.min(through));
+            self.settle_branch_calls(child_turn_id, &parent.state, settled_at);
+        }
         Some(BranchedTurn {
             id: child_turn_id,
-            carries_ending: keeps_turn_outcome
-                && anchor_is_reply
-                && parent.state == TurnState::Incomplete,
+            carries_ending: keeps_turn_outcome && reaches_settlement,
         })
     }
 
@@ -873,6 +865,38 @@ impl InMemoryDb {
                 self.tool_call_settled_at.insert(id, settled_at);
             }
             self.tool_calls.push(copy);
+        }
+    }
+
+    /// Record missing results on a copy that keeps its turn's ending.
+    fn settle_branch_calls(
+        &mut self,
+        child_turn_id: Uuid,
+        state: &TurnState,
+        settled_at: chrono::DateTime<chrono::Utc>,
+    ) {
+        let (result, status) = started_call_settlement(state);
+        for call in self
+            .tool_calls
+            .iter_mut()
+            .filter(|call| call.turn_id == child_turn_id && call.status.is_none())
+        {
+            let (model_result, execution) = started_call_settled_record(
+                child_turn_id,
+                &call.call_id,
+                call.id,
+                call.execution.take(),
+                result,
+                status,
+            );
+            call.result = Some(result.to_owned());
+            call.model_result = Some(model_result);
+            call.status = Some(status.to_owned());
+            call.duration_ms = Some(0);
+            call.truncated = false;
+            call.total_bytes = None;
+            call.execution = execution;
+            self.tool_call_settled_at.insert(call.id, settled_at);
         }
     }
 
@@ -2635,8 +2659,7 @@ impl ThreadStore for MockStorage {
         parent_thread_id: Uuid,
         branched_from_message_id: Uuid,
         before: bool,
-        // The mock copies no turn records, so no turn's ending is copied.
-        _unsettled_turn: Option<Uuid>,
+        unsettled_turn: Option<Uuid>,
     ) -> Result<swage_storage::ThreadBranch, StorageError> {
         let mut db = self.db.lock().await;
         let parent =
@@ -2647,13 +2670,13 @@ impl ThreadStore for MockStorage {
                     entity: "Thread".into(),
                     id: parent_thread_id.to_string(),
                 })?;
-        let (source_position, anchor_time) = db
+        let (source_position, anchor_time, anchor_turn) = db
             .messages
             .iter()
             .find(|message| {
                 message.id == branched_from_message_id && message.thread_id == parent_thread_id
             })
-            .map(|message| (message.position, message.created_at))
+            .map(|message| (message.position, message.created_at, message.turn_id))
             .ok_or_else(|| StorageError::NotFound {
                 entity: "Message".into(),
                 id: branched_from_message_id.to_string(),
@@ -2708,7 +2731,8 @@ impl ThreadStore for MockStorage {
                 branch.child_thread_id,
                 last_position,
                 through,
-                !before,
+                !before && anchor_turn == Some(turn_id),
+                unsettled_turn == Some(turn_id),
             ) {
                 if child_turn.carries_ending {
                     ending_turn = Some(turn_id);
@@ -2724,8 +2748,6 @@ impl ThreadStore for MockStorage {
                     message.thread_id == parent_thread_id
                         && message.position > last_position
                         && message.turn_id == Some(ending_turn)
-                        && message.origin == swage_storage::MessageOrigin::Platform
-                        && message.delivered
                 })
                 .cloned()
                 .collect();
