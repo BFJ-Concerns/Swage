@@ -107,9 +107,14 @@ pub(super) async fn complete_workflow_call_entry(
                     .await
                     .map_err(|error| error.to_string())?
                     .ok_or_else(|| "child workflow run disappeared".to_string())?;
-                launch_existing_run(state.clone(), running, source, grant)
-                    .await
-                    .map_err(|error| error.message().to_owned())?;
+                super::engine_supervision::relaunch_existing_run(
+                    state.clone(),
+                    running,
+                    source,
+                    grant,
+                )
+                .await
+                .map_err(|error| error.message().to_owned())?;
                 child
             }
             _ => child,
@@ -231,26 +236,7 @@ pub(super) async fn complete_workflow_call_entry(
                 if state.workflow_shutdown.is_cancelled() {
                     return Err("WorkflowCancelledError: the gateway is stopping".into());
                 }
-                // Stopped as a person's Stop would stop it, so a parked or
-                // interrupted child is ended in its record and never wakes
-                // after its parent has stopped. Where that cannot be written,
-                // a running child's engine is still halted here, and a
-                // parked or interrupted one is ended by the wake pass, which
-                // never resumes a child whose parent has ended.
-                let request = swage_protocol::client::workflow::WorkflowRunCancellation {
-                    source: PARENT_CANCELLATION_SOURCE.into(),
-                    session_id: None,
-                    actor: None,
-                    requested_at: chrono::Utc::now(),
-                };
-                if let Err(error) =
-                    super::cancellation::cancel_workflow_run(state, child.id, request).await
-                {
-                    tracing::warn!(child_run_id = %child.id, error = error.message(), "could not record the stop of a cancelled parent's child run");
-                    if let Some(generation) = state.active_workflow_runs.lock().await.get(&child.id) {
-                        generation.request_stop();
-                    }
-                }
+                stop_child_of_stopped_parent(state, child.id).await;
                 return Err("WorkflowCancelledError: parent run cancelled".into());
             }
         }
@@ -342,3 +328,46 @@ pub(super) fn missing_composed_workflow(name: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+
+/// The first pause before a parent's Stop of its child is tried again, and
+/// the longest.
+const CHILD_STOP_RETRY_FIRST: std::time::Duration = std::time::Duration::from_millis(100);
+const CHILD_STOP_RETRY_LONGEST: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Stop a cancelled parent's child as a person's Stop would, so a parked or
+/// interrupted child is ended in its record and never wakes after its
+/// parent has stopped. A running child whose Stop cannot be recorded is
+/// halted all the same, its ending recording who stopped it. Any other
+/// failure is tried again until it holds or the gateway stops; the parent's
+/// own ending waits for it, being joined with the work it left behind, and
+/// a later start ends the child through the wake pass, which never resumes
+/// a child whose parent has ended or been stopped.
+async fn stop_child_of_stopped_parent(state: &AppState, child_id: Uuid) {
+    let request = swage_protocol::client::workflow::WorkflowRunCancellation {
+        source: PARENT_CANCELLATION_SOURCE.into(),
+        session_id: None,
+        actor: None,
+        requested_at: chrono::Utc::now(),
+    };
+    let mut pause = CHILD_STOP_RETRY_FIRST;
+    loop {
+        let error = match super::cancellation::cancel_workflow_run(state, child_id, request.clone())
+            .await
+        {
+            Ok(_) => return,
+            Err(error) => error,
+        };
+        tracing::warn!(%child_id, error = error.message(), "could not stop a cancelled parent's child run; trying again");
+        if let Some(generation) = state.active_workflow_runs.lock().await.get(&child_id) {
+            if !generation.is_stopped() {
+                generation.request_stop(request.clone(), false);
+            }
+            return;
+        }
+        tokio::select! {
+            () = state.workflow_shutdown.cancelled() => return,
+            () = tokio::time::sleep(pause) => {}
+        }
+        pause = (pause * 2).min(CHILD_STOP_RETRY_LONGEST);
+    }
+}

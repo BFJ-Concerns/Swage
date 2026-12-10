@@ -51,7 +51,7 @@ pub(super) async fn recorded_cancellation(
         .transpose()
 }
 
-fn cancellation_request_event(
+pub(super) fn cancellation_request_event(
     id: Uuid,
     cancellation: &swage_protocol::client::workflow::WorkflowRunCancellation,
 ) -> NewAuditEvent {
@@ -194,7 +194,7 @@ async fn cancel_detached(
                             .create_audit_event(event)
                             .await
                             .map_err(internal)?;
-                        generation.request_stop();
+                        generation.request_stop(cancellation, true);
                     }
                     drop(active);
                     #[cfg(test)]

@@ -161,7 +161,7 @@ async fn returned_run_accounts_its_workers_and_offers_no_partial_results() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_terminal_account_write_failure_prevents_terminal_visibility() {
+async fn a_run_is_not_shown_ended_until_its_terminal_account_is_written() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");
     storage
@@ -187,29 +187,32 @@ async fn a_terminal_account_write_failure_prevents_terminal_visibility() {
     )
     .await
     .expect("start inline run");
-    wait_for_terminal(&state, started.id).await;
+    // Long enough for several of the ending's writes to fail.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
     let record = storage
         .get_workflow_run(started.id)
         .await
         .expect("run")
         .expect("present");
-    assert_eq!(record.state, "interrupted");
+    assert_eq!(record.state, "running", "the run is still ending");
     assert!(record.terminal_account.is_none());
-    assert!(
-        record
-            .error_message
-            .as_deref()
-            .is_some_and(|message| message.contains("injected terminal account failure")),
-        "{:?}",
-        record.error_message
-    );
+    let Json(detail) = get_run(State(state.clone()), Path(started.id))
+        .await
+        .expect("run detail");
+    assert_eq!(detail.run.state, WorkflowRunState::Running);
+    assert!(detail.run.terminal_account.is_none());
 
+    storage
+        .with_conn(|connection| connection.execute_batch("DROP TRIGGER reject_terminal_account"))
+        .await
+        .expect("restore durable writes");
+    wait_for_terminal(&state, started.id).await;
     let Json(detail) = get_run(State(state), Path(started.id))
         .await
         .expect("run detail");
-    assert_eq!(detail.run.state, WorkflowRunState::Interrupted);
-    assert!(detail.run.terminal_account.is_none());
+    assert_eq!(detail.run.state, WorkflowRunState::Completed);
+    assert!(detail.run.terminal_account.is_some());
 }
 
 #[tokio::test(flavor = "multi_thread")]

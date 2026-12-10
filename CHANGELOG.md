@@ -380,15 +380,21 @@ All notable changes to Swage are documented in this file.
   could not be written.
 - A workflow run's ending, its terminal account, its last budget reading
   and the audit event of what ended it are written together or not at all.
-  A stopped run whose ending could not be written is ended as cancelled the
-  next time it is taken up, never run again; open views are told when an
-  ending could not be written. A Stop that reached a run after its script
-  returned is recorded apart from a cancellation, so such a run keeps the
-  result it returned.
+  An ending that fails to write is written again until it succeeds, keeping
+  the result or error the script reached, and open views are told while it
+  waits. A stopped run whose ending the gateway stopped before writing is
+  ended as cancelled the next time it is taken up, never run again. A Stop
+  that reached a run after its script returned is recorded apart from a
+  cancellation, so such a run keeps the result it returned. A composed child
+  whose parent was stopped is ended rather than resumed even before the
+  parent's own ending is written, a parked child is ended once its parent
+  ends whether or not its wake is due, and a child stopped by its parent
+  names the parent in its account even where recording the Stop failed.
 - A workflow run whose caller goes away while it is starting, or while it
   is being cancelled, still starts or is still cancelled in full. A launch
   that fails before its engine starts ends the run as failed rather than
-  leaving it running.
+  leaving it running; a resume that fails that way leaves the run
+  interrupted for the next attempt, without writing an account for it.
 - A workflow script that failed on its own keeps its failure when the
   gateway begins stopping at that moment, rather than being run again at
   the next start.

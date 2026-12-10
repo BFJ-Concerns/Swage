@@ -232,6 +232,7 @@ pub(super) fn worker_account(
     })
 }
 
+#[derive(Clone)]
 pub(super) struct WorkflowRunOutcome {
     pub expected_state: &'static str,
     pub state: &'static str,
