@@ -5,11 +5,12 @@
 use swage_core::{CompactToolReplay, Role, tool_result_reference};
 use swage_storage::SqliteStorage;
 use swage_storage::model::{
-    NewMessage, NewThread, NewToolCall, NewTurn, ToolCallRecord, TurnState,
+    NewMessage, NewThread, NewToolCall, NewTurn, Thread, ToolCallRecord, TurnAttribution,
+    TurnIsolation, TurnState,
 };
 use swage_storage::store::{
-    MessageStore, ProviderRoundStore, SessionStore, ThreadStore, ToolCallStore, TopicStore,
-    TurnStore, started_call_settlement,
+    ContextSnapshotStore, MessageStore, ProviderRoundStore, SessionStore, ThreadStore,
+    ToolCallStore, TopicStore, TurnStore, started_call_settlement,
 };
 use uuid::Uuid;
 
@@ -50,11 +51,25 @@ struct BranchCall {
 }
 
 trait BranchStore:
-    SessionStore + ThreadStore + TurnStore + MessageStore + ToolCallStore + ProviderRoundStore
+    SessionStore
+    + ThreadStore
+    + TurnStore
+    + MessageStore
+    + ToolCallStore
+    + ProviderRoundStore
+    + ContextSnapshotStore
+    + TopicStore
 {
 }
 impl<S> BranchStore for S where
-    S: SessionStore + ThreadStore + TurnStore + MessageStore + ToolCallStore + ProviderRoundStore
+    S: SessionStore
+        + ThreadStore
+        + TurnStore
+        + MessageStore
+        + ToolCallStore
+        + ProviderRoundStore
+        + ContextSnapshotStore
+        + TopicStore
 {
 }
 
@@ -623,6 +638,257 @@ async fn the_mock_copies_ending_and_call_settlement_as_sqlite_does() {
                 .unwrap()
                 .remove(0);
             assert_eq!(source_call.status.is_some(), settle_source_call);
+        }
+    }
+}
+
+/// Record a turn with usage and routing metadata a branch must clear.
+async fn attributed_source_turn(
+    storage: &dyn BranchStore,
+    thread: &Thread,
+    parent_turn_id: Option<Uuid>,
+) -> (Uuid, [Uuid; 2]) {
+    let turn = storage
+        .create_attributed_turn(
+            NewTurn {
+                thread_id: thread.id,
+                agent_id: thread.agent_id.clone(),
+                state: TurnState::Processing,
+                user_input: Some("ask".into()),
+                parent_turn_id,
+            },
+            TurnAttribution {
+                client_id: Some(Uuid::new_v4()),
+                attended: true,
+                automation_owned: parent_turn_id.is_some(),
+                delivery_targets: vec![serde_json::json!({"channel": "example"})],
+            },
+        )
+        .await
+        .unwrap();
+    let mut anchors = [Uuid::nil(); 2];
+    for (index, (role, content)) in [(Role::User, "ask"), (Role::Assistant, "answer")]
+        .into_iter()
+        .enumerate()
+    {
+        anchors[index] = storage
+            .create_message(NewMessage {
+                turn_id: Some(turn.id),
+                agent_id: thread.agent_id.clone(),
+                ..swage_storage::fixtures::new_message(
+                    thread.id,
+                    role,
+                    content,
+                    i32::try_from(index).unwrap(),
+                )
+            })
+            .await
+            .unwrap()
+            .id;
+    }
+    storage.update_response(turn.id, "answer").await.unwrap();
+    storage.update_tokens(turn.id, 8, 4).await.unwrap();
+    storage.add_delegated_tokens(turn.id, 31, 17).await.unwrap();
+    storage
+        .record_turn_isolation(
+            turn.id,
+            &TurnIsolation::Degraded {
+                reason: "fixture".into(),
+            },
+        )
+        .await
+        .unwrap();
+    (turn.id, anchors)
+}
+
+async fn check_copied_turn_metadata(
+    storage: &dyn BranchStore,
+    thread_id: Uuid,
+    turn_id: Uuid,
+    anchors: [Uuid; 2],
+) {
+    let original = storage.get_turn(turn_id).await.unwrap().unwrap();
+    for (anchor, full) in anchors.into_iter().zip([false, true]) {
+        let branch = storage
+            .create_branch(thread_id, anchor, false)
+            .await
+            .unwrap();
+        let turns = storage
+            .list_turns_by_thread(branch.child_thread_id)
+            .await
+            .unwrap();
+        let [copy] = turns.as_slice() else {
+            panic!("expected one copied turn");
+        };
+        assert_eq!(
+            copy.state,
+            if full {
+                original.state.clone()
+            } else {
+                TurnState::BranchPrefix
+            }
+        );
+        assert_eq!(copy.branch_source_turn_id, Some(original.id));
+        assert_eq!(copy.input_tokens, full.then_some(8));
+        assert_eq!(copy.output_tokens, full.then_some(4));
+        assert_eq!(copy.parent_turn_id, None);
+        assert_eq!(copy.attribution, TurnAttribution::default());
+        assert!(!copy.resume_delegation);
+        assert_eq!(copy.delegated_input_tokens, None);
+        assert_eq!(copy.delegated_output_tokens, None);
+        assert_eq!(copy.execution_isolation, None);
+    }
+    if let Some(parent) = original.parent_turn_id {
+        let children = storage.list_child_turns(parent).await.unwrap();
+        assert_eq!(
+            children.iter().map(|child| child.id).collect::<Vec<_>>(),
+            [turn_id]
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn branch_copies_keep_history_with_default_execution_metadata() {
+    let sqlite = SqliteStorage::in_memory().unwrap();
+    let mock = MockStorage::new();
+
+    for (storage, mock) in [
+        (&sqlite as &dyn BranchStore, None),
+        (&mock as &dyn BranchStore, Some(&mock)),
+    ] {
+        let topic = storage.general_scope().await.unwrap();
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap();
+        let parent = ThreadStore::create(
+            storage,
+            NewThread {
+                session_id: session.id,
+                agent_id: session.agent_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let child_session = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap();
+        let child = ThreadStore::create(
+            storage,
+            NewThread {
+                session_id: child_session.id,
+                agent_id: child_session.agent_id,
+            },
+        )
+        .await
+        .unwrap();
+        let (delegating, parent_anchors) = attributed_source_turn(storage, &parent, None).await;
+        let (delegated, child_anchors) =
+            attributed_source_turn(storage, &child, Some(delegating)).await;
+        storage
+            .update_turn_state(delegated, TurnState::Completed)
+            .await
+            .unwrap();
+        storage
+            .update_turn_state(delegating, TurnState::Delegating)
+            .await
+            .unwrap();
+        storage
+            .interrupt_turn_for_shutdown(delegating)
+            .await
+            .unwrap();
+        // The test double seeds the recovery flag on the source record.
+        if let Some(mock) = mock {
+            mock.db
+                .lock()
+                .await
+                .turns
+                .get_mut(&delegating)
+                .unwrap()
+                .resume_delegation = true;
+        }
+        assert!(
+            storage
+                .get_turn(delegating)
+                .await
+                .unwrap()
+                .unwrap()
+                .resume_delegation
+        );
+        check_copied_turn_metadata(storage, child.id, delegated, child_anchors).await;
+        check_copied_turn_metadata(storage, parent.id, delegating, parent_anchors).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn branches_keep_the_history_compaction_fact_and_its_cutoff() {
+    let sqlite = SqliteStorage::in_memory().unwrap();
+    let mock = MockStorage::new();
+
+    for storage in [&sqlite as &dyn BranchStore, &mock as &dyn BranchStore] {
+        let topic = storage.general_scope().await.unwrap();
+        for element in ["history", "agent_history"] {
+            let (thread_id, anchors) = two_turns(storage, topic.id).await;
+            let turns = storage.list_turns_by_thread(thread_id).await.unwrap();
+            let report = serde_json::json!({
+                "compaction_applied": [{"element": element, "messages_removed": 3}]
+            })
+            .to_string();
+            storage.store_snapshot(turns[0].id, &report).await.unwrap();
+            storage.store_snapshot(turns[1].id, r#"{"compaction_applied":[{"element":"other","messages_removed":3},{"element":"history","messages_removed":0}]}"#).await.unwrap();
+            for (anchor, replies) in [(anchors[0], 0), (anchors[3], 2)] {
+                let branch = storage
+                    .create_branch(thread_id, anchor, false)
+                    .await
+                    .unwrap();
+                let position = storage
+                    .conversation_position(branch.child_thread_id, None, None)
+                    .await
+                    .unwrap();
+                assert_eq!(position.prior_assistant_replies, replies);
+                assert_eq!(position.prior_compacted_turns, 1);
+                let copied_turns = storage
+                    .list_turns_by_thread(branch.child_thread_id)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    storage.get_snapshot(copied_turns[0].id).await.unwrap(),
+                    None
+                );
+                let excluded = storage
+                    .conversation_position(
+                        branch.child_thread_id,
+                        Some(copied_turns[0].id),
+                        Some(1),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(excluded.prior_compacted_turns, 0);
+                if replies == 2 {
+                    // A replacement on the source does not change existing copies.
+                    storage.store_snapshot(turns[0].id, "{}").await.unwrap();
+                    let source = storage
+                        .conversation_position(thread_id, None, None)
+                        .await
+                        .unwrap();
+                    assert_eq!(source.prior_compacted_turns, 0);
+                }
+                let messages = storage
+                    .list_messages_by_thread(branch.child_thread_id)
+                    .await
+                    .unwrap();
+                let nested = storage
+                    .create_branch(branch.child_thread_id, messages.last().unwrap().id, false)
+                    .await
+                    .unwrap();
+                let position = storage
+                    .conversation_position(nested.child_thread_id, None, None)
+                    .await
+                    .unwrap();
+                assert_eq!(position.prior_assistant_replies, replies);
+                assert_eq!(position.prior_compacted_turns, 1);
+            }
         }
     }
 }

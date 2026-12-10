@@ -1,7 +1,7 @@
 //! `MockStorage`: every store the gateway uses, held in memory, with
 //! switches a test sets to make one read or write fail or wait.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -617,6 +617,8 @@ pub(crate) struct InMemoryDb {
     /// order the turn lists them; a branch cut reads it.
     pub(crate) step_failure_notice_recorded_at: HashMap<Uuid, Vec<chrono::DateTime<chrono::Utc>>>,
     pub(crate) snapshots: HashMap<Uuid, (String, chrono::DateTime<chrono::Utc>)>,
+    // Carried by branch copies independently of their context snapshots.
+    history_compacted: HashSet<Uuid>,
     pub(crate) approvals: HashMap<Uuid, ApprovalRequest>,
     pub(crate) audit_events: Vec<swage_storage::AuditEvent>,
     pub(crate) agent_messages: HashMap<Uuid, AgentMessage>,
@@ -756,39 +758,46 @@ impl InMemoryDb {
             Vec::new()
         };
         let child_turn_id = Uuid::new_v4();
-        let child = if keeps_turn_outcome {
-            Turn {
-                id: child_turn_id,
-                thread_id: child_thread_id,
-                user_input,
-                inbound_audit,
-                branch_source_turn_id: parent.branch_source_turn_id.or(Some(turn_id)),
-                ..parent.clone()
-            }
-        } else {
-            Turn {
-                id: child_turn_id,
-                thread_id: child_thread_id,
-                state: TurnState::BranchPrefix,
-                user_input,
-                inbound_audit,
-                assistant_response: retained_reply,
-                input_tokens: None,
-                output_tokens: None,
-                cost_microcents: None,
-                structured_output: None,
-                parent_turn_id: None,
-                failure_message: None,
-                completed_at: None,
-                step_failure_notices: kept_notices
-                    .iter()
-                    .map(|(notice, _)| notice.clone())
-                    .collect(),
-                branch_source_turn_id: parent.branch_source_turn_id.or(Some(turn_id)),
-                ..parent.clone()
-            }
+        let child = Turn {
+            id: child_turn_id,
+            thread_id: child_thread_id,
+            agent_id: parent.agent_id,
+            state: if keeps_turn_outcome {
+                parent.state.clone()
+            } else {
+                TurnState::BranchPrefix
+            },
+            user_input,
+            inbound_audit,
+            assistant_response: if keeps_turn_outcome {
+                parent.assistant_response
+            } else {
+                retained_reply
+            },
+            input_tokens: parent.input_tokens.filter(|_| keeps_turn_outcome),
+            output_tokens: parent.output_tokens.filter(|_| keeps_turn_outcome),
+            cost_microcents: parent.cost_microcents.filter(|_| keeps_turn_outcome),
+            structured_output: parent.structured_output.filter(|_| keeps_turn_outcome),
+            // A branch copy has no parent delegation or execution of its own.
+            parent_turn_id: None,
+            delegated_input_tokens: None,
+            delegated_output_tokens: None,
+            execution_isolation: None,
+            failure_message: parent.failure_message.filter(|_| keeps_turn_outcome),
+            attribution: Default::default(),
+            resume_delegation: false,
+            created_at: parent.created_at,
+            completed_at: parent.completed_at.filter(|_| keeps_turn_outcome),
+            step_failure_notices: kept_notices
+                .iter()
+                .map(|(notice, _)| notice.clone())
+                .collect(),
+            branch_source_turn_id: parent.branch_source_turn_id.or(Some(turn_id)),
         };
         self.turns.insert(child_turn_id, child);
+        if self.history_compacted.contains(&turn_id) {
+            self.history_compacted.insert(child_turn_id);
+        }
         self.step_failure_notice_recorded_at.insert(
             child_turn_id,
             kept_notices
@@ -3211,11 +3220,28 @@ impl ContextSnapshotStore for MockStorage {
                 "injected snapshot write failure".into(),
             ));
         }
-        self.db
-            .lock()
-            .await
-            .snapshots
-            .insert(turn_id, (report_json.to_string(), chrono::Utc::now()));
+        let report: serde_json::Value = serde_json::from_str(report_json)
+            .map_err(|error| StorageError::QueryFailed(error.to_string()))?;
+        let history_compacted = report["compaction_applied"]
+            .as_array()
+            .is_some_and(|records| {
+                records.iter().any(|record| {
+                    matches!(
+                        record["element"].as_str(),
+                        Some("history" | "agent_history")
+                    ) && record["messages_removed"]
+                        .as_u64()
+                        .is_some_and(|count| count > 0)
+                })
+            });
+        let mut db = self.db.lock().await;
+        db.snapshots
+            .insert(turn_id, (report_json.to_owned(), chrono::Utc::now()));
+        if history_compacted {
+            db.history_compacted.insert(turn_id);
+        } else {
+            db.history_compacted.remove(&turn_id);
+        }
         Ok(())
     }
 
@@ -3286,7 +3312,7 @@ impl MessageStore for MockStorage {
                 .unwrap_or(reply_position)
         });
         let mut prior_assistant_replies = 0;
-        let mut turns = std::collections::HashSet::new();
+        let mut prior_turns = HashSet::new();
         for message in db.messages.iter().filter(|message| {
             message.thread_id == thread_id
                 && message.history == swage_storage::MessageHistory::Replay
@@ -3296,27 +3322,11 @@ impl MessageStore for MockStorage {
             if message.role == Role::Assistant && !message.delivered {
                 prior_assistant_replies += 1;
             }
-            turns.extend(message.turn_id);
+            prior_turns.extend(message.turn_id);
         }
-        let prior_compacted_turns = turns
-            .into_iter()
-            .filter(|id| {
-                db.snapshots.get(id).is_some_and(|(report, _)| {
-                    let report: serde_json::Value = serde_json::from_str(report).unwrap();
-                    report["compaction_applied"]
-                        .as_array()
-                        .is_some_and(|records| {
-                            records.iter().any(|record| {
-                                matches!(
-                                    record["element"].as_str(),
-                                    Some("history" | "agent_history")
-                                ) && record["messages_removed"]
-                                    .as_u64()
-                                    .is_some_and(|count| count > 0)
-                            })
-                        })
-                })
-            })
+        let prior_compacted_turns = prior_turns
+            .iter()
+            .filter(|id| db.turns.contains_key(*id) && db.history_compacted.contains(*id))
             .count() as u32;
         Ok(swage_protocol::plugin::ConversationPosition {
             prior_assistant_replies,
