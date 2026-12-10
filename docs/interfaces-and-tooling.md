@@ -685,9 +685,21 @@ model the listing still names is then offered from the listing again.
 
 A listing describes the endpoint it was read from. Pointing a provider at
 another address, adapter or credential sets its last listing aside until
-the new endpoint's listing is read. An install with no default model takes
-the first model offered, by key, once a listing offers one; a listing read
-never offers a switched-off model again or changes what is set on it.
+the new endpoint's listing is read. An install whose default you have not
+chosen takes the first model offered, by key, once a listing offers one,
+and keeps that choice in `model-listings.json`, not in `config.toml`. When
+a listing drops the model Swage chose, the first model still offered
+becomes the default in its place; a default you chose stays, marked
+missing, until you choose another. A listing read never offers a
+switched-off model again or changes what is set on it.
+
+A conversation keeps the model it was started on, or the one last chosen
+for it. When that model leaves the catalogue, because its listing drops it
+or you switch it off, the composer says so and asks for another model, and
+a message sent to the conversation without one is refused rather than
+sent to the default model. An agent whose definition chooses a model the
+catalogue no longer offers is refused the same way, in conversations that
+have no model of their own and when it is delegated to.
 
 #### When the listing is read again
 
@@ -705,9 +717,9 @@ with their display name and input and output token limits.
 
 A listing that names a new model, or declares something new about one,
 changes the saved listing and nothing you set: what you set stays as it is,
-and goes on overriding it. The one row a listing read writes is the
-default's: on an install with no default model, the first model offered
-becomes the default and its row is written. Each change is written to the audit trail as a change to the
+and goes on overriding it. A listing read writes `model-listings.json`
+alone and leaves `config.toml` as it is on disk, an edit you have made by
+hand and not yet restarted into included. Each change is written to the audit trail as a change to the
 provider's configuration by `model_listing`, with the provider's models
 before and after. A listing that cannot be read changes nothing; its models
 keep what was last listed, and the gateway logs a warning.

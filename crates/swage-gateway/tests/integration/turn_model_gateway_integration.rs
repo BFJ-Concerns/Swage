@@ -181,7 +181,9 @@ async fn turn_request_alias_uses_the_canonical_provider_model_without_reselectin
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(session.selected_model_id, None);
+    // The conversation keeps the default it started on; the turn's own
+    // model does not replace it.
+    assert_eq!(session.selected_model_id.as_deref(), Some("default"));
     let snapshot: Value = serde_json::from_str(
         &storage
             .get_snapshot(turn_id.parse().unwrap())
@@ -337,7 +339,9 @@ async fn a_queued_turn_uses_its_request_model_at_the_provider() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(session.selected_model_id, None);
+    // The conversation keeps the default it started on; the turn's own
+    // model does not replace it.
+    assert_eq!(session.selected_model_id.as_deref(), Some("default"));
     server.abort();
 }
 

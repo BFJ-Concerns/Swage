@@ -895,7 +895,6 @@ describe("SettingsPage", () => {
     choose(document.querySelector<HTMLSelectElement>("#provider-proxy-adapter")!, "ledger-provider/ledger");
     await flushUi();
     await vi.waitFor(() => expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("proxy", undefined, expect.objectContaining({ adapter: "ledger-provider/ledger" })));
-    await vi.waitFor(() => expect(note()).toBe("The provider's listing names 0 models."));
   });
 
   it("retries the first plugin listing from the Providers screen", async () => {
@@ -937,7 +936,12 @@ describe("SettingsPage", () => {
   it("refreshes discovery after rotating a credential under the same reference", async () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(configuredProvider("stored"));
     vi.mocked(settingsApi.fetchProviderSecrets).mockResolvedValue({ secrets: [{ id: "existing", name: "Stored key", reference: "secret:existing", material_kind: "provider_key", owner_kind: "provider", backend_kind: "managed", scope_kind: "global", metadata: {}, status: "active", created_at: "2026-01-01", updated_at: "2026-01-01" }], managed_backend: { status: "ready", detail: "", key_source: null } });
-    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    const revision = writable(0);
+    const revisionValue = fromStore(revision);
+    component = mount(SettingsPage, {
+      target: document.body,
+      props: { tab: "providers", get settingsRevision() { return revisionValue.current; } },
+    });
     await flushUi();
     const note = () => document.querySelector(".listing-note")?.textContent ?? null;
     await vi.waitFor(() => expect(note()).toBe("The provider's listing names 1 model."));
@@ -947,8 +951,15 @@ describe("SettingsPage", () => {
     });
     type(document.querySelector<HTMLInputElement>('input[type="password"]')!, "replacement");
     await flushUi();
+    await vi.waitFor(() => expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("proxy", undefined, expect.objectContaining({ api_key_secret_ref: "secret:existing" })));
+    // The count follows the rows the gateway's change brings, not the
+    // answer to the read.
+    await vi.waitFor(() => expect(note()).toBe("The provider's listing names 1 model."));
+    const live = configuredProvider("stored");
+    live.models["proxy/other"] = { provider_id: "proxy", model_id: "other", aliases: [], generation_preset: null, from_listing: true };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(live);
+    revision.set(1);
     await vi.waitFor(() => expect(note()).toBe("The provider's listing names 2 models."));
-    expect(settingsApi.discoverModels).toHaveBeenLastCalledWith("proxy", undefined, expect.objectContaining({ api_key_secret_ref: "secret:existing" }));
   });
 
   it("holds a blank plugin endpoint while other settings save", async () => {

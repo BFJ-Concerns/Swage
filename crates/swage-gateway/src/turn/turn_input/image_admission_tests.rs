@@ -674,13 +674,18 @@ async fn image_scheme_refusal_survives_an_audit_write_failure() {
     let (state, session_id) =
         make_state_with_config_and_storage(vec![], vision_capable_config(), Arc::clone(&storage))
             .await;
+    let session = state
+        .storage
+        .get_session(session_id)
+        .await
+        .unwrap()
+        .unwrap();
     storage.fail_audit_writes.store(true, Ordering::SeqCst);
     let error = resolve_turn_model_and_attachments(
         &state,
         state.active_config(),
         None,
-        None,
-        session_id,
+        &session,
         &[MessageAttachment::ImageUrl {
             url: "http://example.test/a.png".into(),
         }],

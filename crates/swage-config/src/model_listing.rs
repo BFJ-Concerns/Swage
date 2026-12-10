@@ -45,11 +45,17 @@ pub fn listing_key(provider_id: &str, model_id: &str) -> String {
 }
 
 /// What every provider's endpoint offered when its listing was last read,
-/// keyed by provider id.
+/// keyed by provider id, and the default model Swage chose from it.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ModelListings {
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderListing>,
+    /// The catalogue key of the default model Swage chose from what was
+    /// offered, while the owner has chosen none. It is kept here and not in
+    /// `config.toml`, which holds only the owner's choice, and is chosen
+    /// again when what is offered no longer includes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_default: Option<String>,
 }
 
 /// One provider's listing, and the endpoint it was read from.
@@ -275,7 +281,9 @@ impl ModelCatalogConfig {
     /// The owner's rows are every row the catalogue holds, offered or
     /// withheld, except those a listing alone supplied; `serve` may be run
     /// again over its own result. Afterwards `entries` holds what is
-    /// offered and `withheld` the owner's rows switched off.
+    /// offered and `withheld` the owner's rows switched off. A model the
+    /// default names that its listing has dropped is still offered, marked
+    /// missing from the listing.
     pub fn serve(&mut self, providers: &ProviderCatalogConfig) {
         let rows: Vec<(String, ModelEndpointConfig)> = std::mem::take(&mut self.entries)
             .into_iter()
@@ -314,10 +322,12 @@ impl ModelCatalogConfig {
             };
             for (model_id, model) in &listing.models {
                 let key = listing_key(provider_id, model_id);
-                // A model its listing says answers no chat, an embedding or
-                // speech-recognition model for instance, is never offered
-                // on the listing's word alone: a turn on it can only fail.
-                if model.missing
+                // The default stays served once its listing drops it, marked
+                // missing, as an owner's row for it would. A model its
+                // listing says answers no chat, an embedding or
+                // speech-recognition model for instance, is never offered on
+                // the listing's word alone: a turn on it can only fail.
+                if (model.missing && key != self.default)
                     || model.listed.answers_chat == Some(false)
                     || named.contains(&(provider_id.clone(), model_id.clone()))
                     || entries.contains_key(&key)
@@ -331,6 +341,7 @@ impl ModelCatalogConfig {
                         provider_id: provider_id.clone(),
                         model_id: model_id.clone(),
                         listed: model.listed.clone(),
+                        missing_from_listing: model.missing,
                         from_listing: true,
                         ..ModelEndpointConfig::default()
                     },
@@ -452,6 +463,28 @@ mod tests {
         assert!(
             !models.entries.contains_key("local/alpha"),
             "a model an owner row names is offered under the owner's key alone"
+        );
+    }
+
+    #[test]
+    fn the_default_stays_offered_marked_missing_once_its_listing_drops_it() {
+        let mut listings = listed(&["alpha", "beta"]);
+        listings.follow(
+            "local",
+            &provider("http://a/v1"),
+            [("beta".to_owned(), named("BETA"))],
+        );
+        let mut models = catalogue(&[], listings);
+        models.default = "local/alpha".into();
+        models.serve(&providers("http://a/v1"));
+
+        let alpha = &models.entries["local/alpha"];
+        assert!(alpha.missing_from_listing && alpha.from_listing);
+        models.default.clear();
+        models.serve(&providers("http://a/v1"));
+        assert!(
+            !models.entries.contains_key("local/alpha"),
+            "a dropped model nothing names is no longer offered"
         );
     }
 
