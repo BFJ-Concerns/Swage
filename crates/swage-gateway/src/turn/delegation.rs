@@ -2399,23 +2399,20 @@ mod settlement_tests {
             })
             .await
             .unwrap();
+        let content = if ending == TurnState::Cancelled {
+            "Partial child reply"
+        } else {
+            "Recorded child reply"
+        };
         let reply = state
             .storage
             .append_message(swage_storage::model::AppendMessage {
-                client_id: None,
-                thread_id,
-                attachments: vec![],
                 turn_id: Some(turn.id),
-                role: swage_core::Role::Assistant,
-                origin: swage_storage::MessageOrigin::Assistant,
-                delivered: false,
-                content: if ending == TurnState::Cancelled {
-                    "Partial child reply"
-                } else {
-                    "Recorded child reply"
-                }
-                .into(),
-                agent_id: "gateway".into(),
+                ..swage_storage::fixtures::append_message(
+                    thread_id,
+                    swage_core::Role::Assistant,
+                    content,
+                )
             })
             .await
             .unwrap();

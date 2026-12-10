@@ -2,7 +2,7 @@
 //!
 //! The [`Sandbox`] trait abstracts platform isolation. [`BubblewrapSandbox`]
 //! provides namespace + Landlock isolation on Linux; [`FallbackSandbox`]
-//! runs in-process on unsupported platforms. Tool dispatch and LLM requests
-//! are proxied via IPC so credentials never enter the agent process.
+//! applies Landlock without bubblewrap. Both dispatch tools over IPC to a
+//! child process with a constructed environment.
 
 pub use swage_sandbox::*;

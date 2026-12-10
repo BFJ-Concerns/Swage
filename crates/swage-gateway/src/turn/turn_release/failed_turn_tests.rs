@@ -15,7 +15,7 @@ use super::*;
 
 use crate::subscription::SubscriptionState;
 use crate::test_support::{
-    CapturingMultiRoundProvider, EchoMockTool, MockStorage, SwageHomeGuard, codex_turn_config,
+    CapturingMultiRoundProvider, MockStorage, SwageHomeGuard, codex_turn_config, echo_tool,
     make_state_with_capturing_tools, make_state_with_config_and_storage,
     make_state_with_provider_and_root, make_state_with_session, make_state_with_storage,
     make_state_with_storage_and_root, make_state_with_tools,
@@ -238,7 +238,7 @@ async fn provider_failure_keeps_partial_response_with_its_tool_calls() {
     state.replace_runtime(
         crate::test_support::with_mock_provider_entries(config),
         state.active_provider(),
-        crate::tool::ToolDispatcher::allow_all(vec![Arc::new(EchoMockTool) as Arc<dyn Tool>]),
+        crate::tool::ToolDispatcher::allow_all(vec![Arc::new(echo_tool()) as Arc<dyn Tool>]),
     );
     let (tx, mut rx) = mpsc::unbounded_channel();
     process_turn(

@@ -35,6 +35,7 @@ futures = { workspace = true }
 jsonschema = { workspace = true }
 
 [dev-dependencies]
+swage-tool = { path = "../swage-tool", features = ["test-fixtures"] }
 swage-storage = { path = "../swage-storage", features = ["test-fixtures"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 tempfile = { workspace = true }

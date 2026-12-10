@@ -275,22 +275,23 @@ impl SessionAnswers {
     /// as a whole can have such an answer. One asked about action by action
     /// (`swage_tool::approval_subject`) keeps its review whatever is
     /// remembered under its name: each call's own subject is weighed
-    /// against the answers where the call is held. A name `tools` does not
-    /// hold is a tool that declares no action, such as a plugin's tool not
-    /// yet registered for the turn, and is asked about as a whole.
+    /// against the answers where the call is held.
     pub(crate) fn cover_every_call_of(
         &self,
         tool_name: &str,
         tools: &swage_tool::registry::ToolRegistry,
     ) -> bool {
-        let by_action = tools
-            .get(tool_name)
-            .is_some_and(|tool| swage_tool::approval_subject::asked_about_by_action(tool.as_ref()));
-        !by_action
-            && self.cover(&QuestionSubject::ToolCall {
-                tool: tool_name.to_owned(),
-                action: None,
-            })
+        tools.get(tool_name).is_some_and(|tool| {
+            !swage_tool::approval_subject::asked_about_by_action(tool.as_ref())
+                && self.cover_whole_tool(tool_name)
+        })
+    }
+
+    pub(crate) fn cover_whole_tool(&self, tool_name: &str) -> bool {
+        self.cover(&QuestionSubject::ToolCall {
+            tool: tool_name.to_owned(),
+            action: None,
+        })
     }
 
     /// What the person has allowed, for the turn's own gates to consult

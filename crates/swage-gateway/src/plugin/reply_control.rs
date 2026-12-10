@@ -70,9 +70,6 @@ impl From<PluginServiceError> for ReplyControlError {
             PluginServiceError::Stale(message) => Self::Stale(message),
             PluginServiceError::Storage(error) => Self::Internal(error.to_string()),
             PluginServiceError::TopicNotFound(topic) => Self::NotFound("topic", topic.to_string()),
-            PluginServiceError::Unrecorded(message) | PluginServiceError::Incomplete(message) => {
-                Self::Internal(message)
-            }
         }
     }
 }
@@ -1054,15 +1051,9 @@ mod tests {
         .await
         .unwrap();
         let message = |role, origin, content: &str, position| NewMessage {
-            thread_id: thread.id,
-            turn_id: None,
-            role,
             origin,
-            delivered: false,
-            content: content.to_owned(),
-            attachments: Vec::new(),
-            position,
             agent_id: session.agent_id.clone(),
+            ..swage_storage::fixtures::new_message(thread.id, role, content, position)
         };
         let request = storage
             .create_message(message(Role::User, MessageOrigin::User, "Say hello.", 0))

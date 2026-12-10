@@ -104,7 +104,7 @@ mod tests {
 
     use swage_core::Role;
     use swage_storage::{
-        AuditStore, MessageStore, NewMessage, NewSession, NewThread, SessionListing, SessionStore,
+        AuditStore, MessageStore, NewSession, NewThread, SessionListing, SessionStore,
         SqliteStorage, ThreadStore, TopicStore,
     };
 
@@ -144,17 +144,12 @@ mod tests {
         .await
         .expect("thread");
         let message = storage
-            .create_message(NewMessage {
-                thread_id: thread.id,
-                turn_id: None,
-                role: Role::Assistant,
-                origin: swage_storage::MessageOrigin::Assistant,
-                delivered: false,
-                content: "…".to_string(),
-                attachments: Vec::new(),
-                position: 0,
-                agent_id: "gateway".to_string(),
-            })
+            .create_message(swage_storage::fixtures::new_message(
+                thread.id,
+                Role::Assistant,
+                "…",
+                0,
+            ))
             .await
             .expect("message");
         let stamp = (Utc::now() - Duration::days(days_ago)).to_rfc3339();

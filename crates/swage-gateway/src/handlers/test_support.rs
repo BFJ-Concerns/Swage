@@ -14,7 +14,7 @@ use swage_storage::store::{Storage, TopicStore};
 use crate::{
     server::build_router,
     state::AppState,
-    test_support::{MockProvider, MockStorage},
+    test_support::{MockProvider, MockStorage, sandboxed_turn_config},
 };
 
 /// Build an axum `Router` backed by an empty `MockStorage`.
@@ -30,7 +30,7 @@ pub(super) fn make_router_with_provider(
     provider: Arc<dyn LlmProvider>,
     storage: Arc<MockStorage>,
 ) -> (Router, Arc<MockStorage>) {
-    make_router_with_provider_and_config(provider, storage, swage_config::ResolvedConfig::default())
+    make_router_with_provider_and_config(provider, storage, sandboxed_turn_config())
 }
 
 pub(super) fn make_router_with_provider_and_config(

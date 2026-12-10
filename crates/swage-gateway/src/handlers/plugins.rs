@@ -188,10 +188,8 @@ fn plugin_service_error(error: crate::plugin::PluginServiceError) -> ApiError {
         PluginServiceError::Refused(message) => ApiError::validation(message),
         PluginServiceError::NotFound(name) => plugin_not_installed(&name),
         PluginServiceError::Storage(error) => ApiError::from(GatewayError::Storage(error)),
-        PluginServiceError::Unrecorded(message) => ApiError::internal(message),
         PluginServiceError::Stale(message) => ApiError::new(ErrorCode::Conflict, message),
         PluginServiceError::TopicNotFound(id) => ApiError::from(GatewayError::TopicNotFound { id }),
-        PluginServiceError::Incomplete(message) => ApiError::internal(message),
     }
 }
 

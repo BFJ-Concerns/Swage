@@ -253,7 +253,7 @@ describe("navigate", () => {
     router.navigate("/settings/providers");
 
     expect(onRouteChange).toHaveBeenCalledOnce();
-    expect(onRouteChange).toHaveBeenCalledWith(router.currentRoute);
+    expect(onRouteChange).toHaveBeenCalledWith(router.currentRoute, false);
   });
 
   it("updates currentRoute to the new path", () => {
@@ -413,7 +413,7 @@ describe("popstate", () => {
     );
 
     expect(router.currentRoute.conversationId).toBe("active-conv");
-    expect(onRouteChange).toHaveBeenLastCalledWith(router.currentRoute);
+    expect(onRouteChange).toHaveBeenLastCalledWith(router.currentRoute, false);
   });
 
   it("notifies its consumer after browser navigation", async () => {
@@ -426,7 +426,7 @@ describe("popstate", () => {
     window.dispatchEvent(new PopStateEvent("popstate"));
 
     expect(onRouteChange).toHaveBeenCalledOnce();
-    expect(onRouteChange).toHaveBeenCalledWith(router.currentRoute);
+    expect(onRouteChange).toHaveBeenCalledWith(router.currentRoute, false);
   });
 
   it("updates currentRoute when the browser navigates back", () => {
@@ -534,6 +534,18 @@ describe("init with conversation store", () => {
     expect(selectConversation).toHaveBeenCalledWith("conv", expect.any(Function), null);
     expect(window.location.search).toBe("?branch=branch");
     expect(router.currentRoute.branchId).toBe("branch");
+  });
+
+  it("reports an in-place thread switch while retaining the addressed surface", async () => {
+    const onRouteChange = vi.fn();
+    const router = createRouter({ onRouteChange });
+    await router.navigate("/conversations/conv/surfaces/notes?branch=first");
+
+    router.replaceConversationThread("conv", "second");
+
+    expect(window.location.pathname).toBe("/conversations/conv/surfaces/notes");
+    expect(window.location.search).toBe("?branch=second");
+    expect(onRouteChange).toHaveBeenLastCalledWith(router.currentRoute, true);
   });
 
   it("keeps the newly selected thread when an older branch read finishes", async () => {
