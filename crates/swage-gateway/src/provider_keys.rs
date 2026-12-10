@@ -1223,6 +1223,34 @@ mod tests {
         assert!(refused.to_string().contains("cannot be read"), "{refused}");
     }
 
+    /// A key edited outside the gateway and taken up by an unrelated save
+    /// is followed by a turn under way from its next call, as a sweep's
+    /// rebuild is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_follows_an_edited_key_a_save_takes_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("edited");
+        let (base_url, seen, server) = capturing_endpoint().await;
+        let (state, _home) = gateway();
+        let edited = file_secret(&state.secret_manager, &path, Some("sk-first")).await;
+        save_providers(&state, &base_url, &edited.reference, None).await;
+        let turn = crate::startup::selected_model_provider(&state, &state.active_config()).await;
+
+        turn.complete(request()).await.unwrap();
+        write_key(&path, Some("sk-second"));
+        save_providers(&state, &base_url, &edited.reference, None).await;
+        turn.complete(request()).await.unwrap();
+        server.abort();
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                Some("Bearer sk-first".into()),
+                Some("Bearer sk-second".into())
+            ]
+        );
+    }
+
     /// A provider configured with a key that cannot be read refuses with
     /// that reason and sends nothing, where one configured with no key is
     /// the keyless endpoint it names.

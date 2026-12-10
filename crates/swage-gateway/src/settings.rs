@@ -913,13 +913,15 @@ pub(crate) async fn change_catalogue_with_keys(
                 ))
             })?;
     }
-    // Once the configuration is written the change is installed whatever
-    // follows: on a task of its own, so a caller dropped meanwhile leaves
-    // nothing written that the running gateway does not follow, and with
-    // any later write's failure answered only once the change runs.
+    // Once the configuration is written the change is installed and
+    // recorded whatever follows: on a task of its own, so a caller dropped
+    // meanwhile leaves nothing written that the running gateway does not
+    // follow or the audit record does not hold, and with any later write's
+    // failure answered only once the change runs.
     let voice_settings_unchanged = runtime_config.runtime.voice == previous_config.runtime.voice
         && runtime_config.providers == previous_config.providers
         && runtime_config.models == previous_config.models;
+    let (source, session_id) = caller.audit_fields();
     // The task logs under the caller's span and subscriber, as the change
     // would inline.
     let installed = tokio::spawn(
@@ -935,6 +937,18 @@ pub(crate) async fn change_catalogue_with_keys(
                 previous_keys,
                 credentials,
                 voice_settings_unchanged,
+                record: ChangeRecord {
+                    prior_settings,
+                    response: response.clone(),
+                    action,
+                    summary,
+                    source: source.to_owned(),
+                    session_id,
+                    addressed: match entity {
+                        SettingsEntity::Document => None,
+                        SettingsEntity::ModelProvider(id) => Some(id.to_owned()),
+                    },
+                },
             })),
         ),
     )
@@ -945,49 +959,12 @@ pub(crate) async fn change_catalogue_with_keys(
         ))
     })??;
     let InstalledCatalogue {
-        config_update: _config_update,
+        recorded,
         listing_write,
         cleanup,
-        rotations,
         failed_credentials,
     } = installed;
-
-    let audit = SettingsAudit {
-        before: &prior_settings,
-        after: &response,
-        action,
-        summary: &summary,
-        caller,
-        rotations: &rotations,
-    };
-    let mut changed = audit.record(state, entity).await?;
-    // Every other provider the edit changed has its own record too: a
-    // page save can touch any of them, and moving the default model from
-    // one provider to another changes the provider that lost it.
-    let addressed = match entity {
-        SettingsEntity::Document => None,
-        SettingsEntity::ModelProvider(id) => Some(id),
-    };
-    let providers: std::collections::BTreeSet<_> = [&prior_settings, &response]
-        .into_iter()
-        .flat_map(|settings| {
-            settings
-                .providers
-                .keys()
-                .chain(settings.models.values().map(|model| &model.provider_id))
-        })
-        .filter(|id| Some(id.as_str()) != addressed)
-        .collect();
-    for id in providers {
-        changed |= audit
-            .record(state, SettingsEntity::ModelProvider(id))
-            .await?;
-    }
-    if changed {
-        let _ = state
-            .broadcast
-            .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
-    }
+    recorded?;
     listing_write?;
     cleanup.map_err(|error| ApiError::internal(format!(
         "Settings saved, but overrides for removed models could not be discarded from storage: {error}"
@@ -1019,21 +996,82 @@ struct CatalogueInstall {
     /// Whether the change leaves everything the voice provider is built
     /// from as it was, its key apart.
     voice_settings_unchanged: bool,
+    record: ChangeRecord,
+}
+
+/// What the audit record of a catalogue change says of it.
+struct ChangeRecord {
+    prior_settings: SettingsResponse,
+    response: SettingsResponse,
+    action: &'static str,
+    summary: String,
+    source: String,
+    session_id: Option<uuid::Uuid>,
+    /// The provider the change addressed, where it addressed one.
+    addressed: Option<String>,
+}
+
+impl ChangeRecord {
+    /// Record the change against what it addressed and against every other
+    /// provider it changed, and tell connected clients where anything did:
+    /// a page save can touch any provider, and moving the default model
+    /// from one provider to another changes the provider that lost it.
+    async fn record(
+        &self,
+        state: &AppState,
+        rotations: &HashMap<String, CredentialRotation>,
+    ) -> Result<(), ApiError> {
+        let audit = SettingsAudit {
+            before: &self.prior_settings,
+            after: &self.response,
+            action: self.action,
+            summary: &self.summary,
+            caller: ConfigChangeCaller::from_audit_fields(&self.source, self.session_id),
+            rotations,
+        };
+        let addressed = self.addressed.as_deref();
+        let mut changed = audit
+            .record(
+                state,
+                addressed.map_or(SettingsEntity::Document, SettingsEntity::ModelProvider),
+            )
+            .await?;
+        let providers: std::collections::BTreeSet<_> = [&self.prior_settings, &self.response]
+            .into_iter()
+            .flat_map(|settings| {
+                settings
+                    .providers
+                    .keys()
+                    .chain(settings.models.values().map(|model| &model.provider_id))
+            })
+            .filter(|id| Some(id.as_str()) != addressed)
+            .collect();
+        for id in providers {
+            changed |= audit
+                .record(state, SettingsEntity::ModelProvider(id))
+                .await?;
+        }
+        if changed {
+            let _ = state
+                .broadcast
+                .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
+        }
+        Ok(())
+    }
 }
 
 /// What installing a catalogue change left to answer for.
 struct InstalledCatalogue {
-    config_update: tokio::sync::OwnedMutexGuard<()>,
+    recorded: Result<(), ApiError>,
     listing_write: Result<(), ApiError>,
     cleanup: Result<(), String>,
-    rotations: HashMap<String, CredentialRotation>,
     failed_credentials: Vec<String>,
 }
 
 /// Write the configuration, then install the change in the running gateway
-/// whatever else fails: the listings file, the cleanup of removed models'
-/// overrides, a pasted credential. Only a configuration that could not be
-/// written leaves the running gateway as it was.
+/// and record it whatever else fails: the listings file, the cleanup of
+/// removed models' overrides, a pasted credential. Only a configuration
+/// that could not be written leaves the running gateway as it was.
 async fn install_catalogue_change(
     install: CatalogueInstall,
 ) -> Result<InstalledCatalogue, ApiError> {
@@ -1048,6 +1086,7 @@ async fn install_catalogue_change(
         previous_keys,
         credentials,
         voice_settings_unchanged,
+        record,
     } = install;
     let state = &state;
     write_config_atomically(&path, &body).await?;
@@ -1117,6 +1156,7 @@ async fn install_catalogue_change(
         )
     };
     let built = keys.built().await;
+    let before = state.keys_built();
     state
         .browser_runtime
         .apply_launch(crate::browser::BrowserConfig::from_tool_config(
@@ -1124,20 +1164,28 @@ async fn install_catalogue_change(
             &state.config_root,
         ))
         .await;
+    // A turn under way follows a key this build found changed, whether
+    // the change wrote it or it changed where the gateway did not see.
+    let key_changed = wrote_credentials
+        || built
+            .chat
+            .iter()
+            .any(|(provider_id, key)| before.chat.get(provider_id).is_some_and(|was| was != key));
     state.replace_runtime(runtime_config, provider, tool_dispatcher);
     state.note_chat_keys_built(built.chat);
     if let Some(voice_provider) = voice_provider {
         state.replace_voice_provider(voice_provider);
         state.note_voice_key_built(built.voice);
     }
-    if wrote_credentials {
+    if key_changed {
         state.note_provider_keys_changed();
     }
+    let recorded = record.record(state, &rotations).await;
+    drop(config_update);
     Ok(InstalledCatalogue {
-        config_update,
+        recorded,
         listing_write,
         cleanup,
-        rotations,
         failed_credentials,
     })
 }
