@@ -11,9 +11,31 @@ pub async fn run(args: &RestartArgs) -> Result<(), ClientError> {
     // restarts through its service, on the service's own configuration.
     let mut explicit_bind = super::recovery::ExplicitBind::default();
     let environment = match running_gateway_metadata(args).await? {
-        Some((metadata, metadata_path)) => {
+        Some(RunningGateway {
+            metadata,
+            metadata_path,
+            recovered,
+        }) => {
             if let Some(service) = super::supervisor::gateway_service(metadata.pid).await? {
-                return service.restart(args, &metadata, &metadata_path).await;
+                // The service starts the gateway again on the root the
+                // running one has; where that root cannot be read, nothing
+                // here can tell what the service would refuse.
+                let data_root =
+                    super::recovery::recover_gateway_lifecycle_environment(metadata.pid)
+                        .ok()
+                        .map(|environment| environment.swage_home().to_path_buf());
+                let admit = || {
+                    if let Some(root) = &data_root {
+                        refuse_unknown_store(root)?;
+                    }
+                    if recovered {
+                        super::recovery::restore_metadata(&metadata, &metadata_path);
+                    }
+                    Ok(())
+                };
+                return service
+                    .restart(args, &metadata, &metadata_path, admit, data_root.as_deref())
+                    .await;
             }
             let environment =
                 super::recovery::recover_gateway_lifecycle_environment(metadata.pid).map_err(
@@ -24,10 +46,15 @@ pub async fn run(args: &RestartArgs) -> Result<(), ClientError> {
                     },
                 )?;
             explicit_bind = super::recovery::recover_explicit_bind(metadata.pid);
+            refuse_unknown_store(environment.swage_home())?;
+            if recovered {
+                super::recovery::restore_metadata(&metadata, &metadata_path);
+            }
             super::stop::run_with_metadata(&stop_args, &metadata, &metadata_path).await?;
             Some(environment)
         }
         None => {
+            refuse_unknown_store(&swage_config::discovery::effective_root_path())?;
             if let Err(error) = super::stop::run(&stop_args).await
                 && !matches!(error, ClientError::GatewayNotRunning { .. })
             {
@@ -46,24 +73,52 @@ pub async fn run(args: &RestartArgs) -> Result<(), ClientError> {
     super::start::run_with_environment(&start_args, environment.as_ref()).await
 }
 
+/// Refuse the restart where the start would refuse the data root at
+/// `root`, before the stop or the service's restart: the running gateway
+/// keeps running, and runtime metadata, stale or missing, stays as it is in
+/// a root this build will not open.
+fn refuse_unknown_store(root: &std::path::Path) -> Result<(), ClientError> {
+    crate::startup::check_data_root_store(root)
+        .map(|_| ())
+        .map_err(|reason| ClientError::GatewayRestartRefused { reason })
+}
+
+/// A gateway found running, with where its runtime metadata belongs.
+struct RunningGateway {
+    metadata: RuntimeMetadata,
+    metadata_path: std::path::PathBuf,
+    /// Found serving at the configured address with its metadata missing,
+    /// which is written back only once the restart goes ahead.
+    recovered: bool,
+}
+
 async fn running_gateway_metadata(
     args: &RestartArgs,
-) -> Result<Option<(RuntimeMetadata, std::path::PathBuf)>, ClientError> {
+) -> Result<Option<RunningGateway>, ClientError> {
     let metadata_path = RuntimeMetadata::metadata_path();
     match RuntimeMetadata::load_from(&metadata_path) {
-        Ok(metadata) if !metadata.is_stale() => Ok(Some((metadata, metadata_path))),
+        Ok(metadata) if !metadata.is_stale() => Ok(Some(RunningGateway {
+            metadata,
+            metadata_path,
+            recovered: false,
+        })),
         Ok(_) => Ok(None),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let installed = super::install::load_install_config()?;
-            Ok(super::recovery::recover_configured_gateway_metadata(
+            Ok(super::recovery::find_configured_gateway(
                 args.host
                     .as_deref()
                     .or_else(|| installed.as_ref().and_then(|config| config.host.as_deref())),
                 args.port
                     .or_else(|| installed.as_ref().and_then(|config| config.port)),
+                &metadata_path,
             )
             .await
-            .map(|metadata| (metadata, metadata_path)))
+            .map(|metadata| RunningGateway {
+                metadata,
+                metadata_path,
+                recovered: true,
+            }))
         }
         Err(source) => Err(ClientError::MetadataIo { source }),
     }

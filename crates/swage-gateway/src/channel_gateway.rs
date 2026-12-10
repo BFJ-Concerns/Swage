@@ -207,9 +207,11 @@ async fn handle_inbound(
             ..routing.clone()
         },
     )?;
-    let result = if state.turn_ownership.session(session_id).is_held().await
-        || crate::turn_queue::has_queued_input(state, session_id).await?
-    {
+    // A busy session takes the message behind its turn; a session with
+    // queued input, behind that input, as the store records no turn of the
+    // message's own while messages wait.
+    let found_holding = state.turn_ownership.session(session_id).holder().await;
+    let result = if found_holding.is_some() {
         Err(GatewayError::TurnInProgress { session_id })
     } else {
         run_channel_turn(state, session_id, text.clone()).await
@@ -228,6 +230,7 @@ async fn handle_inbound(
                 Vec::new(),
                 crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
                 targets,
+                found_holding,
             )
             .await?;
             return Ok(ChannelInboundResponse {
@@ -553,7 +556,7 @@ async fn queue_channel_rows(
     let inputs = rows
         .iter()
         .map(|row| swage_storage::NewQueuedTurnInput {
-            unattended_only: false,
+            own_turn: false,
             requested_model: None,
             turn_options: None,
             delivery_targets: Vec::new(),
@@ -568,9 +571,11 @@ async fn queue_channel_rows(
             channel_message_ids: vec![row.id],
         })
         .collect();
+    let found_holding = state.turn_ownership.session(session_id).holder().await;
     match state.storage.enqueue_turn_inputs(inputs).await {
         Ok(queued) => {
-            crate::turn_queue::announce_queued_inputs(state, session_id, &queued).await?;
+            crate::turn_queue::announce_queued_inputs(state, session_id, &queued, found_holding)
+                .await?;
         }
         Err(error @ swage_core::StorageError::ConstraintViolation(_)) => {
             let queued = state.storage.list_queued_turn_inputs(session_id).await?;

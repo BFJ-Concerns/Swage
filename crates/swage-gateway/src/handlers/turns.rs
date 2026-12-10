@@ -136,24 +136,22 @@ pub async fn submit_turn(
         &state,
         config,
         req.model.as_deref(),
-        session.selected_model_id.as_deref(),
-        session.id,
+        &session,
         &req.attachments,
     )
     .await
     .map_err(ApiError::from)?;
     // A message that arrives while a turn is running is held for the next
-    // turn, as is one behind a standing queue. A turn started here holds
-    // the session from before its pending row exists.
-    let claim = state
+    // turn, as is one behind a standing queue: the store records no turn of
+    // its own while messages wait. A turn started here holds the session
+    // from before its pending row exists.
+    let (created, found_holding) = match state
         .turn_ownership
         .session(req.conversation_id)
-        .claim()
-        .await;
-    let created = match claim {
-        Some(claim)
-            if !crate::turn_queue::has_queued_input(&state, req.conversation_id).await? =>
-        {
+        .claim_or_holder()
+        .await
+    {
+        Ok(claim) => (
             state
                 .storage
                 .create_turn(NewTurn {
@@ -164,9 +162,10 @@ pub async fn submit_turn(
                     parent_turn_id: None,
                 })
                 .await
-                .map(|turn| Some((turn, claim)))
-        }
-        _ => Ok(None),
+                .map(|turn| Some((turn, claim))),
+            None,
+        ),
+        Err(holder) => (Ok(None), Some(holder)),
     };
     let (turn, claim) = match created {
         Ok(Some(created)) => created,
@@ -184,6 +183,7 @@ pub async fn submit_turn(
                 req.model,
                 turn_options,
                 crate::turn_queue::QueueAttendance::Api,
+                found_holding,
             )
             .await?;
             return Ok((
@@ -191,7 +191,7 @@ pub async fn submit_turn(
                 typed_response(
                     state.storage.as_ref(),
                     SubmitTurnResponse {
-                        turn_id: Some(queued.id),
+                        turn_id: queued.id,
                         status: "queued".into(),
                         queued: Some(queued),
                     },
@@ -255,7 +255,7 @@ pub async fn submit_turn(
         typed_response(
             state.storage.as_ref(),
             SubmitTurnResponse {
-                turn_id: Some(turn_id),
+                turn_id,
                 status: "pending".into(),
                 queued: None,
             },
@@ -267,7 +267,9 @@ pub async fn submit_turn(
 /// `GET /api/turns/:id` — poll a turn for status and result.
 ///
 /// Returns the turn's current state. When completed, includes the assistant
-/// response, structured output, and token counts.
+/// response, structured output, and token counts. An API request that is
+/// still queued answers `queued`; one removed before it ran answers
+/// `discarded`, with why.
 pub async fn get_turn(
     State(state): State<AppState>,
     Path(turn_id): Path<Uuid>,
@@ -277,7 +279,7 @@ pub async fn get_turn(
     // that hand-off.
     let queued = state
         .storage
-        .is_queued_api_turn(turn_id)
+        .queued_api_request(turn_id)
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
     let turn = state
@@ -287,12 +289,20 @@ pub async fn get_turn(
         .map_err(|error| ApiError::internal(error.to_string()))?;
     let response = match turn {
         Some(turn) => turn_poll_response(turn),
-        None if queued => TurnPollResponse {
-            turn_id,
-            state: "queued".into(),
-            ..Default::default()
+        None => match queued {
+            Some(swage_storage::QueuedApiRequest::Waiting) => TurnPollResponse {
+                turn_id,
+                state: "queued".into(),
+                ..Default::default()
+            },
+            Some(swage_storage::QueuedApiRequest::Discarded { reason }) => TurnPollResponse {
+                turn_id,
+                state: "discarded".into(),
+                failure_message: Some(reason),
+                ..Default::default()
+            },
+            None => return Err(ApiError::not_found("turn", turn_id)),
         },
-        None => return Err(ApiError::not_found("turn", turn_id)),
     };
 
     Ok(typed_response(

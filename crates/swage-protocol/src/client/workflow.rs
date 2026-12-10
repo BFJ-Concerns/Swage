@@ -574,7 +574,8 @@ pub enum WorkflowCallUsage {
         input_tokens: u64,
         output_tokens: u64,
     },
-    /// Recorded spend on a failed call, combining input and output tokens.
+    /// Combined input and output tokens recorded across a call's attempts.
+    /// A failed or cut-short call can also report a known zero.
     RecordedSpend {
         tokens: u64,
         /// Some usage is unknown, so the recorded spend is a lower bound.
@@ -850,7 +851,7 @@ pub struct WorkflowEffectDetail {
     pub idempotency_key: Uuid,
 }
 
-/// The token ledger whose working allowance triggered wind-down.
+/// The token ledger charged for a call or whose working allowance triggered wind-down.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WorkflowBudgetLedger {

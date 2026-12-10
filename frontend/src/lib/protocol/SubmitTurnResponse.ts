@@ -4,9 +4,9 @@ import type { QueuedMessageView } from "./QueuedMessageView";
 export type SubmitTurnResponse = {
 /**
  * The turn for this submission. Poll this ID even while the request
- * is queued.
+ * is queued: it answers with what became of the request.
  */
-turn_id?: string | null,
+turn_id: string,
 /**
  * `pending` for a turn that opened; `queued` for a message held for the
  * next turn.

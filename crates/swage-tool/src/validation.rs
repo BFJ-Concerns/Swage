@@ -24,15 +24,16 @@ pub fn validate_tool_schema(
     schema: &Value,
     params: &Value,
 ) -> Result<(), ToolError> {
-    validate_object(tool_name, schema, params, "")?;
-    validate_full_json_schema(tool_name, schema, params)
+    validate_action_tool_schema(tool_name, schema, params, None)
 }
 
-fn validate_full_json_schema(
+pub(crate) fn validate_action_tool_schema(
     tool_name: &str,
     schema: &Value,
     params: &Value,
+    declared_action: Option<&str>,
 ) -> Result<(), ToolError> {
+    validate_object(tool_name, schema, params, "")?;
     let validator = swage_core::json_schema_validator(schema).map_err(|error| {
         invalid(
             tool_name,
@@ -41,21 +42,31 @@ fn validate_full_json_schema(
     })?;
 
     validator.validate(params).map_err(|error| {
-        let detail = action_branch_error(schema, &error).unwrap_or_else(|| error.to_string());
+        // Built-ins that ask about the whole tool can still have action branches.
+        let action_argument = declared_action.unwrap_or("action");
+        let error = action_branch_error(schema, &error, action_argument).unwrap_or(&error);
+        let detail = missing_alternatives(error).unwrap_or_else(|| error.to_string());
         invalid(tool_name, format!("schema validation failed: {detail}"))
     })
 }
 
 /// Keep the full validator authoritative and use its branch diagnostics
 /// only when the action identifies exactly one of the failed alternatives.
-fn action_branch_error(schema: &Value, error: &jsonschema::ValidationError<'_>) -> Option<String> {
+fn action_branch_error<'a>(
+    schema: &Value,
+    error: &'a jsonschema::ValidationError<'_>,
+    argument: &str,
+) -> Option<&'a jsonschema::ValidationError<'a>> {
+    if !error.instance_path().as_str().is_empty() {
+        return None;
+    }
     let ValidationErrorKind::OneOfNotValid { context } = error.kind() else {
         return None;
     };
-    let action = error.instance().get("action")?.as_str()?;
+    let action = error.instance().get(argument)?.as_str()?;
     let branches = schema.pointer(error.schema_path().as_str())?.as_array()?;
     let mut matching = branches.iter().zip(context).filter(|(branch, _)| {
-        let constraint = &branch["properties"]["action"];
+        let constraint = &branch["properties"][argument];
         constraint["const"].as_str() == Some(action)
             || constraint["enum"]
                 .as_array()
@@ -68,8 +79,38 @@ fn action_branch_error(schema: &Value, error: &jsonschema::ValidationError<'_>) 
     errors
         .iter()
         .find(|error| matches!(error.kind(), ValidationErrorKind::Required { .. }))
+        .or_else(|| {
+            errors
+                .iter()
+                .find(|error| missing_alternatives(error).is_some())
+        })
         .or_else(|| errors.first())
-        .map(ToString::to_string)
+}
+
+fn missing_alternatives(error: &jsonschema::ValidationError<'_>) -> Option<String> {
+    let ValidationErrorKind::AnyOf { context } = error.kind() else {
+        return None;
+    };
+    let mut alternatives = Vec::new();
+    for branch in context {
+        let fields = branch
+            .iter()
+            .map(|failure| match failure.kind() {
+                ValidationErrorKind::Required { property }
+                    if failure.instance_path() == error.instance_path() =>
+                {
+                    Some(property.to_string())
+                }
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if fields.is_empty() {
+            return None;
+        }
+        alternatives.push(fields.join(" and "));
+    }
+    (!alternatives.is_empty())
+        .then(|| format!("missing required arguments: {}", alternatives.join(" or ")))
 }
 
 /// Recursive worker — `path` is the dot-separated field path for error messages.

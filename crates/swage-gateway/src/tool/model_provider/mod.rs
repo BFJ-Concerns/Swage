@@ -123,13 +123,23 @@ impl InForce {
         let protocol = configured_provider_protocol(&provider.protocol)?;
         let entry = swage_config::ModelEndpointConfig::from(model.clone());
         let (context_window, context_window_source) = split(entry.context_window_in_force());
-        // A turn's request carries the model's own limit, else its
-        // listing's, else what its provider's adapter documents for it.
-        let (output_limit, output_limit_source) =
-            split(entry.output_limit_in_force().or_else(|| {
-                swage_provider::documented_output_limit(&protocol, &entry.model_id)
-                    .map(Sourced::protocol)
-            }));
+        // A turn's request carries its model's generation preset's limit,
+        // else the model's own, else its listing's, else what its
+        // provider's adapter documents for it.
+        let preset_limit = model
+            .generation_preset
+            .as_deref()
+            .and_then(|preset| settings.generation_presets.get(preset))
+            .and_then(|preset| preset.max_tokens)
+            .and_then(|tokens| Sourced::first(Some(tokens), None));
+        let (output_limit, output_limit_source) = split(
+            preset_limit
+                .or_else(|| entry.output_limit_in_force())
+                .or_else(|| {
+                    swage_provider::documented_output_limit(&protocol, &entry.model_id)
+                        .map(Sourced::protocol)
+                }),
+        );
         let served_effort = entry.served_effort(&protocol);
         let (default_effort, default_effort_source) =
             served_default_effort(entry.default_effort_in_force(), &served_effort);
@@ -1211,6 +1221,35 @@ mod tests {
         let opus = &listing["providers"]["claude"]["models"]["claude:opus"];
         assert_eq!(opus["output_limit"], 64_000, "{opus}");
         assert_eq!(opus["output_limit_source"], "protocol_default");
+    }
+
+    /// A model whose generation preset sets a limit is listed with that
+    /// limit, which a turn's request carries before any other.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_presets_output_limit_is_listed_before_the_models_own() {
+        let (context, state, _session_id, _home) = configured_session().await;
+        let document = serde_json::from_value(json!({
+            "default_provider": "local",
+            "providers": {
+                "local": {"protocol": "openai", "base_url": "http://127.0.0.1:65535/v1"}
+            },
+            "default_model": "local:plain",
+            "models": {
+                "local:plain": {
+                    "provider_id": "local", "model_id": "plain-wire", "aliases": [],
+                    "generation_preset": "brief",
+                    "capabilities": {"output_limit": 4096}
+                }
+            },
+            "generation_presets": {"brief": {"max_tokens": 1024, "temperature": null}},
+        }))
+        .unwrap();
+        crate::settings::save_settings(&state, document)
+            .await
+            .unwrap();
+        let plain = list_plain(&context).await;
+        assert_eq!(plain["output_limit"], 1024, "{plain}");
+        assert_eq!(plain["output_limit_source"], "model");
     }
 
     async fn list_plain(context: &GatewayToolContext) -> Value {

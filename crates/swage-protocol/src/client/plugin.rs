@@ -38,7 +38,7 @@ pub enum PluginSettingValue {
 }
 
 impl PluginSettingValue {
-    fn kind(&self) -> &'static str {
+    pub fn kind(&self) -> &'static str {
         match self {
             Self::Text(_) => "text",
             Self::Boolean(_) => "boolean",
@@ -223,6 +223,12 @@ pub struct PluginProvides {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub providers: Vec<String>,
+    /// Wrappers the package can stand around the install's provider calls,
+    /// by the name declared in the package. Declaring one places it
+    /// nowhere: `provider-calls.toml` in the data root does that.
+    #[serde(default)]
+    #[ts(optional, as = "Option<_>")]
+    pub provider_wrappers: Vec<String>,
     /// Turn slots the plugin fills, by the slot's name.
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
@@ -366,6 +372,33 @@ pub struct PluginSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 pub struct PluginListResponse {
     pub plugins: Vec<PluginSummary>,
+    /// What stands around every call the install makes to a provider.
+    pub provider_calls: ProviderCallPlacement,
+}
+
+/// The wrappers placed around every call the install makes to a provider,
+/// as the gateway read them when it started. Nothing the gateway serves
+/// changes them: the person at the machine edits `file` and restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS, JsonSchema)]
+pub struct ProviderCallPlacement {
+    /// Where the placement is set: the file's path on the gateway's host.
+    pub file: String,
+    /// The wrappers in the order a request passes them; its reply passes
+    /// them in reverse.
+    pub wrappers: Vec<PlacedProviderWrapper>,
+}
+
+/// One wrapper placed around the install's provider calls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct PlacedProviderWrapper {
+    pub plugin: String,
+    pub wrapper: String,
+    /// The plugin revision placed; no other revision stands in for it.
+    pub revision: u32,
+    /// Why the placement cannot be met now, so every provider call is
+    /// stopped; absent while the wrapper is serving.
+    pub problem: Option<String>,
 }
 
 /// A turn-graph placement a plugin's manifest declares (its `[graph]`

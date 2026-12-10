@@ -266,12 +266,38 @@ impl ModelEndpointConfig {
     }
 
     /// The effort control the model declares: its own setting, else its
-    /// listing's. `None` leaves it to what the protocol documents.
-    pub fn declared_effort(&self) -> Option<swage_core::EffortCapability> {
+    /// listing's. `None` leaves it to what the protocol documents, which is
+    /// `documented`. A listing that says only that the model reasons
+    /// ([`Self::listing_says_only_that_it_reasons`]) declares nothing over
+    /// documented levels.
+    pub fn declared_effort(
+        &self,
+        documented: Option<&swage_core::EffortCapability>,
+    ) -> Option<swage_core::EffortCapability> {
+        if let Some(documented) = documented
+            && self.listing_says_only_that_it_reasons()
+        {
+            return Some(documented.clone());
+        }
         self.capabilities
             .effort
             .clone()
             .or_else(|| self.listed.effort.clone())
+    }
+
+    /// Whether the effort control in force is a listing's switch that
+    /// names no field to put it in: the word of a listing that says the
+    /// model reasons and nothing of its levels. It is the model's control
+    /// only where nothing documents levels for the model's id.
+    fn listing_says_only_that_it_reasons(&self) -> bool {
+        self.capabilities.effort.is_none()
+            && self.listed.effort == Some(swage_core::EffortCapability::Switch)
+            && self
+                .capabilities
+                .effort_parameters
+                .as_ref()
+                .or(self.listed.effort_parameters.as_ref())
+                .is_none_or(|parameters| parameters.switch.is_none())
     }
 
     /// Where a request on `protocol` puts the model's effort level and
@@ -318,9 +344,10 @@ impl ModelEndpointConfig {
     /// weighing its declaration (own, else listed) against what the
     /// adapter puts in a request.
     pub fn served_effort(&self, protocol: &Protocol) -> swage_core::EffortCapability {
+        let documented = protocol.documented_effort_capability(&self.model_id);
         protocol.served_effort_capability(
             &self.model_id,
-            self.declared_effort(),
+            self.declared_effort(documented.as_ref()),
             self.effort_parameters(protocol).as_ref(),
         )
     }
@@ -1663,6 +1690,67 @@ mod tests {
                 .starts_with("Its provider's protocol cannot carry images: "),
             "{}",
             beyond_the_adapter.why
+        );
+    }
+
+    /// A listing that says only that a model reasons gives a switch to a
+    /// model Swage documents no levels for, and leaves a model whose
+    /// levels Swage knows those levels; a listing that names a switch's
+    /// field, or an owner's switch, still decides.
+    #[test]
+    fn a_listing_saying_only_that_a_model_reasons_leaves_its_documented_levels() {
+        use swage_core::EffortCapability;
+        use swage_protocol::client::settings::{ParameterPlacement, RequestParameter};
+
+        let reasons = |model_id: &str| ModelEndpointConfig {
+            model_id: model_id.into(),
+            listed: ListedCapabilities {
+                reasons: Some(true),
+                effort: Some(EffortCapability::Switch),
+                ..ListedCapabilities::default()
+            },
+            ..ModelEndpointConfig::default()
+        };
+        let documented = crate::effort_control::openai_effort_capability();
+        for protocol in [
+            Protocol::OpenAi,
+            Protocol::OpenRouter,
+            Protocol::OpenAiResponses,
+        ] {
+            assert_eq!(
+                reasons("gpt-5").served_effort(&protocol),
+                documented,
+                "{protocol:?}"
+            );
+        }
+        assert_eq!(
+            reasons("glm-4.6").served_effort(&Protocol::OpenRouter),
+            EffortCapability::Switch
+        );
+        // On Chat Completions a switch needs a field to go in.
+        assert_eq!(
+            reasons("glm-4.6").served_effort(&Protocol::OpenAi),
+            EffortCapability::None
+        );
+
+        let mut named_field = reasons("gpt-5");
+        named_field.listed.effort_parameters = Some(EffortParameters {
+            level: None,
+            switch: Some(RequestParameter {
+                key: "enable_thinking".into(),
+                placement: ParameterPlacement::ChatTemplateKwargs,
+            }),
+            off_level: None,
+        });
+        assert_eq!(
+            named_field.served_effort(&Protocol::OpenAi),
+            EffortCapability::Switch
+        );
+        let mut owners = reasons("gpt-5");
+        owners.capabilities.effort = Some(EffortCapability::Switch);
+        assert_eq!(
+            owners.served_effort(&Protocol::OpenRouter),
+            EffortCapability::Switch
         );
     }
 

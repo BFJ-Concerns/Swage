@@ -96,7 +96,9 @@ async fn a_shared_plugin_tool_discloses_its_action_scope_before_it_is_offered() 
     );
     let package = root.path().join("fixture");
     std::fs::create_dir(&package).unwrap();
-    std::fs::write(package.join("plugin.toml"), r#"
+    std::fs::write(
+        package.join("plugin.toml"),
+        r#"
 name = "fixture"
 version = "1"
 description = "Tool approval fixture."
@@ -107,13 +109,22 @@ variant_of = ["tools.scoped_demo", "tools.whole_demo"]
 name = "scoped_demo"
 description = "Acts on an item."
 action_argument = "operation"
-parameters = { type = "object", required = ["operation"], properties = { operation = { enum = ["read", "clear"] } } }
+[provides.tools.parameters]
+type = "object"
+required = ["operation"]
+properties = { operation = { enum = ["read", "clear"] }, item = { type = "string" } }
+oneOf = [
+    { properties = { operation = { const = "read" } } },
+    { properties = { operation = { const = "clear" } }, required = ["item"] },
+]
 
 [[provides.tools]]
 name = "whole_demo"
 description = "Reads an item."
 parameters = { type = "object" }
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     std::fs::write(
         package.join("plugin.js"),
         r#"
@@ -194,6 +205,23 @@ swage.provide.tool("whole_demo", () => null);
     assert!(!answers.cover(&subject("read")));
     assert!(subject("read").covers(&subject("read")));
     assert!(!subject("read").covers(&subject("clear")));
+    let dispatcher = swage_tool::dispatch::ToolDispatcher::allow_all([Arc::clone(&tool)]);
+    let ctx = swage_tool::context::MockToolContext::new("gateway", session.id.to_string());
+    let missing = dispatcher
+        .dispatch(
+            "scoped_demo",
+            serde_json::json!({"operation": "clear"}),
+            &ctx,
+            "gateway",
+        )
+        .await
+        .expect_err("clear needs an item");
+    assert!(
+        missing
+            .to_string()
+            .contains("\"item\" is a required property"),
+        "{missing}"
+    );
 }
 
 /// A turn on a model that takes no tools is offered none, so the context

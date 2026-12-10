@@ -100,6 +100,26 @@ pub async fn recover_configured_gateway_metadata_at(
     port: Option<u16>,
     metadata_path: &Path,
 ) -> Option<RuntimeMetadata> {
+    let metadata = find_configured_gateway(host, port, metadata_path).await?;
+    restore_metadata(&metadata, metadata_path);
+    Some(metadata)
+}
+
+/// Write recovered runtime metadata back to `metadata_path`, saying so where
+/// it cannot be written.
+pub fn restore_metadata(metadata: &RuntimeMetadata, metadata_path: &Path) {
+    if let Err(error) = metadata.save_to(metadata_path) {
+        eprintln!("Gateway is running but runtime metadata could not be restored: {error}");
+    }
+}
+
+/// The runtime metadata of a gateway serving at the configured address whose
+/// metadata belongs at `metadata_path`, found without writing it back.
+pub async fn find_configured_gateway(
+    host: Option<&str>,
+    port: Option<u16>,
+    metadata_path: &Path,
+) -> Option<RuntimeMetadata> {
     let host = host.unwrap_or(DEFAULT_HOST);
     let port = port.unwrap_or(DEFAULT_PORT);
     let health_host = health_host(host);
@@ -120,11 +140,7 @@ pub async fn recover_configured_gateway_metadata_at(
     if process_metadata_path(pid).as_deref() != Some(metadata_path) {
         return None;
     }
-    let metadata = RuntimeMetadata::new(pid, address);
-    if let Err(error) = metadata.save_to(metadata_path) {
-        eprintln!("Gateway is running but runtime metadata could not be restored: {error}");
-    }
-    Some(metadata)
+    Some(RuntimeMetadata::new(pid, address))
 }
 
 fn health_host(host: &str) -> &str {

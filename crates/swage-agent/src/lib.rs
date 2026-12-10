@@ -17,6 +17,7 @@ pub mod error;
 pub mod event;
 pub mod expiry;
 pub mod extraction;
+pub mod failure_explanation;
 pub mod judge;
 pub mod mailbox;
 pub mod message;
@@ -43,6 +44,7 @@ pub use delegation::{
 pub use error::AgentError;
 pub use event::{AgentEvent, ProviderRoundOutcome};
 pub use expiry::{DEFAULT_EXPIRY_INTERVAL, DEFAULT_MESSAGE_TTL};
+pub use failure_explanation::FailureExplanation;
 pub use judge::{
     JUSTIFICATION_DESCRIPTION, JUSTIFICATION_PARAMETER, JudgeRequest, JudgeVerdict, Judgement,
     RequestJudge, RequestedReach, SharedRequestJudge,
