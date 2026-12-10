@@ -43,6 +43,12 @@ impl PluginInvocations {
             .is_some_and(|waiting| waiting == plugin)
     }
 
+    /// Hold the drain at shutdown open until the returned ticket drops: for
+    /// a write that accounts for an invocation after its caller has gone.
+    pub fn account_ticket(&self) -> TaskTrackerToken {
+        self.active.token()
+    }
+
     pub fn begin(
         &self,
         plugin: &str,

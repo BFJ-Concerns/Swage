@@ -1057,8 +1057,18 @@ impl Drop for UnsettledHook<'_> {
             return;
         };
         let (slot, point) = (self.slot.clone(), self.point.to_owned());
+        // The gateway's shutdown drains plugin invocations; the record of a
+        // hook dropped as it stops is part of that drain.
+        let ticket = match &slot.host {
+            SlotHostSource::Gateway { state, .. } => {
+                Some(state.plugin_invocations.account_ticket())
+            }
+            #[cfg(test)]
+            SlotHostSource::Test(_) => None,
+        };
         // Drop is synchronous; the record awaits storage.
         std::mem::drop(runtime.spawn(async move {
+            let _ticket = ticket;
             slot.record_hook_failure(
                 &point,
                 "the call it served was stopped before the hook came to an outcome",

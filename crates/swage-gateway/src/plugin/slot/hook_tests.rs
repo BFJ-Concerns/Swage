@@ -962,7 +962,8 @@ async fn a_hook_whose_variant_cannot_be_chosen_is_recorded_as_that() {
 }
 
 /// A hook on a tool call dropped with the call's dispatch, as the agent
-/// drops it at a Stop, has an outcome in the audit trail.
+/// drops it at a Stop, has an outcome in the audit trail by the time the
+/// gateway's shutdown has drained plugin invocations.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tool_call_hook_dropped_with_its_call_is_recorded() {
     let root = tempfile::tempdir().unwrap();
@@ -1037,23 +1038,19 @@ async fn a_tool_call_hook_dropped_with_its_call_is_recorded() {
         ) => panic!("the hook waits on its host call"),
         () = busy.started.notified() => {}
     }
-    let failed = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let events = storage
-                .list_audit_events_by_session(session.id)
-                .await
-                .unwrap();
-            if let Some(failed) = events
-                .into_iter()
-                .find(|event| event.event_kind == "plugin_hook_failed")
-            {
-                return failed;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the dropped hook is recorded");
+    // The gateway's shutdown drains plugin invocations; the dropped hook's
+    // record is in once the drain ends.
+    state.plugin_invocations.stop();
+    tokio::time::timeout(Duration::from_secs(10), state.plugin_invocations.drained())
+        .await
+        .expect("the drain ends");
+    let failed = storage
+        .list_audit_events_by_session(session.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| event.event_kind == "plugin_hook_failed")
+        .expect("the dropped hook is recorded");
     assert_eq!(failed.entity_id, "call-guard");
     assert_eq!(failed.metadata["point"], "tool_call");
     assert_eq!(failed.metadata["turn_id"], json!(turn_id));
