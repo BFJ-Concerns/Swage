@@ -210,7 +210,14 @@ async fn gateway(
         })
         .expect("a placement"),
     );
-    state.replace_provider(crate::startup::create_state_provider(&state, &config).await);
+    state.replace_provider(
+        crate::startup::create_state_provider(
+            &state,
+            &config,
+            &crate::provider_keys::ProviderKeys::new(&state.secret_manager),
+        )
+        .await,
+    );
     (state, storage)
 }
 
