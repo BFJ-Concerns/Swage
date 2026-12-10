@@ -102,6 +102,21 @@ pub struct ResolvedEffort {
     pub parameters: Option<Box<crate::client::settings::EffortParameters>>,
 }
 
+impl ResolvedEffort {
+    /// The named level the request serves the model at: the level the
+    /// control stands for, `off` where it switches reasoning off, and
+    /// `None` where no level reaches the model — no control is sent, or a
+    /// switch turns reasoning on at the model's own depth.
+    pub fn served_level(&self) -> Option<Effort> {
+        match self.control {
+            EffortControl::Omitted | EffortControl::Enabled => None,
+            EffortControl::Level { .. }
+            | EffortControl::Budget { .. }
+            | EffortControl::Disabled => Some(self.clamped_to.unwrap_or(self.requested)),
+        }
+    }
+}
+
 /// Where a resolved output limit came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]

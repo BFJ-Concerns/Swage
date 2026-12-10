@@ -289,10 +289,18 @@ pub enum RunStatus {
     Skipped,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunKind {
+    UserTurn,
+    DelegatedTurn,
+    ScheduleRun,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct RunSummary {
-    pub kind: String,
+    pub kind: RunKind,
     pub id: Uuid,
     pub status: RunStatus,
     pub title: String,
@@ -306,9 +314,50 @@ pub struct RunSummary {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 pub struct RunDetailResponse {
     pub run: RunSummary,
-    /// Additional fields specific to the run kind.
-    #[ts(type = "unknown")]
-    pub detail: Value,
+    pub detail: RunDetail,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RunDetail {
+    UserTurn(TurnRunDetail),
+    DelegatedTurn(TurnRunDetail),
+    ScheduleRun(ScheduleRunDetail),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct TurnRunDetail {
+    pub thread_id: Uuid,
+    pub agent_id: String,
+    pub user_input: Option<String>,
+    pub assistant_response: Option<String>,
+    pub parent_turn_id: Option<Uuid>,
+    #[ts(optional, type = "number | null")]
+    pub input_tokens: Option<i64>,
+    #[ts(optional, type = "number | null")]
+    pub output_tokens: Option<i64>,
+    #[ts(optional, type = "number | null")]
+    pub cost_microcents: Option<i64>,
+    /// Output defined by the agent's own response schema.
+    #[ts(optional, type = "unknown | null")]
+    pub structured_output: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct ScheduleRunDetail {
+    pub schedule_id: Uuid,
+    pub trigger: schedule::ScheduleRunTrigger,
+    pub scheduled_for: Option<DateTime<Utc>>,
+    pub session_id: Option<Uuid>,
+    pub turn_id: Option<Uuid>,
+    pub skip_reason: Option<schedule::SkipReason>,
+    pub gate: Option<schedule::GateDecision>,
+    pub output_text: Option<String>,
+    pub error_message: Option<String>,
+    pub expression: String,
+    pub session_policy: schedule::SessionPolicy,
 }
 
 /// One event of the local audit record, as recorded.

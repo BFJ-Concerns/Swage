@@ -164,6 +164,15 @@ pub async fn run(args: &RunArgs) -> Result<(), ClientError> {
             ) => {
                 return Err(ClientError::RunFailed { reason: message });
             }
+            Some(ServerEvent::ApprovalRequired { prompt, .. }) => {
+                return Err(ClientError::RunFailed {
+                    reason: format!(
+                        "Approval required: {prompt}\nOpen {}/conversations/{} in Swage to review and answer.",
+                        url.trim_end_matches('/'),
+                        conversation.id
+                    ),
+                });
+            }
             Some(ServerEvent::Cancelled { .. }) => {
                 return Err(ClientError::RunFailed {
                     reason: "turn was cancelled before completion".to_string(),
@@ -240,5 +249,197 @@ mod tests {
         };
 
         assert_eq!(resolve_gateway_url(&args), "http://example.invalid:1234");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_reports_an_approval_and_a_sibling_send_drains_after_the_answer() {
+        use std::{sync::Arc, time::Duration};
+
+        use swage_core::StreamChunk;
+        use swage_protocol::client::{question::AnswerScope, turn::MessageAttachment};
+        use swage_storage::{
+            NewThread, SqliteStorage,
+            store::{ThreadStore, TurnStore},
+        };
+
+        use crate::test_support::{CapturingMultiRoundProvider, EchoMockTool};
+
+        let (provider, captured) = CapturingMultiRoundProvider::new(vec![
+            vec![
+                StreamChunk::ToolUse {
+                    call_id: "cli-echo".into(),
+                    name: "echo".into(),
+                    arguments: serde_json::json!({"text":"hello"}),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ],
+            vec![
+                StreamChunk::Delta {
+                    content: "Done.".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ],
+            vec![
+                StreamChunk::Delta {
+                    content: "I see the image.".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ],
+        ]);
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let mut config = swage_config::ResolvedConfig::default();
+        config.runtime.tools.permissions.require_approval =
+            vec![swage_config::model::RequireApprovalEntry::Simple(
+                "echo".into(),
+            )];
+        let state = crate::state::AppState::for_test(
+            storage.clone(),
+            storage.clone(),
+            Arc::new(provider),
+            config,
+            crate::tool::ToolDispatcher::allow_all(vec![
+                Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            ]),
+            None,
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, crate::server::build_router(state))
+                .await
+                .unwrap();
+        });
+        let args = RunArgs {
+            pairing_code: None,
+            url: Some(url.clone()),
+            audio_input: None,
+            audio_output: None,
+            audio_mime_type: "audio/wav".into(),
+            voice: None,
+            model: None,
+            audio_format: "wav".into(),
+            message: Some("Use echo".into()),
+        };
+        let failure = tokio::time::timeout(Duration::from_secs(10), run(&args))
+            .await
+            .expect("the CLI reports a question without reading stdin")
+            .unwrap_err();
+        let ClientError::RunFailed { reason } = failure else {
+            panic!("expected an approval failure, got {failure}");
+        };
+        let (question, conversation) = reason
+            .split_once(&format!("\nOpen {url}/conversations/"))
+            .unwrap();
+        assert!(question.starts_with("Approval required: "));
+        assert!(question.contains("echo"));
+        let id = conversation
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut socket = GatewayWebSocket::connect_with_token(&url, id, None)
+                .await
+                .unwrap();
+            let (approval_id, first_turn) = loop {
+                if let ServerEvent::ApprovalRequired {
+                    approval_id,
+                    owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
+                    ..
+                } = socket.next_event().await.unwrap().unwrap()
+                {
+                    break (approval_id, turn_id);
+                }
+            };
+            let sibling = ThreadStore::create(
+                storage.as_ref(),
+                NewThread {
+                    session_id: id,
+                    agent_id: "gateway".into(),
+                },
+            )
+            .await
+            .unwrap();
+            let image = MessageAttachment::ImageUrl {
+                url: "https://example.test/cat.png".into(),
+            };
+            socket
+                .send(ClientEvent::SendMessage {
+                    client_id: None,
+                    content: "What is in this image?".into(),
+                    attachments: vec![image.clone()],
+                    thread_id: Some(sibling.id),
+                    selected_model_id: None,
+                })
+                .await
+                .unwrap();
+            loop {
+                if let ServerEvent::MessageQueued { queued, .. } =
+                    socket.next_event().await.unwrap().unwrap()
+                {
+                    assert_eq!(queued.thread_id, sibling.id);
+                    assert_eq!(queued.attachments, vec![image]);
+                    break;
+                }
+            }
+
+            socket
+                .send(ClientEvent::ApprovalDecision {
+                    approval_id,
+                    decision: "approved".into(),
+                    scope: AnswerScope::Once,
+                    reason: None,
+                })
+                .await
+                .unwrap();
+            loop {
+                match socket.next_event().await.unwrap().unwrap() {
+                    ServerEvent::TurnComplete { turn_id, .. } if turn_id != first_turn => {
+                        let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
+                        assert_eq!(turn.thread_id, sibling.id);
+                        break;
+                    }
+                    ServerEvent::QueueDrained { .. } => {
+                        assert!(
+                            storage
+                                .get_turn(first_turn)
+                                .await
+                                .unwrap()
+                                .unwrap()
+                                .state
+                                .is_terminal()
+                        );
+                    }
+                    ServerEvent::TurnFailed { message, .. }
+                    | ServerEvent::Error { message, .. } => panic!("{message}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the question remains answerable after the CLI exits");
+        let image_reached_provider = captured
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .messages
+            .iter()
+            .flat_map(|message| message.content())
+            .any(|part| matches!(
+                part,
+                swage_core::ContentPart::ImageUrl { url } if url == "https://example.test/cat.png"
+            ));
+        assert!(image_reached_provider);
+        server.abort();
+        let _ = server.await;
     }
 }

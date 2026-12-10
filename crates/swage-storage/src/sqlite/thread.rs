@@ -507,15 +507,15 @@ impl ThreadStore for SqliteStorage {
             let tx = conn.unchecked_transaction()?;
             let anchor = tx
                 .query_row(
-                    "SELECT position, created_at FROM messages WHERE id = ?1 AND thread_id = ?2",
+                    "SELECT position, created_at, turn_id FROM messages WHERE id = ?1 AND thread_id = ?2",
                     params![
                         branched_from_message_id.to_string(),
                         parent_thread_id.to_string()
                     ],
-                    |row| Ok((row.get::<_, i32>(0)?, row.get::<_, String>(1)?)),
+                    |row| Ok((row.get::<_, i32>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?)),
                 )
                 .optional()?;
-            let Some((source_position, source_created_at)) = anchor else {
+            let Some((source_position, source_created_at, source_turn_id)) = anchor else {
                 return Ok(None);
             };
             // For an exclusive cut, effects stamped at the anchor belong
@@ -544,17 +544,21 @@ impl ThreadStore for SqliteStorage {
                 ],
             )?;
 
+            // Fetch possible ending notices with the prefix. Only copy them
+            // if the anchor proves to be an incomplete turn's final reply.
             let mut stmt = tx.prepare(
                 "SELECT m.turn_id, m.role, m.content, m.position, m.agent_id, m.tool_call_id,
                         m.tool_name, m.created_at, m.attachments, m.origin, m.delivered,
                         m.transcript_only, m.client_id, COALESCE(m.branch_input_source_id, a.message_id)
                  FROM messages m
                  LEFT JOIN turn_input_accounts a ON a.message_id = m.id AND a.outcome = 'awaiting'
-                 WHERE m.thread_id = ?1 AND m.position <= ?2
+                 WHERE m.thread_id = ?1 AND (
+                     m.position <= ?2 OR (m.turn_id = ?3 AND m.origin = 'platform' AND m.delivered)
+                 )
                  ORDER BY m.position ASC",
             )?;
             let rows = stmt.query_map(
-                params![parent_thread_id.to_string(), last_position],
+                params![parent_thread_id.to_string(), last_position, source_turn_id.filter(|_| !before)],
                 |row| {
                     Ok(BranchMessage {
                         turn_id: row.get(0)?,
@@ -578,18 +582,22 @@ impl ThreadStore for SqliteStorage {
             drop(stmt);
 
             let mut retained_messages = HashMap::<&str, Vec<_>>::new();
-            for message in &messages {
+            for message in messages.iter().take_while(|message| message.position <= last_position) {
                 if let Some(turn_id) = message.turn_id.as_deref() {
                     retained_messages.entry(turn_id).or_default().push(message);
                 }
             }
             let mut turn_id_map: HashMap<String, String> = HashMap::new();
+            let mut ending_notice_turn = None;
             for original_turn_id in messages.iter().filter_map(|message| message.turn_id.as_deref()) {
                 let Some(retained) = retained_messages.remove(original_turn_id) else {
                     continue;
                 };
                 let retained_reply = retained.iter().rev().find(|message| message.role == "assistant");
 
+                let anchor_is_reply = !before && retained.last().is_some_and(|message| {
+                    message.position == last_position && message.role == "assistant"
+                });
                 let child_turn_id = Uuid::new_v4().to_string();
                 let turn = tx
                     .query_row(
@@ -597,19 +605,26 @@ impl ThreadStore for SqliteStorage {
                                 input_tokens, output_tokens, state, created_at, completed_at,
                                 cost_microcents, structured_output, parent_turn_id, failure_message,
                                 NOT EXISTS(SELECT 1 FROM messages
-                                           WHERE turn_id = turns.id AND position > ?2),
+                                           WHERE turn_id = turns.id AND position > ?2
+                                             AND NOT (?4 AND turns.state = 'incomplete'
+                                                      AND origin = 'platform' AND delivered)),
                                 EXISTS(SELECT 1 FROM messages
                                        WHERE turn_id = turns.id AND position > ?2
                                          AND role = 'user' AND NOT delivered),
                                 EXISTS(SELECT 1 FROM tool_calls WHERE turn_id = turns.id
-                                       AND (created_at > ?3 OR settled_at > ?3))
+                                       AND (created_at > ?3 OR (settled_at > ?3
+                                            AND NOT (?4 AND turns.state = 'cancelled'
+                                                     AND status IS ?5))))
                                 OR EXISTS(SELECT 1 FROM provider_round_text
                                           WHERE turn_id = turns.id AND recorded_at > ?3)
                                 OR EXISTS(SELECT 1 FROM json_each(step_failure_notices)
                                           WHERE value ->> 'recorded_at' > ?3),
                                 step_failure_notices, branch_source_turn_id
                          FROM turns WHERE id = ?1",
-                        params![original_turn_id, last_position, through_text],
+                        params![
+                            original_turn_id, last_position, through_text, anchor_is_reply,
+                            crate::store::CANCELLED_TOOL_STATUS,
+                        ],
                         |row| {
                             Ok((
                                 row.get::<_, String>(0)?,
@@ -674,15 +689,17 @@ impl ThreadStore for SqliteStorage {
                         message.role == "assistant"
                             && assistant_response.as_ref().is_none_or(|text| text == &message.content)
                     });
-                    // The last reply carries its own settlement, normally
-                    // written just after the message. Further recorded work
-                    // makes it an intermediate reply even if it was the last
-                    // transcript row the turn wrote.
+                    // The final reply carries the turn's settlement, including
+                    // a delivered incomplete account and cancellation of calls
+                    // already started. Other later work makes this a prefix.
                     let keeps_turn_outcome = recorded_state.is_terminal()
                         && recorded_state != TurnState::BranchPrefix
                         && all_messages_retained
                         && !later_activity
                         && (ended_at.is_some_and(|ended| ended <= through) || ends_on_reply);
+                    if keeps_turn_outcome && anchor_is_reply && recorded_state == TurnState::Incomplete {
+                        ending_notice_turn = Some(original_turn_id.to_owned());
+                    }
                     let child_state = if keeps_turn_outcome {
                         recorded_state
                     } else {
@@ -763,6 +780,9 @@ impl ThreadStore for SqliteStorage {
             }
 
             for row in messages {
+                if row.position > last_position && row.turn_id != ending_notice_turn {
+                    continue;
+                }
                 let BranchMessage {
                     turn_id,
                     role,
@@ -1368,6 +1388,143 @@ mod tests {
             child_turns[0].failure_message.as_deref(),
             Some("the provider's stream broke")
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_branch_at_the_final_reply_carries_a_later_ending_account() {
+        use crate::store::{CANCELLED_TOOL_RESULT, CANCELLED_TOOL_STATUS};
+
+        for (state, notice) in [
+            (
+                TurnState::Incomplete,
+                Some("The reply stopped early: output token limit reached (length)."),
+            ),
+            (
+                TurnState::Incomplete,
+                Some(
+                    "The reply stopped early: the provider's content filter stopped the response (content_filter).",
+                ),
+            ),
+            (TurnState::Cancelled, None),
+        ] {
+            let (storage, _, session_id) = make_session().await;
+            let parent = ThreadStore::create(&storage, new_thread(session_id))
+                .await
+                .unwrap();
+            let turn = storage
+                .create_turn(NewTurn {
+                    thread_id: parent.id,
+                    agent_id: parent.agent_id.clone(),
+                    state: TurnState::Processing,
+                    user_input: Some("ask".into()),
+                    parent_turn_id: None,
+                })
+                .await
+                .unwrap();
+            if state == TurnState::Cancelled {
+                storage
+                    .create_tool_call(NewToolCall {
+                        turn_id: turn.id,
+                        agent_id: parent.agent_id.clone(),
+                        call_id: "running".into(),
+                        tool: "lookup".into(),
+                        arguments: "{}".into(),
+                        result: None,
+                        model_result: None,
+                        execution: None,
+                        status: None,
+                        duration_ms: None,
+                        truncated: false,
+                        total_bytes: None,
+                        provider_round: 0,
+                        position: 0,
+                        parent_call_id: None,
+                        display_summary: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+            let reply = storage
+                .create_message(NewMessage {
+                    thread_id: parent.id,
+                    attachments: vec![],
+                    turn_id: Some(turn.id),
+                    role: Role::Assistant,
+                    origin: crate::model::MessageOrigin::Assistant,
+                    delivered: false,
+                    content: "partial reply".into(),
+                    position: 0,
+                    agent_id: parent.agent_id.clone(),
+                })
+                .await
+                .unwrap();
+            if let Some(notice) = notice {
+                storage
+                    .create_message(NewMessage {
+                        thread_id: parent.id,
+                        attachments: vec![],
+                        turn_id: Some(turn.id),
+                        role: Role::User,
+                        origin: crate::model::MessageOrigin::Platform,
+                        delivered: true,
+                        content: notice.into(),
+                        position: 1,
+                        agent_id: parent.agent_id.clone(),
+                    })
+                    .await
+                    .unwrap();
+            } else {
+                storage
+                    .settle_started_tool_calls(
+                        turn.id,
+                        CANCELLED_TOOL_RESULT,
+                        CANCELLED_TOOL_STATUS,
+                    )
+                    .await
+                    .unwrap();
+            }
+            storage
+                .update_response(turn.id, &reply.content)
+                .await
+                .unwrap();
+            storage.update_tokens(turn.id, 9, 3).await.unwrap();
+            storage.update_cost(turn.id, 42).await.unwrap();
+            storage
+                .update_turn_state(turn.id, state.clone())
+                .await
+                .unwrap();
+
+            let branch = storage
+                .create_branch(parent.id, reply.id, false)
+                .await
+                .unwrap();
+            let copied = storage
+                .list_turns_by_thread(branch.child_thread_id)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(copied.state, state);
+            assert_eq!(copied.input_tokens, Some(9));
+            assert_eq!(copied.output_tokens, Some(3));
+            assert_eq!(copied.cost_microcents, Some(42));
+            assert!(copied.completed_at.is_some());
+            let messages = storage
+                .list_messages_by_thread(branch.child_thread_id)
+                .await
+                .unwrap();
+            assert_eq!(messages.len(), 1 + usize::from(notice.is_some()));
+            assert_eq!(messages[0].content, reply.content);
+            if let Some(notice) = notice {
+                assert_eq!(messages[1].content, notice);
+                assert_eq!(messages[1].turn_id, Some(copied.id));
+                assert_eq!(messages[1].origin, crate::model::MessageOrigin::Platform);
+                assert!(messages[1].delivered);
+            } else {
+                let calls = storage.list_tool_calls_by_turn(copied.id).await.unwrap();
+                assert_eq!(calls[0].status.as_deref(), Some(CANCELLED_TOOL_STATUS));
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

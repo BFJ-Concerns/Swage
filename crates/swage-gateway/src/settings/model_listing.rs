@@ -25,6 +25,7 @@ type Reader = fn(&Value) -> ListedCapabilities;
 const READERS: &[Reader] = &[
     read_llama_swap_meta,
     read_openrouter,
+    read_reasoning_without_levels,
     read_openai_compatible,
 ];
 
@@ -56,12 +57,72 @@ fn read_entry(entry: &Value) -> Option<DiscoveredModel> {
 /// The fields every OpenAI-compatible server may give: a display `name`
 /// and a context size under `context_length` (OpenRouter, LiteLLM),
 /// `context_window` or `max_model_len` (vLLM).
+/// Some servers (Together AI among them) also name each model's kind under
+/// `type`.
 fn read_openai_compatible(entry: &Value) -> ListedCapabilities {
     ListedCapabilities {
         name: string(entry.get("name")),
         context_window: ["context_length", "context_window", "max_model_len"]
             .into_iter()
             .find_map(|key| tokens(entry.get(key))),
+        answers_chat: string(entry.get("type")).and_then(|kind| kind_answers_chat(&kind)),
+        ..ListedCapabilities::default()
+    }
+}
+
+/// Whether a model of the kind a listing names answers chat: no for the
+/// kinds a conversation cannot run on, yes for a chat or language model,
+/// and unsaid for a word that names no kind (llama-swap's `model`).
+fn kind_answers_chat(kind: &str) -> Option<bool> {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "embed" | "embedding" | "embeddings" | "rerank" | "reranker" | "reranking"
+        | "transcribe" | "transcription" | "asr" | "stt" | "speech-to-text" | "tts"
+        | "text-to-speech" | "moderation" | "image" | "image-generation" => Some(false),
+        "chat" | "language" | "code" | "llm" => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether a model with these modalities answers chat: one that cannot
+/// take text in, or cannot give it back, does not.
+fn modalities_answer_chat(modalities: Option<Vec<String>>) -> Option<bool> {
+    modalities.map(|modalities| modalities.iter().any(|modality| modality == "text"))
+}
+
+/// A listing that says a model reasons and names no levels: Chutes's
+/// `supported_features` naming `reasoning`, OpenRouter's
+/// `supported_parameters` naming it, or Phala's `reasoning.default_enabled`.
+/// Such a model reasons, and its reasoning switches on or off; where the
+/// listing says reasoning is mandatory there is nothing to set. A reader earlier in [`READERS`] that names
+/// levels takes precedence.
+fn read_reasoning_without_levels(entry: &Value) -> ListedCapabilities {
+    let names_reasoning = |key: &str| {
+        strings(entry.get(key)).is_some_and(|names| names.iter().any(|name| name == "reasoning"))
+    };
+    let reasoning = entry
+        .get("reasoning")
+        .filter(|reasoning| reasoning.is_object());
+    let mandatory = reasoning
+        .and_then(|reasoning| reasoning.get("mandatory"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let reasons = mandatory
+        || names_reasoning("supported_features")
+        || names_reasoning("supported_parameters")
+        || reasoning.is_some_and(|reasoning| reasoning.get("default_enabled").is_some());
+    if !reasons {
+        return ListedCapabilities::default();
+    }
+    // Reasoning that is always on with no levels named leaves nothing to
+    // set; stating that as no control keeps an adapter's documented levels,
+    // `off` among them, from standing in for what the listing says.
+    ListedCapabilities {
+        reasons: Some(true),
+        effort: Some(if mandatory {
+            EffortCapability::None
+        } else {
+            EffortCapability::Switch
+        }),
         ..ListedCapabilities::default()
     }
 }
@@ -79,10 +140,35 @@ fn read_openrouter(entry: &Value) -> ListedCapabilities {
     let efforts = reasoning
         .map(|reasoning| levels(reasoning.get("supported_efforts")))
         .unwrap_or_default();
+    // `architecture.modality` reads `<inputs>-><outputs>`, each joined by
+    // `+`, for a listing that gives no list of its own on either side.
+    let modality = string(entry.pointer("/architecture/modality"));
+    let modality_side = |side: usize| {
+        modality.as_deref().and_then(|modality| {
+            let (inputs, outputs) = modality.split_once("->")?;
+            let names = if side == 0 { inputs } else { outputs };
+            Some(
+                names
+                    .split('+')
+                    .map(|name| name.trim().to_ascii_lowercase())
+                    .collect::<Vec<_>>(),
+            )
+        })
+    };
+    let input_modalities = modalities.or_else(|| modality_side(0));
+    let output_modalities =
+        strings(entry.pointer("/architecture/output_modalities")).or_else(|| modality_side(1));
     ListedCapabilities {
         context_window: tokens(entry.pointer("/top_provider/context_length")),
         output_limit: tokens(entry.pointer("/top_provider/max_completion_tokens")),
-        reads_images: modalities.map(|modalities| modalities.iter().any(|m| m == "image")),
+        answers_chat: modalities_answer_chat(output_modalities)
+            .filter(|answers| !answers)
+            .or_else(|| {
+                modalities_answer_chat(input_modalities.clone()).filter(|answers| !answers)
+            }),
+        reads_images: input_modalities
+            .as_ref()
+            .map(|modalities| modalities.iter().any(|m| m == "image")),
         supports_tools: parameters.map(|parameters| parameters.iter().any(|p| p == "tools")),
         // Reasoning can be switched off unless the listing says it is
         // mandatory.
@@ -142,12 +228,18 @@ fn read_llama_swap_meta(entry: &Value) -> ListedCapabilities {
         });
         (effort, parameters)
     };
+    let input = strings(meta.get("input"));
     ListedCapabilities {
         name: string(meta.get("name")),
         context_window: tokens(meta.get("context")),
         output_limit: tokens(meta.get("output")),
-        reads_images: strings(meta.get("input"))
-            .map(|modalities| modalities.iter().any(|m| m == "image")),
+        // A model that takes no text in, a speech recogniser for instance,
+        // answers no chat; a `type` the owner gives it can say so too.
+        answers_chat: modalities_answer_chat(input.clone())
+            .filter(|answers| !answers)
+            .or_else(|| string(meta.get("type")).and_then(|kind| kind_answers_chat(&kind))),
+        reasons,
+        reads_images: input.map(|modalities| modalities.iter().any(|m| m == "image")),
         supports_tools: meta.get("tools").and_then(Value::as_bool),
         effort,
         default_effort: level(meta.get("reasoning_default")),
@@ -311,6 +403,8 @@ mod tests {
                     off_level: None,
                 }),
                 reasoning_replay: Some(ReasoningReplay::EveryRequest),
+                reasons: Some(true),
+                answers_chat: None,
             }
         );
     }
@@ -425,6 +519,116 @@ mod tests {
     }
 
     #[test]
+    fn a_listing_that_says_a_model_reasons_without_levels_gives_it_a_switch() {
+        for entry in [
+            // Chutes
+            json!({"id": "c", "supported_features": ["json_mode", "reasoning"]}),
+            // Phala
+            json!({"id": "p", "reasoning": {"default_enabled": false}}),
+            // OpenRouter without named efforts
+            json!({"id": "o", "supported_parameters": ["tools", "reasoning"]}),
+        ] {
+            let model = only(json!({"data": [entry]}));
+            assert_eq!(
+                model.listed.effort,
+                Some(EffortCapability::Switch),
+                "{model:?}"
+            );
+            assert_eq!(model.listed.reasons, Some(true), "{model:?}");
+        }
+        // Mandatory reasoning with no levels is no control at all, so an
+        // adapter's documented levels, `off` among them, do not stand in.
+        for id in ["o3", "openai/gpt-5", "m"] {
+            for entry in [
+                json!({"id": id, "supported_parameters": ["reasoning"], "reasoning": {"mandatory": true}}),
+                json!({"id": id, "reasoning": {"mandatory": true}}),
+            ] {
+                let mandatory = only(json!({"data": [entry]}));
+                assert_eq!(mandatory.listed.effort, Some(EffortCapability::None));
+                assert_eq!(mandatory.listed.reasons, Some(true));
+                for protocol in [
+                    swage_config::Protocol::OpenRouter,
+                    swage_config::Protocol::OpenAi,
+                ] {
+                    assert_eq!(
+                        protocol.served_effort_capability(
+                            id,
+                            mandatory.listed.effort.clone(),
+                            None
+                        ),
+                        EffortCapability::None,
+                        "{protocol:?} {id}"
+                    );
+                }
+            }
+        }
+        // Named levels stand over the switch.
+        let named = only(json!({"data": [{
+            "id": "n", "supported_parameters": ["reasoning"],
+            "reasoning": {"supported_efforts": ["low", "high"]}
+        }]}));
+        assert!(matches!(
+            named.listed.effort,
+            Some(EffortCapability::Levels { .. })
+        ));
+        // llama-swap's own `reasoning: false` is not overridden.
+        let none = only(json!({"data": [{
+            "id": "l", "supported_features": ["reasoning"], "meta": {"llamaswap": {"reasoning": false}}
+        }]}));
+        assert_eq!(none.listed.effort, Some(EffortCapability::None));
+        assert_eq!(none.listed.reasons, Some(false));
+        assert!(
+            only(json!({"data": [{"id": "q"}]}))
+                .listed
+                .reasons
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_listing_that_marks_a_model_as_not_answering_chat_is_read_whatever_its_shape() {
+        let answers = |entry: Value| only(json!({"data": [entry]})).listed.answers_chat;
+        // llama-swap: a speech recogniser takes no text in.
+        assert_eq!(
+            answers(
+                json!({"id": "asr", "meta": {"llamaswap": {"input": ["audio"], "type": "model"}}})
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            answers(
+                json!({"id": "emb", "meta": {"llamaswap": {"input": ["text"], "type": "embedding"}}})
+            ),
+            Some(false)
+        );
+        // An embedding entry that says nothing of its kind is offered as before.
+        assert_eq!(
+            answers(
+                json!({"id": "plain", "meta": {"llamaswap": {"input": ["text"], "type": "model"}}})
+            ),
+            None
+        );
+        // OpenRouter's architecture, as an output list or a modality string.
+        assert_eq!(
+            answers(
+                json!({"id": "e", "architecture": {"input_modalities": ["text"], "output_modalities": ["embeddings"]}})
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            answers(json!({"id": "m", "architecture": {"modality": "text->embedding"}})),
+            Some(false)
+        );
+        assert_eq!(
+            answers(json!({"id": "t", "architecture": {"modality": "text+image->text"}})),
+            None
+        );
+        // A server naming each model's kind under `type`.
+        assert_eq!(answers(json!({"id": "r", "type": "rerank"})), Some(false));
+        assert_eq!(answers(json!({"id": "c", "type": "chat"})), Some(true));
+    }
+
+    #[test]
     fn an_openrouter_entry_declares_modalities_tools_limits_and_efforts() {
         let model = only(json!({"data": [{
             "id": "vendor/model", "name": "Vendor: Model", "context_length": 128_000,
@@ -449,6 +653,9 @@ mod tests {
                 default_effort: Some(Effort::High),
                 effort_parameters: None,
                 reasoning_replay: None,
+                // `supported_parameters` names `reasoning`.
+                reasons: Some(true),
+                answers_chat: None,
             }
         );
 

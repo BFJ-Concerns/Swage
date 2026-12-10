@@ -64,8 +64,4 @@ tool_call_timeout: { secs: number, nanos: number },
  * Session tool settings carried to the child, which builds its tools
  * from them.
  */
-tool_runtime?: ToolConfig | null,
-/**
- * Per-LLM-request IPC timeout.
- */
-llm_request_timeout: { secs: number, nanos: number }, };
+tool_runtime?: ToolConfig | null, };

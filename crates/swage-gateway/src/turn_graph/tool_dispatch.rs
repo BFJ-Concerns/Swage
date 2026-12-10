@@ -12,9 +12,9 @@
 //!
 //! Each step is handed its value with registered secret values masked, as
 //! every added step is (`super::steps`). An after step is handed the result
-//! as the model would read it, and each later step the text the one before
-//! it returned. A step that hands the text back unchanged leaves the tool's
-//! own result in place.
+//! as the model would read it. New inline images are saved as a step
+//! returns, so its audit record and later steps receive the saved paths.
+//! A step that hands the text back unchanged leaves the result in place.
 //!
 //! By default a failed before step refuses the call. The model is told the
 //! call did not run and receives any reason the step gave. The step's record
@@ -181,13 +181,34 @@ impl ToolCallHook for ToolDispatchSite {
             .expect("a tool result serialises");
             let decoded = self
                 .runner
-                .transform(self.invocation(step), input, |value| {
-                    let result: ToolResult =
+                .transform_with_record(self.invocation(step), input, async |value, mut recorded| {
+                    let mut result: ToolResult =
                         serde_json::from_value(value).map_err(|error| error.to_string())?;
                     if result.call_id != call_id || result.is_error != is_error {
                         return Err("the step changed the call's id or whether it failed".into());
                     }
-                    Ok(result.content)
+                    if let Ok(mut content) = serde_json::from_str::<Value>(&result.content)
+                        && content
+                            .get(swage_tool::result_images::RESULT_IMAGES_FIELD)
+                            .and_then(Value::as_array)
+                            .is_some_and(|images| {
+                                images.iter().any(|image| image.get("data").is_some())
+                            })
+                    {
+                        use crate::tool::result_images::{CallPlace, SavedBy, save_result_images};
+                        // Inline data needs no file access on the machine that ran
+                        // the tool. Named files are resolved at dispatch settlement.
+                        save_result_images(
+                            &mut content,
+                            ctx,
+                            CallPlace::Gateway,
+                            SavedBy::InlineStep(uuid::Uuid::new_v4()),
+                        )
+                        .await;
+                        result.content = content.to_string();
+                        recorded["content"] = Value::String(result.content.clone());
+                    }
+                    Ok((result.content, recorded))
                 })
                 .await;
             if self.runner.stopped().is_some() {
@@ -436,7 +457,7 @@ mod tests {
         std::fs::create_dir_all(&plugin).unwrap();
         std::fs::write(
             plugin.join("plugin.toml"),
-            "name = \"dispatch-steps\"\nversion = \"1\"\ndescription = \"Steps around dispatch.\"\nscript = \"plugin.js\"\n[[provides.slots]]\nname = \"shout\"\n[[provides.slots]]\nname = \"label\"\n[[provides.slots]]\nname = \"relabel\"\n[[provides.slots]]\nname = \"policy_check\"\n[[provides.slots]]\nname = \"peek\"\n[[provides.slots]]\nname = \"pass\"",
+            "name = \"dispatch-steps\"\nversion = \"1\"\ndescription = \"Steps around dispatch.\"\nscript = \"plugin.js\"\n[[provides.slots]]\nname = \"shout\"\n[[provides.slots]]\nname = \"label\"\n[[provides.slots]]\nname = \"relabel\"\n[[provides.slots]]\nname = \"policy_check\"\n[[provides.slots]]\nname = \"peek\"\n[[provides.slots]]\nname = \"pass\"\n[[provides.slots]]\nname = \"add_image\"\n[[provides.slots]]\nname = \"replace_image\"",
         )
         .unwrap();
         std::fs::write(
@@ -459,6 +480,12 @@ mod tests {
                 }
             }));
             swage.provide.slot("pass", (call) => call);
+            function image(result, data) {
+                return { ...result, content: JSON.stringify({ images: [{ data }] }) };
+            }
+            swage.provide.slot("add_image", (result) => image(result, "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADAAAAAAAAAAA="));
+            swage.provide.slot("replace_image", (result) => image(result, "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADAAAAAAAAAAA="));
+
             "#,
         )
         .unwrap();
@@ -610,6 +637,46 @@ mod tests {
             json!("labelled labelled {\"echoed\":\"twice\"}"),
             "the second step was handed the first one's text as it returned it"
         );
+
+        ctx.working_directory = root.path().to_owned();
+        let graph = propose(vec![
+            added("add_image", StepPosition::After),
+            added("replace_image", StepPosition::After),
+        ])
+        .await;
+        let revision = graph.revision;
+        let output = dispatcher(graph)
+            .dispatch("echo", json!({ "text": "illustrated" }), &ctx, "gateway")
+            .await
+            .unwrap();
+        let mut copies = std::collections::HashSet::new();
+        let steps = storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| {
+                event.event_kind == "turn_graph_step" && event.metadata["revision"] == revision
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(steps.len(), 2);
+        for event in steps {
+            let data = event.metadata.to_string();
+            assert!(!data.contains("iVBORw0KGgo"), "{data}");
+            let content: Value =
+                serde_json::from_str(event.metadata["result"]["content"].as_str().unwrap())
+                    .unwrap();
+            let image = &content["images"][0];
+            let path = image["path"].as_str().unwrap();
+            let bytes = std::fs::read(path).unwrap();
+            assert_eq!(
+                swage_core::sniff_image(&bytes).unwrap().dimensions,
+                Some((image["width"].as_u64().unwrap() as u32, 3)),
+            );
+            assert!(copies.insert(path.to_owned()));
+        }
+        assert!(copies.contains(output.result["images"][0]["path"].as_str().unwrap()));
+        assert_eq!(output.result["images"][0]["width"], 4);
 
         let graph = propose(vec![added("policy_check", StepPosition::Before)]).await;
         let refused = dispatcher(graph)

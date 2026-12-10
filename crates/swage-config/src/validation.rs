@@ -782,6 +782,20 @@ pub fn validate_resolved_catalog_references(
             ));
         }
         if let Some(protocol) = protocol
+            && model.capabilities.short_replies == Some(true)
+            && !protocol.carries_short_replies()
+        {
+            problems.push(make_problem(
+                file_path,
+                Some(format!("models.entries.{model_id}.capabilities.short_replies")),
+                ConfigProblemKind::SemanticError {
+                    message: format!(
+                        "model '{model_id}' asks for short replies, but only an OpenAI Responses provider (openai-responses) carries a reply-length preference; remove the setting"
+                    ),
+                },
+            ));
+        }
+        if let Some(protocol) = protocol
             && model.capabilities.reads_images == Some(true)
             && !protocol.carries_images()
         {
@@ -1096,6 +1110,10 @@ fn validate_toml_at_level(
                 continue;
             }
 
+            if section_name == "models" && field_name == "entries" {
+                problems.extend(model_entry_problems(field_value, file_path));
+            }
+
             // Semantic check.
             problems.extend(check_field_semantics(
                 section_name,
@@ -1112,6 +1130,33 @@ fn validate_toml_at_level(
     }
 
     problems
+}
+
+/// A problem for each model row that does not read as one: a key Swage
+/// does not know, in the row or its capabilities, or a value of the wrong
+/// type. A misspelt key would otherwise be dropped and leave the setting it
+/// meant unset.
+fn model_entry_problems(entries: &Value, file_path: &Path) -> Vec<ConfigProblem> {
+    let Some(entries) = entries.as_table() else {
+        return Vec::new();
+    };
+    let mut rows = entries.iter().collect::<Vec<_>>();
+    rows.sort_by_key(|(model_id, _)| *model_id);
+    rows.into_iter()
+        .filter_map(|(model_id, row)| {
+            let error = row
+                .clone()
+                .try_into::<crate::model::ModelEndpointConfig>()
+                .err()?;
+            Some(make_problem(
+                file_path,
+                Some(format!("models.entries.{model_id}")),
+                ConfigProblemKind::SemanticError {
+                    message: format!("model '{model_id}' cannot be read: {}", error.message()),
+                },
+            ))
+        })
+        .collect()
 }
 
 /// Parse and validate TOML content, converting to `PartialConfig` on success.
@@ -2569,6 +2614,77 @@ message_ttl_secs = 86400
             ["models.entries.dangling.generation_preset"],
             "{problems:?}"
         );
+    }
+
+    #[test]
+    fn short_replies_are_refused_where_the_provider_carries_no_reply_length() {
+        let mut config = ResolvedConfig::default();
+        for (provider_id, protocol) in [
+            ("chat", crate::Protocol::OpenAi),
+            ("responses", crate::Protocol::OpenAiResponses),
+        ] {
+            config.providers.entries.insert(
+                provider_id.into(),
+                crate::ProviderEndpointConfig {
+                    protocol,
+                    ..Default::default()
+                },
+            );
+        }
+        for (id, provider_id, short_replies) in [
+            ("chat-short", "chat", Some(true)),
+            ("chat-long", "chat", Some(false)),
+            ("responses-short", "responses", Some(true)),
+        ] {
+            let mut model = crate::ModelEndpointConfig {
+                provider_id: provider_id.into(),
+                model_id: id.into(),
+                ..Default::default()
+            };
+            model.capabilities.short_replies = short_replies;
+            config.models.entries.insert(id.into(), model);
+        }
+        config.models.default = "responses-short".into();
+        let problems = validate_resolved_catalog_references(&config, Path::new("config.toml"));
+        let fields: Vec<_> = problems
+            .iter()
+            .filter_map(|problem| problem.field_path.as_deref())
+            .collect();
+        assert_eq!(
+            fields,
+            ["models.entries.chat-short.capabilities.short_replies"],
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn a_key_swage_does_not_know_in_a_model_row_is_refused() {
+        let content = r#"
+[models.entries.fast]
+provider_id = "p"
+model_id = "fast"
+offerred = false
+
+[models.entries.reader]
+provider_id = "p"
+model_id = "reader"
+capabilities = { reads_imagez = true }
+
+[models.entries.plain]
+provider_id = "p"
+model_id = "plain"
+offered = false
+"#;
+        let problems = validate_toml_string(content, Path::new("config.toml"));
+        let found: Vec<_> = problems
+            .iter()
+            .map(|problem| (problem.field_path.as_deref(), problem.to_string()))
+            .collect();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0].0, Some("models.entries.fast"));
+        assert!(found[0].1.contains("offerred"), "{found:?}");
+        assert_eq!(found[1].0, Some("models.entries.reader"));
+        assert!(found[1].1.contains("reads_imagez"), "{found:?}");
     }
 
     #[test]

@@ -1034,6 +1034,26 @@
       ],
       "type": "object"
     },
+    "GateDecision": {
+      "description": "A gate decision as recorded on a run.",
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "reasoning": {
+          "type": "string"
+        },
+        "verdict": {
+          "$ref": "#/$defs/GateVerdict"
+        }
+      },
+      "required": [
+        "model",
+        "verdict",
+        "reasoning"
+      ],
+      "type": "object"
+    },
     "GateObservation": {
       "description": "One thing a gate observes before deciding.",
       "oneOf": [
@@ -1055,6 +1075,14 @@
           "type": "object"
         }
       ]
+    },
+    "GateVerdict": {
+      "description": "The gate model's recorded verdict.",
+      "enum": [
+        "run",
+        "skip"
+      ],
+      "type": "string"
     },
     "GateWarning": {
       "description": "A flag raised when a gate is declared: something about the declaration\nthe operator should know before the first fire. Derived from the gate as\nstored, never persisted, so every surface that shows the schedule shows\nthe same flags.",
@@ -1907,10 +1935,53 @@
       },
       "type": "object"
     },
+    "RunDetail": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/TurnRunDetail",
+          "properties": {
+            "kind": {
+              "const": "user_turn",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/TurnRunDetail",
+          "properties": {
+            "kind": {
+              "const": "delegated_turn",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ScheduleRunDetail",
+          "properties": {
+            "kind": {
+              "const": "schedule_run",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "RunDetailResponse": {
       "properties": {
         "detail": {
-          "description": "Additional fields specific to the run kind."
+          "$ref": "#/$defs/RunDetail"
         },
         "run": {
           "$ref": "#/$defs/RunSummary"
@@ -1921,6 +1992,14 @@
         "detail"
       ],
       "type": "object"
+    },
+    "RunKind": {
+      "enum": [
+        "user_turn",
+        "delegated_turn",
+        "schedule_run"
+      ],
+      "type": "string"
     },
     "RunListQuery": {
       "description": "Filters for the operator's list of supervised runs.",
@@ -1987,7 +2066,7 @@
           "type": "string"
         },
         "kind": {
-          "type": "string"
+          "$ref": "#/$defs/RunKind"
         },
         "session_id": {
           "format": "uuid",
@@ -2041,10 +2120,6 @@
         "host_network": {
           "description": "Whether sandboxed commands share the host's network. Without it the\nsandbox has its own network namespace, reaching the network only\nthrough an egress proxy when the host binds one in.",
           "type": "boolean"
-        },
-        "llm_request_timeout": {
-          "$ref": "#/$defs/Duration",
-          "description": "Per-LLM-request IPC timeout."
         },
         "masked_paths": {
           "description": "Private paths hidden from the sandbox altogether. A directory reads as\nempty; a file reads as empty. Enforced by the mount layer, so the\nfallback backend cannot honour them.",
@@ -2114,8 +2189,7 @@
         "host_network",
         "environment",
         "shutdown_grace_period",
-        "tool_call_timeout",
-        "llm_request_timeout"
+        "tool_call_timeout"
       ],
       "type": "object"
     },
@@ -2246,6 +2320,98 @@
         "schedules"
       ],
       "type": "object"
+    },
+    "ScheduleRunDetail": {
+      "properties": {
+        "error_message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expression": {
+          "type": "string"
+        },
+        "gate": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GateDecision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "output_text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "schedule_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "scheduled_for": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_policy": {
+          "$ref": "#/$defs/SessionPolicy"
+        },
+        "skip_reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SkipReason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "trigger": {
+          "$ref": "#/$defs/ScheduleRunTrigger"
+        },
+        "turn_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "schedule_id",
+        "trigger",
+        "expression",
+        "session_policy"
+      ],
+      "type": "object"
+    },
+    "ScheduleRunTrigger": {
+      "description": "What caused a run to be created.",
+      "oneOf": [
+        {
+          "const": "tick",
+          "description": "The scheduler's clock reached the schedule's next occurrence.",
+          "type": "string"
+        },
+        {
+          "const": "manual",
+          "description": "An operator fired the schedule by hand.",
+          "type": "string"
+        }
+      ]
     },
     "ScheduleSpec": {
       "description": "When a schedule fires.\n\n- `one_shot` — a single RFC 3339 instant.\n- `interval` — natural-language `\"every N seconds|minutes|hours|days\"`.\n- `cron` — a cron expression (seconds-resolution, as parsed by the\n  `cron` crate).",
@@ -2536,6 +2702,21 @@
       ],
       "type": "object"
     },
+    "SkipReason": {
+      "description": "Why a run was skipped rather than executed.",
+      "oneOf": [
+        {
+          "const": "gate",
+          "description": "The gate model decided no work was needed.",
+          "type": "string"
+        },
+        {
+          "const": "overlap",
+          "description": "A previous run of this schedule (or another turn in the target\nsession) was still executing when this run came due.",
+          "type": "string"
+        }
+      ]
+    },
     "SubstitutedFile": {
       "description": "A file the sandbox shows at `path` with the content of `source`, a\nfile on the host.",
       "properties": {
@@ -2649,6 +2830,65 @@
       "type": "object",
       "x-settings-panel": "automation",
       "x-settings-save-route": "general"
+    },
+    "TurnRunDetail": {
+      "properties": {
+        "agent_id": {
+          "type": "string"
+        },
+        "assistant_response": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cost_microcents": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "input_tokens": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "output_tokens": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "parent_turn_id": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "structured_output": {
+          "description": "Output defined by the agent's own response schema."
+        },
+        "thread_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "user_input": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "thread_id",
+        "agent_id"
+      ],
+      "type": "object"
     },
     "UpdateAgentDefinitionRequest": {
       "description": "Whole replacement supplied when updating a durable agent definition.",

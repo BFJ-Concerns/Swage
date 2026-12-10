@@ -302,8 +302,8 @@ impl ToolCallStore for SqliteStorage {
 
 #[cfg(test)]
 mod tests {
-    use crate::model::{NewSession, NewThread, NewTopic, NewTurn, TurnState};
-    use crate::store::{SessionStore, ThreadStore, ToolCallStore, TopicStore, TurnStore};
+    use crate::model::{NewSession, NewTopic, NewTurn, TurnState};
+    use crate::store::{SessionStore, ToolCallStore, TopicStore, TurnStore};
 
     use super::*;
     use swage_core::{compact_tool_result_for_model_with_reference, tool_result_reference};
@@ -610,22 +610,13 @@ mod tests {
     async fn get_tool_call_by_turn_and_call_id_scopes_lookup_to_turn() {
         let (storage, first_turn_id) = make_turn().await;
         let first_turn = storage.get_turn(first_turn_id).await.unwrap().unwrap();
-        let first_thread = ThreadStore::get(&storage, first_turn.thread_id)
+        storage
+            .update_turn_state(first_turn_id, TurnState::Completed)
             .await
-            .unwrap()
             .unwrap();
-        let second_thread = ThreadStore::create(
-            &storage,
-            NewThread {
-                session_id: first_thread.session_id,
-                agent_id: "test-agent".into(),
-            },
-        )
-        .await
-        .unwrap();
         let second_turn = storage
             .create_turn(NewTurn {
-                thread_id: second_thread.id,
+                thread_id: first_turn.thread_id,
                 agent_id: "test-agent".into(),
                 state: TurnState::Pending,
                 user_input: None,

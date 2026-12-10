@@ -73,6 +73,14 @@ async fn rebuild_thread_history(
 ) -> Result<Vec<ChatMessage>, GatewayError> {
     let mut stored_history = storage.list_messages_by_thread(thread_id).await?;
     stored_history.retain(|message| message.history == swage_storage::MessageHistory::Replay);
+    // Each turn's opening message carries the time the turn began, the
+    // current turn's included, as it did on the turn's own requests.
+    let mut turn_began: HashMap<Uuid, chrono::DateTime<chrono::Utc>> = storage
+        .list_turns_by_thread(thread_id)
+        .await?
+        .into_iter()
+        .map(|turn| (turn.id, turn.created_at))
+        .collect();
     let mut rebuilt = Vec::new();
     let mut replay_inserted_for_turn = HashSet::new();
 
@@ -160,10 +168,15 @@ async fn rebuild_thread_history(
                     ),
                     _ => Vec::new(),
                 };
-                rebuilt.push(
+                let mut rebuilt_message =
                     ChatMessage::new_parts(role, super::content_parts(text, &attachments))
-                        .with_reasoning(reasoning),
-                );
+                        .with_reasoning(reasoning);
+                if role == Role::User
+                    && let Some(began) = message.turn_id.and_then(|id| turn_began.remove(&id))
+                {
+                    rebuilt_message = swage_context::turn_time::stamped(rebuilt_message, began);
+                }
+                rebuilt.push(rebuilt_message);
             }
         }
 
@@ -621,10 +634,6 @@ fn verified_full_result(
     replay: &swage_core::CompactToolReplay,
 ) -> Option<String> {
     use sha2::{Digest, Sha256};
-    use std::sync::LazyLock;
-    use swage_safety::LeakDetector;
-
-    static DETECTOR: LazyLock<LeakDetector> = LazyLock::new(LeakDetector::default);
 
     let original = record.result.as_deref()?;
     let matches_replay = |text: &str| {
@@ -640,7 +649,7 @@ fn verified_full_result(
         return Some(original.to_owned());
     }
     // The stored digest is of the model-facing result after pattern scanning.
-    let scanned = DETECTOR.scan(original);
+    let scanned = crate::tool::redact_credential_patterns(original);
     matches_replay(&scanned).then_some(scanned)
 }
 
