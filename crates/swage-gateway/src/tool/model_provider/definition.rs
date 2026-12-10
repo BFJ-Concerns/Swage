@@ -27,7 +27,14 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      false: `accepts_supplied_reasoning`, whether the model takes reasoning it did not produce, \
      which a plugin can put on an assistant message; `drops_earlier_reasoning`, whether its \
      provider drops reasoning from replies before the latest user message; `reads_images`, \
-     whether it reads images; and `supports_tools`, whether it takes tools. Reasoning cannot be \
+     whether it reads images; and `supports_tools`, whether it takes tools. `output_limit` alone \
+     has a fourth source, `provider`: the model's endpoint has itself stated the limit, in \
+     refusing a request that asked for more output than it allows, and that limit is the one a \
+     request to the model now carries. It is given where neither the model's settings nor the \
+     listing sets a limit, and stands in place of the higher figure `protocol_default` would \
+     give, or of none. No setting holds it and it is not saved, so after a restart `list` gives \
+     the `protocol_default` figure, or null, until the endpoint states its limit again. \
+     Reasoning cannot be \
      sent back through, and images cannot be carried by, a provider whose `protocol` is `codex` \
      or `plugin`: every model on one is listed as `off` and as reading no images, from \
      `protocol_default`, and no call changes that. A model the provider's listing no longer \
