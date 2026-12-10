@@ -437,16 +437,19 @@ async fn try_summarise(
     };
     let cut = conversation[kept_from];
     let carried = opening_person(&messages, cut);
-    let (standing, summarised): (Vec<ChatMessage>, Vec<ChatMessage>) = messages[..cut]
+    // The summariser reads the person's message a cut inside a tool loop
+    // carries, in its place, so that it knows what the rounds it summarises
+    // were for; the message itself stays in the conversation and is not
+    // among those the summary replaces.
+    let (standing, read): (Vec<ChatMessage>, Vec<ChatMessage>) = messages[..cut]
         .iter()
-        .enumerate()
-        .filter(|(index, _)| Some(*index) != carried)
-        .map(|(_, message)| message.clone())
+        .cloned()
         .partition(|message| message.role() == Role::System);
+    let removed = read.len() - usize::from(carried.is_some());
 
     // Each message opens with who it is from, so that the summariser can
     // tell a rule the user set from a remark of the assistant's.
-    let old_text = transcript_for_model_context(&summarised);
+    let old_text = transcript_for_model_context(&read);
 
     // Each part sits in the tags the instruction names, so that nothing in
     // the conversation is read as the summariser's own instruction. The
@@ -498,7 +501,7 @@ async fn try_summarise(
     compacted.extend_from_slice(&messages[cut..]);
     SummaryOutcome {
         messages: compacted,
-        removed: summarised.len(),
+        removed,
         failure_reason: None,
         calls,
     }
@@ -1651,6 +1654,55 @@ mod tests {
             assert_eq!(opening.text_content(), "read the fixtures", "{tier}");
             assert!(output.len() < messages.len(), "{tier} must cut");
         }
+    }
+
+    #[tokio::test]
+    async fn a_summary_of_tool_rounds_is_written_from_the_request_they_answer() {
+        let round = |id: &str| {
+            let call = swage_core::ToolCall {
+                call_id: id.into(),
+                name: "file_read".into(),
+                arguments: serde_json::json!({"path": id}),
+            };
+            vec![
+                ChatMessage::assistant_tool_calls("", vec![call]),
+                ChatMessage::tool_result(id, format!("contents of {id}")),
+            ]
+        };
+        let mut messages = vec![
+            text_msg(Role::System, "standing"),
+            text_msg(Role::User, "read the fixtures and compare them"),
+        ];
+        for id in ["first", "second", "third", "fourth"] {
+            messages.extend(round(id));
+        }
+        let provider = SummaryProvider::new("summary");
+        let outcome = try_summarise(messages.clone(), provider.as_ref(), None, None, None).await;
+        let request = provider.requests.lock().unwrap()[0].messages[0].text_content();
+        let transcript = request
+            .split("<conversation_to_summarise>")
+            .nth(1)
+            .expect("the conversation is in its tags");
+        let asked = transcript
+            .find("read the fixtures and compare them")
+            .expect("the summariser reads the request the rounds answer");
+        assert!(
+            asked < transcript.find("contents of first").unwrap(),
+            "the request comes before its rounds: {transcript}"
+        );
+        // The request is kept in the conversation, so the summary replaces
+        // only the rounds it summarises.
+        let kept_request = outcome
+            .messages
+            .iter()
+            .filter(|message| message.text_content() == "read the fixtures and compare them")
+            .count();
+        assert_eq!(kept_request, 1);
+        assert_eq!(
+            outcome.messages.len(),
+            messages.len() - outcome.removed + 1,
+            "one summary stands for the messages removed"
+        );
     }
 
     #[tokio::test]
