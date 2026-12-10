@@ -32,6 +32,7 @@ pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
         | StreamChunk::Error { .. }
         | StreamChunk::ProviderAnomaly { .. }
         | StreamChunk::ProviderClientUnavailable { .. }
+        | StreamChunk::ProviderRedirected { .. }
         | StreamChunk::ProviderCallStopped { .. } => false,
     }
 }
@@ -74,6 +75,7 @@ pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
         | StreamChunk::Error { .. }
         | StreamChunk::ProviderAnomaly { .. }
         | StreamChunk::ProviderClientUnavailable { .. }
+        | StreamChunk::ProviderRedirected { .. }
         | StreamChunk::ProviderCallStopped { .. } => false,
     }
 }

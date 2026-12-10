@@ -26,25 +26,20 @@ use swage_provider::{
 };
 
 const ERROR_BODY_STOP: &str = "PROBE-BODY-STOP";
-const REDIRECT_STOP: &str = "PROBE-REDIRECT-STOP";
 const END_STOP: &str = "PROBE-END-STOP";
 
-/// Stops a request to any `/redirected` address, stops a reply whose body
-/// says `endpoint failure`, and, where `stop_at_end` is set, stops every
-/// reply at its end. Records each address it is asked about.
+/// Stops a reply whose body says `endpoint failure`, or every reply at
+/// its end when `stop_at_end` is set. Counts requests before they leave.
 #[derive(Debug, Default)]
 struct Probe {
     stop_at_end: bool,
-    asked: Mutex<Vec<String>>,
+    asked: Mutex<usize>,
 }
 
 #[async_trait]
 impl CallWrapper for Probe {
     async fn before_send(&self, call: OutgoingCall) -> Result<Admitted, CallStopped> {
-        self.asked.lock().unwrap().push(call.url.path().to_owned());
-        if call.url.path().contains("/redirected") {
-            return Err(stopped(&call.provider, REDIRECT_STOP));
-        }
+        *self.asked.lock().unwrap() += 1;
         Ok(Admitted {
             reply: Some(Box::new(ProbeReader {
                 provider: call.provider,
@@ -92,7 +87,7 @@ fn stopped(provider: &str, reason: &str) -> CallStopped {
 
 /// An endpoint that answers every request with `answer(path)`, a whole
 /// HTTP response, and records each path it was sent.
-fn endpoint(answer: Answer) -> (String, Arc<Mutex<Vec<String>>>) {
+fn endpoint(answer: impl Fn(&str) -> String + Send + 'static) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let paths = Arc::new(Mutex::new(Vec::new()));
@@ -239,7 +234,7 @@ fn is_stop(error: &ProviderError, reason: &str) -> bool {
 }
 
 fn ends_on_stop(chunks: &[StreamChunk], reason: &str) -> bool {
-    matches!(chunks.last(), Some(StreamChunk::ProviderCallStopped { message }) if message.contains(reason))
+    matches!(chunks.last(), Some(StreamChunk::ProviderCallStopped { message, .. }) if message.contains(reason))
         && !chunks
             .iter()
             .any(|chunk| matches!(chunk, StreamChunk::Done { .. }))
@@ -291,17 +286,35 @@ async fn a_wrapped_request_is_never_redirected_past_the_wrapper() {
     for (name, build) in adapters() {
         let (base_url, paths) = endpoint(redirecting);
         let probe = Arc::new(Probe::default());
-        let provider = build(config(&base_url, &probe));
-        let _ = provider.complete(request()).await;
-        let _ = provider.stream(request()).collect::<Vec<_>>().await;
+        let (fallback_url, fallback_paths) = endpoint(failing);
+        let provider = swage_provider::failover::FailoverProvider::new(
+            vec![
+                Arc::new(swage_provider::retry::RetryProvider::new_erased(
+                    build(config(&base_url, &probe)),
+                    Default::default(),
+                )),
+                Arc::from(build(config(&fallback_url, &probe))),
+            ],
+            Default::default(),
+        );
+        let error = provider.complete(request()).await.expect_err(name);
+        assert!(
+            matches!(error, ProviderError::Redirect { status: 307, .. }),
+            "{name}: {error}"
+        );
+        let chunks = provider.stream(request()).collect::<Vec<_>>().await;
+        assert!(
+            matches!(chunks.last(), Some(StreamChunk::ProviderRedirected { .. })),
+            "{name}: {chunks:?}"
+        );
+        assert!(fallback_paths.lock().unwrap().is_empty(), "{name}");
         let paths = paths.lock().unwrap();
         assert_eq!(paths.len(), 2, "{name}: {paths:?}");
         assert!(
             paths.iter().all(|path| !path.contains("/redirected")),
             "{name}: {paths:?}"
         );
-        let asked = probe.asked.lock().unwrap();
-        assert!(asked.iter().all(|path| !path.contains("/redirected")));
+        assert_eq!(*probe.asked.lock().unwrap(), 2, "{name}");
     }
 
     let (base_url, paths) = endpoint(redirecting);
@@ -431,6 +444,29 @@ async fn a_stop_at_a_finished_replys_end_fails_the_reply() {
             .collect()
             .await;
         assert!(ends_on_stop(&chunks, END_STOP), "{name}: {chunks:?}");
+
+        let (base_url, _) = endpoint(move |path| {
+            let complete = answer(path);
+            let (_, body) = complete.split_once("\r\n\r\n").unwrap();
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len() + 10
+            )
+        });
+        let chunks: Vec<_> = build(config(&base_url, &Arc::new(Probe::default())))
+            .stream(request())
+            .collect()
+            .await;
+        assert!(
+            matches!(chunks.last(), Some(StreamChunk::Error { .. })),
+            "{name}: {chunks:?}"
+        );
+        assert!(
+            !chunks
+                .iter()
+                .any(|chunk| matches!(chunk, StreamChunk::Done { .. })),
+            "{name}: {chunks:?}"
+        );
     }
 }
 

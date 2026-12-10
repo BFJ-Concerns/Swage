@@ -1055,6 +1055,7 @@ async fn forward_responses_stream(
     tokio::pin!(sse_stream);
     let mut saw_tool_call = false;
     let mut output = ModelOutputWitness::default();
+    let wrapped = metadata.wrapped;
     let mut witness = ResponsesStreamWitness::new(metadata);
     // Give the consumer the current account before the frame's content, so
     // it can settle the round even when Stop drops this stream.
@@ -1081,6 +1082,7 @@ async fn forward_responses_stream(
                     &tx,
                     sse_stream.as_mut(),
                     StreamChunk::Error { message },
+                    wrapped,
                 )
                 .await;
             }
@@ -1120,11 +1122,12 @@ async fn forward_responses_stream(
                     &tx,
                     sse_stream.as_mut(),
                     output.anomaly("Responses"),
+                    wrapped,
                 )
                 .await;
             };
             if settles {
-                return crate::http::end_reply(&tx, sse_stream.as_mut(), chunk).await;
+                return crate::http::end_reply(&tx, sse_stream.as_mut(), chunk, wrapped).await;
             }
             if tx.send(chunk).is_err() {
                 return;
@@ -2228,6 +2231,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         forward_responses_stream(
             StreamResponseMetadata {
+                wrapped: false,
                 status: 200,
                 request_id: Some("req_fixture".to_owned()),
             },

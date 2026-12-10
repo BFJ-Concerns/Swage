@@ -264,7 +264,10 @@ impl OpenAiVoiceProvider {
 
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().await.map_err(read_failure)?;
+            let (body, read_error) = crate::http::read_failure_body(response).await;
+            if let Some(error) = read_error {
+                return Err(read_failure(error));
+            }
             return Err(ProviderError::HttpError {
                 status: status.as_u16(),
                 body,
@@ -313,7 +316,8 @@ fn transcription_form(
     let invalid_mime = || ProviderError::InvalidRequest {
         message: format!("invalid audio mime type: {mime_type}"),
     };
-    if !mime_type.contains('/') || HeaderValue::from_str(mime_type).is_err() {
+    let media_type: mime_guess::Mime = mime_type.parse().map_err(|_| invalid_mime())?;
+    if media_type.subtype().as_str().is_empty() || HeaderValue::from_str(mime_type).is_err() {
         return Err(invalid_mime());
     }
     let boundary = format!("swage-{}", uuid::Uuid::new_v4().simple());
@@ -486,6 +490,14 @@ mod tests {
             requests
         });
         (base_url, handle)
+    }
+
+    #[test]
+    fn rejects_an_audio_media_type_without_a_subtype() {
+        assert!(matches!(
+            transcription_form("listen", "audio/", b"RIFF"),
+            Err(ProviderError::InvalidRequest { .. })
+        ));
     }
 
     #[tokio::test]

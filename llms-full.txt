@@ -3718,13 +3718,17 @@ A request passes the wrappers in file order and its reply in reverse
 `end`, or `unfinished` for a call that ended any other way, under one
 `call_id`) and answer `continue`, `rewrite` or `veto`; bytes are
 `{ text }` or `{ base64 }`; `provider` is the configured id; a repeated
-header's values are joined with `, `. The URL loses user name, password
-and fragment; headers lose `Authorization`, `Proxy-Authorization`, `Cookie`
-and any value marked sensitive, so an adapter carrying a key under its own
-header name marks it. A package with a wrapper holds no grants, provides
-nothing else an isolate serves, and declares no settings section that
-varies by model. Every handler invocation gets a `SecretOnlyHost` with its
-own invocation lifetime, so a dropped caller or a shutdown stops it.
+header's values are joined with `, `. The URL carries the endpoint origin
+alone. Credential headers and sensitive values are withheld. Other
+headers and body bytes are shown with known transport credential values
+masked. Continuing or returning the visible body bytes unchanged passes
+the original. A change to a masked body or reply part stops the call.
+Request rewrites that set a protected credential, routing, connection,
+framing or masked header stop before the request is sent. A package with
+a wrapper holds no grants, provides nothing else an isolate serves, and
+declares no settings section that varies by model. Every handler
+invocation gets a `SecretOnlyHost` with its own invocation lifetime, so a
+dropped caller or a shutdown stops it.
 
 A reply part runs only in the program that decided the call's request
 (`PluginRuntime::wrapper_request` returns its `ProgramId`, `wrapper_reply`
@@ -3755,10 +3759,11 @@ decoding (`masked_run`), so a secret in base64 or cut across two reply
 parts is masked. A client built under a
 wrapper follows no redirect (`http::under_wrapper`, applied by
 `build_provider_client` and `ListingCall::client`). A failure reply's body
-is read through the wrappers (`http::failure_text`), and a stream reads
-its body to the end before its terminal chunk, completion or failure
-alike (`http::end_reply`, `http::read_to_end`, and past `[DONE]` or bad
-UTF-8 in the SSE parser), so a stop at the reply's end replaces it. `GET /api/plugins` carries `provider_calls` (file path, each
+is read through the wrappers within a two-second deadline
+(`http::failure_text`). An adapter gives a wrapper the same time to finish
+a stream whose failure is already known. A successful wrapped stream waits
+for EOF, including after `[DONE]`, and a stop while draining replaces the
+outcome. `GET /api/plugins` carries `provider_calls` (file path, each
 placed wrapper with `problem`) for Settings → Providers, read-only.
 `require_runtime_read_only` refuses file-tool writes to the file's path
 under any grant, whether or not it exists, and to the same file under

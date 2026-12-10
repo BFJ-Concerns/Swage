@@ -3058,7 +3058,8 @@ impl Agent {
                         Some(
                             StreamChunk::Error { message }
                             | StreamChunk::ProviderClientUnavailable { message }
-                            | StreamChunk::ProviderCallStopped { message },
+                            | StreamChunk::ProviderRedirected { message }
+                            | StreamChunk::ProviderCallStopped { message, .. },
                         ) => {
                             record_witness(&mut latest_witness);
                             let persisted = self.persist_terminal_response(

@@ -647,6 +647,7 @@ async fn forward_anthropic_stream(
                     &tx,
                     sse_stream.as_mut(),
                     crate::http::failure_chunk(error),
+                    metadata.wrapped,
                 )
                 .await;
             }
@@ -658,7 +659,7 @@ async fn forward_anthropic_stream(
             let error = StreamChunk::Error {
                 message: format!("failed to parse Anthropic SSE payload: {error}"),
             };
-            return crate::http::end_reply(&tx, sse_stream.as_mut(), error).await;
+            return crate::http::end_reply(&tx, sse_stream.as_mut(), error, metadata.wrapped).await;
         }
         if let Some(growth) = witness.witness.usage.clone().and_then(|u| usage.growth(u))
             && tx.send(StreamChunk::Usage(growth)).is_err()
@@ -680,7 +681,8 @@ async fn forward_anthropic_stream(
                 if tx.send(witness.witness_chunk()).is_err() {
                     return;
                 }
-                return crate::http::end_reply(&tx, sse_stream.as_mut(), chunk).await;
+                return crate::http::end_reply(&tx, sse_stream.as_mut(), chunk, metadata.wrapped)
+                    .await;
             }
             if tx.send(chunk).is_err() {
                 return;
@@ -698,7 +700,8 @@ async fn forward_anthropic_stream(
                 if tx.send(witness.witness_chunk()).is_err() {
                     return;
                 }
-                return crate::http::end_reply(&tx, sse_stream.as_mut(), chunk).await;
+                return crate::http::end_reply(&tx, sse_stream.as_mut(), chunk, metadata.wrapped)
+                    .await;
             }
             if tx.send(chunk).is_err() {
                 return;
@@ -706,7 +709,10 @@ async fn forward_anthropic_stream(
         }
     }
 
-    if stopped && let Err(error) = crate::http::read_to_end(sse_stream.as_mut()).await {
+    if stopped
+        && metadata.wrapped
+        && let Err(error) = crate::http::read_to_end(sse_stream.as_mut()).await
+    {
         let _ = tx.send(witness.witness_chunk());
         let _ = tx.send(crate::http::failure_chunk(error));
         return;
@@ -2106,6 +2112,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         forward_anthropic_stream(
             StreamResponseMetadata {
+                wrapped: false,
                 status: 200,
                 request_id: Some("req_fixture".to_owned()),
             },

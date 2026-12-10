@@ -23,8 +23,8 @@ provider: string,
  */
 method: string,
 /**
- * Where the request is about to go: the whole URL, its query included,
- * without a user name or password and without a fragment.
+ * The endpoint origin, consisting of the scheme, host and port.
+ * The path, query, user information and fragment are withheld.
  */
 url: string,
 /**
@@ -33,7 +33,11 @@ url: string,
  * appears more than once is handed once, its values joined with `, `
  * in the order they appear. A value that is not text is left out.
  */
-headers: { [key in string]: string }, body: CallBytes,
+headers: { [key in string]: string },
+/**
+ * The request body with known transport credential values masked.
+ */
+body: CallBytes,
 /**
  * The session the call serves, where it serves one.
  */

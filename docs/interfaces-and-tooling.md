@@ -2110,7 +2110,7 @@ not enabled fails with an error naming the plugin, and nothing is sent.
 #### Around every provider call
 
 A plugin can stand around the requests the gateway sends to its model
-providers: it is told where each request is about to go, can stop the call
+providers: it sees each request's endpoint origin, can stop the call
 with a reason, can change the bytes sent, and reads the reply before the
 gateway does. A wrapper placed by the install stands around every request
 to every provider, one added in **Settings → Providers** included: a turn's
@@ -2136,8 +2136,23 @@ name = "sealed"
 
 | Handler | Receives | Answers |
 |---|---|---|
-| `request` | `call_id`, `provider` (the provider's configured id, its key under `providers` in `config.toml`), `method`, `url` (without a user name, password or fragment), `headers` (by lower-case name, without the provider's credential; a header that appears more than once comes once, its values joined with `, `), `body`, and the `session_id` and `turn_id` the call serves where it serves one | `{ action: "continue" }`; `{ action: "rewrite", body, headers }` to send other bytes or set headers (never another address or method); or `{ action: "veto", reason }` to send nothing |
-| `reply` | `{ call_id, part }`, where `part` is the `head` (`status`, `headers`) once, then each run of `body` bytes as it arrives, then `end`; a call that ends any other way ends in `unfinished` instead | `continue` to pass the part on as it arrived, `{ action: "rewrite", bytes }` to pass other bytes in its place (empty bytes hold what has arrived until a later part), or `{ action: "veto", reason }` to read no more; the answer to `unfinished` is not read |
+| `request` | `call_id`, `provider` (the provider's configured id, its key under `providers` in `config.toml`), `method`, `url` (endpoint origin only), `headers` (by lower-case name, without the provider's credential; a header that appears more than once comes once, its values joined with `, `), `body`, and the `session_id` and `turn_id` the call serves where it serves one | `{ action: "continue" }`; `{ action: "rewrite", body, headers }` to replace the body or set writable headers; or `{ action: "veto", reason }` to send nothing |
+| `reply` | `{ call_id, part }`, where `part` is the `head` (`status`, `headers`) once, then the `body` in parts, then `end`; a call that ends any other way ends in `unfinished` instead | `continue` to pass the part on as it arrived, `{ action: "rewrite", bytes }` to pass other bytes in its place (empty bytes hold what has arrived until a later part), or `{ action: "veto", reason }` to read no more; the answer to `unfinished` is not read |
+
+The endpoint origin gives the scheme, host and port. The gateway keeps
+the path, query and any user information private. The address and method
+are fixed. A rewrite that sets a protected header stops the request
+before sending. This includes credential headers such as `authorization`,
+`cookie`, `api-key`, `x-api-key` and `x-goog-api-key`, routing headers
+such as `host`, `forwarded` and `x-forwarded-*`, connection and framing
+headers such as `connection`, `transfer-encoding` and `content-length`,
+and headers whose original value is sensitive or masked.
+
+Known transport credential values are masked in the wrapper's view,
+including matches split across network chunks. Continuing, or returning
+the visible body bytes unchanged, passes the original bytes. Changing a
+masked request body or reply part stops the call. To change only request
+headers, omit `body` from the rewrite.
 
 Bytes cross as `{ text }` where they are UTF-8 and `{ base64 }` where they
 are not; a wrapper may answer in either form. The parts of several calls
@@ -2208,11 +2223,11 @@ bear on it.
 
 Whatever goes wrong stops the call; nothing is ever sent round a placed
 wrapper. A wrapped request follows no redirect: a redirect comes back as
-the reply, which the wrappers read like any other, so a request never
-goes on to an address they were not asked about. A wrapper reads every
-reply to its end, failure replies included, and a reply counts as
-finished only once it has: a stop there fails the call even after the
-provider's final event. A handler that throws, is stopped at a limit or answers something
+a reply for the wrappers to read and ends the call without replaying it.
+A successful reply counts as finished only after the body reaches its end
+and the wrapper lets it pass. A stop there fails the call even after the
+provider's final event. For a known failure, the gateway gives the wrapper
+up to two seconds to finish reading the reply. A handler that throws, is stopped at a limit or answers something
 that is not a decision stops the call with a reason that names the wrapper
 and keeps the script's own error for the gateway's log. A stopped call is
 not retried and no other provider is tried in its place. A turn it stops
