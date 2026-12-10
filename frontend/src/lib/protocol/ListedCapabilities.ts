@@ -39,4 +39,15 @@ effort_parameters?: EffortParameters | null,
 /**
  * How far the model's earlier reasoning is sent back to it.
  */
-reasoning_replay?: ReasoningReplay | null, };
+reasoning_replay?: ReasoningReplay | null,
+/**
+ * Whether the model reasons at all. One that does not takes no
+ * reasoning a plugin's step supplies.
+ */
+reasons?: boolean | null,
+/**
+ * Whether the model answers chat. An embedding, speech-recognition or
+ * other model a conversation cannot run on does not, and is not
+ * offered on its listing's word alone.
+ */
+answers_chat?: boolean | null, };

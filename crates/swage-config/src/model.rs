@@ -658,11 +658,14 @@ impl ProviderRoute<'_> {
 impl ModelEndpointConfig {
     /// Whether this model takes reasoning a plugin's step supplies on an
     /// assistant message when `protocol` serves it: the model's own
-    /// setting, or, where it sets none, the protocol's default.
+    /// setting, else no where its provider's listing says it does not
+    /// reason, else the protocol's default.
     pub fn accepts_supplied_reasoning(&self, protocol: &Protocol) -> SettledAnswer {
+        // A listing that says the model does not reason says it takes no
+        // reasoning; one that says it reasons leaves the protocol to answer.
         settled(
             self.capabilities.accepts_supplied_reasoning,
-            None,
+            self.listed.reasons.filter(|reasons| !reasons),
             protocol.accepts_supplied_reasoning(),
         )
     }
@@ -1344,6 +1347,34 @@ pub use swage_protocol::client::settings_section::HierarchyLevel;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A listing that says the model does not reason answers that it takes
+    /// no supplied reasoning; one that says it reasons leaves the protocol
+    /// to answer, and the owner's own setting stands over either.
+    #[test]
+    fn a_listing_that_says_a_model_does_not_reason_answers_supplied_reasoning() {
+        let protocol = Protocol::OpenAi;
+        let listed = |reasons| ModelEndpointConfig {
+            listed: ListedCapabilities {
+                reasons,
+                ..ListedCapabilities::default()
+            },
+            ..ModelEndpointConfig::default()
+        };
+        let none = listed(Some(false)).accepts_supplied_reasoning(&protocol);
+        assert!(!none.answer);
+        assert_eq!(none.source, CapabilitySource::Listing);
+        for reasons in [Some(true), None] {
+            let answer = listed(reasons).accepts_supplied_reasoning(&protocol);
+            assert_eq!(answer.source, CapabilitySource::ProtocolDefault);
+            assert_eq!(answer.answer, protocol.accepts_supplied_reasoning().0);
+        }
+        let mut own = listed(Some(false));
+        own.capabilities.accepts_supplied_reasoning = Some(true);
+        let answer = own.accepts_supplied_reasoning(&protocol);
+        assert!(answer.answer);
+        assert_eq!(answer.source, CapabilitySource::Model);
+    }
 
     /// A listing that names a model's levels under a chat-template field
     /// with a switch beside them is served on a Responses endpoint as the

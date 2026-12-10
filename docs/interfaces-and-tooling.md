@@ -599,7 +599,12 @@ into one set of answers about the model:
 - its reasoning control: the effort levels it takes, its default level,
   whether reasoning can be switched off, and the request fields the level
   and the switch go in;
-- how far its earlier reasoning is sent back.
+- how far its earlier reasoning is sent back;
+- whether it reasons at all: a model that does not takes no reasoning a
+  plugin's step supplies;
+- whether it answers chat: one that does not, such as an embedding or
+  speech-recognition model, is not offered on its listing's word alone,
+  though a row the owner adds for it stands.
 
 A listing that says nothing of one of these leaves it unset. Swage
 understands these listing formats, and reads every entry in each, the more
@@ -607,9 +612,10 @@ specific first; a value one format gives is not replaced by another:
 
 | Format | Where it is found | What it gives |
 |---|---|---|
-| llama-swap model metadata | `meta.llamaswap` on each entry | `name`; `input` (a list naming `image` for a model that reads images); `context`; `output`; `tools`; `reasoning` (false for a model that does not reason); `reasoning_levels` (a list, or one comma-separated string); `reasoning_default`; `reasoning_key`, the chat-template field the level goes in; `reasoning_toggle`, the chat-template field that switches reasoning on or off; `reasoning_replay` (`always`, `tool_rounds` or `never`) |
-| OpenRouter | `architecture`, `top_provider`, `supported_parameters` and `reasoning` on each entry | Images from `architecture.input_modalities`; tools from `supported_parameters` naming `tools`; context window and output limit from `top_provider.context_length` and `top_provider.max_completion_tokens`; levels and the default level from `reasoning.supported_efforts` and `reasoning.default_effort`, switchable off unless `reasoning.mandatory` is true |
-| Any OpenAI-compatible server | The entry itself | `name`, and the context window from `context_length`, `context_window` or `max_model_len` |
+| llama-swap model metadata | `meta.llamaswap` on each entry | `name`; `input` (a list naming `image` for a model that reads images; one without `text` marks a model that answers no chat); `type` (`embedding`, `rerank`, `asr`, `tts` and the like mark a model that answers no chat); `context`; `output`; `tools`; `reasoning` (false for a model that does not reason); `reasoning_levels` (a list, or one comma-separated string); `reasoning_default`; `reasoning_key`, the chat-template field the level goes in; `reasoning_toggle`, the chat-template field that switches reasoning on or off; `reasoning_replay` (`always`, `tool_rounds` or `never`) |
+| OpenRouter | `architecture`, `top_provider`, `supported_parameters` and `reasoning` on each entry | Images from `architecture.input_modalities`; tools from `supported_parameters` naming `tools`; context window and output limit from `top_provider.context_length` and `top_provider.max_completion_tokens`; levels and the default level from `reasoning.supported_efforts` and `reasoning.default_effort`, switchable off unless `reasoning.mandatory` is true; a model with no text among `architecture.output_modalities` (or after the `->` of `architecture.modality`) or `input_modalities` answers no chat |
+| A listing that says a model reasons and names no levels | Chutes's `supported_features` or OpenRouter's `supported_parameters` naming `reasoning`, or Phala's `reasoning.default_enabled` | That the model reasons, with a reasoning switch unless `reasoning.mandatory` is true. The switch is carried only once a request field for it is named, by the owner or a listing |
+| Any OpenAI-compatible server | The entry itself | `name`, the context window from `context_length`, `context_window` or `max_model_len`, and the model's kind from `type` where a server names it (`chat`, `language` or `code` answer chat; `embedding`, `rerank`, `transcribe`, `moderation`, `image` and the like do not) |
 
 Effort levels are read by Swage's names (`minimal`, `low`, `medium`,
 `high`, `xhigh`, `max`, with `none` or `off` meaning reasoning can be

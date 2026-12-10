@@ -321,6 +321,17 @@ pub struct ListedCapabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub reasoning_replay: Option<ReasoningReplay>,
+    /// Whether the model reasons at all. One that does not takes no
+    /// reasoning a plugin's step supplies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub reasons: Option<bool>,
+    /// Whether the model answers chat. An embedding, speech-recognition or
+    /// other model a conversation cannot run on does not, and is not
+    /// offered on its listing's word alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<_>")]
+    pub answers_chat: Option<bool>,
 }
 
 impl ListedCapabilities {
@@ -340,6 +351,8 @@ impl ListedCapabilities {
             default_effort,
             effort_parameters,
             reasoning_replay,
+            reasons,
+            answers_chat,
         } = other;
         self.name = self.name.take().or(name);
         self.context_window = self.context_window.or(context_window);
@@ -350,6 +363,8 @@ impl ListedCapabilities {
         self.default_effort = self.default_effort.or(default_effort);
         self.effort_parameters = self.effort_parameters.take().or(effort_parameters);
         self.reasoning_replay = self.reasoning_replay.or(reasoning_replay);
+        self.reasons = self.reasons.or(reasons);
+        self.answers_chat = self.answers_chat.or(answers_chat);
     }
 
     /// The listing as Swage can honour it: an effort control or request

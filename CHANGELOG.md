@@ -338,6 +338,13 @@ All notable changes to Swage are documented in this file.
 - A delegated turn whose model sets no output limit in a generation preset
   sends the model's own limit, else its listing's, as an ordinary turn
   does, and records it in its snapshot.
+- An entry its provider's listing marks as a model that answers no chat,
+  such as an embedding or speech-recognition model, is no longer offered
+  in the composer or as a default on the listing's word alone. A listing
+  that says a model reasons without naming levels (Chutes, Phala,
+  OpenRouter) gives it a reasoning switch, and a llama-swap listing's
+  `reasoning: false` makes `swage.model()` answer that the model takes no
+  supplied reasoning unless its own row says otherwise.
 - On a busy machine, a plugin's hook or added step is no longer cancelled
   by the stop of the entry the same plugin ran before it. Such a hook's
   rewrite was skipped, or a tool call was refused with "the plugin's

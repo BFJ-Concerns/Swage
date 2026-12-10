@@ -399,15 +399,22 @@ protocol is the ceiling: over a protocol that cannot carry images
 provider's model listing declares about one model: `name`,
 `context_window`, `output_limit`, `reads_images`, `supports_tools`,
 `effort` (`EffortCapability`), `default_effort`, `effort_parameters`
-(`EffortParameters`) and `reasoning_replay`, each optional.
+(`EffortParameters`), `reasoning_replay`, `reasons` (whether the model
+reasons at all; `Some(false)` answers `accepts_supplied_reasoning` with no,
+source listing) and `answers_chat` (`Some(false)` for an embedding,
+speech-recognition or other non-chat entry), each optional.
 `DiscoveredModel` is `{ id, ..ListedCapabilities }` (flattened), the shape
 Settings discovery and a plugin adapter's `models()` both return.
 
 - Readers: `settings/model_listing.rs`. `READERS` maps one OpenAI-shaped
   listing entry to `ListedCapabilities` per format — llama-swap's
   `meta.llamaswap`, OpenRouter's `architecture`/`top_provider`/
-  `supported_parameters`/`reasoning`, then plain `name` and
-  `context_length`/`context_window`/`max_model_len`; earlier readers win
+  `supported_parameters`/`reasoning`, `read_reasoning_without_levels`
+  (Chutes `supported_features`, OpenRouter `supported_parameters` naming
+  `reasoning`, Phala `reasoning.default_enabled`: `reasons` and
+  `EffortCapability::Switch` unless mandatory), then plain `name`,
+  `context_length`/`context_window`/`max_model_len` and a kind under
+  `type` (`kind_answers_chat`); earlier readers win
   (`ListedCapabilities::fill_from`). `ListedCapabilities::validated` unsets
   what cannot be honoured.
 - Storage: `ModelListings` (`swage-config/src/model_listing.rs`), saved by
@@ -427,7 +434,8 @@ Settings discovery and a plugin adapter's `models()` both return.
   `(provider_id, model_id)`; offered ones go to `entries`, switched-off ones
   to `withheld`. Each non-missing listed model no row names is added to
   `entries` as `listing_key(provider, model)` = `<provider>/<model>` with
-  `from_listing = true`; a missing one is dropped. `every_row()` is
+  `from_listing = true`; a missing one, or one whose listing says
+  `answers_chat = false`, is dropped. `every_row()` is
   `entries` then `withheld`. Everything that chooses or resolves a model
   reads `entries`, so a withheld model is offered nowhere. Validation
   judges every row and refuses a withheld default by name.
