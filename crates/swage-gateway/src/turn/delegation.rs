@@ -758,12 +758,13 @@ async fn persist_delegated_snapshot(
         )
         .await
         {
-            if let Err(force_error) = storage.force_turn_failure(turn_id).await {
+            let reason = format!(
+                "delegated context snapshot lost and the loss could not be recorded: {audit_error}"
+            );
+            if let Err(force_error) = storage.force_turn_failure(turn_id, &reason).await {
                 tracing::error!(%turn_id, %force_error, "failed to mark delegated turn failed after record loss");
             }
-            return Err(AgentError::InvalidConfig(format!(
-                "delegated context snapshot lost and the loss could not be recorded: {audit_error}"
-            )));
+            return Err(AgentError::InvalidConfig(reason));
         }
     }
     Ok(())
@@ -810,7 +811,13 @@ impl DelegationSnapshotRecorder for GatewayDelegationSnapshotRecorder {
             // Constitutive record loss (record_durability.rs): the child has
             // settled, so its gateway coordinator must mark the turn Failed.
             tracing::error!(%turn_id, %reason, "delegated turn record integrity lost");
-            if let Err(error) = self.state.storage.force_turn_failure(*turn_id).await {
+            let message = format!("The turn's audit record is incomplete: {reason}");
+            if let Err(error) = self
+                .state
+                .storage
+                .force_turn_failure(*turn_id, &message)
+                .await
+            {
                 tracing::error!(%turn_id, %error, "failed to mark delegated turn failed after record loss");
             }
             return Ok(());
@@ -2227,6 +2234,7 @@ mod settlement_tests {
                     session_id,
                     thread_id,
                     "Next request".into(),
+                    None,
                 )
                 .await
                 .unwrap();

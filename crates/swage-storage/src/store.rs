@@ -367,8 +367,13 @@ pub trait TurnQueueStore: Send + Sync {
         parent_turn_id: Uuid,
         input: NewQueuedTurnInput,
     ) -> Result<QueuedTurnInput, StorageError>;
-    /// Whether an API turn with this reserved ID is still queued.
-    async fn is_queued_api_turn(&self, turn_id: Uuid) -> Result<bool, StorageError>;
+    /// What became of the API request queued under this reserved turn ID,
+    /// while it has no turn: still waiting, or removed before it ran. `None`
+    /// when no API request was queued under it, or it now has its turn.
+    async fn queued_api_request(
+        &self,
+        turn_id: Uuid,
+    ) -> Result<Option<crate::model::QueuedApiRequest>, StorageError>;
     /// Everything queued for a session, in enqueue order.
     async fn list_queued_turn_inputs(
         &self,
@@ -693,16 +698,25 @@ pub trait TurnStore: Send + Sync {
     async fn list_child_turns(&self, parent_turn_id: Uuid) -> Result<Vec<Turn>, StorageError>;
     /// Update a turn's state, preserving a terminal state once recorded.
     async fn update_turn_state(&self, id: Uuid, state: TurnState) -> Result<(), StorageError>;
+    /// Fail a turn still open, with `reason` as its failure message unless an
+    /// earlier one stands, in one write: the turn never reads failed without
+    /// why, and a write that cannot keep the reason leaves the turn open.
+    /// A turn that has already ended keeps its ending, as with
+    /// `update_turn_state`.
+    async fn fail_turn(&self, id: Uuid, reason: &str) -> Result<(), StorageError>;
     /// Force a turn to `Failed`, overriding the first-terminal-wins guard.
     ///
     /// The one sanctioned terminal-to-terminal transition: the record
     /// durability escalation, where a turn whose record is known-incomplete
     /// must not stand as `Completed`. Every other caller uses
-    /// `update_turn_state`.
-    async fn force_turn_failure(&self, id: Uuid) -> Result<(), StorageError>;
+    /// `update_turn_state`. `reason` becomes the turn's failure message in
+    /// the same write, unless an earlier one stands, so the turn never reads
+    /// failed without why.
+    async fn force_turn_failure(&self, id: Uuid, reason: &str) -> Result<(), StorageError>;
     /// Find all non-terminal turns for a given agent.
     ///
-    /// Used by startup recovery, shutdown, and cancel to identify in-flight turns.
+    /// Used by an inter-agent cancel, as its broadest fallback, and by an
+    /// inter-agent shutdown message, to find the recipient's in-flight turns.
     async fn find_in_progress_by_agent(&self, agent_id: &str) -> Result<Vec<Turn>, StorageError>;
     /// Persist the assistant's response text onto a completed turn.
     async fn update_response(&self, id: Uuid, response: &str) -> Result<(), StorageError>;
@@ -801,13 +815,15 @@ pub trait MessageStore: Send + Sync {
     /// with the rest: a failed turn on the same thread, attended as the
     /// draining turn was and created just before it, so that the draining
     /// turn stays the session's latest, which the row moves to (`Kept`) or which keeps no
-    /// row (`Discarded`). The draining turn's recorded input drops the
-    /// message's text. `None` when `message_id` is not a queued row still
+    /// row (`Discarded`), and which carries `explanation` as its failure
+    /// message from the moment it is failed. The draining turn's recorded
+    /// input drops the message's text. `None` when `message_id` is not a queued row still
     /// awaiting its live turn's admission, and nothing changes.
     async fn refuse_queued_message(
         &self,
         message_id: Uuid,
         refusal: QueuedMessageRefusal,
+        explanation: &str,
     ) -> Result<Option<Uuid>, StorageError>;
 
     /// Fetch all messages in a thread ordered by position ascending.
@@ -2577,7 +2593,10 @@ mod tests {
         ) -> Result<QueuedTurnInput, StorageError> {
             unimplemented!()
         }
-        async fn is_queued_api_turn(&self, _: Uuid) -> Result<bool, StorageError> {
+        async fn queued_api_request(
+            &self,
+            _: Uuid,
+        ) -> Result<Option<crate::model::QueuedApiRequest>, StorageError> {
             unimplemented!()
         }
         async fn list_queued_turn_inputs(
@@ -3173,7 +3192,10 @@ mod tests {
         async fn update_turn_state(&self, _: Uuid, _: TurnState) -> Result<(), StorageError> {
             unimplemented!()
         }
-        async fn force_turn_failure(&self, _: Uuid) -> Result<(), StorageError> {
+        async fn fail_turn(&self, _: Uuid, _: &str) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn force_turn_failure(&self, _: Uuid, _: &str) -> Result<(), StorageError> {
             unimplemented!()
         }
         async fn find_in_progress_by_agent(
@@ -3279,6 +3301,7 @@ mod tests {
             &self,
             _: Uuid,
             _: QueuedMessageRefusal,
+            _: &str,
         ) -> Result<Option<Uuid>, StorageError> {
             unimplemented!()
         }

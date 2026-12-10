@@ -529,14 +529,13 @@ impl DelegationExecutor {
             agent_config.max_output_retries = delegation_output.max_retries;
 
             // 5. Construct the target agent. Nothing but the child's own agent
-            // settles its turn once it runs, so the agent records why the turn
-            // failed before marking it failed: the conversation and the
-            // detached start reply read it there.
+            // settles its turn once it runs; it records why the turn failed,
+            // in its own words, before marking it failed: the conversation
+            // and the detached start reply read it there.
             let mut builder = AgentBuilder::new()
                 .config(agent_config)
                 .provider(self.provider.clone())
-                .storage(self.storage.clone())
-                .records_failure_explanation();
+                .storage(self.storage.clone());
 
             if let Some(dispatcher) = assembled.tool_dispatcher.or(target_tool_dispatcher) {
                 builder = builder.tool_dispatcher(dispatcher);
@@ -606,20 +605,24 @@ impl DelegationExecutor {
                         }
                     }
                 }
+                // An error that escaped the child before it ended its turn —
+                // a storage write that failed, say — ends the turn with that
+                // error as its cause, kept before the turn reads as failed.
+                if let Err(error) = &result
+                    && !matches!(error, AgentError::Cancelled)
+                    && matches!(
+                        self.storage.get_turn(turn_id).await,
+                        Ok(Some(ref turn)) if !turn.state.is_terminal()
+                    )
+                    && let Err(update_error) =
+                        self.storage.fail_turn(turn_id, &error.to_string()).await
+                {
+                    tracing::warn!(%turn_id, %update_error, "failed to mark the delegated turn failed with its reason");
+                }
                 result
             }
             Err(error) => {
-                if let Err(record_error) = self
-                    .storage
-                    .record_turn_failure_message(turn_id, &error.to_string())
-                    .await
-                {
-                    tracing::warn!(%turn_id, %record_error, "failed to record the delegated turn's failure");
-                }
-                if let Err(update_error) = self
-                    .storage
-                    .update_turn_state(turn_id, TurnState::Failed)
-                    .await
+                if let Err(update_error) = self.storage.fail_turn(turn_id, &error.to_string()).await
                 {
                     return Err(AgentError::InvalidConfig(format!(
                         "delegated child failed before it ran ({error}) and turn {turn_id} could not be marked failed ({update_error})"
@@ -665,21 +668,8 @@ impl DelegationExecutor {
 
         match result {
             Ok(outbound) => {
-                if let Some(ref structured_output) = outbound.structured_output
-                    && let Err(error) = TurnStore::update_structured_output(
-                        self.storage.as_ref(),
-                        outbound.turn_id,
-                        structured_output,
-                    )
-                    .await
-                {
-                    tracing::warn!(
-                        %error,
-                        turn_id = %outbound.turn_id,
-                        "failed to persist delegated structured output"
-                    );
-                }
-                // Fold the child's spend into the delegating turn's billing
+                // The child's agent kept its structured output before it
+                // marked the turn completed. Fold the child's spend into the delegating turn's billing
                 // aggregate — the child's own tokens plus the child's own
                 // delegated aggregate, so multi-hop chains roll up
                 // transitively. Deliberately not update_tokens: the child's

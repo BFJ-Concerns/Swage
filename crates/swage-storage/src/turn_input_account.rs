@@ -35,6 +35,8 @@ impl From<&QueuedTurnInput> for QueuedInputSource {
 pub enum InputOutcome {
     AwaitingAdmission,
     Admitted,
+    /// Never entered the turn's history: admission refused or vetoed it, or
+    /// the turn ended before admission decided.
     Refused,
 }
 
