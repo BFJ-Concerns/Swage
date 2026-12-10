@@ -970,6 +970,18 @@ pub const TOOL_RESULT_UNAVAILABLE_STATUS: &str = "result_unavailable";
 /// Result replayed when a completed turn has a call with no recorded result.
 pub const TOOL_RESULT_UNAVAILABLE: &str = "tool call ran, but its result could not be recorded";
 
+/// The result and status a started call that never reported settles with
+/// once its turn has ended in `state`: a completed turn's call ran without
+/// its result being recorded, a stopped turn's call was cancelled with it,
+/// and any other ending cut the call off with its outcome unknown.
+pub fn started_call_settlement(state: &TurnState) -> (&'static str, &'static str) {
+    match state {
+        TurnState::Completed => (TOOL_RESULT_UNAVAILABLE, TOOL_RESULT_UNAVAILABLE_STATUS),
+        TurnState::Cancelled => (CANCELLED_TOOL_RESULT, CANCELLED_TOOL_STATUS),
+        _ => (INTERRUPTED_TOOL_RESULT, INTERRUPTED_TOOL_STATUS),
+    }
+}
+
 /// Store for context assembly report snapshots.
 ///
 /// One snapshot per turn — stores the serialised JSON of an `AssemblyReport`

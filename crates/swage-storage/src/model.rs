@@ -1675,6 +1675,39 @@ pub struct Message {
     pub created_at: DateTime<Utc>,
 }
 
+/// How a row of a turn's transcript bears on the turn's ending account.
+#[derive(Debug, Clone, Copy)]
+pub struct TurnRow {
+    /// The row is one of the model's replies.
+    pub reply: bool,
+    pub origin: MessageOrigin,
+    pub delivered: bool,
+}
+
+/// Where a turn's ending account begins among its rows, in position order.
+///
+/// Whatever ends a turn short of a clean reply — an output limit, a content
+/// filter, a provider's refusal or failure — records why as delivered
+/// platform notices after the turn's last reply. The account is the run of
+/// such notices that closes the turn's transcript after that reply; the
+/// returned index is its first row, and equals `turn_rows.len()` where the
+/// turn has none.
+pub fn ending_account_start<T>(turn_rows: &[T], row: impl Fn(&T) -> TurnRow) -> usize {
+    let after_last_reply = turn_rows
+        .iter()
+        .rposition(|message| row(message).reply)
+        .map_or(0, |index| index + 1);
+    let notices = turn_rows[after_last_reply..]
+        .iter()
+        .rev()
+        .take_while(|message| {
+            let row = row(message);
+            row.origin == MessageOrigin::Platform && row.delivered
+        })
+        .count();
+    turn_rows.len() - notices
+}
+
 /// A tool call within a turn — persisted for conversation history.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCallRecord {
