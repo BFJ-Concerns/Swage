@@ -83,8 +83,12 @@ delegation grants still apply; this tool cannot grant itself access.
 the display name must not be blank. Skill names must be non-empty and unique,
 permission overlays must be valid, and output contracts must be valid JSON
 Schemas. Saving an unknown model id is refused with the configured ids.
-At run time, a saved model preference no longer in the catalogue leaves the
-resolved default model in place. Tool grants can only narrow the configuration's
+At run time, a definition model the catalogue no longer offers refuses the
+turn (`unavailable_definition_model`, `turn/configuration.rs`), naming the
+agent, the model and why, where neither the request nor the session selects
+a model (interactive admission, sessions with no `task_definition_id`) and
+where a delegation has no fixed selection and its task names no model; it
+never falls back to the default model. Tool grants can only narrow the configuration's
 grants; `require_approval` is refused even
 as an empty list. Set approval requirements in configuration files. The shipped
 **Swage default** (`gateway`) and **Memory curator** (`memory-curator`) cannot

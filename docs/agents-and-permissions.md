@@ -87,8 +87,10 @@ malformed permission overlays and invalid output schemas are refused.
 Ids use lowercase ASCII letters, digits and hyphens. Saving a model preference
 outside the configured catalogue is refused with the available ids; choose
 the model when starting a session.
-At run time, a saved model preference no longer in the catalogue leaves the
-resolved default model in place.
+At run time, a turn whose agent's definition chooses a model the catalogue
+no longer offers is refused, naming the agent and the model, rather than run
+on the default model, unless the conversation or the request chooses a
+model of its own.
 Approval requirements belong in configuration files, not in a definition.
 
 After creating or editing, reload the page. Open **Settings → Agents** to

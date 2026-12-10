@@ -414,7 +414,7 @@ Paste your key into **API key** and wait for the saved notice and stored
 credential indicator. Settings autosaves the key into an encrypted managed
 secret and puts its reference in `api_key_secret_ref`; no shell export is
 needed. Once the provider is saved, Swage reads its model listing and offers
-every model the listing names, with what the listing declares about each
+every chat model the listing names, with what the listing declares about each
 (see [Models a provider offers](#models-a-provider-offers) and
 [What a model listing declares](#what-a-model-listing-declares)); nobody adds
 them one by one. **Read listing** beside the provider's models reads it again
@@ -423,7 +423,11 @@ beside **Add model**. Discovery reads the saved credential, but some
 endpoints list their models without one, so a listing does not prove your key
 works. Choose **Use** beside the model you want (or select it under **Default
 model**), then wait for autosave confirmation. These changes apply to new
-turns without restarting the gateway.
+turns without restarting the gateway. A save that changes nothing leaves
+`config.toml` as it is on disk, comments included. A save that changes a
+provider's protocol, or removes a provider or a model, is refused if it
+would break a topic's or an agent's own `config.toml` that loads today; the
+refusal names each such file and setting, so you can correct them first.
 
 For an interactive turn, the selected model's `provider_id` determines its
 route. An unreachable or
@@ -454,7 +458,9 @@ model_id = "<upstream-model-id>"
 
 Use the reference exactly as returned, including its backend and ID.
 `models.default` names your catalogue entry; `model_id` is the ID the
-provider accepts. Restart the gateway after hand-editing `config.toml`.
+provider accepts. A key a model row or its `capabilities` table does not
+know, such as a misspelt `offerred`, stops the configuration loading,
+naming the key. Restart the gateway after hand-editing `config.toml`.
 Complete provider setup before starting the [first session](first-session.md).
 Handle any sandbox or tool approvals during its turns.
 

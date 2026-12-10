@@ -447,7 +447,10 @@ Settings discovery and a plugin adapter's `models()` both return.
   decided, `offered` (default true, written only as `offered = false`)
   included; `listed`, `missing_from_listing` and `from_listing` on
   `ModelEndpointConfig` are `#[serde(skip)]` and filled when the catalogue
-  is served. All are mirrored on `ModelSettings`, where a save ignores the
+  is served. `ModelEndpointConfig`, `ModelCapabilitiesConfig` and
+  `EffortParameters` are `deny_unknown_fields`: an unknown key in a model
+  row, its `capabilities` or its `effort_parameters` fails the
+  configuration load as a `ConfigProblem`. All are mirrored on `ModelSettings`, where a save ignores the
   three served fields. `ModelSettings` ↔ `ModelEndpointConfig` convert with
   `From`.
 - Catalogue: `ModelCatalogConfig::serve` (run by `merge::resolve`, so by
@@ -474,7 +477,10 @@ Settings discovery and a plugin adapter's `models()` both return.
   judges every row and refuses a withheld default by name.
 - Writing: `settings::change_catalogue` (behind `change_settings`) edits the
   Settings document and the listings together, writes `model-listings.json`
-  then `config.toml`, applies and records them. A row served
+  where the listings changed and then `config.toml` only where the owner's
+  configuration differs from the one on disk (a listing-only change, or a
+  save that changes nothing, leaves the file's bytes and comments as they
+  are), applies and records them. A row served
   `from_listing` that `sets_nothing_of_its_own` and is not newly named as
   the owner's default or a diagnosis model is not written; every written
   row is the owner's. `settle_default_model` decides the default:
@@ -816,7 +822,10 @@ sets none (see agents-and-permissions.md).
 `ProviderConfig::with_short_replies` (set in `startup.rs` from
 `EntryServing`) carries it, and the Responses adapter sends
 `text: {"verbosity": "low"}` where it is true; no other adapter sends a
-reply-length preference.
+reply-length preference. Config validation refuses `short_replies = true`
+(`false` and unset are accepted) on a row whose provider protocol is not
+`openai-responses` (`Protocol::carries_short_replies`), at
+`models.entries.<id>.capabilities.short_replies`.
 
 ## Provider credentials
 

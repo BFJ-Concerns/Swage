@@ -84,8 +84,12 @@ delegation grants still apply; this tool cannot grant itself access.
 the display name must not be blank. Skill names must be non-empty and unique,
 permission overlays must be valid, and output contracts must be valid JSON
 Schemas. Saving an unknown model id is refused with the configured ids.
-At run time, a saved model preference no longer in the catalogue leaves the
-resolved default model in place. Tool grants can only narrow the configuration's
+At run time, a definition model the catalogue no longer offers refuses the
+turn (`unavailable_definition_model`, `turn/configuration.rs`), naming the
+agent, the model and why, where neither the request nor the session selects
+a model (interactive admission, sessions with no `task_definition_id`) and
+where a delegation has no fixed selection and its task names no model; it
+never falls back to the default model. Tool grants can only narrow the configuration's
 grants; `require_approval` is refused even
 as an empty list. Set approval requirements in configuration files. The shipped
 **Swage default** (`gateway`) and **Memory curator** (`memory-curator`) cannot
@@ -1934,7 +1938,10 @@ Settings discovery and a plugin adapter's `models()` both return.
   decided, `offered` (default true, written only as `offered = false`)
   included; `listed`, `missing_from_listing` and `from_listing` on
   `ModelEndpointConfig` are `#[serde(skip)]` and filled when the catalogue
-  is served. All are mirrored on `ModelSettings`, where a save ignores the
+  is served. `ModelEndpointConfig`, `ModelCapabilitiesConfig` and
+  `EffortParameters` are `deny_unknown_fields`: an unknown key in a model
+  row, its `capabilities` or its `effort_parameters` fails the
+  configuration load as a `ConfigProblem`. All are mirrored on `ModelSettings`, where a save ignores the
   three served fields. `ModelSettings` ↔ `ModelEndpointConfig` convert with
   `From`.
 - Catalogue: `ModelCatalogConfig::serve` (run by `merge::resolve`, so by
@@ -1961,7 +1968,10 @@ Settings discovery and a plugin adapter's `models()` both return.
   judges every row and refuses a withheld default by name.
 - Writing: `settings::change_catalogue` (behind `change_settings`) edits the
   Settings document and the listings together, writes `model-listings.json`
-  then `config.toml`, applies and records them. A row served
+  where the listings changed and then `config.toml` only where the owner's
+  configuration differs from the one on disk (a listing-only change, or a
+  save that changes nothing, leaves the file's bytes and comments as they
+  are), applies and records them. A row served
   `from_listing` that `sets_nothing_of_its_own` and is not newly named as
   the owner's default or a diagnosis model is not written; every written
   row is the owner's. `settle_default_model` decides the default:
@@ -2303,7 +2313,10 @@ sets none (see agents-and-permissions.md).
 `ProviderConfig::with_short_replies` (set in `startup.rs` from
 `EntryServing`) carries it, and the Responses adapter sends
 `text: {"verbosity": "low"}` where it is true; no other adapter sends a
-reply-length preference.
+reply-length preference. Config validation refuses `short_replies = true`
+(`false` and unset are accepted) on a row whose provider protocol is not
+`openai-responses` (`Protocol::carries_short_replies`), at
+`models.entries.<id>.capabilities.short_replies`.
 
 ## Provider credentials
 
