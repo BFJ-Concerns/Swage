@@ -22,9 +22,6 @@ pub(super) enum Standing {
     /// Has the schema of the release at this index of the carried releases,
     /// and is carried forward from there.
     ReleaseSchema(usize),
-    /// Carried forward to this build's form by a start cut off before it put
-    /// the carried store in place, which opening does first.
-    CarriedBeside,
 }
 
 /// The standing of the store at `path` among the releases `carried`, or the
@@ -36,27 +33,10 @@ pub(super) enum Standing {
 /// release's, whose step then has nothing to do (`release_steps`), so no
 /// store skips a step that would change its rows.
 pub(super) fn read(path: &Path, carried: &[Release]) -> Result<Standing, StorageError> {
-    if is_current(&super::carry::carried_path(path))? {
-        return Ok(Standing::CarriedBeside);
-    }
     match std::fs::metadata(path) {
         Ok(file) if file.len() > 0 => of(&*open_unwritten(path)?, carried),
         Ok(_) => Ok(Standing::Empty),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Standing::Empty),
-        Err(error) => Err(StorageError::ConnectionFailed(error.to_string())),
-    }
-}
-
-/// Whether a non-empty store file is at `path` with this build's schema,
-/// read without writing.
-pub(super) fn is_current(path: &Path) -> Result<bool, StorageError> {
-    match std::fs::metadata(path) {
-        Ok(file) if file.len() > 0 => {
-            let conn = open_unwritten(path)?;
-            Ok(schema::fingerprint(&conn)? == *schema::expected_fingerprint()?)
-        }
-        Ok(_) => Ok(false),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(StorageError::ConnectionFailed(error.to_string())),
     }
 }

@@ -116,14 +116,18 @@ impl SqliteStorage {
         carried: &'a [release_steps::Release],
     ) -> Result<Option<&'a str>, StorageError> {
         match standing::read(path, carried)? {
-            Standing::Empty => {
-                create_private_file(path)
-                    .map_err(|e| StorageError::ConnectionFailed(e.to_string()))?;
-                Ok(None)
-            }
-            Standing::Current => Ok(None),
-            Standing::CarriedBeside => {
-                carry::finish(path)?;
+            standing @ (Standing::Empty | Standing::Current) => {
+                // What a carry cut off left is no use, and would read as a
+                // carry under way.
+                carry::discard_transient(path).map_err(|carry::Failure(reason)| {
+                    StorageError::ConnectionFailed(format!(
+                        "an earlier carry's files beside the store could not be removed: {reason}"
+                    ))
+                })?;
+                if standing == Standing::Empty {
+                    create_private_file(path)
+                        .map_err(|e| StorageError::ConnectionFailed(e.to_string()))?;
+                }
                 Ok(None)
             }
             Standing::ReleaseSchema(release) => {
@@ -142,8 +146,14 @@ impl SqliteStorage {
     pub fn check_known(path: &Path) -> Result<Option<&'static str>, StorageError> {
         Ok(match standing::read(path, release_steps::CARRIED)? {
             Standing::ReleaseSchema(release) => Some(release_steps::CARRIED[release].version),
-            Standing::Empty | Standing::Current | Standing::CarriedBeside => None,
+            Standing::Empty | Standing::Current => None,
         })
+    }
+
+    /// Whether a carry of the store at `path` is under way, read from the
+    /// files it builds beside the store.
+    pub fn carry_in_progress(path: &Path) -> bool {
+        carry::in_progress(path)
     }
 
     /// The releases whose stores [`Self::open`] carries forward, oldest

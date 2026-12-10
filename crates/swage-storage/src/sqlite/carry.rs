@@ -11,14 +11,16 @@
 //! the log. So a carry that fails at any step, or is cut off while it
 //! builds, leaves every byte the release wrote.
 //!
-//! The finished store is synced and renamed to `<store>.carried`, which is
-//! the point the carry is decided. It is then put in place: the release's
-//! write-ahead log and `-shm` file are removed, so neither is read over the
-//! new store, and `<store>.carried` is renamed over the store. A start that
-//! finds `<store>.carried` holding this build's form finishes that switch
-//! before it reads the store ([`finish`]). Between the decision and the
-//! switch the release's store is still whole, but whatever the release
-//! writes to it there is lost once the switch is finished.
+//! The finished store then replaces the release's in one SQLite
+//! transaction: it is copied into the store page by page through SQLite's
+//! backup, which commits whole or not at all, through the store's own
+//! write-ahead log or journal. Until that commit the store's own file is
+//! not written and its rows are the release's; a switch that fails puts the
+//! release's `-wal` and `-shm` files back as they were, so the store keeps
+//! every byte, and one cut off leaves only frames the commit never sealed,
+//! which SQLite ignores, so the release still reads its store as it left it.
+//! Once the commit is made the store is this build's, and its log is folded
+//! into its file.
 //!
 //! Nothing here holds the data root: whoever opens the store holds it, so
 //! that no two carries run on one store and no gateway is writing to a store
@@ -33,6 +35,8 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use rusqlite::backup::{Backup, StepResult};
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 use swage_core::StorageError;
 
@@ -65,16 +69,13 @@ fn forward_to(
             "the store could not be carried forward from release {release}, and is as that release left it: {reason}"
         ))
     })?;
-    decide(&built, path).map_err(|Failure(reason)| {
-        let _ = discard_transient(path);
+    let switched = switch(path, &built);
+    // Nothing a carry built is needed once the switch has run, whatever
+    // became of it.
+    let _ = discard_transient(path);
+    switched.map_err(|Failure(reason)| {
         StorageError::SchemaFailed(format!(
-            "the store carried forward from release {release} could not be set beside the store, which is as that release left it: {reason}"
-        ))
-    })?;
-    switch(path).map_err(|Failure(reason)| {
-        StorageError::SchemaFailed(format!(
-            "the store carried forward from release {release} is complete at {} and could not be put in place, which the next start finishes: {reason}",
-            carried_path(path).display()
+            "the store carried forward from release {release} could not replace it, and is as that release left it: {reason}"
         ))
     })?;
     for release in &carried[from..] {
@@ -90,30 +91,8 @@ fn forward_to(
     Ok(())
 }
 
-/// Put in place a carried store a cut-off start left decided, where it holds
-/// this build's form. One holding another form was decided by another build,
-/// and is left for that build to finish or this one's own carry to replace.
-pub(super) fn finish(path: &Path) -> Result<(), StorageError> {
-    let carried = carried_path(path);
-    if !std::fs::exists(&carried)
-        .map_err(|error| StorageError::ConnectionFailed(error.to_string()))?
-    {
-        return Ok(());
-    }
-    if !standing::is_current(&carried)? {
-        return Ok(());
-    }
-    tracing::info!(store = %path.display(), "putting in place a store an earlier start carried forward");
-    switch(path).map_err(|Failure(reason)| {
-        StorageError::SchemaFailed(format!(
-            "the store an earlier start carried forward is complete at {} and could not be put in place: {reason}",
-            carried.display()
-        ))
-    })
-}
-
 /// Why a rebuild did not finish.
-struct Failure(String);
+pub(super) struct Failure(pub(super) String);
 
 impl From<rusqlite::Error> for Failure {
     fn from(error: rusqlite::Error) -> Self {
@@ -195,6 +174,10 @@ fn build(source: &Path, target: &Path, definitions: &str, step: &Step) -> Result
         "ATTACH DATABASE ?1 AS previous",
         [standing::uri(source, "mode=ro&immutable=1")],
     )?;
+    // The release's page size, which the switch's page-by-page copy into
+    // its store needs.
+    let page_size: i64 = conn.query_row("PRAGMA previous.page_size", [], |row| row.get(0))?;
+    conn.execute_batch(&format!("PRAGMA main.page_size={page_size};"))?;
     let transaction = conn.unchecked_transaction()?;
     transaction.execute_batch(definitions)?;
     let copies = plan(&transaction, step)?;
@@ -214,31 +197,100 @@ fn build(source: &Path, target: &Path, definitions: &str, step: &Step) -> Result
     Ok(())
 }
 
-/// Sync the finished store and rename it to `<store>.carried`, deciding the
-/// carry.
-fn decide(built: &Path, path: &Path) -> Result<(), Failure> {
-    std::fs::File::open(built)?.sync_all()?;
-    std::fs::rename(built, carried_path(path))?;
-    sync_directory(path)?;
-    // What else the build left: the copy a waiting log was read through.
-    discard_transient(path)
+/// Replace the rows of the store at `path` with those of the store `built`,
+/// in one transaction of the store's own. Where it fails, the store's `-wal`
+/// and `-shm` files are put back as they were, so the store keeps every byte.
+fn switch(path: &Path, built: &Path) -> Result<(), Failure> {
+    let sidecars = Sidecars::keep(path)?;
+    let conn = open_uri(path, "mode=rw")?;
+    // No checkpoint writes the store's file before the commit, nor on the
+    // close that follows a failure.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    conn.execute_batch("PRAGMA wal_autocheckpoint=0;")?;
+    match replace_rows(conn, built) {
+        Ok(()) => {
+            sidecars.discard();
+            Ok(())
+        }
+        Err(failure) => {
+            sidecars.restore()?;
+            Err(failure)
+        }
+    }
 }
 
-/// Put `<store>.carried` in place of the store.
-fn switch(path: &Path) -> Result<(), Failure> {
-    remove_if_present(&suffixed(path, "-wal"))?;
-    remove_if_present(&suffixed(path, "-shm"))?;
-    std::fs::rename(carried_path(path), path)?;
-    sync_directory(path)
-}
-
-fn sync_directory(path: &Path) -> Result<(), Failure> {
-    let directory = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    std::fs::File::open(directory)?.sync_all()?;
+/// Copy `built` into the store `conn` has open, then fold its log in. The
+/// copy is the commit; a failure in folding the log leaves this build's
+/// store, and is not one.
+fn replace_rows(mut conn: Connection, built: &Path) -> Result<(), Failure> {
+    let source = Connection::open_with_flags(
+        standing::uri(built, "mode=ro&immutable=1"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    {
+        let backup = Backup::new(&source, &mut conn)?;
+        match backup.step(-1)? {
+            StepResult::Done => {}
+            other => {
+                return Err(Failure(format!(
+                    "the store was in use while it was being replaced ({other:?})"
+                )));
+            }
+        }
+    }
+    // The store is this build's from here on.
+    let folded = conn
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
+        .and_then(|_| conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);"))
+        .and_then(|()| conn.close().map_err(|(_, error)| error));
+    if let Err(error) = folded {
+        tracing::warn!(%error, "the carried store's log was not folded into its file");
+    }
     Ok(())
+}
+
+/// Copies of a store's `-wal` and `-shm` files, kept while its rows are
+/// replaced so a failed replacement can put them back.
+struct Sidecars {
+    kept: Vec<(PathBuf, Option<PathBuf>)>,
+}
+
+impl Sidecars {
+    fn keep(path: &Path) -> Result<Self, Failure> {
+        let mut kept = Vec::new();
+        for suffix in ["-wal", "-shm"] {
+            let file = suffixed(path, suffix);
+            let copy = transient(path, &format!("release{suffix}"));
+            let copied = match std::fs::copy(&file, &copy) {
+                Ok(_) => Some(copy),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            kept.push((file, copied));
+        }
+        Ok(Self { kept })
+    }
+
+    /// Put each file back as it was, or remove it where there was none.
+    fn restore(self) -> Result<(), Failure> {
+        for (file, copy) in self.kept {
+            match copy {
+                Some(copy) => std::fs::rename(copy, &file)?,
+                None => remove_if_present(&file)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn discard(self) {
+        for (_, copy) in self.kept {
+            if let Some(copy) = copy {
+                let _ = std::fs::remove_file(copy);
+            }
+        }
+    }
 }
 
 /// Open the store file at `path` through a URI, so a path that is not UTF-8
@@ -259,20 +311,29 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Where the carried store waits to be put in place, once decided.
-pub(super) fn carried_path(path: &Path) -> PathBuf {
-    suffixed(path, ".carried")
-}
-
 /// A file a carry builds while it runs, beside the store so a rename stays
 /// within one filesystem.
 fn transient(path: &Path, which: &str) -> PathBuf {
     suffixed(path, &format!(".carrying.{which}"))
 }
 
+/// Whether a carry of the store at `path` is running: the files it builds
+/// are there. Opening a store removes any a carry cut off left, so under a
+/// gateway that has opened its store they mean a carry under way.
+pub(super) fn in_progress(path: &Path) -> bool {
+    transient_files(path).is_ok_and(|files| !files.is_empty())
+}
+
 /// Remove every file a carry builds while it runs: those a carry cut off
 /// left, or those a failed one built.
-fn discard_transient(path: &Path) -> Result<(), Failure> {
+pub(super) fn discard_transient(path: &Path) -> Result<(), Failure> {
+    for file in transient_files(path)? {
+        remove_if_present(&file)?;
+    }
+    Ok(())
+}
+
+fn transient_files(path: &Path) -> Result<Vec<PathBuf>, Failure> {
     let directory = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
@@ -280,13 +341,14 @@ fn discard_transient(path: &Path) -> Result<(), Failure> {
     let mut prefix = path.file_name().unwrap_or_default().to_owned();
     prefix.push(".carrying.");
     let prefix = prefix.as_encoded_bytes();
+    let mut files = Vec::new();
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
         if entry.file_name().as_encoded_bytes().starts_with(prefix) {
-            remove_if_present(&entry.path())?;
+            files.push(entry.path());
         }
     }
-    Ok(())
+    Ok(files)
 }
 
 /// Remove a store file built while carrying, with any journal beside it.
@@ -595,7 +657,7 @@ mod tests {
     use super::super::release_steps::{
         ColumnValue, LeftBehind, Release, RenamedColumn, RenamedTable, Step,
     };
-    use super::{build_all, decide, forward_to};
+    use super::{build_all, forward_to, switch};
 
     // A small store in two forms, differing in each way a step decides.
     const PREVIOUS: &str = "
@@ -1061,34 +1123,53 @@ mod tests {
         );
     }
 
-    /// A start cut off once the carry is decided, before the carried store
-    /// is in place, has the next start put it in place, with no log of the
-    /// release's read over it.
+    /// A switch that fails, here because another connection holds the
+    /// store's write lock, leaves the release's store, its log and its
+    /// `-shm` file with their bytes, and its rows as the release wrote them.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_carry_cut_off_once_decided_is_finished_by_the_next_opening() {
+    async fn a_switch_that_fails_leaves_every_byte_the_release_wrote() {
         let directory = tempfile::tempdir().unwrap();
         let path = store_in(directory.path(), RELEASE_FORM, RELEASE_ROWS, true);
         let built = build_all(&path, RELEASE, 0, super::schema::SCHEMA)
             .map_err(|super::Failure(reason)| reason)
             .unwrap();
-        decide(&built, &path)
-            .map_err(|super::Failure(reason)| reason)
-            .unwrap();
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        let before: BTreeMap<_, _> = files(directory.path())
+            .into_iter()
+            .filter(|(name, _)| !name.contains(".carrying."))
+            .collect();
+
+        let super::Failure(reason) = switch(&path, &built).expect_err("the store is locked");
+
+        assert!(reason.contains("in use"), "{reason}");
+        let after: BTreeMap<_, _> = files(directory.path())
+            .into_iter()
+            .filter(|(name, _)| !name.contains(".carrying."))
+            .collect();
+        assert!(after == before, "the release's files keep their bytes");
+        writer.execute_batch("ROLLBACK;").unwrap();
+        drop(writer);
+        let release = Connection::open(&path).unwrap();
         assert_eq!(
-            file_names(directory.path()),
-            [
-                "swage.db",
-                "swage.db-shm",
-                "swage.db-wal",
-                "swage.db.carried"
-            ]
+            column::<String>(&release, "SELECT id FROM retired_notes"),
+            ["old"],
+            "the release's rows, the log's included"
         );
-        SqliteStorage::check_known(&path).expect("a decided carry is this build's");
+    }
 
-        // No release is carried by this opening: it finishes the switch.
-        let storage = SqliteStorage::open_among(&path, &[]).expect("finished on opening");
+    /// Opening a store removes the files a cut-off carry left, so their
+    /// presence means a carry is running.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn opening_a_store_removes_what_a_cut_off_carry_left() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("swage.db");
+        drop(SqliteStorage::open(&path).unwrap());
+        std::fs::write(directory.path().join("swage.db.carrying.0"), "cut off").unwrap();
+        assert!(super::in_progress(&path));
 
-        assert_eq!(sessions(&storage).await, ["session-1"]);
-        assert!(!file_names(directory.path()).contains(&"swage.db.carried".to_owned()));
+        drop(SqliteStorage::open(&path).unwrap());
+
+        assert!(!super::in_progress(&path));
     }
 }
