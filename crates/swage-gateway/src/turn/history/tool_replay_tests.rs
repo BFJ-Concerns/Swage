@@ -696,15 +696,8 @@ async fn branch_turn_rebuilds_tool_replay_from_copied_history() {
         .expect("create parent turn");
     storage
         .create_message(NewMessage {
-            thread_id: parent_thread.id,
-            attachments: Vec::new(),
             turn_id: Some(parent_turn.id),
-            role: Role::User,
-            origin: swage_storage::MessageOrigin::User,
-            delivered: false,
-            content: "Use echo".to_string(),
-            position: 0,
-            agent_id: "gateway".to_string(),
+            ..swage_storage::fixtures::new_message(parent_thread.id, Role::User, "Use echo", 0)
         })
         .await
         .expect("create parent user message");
@@ -735,15 +728,13 @@ async fn branch_turn_rebuilds_tool_replay_from_copied_history() {
         .expect("create parent tool call");
     let assistant_message = storage
         .create_message(NewMessage {
-            thread_id: parent_thread.id,
-            attachments: Vec::new(),
             turn_id: Some(parent_turn.id),
-            role: Role::Assistant,
-            origin: swage_storage::MessageOrigin::Assistant,
-            delivered: false,
-            content: "Echo complete".to_string(),
-            position: 1,
-            agent_id: "gateway".to_string(),
+            ..swage_storage::fixtures::new_message(
+                parent_thread.id,
+                Role::Assistant,
+                "Echo complete",
+                1,
+            )
         })
         .await
         .expect("create parent assistant message");
@@ -880,29 +871,20 @@ async fn later_turn_rebuilds_failed_tool_replay_as_error() {
         .expect("create failed-call turn");
     storage
         .create_message(NewMessage {
-            thread_id: thread.id,
-            attachments: Vec::new(),
             turn_id: Some(failed_turn.id),
-            role: Role::User,
-            origin: swage_storage::MessageOrigin::User,
-            delivered: false,
-            content: "Run the command".to_string(),
-            position: 0,
-            agent_id: "gateway".to_string(),
+            ..swage_storage::fixtures::new_message(thread.id, Role::User, "Run the command", 0)
         })
         .await
         .expect("create user message");
     storage
         .create_message(NewMessage {
-            thread_id: thread.id,
-            attachments: Vec::new(),
             turn_id: Some(failed_turn.id),
-            role: Role::Assistant,
-            origin: swage_storage::MessageOrigin::Assistant,
-            delivered: false,
-            content: "Trying the command".to_string(),
-            position: 1,
-            agent_id: "gateway".to_string(),
+            ..swage_storage::fixtures::new_message(
+                thread.id,
+                Role::Assistant,
+                "Trying the command",
+                1,
+            )
         })
         .await
         .expect("create assistant message");

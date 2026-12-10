@@ -541,15 +541,13 @@ async fn continuity_degradation_successor_keeps_established_facts_beside_the_dia
         .unwrap();
     storage
         .append_message(AppendMessage {
-            client_id: None,
-            thread_id,
-            attachments: vec![],
             turn_id: Some(validated_turn),
-            role: swage_core::Role::Assistant,
             origin: swage_storage::MessageOrigin::Assistant,
-            delivered: false,
-            content: "Fixture work completed.".into(),
-            agent_id: "gateway".into(),
+            ..swage_storage::fixtures::append_message(
+                thread_id,
+                swage_core::Role::Assistant,
+                "Fixture work completed.",
+            )
         })
         .await
         .unwrap();
