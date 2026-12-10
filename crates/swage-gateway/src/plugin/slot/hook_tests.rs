@@ -692,3 +692,271 @@ async fn a_hook_stopped_while_waiting_for_the_isolate_is_not_admitted() {
         "{held:#?}"
     );
 }
+
+/// A hook attached directly, with no variant location, on a turn already
+/// stopped is not run, and the audit trail says it was stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_direct_hook_on_a_stopped_turn_is_recorded_as_stopped() {
+    let root = tempfile::tempdir().unwrap();
+    let stop = CancellationToken::new();
+    let (state, session_id, turn_id, hooks) = attached_hook(
+        root.path(),
+        HookAttachment {
+            plugin: "vetoer".into(),
+            point: HookPoint::MessageInbound,
+            mode: HookMode::Veto,
+            function: None,
+            placed_by: None,
+        },
+        r#"swage.provide.hook("message_inbound", () => ({ action: "veto", reason: "ran" }));"#,
+        &stop,
+    )
+    .await;
+    let (_, slot) = &hooks.attached[0];
+    stop.cancel();
+    let action = slot
+        .hook(
+            "message_inbound",
+            HookMode::Veto,
+            json!({ "content": "hello" }),
+        )
+        .await;
+    assert_eq!(action, HookAction::Continue, "the handler did not run");
+    let events = state
+        .storage
+        .list_audit_events_by_session(session_id)
+        .await
+        .unwrap();
+    let failed: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_kind == "plugin_hook_failed")
+        .collect();
+    assert_eq!(failed.len(), 1, "{events:#?}");
+    assert_eq!(
+        failed[0].metadata["reason"],
+        "the turn was stopped before the handler started"
+    );
+    assert_eq!(failed[0].metadata["turn_id"], json!(turn_id));
+}
+
+/// A provider that fails at once, saying that it was asked.
+struct RefusingProvider {
+    asked: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl LlmProvider for RefusingProvider {
+    fn model_id(&self) -> &str {
+        "refusing-model"
+    }
+
+    async fn complete(&self, _: CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        self.asked.store(true, std::sync::atomic::Ordering::SeqCst);
+        Err(ProviderError::Network {
+            provider: "refusing".into(),
+            message: "no answer".into(),
+        })
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unreachable!("a hook completion has no tools")
+    }
+
+    fn stream(
+        &self,
+        _: CompletionRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        unreachable!("a hook completion is unary")
+    }
+}
+
+/// A veto a hook had returned when its turn's Stop arrived is not applied,
+/// and the audit trail says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_veto_given_as_the_turn_was_stopped_is_not_applied() {
+    let root = tempfile::tempdir().unwrap();
+    let refusing = Arc::new(RefusingProvider {
+        asked: std::sync::atomic::AtomicBool::new(false),
+    });
+    let stop = CancellationToken::new();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let state = AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(MockProvider::new(Vec::new())),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_owned(),
+    );
+    let attachment = HookAttachment {
+        plugin: "late-vetoer".into(),
+        point: HookPoint::MessageInbound,
+        mode: HookMode::Veto,
+        function: None,
+        placed_by: None,
+    };
+    install(
+        &state,
+        &root.path().join("hook"),
+        1,
+        &attachment,
+        r#"swage.provide.hook("message_inbound", async () => {
+            try {
+                await swage.complete({ messages: [{ role: "user", content: "ask" }] });
+            } catch (_) {}
+            return { action: "veto", reason: "late" };
+        });"#,
+    )
+    .await;
+    state
+        .plugins
+        .set_enablement("late-vetoer", None, true, None)
+        .await
+        .unwrap();
+    let graph = graph(&state, attachment).await;
+    let config = state.active_config();
+    let context = slot_context(Some(session.id), &session.agent_id, root.path());
+    let provider: Arc<dyn LlmProvider> = refusing.clone();
+    let hooks = hooks_for_turn(
+        &state,
+        &graph,
+        HookPoint::MessageInbound,
+        &context,
+        &HookTurn {
+            topic_id: Some(topic.id),
+            config: &config,
+            turn_id: Some(Uuid::new_v4()),
+            provider: &provider,
+            stop: Some(&stop),
+        },
+    )
+    .await;
+    let (_, slot) = &hooks.attached[0];
+    let hook = slot.hook(
+        "message_inbound",
+        HookMode::Veto,
+        json!({ "content": "hello" }),
+    );
+    tokio::pin!(hook);
+    // Drive the hook until its handler is past its host call, then leave
+    // it unpolled while the handler answers, and stop the turn before the
+    // hook reads the answer.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !refusing.asked.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                futures::poll!(hook.as_mut()).is_pending(),
+                "the hook waits on its handler"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    stop.cancel();
+    let action = tokio::time::timeout(Duration::from_secs(20), hook)
+        .await
+        .unwrap();
+    assert_eq!(action, HookAction::Continue);
+    let events = storage
+        .list_audit_events_by_session(session.id)
+        .await
+        .unwrap();
+    assert!(
+        events.iter().any(|event| event.event_kind == "plugin_hook_failed"
+            && event.metadata["reason"]
+                == "the turn was stopped as the handler answered, so its answer was not applied"),
+        "{events:#?}"
+    );
+}
+
+/// A hook at a variant location whose session's variant cannot be chosen is
+/// recorded as skipped for that reason, not as served by no package.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hook_whose_variant_cannot_be_chosen_is_recorded_as_that() {
+    let root = tempfile::tempdir().unwrap();
+    let stop = CancellationToken::new();
+    let attachment = HookAttachment {
+        plugin: "vetoer".into(),
+        point: HookPoint::MessageInbound,
+        mode: HookMode::Veto,
+        function: Some("guard".into()),
+        placed_by: None,
+    };
+    let (state, first_session_id, _, _) = attached_hook(
+        root.path(),
+        attachment,
+        r#"swage.provide.hook("message_inbound", () => ({ action: "continue" }));"#,
+        &stop,
+    )
+    .await;
+    // A session that has drawn no variant here yet, so the selection is made
+    // under the configuration below.
+    let topic_id = state
+        .storage
+        .get_session(first_session_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .topic_id;
+    let session = state
+        .storage
+        .create_session(swage_storage::fixtures::new_session(topic_id))
+        .await
+        .unwrap();
+    let session_id = session.id;
+    let mut config = state.active_config().clone();
+    config.experimentation.locations.insert(
+        "hooks.message_inbound.guard".into(),
+        swage_config::model::ExperimentLocationConfig {
+            enabled: true,
+            forced_variant: Some("absent".into()),
+        },
+    );
+    let provider: Arc<dyn LlmProvider> = Arc::new(MockProvider::new(Vec::new()));
+    let turn_id = Uuid::new_v4();
+    let hooks = hooks_for_turn(
+        &state,
+        &state.turn_graph.active(),
+        HookPoint::MessageInbound,
+        &slot_context(Some(session_id), &session.agent_id, root.path()),
+        &HookTurn {
+            topic_id: Some(session.topic_id),
+            config: &config,
+            turn_id: Some(turn_id),
+            provider: &provider,
+            stop: Some(&stop),
+        },
+    )
+    .await;
+    assert!(hooks.attached.is_empty());
+    assert_eq!(hooks.skipped.len(), 1);
+    let events = state
+        .storage
+        .list_audit_events_by_session(session_id)
+        .await
+        .unwrap();
+    let skipped: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.event_kind == "plugin_hook_skipped" && event.metadata["turn_id"] == json!(turn_id)
+        })
+        .collect();
+    assert_eq!(skipped.len(), 1, "{events:#?}");
+    assert!(
+        skipped[0].metadata["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.starts_with("the session's variant could not be chosen")),
+        "{:?}",
+        skipped[0].metadata
+    );
+}
