@@ -189,7 +189,14 @@ The CLI finds the running gateway through a metadata file: under
 the same environment you started with. When
 the gateway is the main process of a systemd service, `gateway restart`
 restarts that service and waits for the new process to answer its health
-endpoint. `swage generate-completion bash` (or `zsh`/`fish`) prints a shell
+endpoint. Where it can read the service's data root, it first checks that
+this build opens the store there, and leaves the service running if not;
+and it waits longer while the restarted gateway carries its store forward.
+
+When the store was made by an earlier release this build carries forward
+from and needs rebuilding (see [Where things live](#where-things-live)),
+`gateway start` says on its error output that it is carrying the store
+forward, rebuilds it, says when it has, and only then starts the gateway. `swage generate-completion bash` (or `zsh`/`fish`) prints a shell
 completion script.
 
 ### Credentials
@@ -280,9 +287,9 @@ order. The data root contains:
   build's form with all its rows: the new store is built beside the
   release's, which is only read, and then replaces its rows in one
   transaction, so a rebuild that fails or is cut off leaves the release's
-  rows as they were. Any other store is refused before anything under the data root
-  is written, and the refusal says whose schema the store has, as far as
-  this build knows, and what to do. One gateway, or one start, holds a data
+  rows as they were. Any other store is refused and left as it was, with
+  the gateway's log and any running gateway, and the refusal says whose
+  schema the store has, as far as this build knows, and what to do. One gateway, or one start, holds a data
   root at a time.
 
 Configuration cascades Global → Topic → Agent; the more specific level

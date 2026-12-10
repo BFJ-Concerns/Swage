@@ -174,6 +174,17 @@ whole prior and new objects collapsed beneath each entry.
 The pane also shows variant selections (location, variant, reason, session,
 turn) and assembly decisions.
 
+`GET /api/operator/runs` lists runs as `RunSummary` (`kind` beside the
+flattened `RunRecord`: `id`, `status`, `title`, `session_id`, `topic_id`,
+`started_at`, `updated_at`, `completed_at`). `GET
+/api/operator/runs/{kind}/{id}`, `kind` one of `user_turn`,
+`delegated_turn` and `schedule_run`, answers `RunDetailResponse`, tagged by
+`kind` at the top level: `{ kind, run, detail }`, where `detail` is a
+`TurnRunDetail` for either turn kind and a `ScheduleRunDetail` for a
+schedule run, and holds that kind's fields only (`swage-protocol/src/hosting.rs`). A turn is
+`delegated_turn` exactly when it has a parent turn; asking for it under the
+other turn kind answers `404`.
+
 Two event families record what the gateway paid for and ran. A `tool_call`
 event is written by storage triggers (`trg_tool_calls_*_audit` in
 `swage-storage/src/sqlite/schema.sql`) when a
@@ -719,6 +730,24 @@ reasoning** on rows for providers that support replay.
   value (see
   [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation)).
 
+### Reasoning inline in the reply
+
+The Chat Completions adapter (`openai` and `openrouter` protocols;
+`swage-provider/src/inline_thinking.rs`, used from `openai.rs`) reads an
+opening `<think>…</think>` block out of the reply text as reasoning
+(`StreamChunk::Reasoning`), fresh for each response:
+
+- The text must open, after optional whitespace, with exactly `<think>`
+  (case-sensitive); the first `</think>` closes the block. Tags split
+  across stream fragments are matched. Text after the block is the reply,
+  with the line breaks after the block removed; a later `<think>` stays
+  literal. A block never closed is reasoning to the end of the stream.
+- Reasoning the server supplies in a field of its own (non-empty
+  `reasoning` or `reasoning_content`, or `reasoning_details` other than
+  null, `[]` or `{}`) turns the reading off: for a whole response, at
+  once; in a stream, only until some inline reasoning has gone out, after
+  which the reading stands and the field's reasoning is recorded too.
+
 ### Supplied reasoning
 
 Two per-model answers, each `Option<bool>` in `ModelCapabilitiesConfig`
@@ -946,6 +975,18 @@ API key inline in `value`:
 Replace the placeholder. The response's `reference` is used verbatim for
 `api_key_secret_ref`. Create echoes the submitted value in `revealed_value`;
 keep that response out of logs and reports.
+
+`POST /api/secrets/generate` (`GenerateSecretRequest`: `name`,
+`material_kind`, `owner_kind`, `scope_kind`, `scope_id?`, `length?`,
+`metadata?`) generates a managed secret and answers `201` with a
+`SecretResponse`. `length` is the total length, default 32; above 1024
+(`MAX_GENERATED_SECRET_LENGTH`) it is refused with `validation_error`
+("generated secret length must be at most 1024 characters"), and below the
+kind's minimum it is raised to it. By `material_kind`: `token`,
+`provider_key`, `channel_token`, `device_credential` and `plugin_secret` are
+`swg-` and lower-case hex (minimum 20); `password` is `Pw!` and hex
+(minimum 19); `totp_secret` is base32 with no prefix (minimum 20). Any
+other kind is refused.
 
 ### Codex auth store registration
 
@@ -1458,6 +1499,21 @@ or validated `structured_output` when available. Handle failure and
 cancellation events as well. For recorded state and results, poll
 `GET /api/turns/<turn_id>`. The socket delivers live events and may miss
 events sent while it is disconnected.
+
+### `swage run` and approvals
+
+`swage run` streams one turn's reply to stdout. When the gateway sends
+`ApprovalRequired`, it stops and exits `1` with this on stderr
+(`cli/run.rs`); reply text already printed stays on stdout:
+
+```text
+Error: Approval required: <prompt>
+  Call: <tool_name> <arguments as compact JSON>
+Open <gateway URL>/conversations/<conversation id> in Swage to review and answer.
+```
+
+The `Call:` line is absent without a tool name, and carries the name alone
+without arguments. The turn waits in that conversation for the answer.
 
 ## Build and test commands
 

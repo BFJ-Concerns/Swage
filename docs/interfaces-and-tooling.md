@@ -461,7 +461,13 @@ Handle any sandbox or tool approvals during its turns.
 ### Earlier reasoning
 
 A model that reasons before it answers returns that reasoning with its
-reply. Many such models work best when the reasoning is sent back to them on
+reply. Some servers leave it in the reply's text instead, as a block that
+opens the reply between `<think>` and `</think>`. On an **OpenAI**,
+**OpenAI compatible** or **OpenRouter** provider, Swage reads such a block
+out of the reply as the model's reasoning, so the reply is kept, shown and
+sent on without it. Only a block that opens the reply counts, leading
+whitespace aside, and only while the server gives no reasoning of its own;
+a later `<think>` in the text is part of what the model said. Many such models work best when the reasoning is sent back to them on
 later requests of the same conversation. **Earlier reasoning** on the model's
 row in **Settings → Providers** controls how far back that goes. Swage omits
 the control for Codex and plugin providers because it cannot send earlier
