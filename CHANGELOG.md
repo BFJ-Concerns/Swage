@@ -837,6 +837,139 @@ All notable changes to Swage are documented in this file.
 - Delegated and dispatched workers now remain limited to the tools and approvals granted by every agent in their dispatch chain, including after nested delegation and after permissions change while a run is paused.
 - Workflow runs now replay consistently across gateway restarts and parked waits, without resurrecting runs cancelled concurrently.
 
+## 0.0.3
+
+### Breaking changes
+
+- **Run detail API:** an operator run's detail now gives `kind` at the top
+  level of the response. Clients should read it there. The response carries
+  only the fields for that kind of run.
+- **Settings API effort choices:** `SettingsResponse.model_effort_choices`
+  and `ProviderCapabilitiesResponse.effort_choices` replace the two lists of
+  effort levels. Each choice includes `switch_on` and `listed_default`.
+  `SettingsResponse`, `SaveSettingsRequest` and the catalogue baseline also
+  gain `default_model_automatic`.
+- **Stricter model rows in `config.toml`:** check the following before
+  upgrading from 0.0.2.
+  - Fix or remove unknown keys in model rows and their capabilities, such as
+    a misspelt `offerred`. Swage now refuses them when loading the
+    configuration.
+  - Remove `short_replies = true` or set it to `false` for providers other
+    than OpenAI Responses, the only protocol that carries a reply length.
+  - Add a model row naming the provider if two configured providers could
+    both serve a key used by `models.default`,
+    `context.diagnosis_reader_model` or `context.diagnosis_synthesis_model`.
+    For example, `local/sub/alpha` is ambiguous when both `local` and
+    `local/sub` are configured.
+- **Models that are no longer offered:** if a model drops out of the
+  catalogue or is switched off, the composer waits for you to choose
+  another. A message sent before you choose another model is refused and the
+  refusal names the model. The same applies to an agent whose definition
+  chooses a model that is no longer offered. A request for a model that no
+  configured provider serves is refused with “no provider is configured for
+  model '…'”.
+- **Generated secrets:** `POST /api/secrets/generate` refuses lengths above
+  1,024 characters.
+
+### Added
+
+- **Provider wrappers:** a plugin can declare
+  `[[provides.provider_wrappers]]` and register
+  `swage.provide.providerWrapper(name, { request, reply })`. A placed
+  wrapper sees requests without the provider's credential. It can pass a
+  request through, rewrite its body and headers or stop it with a reason. It
+  reads the reply as it streams back.
+  - Wrappers cover turns, summaries, `swage.complete`, pinned routes, voice,
+    plugin model providers and model-listing reads. Codex turns bypass them.
+  - Place or remove wrappers by editing `provider-calls.toml` in the data
+    root and restarting the gateway. The gateway creates the file empty on
+    first start and refuses to start if it is unreadable or a symlink.
+    Placement is available only through this file.
+  - If a placed wrapper cannot run because its plugin is uninstalled, the
+    installed revision differs or the plugin failed to load, every provider
+    call stops with a reason.
+  - Settings → Providers shows placements as read-only, and the Plugins
+    panel lists the wrappers each plugin provides. The audit trail records
+    every stop and rewrite, including request headers and reply bytes.
+  - A package that provides a wrapper cannot hold grants or provide other
+    kinds of capability. Its settings cannot vary by model.
+- **Action-level approval for plugin tools:** `action_argument` in
+  `[[provides.tools]]` names the argument that identifies the action. Swage
+  asks for approval per action and reports a missing required argument by
+  name.
+- **Reasoning switches:** Settings offers Off and On for models whose only
+  effort control is a reasoning switch. Tools identify these models with
+  `effort_switches_reasoning: true`. OpenRouter uses its own
+  `reasoning.enabled` field. If a listing declares reasoning mandatory,
+  requests cannot switch it off.
+
+### Changed
+
+- **Upgrading from 0.0.2:** a data root made by 0.0.2 opens with its stored
+  data and configuration, subject to the configuration checks above. When
+  the store needs rebuilding, `swage gateway start` reports the rebuild and
+  completes it before starting the gateway. The original store is read-only
+  until the rebuild succeeds, so a failure or interruption leaves it intact.
+- **Unsupported data roots:** Swage refuses data roots made by 0.0.1 or by a
+  build of main between releases before writing anything under them. The
+  files, log and any running gateway are left untouched. The refusal
+  identifies the release that made the store and tells you what to do.
+- **One gateway per data root:** only one start can hold a data root at a
+  time. `swage gateway restart` checks the store before restarting a systemd
+  service and waits for a gateway that is still rebuilding its store.
+- **Default model:** if you have yet to choose a default, Swage picks one
+  from the listings and stores it in `model-listings.json`. It picks again
+  if the listing drops that model. Settings identifies the automatic choice.
+  Choosing any model there, including the current one, makes it your default
+  and keeps it offered even if its listing later drops it.
+- **Hand edits to `config.toml`:** reading provider listings leaves the file
+  intact, including comments and hand edits awaiting a restart. A save that
+  would make no change also leaves it intact.
+- **Refused provider changes:** when Settings refuses a provider change
+  because it would break topic or agent configuration, it names every
+  affected file.
+- **Model menu:** the composer shows each model's display name from its
+  listing. An open conversation keeps its own model unless you pick one from
+  the menu.
+- **API and CLI turns:** an API message submitted while another turn is
+  running gets its own pollable turn ID. When `swage run` needs approval, it
+  exits with the call and its arguments as JSON and a link to the
+  conversation where you can answer.
+- **Switching providers mid-conversation:** conversations can continue on a
+  model from another provider. Swage converts tool call IDs, tool results,
+  reasoning blocks and runs of consecutive messages into the form the
+  receiving provider accepts.
+- **Prompt caching:** each message carries the time its turn began. Later
+  turns resend earlier requests unchanged so that providers can reuse their
+  prompt caches.
+
+### Fixed
+
+- **Local model reasoning:** a leading `<think>…</think>` block in a local
+  model's reply is displayed and stored as reasoning.
+- **Tool-round summaries:** the model summarising earlier tool rounds sees
+  the request those rounds answer. The request stays in context when
+  delivered material is included.
+- **Stopping a turn:** Stop saves the partial reply when a tool is running
+  before recording the turn as stopped.
+- **Gateway restarts:** after the gateway restarts, the conversation shows
+  when the previous shutdown interrupted a turn.
+- **Branches:** a branch shows each copied turn's ending and the outcome of
+  its calls.
+- **Calls sharing an ID:** each call retains its own sub-calls and full
+  result even when two calls share an ID. Calls blocked by a hook or denied
+  by the user appear separately.
+- **Provider error frames:** OpenAI-compatible streams that end on an error
+  frame retain any reply text received before the error and display the
+  provider's message.
+- **Run history after deleting a topic:** run history and schedule run
+  details remain readable, and turn details show the recorded failure.
+  Deleting a topic also clears its plugin enablement.
+- **Workflow budgets:** budgets count spending by failed and interrupted
+  workers. An incomplete worker's count appears as a lower bound, and a
+  `minEffort` of `off` allows reasoning-switch models.
+- **Generated passwords:** passwords are generated at the requested length.
+
 ## 0.0.2
 
 ### Breaking changes
