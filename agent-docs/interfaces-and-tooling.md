@@ -713,10 +713,14 @@ A provider entry in `config.toml` has two credential fields
 `provider_api_key` in `swage-gateway/src/startup.rs` checks
 `api_key_secret_ref` first; if absent, it falls back to `api_key_env`. The
 resolved secret must have `material_kind` `"provider_key"`. OAuth-token
-records are not provider-key secrets. Building the gateway's provider — at
-start, on a settings save, after a listing read — reads each provider's key
-once and gives it to every model of that provider, so a listing of hundreds
-of models makes one secret access.
+records are not provider-key secrets. The gateway's start, a settings save
+and a listing read (from Settings or the hourly refresh; the read made as
+the gateway starts belongs to the start) each read a provider's key once,
+through a `ProviderKeys` (`swage-gateway/src/provider_keys.rs`) the
+operation holds: every model's adapter, the voice provider and the listing
+request share that read, so a listing of hundreds of models makes one secret
+access per operation. A save that writes a provider credential reads afresh
+after the write, and each operation's keys are dropped with it.
 
 For credentials sent over `http://` to a non-loopback address,
 `plaintext_credentials` applies to provider requests and model discovery.
