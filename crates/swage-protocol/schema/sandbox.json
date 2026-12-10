@@ -1,155 +1,538 @@
 {
   "$defs": {
-    "Effort": {
-      "description": "Reasoning effort as the user means it: one provider-neutral intent,\nordered lowest to highest, resolved per model against that model's\ndeclared [`EffortCapability`] before anything reaches a provider.",
-      "oneOf": [
-        {
-          "enum": [
-            "minimal",
-            "low",
-            "medium",
-            "high",
-            "xhigh",
-            "max"
-          ],
-          "type": "string"
-        },
-        {
-          "const": "off",
-          "description": "No reasoning at all — a true disable where the model has one.",
-          "type": "string"
-        }
-      ]
+    "ApprovalTimeoutPolicy": {
+      "enum": [
+        "reject",
+        "interrupt"
+      ],
+      "type": "string"
     },
-    "EffortControl": {
-      "description": "The control a provider adapter puts on the wire.",
-      "oneOf": [
-        {
-          "description": "A named level the model accepts natively.",
-          "properties": {
-            "kind": {
-              "const": "level",
-              "type": "string"
-            },
-            "level": {
-              "$ref": "#/$defs/Effort"
-            }
-          },
-          "required": [
-            "kind",
-            "level"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "A numeric thinking budget, for a model whose control is a budget.",
-          "properties": {
-            "kind": {
-              "const": "budget",
-              "type": "string"
-            },
-            "tokens": {
-              "format": "uint32",
-              "minimum": 0,
-              "type": "integer"
-            }
-          },
-          "required": [
-            "kind",
-            "tokens"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Reasoning switched off through the model's own disable.",
-          "properties": {
-            "kind": {
-              "const": "disabled",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Reasoning switched on, for a model whose control is only a switch:\nit reasons at its own depth, since it takes no level.",
-          "properties": {
-            "kind": {
-              "const": "enabled",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "No control sent: the model declares none.",
-          "properties": {
-            "kind": {
-              "const": "omitted",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "type": "object"
-        }
-      ]
+    "BrowserScreenshotPolicy": {
+      "description": "Which browser actions keep a screenshot.",
+      "enum": [
+        "off",
+        "actions",
+        "all"
+      ],
+      "type": "string"
     },
-    "EffortParameters": {
+    "BrowserToolConfig": {
       "additionalProperties": false,
-      "description": "Where a request puts a model's effort: the field its level goes in and\nthe field that switches its reasoning on or off. A model that names\nneither takes its level in its adapter's own field (`reasoning_effort`\non Chat Completions) and is switched off through that field's `none`.",
+      "description": "The gateway-hosted browser.",
       "properties": {
-        "level": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RequestParameter"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "The field the level's name is sent in; absent, the adapter's own."
+        "allow_hosts": {
+          "description": "Hosts the browser may reach beyond the defaults.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
-        "off_level": {
-          "description": "With no switch, the name the level's field is sent to switch\nreasoning off, as the model's listing spells it; absent, `none`.",
+        "binary_path": {
+          "description": "The browser executable. Unset, the gateway looks for one.",
           "type": [
             "string",
             "null"
           ]
         },
-        "switch": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RequestParameter"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "The field sent `true` when reasoning is on and `false` when it is\noff; absent, nothing switches reasoning and `off` is sent as a level."
+        "max_snapshot_bytes": {
+          "description": "Most bytes of a page snapshot returned to the model.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "page_idle_secs": {
+          "description": "Seconds an idle page is kept open.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "process_idle_secs": {
+          "description": "Seconds an idle browser process is kept running.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "screenshots": {
+          "$ref": "#/$defs/BrowserScreenshotPolicy",
+          "description": "Which actions keep a screenshot."
         }
       },
+      "required": [
+        "page_idle_secs",
+        "process_idle_secs",
+        "max_snapshot_bytes",
+        "screenshots",
+        "allow_hosts"
+      ],
       "type": "object"
     },
-    "LlmRequest": {
+    "Duration": {
       "properties": {
-        "effort": {
+        "nanos": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "secs",
+        "nanos"
+      ],
+      "type": "object"
+    },
+    "ErrorCategory": {
+      "description": "Category of IPC error for diagnostics and recovery routing.",
+      "oneOf": [
+        {
+          "const": "protocol",
+          "description": "Malformed message or unexpected sequence.",
+          "type": "string"
+        },
+        {
+          "const": "tool_execution",
+          "description": "Tool execution failed in the agent process.",
+          "type": "string"
+        }
+      ]
+    },
+    "IpcMessage": {
+      "description": "All messages exchanged between the host and the sandboxed agent process.\n\nSerialised as newline-delimited JSON with a `\"kind\"` discriminator field.\nRequest-response pairs share a `request_id` for correlation across async\nboundaries. Lifecycle signals carry no `request_id`.",
+      "oneOf": [
+        {
+          "description": "Host dispatches a tool invocation to the agent.",
+          "properties": {
+            "kind": {
+              "const": "tool_call_request",
+              "type": "string"
+            },
+            "parameters": true,
+            "request_id": {
+              "type": "string"
+            },
+            "tool_name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "request_id",
+            "tool_name",
+            "parameters"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Agent returns the outcome of a tool invocation.",
+          "properties": {
+            "duration_ms": {
+              "description": "Wall-clock execution time in milliseconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "error": {
+              "description": "Present when the tool execution itself failed.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "tool_call_result",
+              "type": "string"
+            },
+            "output": true,
+            "request_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "request_id",
+            "output",
+            "duration_ms"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Host stops waiting for an in-flight tool invocation.\n\nThe agent drops the running execution, which stops any processes it\nstarted, and answers with a `ToolCallResult` carrying an error. A\ncancel naming a call that already finished is ignored.",
+          "properties": {
+            "kind": {
+              "const": "tool_call_cancel",
+              "type": "string"
+            },
+            "request_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "request_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Agent signals that it has initialised and is ready to receive requests.",
+          "properties": {
+            "kind": {
+              "const": "ready",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Host requests a graceful shutdown.",
+          "properties": {
+            "kind": {
+              "const": "shutdown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Agent acknowledges the shutdown request before exiting.",
+          "properties": {
+            "kind": {
+              "const": "shutdown_ack",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Reports a protocol or execution error.\n\n`request_id` is absent for errors that cannot be\ncorrelated with a specific in-flight request.",
+          "properties": {
+            "category": {
+              "$ref": "#/$defs/ErrorCategory"
+            },
+            "description": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "error_message",
+              "type": "string"
+            },
+            "request_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "category",
+            "description"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PythonExecuteToolConfig": {
+      "additionalProperties": false,
+      "description": "Child-process Python execution, shared by python-backed features.",
+      "properties": {
+        "enabled": {
+          "description": "Whether Python execution is offered at all.",
+          "type": "boolean"
+        },
+        "idle_ttl_secs": {
+          "description": "Seconds an idle worker is kept.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_workers": {
+          "description": "Most workers at once. Unset, the machine's parallelism up to eight.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "runtime_path": {
+          "description": "An interpreter to use in place of the one the policy finds.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "runtime_policy": {
+          "$ref": "#/$defs/PythonRuntimePolicy",
+          "description": "Where the interpreter is found."
+        },
+        "startup_timeout_secs": {
+          "description": "Seconds a worker may take to start.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "timeout_secs": {
+          "description": "Seconds one execution may run.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "warm_target": {
+          "description": "Workers kept started and waiting.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "enabled",
+        "timeout_secs",
+        "startup_timeout_secs",
+        "idle_ttl_secs",
+        "warm_target",
+        "max_workers",
+        "runtime_policy"
+      ],
+      "type": "object"
+    },
+    "PythonRuntimePolicy": {
+      "description": "Where Python-backed features find their interpreter.",
+      "enum": [
+        "bundled_then_system"
+      ],
+      "type": "string"
+    },
+    "RequireApprovalEntry": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/RequireApprovalOptions"
+        }
+      ]
+    },
+    "RequireApprovalOptions": {
+      "additionalProperties": false,
+      "properties": {
+        "timeout": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "timeout_policy": {
           "anyOf": [
             {
-              "$ref": "#/$defs/ResolvedEffort"
+              "$ref": "#/$defs/ApprovalTimeoutPolicy"
             },
             {
               "type": "null"
             }
           ]
         },
-        "max_tokens": {
+        "tool": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool"
+      ],
+      "type": "object"
+    },
+    "SandboxPolicy": {
+      "description": "Per-turn sandbox policy and timeouts.\n\nSerialised to the sandboxed child, which applies the write set and the\nbroad read through Landlock; the host applies the same policy through\nbubblewrap's mounts, where the masks and the read-only paths are enforced.",
+      "properties": {
+        "environment": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Host-selected environment inherited by sandboxed commands.",
+          "type": "object"
+        },
+        "host_network": {
+          "description": "Whether sandboxed commands share the host's network. Without it the\nsandbox has its own network namespace, reaching the network only\nthrough an egress proxy when the host binds one in.",
+          "type": "boolean"
+        },
+        "masked_paths": {
+          "description": "Private paths hidden from the sandbox altogether. A directory reads as\nempty; a file reads as empty. Enforced by the mount layer, so the\nfallback backend cannot honour them.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "read_only_paths": {
+          "description": "Paths kept read-only even where a write path above them would allow\nwriting: a read-only attachment inside a writable tree, say.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "shutdown_grace_period": {
+          "$ref": "#/$defs/Duration",
+          "description": "Time to wait for graceful shutdown before SIGKILL."
+        },
+        "substituted_files": {
+          "description": "Files shown read-only in place of what the host has at their path.\nEnforced by the mount layer, so the fallback backend cannot honour\nthem.",
+          "items": {
+            "$ref": "#/$defs/SubstitutedFile"
+          },
+          "type": "array"
+        },
+        "tool_call_timeout": {
+          "$ref": "#/$defs/Duration",
+          "description": "Per-tool-call IPC timeout."
+        },
+        "tool_output_directory": {
+          "description": "Where tools keep their output artefacts, carried to the child\nindependently of its working directory; writable, as a write path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool_runtime": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Session tool settings carried to the child, which builds its tools\nfrom them."
+        },
+        "working_directory": {
+          "description": "The directory the agent's commands run in. Writable only when it is\nalso in `write_paths`.",
+          "type": "string"
+        },
+        "write_paths": {
+          "description": "Paths the sandboxed process may write. Everything else it can see is\nread-only.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "working_directory",
+        "write_paths",
+        "read_only_paths",
+        "masked_paths",
+        "substituted_files",
+        "host_network",
+        "environment",
+        "shutdown_grace_period",
+        "tool_call_timeout"
+      ],
+      "type": "object"
+    },
+    "SearchProviderConfig": {
+      "additionalProperties": false,
+      "description": "The web search backend. Unset, web search is off.",
+      "properties": {
+        "base_url": {
+          "description": "The backend's endpoint, such as http://localhost:8080.",
+          "type": "string"
+        },
+        "provider_type": {
+          "default": "searxng",
+          "description": "Which search backend answers.",
+          "enum": [
+            "searxng"
+          ],
+          "title": "Search provider",
+          "type": "string",
+          "x-settings-levels": [
+            "Global",
+            "Topic",
+            "Agent"
+          ]
+        }
+      },
+      "required": [
+        "provider_type",
+        "base_url"
+      ],
+      "type": "object"
+    },
+    "SubstitutedFile": {
+      "description": "A file the sandbox shows at `path` with the content of `source`, a\nfile on the host.",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "source"
+      ],
+      "type": "object"
+    },
+    "ToolConfig": {
+      "additionalProperties": false,
+      "description": "How tools run and which of them an agent may call. The permission\nrules (`allow`, `deny`, `bundles`, `require_approval`) sit at the top\nof this table and form `permissions` in Rust; `require_approval` is\nsaved through the Security settings. The tables `python_execute`,\n`search` and `browser` overlay field by field. Settings edits\n`search`, `allow`, `deny` and `bundles` with editors of their own, as\ntables and rule lists the shared renderer has no control for; the\nother fields have no Settings control, and a general save carries them\nunchanged.",
+      "properties": {
+        "allow": {
+          "description": "Tool names, bundle names, or `*` for every tool.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "browser": {
+          "$ref": "#/$defs/BrowserToolConfig",
+          "description": "The gateway-hosted browser."
+        },
+        "bundles": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "description": "Bundle name to the tool names it stands for.",
+          "type": "object"
+        },
+        "deny": {
+          "description": "Tool names or patterns withheld even when allowed.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "max_identical_failures": {
+          "description": "Identical failing calls permitted within one unattended turn.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_output_bytes": {
+          "description": "Bytes of a tool's result kept before the rest is cut.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "python_execute": {
+          "$ref": "#/$defs/PythonExecuteToolConfig",
+          "description": "Python execution, shared by python-backed features."
+        },
+        "recent_result_images": {
+          "description": "How many of the most recent images that tool results carry reach\na model that reads images as images; older ones reach it as the\ntext naming where each is saved. Zero sends none. Unset, three.",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -157,139 +540,63 @@
             "null"
           ]
         },
-        "messages": {
-          "description": "Each element is the complete serde representation of a\n`swage_core::ChatMessage`, including multimodal content and tool replay.",
-          "items": true,
-          "type": "array"
-        },
-        "metadata": true,
-        "model": {
-          "description": "The model named by the sender, if supplied.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "request_id": {
-          "type": "string"
-        },
-        "stop_sequences": {
+        "require_approval": {
+          "default": [],
+          "description": "Tools that ask a person before each call: a tool name, or a table\nwith `tool` and its own `timeout` and `timeout_policy`.",
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/RequireApprovalEntry"
           },
-          "type": [
-            "array",
-            "null"
-          ]
+          "type": "array",
+          "x-settings-save-route": "scoped_security"
         },
-        "temperature": {
-          "format": "double",
-          "type": [
-            "number",
-            "null"
-          ]
-        },
-        "tool_definitions": {
-          "description": "Provider tool definitions in order. An empty list exposes no tools.",
-          "items": true,
-          "type": "array"
-        }
-      },
-      "required": [
-        "request_id",
-        "messages",
-        "tool_definitions"
-      ],
-      "type": "object"
-    },
-    "ParameterPlacement": {
-      "description": "Where a request field sits.",
-      "oneOf": [
-        {
-          "const": "body",
-          "description": "At the top level of the request body.",
-          "type": "string"
-        },
-        {
-          "const": "chat_template_kwargs",
-          "description": "Inside the body's `chat_template_kwargs` object, which a server\nrunning an open model's chat template passes to the template.",
-          "type": "string"
-        }
-      ]
-    },
-    "RequestParameter": {
-      "additionalProperties": false,
-      "description": "One field of a request body, named by its key and where it sits.",
-      "properties": {
-        "key": {
-          "type": "string"
-        },
-        "placement": {
-          "$ref": "#/$defs/ParameterPlacement"
-        }
-      },
-      "required": [
-        "key",
-        "placement"
-      ],
-      "type": "object"
-    },
-    "ResolvedEffort": {
-      "description": "The outcome of resolving an intent against a capability — what was\nasked, what is sent, and whether the two differ.",
-      "properties": {
-        "clamped_to": {
+        "search": {
           "anyOf": [
             {
-              "$ref": "#/$defs/Effort"
+              "$ref": "#/$defs/SearchProviderConfig"
             },
             {
               "type": "null"
             }
           ],
-          "description": "When the control expresses a different level from the request —\na clamp, or `off` on a model that cannot disable — the level the\ncontrol stands for; `None` when the request was honoured as is."
+          "description": "The web search backend. Unset, web search is off."
         },
-        "control": {
-          "$ref": "#/$defs/EffortControl",
-          "description": "The control the adapter sends."
-        },
-        "note": {
-          "description": "A one-line account of any substitution, for the record.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "parameters": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/EffortParameters"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "The fields the model names for its effort, where it names any; the\ncontrol decides which of them the request writes. Absent, the\nadapter's own field carried the control."
-        },
-        "requested": {
-          "$ref": "#/$defs/Effort",
-          "description": "The intent as chosen."
+        "shell_timeout_secs": {
+          "description": "Seconds a shell command may run before it is stopped.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [
-        "requested",
-        "control"
+        "max_identical_failures",
+        "shell_timeout_secs",
+        "python_execute",
+        "max_output_bytes",
+        "browser",
+        "allow",
+        "deny",
+        "bundles"
       ],
-      "type": "object"
+      "type": "object",
+      "x-settings-panel": "automation",
+      "x-settings-save-route": "general"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The sandbox boundary uses JSON messages on the IPC socket and a separate\nJSON policy value in `SWAGE_SANDBOX_CONFIG_JSON`.",
   "properties": {
-    "llm_request": {
-      "$ref": "#/$defs/LlmRequest"
+    "ipc_message": {
+      "$ref": "#/$defs/IpcMessage",
+      "description": "One message on the NDJSON socket."
+    },
+    "launch_policy": {
+      "$ref": "#/$defs/SandboxPolicy",
+      "description": "Value decoded from the launch environment."
     }
   },
   "required": [
-    "llm_request"
+    "ipc_message",
+    "launch_policy"
   ],
   "title": "SandboxSurface",
   "type": "object"

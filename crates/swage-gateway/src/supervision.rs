@@ -8,9 +8,9 @@ use swage_protocol::hosting::{
     RunDetail, RunDetailResponse, RunKind, RunListQuery, RunListResponse, RunStatus, RunSummary,
     ScheduleRunDetail, TurnRunDetail,
 };
-use swage_storage::{ScheduleRunState, SessionPolicy, Turn, TurnState};
+use swage_storage::{Schedule, ScheduleRun, ScheduleRunState, SessionPolicy, Turn, TurnState};
 
-use crate::state::AppState;
+use crate::{schedule::project_session_policy, state::AppState};
 
 const STUCK_AFTER: Duration = Duration::minutes(5);
 
@@ -31,16 +31,12 @@ pub async fn list_runs(
 
 pub async fn get_run_detail(
     state: &AppState,
-    kind: &str,
+    kind: RunKind,
     id: Uuid,
 ) -> Result<RunDetailResponse, GatewayError> {
     match kind {
-        "user_turn" => get_turn_detail(state, id, RunKind::UserTurn).await,
-        "delegated_turn" => get_turn_detail(state, id, RunKind::DelegatedTurn).await,
-        "schedule_run" => get_schedule_run_detail(state, id).await,
-        other => Err(GatewayError::ValidationError(format!(
-            "unknown run kind: {other}"
-        ))),
+        RunKind::UserTurn | RunKind::DelegatedTurn => get_turn_detail(state, id, kind).await,
+        RunKind::ScheduleRun => get_schedule_run_detail(state, id).await,
     }
 }
 
@@ -67,36 +63,21 @@ async fn gather_runs(state: &AppState) -> Result<Vec<RunSummary>, GatewayError> 
 
     let schedules = state.storage.list_schedules().await?;
     for schedule in &schedules {
-        for run in state.storage.list_schedule_runs(schedule.id).await? {
-            // Fresh-policy runs record their own session; continuation runs
-            // fall back to the schedule's target session before they start.
-            let session_id = run.session_id.or(match &schedule.session_policy {
-                SessionPolicy::Continuation { session_id } => Some(*session_id),
-                SessionPolicy::Fresh { .. } => None,
-            });
-            let topic_id = match &schedule.session_policy {
-                SessionPolicy::Fresh { topic_id, .. } => match topic_id {
-                    Some(id) => client_topic_id(state, *id).await?,
-                    None => None,
-                },
-                SessionPolicy::Continuation { .. } => {
-                    session_id.and_then(|id| session_topics.get(&id).copied().flatten())
-                }
-            };
-            runs.push(RunSummary {
-                kind: RunKind::ScheduleRun,
-                id: run.id,
-                status: classify_schedule_run_status(run.state, run.created_at, now),
-                title: schedule.message.clone(),
-                session_id,
-                topic_id,
-                started_at: run.created_at,
-                updated_at: run
-                    .completed_at
-                    .or(run.started_at)
-                    .unwrap_or(run.created_at),
-                completed_at: run.completed_at,
-            });
+        let schedule_runs = state.storage.list_schedule_runs(schedule.id).await?;
+        if schedule_runs.is_empty() {
+            continue;
+        }
+        let policy = project_session_policy(state, schedule.session_policy.clone()).await?;
+        for run in schedule_runs {
+            let continuation_topic = schedule_run_session_id(&run, &policy)
+                .and_then(|id| session_topics.get(&id).copied().flatten());
+            runs.push(summarise_schedule_run(
+                schedule,
+                &run,
+                &policy,
+                continuation_topic,
+                now,
+            ));
         }
     }
 
@@ -168,14 +149,9 @@ async fn get_turn_detail(
         cost_microcents: turn.cost_microcents,
         structured_output: turn.structured_output,
     };
-    let detail = if payload.parent_turn_id.is_some() {
-        RunDetail::DelegatedTurn(payload)
-    } else {
-        RunDetail::UserTurn(payload)
-    };
     Ok(RunDetailResponse {
         run: summary,
-        detail,
+        detail: RunDetail::Turn(payload),
     })
 }
 
@@ -193,38 +169,16 @@ async fn get_schedule_run_detail(
         .get_schedule(run.schedule_id)
         .await?
         .ok_or_else(|| not_found("schedule", run.schedule_id))?;
-    let session_id = run.session_id.or(match &schedule.session_policy {
-        SessionPolicy::Continuation { session_id } => Some(*session_id),
-        SessionPolicy::Fresh { .. } => None,
-    });
-    let topic_id = match &schedule.session_policy {
-        SessionPolicy::Fresh { topic_id, .. } => match topic_id {
-            Some(id) => client_topic_id(state, *id).await?,
-            None => None,
-        },
-        SessionPolicy::Continuation { session_id } => {
-            let session = state
-                .storage
-                .get_session(*session_id)
-                .await?
-                .ok_or_else(|| not_found("session", *session_id))?;
-            client_topic_id(state, session.topic_id).await?
-        }
+    let policy = project_session_policy(state, schedule.session_policy.clone()).await?;
+    let continuation_topic = if let SessionPolicy::Continuation { .. } = &policy
+        && let Some(session_id) = schedule_run_session_id(&run, &policy)
+        && let Some(session) = state.storage.get_session(session_id).await?
+    {
+        client_topic_id(state, session.topic_id).await?
+    } else {
+        None
     };
-    let summary = RunSummary {
-        kind: RunKind::ScheduleRun,
-        id: run.id,
-        status: classify_schedule_run_status(run.state, run.created_at, Utc::now()),
-        title: schedule.message.clone(),
-        session_id,
-        topic_id,
-        started_at: run.created_at,
-        updated_at: run
-            .completed_at
-            .or(run.started_at)
-            .unwrap_or(run.created_at),
-        completed_at: run.completed_at,
-    };
+    let summary = summarise_schedule_run(&schedule, &run, &policy, continuation_topic, Utc::now());
     let detail = RunDetail::ScheduleRun(ScheduleRunDetail {
         schedule_id: run.schedule_id,
         trigger: run.trigger,
@@ -236,12 +190,45 @@ async fn get_schedule_run_detail(
         output_text: run.output_text,
         error_message: run.error_message,
         expression: schedule.expression,
-        session_policy: schedule.session_policy,
+        session_policy: policy,
     });
     Ok(RunDetailResponse {
         run: summary,
         detail,
     })
+}
+
+fn schedule_run_session_id(run: &ScheduleRun, policy: &SessionPolicy) -> Option<Uuid> {
+    run.session_id.or(match policy {
+        SessionPolicy::Continuation { session_id } => Some(*session_id),
+        SessionPolicy::Fresh { .. } => None,
+    })
+}
+
+fn summarise_schedule_run(
+    schedule: &Schedule,
+    run: &ScheduleRun,
+    policy: &SessionPolicy,
+    continuation_topic: Option<Uuid>,
+    now: DateTime<Utc>,
+) -> RunSummary {
+    RunSummary {
+        kind: RunKind::ScheduleRun,
+        id: run.id,
+        status: classify_schedule_run_status(run.state, run.created_at, now),
+        title: schedule.message.clone(),
+        session_id: schedule_run_session_id(run, policy),
+        topic_id: match policy {
+            SessionPolicy::Fresh { topic_id, .. } => *topic_id,
+            SessionPolicy::Continuation { .. } => continuation_topic,
+        },
+        started_at: run.created_at,
+        updated_at: run
+            .completed_at
+            .or(run.started_at)
+            .unwrap_or(run.created_at),
+        completed_at: run.completed_at,
+    }
 }
 
 async fn client_topic_id(state: &AppState, scope_id: Uuid) -> Result<Option<Uuid>, StorageError> {

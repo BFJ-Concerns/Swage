@@ -292,7 +292,7 @@ mod tests {
         let mut host_transport = IpcTransport::new(host_stream);
 
         agent
-            .send_error(None, ErrorCategory::Connection, "socket error".into())
+            .send_error(None, ErrorCategory::Protocol, "unexpected message".into())
             .await
             .unwrap();
 
