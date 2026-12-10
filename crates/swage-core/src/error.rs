@@ -117,6 +117,13 @@ pub enum ProviderError {
     #[error("could not make the HTTP client for provider {provider}: {message}")]
     ClientUnavailable { provider: String, message: String },
 
+    /// What the install stands around its provider calls stopped this one,
+    /// before the request was sent or while its reply was being read
+    /// (permanent: the same call is stopped again). `reason` is the
+    /// wrapper's own, and is what the caller shows.
+    #[error("the call to provider {provider} was stopped: {reason}")]
+    CallStopped { provider: String, reason: String },
+
     /// Invalid provider configuration (permanent).
     #[error("invalid provider configuration: {message}")]
     InvalidConfig { message: String },

@@ -276,6 +276,7 @@ impl ResponsesProvider {
             self.config.base_url.clone(),
             self.build_headers(),
             stream,
+            self.config.call_wrapper().cloned(),
         )
     }
 
@@ -1021,7 +1022,7 @@ impl LlmProvider for ResponsesProvider {
             let client = match client {
                 Ok(client) => client,
                 Err(error) => {
-                    let _ = tx.send(crate::http::client_build_failure(error));
+                    let _ = tx.send(crate::http::failure_chunk(error));
                     return;
                 }
             };

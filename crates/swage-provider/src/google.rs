@@ -1215,7 +1215,7 @@ impl LlmProvider for GoogleProvider {
             let request = match request {
                 Ok(request) => request,
                 Err(error) => {
-                    let _ = tx.send(crate::http::client_build_failure(error));
+                    let _ = tx.send(crate::http::failure_chunk(error));
                     return;
                 }
             };

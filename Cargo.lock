@@ -3634,6 +3634,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "futures",
+ "http",
  "rand 0.10.2",
  "reqwest",
  "serde",

@@ -2,9 +2,11 @@ use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use reqwest::header::HeaderMap;
 use serde::{Serialize, de::DeserializeOwned};
+use std::sync::Arc;
 use std::time::Duration;
 use swage_core::{ProviderAttemptDestination, ProviderError, StreamChunk};
 
+use crate::call_wrapper::{CallWrapper, stopped_in};
 use crate::provider::spawn_stream_forwarder;
 
 pub(crate) fn provider_client_builder(stream: bool) -> reqwest::ClientBuilder {
@@ -53,12 +55,17 @@ pub fn build_client_for(
     })
 }
 
-pub(crate) fn client_build_failure(error: ProviderError) -> StreamChunk {
+/// The chunk a stream ends on for `error`: the terminal kinds that no retry
+/// repeats and no failover routes round — a client this machine could not
+/// make, a call stopped by what stands around it — and otherwise an error
+/// of the stream.
+pub(crate) fn failure_chunk(error: ProviderError) -> StreamChunk {
     let message = error.to_string();
     match error {
         ProviderError::ClientUnavailable { .. } => {
             StreamChunk::ProviderClientUnavailable { message }
         }
+        ProviderError::CallStopped { .. } => StreamChunk::ProviderCallStopped { message },
         _ => StreamChunk::Error { message },
     }
 }
@@ -114,21 +121,26 @@ pub(crate) fn request_destination(
 // HttpClient
 // ---------------------------------------------------------------------------
 
-/// Thin wrapper around `reqwest::Client` for LLM API calls.
+/// Thin wrapper around `reqwest::Client` for LLM API calls. Every request
+/// it makes goes through [`crate::call_wrapper::send`].
 pub struct HttpClient {
     client: reqwest::Client,
     base_url: String,
     provider_id: String,
+    wrapper: Option<Arc<dyn CallWrapper>>,
 }
 
 impl HttpClient {
     /// Build a client for the provider with its base URL and default headers,
-    /// or say why this machine cannot make one.
+    /// or say why this machine cannot make one. `wrapper` is what stands
+    /// around the provider's calls (`ProviderConfig::call_wrapper`); it is
+    /// asked for by name so that no adapter can leave it out.
     pub fn new(
         provider_id: &str,
         base_url: String,
         default_headers: HeaderMap,
         stream: bool,
+        wrapper: Option<Arc<dyn CallWrapper>>,
     ) -> Result<Self, ProviderError> {
         let client = build_provider_client(provider_id, &base_url, || {
             provider_client_builder(stream).default_headers(default_headers.clone())
@@ -138,6 +150,7 @@ impl HttpClient {
             client,
             base_url,
             provider_id: provider_id.to_owned(),
+            wrapper,
         })
     }
 
@@ -149,13 +162,12 @@ impl HttpClient {
     {
         let url = format!("{}{}", self.base_url, path);
 
-        let response = self
-            .client
-            .post(&url)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| ProviderError::StreamError(e.to_string()))?;
+        let response = crate::call_wrapper::send(
+            self.wrapper.as_ref(),
+            &self.provider_id,
+            self.client.post(&url).json(body),
+        )
+        .await?;
 
         let status = response.status().as_u16();
 
@@ -164,10 +176,9 @@ impl HttpClient {
             return Err(map_http_error(&self.provider_id, status, body_text, None));
         }
 
-        response
-            .json::<R>()
-            .await
-            .map_err(|e| ProviderError::InvalidResponse(e.to_string()))
+        response.json::<R>().await.map_err(|e| {
+            stopped_in(&e).map_or_else(|| ProviderError::InvalidResponse(e.to_string()), Into::into)
+        })
     }
 
     /// POST JSON body to `path` and return a stream of parsed SSE events.
@@ -187,14 +198,12 @@ impl HttpClient {
     > {
         let url = format!("{}{}", self.base_url, path);
 
-        let response = self
-            .client
-            .post(&url)
-            .headers(extra_headers)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| ProviderError::StreamError(e.to_string()))?;
+        let response = crate::call_wrapper::send(
+            self.wrapper.as_ref(),
+            &self.provider_id,
+            self.client.post(&url).headers(extra_headers).json(body),
+        )
+        .await?;
 
         let status = response.status().as_u16();
 
@@ -245,7 +254,8 @@ pub(crate) fn sse_stream_from_bytes(
         'outer: while let Some(chunk) = byte_stream.next().await {
             let bytes = match chunk {
                 Err(e) => {
-                    let _ = tx.send(Err(ProviderError::StreamError(e.to_string())));
+                    let _ = tx.send(Err(stopped_in(&e)
+                        .map_or_else(|| ProviderError::StreamError(e.to_string()), Into::into)));
                     break;
                 }
                 Ok(b) => b,
@@ -578,8 +588,14 @@ mod tests {
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
             let _ = hold.recv();
         });
-        let client =
-            HttpClient::new("test", format!("http://{address}"), HeaderMap::new(), true).unwrap();
+        let client = HttpClient::new(
+            "test",
+            format!("http://{address}"),
+            HeaderMap::new(),
+            true,
+            None,
+        )
+        .unwrap();
         let body = serde_json::json!({});
         let (_, stream) = client
             .post_stream("/", &body, HeaderMap::new())

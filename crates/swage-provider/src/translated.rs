@@ -459,7 +459,7 @@ impl LlmProvider for TranslatedProvider {
             let post = match Self::prepare_post(&config, &label, &url, &body) {
                 Ok(post) => post,
                 Err(error) => {
-                    let _ = tx.send(crate::http::client_build_failure(error));
+                    let _ = tx.send(crate::http::failure_chunk(error));
                     return;
                 }
             };
