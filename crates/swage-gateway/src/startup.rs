@@ -134,8 +134,17 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
     }
     let db_path = root.join(STORE_FILE);
 
-    // Step 4: Open persistent storage.
-    let raw_storage = open_storage(&db_path);
+    // Step 4: Open persistent storage. A store a release made is carried
+    // forward here, and may ask what that release's configuration said: it
+    // is answered from the configuration loaded above, before anything of
+    // this build's is written beside it.
+    let raw_storage = open_storage(
+        &db_path,
+        &DataRootAtStart {
+            root: &root,
+            config: &config,
+        },
+    );
 
     // Step 5: Create provider clients from governed credential resolution.
     let startup_secret_manager = crate::secret::SecretManager::new(
@@ -865,13 +874,51 @@ fn init_logging(config: &swage_config::ResolvedConfig) {
 /// Returns `Arc<SqliteStorage>` rather than an erased trait object so the caller
 /// can type-erase it into both `Arc<dyn Storage>` and `Arc<dyn TopicStore>`
 /// from the same underlying connection pool.
-fn open_storage(path: &std::path::Path) -> Arc<swage_storage::SqliteStorage> {
+fn open_storage(
+    path: &std::path::Path,
+    data_root: &DataRootAtStart<'_>,
+) -> Arc<swage_storage::SqliteStorage> {
     Arc::new(
-        swage_storage::SqliteStorage::open(path).unwrap_or_else(|e| {
+        swage_storage::SqliteStorage::open_in_data_root(path, data_root).unwrap_or_else(|e| {
             eprintln!("{}", storage_open_error(path, &e));
             std::process::exit(1);
         }),
     )
+}
+
+/// The data root as this start found it: the configuration read from it
+/// before this build wrote anything there, which is the configuration of
+/// the release that last ran on it. Carrying that release's store forward
+/// reads it here.
+struct DataRootAtStart<'a> {
+    root: &'a std::path::Path,
+    /// The installation's configuration as loaded at start.
+    config: &'a swage_config::ResolvedConfig,
+}
+
+impl swage_storage::sqlite::DataRoot for DataRootAtStart<'_> {
+    fn models(
+        &self,
+        scope: &swage_core::ScopeLocation,
+        agent: &str,
+    ) -> Result<swage_config::ModelCatalogConfig, String> {
+        // A scope whose files do not load serves no turn until they are
+        // mended, and is read as offering no model: failing instead would
+        // keep the whole data root from starting over one topic's file.
+        Ok(
+            swage_config::overlay_scope_layers(self.config.clone(), self.root, scope, agent)
+                .map(|config| config.models)
+                .unwrap_or_else(|error| {
+                    warn!(
+                        %scope,
+                        agent,
+                        %error,
+                        "this scope's configuration does not load, so it is read as offering no model while the store is carried forward"
+                    );
+                    swage_config::ModelCatalogConfig::default()
+                }),
+        )
+    }
 }
 
 fn storage_open_error(path: &std::path::Path, error: &swage_core::StorageError) -> String {
