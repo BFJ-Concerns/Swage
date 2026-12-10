@@ -15,12 +15,12 @@ use tokio::sync::{Mutex, mpsc};
 use super::*;
 
 use crate::subscription::SubscriptionState;
-use crate::test_support::{CapturingProvider, EchoMockTool, MultiRoundMockProvider};
+use crate::test_support::{CapturingProvider, MultiRoundMockProvider, echo_tool};
 use crate::turn::process_turn;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn later_turn_rebuilds_tool_replay_from_persisted_compact_rows() {
-    let (state, session_id) = start_result_turn("first".into(), Arc::new(EchoMockTool)).await;
+    let (state, session_id) = start_result_turn("first".into(), Arc::new(echo_tool())).await;
 
     let (second_provider, captured) = CapturingProvider::new(vec![
         StreamChunk::Delta {
@@ -34,7 +34,7 @@ async fn later_turn_rebuilds_tool_replay_from_persisted_compact_rows() {
         state.active_config(),
         Arc::new(second_provider) as Arc<dyn LlmProvider>,
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
         ]),
     );
 
@@ -366,7 +366,7 @@ async fn later_snapshot_masks_registered_secret_before_tool_replay_compaction() 
     let _guard = crate::secret::tests::with_secret_env().await;
     let secret = "unique-long-fixture-material-\n".repeat(110);
     let text = format!("prefix {secret}");
-    let (state, session_id) = start_result_turn(text, Arc::new(EchoMockTool)).await;
+    let (state, session_id) = start_result_turn(text, Arc::new(echo_tool())).await;
     state
         .secret_manager
         .create_secret(crate::secret::CreateSecretRequest {
@@ -455,7 +455,7 @@ async fn later_snapshot_masks_registered_secret_before_tool_replay_compaction() 
     state.replace_runtime(
         state.active_config(),
         Arc::new(provider),
-        crate::tool::ToolDispatcher::allow_all(vec![Arc::new(EchoMockTool) as Arc<dyn Tool>]),
+        crate::tool::ToolDispatcher::allow_all(vec![Arc::new(echo_tool()) as Arc<dyn Tool>]),
     );
     let (tx, _rx) = mpsc::unbounded_channel();
     process_turn(
@@ -569,7 +569,7 @@ async fn later_turn_rebuilds_multi_round_tool_replay_as_separate_pairs() {
         first_provider as Arc<dyn LlmProvider>,
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
         ]),
         None,
     );
@@ -619,7 +619,7 @@ async fn later_turn_rebuilds_multi_round_tool_replay_as_separate_pairs() {
         state.active_config(),
         Arc::new(second_provider) as Arc<dyn LlmProvider>,
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
         ]),
     );
 
@@ -764,7 +764,7 @@ async fn branch_turn_rebuilds_tool_replay_from_copied_history() {
         Arc::new(provider) as Arc<dyn LlmProvider>,
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
         ]),
         None,
     );
@@ -928,7 +928,7 @@ async fn later_turn_rebuilds_failed_tool_replay_as_error() {
         Arc::new(provider) as Arc<dyn LlmProvider>,
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
         ]),
         None,
     );
@@ -1313,7 +1313,7 @@ async fn start_long_result_turn(tool: Arc<dyn crate::tool::Tool>) -> (AppState, 
 }
 
 async fn assert_later_replay_accounts_for_reads(offered: bool) {
-    let (state, session_id) = start_long_result_turn(Arc::new(EchoMockTool)).await;
+    let (state, session_id) = start_long_result_turn(Arc::new(echo_tool())).await;
     let (second_provider, captured) = CapturingProvider::new(vec![
         StreamChunk::Delta {
             content: "second complete".into(),
@@ -1332,7 +1332,7 @@ async fn assert_later_replay_accounts_for_reads(offered: bool) {
         config,
         Arc::new(second_provider) as Arc<dyn LlmProvider>,
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>,
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>,
             Arc::new(crate::tool::tool_result_read::ToolResultReadTool {
                 max_output_bytes: 65536,
             }),
@@ -1461,7 +1461,7 @@ async fn later_replay_accounts_for_reads_without_retrieval() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn later_replay_keeps_recovered_content() {
-    let (state, session_id) = start_long_result_turn(Arc::new(EchoMockTool)).await;
+    let (state, session_id) = start_long_result_turn(Arc::new(echo_tool())).await;
     let thread_id = state.storage.list_by_session(session_id).await.unwrap()[0].id;
     let turn_id = state.storage.list_turns_by_thread(thread_id).await.unwrap()[0].id;
     let reference = swage_core::tool_result_reference(&turn_id.to_string(), "c1");
@@ -1586,7 +1586,7 @@ async fn later_replay_keeps_recovered_content() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn conversation_evidence_marks_a_replayed_preview() {
-    let (state, session_id) = start_long_result_turn(Arc::new(EchoMockTool)).await;
+    let (state, session_id) = start_long_result_turn(Arc::new(echo_tool())).await;
     let service =
         crate::service::ConversationService::new(state.storage.clone(), state.topic_store.clone());
     let detail = serde_json::to_value(service.get_conversation(session_id).await.unwrap()).unwrap();

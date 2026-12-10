@@ -4,7 +4,7 @@ use swage_storage::model::TurnState;
 use super::*;
 
 use crate::test_support::{
-    CapturingMultiRoundProvider, EchoMockTool, MultiRoundMockProvider, SwageHomeGuard,
+    CapturingMultiRoundProvider, MultiRoundMockProvider, SwageHomeGuard, echo_tool,
     make_state_with_capturing_tools, make_state_with_tool_provider_and_storage,
     make_state_with_tools,
 };
@@ -453,7 +453,7 @@ async fn streamed_reasoning_text_is_never_sent_back_as_the_models_words() {
         crate::test_support::with_mock_provider_entries(config),
         state.active_provider(),
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
         ]),
     );
     let (tx, _rx) = mpsc::unbounded_channel();
@@ -531,7 +531,7 @@ async fn approval_resumption_keeps_structured_tool_messages() {
         runtime_config,
         state.active_provider(),
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
         ]),
     );
 

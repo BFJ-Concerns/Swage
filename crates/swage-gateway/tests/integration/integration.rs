@@ -82,38 +82,6 @@ impl LlmProvider for MockProvider {
 }
 
 // ---------------------------------------------------------------------------
-// Mock tool for integration tests
-// ---------------------------------------------------------------------------
-
-/// Echoes its "text" argument back — predictable output for tool execution tests.
-struct EchoTool;
-
-#[async_trait]
-impl swage_gateway::tool::Tool for EchoTool {
-    fn name(&self) -> &str {
-        "echo"
-    }
-    fn description(&self) -> &str {
-        "Echo the input back"
-    }
-    fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": { "text": { "type": "string" } },
-            "required": ["text"]
-        })
-    }
-    async fn execute(
-        &self,
-        arguments: serde_json::Value,
-        _ctx: &dyn swage_tool::context::ToolContext,
-    ) -> Result<serde_json::Value, swage_core::ToolError> {
-        let text = arguments["text"].as_str().unwrap_or("").to_string();
-        Ok(serde_json::json!({"output": text}))
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Test helpers
 // ---------------------------------------------------------------------------
 
@@ -767,9 +735,10 @@ async fn conversation_creation_and_history_keep_typed_fields_when_secrets_collid
             ],
         ],
     );
-    let dispatcher = swage_gateway::tool::ToolDispatcher::allow_all(vec![
-        Arc::new(EchoTool) as Arc<dyn swage_gateway::tool::Tool>
-    ]);
+    let dispatcher = swage_gateway::tool::ToolDispatcher::allow_all(vec![Arc::new(
+        swage_tool::fixtures::EchoTool::requiring_text().returning_text_under("output"),
+    )
+        as Arc<dyn swage_gateway::tool::Tool>]);
     let (_, addr, _) = start_test_server_with_dispatcher(provider, dispatcher).await;
     let base = format!("http://{addr}");
     let client = swage_client::http::GatewayClient::new(&base);
@@ -1804,9 +1773,10 @@ async fn tool_execution_round_trip_with_persistence() {
     let provider = ChannelProvider::new("channel-model", vec![rx1, rx2]);
 
     // Build a dispatcher with the echo tool so the execution loop can find it.
-    let dispatcher = swage_gateway::tool::ToolDispatcher::allow_all(vec![
-        Arc::new(EchoTool) as Arc<dyn swage_gateway::tool::Tool>
-    ]);
+    let dispatcher = swage_gateway::tool::ToolDispatcher::allow_all(vec![Arc::new(
+        swage_tool::fixtures::EchoTool::requiring_text().returning_text_under("output"),
+    )
+        as Arc<dyn swage_gateway::tool::Tool>]);
     let (router, addr, _) = start_test_server_with_dispatcher(provider, dispatcher).await;
 
     let (_, body) = http(&router, "POST", "/api/conversations").await;

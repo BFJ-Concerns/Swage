@@ -377,24 +377,6 @@ mod tests {
     }
 
     /// Echo tool — returns its input parameters unchanged.
-    struct EchoTool;
-
-    #[async_trait]
-    impl Tool for EchoTool {
-        fn name(&self) -> &str {
-            "echo"
-        }
-        fn description(&self) -> &str {
-            "Returns its parameters unchanged."
-        }
-        fn parameters(&self) -> Value {
-            json!({"type": "object"})
-        }
-        async fn execute(&self, params: Value, _ctx: &dyn ToolContext) -> Result<Value, ToolError> {
-            Ok(params)
-        }
-    }
-
     /// Failing tool — always returns an error.
     struct FailingTool;
 
@@ -554,8 +536,15 @@ mod tests {
     async fn loop_executes_tool_and_sends_result() {
         let (conn, mut host) = make_connection_pair();
 
-        let loop_handle =
-            tokio::spawn(async move { run_loop(conn, vec![Box::new(EchoTool)]).await });
+        let loop_handle = tokio::spawn(async move {
+            run_loop(
+                conn,
+                vec![Box::new(
+                    swage_tool::fixtures::EchoTool::accepting_any_object(),
+                )],
+            )
+            .await
+        });
 
         // Consume Ready.
         let _ = host.receive().await.unwrap();
@@ -693,8 +682,15 @@ mod tests {
     async fn loop_measures_tool_duration() {
         let (conn, mut host) = make_connection_pair();
 
-        let loop_handle =
-            tokio::spawn(async move { run_loop(conn, vec![Box::new(EchoTool)]).await });
+        let loop_handle = tokio::spawn(async move {
+            run_loop(
+                conn,
+                vec![Box::new(
+                    swage_tool::fixtures::EchoTool::accepting_any_object(),
+                )],
+            )
+            .await
+        });
 
         let _ = host.receive().await.unwrap();
 

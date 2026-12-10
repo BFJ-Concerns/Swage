@@ -13,8 +13,8 @@ use swage_storage::store::{SessionStore, ThreadStore, TopicStore};
 use uuid::Uuid;
 
 use super::{
-    CapturingMultiRoundProvider, CapturingProvider, EchoMockTool, MockProvider, MockStorage,
-    MultiRoundMockProvider,
+    CapturingMultiRoundProvider, CapturingProvider, MockProvider, MockStorage,
+    MultiRoundMockProvider, echo_tool,
 };
 use crate::{fixtures::sandboxed_config_with_approvals, state::AppState};
 
@@ -182,7 +182,7 @@ pub(crate) fn relative_path_to(directory: &std::path::Path) -> std::path::PathBu
     path.join(directory.strip_prefix("/").expect("absolute directory"))
 }
 
-/// Build an AppState with a multi-round provider and an EchoMockTool.
+/// Build an AppState with a multi-round provider and an echo tool.
 pub(crate) async fn make_state_with_tools(rounds: Vec<Vec<StreamChunk>>) -> (AppState, Uuid) {
     make_state_with_tool_provider(Arc::new(MultiRoundMockProvider::new(rounds))).await
 }
@@ -223,7 +223,7 @@ pub(crate) async fn make_state_with_tool_provider_and_storage(
         provider,
         sandboxed_turn_config(),
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
         ]),
         None,
     );
@@ -265,7 +265,7 @@ pub(crate) async fn make_state_with_capturing_tools(
         Arc::new(provider) as Arc<dyn LlmProvider>,
         sandboxed_turn_config(),
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
         ]),
         None,
     );
@@ -361,7 +361,7 @@ pub(crate) async fn make_state_with_capturing_approval_gated_echo(
         runtime_config,
         state.active_provider(),
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
         ]),
     );
     (state, session_id, captured)
