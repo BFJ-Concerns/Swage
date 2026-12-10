@@ -504,9 +504,12 @@ Dispatch-bound intersection also handles approval requirements:
   `require_approval` entries for tools in the resulting allow set. A wildcard
   dispatcher leaves the worker's existing entries in place, including any for
   tools the worker cannot call.
-- The dispatcher's own `require_approval` entries carry onto the worker, for
-  tools in the resulting allow set that the worker's policy does not already
-  require approval for. No other approval requirement is added. An
+- The tools the dispatcher's own `require_approval` list names carry onto
+  the worker as tools needing approval, for tools in the resulting allow
+  set that the worker's policy does not already require approval for. What
+  carries is that the tool needs approval: a timeout or timeout policy the
+  dispatcher's entry sets stays behind, and the worker's approval defaults
+  apply. No other approval requirement is added. An
   attended worker pauses for a decision. An unattended worker passes tool
   review automatically.
 
@@ -1156,7 +1159,8 @@ like prose. Both
 are drawn only once the location has an entry of its own under
 `[experimentation.locations]`; without one, every session uses
 `page-outline`. A session's choice is made the first time one of its
-snapshots is too large for its limit.
+snapshots from a page with an accessibility tree is too large for its
+limit; a page read as a flat list draws none.
 
 ### Operator history
 
@@ -1182,12 +1186,21 @@ prompts, briefings, skills) is rendered afresh from its sources. The summary
 is written against the carried elements, so it records what the conversation
 established rather than restating what the context already says.
 
-Wherever Swage cuts a conversation down to fit — the split between summary
-and kept history, or a context `budget` too small for the whole history —
-the history it keeps opens on a user message, never on the model's own turn
-or a tool result. The split moves forward to the next user message, or back
-to the nearest earlier one where there is none after it, and a tool-using
-exchange is kept from the request that began it.
+Wherever Swage cuts a conversation down to fit, the history it keeps opens
+on a user message, never on the model's own turn or a tool result, and a
+tool-using exchange is kept from the request that began it. Each cut gets
+there its own way:
+
+- **Succession**, splitting summary from kept history, moves the split
+  forward to the next user message, or back to the nearest earlier one
+  where there is none after it.
+- **A context `budget`** too small for the whole history drops whole old
+  rounds, oldest first, until what is left fits and opens on a user
+  message.
+- **The agent's own truncation** keeps the most recent rounds and, where
+  they do not open on a user message, puts the request they answer back
+  in front of them, so the opening request is kept while the rounds
+  between are dropped.
 
 ### Wall-triggered succession
 

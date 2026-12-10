@@ -130,7 +130,11 @@ tab renders each citation in a page body as a link: to
 for a branch. The conversation view opens the thread `?branch=` names, gives
 each message of the active thread the id `message-<position>` on the root
 thread and `branch-<thread-uuid>-message-<position>` on a branch, scrolls a
-fragment's message into view on load and outlines it.
+fragment's message into view on load and outlines it. An instruction pass
+(`instruction_brief`) tells the curator to cite a fact the instruction
+states as `(settings instruction, YYYY-MM-DD)`, the UTC date the pass was
+given; `MemoryPanel.svelte` matches conversation citations only, so that
+one stays text.
 
 ## Operator history
 
@@ -687,7 +691,9 @@ reasoning** on rows for providers that support replay.
   provider id, upstream `model_id` and protocol form. Another model's
   reasoning is dropped from history (`keep_reasoning_sent_back` in
   `turn/history.rs`). A branch copies the reasoning of each turn it copies
-  (`provider_round_reasoning` rows), so its next request carries it.
+  (`provider_round_reasoning` rows, those recorded by the branch's cut),
+  so the branch has it; whether its next request sends it is decided by
+  `keep_reasoning_sent_back` as above.
 - Reasoning kept for sending back counts in the compaction estimate and the
   context tokeniser, at a quarter of its stored length in tokens.
 - `openai-responses`: a value of `tool_rounds` or `every_request` adds
@@ -1922,6 +1928,13 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
   `browser.snapshot_priority` in
   [Experimentation controls](agents-and-permissions.md#experimentation-controls)).
 - Output still over the limit is cut at the tail.
+- A page with no accessibility content (`PreparedSnapshot::has_page_content`
+  false) is read with `read_dom_snapshot` and rendered flat
+  (`render_dom_snapshot`): one `- role "name" state ref=` line per node,
+  cut at the tail by `tail_truncate` with
+  `... (snapshot truncated - full snapshot saved)`; no subtree is elided,
+  nothing is protected, and `browser.snapshot_priority` is neither drawn
+  nor checked.
 
 ### Knowledge base
 
@@ -2127,8 +2140,10 @@ process (a cross-site `iframe`, `frame`, `object`, `embed` or
 the capture (`snapshot_may_hold`), as does a snapshot that cannot be
 taken. Every browser tool writes the full accessibility snapshot
 as `snapshot.txt`, named by the result's `full_snapshot`, only when the
-returned snapshot was elided or cut; otherwise the result is inline with no
-artefact. `url_fetch` keeps every successfully fetched body
+returned snapshot was elided or cut; otherwise the snapshot is inline with
+no full-snapshot artefact. `browser_act` still calls `write_screenshot`
+after `click`, `select` and `scroll` (not `type`), so an inline snapshot can
+come with a screenshot artefact. `url_fetch` keeps every successfully fetched body
 whole, whatever its size — `raw-body.html` for HTML, `raw-body.txt` for
 other text — and reports the artefact even when the body fits inline.
 

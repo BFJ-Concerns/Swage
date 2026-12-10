@@ -147,11 +147,13 @@ Each configurable domain is one tool whose name is also its grant and the
 `list` and `read` are observations (`Tool::effect` returns `Observe`): with
 the tool granted they run in a `read_only` session, where every other action
 is refused. On `model_provider`, `topic`, `security_settings`,
-`session_permission_preset` and `plugin_settings`, arguments the call's
-`list` or `read` action never reads are discarded before any check
-(`Tool::normalise_call`, `swage-tool/src/normalisation.rs`), and on
-`plugin_package` the arguments any action never reads; an argument
-the action does read is validated as sent. The call record keeps the
+`session_permission_preset` and `plugin_settings`, the arguments the tool's
+`IGNORED` table names for the call's `list` or `read` action are discarded
+before any check (`Tool::normalise_call`, `without_ignored_arguments` in
+`swage-tool/src/normalisation.rs`), and on `plugin_package` those it names
+for each action. Only the named arguments go: every other argument is
+validated as sent, so an argument the tool does not declare is still
+refused by the schema (`additionalProperties: false`). The call record keeps the
 arguments as raised; a call that discarded arguments and was not refused
 also records the arguments it ran with under `admitted_as`
 (`Admission::admitted_as` is absent when they equal the raised ones).
@@ -1262,7 +1264,8 @@ a heading or navigation are elided last) and `interactive` (no outline
 preference). `interactive` is registered only while the resolved
 `experimentation.locations` has a `"browser.snapshot_priority"` key;
 otherwise only `page-outline` is registered. Selection runs only when a
-snapshot exceeds `max_snapshot_bytes`, and an invalid pin fails the
+snapshot with accessibility page content exceeds `max_snapshot_bytes` (the
+flat DOM fallback returns before it), and there an invalid pin fails the
 snapshot call with "the browser snapshot settings are invalid".
 
 ### How the effect shows in operator history

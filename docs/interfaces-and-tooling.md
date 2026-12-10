@@ -151,7 +151,10 @@ The curator cites where each fact came from as
 `(conversation <id>, branch <thread id>, message <n>)` for a message said on
 a branch. In a page opened on the Memory tab, each such citation is a link:
 it opens that conversation, on the branch where the citation names one,
-scrolled to the message and outlined so you can find it.
+scrolled to the message and outlined so you can find it. A fact that an
+instruction given in the Memory tab states is cited as
+`(settings instruction, <date>)`, the date the instruction was given; that
+citation is plain text, not a link.
 
 Memory is the only way the operator reads and edits pages from Settings; there
 is no direct page-editing interface — every change runs through the curator.
@@ -1574,14 +1577,17 @@ that reason.
 current page, and `browser_act` takes a `click`, `type`, `select`, or
 `scroll` action. Each returns a text snapshot of the page's accessibility
 tree. A snapshot larger than `max_snapshot_bytes` under `[tools.browser]`
-(40,000 bytes by default) is cut down to fit. Whole sections of the page
-collapse to one line,
+(40,000 bytes by default) is cut down to fit. Where the page gives an
+accessibility tree, whole sections of the page collapse to one line,
 `... (N nodes elided - full snapshot saved)`, and the full snapshot is saved
 as a file (see [Workspace tool output](#workspace-tool-output)). Prose
 sections collapse first, then sections holding links or controls, and
 sections holding headings or navigation last, so the model keeps an outline
 of the page. The opening paragraph of the page's main content is never
-collapsed. An action tool's screenshot, where the browser keeps one, is the
+collapsed. A page that gives no accessibility content is read from its
+document instead, as a flat list of elements, and one too long is cut at
+its end, `... (snapshot truncated - full snapshot saved)`, with nothing
+collapsed or kept in front. An action tool's screenshot, where the browser keeps one, is the
 result's image (see [Images in tool results](#images-in-tool-results)), so a
 model that reads images sees the page it is driving. Explicit tool grants
 and approval settings use `browser_act` for all four actions. The
@@ -1673,7 +1679,8 @@ with a frame from another site counts as holding the secret, since that
 frame's contents cannot be searched.
 Every browser tool writes the full
 accessibility snapshot as `snapshot.txt` only when the snapshot it returns
-was cut down; otherwise the result is inline with no artefact file. `url_fetch` keeps
+was cut down; otherwise the snapshot is inline and no snapshot file is
+written, though a click, selection or scroll can still save a screenshot. `url_fetch` keeps
 every body it fetches whole, whatever its size — `raw-body.html` for HTML,
 `raw-body.txt` for other text — and reports the file even when the body
 fits inline.
