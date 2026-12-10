@@ -751,6 +751,28 @@ async fn resolve_telegram_token(
     Err("telegram channel configured without bot_token_secret_ref or bot_token_env".into())
 }
 
+/// What [`create_voice_provider`] builds the voice route from: the voice
+/// settings, and the endpoint and model of the default. Two configurations
+/// alike in these serve the same route, whatever else differs, such as what
+/// a provider's listing says of its models.
+pub(crate) fn voice_route(
+    config: &swage_config::ResolvedConfig,
+) -> (
+    &swage_config::VoiceConfig,
+    Option<(&swage_config::ProviderEndpointConfig, &str, &str)>,
+) {
+    (
+        &config.runtime.voice,
+        default_provider_model(config).map(|(provider, model)| {
+            (
+                provider,
+                model.provider_id.as_str(),
+                model.model_id.as_str(),
+            )
+        }),
+    )
+}
+
 fn default_provider_model(
     config: &swage_config::ResolvedConfig,
 ) -> Option<(

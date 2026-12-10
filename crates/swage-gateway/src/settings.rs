@@ -1015,9 +1015,8 @@ pub(crate) async fn change_catalogue(
         crate::startup::build_tool_dispatcher(&runtime_config, state.storage.clone());
     // Keep observed speech failures until the voice configuration changes or a
     // speech retry succeeds; an unrelated settings save is not a voice check.
-    let voice_provider = if runtime_config.runtime.voice == previous_config.runtime.voice
-        && runtime_config.providers == previous_config.providers
-        && runtime_config.models == previous_config.models
+    let voice_provider = if crate::startup::voice_route(&runtime_config)
+        == crate::startup::voice_route(&previous_config)
         && requested_providers
             .values()
             .all(|provider| provider.api_key.as_deref().is_none_or(str::is_empty))
@@ -3876,6 +3875,24 @@ mod tests {
         assert!(
             voice_capabilities(&state).await.synthesis,
             "saving unchanged voice settings must retain successful validation"
+        );
+        // A changed listing changes the catalogue but not the voice route.
+        let queried = state.active_config().providers.entries["local"].clone();
+        let changed = listing_refresh::follow_listing(
+            &state,
+            "local",
+            &queried,
+            &[swage_protocol::client::settings::DiscoveredModel {
+                id: "newly-listed".into(),
+                listed: Default::default(),
+            }],
+        )
+        .await
+        .unwrap();
+        assert!(changed, "the listing changed the catalogue");
+        assert!(
+            voice_capabilities(&state).await.synthesis,
+            "a changed listing must retain successful validation"
         );
         save_settings(&state, settings_request("replacement-speech-model"))
             .await
