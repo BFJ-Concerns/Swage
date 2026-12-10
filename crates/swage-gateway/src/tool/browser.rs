@@ -1,27 +1,31 @@
 //! Semantic browser tools backed by the gateway-owned browser host.
 
+use std::io::Write;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_core::ToolError;
-use swage_core::secret_masking::{mask_json_strings, mask_record_text};
-use swage_storage::NewAuditEvent;
+use swage_core::secret_masking::REDACTED_SECRET;
 use swage_tool::context::ToolContext;
 use swage_tool::normalisation::without_ignored_arguments;
 use swage_tool::question::QuestionError;
 use swage_tool::session_policy::CallEffect;
-use tokio::io::AsyncWriteExt;
 
 use crate::browser::{
     BrowserActionAudit, BrowserActionKind, BrowserObservation, BrowserTurn, SiteDecisions,
-    TypedText,
+    TypedText, mask_browser_text, new_secret_values,
 };
 use crate::tool::Tool;
-use crate::tool::workspace::{create_tool_output_artifact, tool_output_artifact_path};
+use crate::tool::workspace::{
+    PendingToolOutput, create_pending_tool_output_artifact, tool_output_artifact_path,
+};
 use crate::tool_executor::GatewayToolContext;
 
 mod act_definition;
+mod audit;
+
+use audit::{BrowserAudit, finish_audit};
 
 const TEXT_SECRET_KEYS: &[&str] = &["text"];
 
@@ -97,7 +101,7 @@ impl Tool for BrowserNavigateTool {
             browser.navigate_with_sites(url, sites).await
         })
         .await?;
-        finish_read_call(self.name(), ctx, observation, BrowserActionKind::Read).await
+        finish_read_call(self.name(), ctx, &browser, observation).await
     }
 }
 
@@ -115,6 +119,7 @@ async fn reach_site(
     tool_name: &str,
     url: &str,
     reported_url: &str,
+    reported_host: Option<&str>,
     ctx: &dyn ToolContext,
 ) -> Result<SiteReach, ToolError> {
     use swage_tool::session_policy::Reach;
@@ -142,9 +147,17 @@ async fn reach_site(
             }
             _ => false,
         };
+    let secrets = browser.registered_values();
+    let mut reported_host = reported_host.unwrap_or(&host).to_owned();
+    let mut reported_url = reported_url.to_owned();
+    mask_browser_text(&mut reported_host, &secrets);
+    mask_browser_text(&mut reported_url, &secrets);
     match policy.session.site(&host, policy.attendance, |_| answered) {
         Reach::Granted(()) => Ok(SiteReach::Decided),
-        Reach::AllowAndRecord((), subject) => {
+        Reach::AllowAndRecord((), _) => {
+            let subject = swage_protocol::client::question::QuestionSubject::Site {
+                host: reported_host.clone(),
+            };
             use crate::tool_executor::ToolInvocation;
             use swage_protocol::client::question::QuestionOwner;
             let owner = match gateway.invocation() {
@@ -163,7 +176,7 @@ async fn reach_site(
                         tool: tool_name,
                         parent_call_id: None,
                         subject: &subject,
-                        reached: format!("open {host}"),
+                        reached: format!("open {reported_host}"),
                         policy: &policy.session,
                     },
                 )
@@ -176,10 +189,16 @@ async fn reach_site(
             } else {
                 Err(ToolError::ExecutionFailed {
                     name: tool_name.into(),
-                    message: format!("opening {host} could not be recorded, so it was not opened"),
+                    message: format!(
+                        "opening {reported_host} could not be recorded, so it was not opened"
+                    ),
                 })
             }
         }
+        Reach::Ask(_) if reported_host != host => Err(ToolError::ExecutionFailed {
+            name: tool_name.into(),
+            message: "The site address contains a secret and cannot be shown for approval".into(),
+        }),
         Reach::Ask(subject) => Ok(SiteReach::Ask(Box::new(
             swage_tool::question::ToolQuestion {
                 subject,
@@ -193,7 +212,7 @@ async fn reach_site(
         ))),
         Reach::Refuse(reason) => Err(ToolError::ExecutionFailed {
             name: tool_name.into(),
-            message: format!("{reason}: the browser may not open {host}"),
+            message: format!("{reason}: the browser may not open {reported_host}"),
         }),
     }
 }
@@ -207,7 +226,7 @@ pub(crate) async fn decide_site(
     url: &str,
     ctx: &dyn ToolContext,
 ) -> Result<(), ToolError> {
-    match reach_site(browser, tool_name, url, url, ctx).await? {
+    match reach_site(browser, tool_name, url, url, None, ctx).await? {
         SiteReach::Decided => Ok(()),
         SiteReach::Ask(question) => ctx.ask(*question).await.map(drop),
     }
@@ -248,44 +267,49 @@ async fn with_site_decisions<T>(
     };
     let (asker, mut requests) =
         tokio::sync::mpsc::unbounded_channel::<crate::browser::SiteRequest>();
-    let decisions =
-        async {
-            while let Some(request) = requests.recv().await {
-                let question =
-                    match reach_site(browser, tool_name, &request.url, &request.reported_url, ctx)
-                        .await
-                    {
-                        Ok(SiteReach::Decided) => {
-                            request.answer(Ok(()));
-                            continue;
-                        }
-                        Err(error) => {
-                            request.answer(Err(refusal_reason(error)));
-                            continue;
-                        }
-                        Ok(SiteReach::Ask(question)) => question,
-                    };
-                let Some(person) = ctx.questions() else {
-                    request.answer(Err(QuestionError::Unavailable.to_string()));
+    let decisions = async {
+        while let Some(request) = requests.recv().await {
+            let question = match reach_site(
+                browser,
+                tool_name,
+                &request.url,
+                &request.reported_url,
+                Some(&request.reported_host),
+                ctx,
+            )
+            .await
+            {
+                Ok(SiteReach::Decided) => {
+                    request.answer(Ok(()));
                     continue;
-                };
-                // The answer is awaited apart from this call: a question whose
-                // timer ends the turn, and with it this call, still tells the
-                // page that nobody answered, where a dropped request would read
-                // as cancelled.
-                let answering = tokio::spawn(async move {
-                    match person.ask(*question).await {
-                        Ok(_) => request.answer(Ok(())),
-                        Err(QuestionError::Expired) => request.unanswered(),
-                        // Nothing is left to answer: the turn was stopped.
-                        Err(QuestionError::Unavailable) => drop(request),
-                        Err(error) => request.answer(Err(error.to_string())),
-                    }
-                });
-                let _ = answering.await;
-            }
-            std::future::pending::<std::convert::Infallible>().await
-        };
+                }
+                Err(error) => {
+                    request.answer(Err(refusal_reason(error)));
+                    continue;
+                }
+                Ok(SiteReach::Ask(question)) => question,
+            };
+            let Some(person) = ctx.questions() else {
+                request.answer(Err(QuestionError::Unavailable.to_string()));
+                continue;
+            };
+            // The answer is awaited apart from this call: a question whose
+            // timer ends the turn, and with it this call, still tells the
+            // page that nobody answered, where a dropped request would read
+            // as cancelled.
+            let answering = tokio::spawn(async move {
+                match person.ask(*question).await {
+                    Ok(_) => request.answer(Ok(())),
+                    Err(QuestionError::Expired) => request.unanswered(),
+                    // Nothing is left to answer: the turn was stopped.
+                    Err(QuestionError::Unavailable) => drop(request),
+                    Err(error) => request.answer(Err(error.to_string())),
+                }
+            });
+            let _ = answering.await;
+        }
+        std::future::pending::<std::convert::Infallible>().await
+    };
     tokio::select! {
         biased;
         result = action(SiteDecisions::Ask { asker, fresh, policy }) => result,
@@ -334,7 +358,7 @@ impl Tool for BrowserSnapshotTool {
             browser.snapshot_with_sites(sites).await
         })
         .await?;
-        finish_read_call(self.name(), ctx, observation, BrowserActionKind::Read).await
+        finish_read_call(self.name(), ctx, &browser, observation).await
     }
 }
 
@@ -390,7 +414,13 @@ impl Tool for BrowserActTool {
             });
         }
         let browser = bound_browser(&self.browser)?.for_call(ctx.session_id(), ctx.turn_id());
-        let (observation, audit) = with_site_decisions(
+        let mut record = BrowserAudit::new(self.name(), Some(action), ctx);
+        let mut acknowledge = |receipt| {
+            if let Some(record) = &mut record {
+                record.acknowledged = Some(receipt);
+            }
+        };
+        let (mut observation, audit) = with_site_decisions(
             &browser,
             self.name(),
             ctx,
@@ -398,7 +428,9 @@ impl Tool for BrowserActTool {
             async |sites| match action {
                 "click" => {
                     let reference = string_param(&params, "ref", self.name())?;
-                    browser.click_with_sites(reference, sites).await
+                    browser
+                        .click_with_sites(reference, sites, &mut acknowledge)
+                        .await
                 }
                 "type" => {
                     let reference = string_param(&params, "ref", self.name())?;
@@ -421,17 +453,28 @@ impl Tool for BrowserActTool {
                         TypedText::Plain(text)
                     };
                     browser
-                        .type_text_with_sites(reference, typed, replace, submit, sites)
+                        .type_text_with_sites(
+                            reference,
+                            typed,
+                            replace,
+                            submit,
+                            sites,
+                            &mut acknowledge,
+                        )
                         .await
                 }
                 "select" => {
                     let reference = string_param(&params, "ref", self.name())?;
                     let option = string_param(&params, "option", self.name())?;
-                    browser.select_with_sites(reference, option, sites).await
+                    browser
+                        .select_with_sites(reference, option, sites, &mut acknowledge)
+                        .await
                 }
                 "scroll" => {
                     let direction = params.get("direction").and_then(Value::as_str);
-                    browser.scroll_with_sites(direction, reference, sites).await
+                    browser
+                        .scroll_with_sites(direction, reference, sites, &mut acknowledge)
+                        .await
                 }
                 _ => Err(ToolError::InvalidParameters {
                     name: self.name().into(),
@@ -440,42 +483,41 @@ impl Tool for BrowserActTool {
             },
         )
         .await?;
-        let full_snapshot = write_full_snapshot(ctx, observation.full_snapshot.as_deref()).await?;
+        let full_snapshot = write_full_snapshot(ctx, &browser, &observation)
+            .await
+            .map_err(ToolError::after_execution)?;
         // The typed value can appear in pixels that text masking cannot redact.
         let screenshot = if action == "type" {
             None
         } else {
-            write_screenshot(ctx, &browser).await?
+            write_screenshot(ctx, &browser)
+                .await
+                .map_err(ToolError::after_execution)?
         };
-        write_audit_event(
-            self.name(),
-            Some(action),
-            ctx,
-            audit,
-            full_snapshot.clone(),
-            screenshot.clone(),
-        )
-        .await?;
-        Ok(observation_json(
-            observation,
-            full_snapshot,
-            screenshot,
-            BrowserActionKind::Action,
-        ))
+        finish_audit(record, audit, full_snapshot, screenshot)
+            .await
+            .map(|(full_snapshot, screenshot)| {
+                protect_observation(&browser, &mut observation);
+                observation_json(
+                    observation,
+                    full_snapshot,
+                    screenshot,
+                    BrowserActionKind::Action,
+                )
+            })
+            .map_err(ToolError::after_execution)
     }
 }
 
 async fn finish_read_call(
     tool_name: &str,
     ctx: &dyn ToolContext,
-    observation: BrowserObservation,
-    kind: BrowserActionKind,
+    browser: &BrowserTurn,
+    mut observation: BrowserObservation,
 ) -> Result<Value, ToolError> {
-    let full_snapshot = write_full_snapshot(ctx, observation.full_snapshot.as_deref()).await?;
-    write_audit_event(
-        tool_name,
-        None,
-        ctx,
+    let full_snapshot = write_full_snapshot(ctx, browser, &observation).await?;
+    let (full_snapshot, _) = finish_audit(
+        BrowserAudit::new(tool_name, None, ctx),
         BrowserActionAudit {
             url_before: None,
             url_after: observation.url.clone(),
@@ -483,113 +525,114 @@ async fn finish_read_call(
             target: None,
             navigated: false,
         },
-        full_snapshot.clone(),
+        full_snapshot,
         None,
     )
     .await?;
-    Ok(observation_json(observation, full_snapshot, None, kind))
+    protect_observation(browser, &mut observation);
+    Ok(observation_json(
+        observation,
+        full_snapshot,
+        None,
+        BrowserActionKind::Read,
+    ))
+}
+
+fn protect_observation(browser: &BrowserTurn, observation: &mut BrowserObservation) {
+    let current = browser.registered_values();
+    if new_secret_values(&observation.registered_values, &current) {
+        // The outline may have trimmed or truncated a value before it was
+        // known to be secret. Only a new observation can safely render it.
+        observation.output = REDACTED_SECRET.to_owned();
+        mask_browser_text(&mut observation.url, &current);
+        mask_browser_text(&mut observation.title, &current);
+    }
+}
+
+struct BrowserArtifact {
+    path: String,
+    pending: PendingToolOutput,
 }
 
 async fn write_full_snapshot(
     ctx: &dyn ToolContext,
-    full: Option<&str>,
-) -> Result<Option<String>, ToolError> {
-    let Some(full) = full else {
+    browser: &BrowserTurn,
+    observation: &BrowserObservation,
+) -> Result<Option<BrowserArtifact>, ToolError> {
+    let Some(full) = &observation.full_snapshot else {
         return Ok(None);
     };
-    let path = tool_output_artifact_path(ctx, "snapshot.txt");
-    let mut file = create_tool_output_artifact(ctx, &path.absolute)
-        .await
-        .map_err(|error| artifact_error("snapshot", error))?;
-    file.write_all(full.as_bytes())
-        .await
-        .map_err(|error| artifact_error("snapshot", error))?;
-    file.flush()
-        .await
-        .map_err(|error| artifact_error("snapshot", error))?;
-    Ok(Some(path.reported))
+    write_browser_artifact(
+        ctx,
+        browser,
+        Arc::clone(&observation.registered_values),
+        BrowserArtifactContents::Snapshot(full.clone()),
+    )
+    .await
 }
 
 async fn write_screenshot(
     ctx: &dyn ToolContext,
     browser: &BrowserTurn,
-) -> Result<Option<String>, ToolError> {
+) -> Result<Option<BrowserArtifact>, ToolError> {
+    let checked = browser.registered_values();
     let Some(bytes) = browser.screenshot_after_action().await? else {
         return Ok(None);
     };
-    let path = tool_output_artifact_path(ctx, "screenshot.jpg");
-    let mut file = create_tool_output_artifact(ctx, &path.absolute)
-        .await
-        .map_err(|error| artifact_error("screenshot", error))?;
-    file.write_all(&bytes)
-        .await
-        .map_err(|error| artifact_error("screenshot", error))?;
-    file.flush()
-        .await
-        .map_err(|error| artifact_error("screenshot", error))?;
-    Ok(Some(path.reported))
+    write_browser_artifact(
+        ctx,
+        browser,
+        checked,
+        BrowserArtifactContents::Screenshot(bytes),
+    )
+    .await
 }
 
-async fn write_audit_event(
-    tool_name: &str,
-    action: Option<&str>,
+enum BrowserArtifactContents {
+    Snapshot(String),
+    Screenshot(Vec<u8>),
+}
+
+async fn write_browser_artifact(
     ctx: &dyn ToolContext,
-    audit: BrowserActionAudit,
-    full_snapshot: Option<String>,
-    screenshot: Option<String>,
-) -> Result<(), ToolError> {
-    let Some(gateway_ctx) = ctx.as_any().downcast_ref::<GatewayToolContext>() else {
-        return Ok(());
+    browser: &BrowserTurn,
+    checked: Arc<Vec<String>>,
+    contents: BrowserArtifactContents,
+) -> Result<Option<BrowserArtifact>, ToolError> {
+    let (filename, kind) = match &contents {
+        BrowserArtifactContents::Snapshot(_) => ("snapshot.txt", "snapshot"),
+        BrowserArtifactContents::Screenshot(_) => ("screenshot.jpg", "screenshot"),
     };
-    let event_kind = match action {
-        Some(action) => format!("browser_{action}"),
-        None => tool_name.to_owned(),
-    };
-    let mut summary = match &audit.target {
-        Some(target) => format!(
-            "{} \"{}\" — {}",
-            event_kind.trim_start_matches("browser_"),
-            target.name,
-            host_for_summary(&audit.url_after)
-        ),
-        None => format!("opened {}", audit.url_after),
-    };
-    let session_id = uuid::Uuid::parse_str(ctx.session_id()).ok();
-    let mut metadata = json!({
-        "call_id": ctx.call_id(),
-        "turn_id": ctx.turn_id(),
-        "url_before": audit.url_before,
-        "url_after": audit.url_after,
-        "title_after": audit.title_after,
-        "ref": audit.target.as_ref().map(|target| target.reference.clone()),
-        "target_role": audit.target.as_ref().map(|target| target.role.clone()),
-        "target_name": audit.target.as_ref().map(|target| target.name.clone()),
-        "navigated": audit.navigated,
-        "artifacts": {
-            "screenshot": screenshot,
-            "full_snapshot": full_snapshot,
-        }
-    });
-    let secrets = gateway_ctx.storage().registered_secret_values().current();
-    mask_record_text(&mut summary, &secrets);
-    mask_json_strings(&mut metadata, &secrets);
-    gateway_ctx
-        .storage()
-        .create_audit_event(NewAuditEvent {
-            id: uuid::Uuid::new_v4().to_string(),
-            session_id,
-            entity_kind: "browser".to_string(),
-            entity_id: "default".to_string(),
-            event_kind,
-            summary,
-            metadata,
-        })
+    let path = tool_output_artifact_path(ctx, filename);
+    let (file, pending) = create_pending_tool_output_artifact(ctx, &path.absolute)
         .await
-        .map_err(|error| ToolError::ExecutionFailed {
-            name: tool_name.to_string(),
-            message: format!("failed to record browser audit event: {error}"),
-        })?;
-    Ok(())
+        .map_err(|error| artifact_error(kind, error))?;
+    let mut file = file.into_std().await;
+    let registered = browser.registered_secrets().clone();
+    tokio::task::spawn_blocking(move || {
+        registered.with_current(move |current| {
+            if new_secret_values(&checked, current) {
+                // The earlier page read might already have shortened a new
+                // secret, or captured it in pixels. A fresh read is needed.
+                return Ok(None);
+            }
+            let bytes = match contents {
+                BrowserArtifactContents::Snapshot(mut text) => {
+                    mask_browser_text(&mut text, current);
+                    text.into_bytes()
+                }
+                BrowserArtifactContents::Screenshot(bytes) => bytes,
+            };
+            file.write_all(&bytes)
+                .map_err(|error| artifact_error(kind, error))?;
+            Ok(Some(BrowserArtifact {
+                path: path.reported,
+                pending,
+            }))
+        })
+    })
+    .await
+    .map_err(|error| artifact_error(kind, std::io::Error::other(error)))?
 }
 
 fn observation_json(
@@ -630,13 +673,6 @@ fn artifact_error(kind: &str, error: std::io::Error) -> ToolError {
     }
 }
 
-fn host_for_summary(url: &str) -> String {
-    reqwest::Url::parse(url)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_string))
-        .unwrap_or_else(|| url.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -646,7 +682,9 @@ mod tests {
         AnswerScope, QuestionPlace, QuestionSubject, RememberedAnswer,
     };
     use swage_storage::store::ApprovalStore;
-    use swage_storage::{AuditStore, SessionStore, SqliteStorage, Storage, TopicStore};
+    use swage_storage::{
+        AuditStore, SecretStore, SessionStore, SqliteStorage, Storage, TopicStore,
+    };
     use swage_tool::context::MockToolContext;
     use swage_tool::question::{AskQuestion, QuestionError, ToolQuestion};
     use swage_tool::session_policy::{SessionPolicy, TurnAttendance, TurnCallPolicy};
@@ -666,6 +704,7 @@ mod tests {
             snapshot_seq: 1,
             full_snapshot: None,
             refs: Default::default(),
+            registered_values: Default::default(),
         };
         let shot = observation_json(
             observation(),
@@ -880,7 +919,7 @@ mod tests {
         storage: Arc<SqliteStorage>,
         session_id: uuid::Uuid,
         tool: BrowserNavigateTool,
-        _root: tempfile::TempDir,
+        root: tempfile::TempDir,
     }
 
     async fn fixture() -> Fixture {
@@ -915,7 +954,7 @@ mod tests {
             storage,
             session_id: session.id,
             tool: BrowserNavigateTool::new(Some(Arc::new(browser))),
-            _root: root,
+            root,
         }
     }
 
@@ -1077,6 +1116,109 @@ mod tests {
             result.is_ok() && asked.is_empty(),
             "a kept answer opens the site"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_secret_host_is_shown_only_to_site_policy() {
+        let fixture = fixture().await;
+        let place = QuestionPlace {
+            session_id: fixture.session_id,
+            topic_id: None,
+        };
+        fixture
+            .storage
+            .remember_answer(
+                RememberedAnswer::given(site("private-kept.example"), AnswerScope::Session, &place)
+                    .unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        fixture
+            .storage
+            .registered_secret_values()
+            .replace(vec!["private".into()]);
+        let attended = TurnAttendance::Attended;
+        let workspace = PermissionPreset::Workspace;
+
+        for (url, preset) in [
+            ("https://private-kept.example/", workspace),
+            (
+                "https://private-new.example/",
+                PermissionPreset::Unrestricted,
+            ),
+        ] {
+            let (result, asked) = fixture.decide(url, preset, attended, Err(())).await;
+            assert!(result.is_ok() && asked.is_empty(), "{result:?}, {asked:?}");
+        }
+
+        let (result, asked) = fixture
+            .decide(
+                "https://private-new.example/",
+                workspace,
+                attended,
+                Ok(AnswerScope::Once),
+            )
+            .await;
+        assert!(asked.is_empty());
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("cannot be shown for approval"), "{error}");
+        assert!(!error.contains("private-new"), "{error}");
+
+        let records = fixture
+            .storage
+            .list_audit_events_by_session(fixture.session_id)
+            .await
+            .unwrap();
+        let event = records
+            .iter()
+            .find(|event| event.event_kind == "reach_allowed_unanswered")
+            .unwrap();
+        let recorded = serde_json::to_string(&event.metadata).unwrap();
+        assert!(recorded.contains(REDACTED_SECRET), "{recorded}");
+        assert!(!recorded.contains("private"), "{recorded}");
+        assert!(!event.summary.contains("private"), "{}", event.summary);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_snapshot_file_is_checked_against_the_current_registered_values() {
+        let fixture = fixture().await;
+        let browser = fixture.tool.browser.as_deref().unwrap();
+        let mut ctx = MockToolContext::new("agent", fixture.session_id.to_string());
+        ctx.working_directory = fixture.root.path().to_owned();
+        ctx.call_id = Some("save-snapshot".into());
+        let registered = fixture.storage.registered_secret_values();
+        registered.replace(vec!["fixture password".into()]);
+        let mut observation = BrowserObservation {
+            output: String::new(),
+            url: "https://example.test/".into(),
+            title: "Example".into(),
+            snapshot_seq: 1,
+            full_snapshot: Some("page shows fixture+password".into()),
+            refs: Default::default(),
+            registered_values: browser.registered_values(),
+        };
+        let absolute = tool_output_artifact_path(&ctx, "snapshot.txt").absolute;
+        let artifact = write_full_snapshot(&ctx, browser, &observation)
+            .await
+            .unwrap()
+            .unwrap();
+        let saved = tokio::fs::read_to_string(&absolute).await.unwrap();
+        assert_eq!(saved, REDACTED_SECRET);
+        drop(artifact);
+        assert!(!absolute.exists(), "an unpublished file was left behind");
+
+        // A registration after rendering can match a value already shortened
+        // by the renderer, so the old snapshot cannot safely be published.
+        observation.full_snapshot = Some("page shows rotated-secret".into());
+        registered.replace(vec!["rotated-secret ".into()]);
+        assert!(
+            write_full_snapshot(&ctx, browser, &observation)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!absolute.exists(), "an obsolete snapshot was written");
     }
 
     #[tokio::test(flavor = "multi_thread")]
