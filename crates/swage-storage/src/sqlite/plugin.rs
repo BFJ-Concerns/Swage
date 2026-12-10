@@ -7,6 +7,7 @@ use rusqlite::{OptionalExtension, params};
 use uuid::Uuid;
 
 use swage_core::StorageError;
+use swage_protocol::client::plugin::PluginInstallEnablement;
 
 use crate::model::{
     NewAuditEvent, NewPluginRevision, PluginEnablementRecord, PluginRevisionRecord,
@@ -131,11 +132,73 @@ const SERVING_SECRET: &str = "FROM plugin_secret_grants g
           AND scope = 'install'),
          0) = 1";
 
+fn write_enablement(
+    conn: &rusqlite::Connection,
+    plugin_name: &str,
+    topic_id: Option<Uuid>,
+    enabled: bool,
+    session_id: Option<Uuid>,
+) -> rusqlite::Result<PluginEnablementRecord> {
+    let scope = scope_key(topic_id);
+    let prior: Option<bool> = conn
+        .query_row(
+            "SELECT enabled FROM plugin_enablement WHERE plugin_name = ?1 AND scope = ?2",
+            params![plugin_name, scope],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let changed_at = Utc::now();
+    conn.execute(
+        "INSERT INTO plugin_enablement (plugin_name, scope, enabled, changed_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (plugin_name, scope)
+         DO UPDATE SET enabled = excluded.enabled, changed_at = excluded.changed_at",
+        params![plugin_name, scope, enabled, changed_at.to_rfc3339()],
+    )?;
+    let scope_label = topic_id.map_or_else(
+        || "the install".to_owned(),
+        |topic| format!("topic {topic}"),
+    );
+    super::audit::insert_audit_event_at(
+        conn,
+        NewAuditEvent {
+            id: Uuid::new_v4().to_string(),
+            session_id,
+            entity_kind: "plugin".into(),
+            entity_id: plugin_name.into(),
+            event_kind: if enabled {
+                "plugin_enabled"
+            } else {
+                "plugin_disabled"
+            }
+            .into(),
+            summary: format!(
+                "{} plugin {plugin_name} for {scope_label}",
+                if enabled { "Enabled" } else { "Disabled" }
+            ),
+            metadata: serde_json::json!({
+                "topic_id": topic_id,
+                "prior_enabled": prior,
+                "enabled": enabled,
+            }),
+        },
+        changed_at,
+    )?;
+    Ok(PluginEnablementRecord {
+        plugin_name: plugin_name.into(),
+        topic_id,
+        enabled,
+        changed_at,
+    })
+}
+
 #[async_trait]
 impl PluginStore for SqliteStorage {
     async fn record_plugin_revision(
         &self,
         revision: NewPluginRevision,
+        enable: PluginInstallEnablement,
+        session_id: Option<Uuid>,
     ) -> Result<PluginRevisionRecord, StorageError> {
         let id = Uuid::new_v4();
         let now = Utc::now().to_rfc3339();
@@ -167,6 +230,48 @@ impl PluginStore for SqliteStorage {
                 params![id.to_string()],
                 row_to_revision,
             )?;
+            let mut metadata = serde_json::json!({
+                "revision": revision.revision,
+                "version": revision.version,
+                "installed_from": revision.installed_from,
+                "install_dir": revision.install_dir,
+                "provenance": revision.provenance,
+                "provides": revision.manifest["provides"],
+                "grants": revision.manifest["grants"],
+                "secrets": revision.manifest["secrets"],
+                "variant_of": revision.manifest["variant_of"],
+                "graph": revision.manifest["graph"],
+            });
+            self.mask_json(&mut metadata);
+            super::audit::insert_audit_event(
+                &transaction,
+                NewAuditEvent {
+                    id: Uuid::new_v4().to_string(),
+                    session_id,
+                    entity_kind: "plugin".into(),
+                    entity_id: revision.plugin_name.clone(),
+                    event_kind: "plugin_installed".into(),
+                    summary: format!(
+                        "Installed plugin {} revision {}",
+                        revision.plugin_name, revision.revision
+                    ),
+                    metadata,
+                },
+            )?;
+            let scope = match enable {
+                PluginInstallEnablement::Install => Some(None),
+                PluginInstallEnablement::Topic { topic_id } => Some(Some(topic_id)),
+                PluginInstallEnablement::Unchanged => None,
+            };
+            if let Some(topic_id) = scope {
+                write_enablement(
+                    &transaction,
+                    &revision.plugin_name,
+                    topic_id,
+                    true,
+                    session_id,
+                )?;
+            }
             transaction.commit()?;
             Ok(record)
         })
@@ -257,26 +362,14 @@ impl PluginStore for SqliteStorage {
         plugin_name: &str,
         topic_id: Option<Uuid>,
         enabled: bool,
+        session_id: Option<Uuid>,
     ) -> Result<PluginEnablementRecord, StorageError> {
-        let plugin_name = plugin_name.to_owned();
-        let scope = scope_key(topic_id);
-        let now = Utc::now().to_rfc3339();
-        self.with_conn(move |conn| {
-            conn.execute(
-                "INSERT INTO plugin_enablement (plugin_name, scope, enabled, changed_at)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (plugin_name, scope)
-                 DO UPDATE SET enabled = excluded.enabled, changed_at = excluded.changed_at",
-                params![plugin_name, scope, i64::from(enabled), now],
-            )?;
-            conn.query_row(
-                "SELECT plugin_name, scope, enabled, changed_at FROM plugin_enablement
-                 WHERE plugin_name = ?1 AND scope = ?2",
-                params![plugin_name, scope],
-                row_to_enablement,
-            )
-            .optional()?
-            .ok_or(rusqlite::Error::QueryReturnedNoRows)
+        self.with_conn(|conn| {
+            let transaction = conn.unchecked_transaction()?;
+            let decision =
+                write_enablement(&transaction, plugin_name, topic_id, enabled, session_id)?;
+            transaction.commit()?;
+            Ok(decision)
         })
         .await
     }
@@ -666,18 +759,30 @@ mod tests {
     async fn a_new_revision_becomes_the_active_one_and_earlier_ones_stay_recorded() {
         let storage = SqliteStorage::in_memory().unwrap();
         let first = storage
-            .record_plugin_revision(revision("echo", 1))
+            .record_plugin_revision(
+                revision("echo", 1),
+                PluginInstallEnablement::Unchanged,
+                None,
+            )
             .await
             .unwrap();
         assert!(first.active);
         assert_eq!(first.revision, 1);
         let second = storage
-            .record_plugin_revision(revision("echo", 2))
+            .record_plugin_revision(
+                revision("echo", 2),
+                PluginInstallEnablement::Unchanged,
+                None,
+            )
             .await
             .unwrap();
         assert!(second.active);
         storage
-            .record_plugin_revision(revision("other", 1))
+            .record_plugin_revision(
+                revision("other", 1),
+                PluginInstallEnablement::Unchanged,
+                None,
+            )
             .await
             .unwrap();
 
@@ -702,11 +807,19 @@ mod tests {
     async fn a_repeated_revision_number_is_refused() {
         let storage = SqliteStorage::in_memory().unwrap();
         storage
-            .record_plugin_revision(revision("echo", 1))
+            .record_plugin_revision(
+                revision("echo", 1),
+                PluginInstallEnablement::Unchanged,
+                None,
+            )
             .await
             .unwrap();
         let error = storage
-            .record_plugin_revision(revision("echo", 1))
+            .record_plugin_revision(
+                revision("echo", 1),
+                PluginInstallEnablement::Unchanged,
+                None,
+            )
             .await
             .expect_err("refused");
         assert!(
@@ -726,17 +839,17 @@ mod tests {
         let storage = SqliteStorage::in_memory().unwrap();
         let topic = Uuid::new_v4();
         let install = storage
-            .set_plugin_enablement("echo", None, true)
+            .set_plugin_enablement("echo", None, true, None)
             .await
             .unwrap();
         assert_eq!(install.topic_id, None);
         assert!(install.enabled);
         storage
-            .set_plugin_enablement("echo", Some(topic), true)
+            .set_plugin_enablement("echo", Some(topic), true, None)
             .await
             .unwrap();
         let replaced = storage
-            .set_plugin_enablement("echo", Some(topic), false)
+            .set_plugin_enablement("echo", Some(topic), false, None)
             .await
             .unwrap();
         assert_eq!(replaced.topic_id, Some(topic));

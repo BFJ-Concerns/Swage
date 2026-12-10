@@ -169,7 +169,7 @@ async fn an_install_with_no_scope_is_enabled_for_the_whole_install_and_placed() 
     assert!(events.values().all(|(session, _)| session.is_none()));
     assert_eq!(
         events["plugin_enabled"].1,
-        json!({"topic_id": null, "enabled": true})
+        json!({"topic_id": null, "prior_enabled": null, "enabled": true})
     );
 
     let (status, listed) = fixture.request("GET", "/api/plugins", Value::Null).await;
@@ -192,7 +192,7 @@ async fn an_install_for_one_topic_is_enabled_and_placed_there_alone() {
     let events = fixture.plugin_events().await;
     assert_eq!(
         events["plugin_enabled"].1,
-        json!({"topic_id": fixture.topic, "enabled": true})
+        json!({"topic_id": fixture.topic, "prior_enabled": null, "enabled": true})
     );
 }
 
@@ -691,4 +691,63 @@ async fn a_removal_without_an_audit_record_rolls_back() {
     assert!(fixture.serves_greeting(None).await);
     fixture.state.plugins.load().await.unwrap();
     assert!(fixture.serves_greeting(None).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_install_whose_enablement_cannot_be_recorded_rolls_back() {
+    let fixture = fixture().await;
+    fixture.storage.with_conn(|conn| conn.execute_batch(
+        "CREATE TEMP TRIGGER refuse_enablement BEFORE INSERT ON audit_events
+         WHEN NEW.event_kind = 'plugin_enabled' BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END;",
+    )).await.unwrap();
+
+    let (status, _) = fixture.install(None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, list) = fixture.request("GET", "/api/plugins", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["plugins"], json!([]));
+    assert!(fixture.plugin_events().await.is_empty());
+    assert!(!fixture.root.path().join("plugins/greeter/1").exists());
+
+    assert_eq!(
+        fixture.install(Some(json!({"scope": "unchanged"}))).await.0,
+        StatusCode::OK
+    );
+    let (status, _) = fixture
+        .request(
+            "PUT",
+            "/api/plugins/greeter/enablement",
+            json!({"enabled": false}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = fixture.install(None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    fixture.state.plugins.load().await.unwrap();
+    let summary = fixture.state.plugins.summary("greeter").unwrap();
+    assert_eq!(summary.revision, 1);
+    assert!(!summary.enabled_for_install);
+    let events = fixture.plugin_events().await;
+    assert_eq!(
+        events["plugin_disabled"].1,
+        json!({
+            "topic_id": null, "enabled": false, "prior_enabled": null
+        })
+    );
+
+    fixture
+        .storage
+        .with_conn(|conn| conn.execute_batch("DROP TRIGGER refuse_enablement;"))
+        .await
+        .unwrap();
+    let (status, summary) = fixture.install(None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(summary["revision"], 2);
+    assert_eq!(summary["enabled_for_install"], true);
+    let events = fixture.storage.list_audit_events().await.unwrap();
+    let enabled = events
+        .iter()
+        .find(|event| event.event_kind == "plugin_enabled")
+        .unwrap();
+    assert_eq!(enabled.metadata["prior_enabled"], false);
 }

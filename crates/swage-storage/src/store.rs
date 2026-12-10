@@ -1110,10 +1110,13 @@ pub trait SkillActivationStore: Send + Sync {
 pub trait PluginStore: Send + Sync {
     /// Record an installed revision as the plugin's active one; the plugin's
     /// earlier revisions become inactive in the same write. A revision number
-    /// already recorded for the plugin is refused.
+    /// already recorded for the plugin is refused. Commit any requested
+    /// enablement and both audit records with the revision.
     async fn record_plugin_revision(
         &self,
         revision: NewPluginRevision,
+        enable: swage_protocol::client::plugin::PluginInstallEnablement,
+        session_id: Option<Uuid>,
     ) -> Result<PluginRevisionRecord, StorageError>;
 
     /// Every recorded revision of every plugin, by name then revision.
@@ -1124,12 +1127,13 @@ pub trait PluginStore: Send + Sync {
     async fn remove_plugin(&self, name: &str, revision: u32) -> Result<(), StorageError>;
 
     /// Set whether `plugin_name` is enabled for the install (`topic_id`
-    /// absent) or for one topic, replacing that scope's earlier answer.
+    /// absent) or for one topic. Record the prior and new decisions with the write.
     async fn set_plugin_enablement(
         &self,
         plugin_name: &str,
         topic_id: Option<Uuid>,
         enabled: bool,
+        session_id: Option<Uuid>,
     ) -> Result<PluginEnablementRecord, StorageError>;
 
     /// Every enablement row, by plugin name.
@@ -3354,6 +3358,8 @@ mod tests {
         async fn record_plugin_revision(
             &self,
             _: NewPluginRevision,
+            _: swage_protocol::client::plugin::PluginInstallEnablement,
+            _: Option<Uuid>,
         ) -> Result<PluginRevisionRecord, StorageError> {
             unimplemented!()
         }
@@ -3368,6 +3374,7 @@ mod tests {
             _: &str,
             _: Option<Uuid>,
             _: bool,
+            _: Option<Uuid>,
         ) -> Result<PluginEnablementRecord, StorageError> {
             unimplemented!()
         }
