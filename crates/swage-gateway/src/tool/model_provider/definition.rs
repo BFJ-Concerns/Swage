@@ -9,7 +9,8 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      `list` returns every provider under its id with its display name, protocol, endpoint and \
      whether a credential is stored for it, and under each provider its models: every model the \
      person has set up on it and every model named by the provider's own model listing, which \
-     is what its endpoint reports it serves. Models the person has switched off are among them. \
+     is what its endpoint reports it serves, less any the listing says cannot hold a \
+     conversation, such as an embedding model. Models the person has switched off are among them. \
      Each model is given under its id in the catalogue, with the provider's own name for it \
      (`model_id`), its aliases, `capabilities`, which holds the settings made for the model \
      itself, and `offered`, which is false for a model the person has switched off and true for \

@@ -567,7 +567,8 @@ Anthropic and Google base URLs precede the protocol paths the adapter adds
 not select Responses. Native OpenAI kinds default to `https://api.openai.com/v1`.
 
 After the provider is saved, every model its listing names is offered
-without being added (key `<provider>/<model>`); **Read listing** reads it
+without being added (key `<provider>/<model>`), less any the listing says
+cannot answer chat; **Read listing** reads it
 again now, and a model the listing does not name can be entered by its
 upstream ID beside **Add model**. Each row's **Offered** switch withholds a
 model everywhere a model is chosen while keeping what is set on it. Use

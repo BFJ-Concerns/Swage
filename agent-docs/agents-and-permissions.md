@@ -209,13 +209,20 @@ there is one. The saved value takes
 precedence over later changes to the model default.
 
 Settings → Providers shows **Default effort** on a model row only where
-`SettingsResponse.model_effort_levels[<key>]` is non-empty or the row has
-its own `default_effort`. The options are those levels
-(`served_effort(protocol).levels_served_as_asked()`), a first option that
-clears the row's value (labelled `From listing (<level>)` where the
-listing declares a default, else `No effort`), and the row's own value as a
-disabled `(unavailable)` option when it is not among the levels. It sets
-the row's `default_effort`.
+`SettingsResponse.model_effort_choices[<key>].levels` is non-empty or the
+row has its own `default_effort`. The options are those levels
+(`served_effort(protocol).choices()`), with **On** beside `off` where
+`switch_on` is set (a switch, saved as `switch_on` or kept as the level
+already saved), a first option that clears the row's value (labelled
+`From listing (<level>)` where the listing declares a default, the level
+read as Off or On on a switch, else `No effort`), and the row's own value
+as a disabled `(unavailable)` option when it is not among the levels. It
+sets the row's `default_effort`.
+
+A listing's switch that names no field for it (one that says only that
+the model reasons) is the model's control only where the protocol
+documents no levels for the model's id (`declared_effort`); a listing's
+levels, mandatory reasoning, or a named switch field still decide.
 
 A default effort is sent only where the model is served a control; over
 `None` it is sent as none and the turn's record says so. Load validation
