@@ -850,3 +850,50 @@ async fn occupied_address_refuses_start_before_regenerating_shipped_resources() 
     assert!(stderr.contains("Failed to bind"), "{stderr}");
     assert_eq!(before, files_below(&root));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn inherited_start_refuses_an_ancestor_redirect_before_reading_the_new_placement() {
+    use std::os::unix::fs::symlink;
+    use swage_gateway::data_root_lock::DataRootLock;
+
+    let scratch = crate::support::scratch_tempdir();
+    let first = scratch.path().join("first");
+    let second = scratch.path().join("second");
+    let route = scratch.path().join("route");
+    for root in [&first, &second] {
+        std::fs::create_dir_all(root.join("data")).unwrap();
+    }
+    symlink(&first, &route).unwrap();
+    let configured = route.join("data");
+    let hold = DataRootLock::acquire(&configured).unwrap();
+    std::fs::write(
+        second.join("data/provider-calls.toml"),
+        "other_root_marker = true\n",
+    )
+    .unwrap();
+    let before = files_below(&second);
+    std::fs::remove_file(&route).unwrap();
+    symlink(&second, &route).unwrap();
+    let mut start = std::process::Command::new(env!("CARGO_BIN_EXE_swage"));
+    hold.pass_to(&mut start);
+    let output = start
+        .env("SWAGE_HOME", &configured)
+        .env("XDG_RUNTIME_DIR", scratch.path())
+        .args([
+            "--server-mode",
+            "gateway",
+            "start",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("does not name the directory"), "{stderr}");
+    assert!(!stderr.contains("other_root_marker"), "{stderr}");
+    assert_eq!(files_below(&second), before);
+}

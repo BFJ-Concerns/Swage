@@ -60,7 +60,15 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
             std::process::exit(1);
         },
     );
-    run_gateway_holding(port, host, hold).await;
+    require_held_root_path(&hold);
+    let defaults = match crate::cli::install::load_install_config_for_root(hold.path()) {
+        Ok(saved) => saved.unwrap_or_default(),
+        Err(error) => {
+            eprintln!("Error: {error}");
+            std::process::exit(1);
+        }
+    };
+    run_gateway_holding(port.or(defaults.port), host.or(defaults.host), hold).await;
 }
 
 /// [`run_gateway`] on the data root `hold` holds, which stays held until the
@@ -72,7 +80,9 @@ pub async fn run_gateway_holding(
     host: Option<String>,
     hold: crate::data_root_lock::DataRootLock,
 ) {
-    if let Err(refusal) = check_data_root_store(&swage_config::discovery::effective_root_path()) {
+    let root = hold.path().to_path_buf();
+    require_held_root_path(&hold);
+    if let Err(refusal) = check_data_root_store(&root) {
         eprintln!("{refusal}");
         std::process::exit(1);
     }
@@ -82,7 +92,7 @@ pub async fn run_gateway_holding(
     // later point: settings saves replace it in place, and each turn overlays
     // its session's topic and agent layers on it (swage-config's resolver
     // states the reload policy).
-    let mut config = match swage_config::load_running_config() {
+    let mut config = match swage_config::load_running_config_from(&root) {
         Ok(c) => c,
         Err(e) => {
             for problem in &e.problems {
@@ -115,18 +125,6 @@ pub async fn run_gateway_holding(
     // Step 2: Initialise logging from (possibly overridden) configuration.
     init_logging(&config);
 
-    // Step 3: Resolve the canonical Swage data root and make sure managed
-    // secrets have an encryption key before migrations or provider setup can
-    // read/write encrypted rows.
-    let root = {
-        match swage_config::discovery::resolve_root() {
-            Ok(path) => path,
-            Err(problem) => {
-                eprintln!("{problem}");
-                std::process::exit(1);
-            }
-        }
-    };
     // Name the root before anything opens under it: a gateway launched
     // without SWAGE_HOME silently resolves to the operator's own root, and
     // the log line is what makes that visible.
@@ -142,12 +140,6 @@ pub async fn run_gateway_holding(
         warn!(%problem, "the saved model listings could not be read");
     }
     log_default_model(&config.models);
-    // Validate the operator's placement before creating a key, regenerating
-    // shipped files or opening a store that may need to be migrated.
-    if let Err(problem) = swage_config::ProviderCallPlacement::load(&root) {
-        eprintln!("{problem}");
-        std::process::exit(1);
-    }
     // Reserve the address before writing anything to the data root.
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,
@@ -160,13 +152,14 @@ pub async fn run_gateway_holding(
         }
     };
 
-    let placement = match swage_config::ProviderCallPlacement::settle(&root) {
-        Ok(placement) => placement,
+    let (placement, placement_file) = match hold_provider_call_placement(&hold) {
+        Ok(held) => held,
         Err(problem) => {
             eprintln!("{problem}");
             std::process::exit(1);
         }
     };
+    require_held_root_path(&hold);
     if let Err(problem) = ensure_managed_secret_key(&root) {
         eprintln!("{problem}");
         std::process::exit(1);
@@ -233,6 +226,7 @@ pub async fn run_gateway_holding(
         None,
         root,
     );
+    state.provider_call_placement_file = Some(Arc::new(placement_file));
     state.replace_voice_provider(voice_provider);
     state.telegram = telegram;
     // The wrappers are served from the plugins this state holds, loaded
@@ -996,6 +990,47 @@ fn init_logging(config: &swage_config::ResolvedConfig) {
 /// Returns `Arc<SqliteStorage>` rather than an erased trait object so the caller
 /// can type-erase it into both `Arc<dyn Storage>` and `Arc<dyn TopicStore>`
 /// from the same underlying connection pool.
+fn require_held_root_path(hold: &crate::data_root_lock::DataRootLock) {
+    if !hold.names_held_directory() {
+        eprintln!(
+            "The data root {} moved while the gateway was starting.",
+            hold.path().display()
+        );
+        std::process::exit(1);
+    }
+}
+
+pub(crate) fn hold_provider_call_placement(
+    root: &crate::data_root_lock::DataRootLock,
+) -> Result<(swage_config::ProviderCallPlacement, swage_sandbox::HeldFile), String> {
+    use std::io::ErrorKind;
+    use swage_config::{PROVIDER_CALLS_FILE, ProviderCallPlacement};
+
+    let path = ProviderCallPlacement::path(root.path());
+    let mut file = root
+        .open_entry(PROVIDER_CALLS_FILE)
+        .or_else(|error| {
+            if error.kind() != ErrorKind::NotFound {
+                return Err(error);
+            }
+            match root.create_empty_entry(PROVIDER_CALLS_FILE) {
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                    root.open_entry(PROVIDER_CALLS_FILE)
+                }
+                result => result,
+            }
+        })
+        .map_err(|error| {
+            format!(
+                "{}: what stands around provider calls could not be opened: {error}",
+                path.display()
+            )
+        })?;
+    let placement = ProviderCallPlacement::read_open_file(&path, &mut file)
+        .map_err(|problem| problem.to_string())?;
+    Ok((placement, swage_sandbox::HeldFile::hold(path, file)))
+}
+
 fn open_storage(path: &std::path::Path) -> Arc<swage_storage::SqliteStorage> {
     Arc::new(
         swage_storage::SqliteStorage::open(path).unwrap_or_else(|e| {
@@ -1558,6 +1593,8 @@ fn runtime_serves_route(
 /// here, so an entry reuses another's provider only when these agree.
 #[derive(Debug, PartialEq, Eq)]
 struct EntryServing {
+    /// Translations resolve per-model settings by the selected catalogue key.
+    adapter_model_key: Option<String>,
     reasoning_replay: Option<swage_config::ReasoningReplay>,
     /// Set where the entry's model does not take supplied reasoning; it
     /// names the entry, so the record of reasoning left out names the
@@ -1577,6 +1614,8 @@ impl EntryServing {
     ) -> Self {
         let accepts = model.accepts_supplied_reasoning(&provider.protocol);
         Self {
+            adapter_model_key: (provider.protocol == swage_config::Protocol::Plugin)
+                .then(|| key.to_owned()),
             reasoning_replay: model.declared_reasoning_replay(),
             short_replies: model.asks_for_short_replies(provider).answer,
             refused_reasoning: (!accepts.answer).then(|| {
@@ -1938,6 +1977,7 @@ pub(crate) fn build_provider_chain(
 
 #[cfg(test)]
 mod tests {
+
     use crate::test_support::SwageHomeGuard;
 
     use super::*;
@@ -1958,6 +1998,28 @@ mod tests {
     use tokio::net::TcpListener;
 
     use swage_agent::fixtures::TraceRecorder;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn provider_placement_is_opened_under_the_held_directory() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("data");
+        let held = crate::data_root_lock::DataRootLock::acquire(&root).unwrap();
+        let moved = scratch.path().join("moved");
+        std::fs::rename(&root, &moved).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let replacement = swage_config::ProviderCallPlacement::path(&root);
+        std::fs::write(&replacement, "replacement_marker = true").unwrap();
+
+        let (placement, file) = super::hold_provider_call_placement(&held).unwrap();
+        assert!(placement.wrappers.is_empty());
+        assert_eq!(file.file().metadata().unwrap().len(), 0);
+        assert!(swage_config::ProviderCallPlacement::path(&moved).is_file());
+        assert_eq!(
+            std::fs::read_to_string(&replacement).unwrap(),
+            "replacement_marker = true"
+        );
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn startup_recovery_retains_replayable_and_finalised_changed_worktrees() {

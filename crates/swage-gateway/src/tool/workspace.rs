@@ -973,7 +973,11 @@ fn provider_call_placement_file(ctx: &dyn ToolContext) -> Option<PathBuf> {
     let gateway = ctx
         .as_any()
         .downcast_ref::<crate::tool_executor::GatewayToolContext>()?;
-    let data_root = canonical_existing_root(&gateway.app_state()?.config_root).ok()?;
+    let state = gateway.app_state()?;
+    if let Some(held) = &state.provider_call_placement_file {
+        return Some(held.path().to_path_buf());
+    }
+    let data_root = canonical_existing_root(&state.config_root).ok()?;
     Some(swage_config::ProviderCallPlacement::path(&data_root))
 }
 
@@ -1005,11 +1009,18 @@ pub(super) fn require_open_file_not_placement(
 ) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt as _;
 
-    if let Some(path) = provider_call_placement_file(ctx)
-        && let Ok(placed) = std::fs::metadata(path)
-        && placed.dev() == metadata.dev()
-        && placed.ino() == metadata.ino()
-    {
+    let same_file = |placed: std::fs::Metadata| {
+        placed.dev() == metadata.dev() && placed.ino() == metadata.ino()
+    };
+    let held = ctx
+        .as_any()
+        .downcast_ref::<crate::tool_executor::GatewayToolContext>()
+        .and_then(|ctx| ctx.app_state())
+        .and_then(|state| state.provider_call_placement_file.as_ref())
+        .map(|held| held.file().metadata())
+        .transpose()?;
+    let at_path = provider_call_placement_file(ctx).and_then(|path| std::fs::metadata(path).ok());
+    if held.is_some_and(same_file) || at_path.is_some_and(same_file) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "what stands around provider calls is set only by the person at the machine",

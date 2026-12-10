@@ -2291,24 +2291,20 @@ them in reverse. Packages declaring the same `variant_of` location, such
 as `provider_wrappers.attested`, share one place at their first entry. The
 draw includes only the listed packages and revisions. Swage records the
 choice and reuses it for the conversation. Calls outside a conversation
-draw for each call. The first entry is the default for a new selection when experimentation
-is off. The gateway
-reads the file once as it starts, after it has accepted the data root, and
-does not start on one it cannot read, that places a wrapper twice, or that
-is anything but a regular file with no other name: a link, a directory or
-a hard link is refused rather than read. Where there is no file, it writes
-a valid empty placement in one operation. A start that reads a different placement from the
-last one records the change in the audit trail as a
-`configuration_change`, with the placement before and after.
+draw for each call. The first entry is the default for a new selection
+when experimentation is off. At startup the gateway opens the placement
+inside the data-root directory it holds. The file must be a regular file
+with one name. A symlink, directory, hard link, unreadable file or
+duplicate entry stops startup. The gateway creates an empty placement
+when the file is absent. A change from the last recorded placement leaves
+a `configuration_change` event with the previous and current entries.
 
-Nothing the gateway serves makes, replaces or writes the file: no settings
-route, no control in Settings, and no file tool, by the file's own name or
-another, even with the data root itself granted. A sandboxed command that
-is granted the data root sees the file read-only, and is not started while
-the file is missing or is anything but a regular file with one name; a
-restart writes a missing one again. To place or remove a wrapper, edit the
-file at the machine and restart Swage. **Settings → Providers** shows the file path even when the placement is
-empty, and lists the entries in file order.
+The placement is edited at the machine. Settings and file tools have no
+write operation for it. When a bubblewrap sandbox has write access to the
+data root, the placement is mounted read-only from the file opened at
+startup. Changing which file the path names takes effect at the next
+start. **Settings → Providers** shows the file path and the entries in
+file order. The path is visible even when the placement is empty.
 
 Each entry names the plugin revision it places. Installing another
 revision, removing the plugin or the plugin failing to load does not take

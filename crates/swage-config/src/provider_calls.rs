@@ -42,7 +42,7 @@
 //! link) is refused too, since a command could write it through that other
 //! name. [`ProviderCallPlacement::load`] and
 //! [`ProviderCallPlacement::holdable`] are the one place that rule is kept,
-//! and [`ProviderCallPlacement::settle`] the one place the file is made.
+//! with [`ProviderCallPlacement::read_open_file`] for a caller holding the root's directory descriptor.
 //!
 //! An absent file places nothing; the gateway's start writes it, whole, as
 //! one that places nothing, so that a running gateway has a file to hold.
@@ -92,25 +92,29 @@ impl ProviderCallPlacement {
     /// is a problem the caller must not take for an empty placement.
     pub fn load(root: &Path) -> Result<Self, ConfigProblem> {
         let path = Self::path(root);
-        let problem = |message: String| ConfigProblem {
-            file_path: path.clone(),
-            field_path: None,
-            kind: ConfigProblemKind::SemanticError { message },
-        };
-        let text = match read_regular_file(&path) {
-            Ok(text) => text,
-            Err(Unread::Absent) => return Ok(Self::default()),
-            Err(Unread::NotRegular(kind)) => {
-                return Err(problem(format!(
-                    "what stands around provider calls is read only from a regular file at this path, and this is {kind}; put the file itself in its place"
-                )));
+        match open_regular_file(&path) {
+            Ok(mut file) => Self::read_open_file(&path, &mut file),
+            Err(Unread::Absent) => Ok(Self::default()),
+            Err(error) => Err(read_problem(&path, error)),
+        }
+    }
+
+    /// Validate and read the file already opened beneath the held data root.
+    /// The path identifies the file in diagnostics.
+    pub fn read_open_file(path: &Path, file: &mut std::fs::File) -> Result<Self, ConfigProblem> {
+        use std::io::Read as _;
+
+        let text = (|| {
+            let metadata = file.metadata().map_err(Unread::Failed)?;
+            if let Some(kind) = unholdable(&metadata) {
+                return Err(Unread::NotRegular(kind));
             }
-            Err(Unread::Failed(error)) => {
-                return Err(problem(format!(
-                    "what stands around provider calls could not be read: {error}"
-                )));
-            }
-        };
+            let mut text = String::new();
+            file.read_to_string(&mut text).map_err(Unread::Failed)?;
+            Ok(text)
+        })()
+        .map_err(|error| read_problem(path, error))?;
+        let problem = |message| placement_problem(path, message);
         let placement: Self = toml::from_str(&text).map_err(|error| {
             problem(format!(
                 "what stands around provider calls could not be read: {}",
@@ -263,12 +267,9 @@ enum Unread {
     Failed(std::io::Error),
 }
 
-/// The text of the regular file at `path`, opened without following a link
-/// in its last part and without waiting on a pipe or a device, so that
-/// nothing but a regular file is ever read.
-fn read_regular_file(path: &Path) -> Result<String, Unread> {
-    use std::io::Read as _;
-
+/// Open the entry without following a link in its last part or waiting
+/// on a pipe or device. The reader validates the opened descriptor.
+fn open_regular_file(path: &Path) -> Result<std::fs::File, Unread> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -280,25 +281,35 @@ fn read_regular_file(path: &Path) -> Result<String, Unread> {
         Ok(metadata) => Some(entry_kind(metadata.file_type())),
         Err(_) => None,
     };
-    let mut file = match options.open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(Unread::Absent),
-        // A link (refused by O_NOFOLLOW) or a socket (which cannot be
-        // opened) is named for what it is rather than by the error.
-        Err(error) => {
-            return Err(match kind_at() {
-                Some(kind) if kind != REGULAR => Unread::NotRegular(kind),
-                _ => Unread::Failed(error),
-            });
+    match options.open(path) {
+        Ok(file) => Ok(file),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(Unread::Absent),
+        Err(error) => Err(match kind_at() {
+            Some(kind) if kind != REGULAR => Unread::NotRegular(kind),
+            _ => Unread::Failed(error),
+        }),
+    }
+}
+
+fn read_problem(path: &Path, error: Unread) -> ConfigProblem {
+    let message = match error {
+        Unread::Absent => "the provider call placement is missing".to_owned(),
+        Unread::NotRegular(kind) => format!(
+            "what stands around provider calls is read only from a regular file at this path, and this is {kind}; put the file itself in its place"
+        ),
+        Unread::Failed(error) => {
+            format!("what stands around provider calls could not be read: {error}")
         }
     };
-    let metadata = file.metadata().map_err(Unread::Failed)?;
-    if let Some(kind) = unholdable(&metadata) {
-        return Err(Unread::NotRegular(kind));
+    placement_problem(path, message)
+}
+
+fn placement_problem(path: &Path, message: String) -> ConfigProblem {
+    ConfigProblem {
+        file_path: path.to_path_buf(),
+        field_path: None,
+        kind: ConfigProblemKind::SemanticError { message },
     }
-    let mut text = String::new();
-    file.read_to_string(&mut text).map_err(Unread::Failed)?;
-    Ok(text)
 }
 
 const REGULAR: &str = "a regular file";

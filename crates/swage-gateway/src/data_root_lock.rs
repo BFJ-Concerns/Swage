@@ -168,6 +168,17 @@ impl DataRootLock {
     /// `swage_config::ProviderCallPlacement` does.
     #[cfg(unix)]
     pub fn open_entry(&self, name: &str) -> std::io::Result<File> {
+        self.entry(name, libc::O_RDONLY)
+    }
+
+    /// Create a vacant entry atomically. An existing entry is never opened for writing.
+    #[cfg(unix)]
+    pub(crate) fn create_empty_entry(&self, name: &str) -> std::io::Result<File> {
+        self.entry(name, libc::O_RDONLY | libc::O_CREAT | libc::O_EXCL)
+    }
+
+    #[cfg(unix)]
+    fn entry(&self, name: &str, access: libc::c_int) -> std::io::Result<File> {
         use std::os::fd::{AsRawFd, FromRawFd};
         if name.is_empty() || name == "." || name == ".." || name.contains('/') {
             return Err(std::io::Error::new(
@@ -182,7 +193,8 @@ impl DataRootLock {
             libc::openat(
                 self.directory.as_raw_fd(),
                 name.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                access | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
             )
         };
         if descriptor < 0 {
@@ -195,6 +207,15 @@ impl DataRootLock {
     #[cfg(not(unix))]
     pub fn open_entry(&self, name: &str) -> std::io::Result<File> {
         File::open(self.path.join(name))
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn create_empty_entry(&self, name: &str) -> std::io::Result<File> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(self.path.join(name))
     }
 
     /// Pass this hold to the process `command` starts, which keeps the root

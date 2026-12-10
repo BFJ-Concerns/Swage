@@ -54,14 +54,18 @@ pub(super) async fn run_with_environment(
             ClientError::GatewayStartFailed { reason }
         }
     })?;
-    let carry_owed = crate::startup::check_data_root_store(&root)
+    if !hold.names_held_directory() {
+        return Err(ClientError::GatewayStartFailed {
+            reason: format!(
+                "The data root {} moved while the gateway was starting.",
+                hold.path().display()
+            ),
+        });
+    }
+    let root = hold.path();
+    let carry_owed = crate::startup::check_data_root_store(root)
         .map_err(|reason| ClientError::GatewayStartFailed { reason })?;
-    let installed = match environment {
-        Some(environment) => {
-            super::install::load_install_config_for_root(environment.swage_home())?
-        }
-        None => super::install::load_install_config()?,
-    };
+    let installed = super::install::load_install_config_for_root(root)?;
     let effective_port = args
         .port
         .or_else(|| installed.as_ref().and_then(|cfg| cfg.port));
@@ -120,7 +124,7 @@ pub(super) async fn run_with_environment(
         eprintln!(
             "Carrying the store forward from release {release} to this build's form; this can take a while on a large store..."
         );
-        crate::startup::carry_data_root_store(&root)
+        crate::startup::carry_data_root_store(root)
             .map_err(|reason| ClientError::GatewayStartFailed { reason })?;
         eprintln!("The store was carried forward from release {release}.");
     }
@@ -136,10 +140,10 @@ pub(super) async fn run_with_environment(
 
     // Step 4: Background mode — spawn a detached child process, which takes
     // over the hold on the data root.
-    let log_path = gateway_log_path(args.log_file.as_deref(), environment);
+    let log_path = gateway_log_path(args.log_file.as_deref(), hold.path());
     let log_offset = std::fs::metadata(&log_path).map_or(0, |metadata| metadata.len());
     // The child is given only the bind this command named; it reads the
-    // saved defaults itself (`install::with_saved_defaults`), so a restart
+    // saved defaults itself, so a restart
     // that reads its command line back keeps an explicit bind and follows a
     // default saved since.
     let mut child = spawn_background_gateway(
@@ -175,10 +179,7 @@ pub(super) async fn run_with_environment(
 
     // Step 6: Report success to the user.
     println!("Gateway started on {address}");
-    println!(
-        "Detached output: {}",
-        gateway_log_path(args.log_file.as_deref(), environment).display()
-    );
+    println!("Detached output: {}", log_path.display());
     // What the gateway found about this machine's sandbox, while it can
     // still be acted on: the person starting it is the one to choose.
     if let Ok(client) = GatewayClient::from_local_address(&address)
@@ -212,7 +213,7 @@ fn spawn_background_gateway(
 ) -> Result<std::process::Child, ClientError> {
     let binary = std::env::current_exe().map_err(|e| ClientError::MetadataIo { source: e })?;
 
-    let log_path = gateway_log_path(log_file, environment);
+    let log_path = gateway_log_path(log_file, hold.path());
     let (log_file, log_stderr) = open_detached_output(&log_path)?;
 
     let args = build_spawn_args(port, host.map(str::to_owned));
@@ -392,18 +393,10 @@ async fn stop_unready_child(child: &mut std::process::Child) -> String {
 // ---------------------------------------------------------------------------
 
 /// Returns the caller's log path, or the default under the canonical Swage root.
-pub(crate) fn gateway_log_path(
-    log_file: Option<&str>,
-    environment: Option<&super::recovery::GatewayLifecycleEnvironment>,
-) -> PathBuf {
+fn gateway_log_path(log_file: Option<&str>, root: &std::path::Path) -> PathBuf {
     log_file
         .map(PathBuf::from)
-        .unwrap_or_else(|| match environment {
-            Some(environment) => environment.swage_home().join("gateway.log"),
-            None => swage_config::discovery::resolve_root()
-                .unwrap_or_else(|_| swage_config::discovery::effective_root_path())
-                .join("gateway.log"),
-        })
+        .unwrap_or_else(|| root.join("gateway.log"))
 }
 
 /// Builds the argument list for spawning the binary in server mode.
@@ -509,13 +502,16 @@ mod tests {
     #[test]
     fn log_path_uses_swage_root() {
         let swage_home = SwageHomeGuard::new();
-        let path = gateway_log_path(None, None);
+        let path = gateway_log_path(None, &swage_config::discovery::effective_root_path());
         assert_eq!(path, swage_home.path().join("gateway.log"));
     }
 
     #[test]
     fn explicit_log_path_is_preserved() {
-        let path = gateway_log_path(Some("relative/logs/gateway.txt"), None);
+        let path = gateway_log_path(
+            Some("relative/logs/gateway.txt"),
+            std::path::Path::new("/unused"),
+        );
         assert_eq!(path, PathBuf::from("relative/logs/gateway.txt"));
     }
 

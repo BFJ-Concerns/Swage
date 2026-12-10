@@ -3810,13 +3810,14 @@ turn rounds, summaries, `swage.complete`, pinned routes, voice, and every
 model listing (`settings/listing_call.rs`, `plugin::provider::discover_models`).
 Codex App Server turns pass none. `provider-calls.toml` in the data root
 (`swage_config::ProviderCallPlacement`: `[[wrappers]]` of `plugin`,
-`wrapper`, `revision`) places them. Startup validates the file before
-opening or migrating the store or creating a managed-secret key. One rule, kept in
-`provider_calls.rs`, says what the file may be: a regular file with no
-other name, opened without following a link or waiting on a pipe
-(`load`, `holdable`); an unreadable file, a wrapper placed twice, or
-anything else at the path stops the start. Startup publishes an empty
-placement only while the path is still free. A start whose placement differs from the last
+`wrapper`, `revision`) places them. Startup opens the entry through
+`DataRootLock::open_entry` and validates the descriptor with
+`ProviderCallPlacement::read_open_file` before creating a managed-secret
+key or opening the store. The file must be a regular file with one name.
+Startup creates an empty placement only while the entry is vacant. The
+gateway retains it as a `HeldFile`. A bubblewrap policy that grants write
+access to the data root mounts the placement read-only from that descriptor.
+A start whose placement differs from the last
 recorded one records a `configuration_change` under
 `provider_call_placement` with the prior and new state
 (`record_placement_read_at_start`).
