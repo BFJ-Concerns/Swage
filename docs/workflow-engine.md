@@ -538,7 +538,8 @@ Cancelling a running workflow stops the script while it runs or waits for a
 host call, and halts the work it has in flight. A cancellation is accepted
 for as long as anything of the run is still working: one that arrives after
 the script has returned or thrown, while its workers are still finishing,
-halts them and leaves the run's ending the script's own. Finalisation records
+halts them and leaves the run's ending the script's own; the audit trail
+records it as a Stop during the drain, not as a cancellation. Finalisation records
 the ending and settles open journal entries as cut short.
 
 A parked run, or one a gateway stop interrupted and that has not resumed yet,
@@ -549,7 +550,10 @@ parent ends its composed child the same way, parked or not.
 
 A cancelled run whose ending could not be written — the write failed, or the
 gateway stopped first — is ended as cancelled the next time it is taken up,
-and its script never runs again.
+and its script never runs again; until that write succeeds the run keeps the
+state it was left in. A composed child whose parent has ended is ended the
+same way rather than woken. A run stopped only during its drain is taken up
+again to the ending its script reached.
 
 ## Failure attribution and handover records
 

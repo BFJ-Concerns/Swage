@@ -736,21 +736,29 @@ so a dropped connection cannot leave a cancellation half-written.
   stoppable until its supervisor (`engine_supervision::supervise_generation`)
   has written the ending, recorded a park, or left the run to resume. A
   Stop before the engine's result ends the run `cancelled`; one after it,
-  while host work drains, halts that work and keeps the engine's ending. A
-  Stop that reaches a generation as it parks ends the parked run.
+  while host work drains, halts that work, keeps the engine's ending and is
+  recorded as `drain_stop_requested` rather than `cancellation_requested`
+  (`ActiveWorkflowRun::result_taken`). A Stop that reaches a generation as
+  it parks ends the parked run.
 - **A run with no engine.** A `parked` or `interrupted` run is ended by
   `cancellation::cancel_without_engine`: one transaction, claimed on the
   state the run was read in, writes the terminal account, settles open
   entries, records the request and sets `cancelled`. Losing the claim to a
   wake or a resume answers HTTP 409 and writes nothing.
 - **A stopped run whose ending was not written.** A failed finalisation
-  leaves the run `interrupted`. `resumption::resume_workflow_run_record`
-  ends any run carrying a `cancellation_requested` event as `cancelled`
-  instead of replaying it.
+  leaves the run `interrupted`. `resumption::owed_cancellation` names the
+  runs owed a cancellation instead of a resume: one carrying a
+  `cancellation_requested` event, and a composed child whose parent has
+  ended. The wake pass, a resume and a parent replaying its child end such
+  a run as `cancelled`; one whose ending still cannot be written is left as
+  it is for the next pass, with no account written apart from its ending.
+  A run whose only request is `drain_stop_requested` replays to its own
+  ending.
 
 A parent's cancellation stops its composed child through the same path
-(`child_run::PARENT_CANCELLATION_SOURCE`), so a parked child never wakes
-after its parent has stopped.
+(`child_run::PARENT_CANCELLATION_SOURCE`); where that write fails, a
+running child's engine is still halted and a parked one is ended by the
+wake pass, so a child never wakes after its parent has stopped.
 
 ## Failure attribution and handover records
 
