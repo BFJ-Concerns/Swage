@@ -2532,14 +2532,12 @@ impl Agent {
                     )
                     .await;
                     // Settle every started row without a recorded result as
-                    // cancelled. Completion certainty remains separate.
+                    // the turn's ending settles it. Completion certainty
+                    // remains separate.
+                    let (result, status) = self.stopped_call_settlement(turn.id).await;
                     if let Err(error) = self
                         .storage
-                        .settle_started_tool_calls(
-                            turn.id,
-                            swage_storage::store::CANCELLED_TOOL_RESULT,
-                            swage_storage::store::CANCELLED_TOOL_STATUS,
-                        )
+                        .settle_started_tool_calls(turn.id, result, status)
                         .await
                     {
                         tracing::error!(turn_id = %turn.id, %error,
@@ -3532,9 +3530,8 @@ pub fn format_tool_error_for_model(error: &swage_core::ToolError) -> String {
 pub const MAX_MODEL_TOOL_ERROR_DETAIL_CHARS: usize = 320;
 
 /// How the account a reply cut short leaves on its thread begins. The reply
-/// itself is marked incomplete, so the account says only why it stopped;
-/// recovery finds the account by this opening.
-pub const STOPPED_EARLY_ACCOUNT_PREFIX: &str = "The reply stopped early:";
+/// itself is marked incomplete, so the account says only why it stopped.
+const STOPPED_EARLY_ACCOUNT_PREFIX: &str = "The reply stopped early:";
 
 fn compact_tool_error_detail(message: &str) -> String {
     let lines = message
@@ -3636,9 +3633,10 @@ impl Agent {
             &call.arguments,
             &execution_outcome,
         ));
+        let (result, status) = self.stopped_call_settlement(execution.turn_id).await;
         if let Some(record_id) = ctx.tool_call_record_id {
             let model_result = swage_core::compact_tool_result_for_model_with_reference(
-                swage_storage::store::CANCELLED_TOOL_RESULT,
+                result,
                 true,
                 swage_core::tool_result_reference(&execution.turn_id.to_string(), &call.call_id),
             );
@@ -3646,9 +3644,9 @@ impl Agent {
                 .storage
                 .update_tool_call_result(
                     record_id,
-                    swage_storage::store::CANCELLED_TOOL_RESULT,
+                    result,
                     &model_result,
-                    swage_storage::store::CANCELLED_TOOL_STATUS,
+                    status,
                     duration_ms as i64,
                     false,
                     None,
@@ -3671,11 +3669,28 @@ impl Agent {
             execution: Some(execution_outcome),
             call_id: call.call_id.clone(),
             tool_name: call.name.clone(),
-            result: Value::String(swage_storage::store::CANCELLED_TOOL_RESULT.to_string()),
-            status: "cancelled".to_string(),
+            result: Value::String(result.to_string()),
+            status: status.to_string(),
             duration_ms: Some(duration_ms),
         });
         Err(AgentError::Cancelled)
+    }
+
+    /// How a call the cancel token cut off settles. The gateway's shutdown
+    /// records the turn interrupted before it wakes the token Stop uses, so
+    /// a call it cut off is interrupted with its turn; any other wake is a
+    /// stop, which cancels the call.
+    async fn stopped_call_settlement(&self, turn_id: Uuid) -> (&'static str, &'static str) {
+        let interrupted = self
+            .storage
+            .get_turn(turn_id)
+            .await
+            .is_ok_and(|turn| turn.is_some_and(|turn| turn.state == TurnState::Interrupted));
+        swage_storage::store::started_call_settlement(if interrupted {
+            &TurnState::Interrupted
+        } else {
+            &TurnState::Cancelled
+        })
     }
 
     fn mask_admitted_invocation(

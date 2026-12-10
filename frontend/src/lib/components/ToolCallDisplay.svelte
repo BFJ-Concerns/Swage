@@ -44,6 +44,7 @@
     if (toolCall.status === "expired" && didNotRun) return "Approval expired. The call did not run.";
     if (toolCall.status === "rejected" && didNotRun) return "Approval denied. The call did not run.";
     if (didNotRun) {
+      if (toolCall.status === "interrupted") return "Interrupted before the call ran.";
       if (execution?.outcome === "cancelled") return "Cancelled before the call ran.";
       if (execution?.outcome === "refused" || toolCall.status === "blocked" || toolCall.status === "refused") {
         return "Call refused. It did not run.";
@@ -53,6 +54,7 @@
     if (execution?.outcome === "rejected" && execution.completion === "confirmed") {
       return "The call ran and its result was rejected.";
     }
+    if (toolCall.status === "interrupted") return "Call interrupted. Completion unconfirmed.";
     if (toolCall.status === "cancelled" || execution?.outcome === "cancelled") {
       return "Call cancelled. Completion unconfirmed.";
     }
