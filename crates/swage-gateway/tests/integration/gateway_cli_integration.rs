@@ -653,6 +653,147 @@ async fn gateway_start_refuses_another_builds_data_root_leaving_its_bytes() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn carry_refusal_leaves_the_release_store_and_its_neighbours_intact() {
+    let scratch = crate::support::scratch_tempdir();
+    let root = scratch.path().join("root");
+    let runtime = scratch.path().join("runtime");
+    std::fs::create_dir_all(&runtime).unwrap();
+    std::fs::create_dir_all(root.join("topics/research")).unwrap();
+    std::fs::create_dir_all(root.join("secrets")).unwrap();
+    let config = root.join("config.toml");
+    std::fs::write(
+        &config,
+        r#"
+[providers]
+default = "local"
+[providers.entries.local]
+protocol = "openai"
+base_url = "http://127.0.0.1:9/v1"
+[models]
+default = "general-model"
+[models.entries.general-model]
+provider_id = "local"
+model_id = "general"
+aliases = ["local/listed"]
+"#,
+    )
+    .unwrap();
+    let path = root.join("swage.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(include_str!(
+        "../../../swage-storage/src/sqlite/release_steps/0.0.2.sql"
+    ))
+    .unwrap();
+    db.execute_batch(
+        "INSERT INTO topics (id, name, slug, is_general, created_at, updated_at)
+         VALUES ('d147e3dd-0955-4d72-9caa-2db0950f86a8', 'research', 'research', 0,
+                 '2026-12-01T09:01:00Z', '2026-12-01T09:01:00Z');
+         INSERT INTO sessions (id, topic_id, agent_id, selected_model_id, created_at, updated_at)
+         VALUES ('4555e45c-e74a-4c96-8a8d-fbf59f1408db', 'd147e3dd-0955-4d72-9caa-2db0950f86a8',
+                 'gateway', 'local/listed', '2026-12-01T09:01:00Z', '2026-12-01T09:01:00Z');",
+    )
+    .unwrap();
+    drop(db);
+
+    let listings = root.join("model-listings.json");
+    let topic = root.join("topics/research/config.toml");
+    let key = root.join("secrets/managed-secret.key");
+    let provider = swage_config::ProviderEndpointConfig {
+        protocol: swage_config::Protocol::OpenAi,
+        base_url: Some("http://127.0.0.1:9/v1".into()),
+        ..Default::default()
+    };
+    let mut saved = swage_config::ModelListings::default();
+    saved.follow("local", &provider, [("listed".into(), Default::default())]);
+    std::fs::write(&listings, saved.to_json()).unwrap();
+    std::fs::write(root.join("swage.db.reading-123-456"), "operator's file").unwrap();
+
+    for (file, broken, diagnostic) in [
+        (&topic, Some("[broken"), "topics/research/config.toml"),
+        (
+            &listings,
+            Some("{broken"),
+            "saved model listings cannot be read",
+        ),
+        (&listings, None, "provider's saved listing is missing"),
+        (&key, Some("invalid"), "managed secret key"),
+    ] {
+        let previous = std::fs::read(file).ok();
+        match broken {
+            Some(contents) => std::fs::write(file, contents).unwrap(),
+            None => std::fs::remove_file(file).unwrap(),
+        }
+        let before = files_below(&root);
+        for args in [
+            &["gateway", "start", "--foreground"][..],
+            &["--server-mode", "gateway", "start"],
+        ] {
+            let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_swage"))
+                .env("SWAGE_HOME", &root)
+                .env("XDG_RUNTIME_DIR", &runtime)
+                .env_remove(swage_storage::MANAGED_SECRET_KEY_ENV)
+                .args(args)
+                .args(["--host", "127.0.0.1", "--port", "0"])
+                .kill_on_drop(true)
+                .output();
+            let output = tokio::time::timeout(std::time::Duration::from_secs(15), child)
+                .await
+                .expect("a refused start must exit")
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{args:?}: {stderr}");
+            assert!(stderr.contains(diagnostic), "{args:?}: {stderr}");
+            assert_eq!(files_below(&root), before, "{args:?}: {diagnostic}");
+        }
+        match previous {
+            Some(bytes) => std::fs::write(file, bytes).unwrap(),
+            None => std::fs::remove_file(file).unwrap(),
+        }
+    }
+
+    // With the files restored, retry the carry and read the selection back.
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_swage"))
+        .env("SWAGE_HOME", &root)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env_remove(swage_storage::MANAGED_SECRET_KEY_ENV)
+        .args(["gateway", "start", "--host", "127.0.0.1", "--port", "0"])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // Success of the carry is independent of whether this fixture can serve.
+    if output.status.success() {
+        let stopped = tokio::process::Command::new(env!("CARGO_BIN_EXE_swage"))
+            .env("SWAGE_HOME", &root)
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .args(["gateway", "stop"])
+            .output()
+            .await
+            .unwrap();
+        assert!(stopped.status.success(), "{stopped:?}");
+    }
+    assert!(
+        stderr.contains("carried forward from the schema introduced in release 0.0.2"),
+        "{stderr}"
+    );
+    let carried = rusqlite::Connection::open(path).unwrap();
+    let choice: (String, Option<String>) = carried
+        .query_row(
+            "SELECT selected_model_id, unmatched_model_choice FROM sessions",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(choice, ("local/listed".into(), None));
+    assert_eq!(
+        std::fs::read(root.join("swage.db.reading-123-456")).unwrap(),
+        b"operator's file"
+    );
+}
+
 /// A start on a data root another start or gateway holds is refused before
 /// it reads or writes anything there.
 #[cfg(target_os = "linux")]

@@ -48,7 +48,9 @@ pub fn provider_with_reliability(provider: impl LlmProvider + 'static) -> Box<dy
 /// and one-shot scripts).
 ///
 /// A store with the current schema opens in place. A store with an older
-/// supported schema is rebuilt in the current form as it opens.
+/// supported schema can be rebuilt as it opens. If carrying saved model
+/// choices needs the data root's configuration, start the gateway with
+/// that data root to carry the store first.
 /// This standalone opener has no gateway lifecycle to hold the data root.
 /// Open a gateway's store only while the gateway is stopped and the caller
 /// has exclusive access, as [`SqliteStorage::open`] requires.
@@ -56,7 +58,7 @@ pub fn provider_with_reliability(provider: impl LlmProvider + 'static) -> Box<dy
 /// # Errors
 ///
 /// Returns [`StorageError`] if the database file cannot be opened, the
-/// schema cannot be built, or the store was built by another build.
+/// schema cannot be built or carried, or its schema is unsupported.
 pub fn sqlite_storage(path: impl AsRef<Path>) -> Result<SqliteStorage, StorageError> {
     let path = path.as_ref();
     // The special SQLite in-memory DSN — delegate to the dedicated constructor

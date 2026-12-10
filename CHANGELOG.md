@@ -258,17 +258,20 @@ All notable changes to Swage are documented in this file.
   the release's store, and a replacement that fails or is cut off leaves
   every row the release committed, its log included. A store whose schema
   is 0.0.1's, or one no release shipped, as a build of main between
-  releases or a later build may write, is still refused, now before
-  anything under the data root is written: `swage gateway start` and
-  `swage gateway restart` write no log there, clear no runtime metadata
-  and leave a running gateway running, and the store and its files keep
-  their bytes. The refusal names the release whose schema the store has
-  where it is a past release's, and says what to do.
+  releases or a later build may write, is refused. The schema check may
+  use a temporary reading copy beside the database. It leaves the original
+  store files intact. On a schema refusal, `swage gateway start` and
+  `swage gateway restart` leave the log, runtime metadata and any running
+  gateway as they found them. The refusal names the schema where it can and
+  says what to do.
 - On upgrade from 0.0.2 or 0.0.3, a conversation's saved model alias is
   kept as the catalogue key it names in its own scope, read from the
-  configuration the release left. If the alias cannot be matched to one
-  model, the conversation asks for an explicit choice before sending
-  another turn.
+  saved configuration. A known withdrawn listing key stays with its own
+  model. Workflow workers use the catalogue scope saved by their run.
+  A conversation whose choice cannot be matched asks for an explicit choice
+  before sending another turn. If the carry cannot read the configuration,
+  listings it needs or the existing managed-secret key, the start refuses
+  and leaves the store available for another attempt.
 - A conversation whose model has left the catalogue, because its
   provider's listing dropped it or it was switched off, is no longer sent
   on to the default model. The composer says the model is no longer
@@ -276,17 +279,14 @@ All notable changes to Swage are documented in this file.
   one is refused in words that name the model. An agent whose definition
   chooses a model no longer offered is refused the same way, where a
   conversation has no model of its own and when it is delegated to.
-- A default model Swage chooses from a listing, on an install whose owner
-  has chosen none, is kept in `model-listings.json` rather than written to
-  `config.toml`, and is chosen again from what is still offered when the
-  listing drops it, and as the gateway starts where none is saved. Settings
-  says when the default is Swage's, and picking a model there, the one in
-  force included, makes it the owner's. A default the owner chose stays
-  offered whatever its listing says of it, so a root starts though
-  `model-listings.json` is lost or a listing calls the model one that
-  answers no chat; the start's log names the default and whose it is. A
-  save no longer writes the default model's provider as the default
-  provider unless the owner picked the default.
+- Swage keeps its automatic default in `model-listings.json` while the
+  model remains offered and chooses again when the listing drops it.
+  Settings identifies the automatic choice. Picking a model in Settings
+  makes it the owner's and writes the default and its model row to
+  `config.toml`. That choice stays offered if the listing omits it, says
+  it answers no chat or is unavailable. An older `config.toml` that still
+  names a default is read as the owner's choice. The startup log names
+  the default and where it came from.
 - The composer's model menu shows each model by the name its listing
   gives it, as Settings does, and still chooses it by its catalogue key.
 - One start holds a data root at a time: `swage gateway start` holds it from
@@ -913,10 +913,10 @@ All notable changes to Swage are documented in this file.
   the store needs rebuilding, `swage gateway start` reports the rebuild and
   completes it before starting the gateway. The original store is read-only
   until the rebuild succeeds, so a failure or interruption leaves it intact.
-- **Unsupported data roots:** Swage refuses data roots made by 0.0.1 or by a
-  build of main between releases before writing anything under them. The
-  files, log and any running gateway are left untouched. The refusal
-  identifies the release that made the store and tells you what to do.
+- **Unsupported store schemas:** Swage refuses the 0.0.1 schema and any
+  schema this version does not recognise. It keeps the original store,
+  log and any running gateway intact. The refusal identifies the schema
+  where it can and tells you what to do.
 - **One gateway per data root:** only one start can hold a data root at a
   time. `swage gateway restart` checks the store before restarting a systemd
   service and waits for a gateway that is still rebuilding its store.

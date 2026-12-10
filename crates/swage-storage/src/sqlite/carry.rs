@@ -77,7 +77,7 @@ fn forward_to(
         // The files a failed carry built are no use to the next attempt.
         let _ = discard_transient(path);
         StorageError::SchemaFailed(format!(
-            "the store could not be carried forward from release {release}, and is as that release left it: {reason}"
+            "the store could not be carried forward from the schema introduced in release {release}, and its contents are unchanged: {reason}"
         ))
     })?;
     let switched = switch(path, &built);
@@ -86,7 +86,7 @@ fn forward_to(
     let _ = discard_transient(path);
     switched.map_err(|Failure(reason)| {
         StorageError::SchemaFailed(format!(
-            "the store carried forward from release {release} could not replace it, and keeps every row it held: {reason}"
+            "the store rebuilt from the schema introduced in release {release} could not replace the original, and keeps every row it held: {reason}"
         ))
     })?;
     for release in &carried[from..] {
@@ -843,11 +843,11 @@ mod tests {
     const STEP_FROM_DATA_ROOT: Step = Step {
         from_data_root: Some(|conn, data_root| {
             let models = data_root
-                .models(&ScopeLocation::General, "writer")
+                .catalogue_config(&ScopeLocation::General, "writer")
                 .map_err(super::Failure)?;
             conn.execute(
                 "INSERT INTO tags (note_id, label) SELECT id, ?1 FROM notes",
-                [models.default],
+                [models.models.default],
             )?;
             Ok(())
         }),
@@ -858,9 +858,16 @@ mod tests {
     struct Offers(&'static str);
 
     impl DataRoot for Offers {
-        fn models(&self, _: &ScopeLocation, _: &str) -> Result<ModelCatalogConfig, String> {
-            Ok(ModelCatalogConfig {
-                default: self.0.into(),
+        fn catalogue_config(
+            &self,
+            _: &ScopeLocation,
+            _: &str,
+        ) -> Result<swage_config::ResolvedConfig, String> {
+            Ok(swage_config::ResolvedConfig {
+                models: ModelCatalogConfig {
+                    default: self.0.into(),
+                    ..Default::default()
+                },
                 ..Default::default()
             })
         }
@@ -1297,7 +1304,7 @@ mod tests {
             .err()
             .expect("refused");
 
-        assert!(reason(error).contains("as that release left it"));
+        assert!(reason(error).contains("its contents are unchanged"));
         assert!(
             files(directory.path()) == before,
             "every file keeps its bytes, and nothing else is left"
@@ -1474,9 +1481,15 @@ mod tests {
             super::standing::Standing::ReleaseSchema(0)
         );
         assert_eq!(files(cut_off.path()), before);
-        forward_to(&cut_off_path, RELEASE, 0, super::schema::SCHEMA, &NoDataRoot)
-            .map_err(|error| error.to_string())
-            .unwrap();
+        forward_to(
+            &cut_off_path,
+            RELEASE,
+            0,
+            super::schema::SCHEMA,
+            &NoDataRoot,
+        )
+        .map_err(|error| error.to_string())
+        .unwrap();
         let recovered = Connection::open(&cut_off_path).unwrap();
         assert_eq!(
             column::<i64>(&recovered, "SELECT count(*) FROM topics"),

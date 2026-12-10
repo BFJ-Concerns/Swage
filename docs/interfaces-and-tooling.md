@@ -687,9 +687,12 @@ model under `[context]`; switching it off, giving it an alias or choosing
 an effort writes its row. A model with a row is yours:
 it stays when the listing drops it, marked **Not in the provider's listing**
 (`missing_from_listing`), with what was last listed. A model with no row
-leaves the catalogue when the listing drops it, unless it is the default
-you chose, and comes back when the listing names it again. **Remove** on a row deletes what you set on it; a
-model the listing still names is then offered from the listing again.
+leaves the catalogue when its listing drops it and comes back when the
+listing names it again. A model explicitly named as the default in
+`config.toml` stays offered even without a row. An automatic default
+recorded only in `model-listings.json` can be replaced. **Remove** on a row
+deletes what you set on it. A model the listing still names is then offered
+from the listing again.
 
 A listing describes the endpoint it was read from. Pointing a provider at
 another address, adapter or credential sets its last listing aside until
@@ -710,7 +713,8 @@ have written, such as `local/sub/alpha` with providers `local` and
 start refuses it, naming both, until a `[models.entries]` row says which
 provider and model it is; a diagnosis model under `[context]` named that
 way is refused the same way. Choosing a default in Settings writes that
-row.
+row. A default already present in an older `config.toml` is read as an
+explicit choice because the file does not record who picked it.
 
 An install whose default you have not chosen takes one Swage chooses: the
 first model offered, by key. That choice is kept in `model-listings.json`,
