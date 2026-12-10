@@ -172,23 +172,23 @@ fn named<'a>(config: &'a ResolvedConfig, choice: &'a str) -> Result<Named<'a>, F
     if known_listing_key && !withheld {
         return Ok(Named::Key(choice));
     }
-    if !withheld
-        && listing_key_readings(choice, &config.providers)
-            .into_iter()
-            .any(|(id, _)| {
-                models
-                    .listings
-                    .for_provider(id, &config.providers.entries[id])
-                    .is_none()
-            })
-    {
-        return Err(Failure(
-            "a saved model choice could be a listing key, but its provider's saved listing is missing; restore the listing or let the previous release refresh it before upgrading"
-                .into(),
-        ));
-    }
-
     Ok(match models.lookup(choice) {
+        Ok(Some(_))
+            if !withheld
+                && listing_key_readings(choice, &config.providers)
+                    .into_iter()
+                    .any(|(id, _)| {
+                        models
+                            .listings
+                            .for_provider(id, &config.providers.entries[id])
+                            .is_none()
+                    }) =>
+        {
+            return Err(Failure(
+                "a saved model choice matches an alias but could be a listing key, and its provider's saved listing is missing; restore a matching listing or choose an offered model by its exact key in the previous release before upgrading"
+                    .into(),
+            ));
+        }
         Ok(Some((key, _))) => Named::Key(key),
         Ok(None) if withheld => Named::Key(choice),
         Ok(None) => Named::NoOneModel("no model the session was offered had that name"),
@@ -217,7 +217,7 @@ fn record(conn: &Connection, session: &str, summary: &str) -> Result<(), Failure
 #[cfg(test)]
 mod tests {
     use swage_config::{
-        ModelCatalogConfig, ModelEndpointConfig, ProviderEndpointConfig, ResolvedConfig,
+        ModelCatalogConfig, ModelEndpointConfig, Protocol, ProviderEndpointConfig, ResolvedConfig,
     };
     use swage_core::ScopeLocation;
 
@@ -238,6 +238,7 @@ mod tests {
                ('by-topic-alias', 'b25d88ee-d392-4e4a-857f-33d99a3429bd', 'agent-1', 'quick', '2026-12-01T09:01:00Z', '2026-12-01T09:01:00Z'),
                ('by-shared-alias', 'topic-general', 'agent-1', 'best', '2026-12-01T09:01:00Z', '2026-12-01T09:01:00Z'),
                ('by-no-name', 'topic-general', 'agent-1', 'example-registered-secret', '2026-12-01T09:01:00Z', '2026-12-01T09:01:00Z'),
+               ('by-missing-listing', 'topic-general', 'agent-1', 'codex/removed', '2026-12-01T09:01:00Z', '2026-12-01T09:01:00Z'),
                ('switched-off', 'topic-general', 'agent-1', 'house/off', '2026-12-01T09:01:00Z', '2026-12-01T09:01:00Z'),
                ('withdrawn', 'topic-general', 'agent-1', 'house/discontinued', '2026-12-01T09:01:00Z', '2026-12-01T09:01:00Z'),
                ('workflow-worker', 'topic-general', 'agent-1', 'alloys/assay', '2026-12-01T09:01:00Z', '2026-12-01T09:01:00Z'),
@@ -298,10 +299,78 @@ mod tests {
                     .entries
                     .insert("alloys/assay".into(), model(&["quick"]));
             }
-            Ok(ResolvedConfig {
+            let mut config = ResolvedConfig {
                 models,
                 ..Default::default()
-            })
+            };
+            config.providers.entries.insert(
+                "codex".into(),
+                ProviderEndpointConfig {
+                    protocol: Protocol::Codex,
+                    ..Default::default()
+                },
+            );
+            Ok(config)
+        }
+    }
+
+    #[test]
+    fn an_unavailable_listing_blocks_only_a_rewrite_to_one_offered_alias() {
+        use super::{Named, named};
+
+        let choice = "house/sub/removed";
+        for (protocol, stale_listing) in [
+            (Protocol::Codex, false),
+            (Protocol::OpenAi, false),
+            (Protocol::OpenAi, true),
+        ] {
+            let mut config = ResolvedConfig::default();
+            let provider = ProviderEndpointConfig {
+                protocol,
+                base_url: Some("http://127.0.0.1:9".into()),
+                ..Default::default()
+            };
+            config
+                .providers
+                .entries
+                .insert("house/sub".into(), provider.clone());
+            if stale_listing {
+                let old_provider = ProviderEndpointConfig {
+                    base_url: Some("http://127.0.0.1:10".into()),
+                    ..provider
+                };
+                config
+                    .models
+                    .listings
+                    .follow("house/sub", &old_provider, []);
+            }
+
+            assert!(matches!(named(&config, choice), Ok(Named::NoOneModel(_))));
+
+            let alias = ModelEndpointConfig {
+                aliases: vec![choice.into()],
+                ..Default::default()
+            };
+            config
+                .models
+                .entries
+                .insert("house/sub/current".into(), alias.clone());
+            assert!(
+                named(&config, choice).is_err(),
+                "a unique alias could retarget the choice"
+            );
+
+            config
+                .models
+                .entries
+                .insert("house/sub/other".into(), alias);
+            assert!(matches!(named(&config, choice), Ok(Named::NoOneModel(_))));
+
+            config
+                .models
+                .entries
+                .insert(choice.into(), ModelEndpointConfig::default());
+            assert!(matches!(named(&config, choice), Ok(Named::Key(key)) if key == choice));
         }
     }
 
@@ -372,6 +441,7 @@ mod tests {
             [
                 "by-alias: house/small / -",
                 "by-key: house/large / -",
+                "by-missing-listing: - / codex/removed",
                 "by-no-name: - / example-registered-secret",
                 "by-shared-alias: - / best",
                 "by-topic-alias: alloys/assay / -",
@@ -387,6 +457,7 @@ mod tests {
             recorded,
             [
                 r#"by-alias: model alias carried as its catalogue key / {"source_schema":"0.0.2"}"#,
+                r#"by-missing-listing: no model the session was offered had that name / {"source_schema":"0.0.2"}"#,
                 r#"by-no-name: no model the session was offered had that name / {"source_schema":"0.0.2"}"#,
                 r#"by-shared-alias: several models the session was offered had that name / {"source_schema":"0.0.2"}"#,
                 r#"by-topic-alias: model alias carried as its catalogue key / {"source_schema":"0.0.2"}"#,
