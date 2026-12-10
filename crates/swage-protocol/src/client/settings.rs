@@ -868,6 +868,23 @@ pub struct SaveSettingsRequest {
     pub runtime: RuntimeSettingsUpdate,
 }
 
+/// Optional search text for a saved or draft provider's model listing.
+#[derive(Debug, Clone, Default, Serialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+pub struct ModelDiscoveryQuery {
+    pub q: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ModelDiscoveryQuery {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // A URL that repeats q keeps the last value.
+        let mut parameters = HashMap::<String, Option<String>>::deserialize(deserializer)?;
+        Ok(Self {
+            q: parameters.remove("q").flatten(),
+        })
+    }
+}
+
 /// One model a provider's listing names, by the provider's own id for it,
 /// with what the listing declares about it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]

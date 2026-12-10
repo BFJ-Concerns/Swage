@@ -43,6 +43,17 @@ impl RegisteredSecretValues {
         )
     }
 
+    /// Use the current set for a synchronous operation that must finish
+    /// before a replacement can take effect. The operation must not re-enter
+    /// the registry.
+    pub fn with_current<T>(&self, use_values: impl FnOnce(&[String]) -> T) -> T {
+        let values = self
+            .values
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner());
+        use_values(&values)
+    }
+
     /// Mask every registered value in `text` ([`mask_record_text`]).
     /// Returns whether anything was replaced.
     pub fn mask(&self, text: &mut String) -> bool {

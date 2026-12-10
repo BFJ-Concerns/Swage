@@ -1,11 +1,10 @@
 //! Model providers: the models one offers, saved or still a draft, and
 //! signing in to and out of one that takes a subscription sign-in.
 
-use std::collections::HashMap;
-
 use axum::extract::{Query, State};
 
 use swage_core::GatewayError;
+use swage_protocol::client::settings::ModelDiscoveryQuery;
 
 use crate::{
     error::{ApiError, Json, Path},
@@ -16,28 +15,21 @@ use crate::{
 pub async fn discover_provider_models(
     State(state): State<AppState>,
     Path(provider_id): Path<String>,
-    Query(query): Query<HashMap<String, String>>,
+    Query(query): Query<ModelDiscoveryQuery>,
 ) -> Result<Json<crate::settings::ModelDiscoveryResponse>, ApiError> {
     Ok(Json(
-        crate::settings::discover_models(&state, provider_id, query.get("q").cloned(), None)
-            .await?,
+        crate::settings::discover_models(&state, provider_id, query.q, None).await?,
     ))
 }
 
 pub async fn discover_draft_provider_models(
     State(state): State<AppState>,
     Path(provider_id): Path<String>,
-    Query(query): Query<HashMap<String, String>>,
+    Query(query): Query<ModelDiscoveryQuery>,
     Json(provider): Json<SaveProviderSettings>,
 ) -> Result<Json<crate::settings::ModelDiscoveryResponse>, ApiError> {
     Ok(Json(
-        crate::settings::discover_models(
-            &state,
-            provider_id,
-            query.get("q").cloned(),
-            Some(provider),
-        )
-        .await?,
+        crate::settings::discover_models(&state, provider_id, query.q, Some(provider)).await?,
     ))
 }
 

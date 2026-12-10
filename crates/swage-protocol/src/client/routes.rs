@@ -28,10 +28,11 @@ use super::{
     conversation::{
         ConversationBranchListResponse, ConversationBranchResponse, ConversationDetail,
         ConversationListResponse, ConversationResponse, ConversationThreadDetail,
-        CreateConversationBranchRequest, CreateConversationRequest, RecentSessionsResponse,
+        CreateConversationBranchRequest, CreateConversationRequest, RecentSessionsQuery,
+        RecentSessionsResponse,
     },
     docs::{DocumentListResponse, DocumentResponse},
-    host::HostSandboxResponse,
+    host::{HostSandboxResponse, WorkflowCapabilitiesResponse},
     memory::{
         MemoryInstructionRequest, MemoryInstructionResponse, MemoryPageListResponse,
         MemoryPageQuery, MemoryPageResponse, MemoryScopeQuery,
@@ -50,8 +51,9 @@ use super::{
     question::RememberedAnswerListResponse,
     security_settings::{SaveSecuritySettingsRequest, SecuritySettingsResponse},
     settings::{
-        ModelDiscoveryResponse, ProviderCapabilitiesRequest, ProviderCapabilitiesResponse,
-        RestartStatusResponse, SaveProviderSettings, SaveSettingsRequest, SettingsResponse,
+        ModelDiscoveryQuery, ModelDiscoveryResponse, ProviderCapabilitiesRequest,
+        ProviderCapabilitiesResponse, RestartStatusResponse, SaveProviderSettings,
+        SaveSettingsRequest, SettingsResponse,
     },
     surface::{
         CreateSurfaceAnnotationRequest, CreateSurfaceRequest, DeleteSurfaceAnnotationResponse,
@@ -64,7 +66,7 @@ use super::{
         CreateTopicRequest, RelinkWorkspaceAttachmentRequest, TopicListResponse, TopicResponse,
         UpdateTopicRequest, WorkspaceAttachmentResponse,
     },
-    turn::TurnListResponse,
+    turn::{TurnListQuery, TurnListResponse},
     turn_graph::{ProposeTurnGraphRequest, TurnGraphDiff, TurnGraphResponse, TurnGraphRevision},
     workflow::{
         PostWorkflowRunEventRequest, PostWorkflowRunEventResponse, WorkflowRun,
@@ -235,6 +237,17 @@ fn query_parameters<T: JsonSchema>() -> Vec<QueryParameter> {
         })
         .collect();
     parameters.sort_by_key(|parameter| !parameter.required);
+    parameters
+}
+
+/// Keep the published positional order of existing client parameters.
+/// Required parameters still precede optional ones.
+fn ordered_query_parameters<T: JsonSchema>(order: &[&str]) -> Vec<QueryParameter> {
+    let mut parameters = query_parameters::<T>();
+    parameters.sort_by_key(|parameter| {
+        let index = order.iter().position(|name| *name == parameter.name);
+        (!parameter.required, index.unwrap_or(order.len()))
+    });
     parameters
 }
 
@@ -443,20 +456,9 @@ pub fn routes() -> Vec<Route> {
             method: Method::Get,
             path: "/api/sessions",
             path_parameters: vec![],
-            query_parameters: vec![
-                QueryParameter {
-                    name: "topic_id".into(),
-                    kind: ParameterType::Uuid,
-                    required: false,
-                    nullable: true,
-                },
-                QueryParameter {
-                    name: "archived".into(),
-                    kind: ParameterType::Boolean,
-                    required: false,
-                    nullable: false,
-                },
-            ],
+            query_parameters: ordered_query_parameters::<RecentSessionsQuery>(&[
+                "topic_id", "archived",
+            ]),
             summary: "The recent-sessions list across every scope, newest activity first, automated sessions grouped beneath their source; `topic_id` narrows to a topic and `archived=true` lists the archived sessions instead.",
             request_optional: false,
 
@@ -528,26 +530,11 @@ pub fn routes() -> Vec<Route> {
                 name: "id",
                 kind: ParameterType::Uuid,
             }],
-            query_parameters: vec![
-                QueryParameter {
-                    name: "thread_id".into(),
-                    kind: ParameterType::Uuid,
-                    required: false,
-                    nullable: true,
-                },
-                QueryParameter {
-                    name: "state".into(),
-                    kind: ParameterType::String,
-                    required: false,
-                    nullable: true,
-                },
-                QueryParameter {
-                    name: "agent_id".into(),
-                    kind: ParameterType::String,
-                    required: false,
-                    nullable: true,
-                },
-            ],
+            query_parameters: ordered_query_parameters::<TurnListQuery>(&[
+                "thread_id",
+                "state",
+                "agent_id",
+            ]),
             summary: "List turns in a conversation thread, optionally filtered by state or agent.",
             request_optional: false,
             request: None,
@@ -1876,6 +1863,20 @@ pub fn routes() -> Vec<Route> {
             },
         },
         Route {
+            operation_id: "get_workflow_capabilities",
+            method: Method::Get,
+            path: "/api/capabilities",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Read the capabilities of the gateway's configured defaults.",
+            request_optional: false,
+            request: None,
+            response: Response {
+                status: 200,
+                body: schema::<WorkflowCapabilitiesResponse>(),
+            },
+        },
+        Route {
             operation_id: "discover_provider_models",
             method: Method::Get,
             path: "/api/settings/providers/{id}/models",
@@ -1883,12 +1884,7 @@ pub fn routes() -> Vec<Route> {
                 name: "id",
                 kind: ParameterType::String,
             }],
-            query_parameters: vec![QueryParameter {
-                name: "q".into(),
-                kind: ParameterType::String,
-                required: false,
-                nullable: false,
-            }],
+            query_parameters: query_parameters::<ModelDiscoveryQuery>(),
             summary: "Discover models for a configured provider.",
             request_optional: false,
 
@@ -1906,12 +1902,7 @@ pub fn routes() -> Vec<Route> {
                 name: "id",
                 kind: ParameterType::String,
             }],
-            query_parameters: vec![QueryParameter {
-                name: "q".into(),
-                kind: ParameterType::String,
-                required: false,
-                nullable: false,
-            }],
+            query_parameters: query_parameters::<ModelDiscoveryQuery>(),
             summary: "Discover models for draft provider settings.",
             request_optional: false,
 

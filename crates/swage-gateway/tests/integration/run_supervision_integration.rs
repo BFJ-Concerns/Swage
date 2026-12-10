@@ -18,6 +18,7 @@ use swage_core::{
     ToolCompletionResponse,
 };
 use swage_gateway::{server::build_router, state::AppState};
+use swage_protocol::hosting::{RunDetailResponse, RunListResponse, RunStatus};
 use swage_provider::LlmProvider;
 use swage_storage::{
     InboundAudit, MessageOrigin, NewMessage, NewSchedule, NewScheduleRun, NewThread, NewTurn,
@@ -256,6 +257,25 @@ async fn operator_runs_report_live_statuses_across_turn_states() {
     assert_eq!(statuses[&stuck_turn.id].1, "stuck");
     assert_eq!(statuses[&failed_turn.id].1, "failed");
     assert_eq!(statuses[&completed_turn.id].1, "completed");
+
+    let (status, body) = get_json(&router, "/api/operator/runs?active_only=true").await;
+    assert_eq!(status, StatusCode::OK);
+    let active: RunListResponse = serde_json::from_value(body).unwrap();
+    let statuses: std::collections::HashMap<_, _> = active
+        .runs
+        .into_iter()
+        .map(|run| (run.id, run.status))
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            (running_turn.id, RunStatus::Running),
+            (awaiting_turn.id, RunStatus::AwaitingApproval),
+            (delegating_turn.id, RunStatus::Delegating),
+            (stuck_turn.id, RunStatus::Stuck),
+        ]
+        .into()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -431,6 +451,8 @@ async fn operator_run_detail_tracks_live_execution_into_history() {
     assert_eq!(completed_body["run"]["status"], "completed");
     assert_eq!(completed_body["detail"]["assistant_response"], "finished");
     assert!(completed_body["run"]["completed_at"].is_string());
+    let detail: RunDetailResponse = serde_json::from_value(completed_body).unwrap();
+    assert_eq!(detail.run.status, RunStatus::Completed);
 }
 
 #[tokio::test(flavor = "multi_thread")]
