@@ -143,6 +143,12 @@ pub trait SessionStore: Send + Sync {
         session: NewSession,
         runtime: SessionRuntime,
     ) -> Result<Session, StorageError>;
+    /// Create the conversation and its root thread together.
+    async fn create_conversation_session(
+        &self,
+        session: NewSession,
+        selected_model_id: Option<String>,
+    ) -> Result<Session, StorageError>;
     async fn get_session(&self, id: Uuid) -> Result<Option<Session>, StorageError>;
     /// List sessions in the topic ordered by updated_at DESC.
     async fn list_by_topic(&self, topic_id: Uuid) -> Result<Vec<Session>, StorageError>;
@@ -215,6 +221,12 @@ pub trait SessionStore: Send + Sync {
         id: Uuid,
         selected_model_id: Option<String>,
     ) -> Result<Session, StorageError>;
+    /// Pin the model used by a first turn only if the session still has no model.
+    async fn initialise_session_selected_model(
+        &self,
+        id: Uuid,
+        model_key: String,
+    ) -> Result<bool, StorageError>;
     /// Find a session whose metadata records the given external channel origin.
     async fn find_session_by_channel_origin(
         &self,
@@ -2305,6 +2317,13 @@ mod tests {
         ) -> Result<Session, StorageError> {
             unimplemented!()
         }
+        async fn create_conversation_session(
+            &self,
+            _: NewSession,
+            _: Option<String>,
+        ) -> Result<Session, StorageError> {
+            unimplemented!()
+        }
         async fn get_session(&self, _: Uuid) -> Result<Option<Session>, StorageError> {
             unimplemented!()
         }
@@ -2383,6 +2402,13 @@ mod tests {
             _: Uuid,
             _: Option<String>,
         ) -> Result<Session, StorageError> {
+            unimplemented!()
+        }
+        async fn initialise_session_selected_model(
+            &self,
+            _: Uuid,
+            _: String,
+        ) -> Result<bool, StorageError> {
             unimplemented!()
         }
         async fn find_session_by_channel_origin(

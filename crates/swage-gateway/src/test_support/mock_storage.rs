@@ -1302,11 +1302,32 @@ impl SessionStore for MockStorage {
             updated_at: chrono::Utc::now(),
             metadata: session.metadata,
             selected_model_id: None,
+            unmatched_model_choice: None,
             active_workspace_attachment_id: session.active_workspace_attachment_id,
             permission_preset: None,
         };
         self.db.lock().await.sessions.insert(s.id, s.clone());
         Ok(s)
+    }
+
+    async fn create_conversation_session(
+        &self,
+        session: NewSession,
+        selected_model_id: Option<String>,
+    ) -> Result<Session, StorageError> {
+        let session = self.create_session(session).await?;
+        let session = self
+            .set_session_selected_model(session.id, selected_model_id)
+            .await?;
+        ThreadStore::create(
+            self,
+            NewThread {
+                session_id: session.id,
+                agent_id: session.agent_id.clone(),
+            },
+        )
+        .await?;
+        Ok(session)
     }
 
     async fn list_recent_sessions(
@@ -1562,9 +1583,34 @@ impl SessionStore for MockStorage {
                 entity: "session".to_string(),
                 id: id.to_string(),
             })?;
+        if selected_model_id.is_some() {
+            session.unmatched_model_choice = None;
+        }
         session.selected_model_id = selected_model_id;
         session.updated_at = chrono::Utc::now();
         Ok(session.clone())
+    }
+
+    async fn initialise_session_selected_model(
+        &self,
+        id: Uuid,
+        model_key: String,
+    ) -> Result<bool, StorageError> {
+        let mut db = self.db.lock().await;
+        let Some(session) = db.sessions.get_mut(&id) else {
+            return Ok(false);
+        };
+        if session.unmatched_model_choice.is_some()
+            || session
+                .selected_model_id
+                .as_deref()
+                .is_some_and(|key| !key.trim().is_empty())
+        {
+            return Ok(false);
+        }
+        session.selected_model_id = Some(model_key);
+        session.updated_at = chrono::Utc::now();
+        Ok(true)
     }
 
     async fn set_session_permission_preset(

@@ -168,6 +168,24 @@ pub struct TurnPollResponse {
     /// The execution boundary the turn ran inside, once its dispatcher
     /// settled. Null until then.
     pub execution_isolation: Option<TurnIsolationView>,
+    /// Distinct model and provider pairs that supplied a recorded reply or
+    /// part of one, in order of first contribution. Present in the detail
+    /// response for settled turns. An empty list means there is no serving
+    /// evidence in the local record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serving_models: Option<Vec<TurnServingModel>>,
+}
+
+/// A model and provider that contributed to the turn's reply.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
+#[ts(optional_fields = nullable)]
+pub struct TurnServingModel {
+    pub model_id: String,
+    /// The adapter, or the backend name when the runtime reports it.
+    pub provider: String,
+    /// Swage's configured provider ID, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
 }
 
 /// Filters for the turns listed in a conversation.

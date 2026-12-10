@@ -161,14 +161,16 @@ pub(crate) async fn dispatch_client_message(
             thread_id,
             selected_model_id,
         } => {
-            if let Some(selected_model_id) = normalise_selected_model_id(selected_model_id)
-                && let Err(error) = state
-                    .storage
-                    .set_session_selected_model(session_id, Some(selected_model_id))
-                    .await
+            if let Some(model) = normalise_selected_model_id(selected_model_id)
+                && let Err(error) = select_conversation_model(state, session_id, &model).await
             {
+                let code = if matches!(error, GatewayError::ValidationError(_)) {
+                    error_codes::REQUEST_FAILED
+                } else {
+                    error_codes::INTERNAL_ERROR
+                };
                 let _ = tx.send(ServerEvent::Error {
-                    code: error_codes::INTERNAL_ERROR.to_string(),
+                    code: code.to_owned(),
                     message: error.to_string(),
                 });
                 return;
@@ -487,6 +489,34 @@ pub(crate) fn classify_gateway_error(err: &swage_core::GatewayError) -> (String,
         GatewayError::ConfigError(_) => (error_codes::INVALID_CONFIG.to_string(), err.to_string()),
         _ => (error_codes::INTERNAL_ERROR.to_string(), err.to_string()),
     }
+}
+
+async fn select_conversation_model(
+    state: &AppState,
+    session_id: Uuid,
+    model: &str,
+) -> Result<(), GatewayError> {
+    let session = state
+        .storage
+        .get_session(session_id)
+        .await?
+        .ok_or(GatewayError::ConversationNotFound { id: session_id })?;
+    let topic =
+        state
+            .topic_store
+            .get(session.topic_id)
+            .await?
+            .ok_or(GatewayError::TopicNotFound {
+                id: session.topic_id,
+            })?;
+    let _settings = state.config_updates.lock().await;
+    let config = turn::load_session_config(state, &topic.location(), &session.agent_id)?;
+    let key = turn::resolve_requested_turn_model(&config, model)?;
+    state
+        .storage
+        .set_session_selected_model(session_id, Some(key))
+        .await?;
+    Ok(())
 }
 
 pub(super) fn normalise_selected_model_id(selected_model_id: Option<String>) -> Option<String> {

@@ -52,6 +52,9 @@ pub(crate) fn mask_conversation_created(response: &mut ConversationResponse, sec
 
 pub(crate) fn mask_conversation_detail(response: &mut ConversationDetail, secrets: &[String]) {
     mask_record_text(&mut response.agent_display_name, secrets);
+    if let Some(choice) = response.unmatched_model_choice.as_mut() {
+        mask_record_text(choice, secrets);
+    }
     mask_messages(&mut response.messages, secrets);
     for message in &mut response.queued {
         mask_queued_message(message, secrets);
@@ -117,6 +120,11 @@ pub(crate) fn mask_turn_poll(response: &mut TurnPollResponse, secrets: &[String]
     mask_optional_text(&mut response.failure_message, secrets);
     mask_optional_text(&mut response.assistant_response, secrets);
     mask_optional_payload(&mut response.structured_output, secrets);
+    for model in response.serving_models.iter_mut().flatten() {
+        mask_record_text(&mut model.model_id, secrets);
+        mask_record_text(&mut model.provider, secrets);
+        mask_optional_text(&mut model.provider_id, secrets);
+    }
     if let Some(TurnIsolationView::Degraded { reason }) = &mut response.execution_isolation {
         mask_record_text(reason, secrets);
     }
@@ -151,6 +159,7 @@ pub(crate) fn mask_conversation_list(response: &mut ConversationListResponse, se
             .message_preview
             .iter_mut()
             .chain(&mut summary.opening_message)
+            .chain(&mut summary.unmatched_model_choice)
         {
             mask_record_text(text, secrets);
         }

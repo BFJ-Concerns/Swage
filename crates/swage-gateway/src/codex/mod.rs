@@ -12,6 +12,7 @@ use swage_agent::{
 };
 use swage_codex::{AppServerClient, ClientError, ContentItem, DynamicToolSpec, ToolCallResponse};
 use swage_core::{ChatMessage, EffortControl, FinishReason, ResolvedEffort, Role, StorageError};
+use swage_protocol::client::turn::TurnServingModel;
 use swage_storage::{
     model::{AppendMessage, NewAuditEvent, NewToolCall, ThreadState, TurnState},
     store::Storage,
@@ -148,6 +149,7 @@ pub struct CodexTurnRequest {
     pub turn_id: Uuid,
     pub agent_id: String,
     pub model: String,
+    pub provider_id: Option<String>,
     pub effort: Option<ResolvedEffort>,
     pub user_message: String,
     pub assembled_context: Vec<ChatMessage>,
@@ -337,7 +339,7 @@ async fn run_turn_inner(
         .get_codex_tools_json(request.thread_id)
         .await?;
     let preset = request.agent_config.permission_preset;
-    let codex_thread_id =
+    let (codex_thread_id, thread_model) =
         match stored_thread_id.filter(|_| stored_tools_json.as_deref() == Some(&tools_json)) {
             Some(thread_id) => {
                 let resume_request = json!({
@@ -349,12 +351,15 @@ async fn run_turn_inner(
                     round: 0,
                     request: json!({"method":"thread/resume","params":resume_request}),
                 });
-                match client.request("thread/resume", resume_request).await {
-                    Ok(_) => settle_provider_round(
-                        &request,
-                        0,
-                        swage_agent::ProviderRoundOutcome::Responded { tool_calls: 0 },
-                    ),
+                let response = match client.request("thread/resume", resume_request).await {
+                    Ok(response) => {
+                        settle_provider_round(
+                            &request,
+                            0,
+                            swage_agent::ProviderRoundOutcome::Responded { tool_calls: 0 },
+                        );
+                        response
+                    }
                     Err(error) => {
                         let error = provider_error(error);
                         settle_provider_round(
@@ -366,8 +371,8 @@ async fn run_turn_inner(
                         );
                         return Err(error);
                     }
-                }
-                thread_id
+                };
+                (thread_id, reported_model(&request, &response))
             }
             None => {
                 let start_request = json!({
@@ -423,10 +428,11 @@ async fn run_turn_inner(
                     .storage
                     .set_codex_tools_json(request.thread_id, Some(&tools_json))
                     .await?;
-                thread_id
+                (thread_id, reported_model(&request, &response))
             }
         };
 
+    let mut last_serving_model = None;
     let sandbox_policy = sandbox_policy(
         &request.permissions,
         preset,
@@ -450,6 +456,7 @@ async fn run_turn_inner(
         let round = attempt as usize + 1;
         let mut attempt_usage = None;
         let mut attempt_tool_count = 0u32;
+        let mut serving_model = thread_model.clone();
         // A retry corrects the shape of the previous answer. The user request
         // and every tool call it already made stay in the retained thread, so
         // resubmitting it here would repeat its side effects.
@@ -491,6 +498,27 @@ async fn run_turn_inner(
             .or_else(|| turn_response.get("turnId"))
             .and_then(Value::as_str)
             .map(ToString::to_string);
+        let belongs_to_turn = |params: &Value| {
+            params["threadId"]
+                .as_str()
+                .is_none_or(|id| id == codex_thread_id)
+                && params["turnId"]
+                    .as_str()
+                    .or_else(|| params.pointer("/turn/id").and_then(Value::as_str))
+                    .is_none_or(|id| Some(id) == codex_turn_id.as_deref())
+        };
+        let mut record_output_model = |params: &Value, model: &Option<TurnServingModel>| {
+            if belongs_to_turn(params)
+                && let Some(model) = model
+                && last_serving_model.as_ref() != Some(model)
+            {
+                last_serving_model = Some(model.clone());
+                let _ = request.event_tx.send(AgentEvent::RuntimeModelServed {
+                    turn_id: request.turn_id,
+                    model: model.clone(),
+                });
+            }
+        };
         let mut active_items = HashMap::<String, Value>::new();
         let mut tool_tasks = JoinSet::new();
         let mut step_failure = None;
@@ -537,6 +565,7 @@ async fn run_turn_inner(
                         }
                     };
                     if incoming.method == "item/tool/call" {
+                        record_output_model(&incoming.params, &serving_model);
                         tool_count += 1;
                         attempt_tool_count += 1;
                         let tool_state = state.clone();
@@ -575,6 +604,14 @@ async fn run_turn_inner(
                         }
                     };
                     match incoming.method.as_str() {
+                        "model/rerouted" => {
+                            if belongs_to_turn(&incoming.params)
+                                && let Some(model) = &mut serving_model
+                                && let Some(target) = incoming.params["toModel"].as_str()
+                            {
+                                model.model_id = target.to_owned();
+                            }
+                        }
                         "item/started" | "item/updated" => {
                             let item = incoming.params.get("item").cloned().unwrap_or_else(|| incoming.params.clone());
                             if let Some(id) = item.get("id").and_then(Value::as_str) {
@@ -583,6 +620,7 @@ async fn run_turn_inner(
                         }
                         "item/agentMessage/delta" => {
                             if let Some(delta) = incoming.params.get("delta").and_then(Value::as_str) {
+                                record_output_model(&incoming.params, &serving_model);
                                 response_text.push_str(delta);
                                 if !holds_round_text {
                                     let _ = request.event_tx.send(AgentEvent::Token { content: delta.to_string() });
@@ -591,6 +629,7 @@ async fn run_turn_inner(
                         }
                         "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
                             if let Some(delta) = incoming.params.get("delta").and_then(Value::as_str) {
+                                record_output_model(&incoming.params, &serving_model);
                                 let _ = request.event_tx.send(AgentEvent::ProviderReasoningCaptured {
                                     turn_id: request.turn_id,
                                     round,
@@ -605,6 +644,7 @@ async fn run_turn_inner(
                                 && response_text.is_empty()
                                 && let Some(text) = item.get("text").and_then(Value::as_str)
                             {
+                                record_output_model(&incoming.params, &serving_model);
                                 response_text = text.to_string();
                                 if !holds_round_text {
                                     let _ = request.event_tx.send(AgentEvent::Token { content: text.to_string() });
@@ -642,6 +682,7 @@ async fn run_turn_inner(
                                 );
                                 return Err(error);
                             }
+                            record_output_model(&incoming.params, &serving_model);
                             settle_provider_round(
                                 &request,
                                 round,
@@ -1210,6 +1251,14 @@ async fn record_audit(
         .map(|_| ())
 }
 
+fn reported_model(request: &CodexTurnRequest, response: &Value) -> Option<TurnServingModel> {
+    Some(TurnServingModel {
+        model_id: response["model"].as_str()?.to_owned(),
+        provider: response["modelProvider"].as_str()?.to_owned(),
+        provider_id: request.provider_id.clone(),
+    })
+}
+
 fn provider_error(error: swage_codex::ClientError) -> AgentError {
     AgentError::ProviderFailed(swage_core::ProviderError::InvalidResponse(
         error.to_string(),
@@ -1409,6 +1458,7 @@ mod tests {
             turn_id: turn.id,
             agent_id: "gateway".to_string(),
             model: "fake-codex".to_string(),
+            provider_id: Some("test-codex".into()),
             effort,
             user_message: "scripted turn".to_string(),
             assembled_context: Vec::new(),
@@ -1477,6 +1527,58 @@ mod tests {
             json!({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"done"}}),
             json!({"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"fake-turn","status":"completed","error":null}}}),
         ]
+    }
+
+    #[tokio::test]
+    async fn codex_serving_models_follow_the_reported_reroute() {
+        let mut turn = vec![
+            json!({"jsonrpc":"2.0","id":"$request_id","result":{"turn":{"id":"fake-turn"}}}),
+            json!({"jsonrpc":"2.0","method":"model/rerouted","params":{
+                "threadId":"fake-thread","turnId":"other-turn","toModel":"wrong-turn"
+            }}),
+            json!({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"opening"}}),
+            json!({"jsonrpc":"2.0","method":"model/rerouted","params":{
+                "threadId":"fake-thread","turnId":"fake-turn","toModel":"fallback"
+            }}),
+        ];
+        turn.extend(successful_turn_notifications());
+        let scenario = json!({"keepOpen":true,"steps":[
+            {
+                "receive":{"method":"thread/start"},
+                "send":[{"jsonrpc":"2.0","id":"$request_id","result":{
+                    "thread":{"id":"fake-thread"},"model":"original","modelProvider":"serving-backend"
+                }}]
+            },
+            {"receive":{"method":"turn/start"},"send":turn}
+        ]});
+        let (result, _, _, events) = run_scripted_turn_inner(
+            scenario,
+            ToolDispatcher::allow_all(vec![]),
+            permissions(&[], &[]),
+            None,
+            false,
+            AgentConfig::new("gateway").with_workspace("/work", vec!["/work".into()]),
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await;
+        result.unwrap();
+        let models: Vec<_> = events
+            .into_iter()
+            .filter_map(|event| match event {
+                AgentEvent::RuntimeModelServed { model, .. } => Some(model),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            models,
+            ["original", "fallback"].map(|model_id| TurnServingModel {
+                model_id: model_id.into(),
+                provider: "serving-backend".into(),
+                provider_id: Some("test-codex".into()),
+            })
+        );
     }
 
     /// Rewrites each reply's text to a fixed answer and records what it saw.

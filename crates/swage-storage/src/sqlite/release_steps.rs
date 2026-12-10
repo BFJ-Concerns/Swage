@@ -35,7 +35,24 @@
 //! - a table or column of the previous form with no namesake to copy into
 //!   ([`Step::left_behind`]);
 //! - rows the next form builds from several of the previous one's
-//!   ([`Step::afterwards`]).
+//!   ([`Step::afterwards`]);
+//! - rows whose next form depends on what the release kept beside the store,
+//!   in the data root's configuration ([`Step::from_data_root`], which reads
+//!   it through [`DataRoot`]).
+//!
+//! A change to what a stored value means is a change of form like any
+//! other, and is said in `schema.sql` — in the column's name, a constraint
+//! on it, or the column that holds what the new meaning cannot — so that
+//! the step deciding it is one a store reaches. While this build's schema
+//! is still the latest release's, a store in it is opened as it is and its
+//! step never runs, so `a_store_is_known_by_one_form_and_skips_no_step`
+//! refuses that step anything to decide.
+//!
+//! A step never writes to the store it carries from, nor to the data root.
+//! Whatever stops it — an undecided difference, a row that fits nowhere, a
+//! question the data root cannot answer — leaves the release's store in
+//! place, and the next open carries it again from the rows the release
+//! wrote.
 //!
 //! Each release has one step, from the release before it, in the module
 //! `from_<that release>`. The step from the latest release reaches this
@@ -59,6 +76,12 @@
 //! last release that shipped it in [`NOT_CARRIED`] under that fingerprint.
 
 mod from_0_0_2;
+
+use rusqlite::Connection;
+use swage_config::ModelCatalogConfig;
+use swage_core::ScopeLocation;
+
+use super::carry::Failure;
 
 /// A release whose stores this build carries forward.
 pub(super) struct Release {
@@ -87,6 +110,52 @@ pub(super) struct Step {
     /// builds from several of the previous one's. The store being carried is
     /// the schema `previous`; unqualified names are the next form's.
     pub afterwards: &'static str,
+    /// Run after `afterwards`, on the same connection with the same names
+    /// in reach, for rows whose next form depends on what the release kept
+    /// beside the store. It records each row it rewrites in `audit_events`:
+    /// the store it reads is not kept, so the audit trail is where what it
+    /// decided, and from what, can be read afterwards.
+    pub from_data_root: Option<FromDataRoot>,
+}
+
+/// A step's conversion over the store being built and the data root it lies
+/// in. A failure stops the carry and leaves the release's store in place.
+pub(super) type FromDataRoot = fn(&Connection, &dyn DataRoot) -> Result<(), Failure>;
+
+/// What a release kept beside its store, under the data root, as a step
+/// reads it: configuration the store's rows were written against and do not
+/// hold themselves.
+///
+/// Whoever opens the store answers from the data root as the release left
+/// it, which is how it stands until this build first writes there; the
+/// store is opened, and so carried, before that
+/// ([`SqliteStorage::open_in_data_root`](super::SqliteStorage::open_in_data_root)).
+/// Each method is one thing a carried release's step asks, added with the
+/// step that first asks it and removed when no step in [`CARRIED`] does. An
+/// `Err` says why the data root cannot be asked at all; it stops the carry,
+/// and the store is carried again at the next open. A file there that does
+/// not load is answered for, as each method says, and is no `Err`: one
+/// broken file does not keep the whole store from opening.
+pub trait DataRoot {
+    /// The models a session of `agent` in `scope` is offered: the
+    /// installation's catalogue with the scope's and the agent's own
+    /// configuration over it. A scope or agent whose configuration does not
+    /// load offers none.
+    fn models(&self, scope: &ScopeLocation, agent: &str) -> Result<ModelCatalogConfig, String>;
+}
+
+/// The answer for a store opened on its own
+/// ([`SqliteStorage::open`](super::SqliteStorage::open)): no question can be
+/// answered, so a store whose step asks one is not carried this way.
+pub(super) struct NoDataRoot;
+
+impl DataRoot for NoDataRoot {
+    fn models(&self, _: &ScopeLocation, _: &str) -> Result<ModelCatalogConfig, String> {
+        Err(
+            "carrying it asks which models the data root's configuration offered, and the store was opened on its own, with no data root to read: start the gateway on its data root, which carries it"
+                .into(),
+        )
+    }
 }
 
 impl Step {
@@ -97,6 +166,7 @@ impl Step {
         values: &[],
         left_behind: &[],
         afterwards: "",
+        from_data_root: None,
     };
 }
 
@@ -232,7 +302,7 @@ mod tests {
     use rusqlite::Connection;
 
     use super::super::{carry, schema};
-    use super::{CARRIED, NOT_CARRIED, SCHEMA_UNCHANGED, made_by_release, not_carried};
+    use super::{CARRIED, NOT_CARRIED, NoDataRoot, SCHEMA_UNCHANGED, made_by_release, not_carried};
 
     fn fingerprints() -> Vec<Vec<u8>> {
         CARRIED
@@ -268,12 +338,13 @@ mod tests {
 
     /// The check a schema change meets first: it fails, naming each
     /// difference, until the latest release's step says what copying by name
-    /// cannot decide.
+    /// cannot decide. The stores hold no rows, so no step has a question for
+    /// the data root.
     #[test]
     fn a_store_each_carried_release_made_reaches_this_builds_schema() {
         for (index, release) in CARRIED.iter().enumerate() {
             let (_directory, path) = made_by_release::store(release.version, "");
-            carry::forward(&path, CARRIED, index)
+            carry::forward(&path, CARRIED, index, &NoDataRoot)
                 .unwrap_or_else(|error| panic!("from release {}: {error}", release.version));
             let carried = Connection::open(&path).unwrap();
             assert!(
@@ -315,8 +386,12 @@ mod tests {
                     && step.renamed_columns.is_empty()
                     && step.values.is_empty()
                     && step.left_behind.is_empty()
-                    && step.afterwards.trim().is_empty(),
-                "release {}'s schema is this build's, which is opened as it is, so its step would never run",
+                    && step.afterwards.trim().is_empty()
+                    && step.from_data_root.is_none(),
+                "release {}'s schema is this build's, which is opened as it is, so its step would \
+                 never run: say what it converts in schema.sql, in the name of the column whose \
+                 meaning changes, a constraint on it, or the column that holds what the new \
+                 meaning cannot",
                 release.version
             );
         }
@@ -372,7 +447,7 @@ mod tests {
             .position(|form| *form == fingerprint)
             .unwrap();
         assert_eq!(CARRIED[index].version, "0.0.2");
-        carry::forward(&path, CARRIED, index).unwrap();
+        carry::forward(&path, CARRIED, index, &NoDataRoot).unwrap();
         let store = Connection::open(path).unwrap();
         assert_eq!(
             schema::fingerprint(&store).unwrap(),

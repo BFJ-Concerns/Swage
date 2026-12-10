@@ -106,6 +106,26 @@ describe("loadConversations", () => {
     ]);
   });
 
+  it("updates the open conversation when the gateway records its first model", async () => {
+    const store = createConversationStore();
+    const detail = {
+      ...makeDetail("conv-1"),
+      messages: [{ role: "user" as const, content: "First turn", timestamp: "2026-01-01T00:00:01Z" }],
+    };
+    vi.mocked(api.listConversations).mockResolvedValueOnce([makeSummary(detail.id)]);
+    vi.mocked(api.getConversation).mockResolvedValueOnce(detail);
+    await store.loadConversations("proj-1");
+    await store.selectConversation(detail.id);
+
+    vi.mocked(api.listConversations).mockResolvedValueOnce([
+      { ...makeSummary(detail.id), selected_model_id: "first-model" },
+    ]);
+    await store.refreshConversations!();
+
+    expect(store.activeConversation?.selected_model_id).toBe("first-model");
+    expect(store.activeConversation?.messages).toEqual(detail.messages);
+  });
+
   it("sets isLoading true during fetch and false after", async () => {
     const store = createConversationStore();
     let loadingDuringFetch = false;

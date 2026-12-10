@@ -1148,3 +1148,55 @@ async fn redacted_context_stays_readable_after_a_provider_capture_is_appended() 
         "thought about [REDACTED_SECRET]"
     );
 }
+
+#[test]
+fn serving_evidence_keeps_partial_output_and_distinguishes_same_model_on_two_providers() {
+    use serde_json::json;
+    use swage_protocol::client::turn::TurnServingModel;
+
+    let attempt = |id, provider_id, outcome, contributed_output| {
+        json!({
+            "id": id, "round": 1, "attempt": 1, "provider": "openai", "model_id": "shared",
+            "provider_id": provider_id, "route_id": "direct", "started_at_ms": 1,
+            "outcome": outcome, "contributed_output": contributed_output,
+        })
+    };
+    let snapshot = json!({
+        "provider_attempts": [
+            attempt("a", Some("refused"), "not_sent", false),
+            attempt("b", Some("first"), "failed", true),
+            attempt("c", Some("second"), "succeeded", true),
+            attempt("d", Some("second"), "succeeded", true),
+            attempt("e", Some("unreachable"), "failed", false),
+        ],
+    });
+    let models = super::serving_models(&snapshot.to_string()).unwrap();
+    assert_eq!(
+        models,
+        ["first", "second"].map(|id| TurnServingModel {
+            model_id: "shared".into(),
+            provider: "openai".into(),
+            provider_id: Some(id.into()),
+        })
+    );
+
+    let mut legacy = attempt("legacy", None, "succeeded", false);
+    legacy.as_object_mut().unwrap().remove("provider_id");
+    legacy.as_object_mut().unwrap().remove("contributed_output");
+    let snapshot = json!({"provider_attempts": [legacy]});
+    assert_eq!(
+        super::serving_models(&snapshot.to_string()).unwrap(),
+        [TurnServingModel {
+            model_id: "shared".into(),
+            provider: "openai".into(),
+            provider_id: None,
+        }]
+    );
+    assert!(
+        super::serving_models(
+            r#"{"provider_visible":{"effective_model":{"model_id":"selected"}}}"#
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
