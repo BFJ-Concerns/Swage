@@ -770,8 +770,8 @@ impl TurnQueueStore for SqliteStorage {
 mod tests {
     use super::*;
     use crate::fixtures::new_session;
-    use crate::model::{NewThread, NewTopic};
-    use crate::store::{SessionStore, ThreadStore, TopicStore};
+    use crate::model::{NewThread, NewTopic, QueuedMessageRefusal};
+    use crate::store::{MessageStore, SessionStore, ThreadStore, TopicStore, TurnStore};
 
     async fn session_and_thread() -> (SqliteStorage, Uuid, Uuid) {
         session_and_thread_in(SqliteStorage::in_memory().unwrap()).await
@@ -816,6 +816,146 @@ mod tests {
             schedule_run_id: None,
             channel_message_ids: Vec::new(),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_during_the_queue_take_rolls_back_the_transaction() {
+        use rusqlite::functions::FunctionFlags;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let (storage, session, thread) = session_and_thread().await;
+        let input = storage
+            .enqueue_turn_input(queued(session, thread, "hold for restart"))
+            .await
+            .unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&shutdown);
+        storage
+            .with_conn(move |conn| {
+                conn.create_scalar_function(
+                    "start_shutdown",
+                    0,
+                    FunctionFlags::SQLITE_UTF8,
+                    move |_| {
+                        flag.store(true, Ordering::Release);
+                        Ok(0)
+                    },
+                )?;
+                conn.execute_batch(
+                    "CREATE TEMP TRIGGER shutdown_on_take AFTER DELETE ON turn_queue
+                BEGIN SELECT start_shutdown(); END;",
+                )
+            })
+            .await
+            .unwrap();
+        assert!(
+            storage
+                .drain_queued_turn_inputs_before_shutdown(session, "gateway", Some(&shutdown))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            shutdown.load(Ordering::Acquire),
+            "shutdown was raised inside the transaction"
+        );
+        assert_eq!(
+            storage.list_queued_turn_inputs(session).await.unwrap(),
+            [input]
+        );
+        assert!(
+            storage
+                .list_turns_by_thread(thread)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            storage
+                .list_messages_by_thread(thread)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_veto_notice_failure_rolls_back_the_ending_and_queue_account() {
+        let (storage, session, thread) = session_and_thread().await;
+        storage
+            .enqueue_turn_input(queued(session, thread, "private input"))
+            .await
+            .unwrap();
+        let batch = storage
+            .drain_queued_turn_inputs(session, "gateway")
+            .await
+            .unwrap()
+            .unwrap();
+        storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER fail_veto_notice BEFORE INSERT ON messages
+             WHEN NEW.origin = 'platform' BEGIN SELECT RAISE(ABORT, 'notice write failed'); END;",
+                )
+            })
+            .await
+            .unwrap();
+        assert!(
+            storage
+                .fail_inbound_veto(batch.turn.id, "blocked at intake")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            storage
+                .get_turn(batch.turn.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            TurnState::Pending
+        );
+        assert_eq!(
+            storage.turn_input_accounts(batch.turn.id).await.unwrap()[0].outcome,
+            crate::turn_input_account::InputOutcome::AwaitingAdmission
+        );
+        assert_eq!(
+            storage.list_messages_by_thread(thread).await.unwrap()[0].id,
+            batch.messages[0].id
+        );
+        assert!(
+            storage
+                .refuse_queued_message(
+                    batch.messages[0].id,
+                    QueuedMessageRefusal::Discarded,
+                    "blocked at intake"
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(storage.list_turns_by_thread(thread).await.unwrap().len(), 1);
+
+        storage
+            .with_conn(|conn| conn.execute_batch("DROP TRIGGER fail_veto_notice"))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            storage
+                .fail_inbound_veto(batch.turn.id, "blocked at intake")
+                .await
+                .unwrap();
+        }
+        let turn = storage.get_turn(batch.turn.id).await.unwrap().unwrap();
+        assert_eq!(turn.state, TurnState::Failed);
+        assert_eq!(turn.failure_message.as_deref(), Some("blocked at intake"));
+        let messages = storage.list_messages_by_thread(thread).await.unwrap();
+        let [notice] = messages.as_slice() else {
+            panic!("exactly one notice must replace the input")
+        };
+        assert_eq!(notice.content, crate::model::INBOUND_VETO_NOTICE);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1961,7 +2101,16 @@ mod tests {
             "the neighbour keeps its turn"
         );
         assert_eq!(of(kept), [two.id]);
-        assert!(of(vetoed).is_empty(), "a vetoed row is not kept");
+        let notice: Vec<_> = rows
+            .iter()
+            .filter(|message| message.turn_id == Some(vetoed))
+            .collect();
+        assert_eq!(notice.len(), 1, "the veto keeps exactly one notice");
+        assert_eq!(notice[0].content, crate::model::INBOUND_VETO_NOTICE);
+        assert!(
+            rows.iter().all(|message| message.id != three.id),
+            "the vetoed request is removed"
+        );
         let two_row = rows.iter().find(|message| message.id == two.id).unwrap();
         assert_eq!(two_row.history, MessageHistory::TranscriptOnly);
         assert!(

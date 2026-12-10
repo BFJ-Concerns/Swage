@@ -629,6 +629,41 @@ pub async fn recover_expired_approvals(
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn shutdown_does_not_resume_a_delegating_turn_the_person_stopped() {
+        use swage_storage::{NewTurn, TurnState};
+        let (state, session_id) = crate::test_support::make_state_with_session(Vec::new()).await;
+        let thread = crate::thread_selection::resolve_thread_for_session(
+            state.storage.as_ref(),
+            session_id,
+            None,
+        )
+        .await
+        .unwrap();
+        let turn = state
+            .storage
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: "gateway".into(),
+                state: TurnState::Delegating,
+                user_input: None,
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let session = state.turn_ownership.session(session_id);
+        let _owner = session
+            .claim()
+            .await
+            .unwrap()
+            .start(turn.id, Default::default());
+        assert_eq!(session.stop(async |_| {}).await, Some(turn.id));
+        shutdown_active_turns(&state).await;
+        let turn = state.storage.get_turn(turn.id).await.unwrap().unwrap();
+        assert_eq!(turn.state, TurnState::Cancelled);
+        assert!(!turn.resume_delegation);
+    }
     use std::sync::Arc;
 
     use swage_core::{MessageStatus, Role};

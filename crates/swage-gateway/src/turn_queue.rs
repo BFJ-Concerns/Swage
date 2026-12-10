@@ -2362,6 +2362,98 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_queue_take_retries_after_announcing_the_arrival() {
+        let storage = Arc::new(crate::test_support::MockStorage::new());
+        let (state, session_id) =
+            crate::test_support::make_state_with_storage(reply("answered"), Arc::clone(&storage))
+                .await;
+        let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None)
+            .await
+            .unwrap();
+        let (send, mut receive) = mpsc::unbounded_channel();
+        state.listen_to_session(session_id, send).await;
+        storage.fail_next_queue_take();
+        let input = queue_input(
+            &state,
+            session_id,
+            thread.id,
+            TurnInput::text("waiting"),
+            None,
+        )
+        .await
+        .unwrap();
+        let turn_id = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut announced = false;
+            loop {
+                match receive.recv().await.unwrap() {
+                    ServerEvent::MessageQueued { queued, .. } if queued.id == input.id => {
+                        announced = true
+                    }
+                    ServerEvent::QueueDrained {
+                        turn_id,
+                        queued_ids,
+                        ..
+                    } if queued_ids.contains(&input.id) => {
+                        assert!(
+                            announced,
+                            "the view learns of a queue entry before its take"
+                        );
+                        break turn_id;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the failed take retries without another arrival");
+        assert_eq!(completed_turn_on(&state, thread.id).await.id, turn_id);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_escaped_native_error_gets_a_terminal_event_from_handoff() {
+        let storage = Arc::new(crate::test_support::MockStorage::new());
+        let (state, session_id) = crate::test_support::make_state_with_storage(
+            reply("partial answer"),
+            Arc::clone(&storage),
+        )
+        .await;
+        let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None)
+            .await
+            .unwrap();
+        let (send, mut receive) = mpsc::unbounded_channel();
+        state.listen_to_session(session_id, send).await;
+        storage.fail_next_response_write();
+        queue_input(
+            &state,
+            session_id,
+            thread.id,
+            TurnInput::text("wait for reply"),
+            None,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match receive.recv().await.unwrap() {
+                    ServerEvent::TurnComplete { .. } => panic!("reply write failed"),
+                    ServerEvent::TurnFailed {
+                        turn_id, message, ..
+                    } => {
+                        let turn = state.storage.get_turn(turn_id).await.unwrap().unwrap();
+                        assert_eq!(turn.state, TurnState::Failed);
+                        assert_eq!(turn.failure_message.as_deref(), Some(message.as_str()));
+                        assert!(message.contains("injected reply write failure"));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the escaped runtime error reaches the live view");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_submitter_dropped_after_its_row_is_committed_still_starts_the_drain() {
         let storage = Arc::new(crate::test_support::MockStorage::new());
         let (state, session_id) = crate::test_support::make_state_with_config_and_storage(
@@ -2422,11 +2514,19 @@ mod tests {
             })
             .await
             .unwrap();
+        let claim = state.turn_ownership.session(session_id).claim().await;
+        let arrival = state.queue_arrivals.lock().await;
+        let mut drain = std::pin::pin!(drain_claimed(&state, claim));
+        assert!(
+            futures::poll!(drain.as_mut()).is_pending(),
+            "the drain is waiting to take its rows"
+        );
         state
             .turn_shutdown_started
             .store(true, std::sync::atomic::Ordering::Release);
 
-        assert_eq!(drain_queue(&state, session_id).await.unwrap(), None);
+        drop(arrival);
+        assert_eq!(drain.await.unwrap(), None);
         assert!(!state.session_is_occupied(session_id).await);
         assert_eq!(
             state

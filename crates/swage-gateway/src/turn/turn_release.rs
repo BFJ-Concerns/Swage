@@ -35,14 +35,7 @@ pub(crate) async fn hand_off(
     owner: OwnedTurn,
     error: Option<&GatewayError>,
 ) -> Option<DrainPermission> {
-    let reason = state
-        .turn_ownership
-        .session(owner.session_id())
-        .failure_reason(owner.id())
-        .await
-        .unwrap_or_else(|| {
-            error.map_or_else(|| UNSETTLED_TURN_REASON.to_owned(), ToString::to_string)
-        });
+    let reason = error.map_or_else(|| UNSETTLED_TURN_REASON.to_owned(), ToString::to_string);
     let error = error
         .filter(|error| !matches!(error, GatewayError::TurnInProgress { .. }))
         .map(crate::websocket::classify_gateway_error);
@@ -90,7 +83,7 @@ async fn settle_handoff(
         .is_some_and(|turn| !turn.state.is_terminal())
     {
         let ending = owner.conclude(TurnState::Failed).await;
-        write_ending(state, turn_id, ending, reason).await?;
+        write_ending(state, owner.session_id(), turn_id, ending, reason).await?;
         recorded = state.storage.get_turn(turn_id).await?;
     }
     let Some(turn) = recorded else {
@@ -214,7 +207,7 @@ pub(crate) async fn record_failed_state(
         .session(session_id)
         .conclude_failure(turn_id, reason)
         .await;
-    write_ending(state, turn_id, turn_state.clone(), reason).await?;
+    write_ending(state, session_id, turn_id, turn_state.clone(), reason).await?;
     let recorded = state.storage.get_turn(turn_id).await?;
     Ok(recorded.map_or(turn_state, |turn| turn.state))
 }
@@ -223,12 +216,48 @@ pub(crate) async fn record_failed_state(
 /// `reason`, any other ending as it is.
 async fn write_ending(
     state: &AppState,
+    session_id: Uuid,
     turn_id: Uuid,
     ending: TurnState,
     reason: &str,
 ) -> Result<(), swage_core::StorageError> {
     match ending {
-        TurnState::Failed => state.storage.fail_turn(turn_id, reason).await,
+        TurnState::Failed => {
+            let failure = state
+                .turn_ownership
+                .session(session_id)
+                .failure(turn_id)
+                .await;
+            match failure {
+                Some(failure) if failure.inbound_veto => {
+                    let message_ids = state
+                        .storage
+                        .fail_inbound_veto(turn_id, &failure.reason)
+                        .await?;
+                    if !message_ids.is_empty() {
+                        state
+                            .send_to_session(
+                                session_id,
+                                &ServerEvent::MessagesRemoved {
+                                    session_id,
+                                    message_ids,
+                                },
+                            )
+                            .await;
+                    }
+                    Ok(())
+                }
+                failure => {
+                    state
+                        .storage
+                        .fail_turn(
+                            turn_id,
+                            failure.as_ref().map_or(reason, |failure| &failure.reason),
+                        )
+                        .await
+                }
+            }
+        }
         TurnState::Cancelled => {
             let arrivals = state.queue_arrivals.lock().await;
             if let Some(restored) = state.storage.restore_unadmitted_queue(turn_id).await? {
@@ -291,7 +320,7 @@ pub(crate) async fn record_terminal_state(
         .session(session_id)
         .conclude(turn_id, turn_state)
         .await;
-    write_ending(state, turn_id, turn_state.clone(), "").await?;
+    write_ending(state, session_id, turn_id, turn_state.clone(), "").await?;
     let recorded = state.storage.get_turn(turn_id).await?;
     Ok(recorded.map_or(turn_state, |turn| turn.state))
 }
@@ -324,63 +353,19 @@ pub(super) async fn end_on_required_step(
     Ok(settled)
 }
 
-/// What the conversation keeps of a message a plugin refused: the message
-/// itself is not recorded, so that it never reaches the agent's history.
-const REFUSED_INBOUND_ACCOUNT: &str = "Your message was refused before it reached the agent, and it was not kept in this conversation.";
-
-/// Fail a turn whose inbound message was refused, so that the refusal reads
-/// the same after a reload as it did live. The refused text is never
-/// recorded, so a platform account stands in the conversation where it would
-/// have been, and carries the turn's failed state and `explanation` — the
-/// error the open view was sent.
+/// Record the veto's terminal state and its notice in one transaction.
 pub(super) async fn record_inbound_refusal(
     state: &AppState,
     session_id: Uuid,
-    thread_id: Uuid,
     turn_id: Uuid,
-    agent_id: &str,
     explanation: &str,
 ) -> Result<(), GatewayError> {
-    // The account's view is read from the turn, so the turn is failed
-    // first, with `explanation` — or cancelled, where a Stop was
-    // acknowledged before the refusal, still keeping why.
-    // A write that fails here is retried, and reported, by the one below.
     let ending = state
         .turn_ownership
         .session(session_id)
-        .conclude_failure(turn_id, explanation)
+        .conclude_veto(turn_id, explanation)
         .await;
-    if ending != TurnState::Failed {
-        write_ending(state, turn_id, ending, explanation).await?;
-        return Ok(());
-    }
-    if let Err(error) = write_ending(state, turn_id, ending.clone(), explanation).await {
-        tracing::warn!(%turn_id, %error, "retrying the inbound refusal's terminal write");
-        write_ending(state, turn_id, ending, explanation).await?;
-    }
-    if let Err(error) = crate::service::append_platform_message(
-        state,
-        crate::service::PlatformMessage {
-            session_id,
-            thread_id,
-            turn_id: Some(turn_id),
-            agent_id: agent_id.to_owned(),
-            origin: swage_storage::MessageOrigin::Platform,
-            content: REFUSED_INBOUND_ACCOUNT.to_owned(),
-        },
-    )
-    .await
-    {
-        tracing::error!(%error, %turn_id, "failed to record the refused message's account");
-        let _ = crate::record_durability::record_reconstruction_gap(
-            state.storage.as_ref(),
-            Some(session_id),
-            turn_id,
-            "refusal_account",
-            &error,
-        )
-        .await;
-    }
+    write_ending(state, session_id, turn_id, ending, explanation).await?;
     Ok(())
 }
 
@@ -391,12 +376,9 @@ pub(super) async fn record_inbound_refusal(
 /// told what it became; a vetoed one is removed from the views, with the
 /// account a vetoed direct message leaves in its place. Answers the turn the
 /// message took, where it took one.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn refuse_queued_message(
     state: &AppState,
     session_id: Uuid,
-    thread_id: Uuid,
-    agent_id: &str,
     message_id: Uuid,
     refusal: &super::InboundRefusal,
     stop: &tokio_util::sync::CancellationToken,
@@ -433,18 +415,7 @@ pub(super) async fn refuse_queued_message(
                     },
                 )
                 .await;
-            crate::service::append_platform_message(
-                state,
-                crate::service::PlatformMessage {
-                    session_id,
-                    thread_id,
-                    turn_id: Some(turn_id),
-                    agent_id: agent_id.to_owned(),
-                    origin: swage_storage::MessageOrigin::Platform,
-                    content: REFUSED_INBOUND_ACCOUNT.to_owned(),
-                },
-            )
-            .await?;
+            announce_ending_rows(state, session_id, turn_id, false).await?;
         }
     }
     Ok(Some(turn_id))

@@ -682,6 +682,69 @@ async fn session_variable_read_failure_clears_active_turn() {
 }
 
 #[tokio::test]
+async fn failed_construction_is_only_announced_after_storage_recovers() {
+    let storage = Arc::new(MockStorage::new());
+    storage.fail_turn_state_writes();
+    let (state, session_id) = make_state_with_storage(Vec::new(), Arc::clone(&storage)).await;
+    let thread = crate::thread_selection::resolve_thread_for_session(
+        state.storage.as_ref(),
+        session_id,
+        None,
+    )
+    .await
+    .unwrap();
+    let (listener, mut events) = mpsc::unbounded_channel();
+    state.listen_to_session(session_id, listener).await;
+    let input = TurnInput::text("invalid configuration");
+    let Ok((turn, owner)) =
+        crate::turn::claim_person_turn(&state, session_id, Some(thread.id), &input).await
+    else {
+        panic!("the submitted turn should be admitted")
+    };
+    let id = turn.id;
+    let relay = crate::turn_queue::deliver_turn_to_session(&state, session_id, id).await;
+    let result = crate::turn::process_turn_with_existing_turn(
+        &state,
+        session_id,
+        Some(thread.id),
+        input,
+        relay,
+        Arc::new(Mutex::new(SubscriptionState::for_session_relay())),
+        Some(serde_json::json!({"type":17})),
+        None,
+        None,
+        crate::turn::TurnAuthority::Owned(owner),
+        TurnAttendance::Attended,
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(
+        storage.get_turn(id).await.unwrap().unwrap().state,
+        TurnState::Pending
+    );
+    assert!(
+        !std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+            event,
+            ServerEvent::Error { .. } | ServerEvent::TurnFailed { .. }
+        ))
+    );
+    storage.allow_turn_state_writes();
+    tokio::time::timeout(crate::test_support::HANG_BOUND, async {
+        loop {
+            if let ServerEvent::TurnFailed { message, .. } = events.recv().await.unwrap() {
+                let recorded = storage.get_turn(id).await.unwrap().unwrap();
+                assert_eq!(recorded.state, TurnState::Failed);
+                assert_eq!(recorded.failure_message.as_deref(), Some(message.as_str()));
+                assert!(!message.contains("injected"));
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the view sees the failure after recovery");
+}
+
+#[tokio::test]
 async fn failed_agent_build_marks_turn_failed_and_leaves_thread_usable() {
     let chunks = vec![
         StreamChunk::Delta {

@@ -91,6 +91,12 @@ impl TurnOwnership {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct TurnFailure {
+    pub reason: String,
+    pub inbound_veto: bool,
+}
+
 enum Slot {
     /// Free, naming the turn that last released it: only that turn's
     /// drain permission may claim it before anything else does.
@@ -106,7 +112,7 @@ enum Slot {
         turn_id: Uuid,
         token: CancellationToken,
         state: TurnState,
-        reason: Option<String>,
+        failure: Option<TurnFailure>,
     },
 }
 
@@ -238,17 +244,36 @@ impl SessionTurns {
     }
 
     pub async fn conclude_failure(&self, turn_id: Uuid, reason: &str) -> TurnState {
-        self.choose_ending(turn_id, TurnState::Failed, Some(reason))
-            .await
+        self.choose_ending(
+            turn_id,
+            TurnState::Failed,
+            Some(TurnFailure {
+                reason: reason.into(),
+                inbound_veto: false,
+            }),
+        )
+        .await
     }
 
-    pub async fn failure_reason(&self, turn_id: Uuid) -> Option<String> {
+    pub async fn conclude_veto(&self, turn_id: Uuid, reason: &str) -> TurnState {
+        self.choose_ending(
+            turn_id,
+            TurnState::Failed,
+            Some(TurnFailure {
+                reason: reason.into(),
+                inbound_veto: true,
+            }),
+        )
+        .await
+    }
+
+    pub(super) async fn failure(&self, turn_id: Uuid) -> Option<TurnFailure> {
         match &*self.slot.lock().await {
             Slot::Ending {
                 turn_id: ending,
-                reason,
+                failure,
                 ..
-            } if *ending == turn_id => reason.clone(),
+            } if *ending == turn_id => failure.clone(),
             _ => None,
         }
     }
@@ -257,7 +282,7 @@ impl SessionTurns {
         &self,
         turn_id: Uuid,
         proposed: TurnState,
-        cause: Option<&str>,
+        failure: Option<TurnFailure>,
     ) -> TurnState {
         let mut slot = self.slot.lock().await;
         match &*slot {
@@ -275,7 +300,7 @@ impl SessionTurns {
                     turn_id,
                     token: token.clone(),
                     state: state.clone(),
-                    reason: cause.map(str::to_owned),
+                    failure,
                 };
                 state
             }

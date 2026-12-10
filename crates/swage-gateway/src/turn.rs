@@ -1104,8 +1104,6 @@ async fn coordinate_turn(
         if let Some(refused_turn) = turn_release::refuse_queued_message(
             state,
             session_id,
-            thread_id,
-            &session.agent_id,
             message.id,
             refusal,
             &cancel_token,
@@ -1131,37 +1129,10 @@ async fn coordinate_turn(
         // A veto fails the turn and leaves an account in place of the
         // message, which is not kept: a queued message recorded for the turn
         // is removed, as a vetoed direct message is never recorded.
-        Err((queued, InboundRefusal::Vetoed(refusal))) => {
+        Err((_, InboundRefusal::Vetoed(refusal))) => {
             *unrecorded_input = None;
-            if let Some(message_id) = queued {
-                inbound_hooks::admission_write(
-                    &cancel_token,
-                    state.storage.settle_queued_input(
-                        prepared_turn_id,
-                        swage_storage::QueuedInputAdmission::Discarded,
-                    ),
-                )
+            record_inbound_refusal(state, session_id, prepared_turn_id, &refusal.to_string())
                 .await?;
-                // The views show the queued row as sent; it is not kept.
-                state
-                    .send_to_session(
-                        session_id,
-                        &swage_protocol::client::websocket::ServerEvent::MessagesRemoved {
-                            session_id,
-                            message_ids: vec![message_id],
-                        },
-                    )
-                    .await;
-            }
-            record_inbound_refusal(
-                state,
-                session_id,
-                thread_id,
-                prepared_turn_id,
-                &session.agent_id,
-                &refusal.to_string(),
-            )
-            .await?;
             return Err(refusal);
         }
     };
@@ -1823,6 +1794,13 @@ async fn coordinate_turn(
                     .unwrap_or_else(|error| error.into_inner())
                     .schema_exhaustion = Some(final_reply);
             }
+            if !matches!(state.storage.get_turn(turn_id.unwrap_or(prepared_turn_id)).await,
+                Ok(Some(turn)) if turn.state.is_terminal())
+            {
+                escaped_error = Some(GatewayError::RuntimeError(
+                    "output schema validation failed".into(),
+                ));
+            }
             // The agent already emitted AgentEvent::OutputSchemaFailed through
             // the event channel (forwarded above). Log for server visibility but
             // do not send an additional error to the client.
@@ -1849,15 +1827,19 @@ async fn coordinate_turn(
             let failed_turn_id = turn_id.unwrap_or(prepared_turn_id);
             // The agent never reached its own ending, so the turn is ended
             // here; a turn the agent had already ended keeps that ending.
-            if let Err(error) = state.storage.fail_turn(failed_turn_id, &message).await {
-                tracing::error!(%error, turn_id = %failed_turn_id, "failed to mark a turn whose agent task panicked as failed");
-                record_integrity_lost
-                    .get_or_insert(format!("the turn's failure could not be recorded: {error}"));
+            match record_failed_state(state, session_id, failed_turn_id, &message).await {
+                Ok(TurnState::Failed) => {
+                    let _ = ws_tx.send(ServerEvent::Error {
+                        code: "internal_error".into(),
+                        message,
+                    });
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::error!(%error, %failed_turn_id, "failed to record the turn's panic");
+                    escaped_error = Some(GatewayError::RuntimeError(message));
+                }
             }
-            let _ = ws_tx.send(ServerEvent::Error {
-                code: "internal_error".to_string(),
-                message,
-            });
         }
     }
 

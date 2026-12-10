@@ -854,6 +854,17 @@ pub trait MessageStore: Send + Sync {
         admission: QueuedInputAdmission,
     ) -> Result<(), StorageError>;
 
+    /// Commit a veto's ending, transcript notice and removal of awaiting inputs together.
+    async fn fail_inbound_veto(
+        &self,
+        _turn_id: Uuid,
+        _reason: &str,
+    ) -> Result<Vec<Uuid>, StorageError> {
+        Err(StorageError::QueryFailed(
+            "atomic inbound veto is unsupported".into(),
+        ))
+    }
+
     /// Give one queued message that admission refused the failed turn of its
     /// own a refused direct message has, so the turn that drained it goes on
     /// with the rest: a failed turn on the same thread, attended as the
