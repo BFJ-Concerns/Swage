@@ -17,6 +17,7 @@ pub mod message;
 pub mod observation;
 pub mod orientation_card;
 pub mod plugin;
+mod prepared;
 pub mod provider_round;
 mod record_masking;
 mod release_steps;
@@ -46,6 +47,7 @@ use rusqlite::{Connection, ErrorCode};
 use swage_core::StorageError;
 use tokio::sync::Mutex;
 
+pub use prepared::{CommittedStore, PreparedStore};
 use schema::ensure_schema;
 use standing::Standing;
 
@@ -93,12 +95,15 @@ impl SqliteStorage {
         Self::open_among(path, release_steps::CARRIED)
     }
 
-    /// [`Self::open`], carrying forward from the releases `carried`.
-    fn open_among(path: &Path, carried: &[release_steps::Release]) -> Result<Self, StorageError> {
-        Self::carry_among(path, carried)?;
-        let conn =
-            Connection::open(path).map_err(|e| StorageError::ConnectionFailed(e.to_string()))?;
-        Self::configure_and_open(conn)
+    /// [`Self::open`], carrying forward from the releases `carried`: the
+    /// steps of `prepared`, taken in one call.
+    fn open_among(
+        path: &Path,
+        carried: &'static [release_steps::Release],
+    ) -> Result<Self, StorageError> {
+        PreparedStore::among(path, carried, |_| {})?
+            .commit()?
+            .open()
     }
 
     /// Bring the store at `path` to this build's form without opening it for
@@ -108,33 +113,7 @@ impl SqliteStorage {
     /// with no byte written, as [`Self::open`] refuses it. The caller holds
     /// the store's data root, as for [`Self::open`].
     pub fn carry_forward(path: &Path) -> Result<Option<&'static str>, StorageError> {
-        Self::carry_among(path, release_steps::CARRIED)
-    }
-
-    fn carry_among<'a>(
-        path: &Path,
-        carried: &'a [release_steps::Release],
-    ) -> Result<Option<&'a str>, StorageError> {
-        match standing::read(path, carried)? {
-            standing @ (Standing::Empty | Standing::Current) => {
-                // What a carry cut off left is no use, and would read as a
-                // carry under way.
-                carry::discard_transient(path).map_err(|carry::Failure(reason)| {
-                    StorageError::ConnectionFailed(format!(
-                        "an earlier carry's files beside the store could not be removed: {reason}"
-                    ))
-                })?;
-                if standing == Standing::Empty {
-                    create_private_file(path)
-                        .map_err(|e| StorageError::ConnectionFailed(e.to_string()))?;
-                }
-                Ok(None)
-            }
-            Standing::ReleaseSchema(release) => {
-                carry::forward(path, carried, release)?;
-                Ok(Some(carried[release].version))
-            }
-        }
+        Ok(Self::prepare(path, |_| {})?.commit()?.carried_from())
     }
 
     /// Whether [`Self::open`] would take the store at `path`, read without

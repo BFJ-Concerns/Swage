@@ -44,51 +44,109 @@ use super::release_steps::{Release, Step};
 use super::{schema, standing};
 
 /// Carry the store at `path`, made by the release at `from` in `carried`,
-/// through each later release's form to this build's.
+/// through each later release's form to this build's: both halves of
+/// [`Built`] in one call, as the test of a release's step takes them.
+#[cfg(test)]
 pub(super) fn forward(path: &Path, carried: &[Release], from: usize) -> Result<(), StorageError> {
     forward_to(path, carried, from, schema::SCHEMA)
 }
 
 /// [`forward`] to the form `current` defines.
+#[cfg(test)]
 fn forward_to(
     path: &Path,
     carried: &[Release],
     from: usize,
     current: &str,
 ) -> Result<(), StorageError> {
-    let release = carried[from].version;
-    discard_transient(path).map_err(|Failure(reason)| {
-        StorageError::SchemaFailed(format!(
-            "an earlier carry's files beside the store could not be removed: {reason}"
-        ))
-    })?;
-    let built = build_all(path, carried, from, current).map_err(|Failure(reason)| {
-        // The files a failed carry built are no use to the next attempt.
-        let _ = discard_transient(path);
-        StorageError::SchemaFailed(format!(
-            "the store could not be carried forward from release {release}, and is as that release left it: {reason}"
-        ))
-    })?;
-    let switched = switch(path, &built);
-    // Nothing a carry built is needed once the switch has run, whatever
-    // became of it.
-    let _ = discard_transient(path);
-    switched.map_err(|Failure(reason)| {
-        StorageError::SchemaFailed(format!(
-            "the store carried forward from release {release} could not replace it, and keeps every row it held: {reason}"
-        ))
-    })?;
-    for release in &carried[from..] {
-        for left in release.step.left_behind {
-            tracing::info!(
-                release = release.version,
-                what = left.what,
-                because = left.because,
-                "left behind in the release's store, by its step"
-            );
-        }
+    Built::of(path, carried, from, current)?.switch()
+}
+
+/// The store at a path rebuilt in this build's form, in files beside it,
+/// and not yet put in its place: the first half of a carry. The store
+/// itself is as its release left it, and stays so where this is dropped,
+/// which removes what was built. [`Built::switch`] is the second half, and
+/// the only thing that changes the store.
+pub(super) struct Built<'a> {
+    store: PathBuf,
+    carried: &'a [Release],
+    from: usize,
+    built: PathBuf,
+}
+
+impl<'a> Built<'a> {
+    /// Rebuild the store at `path`, made by the release at `from` in
+    /// `carried`, in this build's form.
+    pub(super) fn forward(
+        path: &Path,
+        carried: &'a [Release],
+        from: usize,
+    ) -> Result<Self, StorageError> {
+        Self::of(path, carried, from, schema::SCHEMA)
     }
-    Ok(())
+
+    /// [`Built::forward`] to the form `current` defines.
+    fn of(
+        path: &Path,
+        carried: &'a [Release],
+        from: usize,
+        current: &str,
+    ) -> Result<Self, StorageError> {
+        let release = carried[from].version;
+        discard_transient(path).map_err(|Failure(reason)| {
+            StorageError::SchemaFailed(format!(
+                "an earlier carry's files beside the store could not be removed: {reason}"
+            ))
+        })?;
+        let built = build_all(path, carried, from, current).map_err(|Failure(reason)| {
+            // The files a failed carry built are no use to the next attempt.
+            let _ = discard_transient(path);
+            StorageError::SchemaFailed(format!(
+                "the store could not be carried forward from release {release}, and is as that release left it: {reason}"
+            ))
+        })?;
+        Ok(Self {
+            store: path.to_path_buf(),
+            carried,
+            from,
+            built,
+        })
+    }
+
+    /// The release whose store this was built from.
+    pub(super) fn release(&self) -> &'a str {
+        self.carried[self.from].version
+    }
+
+    /// Put the built store in the release's place. The store is this
+    /// build's once this returns `Ok`, and is as its release left it where
+    /// this fails; what was built is removed either way, as this is dropped.
+    pub(super) fn switch(self) -> Result<(), StorageError> {
+        let release = self.release();
+        switch(&self.store, &self.built).map_err(|Failure(reason)| {
+            StorageError::SchemaFailed(format!(
+                "the store carried forward from release {release} could not replace it, and keeps every row it held: {reason}"
+            ))
+        })?;
+        for release in &self.carried[self.from..] {
+            for left in release.step.left_behind {
+                tracing::info!(
+                    release = release.version,
+                    what = left.what,
+                    because = left.because,
+                    "left behind in the release's store, by its step"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Built<'_> {
+    /// Nothing a carry built is needed once it is switched in or given up.
+    fn drop(&mut self) {
+        let _ = discard_transient(&self.store);
+    }
 }
 
 /// Why a rebuild did not finish.
@@ -1078,17 +1136,18 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = store_in(directory.path(), RELEASE_FORM, RELEASE_ROWS, true);
         let before = files(directory.path());
-        let failing = &[Release {
+        const FAILING: &[Release] = &[Release {
+            version: RELEASE[0].version,
+            definitions: RELEASE_FORM,
             step: &Step {
                 left_behind: RETIRED,
                 afterwards: "INSERT INTO sessions (id, topic_id, agent_id, created_at, updated_at)
                              VALUES ('stray', 'no-topic', 'agent-1', 'x', 'x');",
                 ..Step::BY_NAME
             },
-            ..RELEASE[0]
         }];
 
-        let error = SqliteStorage::open_among(&path, failing)
+        let error = SqliteStorage::open_among(&path, FAILING)
             .err()
             .expect("refused");
 

@@ -50,7 +50,7 @@ pub use model::{
     WorkflowRunHoldRecord, WorkflowRunHoldRejectionRecord, WorkflowRunModels, WorkflowRunRecord,
     WorkflowRunWorkerPlacement, WorkflowScriptRecord, WorkflowScriptVersion, WorkspaceAttachment,
 };
-pub use sqlite::SqliteStorage;
+pub use sqlite::{CommittedStore, PreparedStore, SqliteStorage};
 pub use store::{
     AgentDefinitionStore, AgentMessageStore, ApprovalStore, AttachmentStore, AuditStore,
     BackgroundJobStore, ChannelLinkStore, ChannelQueueStore, CitationStore, ContextSnapshotStore,
