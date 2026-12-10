@@ -750,7 +750,8 @@ its default effort as **Off** or **On** (On is saved as `medium`, and a
 level saved earlier is kept and shown as On), `model_list` gives it `effort_switches_reasoning: true`
 beside `effort_levels: ["off"]` and `model_provider` gives it
 `effort_switches_reasoning: true`, a workflow call's attempt records no level for
-it, and a call's `minEffort` refuses it unless the floor is `off`. A
+it, and a call that sets an effort other than `off` is refused by any
+`minEffort` above `off`. A
 listing's default for a switch is kept, and `model_provider` lists a
 default effort as a turn starting on the model is served it: a level the
 model lacks as its clamp, and null beside its source where no request
