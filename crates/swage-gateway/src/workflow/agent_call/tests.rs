@@ -2002,6 +2002,23 @@ async fn a_call_below_its_effort_floor_is_refused_and_journalled() {
         ],
         can_disable: false,
     });
+    // A model whose only control is a switch reasons at its own depth when
+    // switched on, which serves no named level.
+    let switched = &mut config
+        .models
+        .entries
+        .get_mut("fallback")
+        .expect("fallback model")
+        .capabilities;
+    switched.effort = Some(swage_core::EffortCapability::Switch);
+    switched.effort_parameters = Some(swage_config::EffortParameters {
+        level: None,
+        switch: Some(swage_protocol::client::settings::RequestParameter {
+            key: "enable_thinking".into(),
+            placement: swage_protocol::client::settings::ParameterPlacement::ChatTemplateKwargs,
+        }),
+        off_level: None,
+    });
     let provider = Arc::new(ScriptedRecordingProvider {
         outputs: std::sync::Mutex::new(vec![scripted_text_output("served")].into()),
         requests: std::sync::Mutex::new(Vec::new()),
@@ -2016,9 +2033,13 @@ async fn a_call_below_its_effort_floor_is_refused_and_journalled() {
     );
     let source = r#"
         const refusals = [];
-        for (const options of [{ effort: "max", minEffort: "xhigh" }, { minEffort: "low" }]) {
+        for (const options of [
+            { model: "pinned", effort: "max", minEffort: "xhigh" },
+            { model: "pinned", minEffort: "low" },
+            { model: "fallback", effort: "high", minEffort: "low" },
+        ]) {
             try {
-                await agent("answer", { agent: "gateway", model: "pinned", ...options });
+                await agent("answer", { agent: "gateway", ...options });
             } catch (error) {
                 refusals.push(`${error.name}: ${error.message}`);
             }
@@ -2066,10 +2087,11 @@ async fn a_call_below_its_effort_floor_is_refused_and_journalled() {
                 "refusals": [
                     "EffortFloorError: the call accepts no effort below xhigh (minEffort), but model 'pinned' would serve max as high",
                     "EffortFloorError: the call accepts no effort below low (minEffort), but no effort is set for the call and model 'pinned' has no default effort",
+                    "EffortFloorError: the call accepts no effort below low (minEffort), but model 'fallback' takes no effort level: high switches its reasoning on at its own depth",
                 ],
                 "answer": "served",
             })),
-            vec![false, false, true],
+            vec![false, false, false, true],
             1,
             0
         ),
@@ -2090,7 +2112,7 @@ async fn a_call_below_its_effort_floor_is_refused_and_journalled() {
         .filter_map(|entry| entry.error_message.as_deref())
         .filter(|error| error.contains("EffortFloorError"))
         .count();
-    assert_eq!(refused, 2, "each refusal is journalled with its call");
+    assert_eq!(refused, 3, "each refusal is journalled with its call");
     assert_eq!(
         storage
             .list_sessions_by_agent_id("gateway")

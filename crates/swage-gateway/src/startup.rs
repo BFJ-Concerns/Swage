@@ -1562,9 +1562,14 @@ fn concrete_provider(
         swage_config::Protocol::Anthropic => Box::new(
             swage_provider::anthropic::AnthropicProvider::from_config(provider_config),
         ),
-        swage_config::Protocol::OpenAi | swage_config::Protocol::OpenRouter => Box::new(
+        swage_config::Protocol::OpenAi => Box::new(
             swage_provider::openai::OpenAiProvider::from_config(provider_config),
         ),
+        swage_config::Protocol::OpenRouter => {
+            Box::new(swage_provider::openai::OpenAiProvider::from_config(
+                provider_config.with_own_reasoning_switch(true),
+            ))
+        }
         swage_config::Protocol::OpenAiResponses => Box::new(
             swage_provider::responses::ResponsesProvider::from_config(provider_config),
         ),
