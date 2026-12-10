@@ -239,16 +239,16 @@ mod tests {
     }
 
     #[test]
-    fn optional_queries_and_string_paths_render_into_the_client_function() {
+    fn nullable_queries_and_string_paths_render_into_the_client_function() {
         let rendered = render();
         assert!(rendered.contains(
-            "export async function discoverProviderModels(id: string, q?: string): Promise<ModelDiscoveryResponse>"
+            "export async function discoverProviderModels(id: string, q?: string | null): Promise<ModelDiscoveryResponse>"
         ));
         assert!(rendered.contains(
-            "export async function discoverDraftProviderModels(id: string, body: SaveProviderSettings, q?: string): Promise<ModelDiscoveryResponse>"
+            "export async function discoverDraftProviderModels(id: string, body: SaveProviderSettings, q?: string | null): Promise<ModelDiscoveryResponse>"
         ));
         assert!(rendered.contains(
-            "if (q !== undefined) query.set(\"q\", q);\n  const suffix = query.size === 0 ? \"\" : `?${query}`;\n  return request<ModelDiscoveryResponse>(\"GET\", `/api/settings/providers/${encodeURIComponent(id)}/models${suffix}`);"
+            "if (q != null) query.set(\"q\", q);\n  const suffix = query.size === 0 ? \"\" : `?${query}`;\n  return request<ModelDiscoveryResponse>(\"GET\", `/api/settings/providers/${encodeURIComponent(id)}/models${suffix}`);"
         ));
     }
 
