@@ -893,21 +893,28 @@ pub(crate) async fn change_catalogue_with_keys(
     runtime_config.runtime = next_runtime;
 
     // What a topic's or agent's own model row may set depends on its
-    // provider's protocol, so a protocol change is judged against those
-    // files too, where the catalogue validation above sees only the
-    // install's own.
-    let protocol_changed = runtime_config
-        .providers
+    // provider's protocol, and such a file may name a provider or model
+    // the install defines, so a protocol change or a removal is judged
+    // against those files too, where the catalogue validation above sees
+    // only the install's own.
+    let protocol_changed_or_removed =
+        previous_config
+            .providers
+            .entries
+            .iter()
+            .any(|(id, previous)| {
+                runtime_config
+                    .providers
+                    .entries
+                    .get(id)
+                    .is_none_or(|provider| previous.protocol != provider.protocol)
+            });
+    let model_removed = previous_config
+        .models
         .entries
-        .iter()
-        .any(|(id, provider)| {
-            previous_config
-                .providers
-                .entries
-                .get(id)
-                .is_some_and(|previous| previous.protocol != provider.protocol)
-        });
-    if protocol_changed {
+        .keys()
+        .any(|key| !runtime_config.models.entries.contains_key(key));
+    if protocol_changed_or_removed || model_removed {
         let refused =
             scope_files::files_refused_after(&state.config_root, &previous_config, &runtime_config);
         if !refused.is_empty() {

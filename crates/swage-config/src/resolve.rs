@@ -170,12 +170,19 @@ fn resolve_layers(
         ),
         None => (String::new(), Vec::new(), Vec::new()),
     };
+    // Each layer file loaded over a running base, with its place in the
+    // chain, so a catalogue refusal can be named against the file that
+    // brought it.
+    let mut overlay_files: Vec<(usize, PathBuf)> = Vec::new();
     for (level, directory) in layers {
         let path = directory.join("config.toml");
         match load_config_layer(&path, level) {
             Ok(Some(partial)) => {
                 has_layer_config = true;
                 config_chain.push(partial);
+                if has_base {
+                    overlay_files.push((config_chain.len(), path.clone()));
+                }
                 if *level != HierarchyLevel::Global {
                     problems.extend(scoped_overlay_problems(&config_chain, &path));
                 }
@@ -208,13 +215,18 @@ fn resolve_layers(
         return Err(ConfigError::new(problems));
     }
 
+    let overlay_chain = (!overlay_files.is_empty()).then(|| config_chain.clone());
     let mut resolved = merge::resolve(merge::merge_chain(config_chain));
     // A running base is already resolved, and can also be supplied directly
     // by an in-process caller. Only a configuration file can change its
     // catalogue: instruction-only overlays must take that base as given.
     if !has_base || has_layer_config {
-        let reference_problems = validation::validate_resolved_catalog_references(&resolved, root);
+        let mut reference_problems =
+            validation::validate_resolved_catalog_references(&resolved, root);
         if !reference_problems.is_empty() {
+            if let Some(chain) = overlay_chain {
+                name_layer_files(&mut reference_problems, &chain, &overlay_files, root);
+            }
             return Err(ConfigError::new(reference_problems));
         }
     }
@@ -241,6 +253,37 @@ fn resolve_layers(
     resolved.instruction_sources.extend(layer_sources);
 
     Ok(resolved)
+}
+
+/// Name each catalogue refusal of an overlay against the layer file that
+/// brought it: the first file in `files` (each with the length of `chain`
+/// that ends with it) whose chain, resolved alone, already refuses it. A
+/// refusal the running base alone held keeps naming the data root.
+fn name_layer_files(
+    problems: &mut [ConfigProblem],
+    chain: &[PartialConfig],
+    files: &[(usize, PathBuf)],
+    root: &Path,
+) {
+    let key = |problem: &ConfigProblem| (problem.field_path.clone(), problem.kind.to_string());
+    let introduced: Vec<(&PathBuf, Vec<_>)> = files
+        .iter()
+        .map(|(length, file)| {
+            let partial = merge::merge_chain(chain[..*length].to_vec());
+            let refused =
+                validation::validate_resolved_catalog_references(&merge::resolve(partial), root);
+            (file, refused.iter().map(key).collect())
+        })
+        .collect();
+    for problem in problems {
+        let problem_key = key(problem);
+        if let Some((file, _)) = introduced
+            .iter()
+            .find(|(_, refused)| refused.contains(&problem_key))
+        {
+            problem.file_path = (*file).clone();
+        }
+    }
 }
 
 /// What the chain's last layer makes the declared sections refuse once
