@@ -90,7 +90,7 @@ use crate::tool::Tool;
 /// A tool that declares no action argument is asked about as a whole. A
 /// tool that declares one is asked about the action that argument names. A
 /// call of such a tool that names no action, or names it with something
-/// other than a string, is asked about as the empty action: its schema
+/// other than a listed string, is asked about as the empty action: its schema
 /// decides whether it runs, and an answer to it covers no call that names
 /// an action.
 pub fn approval_subject(tool: &dyn Tool, params: &Value) -> QuestionSubject {
@@ -98,6 +98,10 @@ pub fn approval_subject(tool: &dyn Tool, params: &Value) -> QuestionSubject {
         params
             .get(argument)
             .and_then(Value::as_str)
+            .filter(|action| {
+                swage_core::action_argument::listed_actions(&tool.parameters(), argument)
+                    .is_ok_and(|listed| listed.contains(action))
+            })
             .unwrap_or_default()
             .to_owned()
     });
@@ -308,6 +312,10 @@ mod tests {
         let unnamed = approval_subject(&PageAct, &json!({"ref": "e4"}));
         assert_eq!(unnamed, action(""));
         assert_eq!(approval_subject(&PageAct, &json!({"action": 3})), unnamed);
+        assert_eq!(
+            approval_subject(&PageAct, &json!({"action": "unlisted input"})),
+            unnamed
+        );
         assert!(!unnamed.covers(&action("click")));
     }
 }

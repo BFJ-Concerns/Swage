@@ -90,7 +90,11 @@ impl Tool for PageActTool {
         Some("action")
     }
     fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({"type": "object"})
+        serde_json::json!({
+            "type": "object",
+            "properties": {"action": {"enum": ["click", "type"]}},
+            "required": ["action"]
+        })
     }
     async fn execute(
         &self,

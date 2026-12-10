@@ -121,7 +121,7 @@ pub struct ToolDeclaration {
     /// `swage_core::action_argument` defines: the argument is required, and
     /// its `enum` holds the action names. The embedder's tool wrapper
     /// returns this name as the tool's own declaration.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_argument: Option<String>,
     /// The JSON Schema object of the tool's parameters.
     pub parameters: serde_json::Value,
@@ -981,6 +981,12 @@ mod tests {
         );
         let whole = PluginManifest::parse(ECHO).expect("parses");
         assert_eq!(whole.provides.tools[0].action_argument, None);
+        let stored = serde_json::to_value(whole).expect("serialises");
+        assert!(
+            stored["provides"]["tools"][0]
+                .get("action_argument")
+                .is_none()
+        );
     }
 
     #[test]

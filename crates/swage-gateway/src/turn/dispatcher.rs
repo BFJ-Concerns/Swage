@@ -145,8 +145,6 @@ pub(super) async fn session_tool_surface(
         .as_ref()
         .is_none_or(|device| device.kind == crate::device::DeviceKind::Local)
     {
-        // The plugin tools this decides on are not registered yet, and a
-        // plugin's tool is asked about as a whole.
         let permissions = build_permission_config(
             config,
             &state.active_config(),
@@ -163,7 +161,14 @@ pub(super) async fn session_tool_surface(
                 topic_id,
                 attribution,
                 conversation_position,
-                |name| tool_permission_offers(&permissions, &protocol, name),
+                |name, by_action| {
+                    tool_permission_offers_with_answer(
+                        &permissions,
+                        &protocol,
+                        name,
+                        !by_action && remembered_answers.cover_whole_tool(name),
+                    )
+                },
             )
             .await;
     }
@@ -1704,7 +1709,7 @@ impl DelegatedTools {
                         turn_id: Some(turn_id),
                     }),
                     conversation_position,
-                    |name| {
+                    |name, _| {
                         tool_permission_offers(&self.environment.permissions, &self.protocol, name)
                     },
                 )
@@ -2099,11 +2104,20 @@ fn tool_permission_offers(
     protocol: &swage_config::Protocol,
     name: &str,
 ) -> bool {
+    tool_permission_offers_with_answer(permissions, protocol, name, false)
+}
+
+fn tool_permission_offers_with_answer(
+    permissions: &swage_tool::permission::PermissionConfig,
+    protocol: &swage_config::Protocol,
+    name: &str,
+    whole_tool_answer: bool,
+) -> bool {
     use swage_tool::permission::{PermissionCheckResult, check_permission};
     match check_permission(permissions, name) {
         Ok(PermissionCheckResult::Allowed) => true,
         Ok(PermissionCheckResult::RequiresApproval { .. }) => {
-            *protocol != swage_config::Protocol::Codex
+            whole_tool_answer || *protocol != swage_config::Protocol::Codex
         }
         Err(_) => false,
     }
