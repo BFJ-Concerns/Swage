@@ -429,7 +429,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn conversation_inherits_and_persists_model_default_effort() {
+    async fn conversation_leaves_the_installation_default_for_its_first_turn() {
         let config_root = tempfile::tempdir().expect("config root");
         let (svc, storage) = make_definition_service();
         let mut config = swage_config::ResolvedConfig::default();
@@ -449,18 +449,20 @@ mod tests {
             .unwrap();
 
         let session = storage.get_session(response.id).await.unwrap().unwrap();
-        assert_eq!(session.metadata.unwrap()["effort"], "medium");
+        assert!(response.selected_model_id.is_none());
+        assert!(session.selected_model_id.is_none());
+        assert!(session.metadata.is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn conversation_topic_effort_uses_retained_config_root() {
+    async fn an_explicit_model_takes_its_effort_from_the_retained_config_root() {
         // A topicless conversation resolves under the general scope, whose
         // cascade is Global → Agent: the agent overlay beneath general/ is the
         // layer that can override the global model's effort.
         let retained_root = tempfile::tempdir().expect("retained config root");
-        let topic_dir =
+        let agent_dir =
             swage_core::ScopeLocation::General.agent_dir(retained_root.path(), "gateway");
-        std::fs::create_dir_all(&topic_dir).expect("create agent overlay directory");
+        std::fs::create_dir_all(&agent_dir).expect("create agent overlay directory");
         std::fs::write(
             retained_root.path().join("config.toml"),
             r#"
@@ -482,16 +484,16 @@ capabilities.effort = { control = "levels", levels = ["low", "high"], can_disabl
         )
         .expect("write global config");
         std::fs::write(
-            topic_dir.join("config.toml"),
+            agent_dir.join("config.toml"),
             r#"
 [models.entries.model-a]
 provider_id = "test"
-model_id = "topic-model"
+model_id = "agent-model"
 default_effort = "high"
 capabilities.effort = { control = "levels", levels = ["low", "high"], can_disable = false }
 "#,
         )
-        .expect("write topic config");
+        .expect("write agent config");
 
         let (svc, storage) = make_definition_service();
         let response = svc
@@ -500,7 +502,7 @@ capabilities.effort = { control = "levels", levels = ["low", "high"], can_disabl
                     .expect("load running global configuration"),
                 retained_root.path().to_path_buf(),
             )
-            .create_conversation_from_request(CreateConversationRequest::default())
+            .create_conversation_with_model(Some("model-a".into()))
             .await
             .unwrap();
 
@@ -572,11 +574,13 @@ capabilities.effort = { control = "levels", levels = ["low", "high"], can_disabl
             .unwrap();
 
         let session = storage.get_session(response.id).await.unwrap().unwrap();
+        assert_eq!(response.selected_model_id.as_deref(), Some("model-a"));
+        assert_eq!(session.selected_model_id.as_deref(), Some("model-a"));
         assert_eq!(session.metadata.unwrap()["effort"], "medium");
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn conversation_with_unknown_model_omits_effort() {
+    async fn an_unknown_explicit_model_refuses_creation_in_general_and_in_a_topic() {
         let config_root = tempfile::tempdir().expect("config root");
         let (svc, storage) = make_definition_service();
         let mut config = swage_config::ResolvedConfig::default();
@@ -589,18 +593,40 @@ capabilities.effort = { control = "levels", levels = ["low", "high"], can_disabl
             },
         );
 
-        let response = svc
-            .with_config(config, config_root.path().to_path_buf())
-            .create_conversation_with_model(Some("unknown-model".to_string()))
-            .await
-            .unwrap();
+        let general = storage.general_scope().await.unwrap();
+        let topic = TopicStore::create(
+            storage.as_ref(),
+            swage_storage::NewTopic {
+                name: "Research".into(),
+                slug: "research".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let svc = svc.with_config(config, config_root.path().to_path_buf());
+        let request = CreateConversationRequest {
+            selected_model_id: Some("unknown-model".into()),
+            ..Default::default()
+        };
 
-        let session = storage.get_session(response.id).await.unwrap().unwrap();
-        assert!(session.metadata.is_none());
+        let general_result = svc.create_conversation_from_request(request.clone()).await;
+        let topic_result = svc
+            .create_session_in_topic_from_request(topic.id, request)
+            .await;
+        for result in [general_result, topic_result] {
+            assert!(
+                matches!(&result, Err(GatewayError::ValidationError(message))
+                    if message.contains("unknown model 'unknown-model'") && message.contains("model-a")),
+                "{result:?}"
+            );
+        }
+        for scope_id in [general.id, topic.id] {
+            assert!(storage.list_by_topic(scope_id).await.unwrap().is_empty());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn conversation_inherits_agent_models_default_effort() {
+    async fn conversation_leaves_a_named_agents_model_and_effort_for_its_first_turn() {
         let config_root = tempfile::tempdir().expect("config root");
         let (svc, storage) = make_definition_service();
         let mut agent = definition("researcher", None);
@@ -635,7 +661,10 @@ capabilities.effort = { control = "levels", levels = ["low", "high"], can_disabl
             .unwrap();
 
         let session = storage.get_session(response.id).await.unwrap().unwrap();
-        assert_eq!(session.metadata.unwrap()["effort"], "high");
+        assert_eq!(session.agent_id, "researcher");
+        assert!(response.selected_model_id.is_none());
+        assert!(session.selected_model_id.is_none());
+        assert!(session.metadata.is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]

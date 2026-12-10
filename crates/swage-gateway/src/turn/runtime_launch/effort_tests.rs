@@ -15,15 +15,16 @@ async fn capture_provider_effort_for_session(
     metadata: Option<serde_json::Value>,
     config: swage_config::ResolvedConfig,
 ) -> Option<swage_core::Effort> {
-    Box::pin(capture_provider_effort_for_selected_model(
-        metadata, None, config,
+    Box::pin(capture_provider_effort_for_model(
+        metadata, None, None, config,
     ))
     .await
 }
 
-async fn capture_provider_effort_for_selected_model(
+async fn capture_provider_effort_for_model(
     metadata: Option<serde_json::Value>,
     selected_model_id: Option<String>,
+    requested_model: Option<String>,
     config: swage_config::ResolvedConfig,
 ) -> Option<swage_core::Effort> {
     let chunks = vec![
@@ -52,7 +53,7 @@ async fn capture_provider_effort_for_selected_model(
     );
 
     let (tx, _rx) = mpsc::unbounded_channel();
-    process_turn(
+    crate::turn::process_turn_with_existing_turn_and_focus_and_model(
         &state,
         session_id,
         None,
@@ -60,6 +61,12 @@ async fn capture_provider_effort_for_selected_model(
         tx,
         Arc::new(Mutex::new(SubscriptionState::new(true))),
         None,
+        None,
+        None,
+        crate::turn::TurnAuthority::New(None),
+        crate::turn::TurnAttendance::Attended,
+        None,
+        requested_model,
     )
     .await
     .expect("turn ok");
@@ -124,9 +131,10 @@ async fn process_turn_uses_selected_model_default_effort_without_session_metadat
     );
 
     assert_eq!(
-        Box::pin(capture_provider_effort_for_selected_model(
+        Box::pin(capture_provider_effort_for_model(
             None,
             Some("model-b".to_string()),
+            None,
             config,
         ))
         .await,
@@ -135,7 +143,7 @@ async fn process_turn_uses_selected_model_default_effort_without_session_metadat
 }
 
 #[tokio::test]
-async fn process_turn_uses_aliased_model_default_effort_without_session_metadata() {
+async fn process_turn_uses_the_default_effort_of_an_explicit_alias() {
     let mut config = swage_config::ResolvedConfig::default();
     config.models.default = "model-a".to_string();
     config.models.entries.insert(
@@ -155,8 +163,9 @@ async fn process_turn_uses_aliased_model_default_effort_without_session_metadata
     );
 
     assert_eq!(
-        Box::pin(capture_provider_effort_for_selected_model(
+        Box::pin(capture_provider_effort_for_model(
             None,
+            Some("model-a".to_string()),
             Some("friendly-b".to_string()),
             config,
         ))
