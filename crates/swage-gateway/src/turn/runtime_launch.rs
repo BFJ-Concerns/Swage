@@ -103,6 +103,22 @@ pub(crate) fn output_limit_for_model(
     provider: &dyn swage_provider::LlmProvider,
 ) -> Option<swage_core::ResolvedOutputLimit> {
     let model = config.models.entries.get(catalogue_entry);
+    model_output_limit(
+        caller,
+        model,
+        provider.output_limit(model.map_or(catalogue_entry, |model| &model.model_id)),
+    )
+}
+
+/// The rule [`output_limit_for_model`] applies, given the provider
+/// adapter's answer for the model (`adapter`): the caller's own value,
+/// else `model`'s declaration, else its listing's, else the adapter's.
+/// Whatever reports the limit a model is served with reads it here.
+pub(crate) fn model_output_limit(
+    caller: Option<u32>,
+    model: Option<&swage_config::ModelEndpointConfig>,
+    adapter: Option<u32>,
+) -> Option<swage_core::ResolvedOutputLimit> {
     let declared = model
         .and_then(swage_config::ModelEndpointConfig::output_limit_in_force)
         .map(|limit| swage_core::ResolvedOutputLimit {
@@ -112,11 +128,7 @@ pub(crate) fn output_limit_for_model(
                 _ => swage_core::OutputLimitSource::Catalogue,
             },
         });
-    swage_core::resolve_output_limit(
-        caller,
-        declared,
-        provider.output_limit(model.map_or(catalogue_entry, |model| &model.model_id)),
-    )
+    swage_core::resolve_output_limit(caller, declared, adapter)
 }
 
 /// Resolve the output limit a turn's requests carry

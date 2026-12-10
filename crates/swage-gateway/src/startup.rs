@@ -1324,6 +1324,40 @@ fn runtime_serves_selected_route(
     let Some(selected) = config.models.entries.get(&config.models.default) else {
         return false;
     };
+    config
+        .providers
+        .entries
+        .get(&selected.provider_id)
+        .is_some_and(|endpoint| {
+            runtime_serves_route(runtime_config, &config.models.default, selected, endpoint)
+        })
+}
+
+/// The most output tokens a provider adapter gives the running
+/// configuration's catalogue model `key`, as a turn on that model reads it
+/// (`crate::turn::output_limit_for_model`): the running provider's answer
+/// where it serves the model's route, which may be a limit the model's
+/// endpoint stated; else what the protocol's adapter documents, which is
+/// what an adapter built for the turn knows before its first request.
+pub(crate) fn adapter_output_limit(state: &crate::state::AppState, key: &str) -> Option<u32> {
+    let runtime = state.active_config();
+    let model = runtime.models.entries.get(key)?;
+    let endpoint = runtime.providers.entries.get(&model.provider_id)?;
+    if runtime_serves_route(&runtime, key, model, endpoint) {
+        state.active_provider().output_limit(&model.model_id)
+    } else {
+        swage_provider::documented_output_limit(&endpoint.protocol, &model.model_id)
+    }
+}
+
+/// Whether the running provider serves catalogue model `selected_key`
+/// (`selected`, on `selected_endpoint`) as a provider built for it would.
+fn runtime_serves_route(
+    runtime_config: &swage_config::ResolvedConfig,
+    selected_key: &str,
+    selected: &swage_config::ModelEndpointConfig,
+    selected_endpoint: &swage_config::ProviderEndpointConfig,
+) -> bool {
     let first_serving_model = ordered_runtime_model_ids(runtime_config)
         .into_iter()
         .filter_map(|key| {
@@ -1334,12 +1368,11 @@ fn runtime_serves_selected_route(
     first_serving_model
         .and_then(|(key, model)| {
             let runtime_endpoint = runtime_config.providers.entries.get(&model.provider_id)?;
-            let selected_endpoint = config.providers.entries.get(&selected.provider_id)?;
             Some(
                 model.provider_id == selected.provider_id
                     && same_connection(runtime_endpoint, selected_endpoint)
                     && EntryServing::of(&key, model, runtime_endpoint)
-                        == EntryServing::of(&config.models.default, selected, selected_endpoint),
+                        == EntryServing::of(selected_key, selected, selected_endpoint),
             )
         })
         .unwrap_or(false)
