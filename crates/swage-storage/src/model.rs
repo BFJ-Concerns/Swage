@@ -1613,6 +1613,10 @@ pub enum QueuedInputAdmission {
     /// An inbound hook vetoed the input: the rows are removed, as a vetoed
     /// direct message is never recorded.
     Discarded,
+    /// The turn ended before its admission decided, as a turn cut off by a
+    /// gateway that stopped does: the rows stay in the transcript only, as
+    /// they were recorded, and their accounts say they were not admitted.
+    Unreached,
 }
 
 /// What becomes of one queued message refused at admission while others
@@ -2684,8 +2688,9 @@ pub struct QueuedTurnInput {
     pub client_id: Option<Uuid>,
     /// Whether the source expects a person to review tool approvals.
     pub attended: bool,
-    /// An API submission runs in its own unattended turn, with this row's ID.
-    pub unattended_only: bool,
+    /// An API request: it drains alone, as an unattended turn whose ID is
+    /// this row's. Stored in the queue's `unattended_only` column.
+    pub own_turn: bool,
     pub id: Uuid,
     pub session_id: Uuid,
     pub thread_id: Uuid,
@@ -2708,18 +2713,25 @@ pub struct QueuedTurnInput {
 impl QueuedTurnInput {
     /// The ID reserved for an independently submitted API turn.
     pub fn reserved_turn_id(&self) -> Option<Uuid> {
-        self.unattended_only.then_some(self.id)
+        self.own_turn.then_some(self.id)
     }
 
     pub fn shares_turn_with(&self, other: &Self) -> bool {
         self.thread_id == other.thread_id
             && self.requested_model == other.requested_model
-            && self.unattended_only == other.unattended_only
+            && self.own_turn == other.own_turn
             && (self.id == other.id
-                || (!self.unattended_only
-                    && self.turn_options.is_none()
-                    && other.turn_options.is_none()))
+                || (!self.own_turn && self.turn_options.is_none() && other.turn_options.is_none()))
     }
+}
+
+/// What became of an API request that has no turn yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueuedApiRequest {
+    /// It waits in its conversation's queue.
+    Waiting,
+    /// It was removed before it ran; `reason` says how.
+    Discarded { reason: String },
 }
 
 /// Input for queueing a message behind a running turn.
@@ -2728,7 +2740,8 @@ pub struct NewQueuedTurnInput {
     pub delivery_targets: Vec<serde_json::Value>,
     pub client_id: Option<Uuid>,
     pub attended: bool,
-    pub unattended_only: bool,
+    /// An API request: see `QueuedTurnInput::own_turn`.
+    pub own_turn: bool,
     pub session_id: Uuid,
     pub thread_id: Uuid,
     /// A model explicitly requested for this input.

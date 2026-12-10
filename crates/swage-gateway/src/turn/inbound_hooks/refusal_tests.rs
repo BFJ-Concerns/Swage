@@ -174,6 +174,7 @@ async fn a_refused_queued_message_is_dropped_from_the_views_showing_it() {
         session.id,
         thread.id,
         TurnInput::text("the refused text"),
+        None,
     )
     .await
     .expect("queued");
@@ -224,7 +225,7 @@ async fn a_refused_queued_message_leaves_its_neighbours_to_run() {
         .occupy_session(session.id, CancellationToken::new())
         .await;
     for text in ["keep this", "the refused text", "and this"] {
-        crate::turn_queue::queue_input(&state, session.id, thread.id, TurnInput::text(text))
+        crate::turn_queue::queue_input(&state, session.id, thread.id, TurnInput::text(text), None)
             .await
             .expect("queued");
     }
@@ -367,9 +368,15 @@ async fn a_refused_queued_brief_settles_its_run_on_the_refusal() {
     state
         .occupy_session(session.id, CancellationToken::new())
         .await;
-    crate::turn_queue::queue_input(&state, session.id, thread.id, TurnInput::text("keep this"))
-        .await
-        .expect("queued");
+    crate::turn_queue::queue_input(
+        &state,
+        session.id,
+        thread.id,
+        TurnInput::text("keep this"),
+        None,
+    )
+    .await
+    .expect("queued");
     for (text, run) in [("the refused brief", &runs[0]), ("a kept brief", &runs[1])] {
         crate::turn_queue::queue_input_with_attribution(
             &state,
@@ -382,6 +389,7 @@ async fn a_refused_queued_brief_settles_its_run_on_the_refusal() {
             Vec::new(),
             crate::turn_queue::QueueAttendance::UnattendedUnlessBatched,
             Vec::new(),
+            None,
         )
         .await
         .expect("queued");

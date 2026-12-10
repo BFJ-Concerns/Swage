@@ -246,8 +246,15 @@ impl TopicStore for SqliteStorage {
 
         // Sessions cascade via the FK ON DELETE CASCADE defined in the schema.
         self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            crate::sqlite::turn_queue::record_discarded_api_requests(
+                &tx,
+                crate::sqlite::turn_queue::QueueRemoval::Topic,
+                id,
+            )?;
             let affected =
-                conn.execute("DELETE FROM topics WHERE id = ?1", params![id.to_string()])?;
+                tx.execute("DELETE FROM topics WHERE id = ?1", params![id.to_string()])?;
+            tx.commit()?;
             Ok(affected > 0)
         })
         .await
