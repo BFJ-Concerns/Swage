@@ -296,6 +296,10 @@ impl ToolContext for GatewayToolContext {
         self.base.call_id()
     }
 
+    fn tool_call_record_id(&self) -> Option<uuid::Uuid> {
+        self.base.tool_call_record_id()
+    }
+
     fn turn_id(&self) -> Option<uuid::Uuid> {
         self.base.turn_id()
     }

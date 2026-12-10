@@ -28,6 +28,15 @@ pub(super) async fn run_with_environment(
     args: &StartArgs,
     environment: Option<&super::recovery::GatewayLifecycleEnvironment>,
 ) -> Result<(), ClientError> {
+    // Before this command writes its log or clears stale metadata under the
+    // data root: a store this build will not open is refused with the root
+    // left as it was.
+    let root = environment.map_or_else(
+        swage_config::discovery::effective_root_path,
+        |environment| environment.swage_home().to_path_buf(),
+    );
+    crate::startup::check_data_root_store(&root)
+        .map_err(|reason| ClientError::GatewayStartFailed { reason })?;
     let installed = match environment {
         Some(environment) => {
             super::install::load_install_config_for_root(environment.swage_home())?

@@ -5,6 +5,7 @@
 //! adapters may project schemas down to a stricter portable subset, so local
 //! execution must remain the authoritative validator for richer JSON Schema.
 
+use jsonschema::error::ValidationErrorKind;
 use serde_json::Value;
 use swage_core::ToolError;
 
@@ -39,9 +40,36 @@ fn validate_full_json_schema(
         )
     })?;
 
-    validator
-        .validate(params)
-        .map_err(|error| invalid(tool_name, format!("schema validation failed: {error}")))
+    validator.validate(params).map_err(|error| {
+        let detail = action_branch_error(schema, &error).unwrap_or_else(|| error.to_string());
+        invalid(tool_name, format!("schema validation failed: {detail}"))
+    })
+}
+
+/// Keep the full validator authoritative and use its branch diagnostics
+/// only when the action identifies exactly one of the failed alternatives.
+fn action_branch_error(schema: &Value, error: &jsonschema::ValidationError<'_>) -> Option<String> {
+    let ValidationErrorKind::OneOfNotValid { context } = error.kind() else {
+        return None;
+    };
+    let action = error.instance().get("action")?.as_str()?;
+    let branches = schema.pointer(error.schema_path().as_str())?.as_array()?;
+    let mut matching = branches.iter().zip(context).filter(|(branch, _)| {
+        let constraint = &branch["properties"]["action"];
+        constraint["const"].as_str() == Some(action)
+            || constraint["enum"]
+                .as_array()
+                .is_some_and(|values| values.iter().any(|value| value.as_str() == Some(action)))
+    });
+    let (_, errors) = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    errors
+        .iter()
+        .find(|error| matches!(error.kind(), ValidationErrorKind::Required { .. }))
+        .or_else(|| errors.first())
+        .map(ToString::to_string)
 }
 
 /// Recursive worker — `path` is the dot-separated field path for error messages.
@@ -460,6 +488,52 @@ mod tests {
     // -------------------------------------------------------------------------
     // Error includes tool name
     // -------------------------------------------------------------------------
+
+    #[test]
+    fn one_of_reports_the_chosen_actions_missing_field() {
+        let schema = json!({
+            "required": ["action"],
+            "properties": {"action": {"enum": ["type", "click", "select"]}},
+            "oneOf": [
+                {"properties": {"action": {"const": "type"}}, "required": ["text"]},
+                {"properties": {"action": {"enum": ["click", "select"]}}, "required": ["ref"]}
+            ]
+        });
+        assert!(
+            err(schema.clone(), json!({"action": "type"}))
+                .contains("\"text\" is a required property")
+        );
+        assert!(
+            err(schema.clone(), json!({"action": "click"}))
+                .contains("\"ref\" is a required property")
+        );
+        assert!(
+            err(schema.clone(), json!({"action": "select"}))
+                .contains("\"ref\" is a required property")
+        );
+        assert!(err(schema.clone(), json!({"action": "unknown"})).contains("is not one of"));
+        assert!(err(schema.clone(), json!({})).contains("missing required field 'action'"));
+        ok(schema, json!({"action": "type", "text": "hello"}));
+    }
+
+    #[test]
+    fn an_action_in_two_branches_keeps_the_one_of_failure() {
+        let schema = json!({
+            "required": ["action"],
+            "oneOf": [
+                {"properties": {"action": {"const": "click"}}, "required": ["ref"]},
+                {"properties": {"action": {"enum": ["click", "select"]}}, "required": ["option"]}
+            ]
+        });
+        let missing = err(schema.clone(), json!({"action": "click"}));
+        assert!(missing.contains("'oneOf'"), "{missing}");
+        ok(schema.clone(), json!({"action": "click", "ref": "e4"}));
+        let ambiguous = err(
+            schema,
+            json!({"action": "click", "ref": "e4", "option": "first"}),
+        );
+        assert!(ambiguous.contains("'oneOf'"), "{ambiguous}");
+    }
 
     #[test]
     fn error_message_includes_tool_name() {

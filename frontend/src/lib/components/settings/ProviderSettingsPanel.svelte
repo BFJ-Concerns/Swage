@@ -1,13 +1,15 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { discoverModels, fetchProviderSecrets, fetchProviderSignIn, signOutProvider, startProviderSignIn } from "../../api/settings";
-  import { listPlugins } from "../../api/plugins";
+  import { listPlugins, listProviderCallWrappers } from "../../api/plugins";
+  import type { ProviderCallPlacement } from "../../protocol/ProviderCallPlacement";
   import type { ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
   import type { ProviderSignInState } from "../../protocol/ProviderSignInState";
   import { providerBaseUrlError } from "./provider-endpoint";
   import ProviderConfiguration from "./ProviderConfiguration.svelte";
   import ProviderCreation, { type EndpointDraft, type ProviderAdapterChoice, type ProviderKindDefinition } from "./ProviderCreation.svelte";
   import ProviderDefaultModel from "./ProviderDefaultModel.svelte";
+  import ProviderCallWrappers from "./ProviderCallWrappers.svelte";
 
   interface Props {
     settings: SettingsResponse;
@@ -111,12 +113,25 @@
       adapterListing = "failed";
     }
   }
+  // What stands around every provider call: shown, never edited here.
+  let providerCalls = $state<ProviderCallPlacement>({ file: "", wrappers: [] });
+
+  async function loadProviderCalls(): Promise<void> {
+    try {
+      providerCalls = await listProviderCallWrappers();
+    } catch {
+      // The same listing feeds the adapters, whose failure the panel shows
+      // with a way to retry; that retry reads this again.
+      providerCalls = { file: "", wrappers: [] };
+    }
+  }
   const providerIds = $derived(Object.keys(settings.providers).sort());
   // The models a default can be chosen from: those offered.
   const modelIds = $derived(Object.keys(settings.models).filter((id) => settings.models[id].offered !== false).sort());
   const defaultModel = $derived(settings.models[settings.default_model] ?? null);
   onMount(() => {
     void loadAdapters();
+    void loadProviderCalls();
     const focused = focusProvider && settings.providers[focusProvider] ? focusProvider : null;
     selectedProvider = focused || settings.default_provider || providerIds[0] || "";
     if (selectedProvider) void loadModels();
@@ -440,10 +455,11 @@
 </script>
 
 <div class="provider-settings-surface">
+  <ProviderCallWrappers placement={providerCalls} />
   <ProviderDefaultModel models={settings.models} providerName={providerDisplayName} {modelIds} defaultModel={settings.default_model} onselect={setDefaultModel} />
   <ProviderCreation kinds={offeredKinds} {adapters} onpick={pickProviderKind} onconnect={commitEndpointProvider} onclearerror={() => error = null} />
   {#if adapterListing === "failed"}
-    <p role="status">Could not list installed plugins. <button type="button" class="opt" onclick={() => void loadAdapters()}>Retry</button></p>
+    <p role="status">Could not list installed plugins. <button type="button" class="opt" onclick={() => { void loadAdapters(); void loadProviderCalls(); }}>Retry</button></p>
   {/if}
 
 {#each providerIds as id, ix (id)}

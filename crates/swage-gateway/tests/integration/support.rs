@@ -8,11 +8,11 @@ use axum::{Router, http::StatusCode};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use futures::StreamExt;
 use serde_json::Value;
-use swage_config::{ResolvedConfig, model::RequireApprovalEntry};
 use swage_core::{
     CompletionRequest, CompletionResponse, ProviderError, StreamChunk, ToolCompletionRequest,
     ToolCompletionResponse,
 };
+pub use swage_gateway::fixtures::sandboxed_config_with_approvals;
 use swage_provider::LlmProvider;
 use swage_storage::MANAGED_SECRET_KEY_ENV;
 use tokio::net::TcpListener;
@@ -44,20 +44,6 @@ pub fn scratch_tempdir() -> tempfile::TempDir {
                 std::path::Path::new(&parent).display()
             )
         })
-}
-
-/// Choose the execution posture explicitly for tests of unrelated behaviour.
-pub fn sandboxed_config_with_approvals(
-    require_approval: Vec<RequireApprovalEntry>,
-) -> ResolvedConfig {
-    let mut config = ResolvedConfig {
-        dangerously_skip_permissions: false,
-        ..Default::default()
-    };
-    config.sandbox.enabled = true;
-    config.sandbox.allow_degraded_execution = false;
-    config.runtime.tools.permissions.require_approval = require_approval;
-    config
 }
 
 pub fn text_round(text: &str) -> Vec<StreamChunk> {

@@ -107,7 +107,7 @@ from the session that started the run and can only be narrowed.
 | `model` | The id of a model in this installation's catalogue (*Choosing a model* below). |
 | `fallbackModel` | A catalogue id used only when `model` is unavailable, or its provider refuses or fails the call before any output. It is not tried after a failure that follows output, or when schema attempts run out. The call's record names the model that served it as `served_model`. |
 | `effort` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. A level the model lacks becomes the nearest lower one it has, or its lowest when none is lower, and the record shows what was used. `off` is never what another level becomes: only a call that asks for `off` runs with reasoning switched off. On a model whose reasoning is only on or off, every other level switches it on (*Choosing a model* below). Left out, the call runs at the default effort the model is configured with, or with no effort setting where it has none. |
-| `minEffort` | The least effort the call accepts, from the same seven levels. A call that would be served below it throws `EffortFloorError` before its worker exists: when its model would turn the call's `effort` into a level below this one, when no effort applies to the call, when the model takes no effort setting, or when its reasoning is only on or off and the call asks for any level but `off`. Give `effort` with it. A `fallbackModel` that ends up serving the call is not held to the floor. *Choosing a model* below says when a floor is worth setting. |
+| `minEffort` | The least effort the call accepts, from the same seven levels. A call that would be served below it throws `EffortFloorError` before its worker exists: when its model would turn the call's `effort` into a level below this one, when no effort applies to the call, when the model takes no effort setting, or when its reasoning is only on or off and the call asks for any level but `off` under a floor above `off`; a floor of `off` admits such a call. Give `effort` with it. A `fallbackModel` that ends up serving the call is not held to the floor. *Choosing a model* below says when a floor is worth setting. |
 | `schema` | A JSON Schema the reply must satisfy (*What a call returns* below). |
 | `maxAttempts` | How many attempts the worker has to produce a reply that satisfies `schema`. Default 3. |
 | `label` | The worker's name in the run record. |
@@ -468,8 +468,8 @@ reasoning is only on or off, and its `effort_levels` holds `off` alone.
 reasoning on, at a depth the model chooses, so `low` and `max` buy the same
 thing there and the call's record shows no level for it. A leg that needs a
 known depth belongs on a model whose `effort_levels` names that depth: a call
-that gives `minEffort` and asks such a model for any level but `off` throws
-`EffortFloorError`.
+that gives a `minEffort` above `off` and asks such a model for any level but
+`off` throws `EffortFloorError`.
 
 ## Briefing a worker
 

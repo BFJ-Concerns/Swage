@@ -6,7 +6,7 @@ use serde_json::Value;
 use swage_protocol::client::workflow::{
     StartInlineWorkflowRunRequest, StartWorkflowRunRequest, WorkflowBudget, WorkflowBudgetLedger,
     WorkflowCallUsage, WorkflowJournalEntryKind, WorkflowJournalEntryStatus, WorkflowJournalResult,
-    WorkflowRunEnding, WorkflowRunState, WorkflowUsageUnavailableReason,
+    WorkflowRouteBudget, WorkflowRunEnding, WorkflowRunState, WorkflowUsageUnavailableReason,
 };
 use swage_storage::{
     NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowScript, SessionStore, SqliteStorage,
@@ -52,9 +52,9 @@ async fn declared_model_fallback_keeps_explicit_route_unknown_usage_gate() {
         accounting: Arc::new(Mutex::new(accounting)),
     };
 
-    let explicit = admission.admit("explicit").await.unwrap_err();
+    let explicit = admission.admit(Some("explicit")).await.unwrap_err();
     assert!(explicit.to_string().contains("BudgetUsageUnavailableError"));
-    admission.admit("unconfigured").await.unwrap();
+    admission.admit(Some("unconfigured")).await.unwrap();
 }
 
 #[test]
@@ -2262,6 +2262,7 @@ async fn attempt_five_snapshot_enters_wind_down_through_the_consumer_expression(
             closing_report: closingReport,
             beyond_closing: beyondClosing,
             snapshot,
+            live_after_closing: budget.remaining(),
             after_closing: await budgetSnapshot(),
         };
     "#;
@@ -2295,10 +2296,14 @@ async fn attempt_five_snapshot_enters_wind_down_through_the_consumer_expression(
     assert_eq!(output["closing_report"], "the real closing report");
     assert_eq!(output["beyond_closing"], "BudgetExceededError");
     assert_eq!(output["snapshot"]["spent"], 12_164);
-    assert_eq!(output["snapshot"]["remaining"], 836);
+    assert_eq!(output["snapshot"]["remaining"], 5_000);
     assert_eq!(output["snapshot"]["working_remaining"], 0);
     assert_eq!(output["snapshot"]["closing_remaining"], 5_000);
     assert_eq!(output["after_closing"]["remaining"], 2_500);
+    assert_eq!(
+        output["live_after_closing"],
+        output["after_closing"]["remaining"]
+    );
     assert_eq!(output["after_closing"]["working_remaining"], 0);
     assert_eq!(output["after_closing"]["closing_remaining"], 2_500);
     assert_eq!(provider.requests.lock().expect("requests").len(), 2);
@@ -2330,11 +2335,16 @@ async fn snapshot_led_closing_calls_remain_bounded_by_the_closing_partition() {
         await agent("work two", {agent: "gateway"});
         await agent("work three", {agent: "gateway"});
         const snapshot = await budgetSnapshot();
+        const liveAtWindDown = budget.remaining();
         const closingReport = await agent("closing lead segment", {agent: "gateway"});
         let beyondClosing = null;
         try { await agent("past closing capacity", {agent: "gateway"}); }
         catch (error) { beyondClosing = error.name; }
-        return {snapshot, closingReport, beyondClosing, finalSnapshot: await budgetSnapshot()};
+        return {
+            snapshot, liveAtWindDown, closingReport, beyondClosing,
+            liveAfterClosing: budget.remaining(),
+            finalSnapshot: await budgetSnapshot()
+        };
     "#;
     let Json(started) = start_inline_run(
         State(state.clone()),
@@ -2364,7 +2374,8 @@ async fn snapshot_led_closing_calls_remain_bounded_by_the_closing_partition() {
     let output = run.final_output.expect("output");
     assert_eq!(output["snapshot"]["winding_down"], true);
     assert_eq!(output["snapshot"]["spent"], 7);
-    assert_eq!(output["snapshot"]["remaining"], 0);
+    assert_eq!(output["snapshot"]["remaining"], 3);
+    assert_eq!(output["liveAtWindDown"], output["snapshot"]["remaining"]);
     assert_eq!(output["snapshot"]["working_remaining"], 0);
     assert_eq!(output["snapshot"]["closing_remaining"], 3);
     assert_eq!(output["closingReport"], "closing report");
@@ -2372,6 +2383,10 @@ async fn snapshot_led_closing_calls_remain_bounded_by_the_closing_partition() {
     assert_eq!(output["finalSnapshot"]["winding_down"], true);
     assert_eq!(output["finalSnapshot"]["spent"], 9);
     assert_eq!(output["finalSnapshot"]["remaining"], 1);
+    assert_eq!(
+        output["liveAfterClosing"],
+        output["finalSnapshot"]["remaining"]
+    );
     assert_eq!(output["finalSnapshot"]["working_remaining"], 0);
     assert_eq!(output["finalSnapshot"]["closing_remaining"], 1);
     assert_eq!(provider.requests.lock().expect("requests").len(), 4);
@@ -3469,6 +3484,97 @@ async fn resumed_route_keeps_its_recorded_closing_limit() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_budget_charges_cut_short_calls_to_their_admission_partition() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let run_id = empty_journal_run(&storage, topic.id).await;
+    let budget = WorkflowBudget {
+        max_total_tokens: Some(20),
+        reserved_closing_tokens: Some(10),
+        ..Default::default()
+    };
+    let worker_request = route_test_request("work until stopped", Some("alpha"));
+    journal_routed_agent_call(&storage, run_id, 0, &worker_request, "alpha-route", Some(9)).await;
+    journal_routed_agent_call(&storage, run_id, 1, &worker_request, "alpha-route", None).await;
+
+    let snapshot_request = serde_json::json!({ "budget": "snapshot" });
+    let transition = storage
+        .create_workflow_journal_intent(NewWorkflowJournalIntent {
+            run_id,
+            seq: 2,
+            kind: "budget".into(),
+            args_hash: journal_args_hash(&snapshot_request),
+            request: snapshot_request,
+            effect_kind: None,
+            idempotency_key: None,
+            target_kind: None,
+        })
+        .await
+        .expect("snapshot intent");
+    let transition = storage
+        .complete_workflow_journal_entry(
+            transition.id,
+            serde_json::json!({ "spent": 9, "closing_remaining": 10, "winding_down": true }),
+        )
+        .await
+        .expect("snapshot starts wind-down");
+    journal_routed_agent_call(&storage, run_id, 3, &worker_request, "alpha-route", None).await;
+
+    let journal = storage
+        .list_workflow_journal(run_id)
+        .await
+        .expect("journal");
+    let accounting = Mutex::new(terminal_budget_accounting_from_journal(&journal, &budget));
+    let termination =
+        crate::workflow::ending::cut_short_termination(&WorkflowRunEnding::Cancelled).unwrap();
+    for (seq, tokens) in [(1, 3), (3, 2)] {
+        let call = journal.iter().find(|entry| entry.seq == seq).unwrap();
+        storage
+            .cut_short_workflow_journal_entry(
+                call.id,
+                serde_json::json!(termination),
+                "run cancelled",
+                Some(serde_json::json!({
+                    "failed_call_spend": super::FailedCallSpend::from_usage(Some(tokens)),
+                })),
+            )
+            .await
+            .expect("settle cut-short call");
+    }
+
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
+        Default::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    super::record_terminal_budget(
+        &state,
+        run_id,
+        &budget,
+        &accounting,
+        transition
+            .completed_order
+            .expect("snapshot completion order"),
+    )
+    .await
+    .expect("record terminal budget");
+    let journal = storage
+        .list_workflow_journal(run_id)
+        .await
+        .expect("terminal journal");
+    let reading = journal
+        .iter()
+        .find(|entry| entry.kind == "terminal_budget")
+        .and_then(|entry| entry.result.as_ref())
+        .expect("terminal budget");
+    assert_eq!(reading["spent"], 14);
+    assert_eq!(reading["closing_remaining"], 8);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn resumed_route_restores_credit_for_work_settled_after_wind_down() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
@@ -4240,6 +4346,81 @@ async fn a_resumed_fallback_call_spends_the_route_that_served_it() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unresolved_default_model_uses_the_fallback_ledger() {
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let mut config = route_test_config("plain", "default");
+    config.models = Default::default();
+    let provider = Arc::new(ScriptedRecordingProvider {
+        outputs: StdMutex::new([scripted_text_output_with_usage("served", 3, 2)].into()),
+        requests: StdMutex::default(),
+    });
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        provider.clone(),
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let Json(run) = start_inline_run(
+        State(state.clone()),
+        Path(topic.id),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"
+                await agent("spend fallback");
+                let refusal = null;
+                try { await agent("over the fallback limit"); }
+                catch (error) { refusal = error.name; }
+                return { refusal, snapshot: await budgetSnapshot() };
+            "#
+            .into(),
+            args: Value::Null,
+            budget: Some(WorkflowBudget {
+                max_total_tokens: Some(5),
+                max_agent_calls: Some(2),
+                per_route: [(
+                    "default".into(),
+                    WorkflowRouteBudget {
+                        max_total_tokens: Some(0),
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+                ..Default::default()
+            }),
+        }),
+    )
+    .await
+    .unwrap();
+    wait_for_terminal(&state, run.id).await;
+
+    let stored = storage.get_workflow_run(run.id).await.unwrap().unwrap();
+    let output = stored.final_output.expect("fallback call completed");
+    assert_eq!(output["refusal"], "BudgetExceededError");
+    assert_eq!(output["snapshot"]["spent"], 5);
+    assert_eq!(output["snapshot"]["per_route"]["default"]["spent"], 0);
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    let journal = storage.list_workflow_journal(run.id).await.unwrap();
+    let call = journal
+        .iter()
+        .find(|row| row.kind == "agent_call" && row.status == "completed")
+        .unwrap();
+    assert!(call.request.get("provider_route").is_none());
+    let replay = terminal_budget_accounting_from_journal(&journal, &run.budget);
+    assert_eq!(replay.default.spent, 5);
+    assert_eq!(replay.ledgers["default"].spent, 0);
+
+    // A resumed call can retain the original provider on its request
+    // and settle on the fallback ledger after the route disappears.
+    let mut redispatched = call.clone();
+    redispatched.request["provider_route"] = Value::String("default".into());
+    let replay = terminal_budget_accounting_from_journal(&[redispatched], &run.budget);
+    assert_eq!(replay.default.spent, 5);
+    assert_eq!(replay.ledgers["default"].spent, 0);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_configured_default_route_keeps_its_own_spend_across_replay() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
@@ -4628,7 +4809,10 @@ async fn unavailable_usage_closes_the_token_gate_and_marks_budget_readings_incom
         } catch (error) {
             refusal = String(error);
         }
-        return {first, refusal, snapshot: await budgetSnapshot()};
+        return {
+            first, refusal, liveUnknown: budget.remaining() === undefined,
+            snapshot: await budgetSnapshot()
+        };
     "#;
 
     let Json(started) = start_inline_run(
@@ -4666,6 +4850,7 @@ async fn unavailable_usage_closes_the_token_gate_and_marks_budget_readings_incom
     );
     assert_eq!(output["snapshot"]["spent"], 0);
     assert_eq!(output["snapshot"]["remaining"], Value::Null);
+    assert_eq!(output["liveUnknown"], true);
     assert_eq!(output["snapshot"]["working_remaining"], Value::Null);
     assert_eq!(output["snapshot"]["closing_remaining"], Value::Null);
     assert_eq!(output["snapshot"]["usage_unavailable_calls"], 1);

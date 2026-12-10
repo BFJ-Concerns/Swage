@@ -286,7 +286,7 @@ mod tests {
     use swage_core::Role;
     use swage_protocol::client::conversation::RecentSessionsSource;
     use swage_storage::{
-        MessageStore, NewMessage, NewSchedule, NewSession, NewThread, NewTopic, NewWorkflowRun,
+        MessageStore, NewSchedule, NewSession, NewThread, NewTopic, NewWorkflowRun,
         ScheduleCreator, ScheduleKind, ScheduleStatus, ScheduleStore, SessionListing,
         SessionOrigin, SessionPolicy, SessionStore, SqliteStorage, ThreadStore, TopicStore,
         WorkflowStore,
@@ -330,17 +330,12 @@ mod tests {
         .await
         .expect("thread");
         storage
-            .create_message(NewMessage {
-                thread_id: thread.id,
-                turn_id: None,
-                role: Role::User,
-                origin: swage_storage::MessageOrigin::User,
-                delivered: false,
-                content: content.to_string(),
-                attachments: Vec::new(),
-                position: 0,
-                agent_id: "gateway".to_string(),
-            })
+            .create_message(swage_storage::fixtures::new_message(
+                thread.id,
+                Role::User,
+                content,
+                0,
+            ))
             .await
             .expect("message");
     }

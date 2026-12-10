@@ -17,7 +17,6 @@ use uuid::Uuid;
 use swage::SwageBuilder;
 use swage::agent::context::TurnExecutionContext;
 use swage::agent::{AgentBuilder, AgentConfig, AgentEvent, TurnRequest};
-use swage::core::ToolError;
 use swage::core::{
     ChatMessage, CompletionRequest, CompletionResponse, FinishReason, ProviderError, Role,
     StreamChunk, TokenUsage, ToolCompletionRequest, ToolCompletionResponse,
@@ -29,44 +28,12 @@ use swage::storage::{
     MessageStore, NewSession, NewThread, SessionStore, SqliteStorage, ThreadState, ThreadStore,
     TopicStore, TurnState, TurnStore,
 };
-use swage::tool::context::ToolContext;
 use swage::tool::dispatch::ToolDispatcher;
 use swage::tool::tool::Tool;
 
 struct StreamingProvider {
     rounds: Mutex<Vec<Vec<StreamChunk>>>,
     calls: AtomicUsize,
-}
-
-struct EchoTool;
-
-#[async_trait]
-impl Tool for EchoTool {
-    fn name(&self) -> &str {
-        "echo"
-    }
-
-    fn description(&self) -> &str {
-        "Echo test tool"
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "text": { "type": "string" }
-            },
-            "required": ["text"]
-        })
-    }
-
-    async fn execute(
-        &self,
-        params: serde_json::Value,
-        _ctx: &dyn ToolContext,
-    ) -> Result<serde_json::Value, ToolError> {
-        Ok(json!({ "echoed": params["text"].as_str().unwrap_or_default() }))
-    }
 }
 
 impl StreamingProvider {
@@ -370,9 +337,9 @@ async fn facade_streaming_turn_emits_tool_and_turn_lifecycle_events() {
         .config(agent_config())
         .provider(provider)
         .storage(storage)
-        .tool_dispatcher(ToolDispatcher::allow_all(vec![
-            Arc::new(EchoTool) as Arc<dyn Tool>
-        ]))
+        .tool_dispatcher(ToolDispatcher::allow_all(vec![Arc::new(
+            swage_tool::fixtures::EchoTool::requiring_text().returning_text_under("echoed"),
+        ) as Arc<dyn Tool>]))
         .build()
         .expect("agent");
 

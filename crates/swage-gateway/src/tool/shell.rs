@@ -608,13 +608,10 @@ mod tests {
     /// gateway, a listed name is passed through.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_gateway_command_gets_the_constructed_environment() {
-        // SAFETY: the variables are this test's own, and nextest runs each
-        // test in a process of its own.
-        unsafe {
-            std::env::set_var(swage_storage::MANAGED_SECRET_KEY_ENV, "store-key-kept-out");
-            std::env::set_var("SWAGE_TEST_UNNAMED_VARIABLE", "kept-out");
-            std::env::set_var("SWAGE_TEST_PASSED_VARIABLE", "passed");
-        }
+        let mut environment = crate::test_support::ProcessEnvGuard::lock().await;
+        environment.set_var(swage_storage::MANAGED_SECRET_KEY_ENV, "store-key-kept-out");
+        environment.set_var("SWAGE_TEST_UNNAMED_VARIABLE", "kept-out");
+        environment.set_var("SWAGE_TEST_PASSED_VARIABLE", "passed");
         let tool = ShellTool {
             timeout: Duration::from_secs(5),
             max_output_bytes: 1024 * 1024,

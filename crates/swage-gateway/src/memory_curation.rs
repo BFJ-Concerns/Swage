@@ -1471,9 +1471,7 @@ mod tests {
         AuditStore, MessageStore, SessionStore, Storage, ThreadStore, TopicStore,
     };
     use swage_storage::{ContextSnapshotStore, TurnStore};
-    use swage_storage::{
-        MessageOrigin, NewSession, NewThread, SessionOrigin, SqliteStorage, model::AppendMessage,
-    };
+    use swage_storage::{MessageOrigin, NewSession, NewThread, SessionOrigin, SqliteStorage};
 
     use super::*;
     use crate::test_support::MultiRoundMockProvider;
@@ -1506,14 +1504,16 @@ mod tests {
         said: &[(Role, &str)],
     ) -> Session {
         let topic = storage.general_scope().await.expect("general scope");
+        attended_conversation_in(storage, topic.id, said).await
+    }
+
+    async fn attended_conversation_in(
+        storage: &SqliteStorage,
+        topic_id: Uuid,
+        said: &[(Role, &str)],
+    ) -> Session {
         let session = storage
-            .create_session(NewSession {
-                topic_id: topic.id,
-                agent_id: "gateway".into(),
-                origin: SessionOrigin::Direct,
-                metadata: None,
-                active_workspace_attachment_id: None,
-            })
+            .create_session(swage_storage::fixtures::new_session(topic_id))
             .await
             .expect("session");
         let thread = ThreadStore::create(
@@ -1527,21 +1527,9 @@ mod tests {
         .expect("thread");
         for (role, content) in said {
             storage
-                .append_message(AppendMessage {
-                    client_id: None,
-                    thread_id: thread.id,
-                    turn_id: None,
-                    role: *role,
-                    origin: if *role == Role::User {
-                        MessageOrigin::User
-                    } else {
-                        MessageOrigin::Assistant
-                    },
-                    delivered: false,
-                    content: (*content).into(),
-                    attachments: Vec::new(),
-                    agent_id: "gateway".into(),
-                })
+                .append_message(swage_storage::fixtures::append_message(
+                    thread.id, *role, *content,
+                ))
                 .await
                 .expect("message");
         }
@@ -1665,16 +1653,6 @@ mod tests {
                 .content
                 .contains("/settings/memory?scope=general&reference=general%2Fpeople%2Falice")
         );
-        // A topic page's link names the conversation's topic as its scope,
-        // since a topic reference alone does not say which topic holds it.
-        let topic_notice = change_notice(
-            &[MemoryReference::parse("topic/conventions").unwrap()],
-            attended.topic_id,
-        );
-        assert!(topic_notice.contains(&format!(
-            "/settings/memory?scope={}&reference=topic%2Fconventions",
-            attended.topic_id
-        )));
         let announced_to_attended = std::iter::from_fn(|| announcements.try_recv().ok()).any(|event| {
             matches!(
                 event,
@@ -1695,6 +1673,55 @@ mod tests {
                 .expect("second pass")
                 .is_empty()
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_topic_memory_notice_links_to_its_topic_and_encoded_reference() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, storage) = state_with(
+            write_then_reply(
+                "topic/conventions/units",
+                "Use metric units",
+                "The project documents lengths in millimetres.",
+                "Recorded the convention.",
+            ),
+            root.path(),
+        )
+        .await;
+        let topic = TopicStore::create(
+            &*storage,
+            swage_storage::NewTopic {
+                name: "Plans".into(),
+                slug: "plans".into(),
+            },
+        )
+        .await
+        .expect("topic");
+        let attended = attended_conversation_in(
+            &storage,
+            topic.id,
+            &[(Role::User, "Our drawings use millimetres.")],
+        )
+        .await;
+
+        curate_attended_session(&state, &attended)
+            .await
+            .expect("curation");
+        assert!(
+            root.path()
+                .join("topics/plans/memory/conventions/units.md")
+                .is_file()
+        );
+        let thread = resolve_thread_for_session(storage.as_ref(), attended.id, None)
+            .await
+            .unwrap();
+        let messages = storage.list_messages_by_thread(thread.id).await.unwrap();
+        let notice = messages.last().expect("topic memory notice");
+        assert_eq!(notice.origin, MessageOrigin::Platform);
+        assert!(notice.content.contains(&format!(
+            "[topic/conventions/units](/settings/memory?scope={}&reference=topic%2Fconventions%2Funits)",
+            topic.id
+        )));
     }
 
     /// A write the store refused must not be left behind an advanced
@@ -1783,17 +1810,11 @@ mod tests {
             let storage = Arc::clone(&storage);
             async move {
                 storage
-                    .append_message(AppendMessage {
-                        client_id: None,
+                    .append_message(swage_storage::fixtures::append_message(
                         thread_id,
-                        turn_id: None,
-                        role: Role::User,
-                        origin: MessageOrigin::User,
-                        delivered: false,
-                        content: content.into(),
-                        attachments: Vec::new(),
-                        agent_id: "gateway".into(),
-                    })
+                        Role::User,
+                        content,
+                    ))
                     .await
                     .unwrap()
             }
@@ -1890,17 +1911,11 @@ mod tests {
         .unwrap();
         storage
             .append_message_with_history(
-                AppendMessage {
-                    client_id: None,
-                    thread_id: thread.id,
-                    turn_id: None,
-                    role: Role::User,
-                    origin: MessageOrigin::User,
-                    delivered: false,
-                    content: "text an inbound hook refused".into(),
-                    attachments: Vec::new(),
-                    agent_id: "gateway".into(),
-                },
+                swage_storage::fixtures::append_message(
+                    thread.id,
+                    Role::User,
+                    "text an inbound hook refused",
+                ),
                 swage_storage::MessageHistory::TranscriptOnly,
             )
             .await
@@ -2794,37 +2809,26 @@ mod tests {
         let messages = vec![
             swage_storage::model::Message {
                 id: Uuid::new_v4(),
-                client_id: None,
-                thread_id: Uuid::new_v4(),
-                turn_id: None,
-                role: Role::User,
                 origin: MessageOrigin::Schedule,
-                delivered: false,
                 history: swage_storage::MessageHistory::Replay,
-                content: "Summarise the inbox.".into(),
-                attachments: Vec::new(),
-                position: 4,
-                agent_id: "gateway".into(),
-                tool_call_id: None,
-                tool_name: None,
                 created_at: Utc::now(),
+                ..swage_storage::fixtures::message(
+                    Uuid::new_v4(),
+                    Role::User,
+                    "Summarise the inbox.",
+                    4,
+                )
             },
             swage_storage::model::Message {
                 id: Uuid::new_v4(),
-                client_id: None,
-                thread_id: Uuid::new_v4(),
-                turn_id: None,
-                role: Role::User,
-                origin: MessageOrigin::User,
-                delivered: false,
                 history: swage_storage::MessageHistory::Replay,
-                content: "I take Fridays off.".into(),
-                attachments: Vec::new(),
-                position: 5,
-                agent_id: "gateway".into(),
-                tool_call_id: None,
-                tool_name: None,
                 created_at: Utc::now(),
+                ..swage_storage::fixtures::message(
+                    Uuid::new_v4(),
+                    Role::User,
+                    "I take Fridays off.",
+                    5,
+                )
             },
         ];
         let brief = transcript_brief(&session, None, &messages);

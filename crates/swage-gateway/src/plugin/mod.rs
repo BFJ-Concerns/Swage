@@ -26,6 +26,7 @@ pub mod installation;
 pub(crate) mod invocation;
 pub mod process;
 pub mod provider;
+pub(crate) mod provider_wrapper;
 pub mod reply_control;
 mod secrets;
 pub(crate) mod settings;
@@ -42,9 +43,9 @@ use swage_plugin::{
     ProcessPlugin, ProcessSpec, Profile, install_dir, install_package, read_package,
 };
 use swage_protocol::client::plugin::{
-    PluginListResponse, PluginPlacement, PluginProvenance, PluginProvides, PluginReplyControl,
-    PluginRevision, PluginSecret, PluginServiceState, PluginSettingsSection, PluginSummary,
-    ProvidedHook, ProvidedTool,
+    PluginInstallEnablement, PluginListResponse, PluginPlacement, PluginProvenance, PluginProvides,
+    PluginReplyControl, PluginRevision, PluginSecret, PluginServiceState, PluginSettingsSection,
+    PluginSummary, ProvidedHook, ProvidedTool,
 };
 use swage_protocol::plugin::PluginProcessStopReason;
 use swage_storage::model::{NewAuditEvent, NewPluginRevision, PluginRevisionRecord};
@@ -71,19 +72,12 @@ pub enum PluginServiceError {
     NotFound(String),
     #[error("{0}")]
     Storage(#[from] StorageError),
-    /// The change was applied but the record of it could not be written.
-    #[error("{0}")]
-    Unrecorded(String),
     /// The request was made against a revision of the plugin that no longer
     /// serves.
     #[error("{0}")]
     Stale(String),
     #[error("no topic with id {0} exists")]
     TopicNotFound(Uuid),
-    /// Part of the request was applied and the rest failed; the message
-    /// says which part stands.
-    #[error("{0}")]
-    Incomplete(String),
 }
 
 /// A reply control resolved against the serving revision: what runs it and
@@ -195,6 +189,21 @@ impl InstalledPlugin {
         }
     }
 
+    fn apply_enablement(&mut self, topic_id: Option<Uuid>, enabled: bool) {
+        match topic_id {
+            None => self.enabled_for_install = enabled,
+            Some(topic) => {
+                self.enabled_topics.remove(&topic);
+                self.disabled_topics.remove(&topic);
+                if enabled {
+                    self.enabled_topics.insert(topic);
+                } else {
+                    self.disabled_topics.insert(topic);
+                }
+            }
+        }
+    }
+
     fn eligible_execution(&self, topic_id: Option<Uuid>) -> Option<(&ActivePlugin, &Execution)> {
         let active = self.active.as_ref()?;
         if self.enabled_for(topic_id) {
@@ -246,6 +255,12 @@ impl InstalledPlugin {
                         .providers
                         .iter()
                         .map(|provider| provider.name.clone())
+                        .collect(),
+                    provider_wrappers: manifest
+                        .provides
+                        .provider_wrappers
+                        .iter()
+                        .map(|wrapper| wrapper.name.clone())
                         .collect(),
                     slots: manifest
                         .provides
@@ -581,6 +596,7 @@ impl PluginService {
             reserved_tool_names,
             session_id,
             PluginProvenance::Installed,
+            PluginInstallEnablement::Unchanged,
         )
         .await
     }
@@ -656,6 +672,7 @@ impl PluginService {
                     reserved_tool_names,
                     None,
                     PluginProvenance::Shipped,
+                    PluginInstallEnablement::Unchanged,
                 )
                 .await
             {
@@ -693,6 +710,7 @@ impl PluginService {
         reserved_tool_names: &[String],
         session_id: Option<Uuid>,
         provenance: PluginProvenance,
+        enable: PluginInstallEnablement,
     ) -> Result<PluginSummary, PluginServiceError> {
         let package =
             read_package(source).map_err(|error| PluginServiceError::Refused(error.to_string()))?;
@@ -747,16 +765,20 @@ impl PluginService {
             })?;
         let record = self
             .storage
-            .record_plugin_revision(NewPluginRevision {
-                plugin_name: name.clone(),
-                revision: next_revision,
-                version: installed_package.manifest.version.clone(),
-                description: installed_package.manifest.description.clone(),
-                manifest: manifest_json.clone(),
-                installed_from: source.display().to_string(),
-                provenance: provenance.as_str().to_owned(),
-                install_dir: installed_package.root.display().to_string(),
-            })
+            .record_plugin_revision(
+                NewPluginRevision {
+                    plugin_name: name.clone(),
+                    revision: next_revision,
+                    version: installed_package.manifest.version.clone(),
+                    description: installed_package.manifest.description.clone(),
+                    manifest: manifest_json,
+                    installed_from: source.display().to_string(),
+                    provenance: provenance.as_str().to_owned(),
+                    install_dir: installed_package.root.display().to_string(),
+                },
+                enable.clone(),
+                session_id,
+            )
             .await?;
         pending.0 = None;
         let (summary, superseded) = {
@@ -772,6 +794,13 @@ impl PluginService {
                     disabled_topics: HashSet::new(),
                     saved_settings: Default::default(),
                 });
+            match enable {
+                PluginInstallEnablement::Install => plugin.apply_enablement(None, true),
+                PluginInstallEnablement::Topic { topic_id } => {
+                    plugin.apply_enablement(Some(topic_id), true);
+                }
+                PluginInstallEnablement::Unchanged => {}
+            }
             plugin.revisions = history;
             for earlier in &mut plugin.revisions {
                 earlier.active = false;
@@ -798,25 +827,6 @@ impl PluginService {
         {
             earlier.stop_all(PluginProcessStopReason::Superseded).await;
         }
-        self.record_event(
-            session_id,
-            &name,
-            "plugin_installed",
-            format!("Installed plugin {name} revision {next_revision}"),
-            serde_json::json!({
-                "revision": next_revision,
-                "version": installed_package.manifest.version,
-                "installed_from": source.display().to_string(),
-                "install_dir": installed_package.root.display().to_string(),
-                "provenance": provenance,
-                "provides": manifest_json["provides"],
-                "grants": manifest_json["grants"],
-                "secrets": manifest_json["secrets"],
-                "variant_of": manifest_json["variant_of"],
-                "graph": manifest_json["graph"],
-            }),
-        )
-        .await?;
         Ok(summary)
     }
 
@@ -885,46 +895,16 @@ impl PluginService {
             return Err(PluginServiceError::NotFound(name.to_owned()));
         }
         self.storage
-            .set_plugin_enablement(name, topic_id, enabled)
+            .set_plugin_enablement(name, topic_id, enabled, session_id)
             .await?;
         let summary = {
             let mut installed = self.write();
             let plugin = installed
                 .get_mut(name)
                 .ok_or_else(|| PluginServiceError::NotFound(name.to_owned()))?;
-            match topic_id {
-                None => plugin.enabled_for_install = enabled,
-                Some(topic) => {
-                    plugin.enabled_topics.remove(&topic);
-                    plugin.disabled_topics.remove(&topic);
-                    if enabled {
-                        plugin.enabled_topics.insert(topic);
-                    } else {
-                        plugin.disabled_topics.insert(topic);
-                    }
-                }
-            }
+            plugin.apply_enablement(topic_id, enabled);
             plugin.summary()
         };
-        let scope = topic_id.map_or_else(
-            || "the install".to_owned(),
-            |topic| format!("topic {topic}"),
-        );
-        self.record_event(
-            session_id,
-            name,
-            if enabled {
-                "plugin_enabled"
-            } else {
-                "plugin_disabled"
-            },
-            format!(
-                "{} plugin {name} for {scope}",
-                if enabled { "Enabled" } else { "Disabled" }
-            ),
-            serde_json::json!({ "topic_id": topic_id, "enabled": enabled }),
-        )
-        .await?;
         self.with_secret_grants(summary).await
     }
 
@@ -1008,7 +988,10 @@ impl PluginService {
                 summary
             })
             .collect();
-        Ok(PluginListResponse { plugins })
+        Ok(PluginListResponse {
+            plugins,
+            provider_calls: Default::default(),
+        })
     }
 
     #[cfg(test)]
@@ -1092,37 +1075,6 @@ impl PluginService {
                     .tools
                     .iter()
                     .any(|tool| tool.name == tool_name)
-            })
-    }
-
-    /// Record a plugin event in the audit trail, attributed to the session
-    /// that caused it. A failed record is reported as the trail missing
-    /// it: the change it describes has already been applied.
-    async fn record_event(
-        &self,
-        session_id: Option<Uuid>,
-        plugin: &str,
-        event_kind: &str,
-        summary: String,
-        metadata: serde_json::Value,
-    ) -> Result<(), PluginServiceError> {
-        self.storage
-            .create_audit_event(NewAuditEvent {
-                id: Uuid::new_v4().to_string(),
-                session_id,
-                entity_kind: "plugin".to_owned(),
-                entity_id: plugin.to_owned(),
-                event_kind: event_kind.to_owned(),
-                summary: summary.clone(),
-                metadata,
-            })
-            .await
-            .map(drop)
-            .map_err(|error| {
-                PluginServiceError::Unrecorded(format!(
-                    "'{summary}' was applied but recording it failed ({error}); \
-                     the change stands without a record — reconcile before further changes"
-                ))
             })
     }
 
@@ -1514,6 +1466,7 @@ mod tests {
                 &[],
                 None,
                 PluginProvenance::Shipped,
+                PluginInstallEnablement::Unchanged,
             )
             .await
             .expect("installs");

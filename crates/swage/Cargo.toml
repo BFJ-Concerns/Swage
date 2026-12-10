@@ -29,6 +29,7 @@ serde_json   = { workspace = true }
 async-trait  = { workspace = true }
 
 [dev-dependencies]
+swage-tool = { path = "../swage-tool", features = ["test-fixtures"] }
 swage-storage = { path = "../swage-storage", features = ["test-fixtures"] }
 tokio      = { workspace = true }
 serde_json = { workspace = true }

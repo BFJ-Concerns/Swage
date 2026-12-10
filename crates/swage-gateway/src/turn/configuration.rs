@@ -355,10 +355,9 @@ pub(super) fn session_tool_output_directory(
         .and_then(serde_json::Value::as_str)
         .map(PathBuf::from)
         .filter(|recorded| {
-            recorded.parent() == Some(managed.as_path())
-                && recorded
-                    .components()
-                    .all(|component| !matches!(component, std::path::Component::ParentDir))
+            // The configured root can contain parent components. Only accept
+            // a single normal child of that exact managed directory.
+            recorded.parent() == Some(managed.as_path()) && recorded.file_name().is_some()
         })
         .unwrap_or_else(|| managed.join(session_id.to_string()))
 }

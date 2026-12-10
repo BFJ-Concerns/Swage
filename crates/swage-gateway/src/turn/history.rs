@@ -381,30 +381,26 @@ fn compact_tool_replay_messages_with_retrieval(
     frame: &swage_core::DeliveredMaterialFrame,
     mut replies: RoundReplies<'_>,
 ) -> Result<Vec<ChatMessage>, swage_core::StorageError> {
-    let parent_rounds: HashMap<&str, i32> = records
-        .iter()
-        .filter(|record| record.parent_call_id.is_none())
-        .map(|record| (record.call_id.as_str(), record.provider_round))
-        .collect();
     let mut records_by_round: BTreeMap<i32, Vec<&ToolCallRecord>> = BTreeMap::new();
 
-    for record in records.iter().filter(|record| {
+    for (index, record) in records.iter().enumerate().filter(|(_, record)| {
         (record.model_result.is_some() || (record.result.is_none() && record.status.is_none()))
             && !record.tool.trim().is_empty()
     }) {
-        let effective_round = match record.parent_call_id.as_deref() {
-            Some(parent_call_id) => {
-                parent_rounds.get(parent_call_id).copied().ok_or_else(|| {
-                    swage_core::StorageError::Corruption {
-                        message: format!(
-                            "tool call '{}' references missing parent call '{parent_call_id}'",
-                            record.call_id
-                        ),
-                    }
-                })?
-            }
-            None => record.provider_round,
-        };
+        // A nested call goes back in the round of the call it was made
+        // under, which a reused call id alone does not identify.
+        if let Some(parent_call_id) = record.parent_call_id.as_deref()
+            && swage_storage::model::enclosing_call(records, index).is_none()
+        {
+            return Err(swage_core::StorageError::Corruption {
+                message: format!(
+                    "tool call '{}' references missing parent call '{parent_call_id}'",
+                    record.call_id
+                ),
+            });
+        }
+        let effective_round =
+            records[swage_storage::model::outermost_call(records, index)].provider_round;
         records_by_round
             .entry(effective_round)
             .or_default()
@@ -564,7 +560,11 @@ fn replay_result(record: &ToolCallRecord, secret_values: Option<&[String]>) -> S
         return swage_core::compact_tool_result_for_model_with_reference(
             swage_storage::store::INTERRUPTED_TOOL_RESULT,
             true,
-            swage_core::tool_result_reference(&record.turn_id.to_string(), &record.call_id),
+            swage_core::tool_result_reference(
+                &record.turn_id.to_string(),
+                &record.call_id,
+                Some(record.id),
+            ),
         );
     };
     let Some(secret_values) = secret_values else {
@@ -634,10 +634,6 @@ fn verified_full_result(
     replay: &swage_core::CompactToolReplay,
 ) -> Option<String> {
     use sha2::{Digest, Sha256};
-    use std::sync::LazyLock;
-    use swage_safety::LeakDetector;
-
-    static DETECTOR: LazyLock<LeakDetector> = LazyLock::new(LeakDetector::default);
 
     let original = record.result.as_deref()?;
     let matches_replay = |text: &str| {
@@ -653,7 +649,7 @@ fn verified_full_result(
         return Some(original.to_owned());
     }
     // The stored digest is of the model-facing result after pattern scanning.
-    let scanned = DETECTOR.scan(original);
+    let scanned = crate::tool::redact_credential_patterns(original);
     matches_replay(&scanned).then_some(scanned)
 }
 

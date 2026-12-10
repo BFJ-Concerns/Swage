@@ -129,15 +129,8 @@ async fn say_in_session(storage: &SqliteStorage, session_id: Uuid, role: Role, t
     let position = storage.list_messages_by_thread(thread).await.unwrap().len() as i32;
     storage
         .create_message(NewMessage {
-            thread_id: thread,
-            turn_id: None,
-            role,
             origin: swage_storage::MessageOrigin::User,
-            delivered: false,
-            content: text.into(),
-            attachments: vec![],
-            position,
-            agent_id: "gateway".into(),
+            ..swage_storage::fixtures::new_message(thread, role, text, position)
         })
         .await
         .unwrap();
@@ -653,6 +646,28 @@ async fn relinking_a_moved_workspace_preserves_its_settings_and_records_one_chan
     assert_eq!(status, StatusCode::CREATED);
     let workspace_id = attached["id"].as_str().expect("workspace id");
     let workspace_uuid = Uuid::parse_str(workspace_id).expect("workspace uuid");
+    let (status, other_topic) = http_json(
+        &router,
+        "POST",
+        "/api/topics",
+        Some(json!({ "name": "Other topic" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let other_topic_id = other_topic["id"].as_str().expect("other topic id");
+
+    std::fs::rename(&original, &moved).expect("move folder");
+    let (status, missing) = http_json(
+        &router,
+        "GET",
+        &format!("/api/topics/{topic_id}/workspaces"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(missing["workspaces"][0]["id"], workspace_id);
+    assert_eq!(missing["workspaces"][0]["is_missing"], true);
+
     let before = serde_json::to_value(
         storage
             .get_workspace_attachment(workspace_uuid)
@@ -661,7 +676,43 @@ async fn relinking_a_moved_workspace_preserves_its_settings_and_records_one_chan
             .expect("attached workspace"),
     )
     .expect("serialise attached workspace");
-    std::fs::rename(&original, &moved).expect("move folder");
+    assert_eq!(before["is_missing"], true);
+    let audit_count = storage
+        .list_audit_events()
+        .await
+        .expect("audit before relink")
+        .len();
+
+    let (status, refusal) = http_json(
+        &router,
+        "PUT",
+        &format!("/api/topics/{other_topic_id}/workspaces/{workspace_id}/relink"),
+        Some(json!({ "path": moved })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refusal}");
+    assert!(
+        refusal["message"]
+            .as_str()
+            .unwrap()
+            .contains("does not belong to topic")
+    );
+    assert_eq!(
+        serde_json::to_value(
+            storage
+                .get_workspace_attachment(workspace_uuid)
+                .await
+                .unwrap()
+                .unwrap()
+        )
+        .unwrap(),
+        before
+    );
+    assert_eq!(
+        storage.list_audit_events().await.unwrap().len(),
+        audit_count
+    );
+
     let route = format!("/api/topics/{topic_id}/workspaces/{workspace_id}/relink");
     let (status, relinked) =
         http_json(&router, "PUT", &route, Some(json!({ "path": moved }))).await;
@@ -693,6 +744,7 @@ async fn relinking_a_moved_workspace_preserves_its_settings_and_records_one_chan
     .expect("serialise relinked workspace");
 
     let events = storage.list_audit_events().await.expect("audit events");
+    assert_eq!(events.len(), audit_count + 1);
     let relink_events = events
         .iter()
         .filter(|event| {

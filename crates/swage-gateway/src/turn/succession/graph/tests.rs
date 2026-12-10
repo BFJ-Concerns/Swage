@@ -26,7 +26,7 @@ use swage_provider::LlmProvider;
 use swage_storage::{
     AgentDefinitionStore, AgentMessageStore, AuditStore, ContextSnapshotStore, MessageStore,
     SessionStore, ThreadStore, TopicStore, TurnStore,
-    model::{AppendMessage, MessageOrigin, NewThread},
+    model::{AppendMessage, NewThread},
 };
 use tokio::sync::{Mutex, Notify, mpsc};
 use tower::ServiceExt;
@@ -375,15 +375,8 @@ async fn installed_succession_steps_follow_the_turns_captured_revision() {
     let long_history = "older conversation ".repeat(3_500);
     storage
         .append_message(AppendMessage {
-            thread_id: thread.id,
-            attachments: vec![],
-            turn_id: None,
-            client_id: None,
-            role: Role::User,
-            origin: MessageOrigin::User,
-            delivered: false,
-            content: long_history.clone(),
             agent_id: session.agent_id,
+            ..swage_storage::fixtures::append_message(thread.id, Role::User, long_history.clone())
         })
         .await
         .unwrap();
@@ -674,19 +667,8 @@ async fn a_successor_still_over_the_threshold_is_compacted_by_the_captured_step(
     for (role, content) in &history {
         storage
             .append_message(AppendMessage {
-                thread_id: thread.id,
-                attachments: vec![],
-                turn_id: None,
-                client_id: None,
-                role: *role,
-                origin: if *role == Role::User {
-                    MessageOrigin::User
-                } else {
-                    MessageOrigin::Assistant
-                },
-                delivered: false,
-                content: content.clone(),
                 agent_id: session.agent_id.clone(),
+                ..swage_storage::fixtures::append_message(thread.id, *role, content.clone())
             })
             .await
             .unwrap();
@@ -894,15 +876,12 @@ async fn stop_ends_a_turn_waiting_on_its_succession_step() {
     .unwrap();
     storage
         .append_message(AppendMessage {
-            thread_id: thread.id,
-            attachments: vec![],
-            turn_id: None,
-            client_id: None,
-            role: Role::User,
-            origin: MessageOrigin::User,
-            delivered: false,
-            content: "older conversation ".repeat(3_500),
             agent_id: session.agent_id.clone(),
+            ..swage_storage::fixtures::append_message(
+                thread.id,
+                Role::User,
+                "older conversation ".repeat(3_500),
+            )
         })
         .await
         .unwrap();
@@ -1063,15 +1042,12 @@ async fn saved_succession_workflows_receive_the_callers_catalogue_key() {
     .unwrap();
     storage
         .append_message(AppendMessage {
-            client_id: None,
-            thread_id: thread.id,
-            attachments: vec![],
-            turn_id: None,
-            role: Role::User,
-            origin: MessageOrigin::User,
-            delivered: false,
-            content: "older conversation ".repeat(3_500),
             agent_id: session.agent_id,
+            ..swage_storage::fixtures::append_message(
+                thread.id,
+                Role::User,
+                "older conversation ".repeat(3_500),
+            )
         })
         .await
         .unwrap();
@@ -1193,15 +1169,12 @@ async fn step_failure_stops_succession_without_runtime_compaction_or_a_model_rep
     .unwrap();
     storage
         .append_message(AppendMessage {
-            thread_id: thread.id,
-            attachments: vec![],
-            turn_id: None,
-            client_id: None,
-            role: Role::User,
-            origin: MessageOrigin::User,
-            delivered: false,
-            content: "older conversation ".repeat(3_500),
             agent_id: session.agent_id.clone(),
+            ..swage_storage::fixtures::append_message(
+                thread.id,
+                Role::User,
+                "older conversation ".repeat(3_500),
+            )
         })
         .await
         .unwrap();
