@@ -3636,6 +3636,7 @@ dependencies = [
  "bytes",
  "futures",
  "http",
+ "http-body",
  "mime_guess",
  "percent-encoding",
  "rand 0.10.2",

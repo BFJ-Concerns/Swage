@@ -174,6 +174,11 @@ pub enum StreamChunk {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         destination: Option<swage_protocol::client::context::ProviderAttemptDestination>,
     },
+    /// The current attempt's request never reached its endpoint — its
+    /// address did not resolve, the endpoint refused the connection, or
+    /// the call ended before it was sent — so the attempt's record settles
+    /// as not sent. The failure itself follows as its own chunk.
+    ProviderRequestNotSent,
     /// A provider retry is waiting before the next attempt.
     ProviderRetryStarted {
         /// 1-indexed retry attempt number.

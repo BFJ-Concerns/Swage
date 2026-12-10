@@ -3836,11 +3836,16 @@ the last to set the refused header, the last to replace the body, or the
 first to rewrite the refused reply part — after the rewrite records. An adapter reports the request it sent
 (`CallObservation::RequestSent`, and for a stream
 `StreamChunk::ProviderRequestSent` where a wrapper replaced the body) once
-the transport settles it as having left (`call_wrapper::send_observed`) —
-a reply arrived, it failed after reaching the endpoint, or it was abandoned
-in flight — with the body a wrapper replaced it with (`as_sent`), so a
-vetoed, withdrawn or unconnectable request is never recorded as sent and
-the inspector shows a rewritten one as it left.
+the transport has begun writing it to a connection to its endpoint
+(`call_wrapper::send_observed`, whose `transmit` sends the body as one that
+marks the request departed as it is first read, and so follows a 307 or 308
+itself, dropping sensitive headers across origins), with the body a wrapper
+replaced it with (`as_sent`). A vetoed or withdrawn request, or one whose
+address never resolved or whose endpoint refused the connection, is never
+recorded as sent: a streaming adapter that fails before its request left
+says so with `StreamChunk::ProviderRequestNotSent`
+(`call_wrapper::StreamDeparture`), and the retry layer records that attempt
+as not sent. The inspector shows a rewritten request as it left.
 Request rewrites that set a protected credential, routing, connection,
 framing or masked header stop before the request is sent. A package with
 a wrapper holds no grants, provides nothing else an isolate serves, and

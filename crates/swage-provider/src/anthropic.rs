@@ -15,7 +15,6 @@ use swage_core::{
     ToolCompletionResponse, ToolReplayPart,
 };
 
-use crate::call_wrapper::report_rewritten;
 use crate::http::{HttpClient, SseEvent, StreamResponseMetadata, request_destination};
 use crate::provider::{
     CallObservation, CallReport, LlmProvider, ProviderConfig, ReasoningOrigin,
@@ -1763,18 +1762,20 @@ impl LlmProvider for AnthropicProvider {
                     return;
                 }
             };
+            let departure = crate::call_wrapper::StreamDeparture::default();
             let (metadata, sse_stream) = match client
-                .post_stream(ANTHROPIC_MESSAGES_PATH, &body, HeaderMap::new(), {
-                    let tx = tx.clone();
-                    move |rewritten| report_rewritten(&tx, document, rewritten)
-                })
+                .post_stream(
+                    ANTHROPIC_MESSAGES_PATH,
+                    &body,
+                    HeaderMap::new(),
+                    departure.reporter(&tx, document),
+                )
                 .await
             {
                 Ok(s) => s,
                 Err(error) => {
                     stated_output_limits.learn_from_refusal(caller, &body, &error);
-                    let _ = tx.send(crate::http::failure_chunk(error));
-                    return;
+                    return departure.fail(&tx, crate::http::failure_chunk(error));
                 }
             };
 

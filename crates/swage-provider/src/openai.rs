@@ -17,7 +17,6 @@ use swage_core::{
     ToolCompletionRequest, ToolCompletionResponse, ToolReplayPart,
 };
 
-use crate::call_wrapper::report_rewritten;
 use crate::http::{HttpClient, SseEvent, request_destination};
 use crate::inline_thinking::{InlineThinking, ReplyPiece};
 use crate::provider::{
@@ -1540,18 +1539,18 @@ impl LlmProvider for OpenAiProvider {
                     return;
                 }
             };
+            let departure = crate::call_wrapper::StreamDeparture::default();
             let (metadata, sse_stream) = match client
-                .post_stream(CHAT_COMPLETIONS_PATH, &body, HeaderMap::new(), {
-                    let tx = tx.clone();
-                    move |rewritten| report_rewritten(&tx, document, rewritten)
-                })
+                .post_stream(
+                    CHAT_COMPLETIONS_PATH,
+                    &body,
+                    HeaderMap::new(),
+                    departure.reporter(&tx, document),
+                )
                 .await
             {
                 Ok(s) => s,
-                Err(e) => {
-                    let _ = tx.send(crate::http::failure_chunk(e));
-                    return;
-                }
+                Err(e) => return departure.fail(&tx, crate::http::failure_chunk(e)),
             };
 
             tokio::pin!(sse_stream);

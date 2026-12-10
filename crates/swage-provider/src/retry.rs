@@ -368,6 +368,9 @@ impl LlmProvider for RetryProvider {
                 let mut output_started = false;
                 let mut pending_chunks = Vec::new();
                 let mut failure = None;
+                // Whether this attempt's request left, until the adapter
+                // says it never reached its endpoint.
+                let mut left = sends;
 
                 while let Some(chunk) = tokio::select! {
                     () = tx.closed() => return,
@@ -393,10 +396,11 @@ impl LlmProvider for RetryProvider {
                         StreamChunk::ProviderCallStopped { message, sent } => {
                             settle_attempt(&tx, &mut attempt_record, *sent, Some(message.clone()));
                         }
+                        StreamChunk::ProviderRequestNotSent => left = false,
                         StreamChunk::Error { message }
                         | StreamChunk::ProviderRedirected { message }
                         | StreamChunk::ProviderAnomaly { message } => {
-                            settle_attempt(&tx, &mut attempt_record, sends, Some(message.clone()));
+                            settle_attempt(&tx, &mut attempt_record, left, Some(message.clone()));
                         }
                         StreamChunk::Done { .. } => {
                             settle_attempt(&tx, &mut attempt_record, sends, None)
@@ -434,6 +438,8 @@ impl LlmProvider for RetryProvider {
                             failure = Some(chunk);
                             break;
                         }
+                        // Folded into the attempt's record.
+                        StreamChunk::ProviderRequestNotSent => {}
                         StreamChunk::ProviderAnomaly { message } => {
                             if tx.send(StreamChunk::ProviderAnomaly { message }).is_err() {
                                 return;
@@ -485,7 +491,7 @@ impl LlmProvider for RetryProvider {
                 }
 
                 let Some(terminal) = failure else {
-                    settle_attempt(&tx, &mut attempt_record, sends, None);
+                    settle_attempt(&tx, &mut attempt_record, left, None);
                     if let Some(retry_attempt) = active_retry.take()
                         && tx
                             .send(StreamChunk::ProviderRetrySettled {

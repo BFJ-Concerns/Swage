@@ -25,7 +25,6 @@ use swage_core::{
 
 use crate::openai::{is_openai_reasoning_model, model_effort_capability, openai_reasoning_effort};
 
-use crate::call_wrapper::report_rewritten;
 use crate::http::{HttpClient, SseEvent, StreamResponseMetadata, request_destination};
 use crate::provider::{
     CallObservation, CallReport, LlmProvider, ModelOutputWitness, ProviderConfig, ReasoningOrigin,
@@ -1006,18 +1005,18 @@ impl LlmProvider for ResponsesProvider {
                     return;
                 }
             };
+            let departure = crate::call_wrapper::StreamDeparture::default();
             let (metadata, sse_stream) = match client
-                .post_stream(RESPONSES_PATH, &body, HeaderMap::new(), {
-                    let tx = tx.clone();
-                    move |rewritten| report_rewritten(&tx, document, rewritten)
-                })
+                .post_stream(
+                    RESPONSES_PATH,
+                    &body,
+                    HeaderMap::new(),
+                    departure.reporter(&tx, document),
+                )
                 .await
             {
                 Ok(s) => s,
-                Err(error) => {
-                    let _ = tx.send(crate::http::failure_chunk(error));
-                    return;
-                }
+                Err(error) => return departure.fail(&tx, crate::http::failure_chunk(error)),
             };
             forward_responses_stream(metadata, origin, sse_stream, tx).await;
         })

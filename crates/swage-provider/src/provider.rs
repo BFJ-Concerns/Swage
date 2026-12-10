@@ -29,6 +29,7 @@ pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
         | StreamChunk::ProviderRetrySettled { .. }
         | StreamChunk::ProviderAttempt(_)
         | StreamChunk::ProviderRequestSent { .. }
+        | StreamChunk::ProviderRequestNotSent
         | StreamChunk::Error { .. }
         | StreamChunk::ProviderAnomaly { .. }
         | StreamChunk::ProviderClientUnavailable { .. }
@@ -77,6 +78,7 @@ pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
         | StreamChunk::ProviderRetrySettled { .. }
         | StreamChunk::ProviderAttempt(_)
         | StreamChunk::ProviderRequestSent { .. }
+        | StreamChunk::ProviderRequestNotSent
         | StreamChunk::ProviderResponseWitness(_) => true,
         // Held with the attempt's accounting: an attempt that is discarded
         // takes its reasoning with it, so none is sent back for output the

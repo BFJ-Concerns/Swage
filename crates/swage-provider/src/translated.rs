@@ -450,13 +450,17 @@ impl LlmProvider for TranslatedProvider {
         let model = self.model_for(&request);
         let label = translator.label().to_owned();
         spawn_stream_forwarder(move |tx| async move {
+            let departure = crate::call_wrapper::StreamDeparture::default();
             let fail = |error: ProviderError| {
-                let _ = tx.send(match error {
-                    ProviderError::ProviderAnomaly(message) => {
-                        StreamChunk::ProviderAnomaly { message }
-                    }
-                    error => crate::http::failure_chunk(error),
-                });
+                departure.fail(
+                    &tx,
+                    match error {
+                        ProviderError::ProviderAnomaly(message) => {
+                            StreamChunk::ProviderAnomaly { message }
+                        }
+                        error => crate::http::failure_chunk(error),
+                    },
+                );
             };
             let round = match translator.bind().await {
                 Ok(round) => round,
@@ -475,7 +479,9 @@ impl LlmProvider for TranslatedProvider {
             let left = {
                 let tx = tx.clone();
                 let address = config.base_url.clone();
+                let departure = departure.clone();
                 move |rewritten: Option<bytes::Bytes>| {
+                    departure.left();
                     let _ = tx.send(StreamChunk::ProviderRequestSent {
                         request: crate::call_wrapper::as_sent(document, rewritten.as_ref()),
                         destination: crate::http::destination_at(&url, &address),

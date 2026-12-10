@@ -3065,6 +3065,9 @@ impl Agent {
                                 let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record: record.clone() });
                             }
                         }
+                        // The retry layer settles its attempt by this; the
+                        // attempt records reaching here are already settled.
+                        Some(StreamChunk::ProviderRequestNotSent) => {}
                         Some(StreamChunk::ProviderRetryStarted { attempt, max_retries, provider, wait_ms }) => {
                             let _ = event_tx.send(AgentEvent::ProviderRetryStarted {
                                 turn_id: execution.turn_id,

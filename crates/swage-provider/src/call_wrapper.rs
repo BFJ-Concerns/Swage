@@ -40,6 +40,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -193,10 +194,10 @@ pub async fn send(
 
 /// [`send`], telling `sent` that the request left, with the body a wrapper
 /// had it sent with in place of the one built, where it replaced it. It is
-/// told as the transport settles the request — a reply arrived, the request
-/// failed after reaching its endpoint, or it was abandoned in flight — and
-/// never for one a wrapper stopped, its caller withdrew, or that could not
-/// reach the endpoint.
+/// told once the transport has begun writing the request to a connection
+/// to its endpoint ([`transmit`]), as the request settles or is abandoned,
+/// and never for one a wrapper stopped, its caller withdrew, or that never
+/// reached a connection — its address unresolved, its endpoint refusing.
 pub async fn send_observed(
     wrapper: Option<&Arc<dyn CallWrapper>>,
     provider: &str,
@@ -213,8 +214,12 @@ pub async fn send_observed(
         if is_withdrawn() {
             return Err(withdrawal());
         }
-        let departure = Departure::new(None, sent);
-        return departure.settle(request.send().await, address);
+        let (client, request) = request.build_split();
+        let request =
+            request.map_err(|error| SendError::Transport(address_masked(error, address)))?;
+        let departure = Departure::new(None, &request, sent);
+        let outcome = transmit(&client, request, true, &departure.departed).await;
+        return departure.settle(outcome, address);
     };
     let stopped = |reason: &str| CallStopped {
         provider: provider.to_owned(),
@@ -297,8 +302,9 @@ pub async fn send_observed(
     if is_withdrawn() {
         return Err(withdrawal());
     }
-    let departure = Departure::new(rewritten, sent);
-    let response = departure.settle(client.execute(request).await, address)?;
+    let departure = Departure::new(rewritten, &request, sent);
+    let outcome = transmit(&client, request, false, &departure.departed).await;
+    let response = departure.settle(outcome, address)?;
     let response = match admitted.reply {
         Some(reader) => read_ahead(response, reader, secrets, provider.to_owned())
             .await
@@ -320,34 +326,167 @@ pub async fn send_observed(
     Ok(response)
 }
 
-/// A request handed to the transport, not yet known to have left. Dropped
-/// while the transport still holds it — the call abandoned in flight — it
-/// counts as having left, since it may have reached its endpoint.
+/// The most redirects [`transmit`] follows for one request, as reqwest's
+/// own policy does.
+const MOST_REDIRECTS: usize = 10;
+
+/// Send `request` on `client`, setting `departed` as the transport first
+/// reads its body — which it does only once it holds a connection to the
+/// endpoint and is writing the request. A body read that way cannot be
+/// replayed by the transport, so where the call `follows` redirects, a 307
+/// or 308 is followed here instead: the request is sent again, body and
+/// all, to where the redirect points, without its sensitive headers where
+/// that is another origin.
+async fn transmit(
+    client: &reqwest::Client,
+    mut request: reqwest::Request,
+    follows: bool,
+    departed: &Arc<AtomicBool>,
+) -> reqwest::Result<reqwest::Response> {
+    let mut redirects = 0;
+    loop {
+        let replay = if follows && redirects < MOST_REDIRECTS {
+            request.try_clone()
+        } else {
+            None
+        };
+        let response = client.execute(departing(request, departed)).await?;
+        match replay.and_then(|next| redirected(&response, next)) {
+            Some(next) => {
+                request = next;
+                redirects += 1;
+            }
+            None => return Ok(response),
+        }
+    }
+}
+
+/// `request` with a body in memory that sets `departed` as it is first
+/// read. A request with no body, or none held in memory, is sent as it is,
+/// and `departed` stays unset.
+fn departing(mut request: reqwest::Request, departed: &Arc<AtomicBool>) -> reqwest::Request {
+    if let Some(bytes) = marking_body(&request).map(Bytes::copy_from_slice) {
+        *request.body_mut() = Some(reqwest::Body::wrap(DepartingBody {
+            bytes: Some(bytes),
+            departed: Arc::clone(departed),
+        }));
+    }
+    request
+}
+
+/// The body of `request` that can mark it departed: one held in memory and
+/// not empty, which the transport reads only once it is sending.
+fn marking_body(request: &reqwest::Request) -> Option<&[u8]> {
+    request
+        .body()
+        .and_then(reqwest::Body::as_bytes)
+        .filter(|bytes| !bytes.is_empty())
+}
+
+/// `next`, the request that drew `response`, sent on to where `response`
+/// redirects it, where that is a 307 or 308 to a web address.
+fn redirected(
+    response: &reqwest::Response,
+    mut next: reqwest::Request,
+) -> Option<reqwest::Request> {
+    if !matches!(response.status().as_u16(), 307 | 308) {
+        return None;
+    }
+    let target = response
+        .headers()
+        .get(reqwest::header::LOCATION)?
+        .to_str()
+        .ok()
+        .and_then(|location| next.url().join(location).ok())
+        .filter(|target| matches!(target.scheme(), "http" | "https"))?;
+    if target.origin() != next.url().origin() {
+        let sensitive: Vec<HeaderName> = next
+            .headers()
+            .iter()
+            .filter(|(name, value)| {
+                value.is_sensitive()
+                    || matches!(
+                        name.as_str(),
+                        "authorization" | "cookie" | "proxy-authorization" | "www-authenticate"
+                    )
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in sensitive {
+            next.headers_mut().remove(name);
+        }
+    }
+    *next.url_mut() = target;
+    Some(next)
+}
+
+/// A request body held in memory that sets `departed` as the transport
+/// first reads it.
+struct DepartingBody {
+    bytes: Option<Bytes>,
+    departed: Arc<AtomicBool>,
+}
+
+impl http_body::Body for DepartingBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        self.departed.store(true, Ordering::SeqCst);
+        std::task::Poll::Ready(
+            self.bytes
+                .take()
+                .map(|bytes| Ok(http_body::Frame::data(bytes))),
+        )
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.bytes.is_none()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact(self.bytes.as_ref().map_or(0, |bytes| bytes.len() as u64))
+    }
+}
+
+/// A request handed to the transport, not yet known to have left. It has
+/// left once [`transmit`] marks it `departed`; a request whose body cannot
+/// mark it — it has none in memory — has left unless it could not be built
+/// or connected. Dropped while the transport still holds it, a request that
+/// has left counts as sent and one that has not counts as never sent.
 struct Departure<F: FnOnce(Option<Bytes>)> {
     sent: Option<(Option<Bytes>, F)>,
+    departed: Arc<AtomicBool>,
+    /// Whether `request`'s body can mark it departed.
+    marks: bool,
 }
 
 impl<F: FnOnce(Option<Bytes>)> Departure<F> {
-    fn new(rewritten: Option<Bytes>, sent: F) -> Self {
+    fn new(rewritten: Option<Bytes>, request: &reqwest::Request, sent: F) -> Self {
         Self {
             sent: Some((rewritten, sent)),
+            departed: Arc::new(AtomicBool::new(false)),
+            marks: marking_body(request).is_some(),
         }
     }
 
-    /// The transport's outcome, telling `sent` unless the request never
-    /// reached its endpoint — it could not be built or could not connect —
-    /// with any error naming its URL as [`address_masked`] gives it.
+    /// The transport's outcome, telling `sent` where the request left, with
+    /// any error naming its URL as [`address_masked`] gives it.
     fn settle(
         mut self,
         outcome: reqwest::Result<reqwest::Response>,
         address: &str,
     ) -> Result<reqwest::Response, SendError> {
-        let reached = match &outcome {
-            Ok(_) => true,
-            Err(error) => !(error.is_connect() || error.is_builder()),
-        };
+        let left = self.departed.load(Ordering::SeqCst)
+            || outcome.is_ok()
+            || outcome
+                .as_ref()
+                .is_err_and(|error| !self.marks && !(error.is_connect() || error.is_builder()));
         if let Some((rewritten, sent)) = self.sent.take()
-            && reached
+            && left
         {
             sent(rewritten);
         }
@@ -357,7 +496,9 @@ impl<F: FnOnce(Option<Bytes>)> Departure<F> {
 
 impl<F: FnOnce(Option<Bytes>)> Drop for Departure<F> {
     fn drop(&mut self) {
-        if let Some((rewritten, sent)) = self.sent.take() {
+        if let Some((rewritten, sent)) = self.sent.take()
+            && self.departed.load(Ordering::SeqCst)
+        {
             sent(rewritten);
         }
     }
@@ -376,19 +517,53 @@ pub fn as_sent(mut document: serde_json::Value, rewritten: Option<&Bytes>) -> se
     document
 }
 
-/// Tell a stream's reader, where a wrapper replaced the body built, that the
-/// request left with `rewritten` in its place: the attempt's record then
-/// holds `document` as it left (`StreamChunk::ProviderRequestSent`).
-pub(crate) fn report_rewritten(
-    tx: &tokio::sync::mpsc::UnboundedSender<swage_core::StreamChunk>,
-    document: serde_json::Value,
-    rewritten: Option<Bytes>,
-) {
-    if let Some(rewritten) = rewritten {
-        let _ = tx.send(swage_core::StreamChunk::ProviderRequestSent {
-            request: as_sent(document, Some(&rewritten)),
-            destination: None,
-        });
+/// What a streaming adapter knows of whether its request left, so that a
+/// stream that fails before it did says so ([`StreamChunk::ProviderRequestNotSent`])
+/// and its attempt is recorded as not sent.
+///
+/// [`StreamChunk::ProviderRequestNotSent`]: swage_core::StreamChunk::ProviderRequestNotSent
+#[derive(Clone, Default)]
+pub(crate) struct StreamDeparture(Arc<AtomicBool>);
+
+impl StreamDeparture {
+    /// Mark the request as having left.
+    pub(crate) fn left(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// The `sent` callback for [`send_observed`]: marks the request left
+    /// and, where a wrapper replaced the body built, tells the stream's
+    /// reader the request as it left, `document` with the replacement in
+    /// place (`StreamChunk::ProviderRequestSent`).
+    pub(crate) fn reporter(
+        &self,
+        tx: &tokio::sync::mpsc::UnboundedSender<swage_core::StreamChunk>,
+        document: serde_json::Value,
+    ) -> impl FnOnce(Option<Bytes>) + use<> {
+        let departure = self.clone();
+        let tx = tx.clone();
+        move |rewritten| {
+            departure.left();
+            if let Some(rewritten) = rewritten {
+                let _ = tx.send(swage_core::StreamChunk::ProviderRequestSent {
+                    request: as_sent(document, Some(&rewritten)),
+                    destination: None,
+                });
+            }
+        }
+    }
+
+    /// End the stream on `failure`, saying first that the request never
+    /// left where it did not.
+    pub(crate) fn fail(
+        &self,
+        tx: &tokio::sync::mpsc::UnboundedSender<swage_core::StreamChunk>,
+        failure: swage_core::StreamChunk,
+    ) {
+        if !self.0.load(Ordering::SeqCst) {
+            let _ = tx.send(swage_core::StreamChunk::ProviderRequestNotSent);
+        }
+        let _ = tx.send(failure);
     }
 }
 
@@ -1322,5 +1497,145 @@ mod tests {
         .await
         .expect("sent");
         assert!(received.recv().unwrap().ends_with("please say ollama"));
+    }
+
+    /// Resolves no name: every lookup waits for ever.
+    struct Unresolving;
+
+    impl reqwest::dns::Resolve for Unresolving {
+        fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// How many times a request was reported as sent when the call was
+    /// given up after `wait`, wrapped or not.
+    async fn reported_sent(
+        client: reqwest::Client,
+        address: &str,
+        wrapped: bool,
+        wait: std::time::Duration,
+    ) -> usize {
+        let wrapper: Arc<dyn CallWrapper> = Arc::new(Recording::default());
+        let sent = std::sync::Mutex::new(0);
+        let _ = tokio::time::timeout(
+            wait,
+            send_observed(
+                wrapped.then_some(&wrapper),
+                "hosted",
+                address,
+                client.post(address).body("hello"),
+                |_| *sent.lock().unwrap() += 1,
+            ),
+        )
+        .await;
+        sent.into_inner().unwrap()
+    }
+
+    /// A call given up while its address is still being resolved never
+    /// reached a connection, so it is not reported as sent.
+    #[tokio::test]
+    async fn a_call_given_up_while_resolving_is_not_reported_as_sent() {
+        for wrapped in [false, true] {
+            let client = reqwest::Client::builder()
+                .dns_resolver(Arc::new(Unresolving))
+                .build()
+                .unwrap();
+            let sent = reported_sent(
+                client,
+                "http://models.example.com/v1",
+                wrapped,
+                std::time::Duration::from_millis(100),
+            )
+            .await;
+            assert_eq!(sent, 0, "wrapped {wrapped}");
+        }
+    }
+
+    /// A call given up after its request reached an endpoint that never
+    /// answers is reported as sent, once.
+    #[tokio::test]
+    async fn a_call_given_up_after_its_request_left_is_reported_as_sent() {
+        for wrapped in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = format!("http://{}/v1", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                let (socket, _) = listener.accept().unwrap();
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                drop(socket);
+            });
+            let sent = reported_sent(
+                reqwest::Client::new(),
+                &address,
+                wrapped,
+                std::time::Duration::from_millis(500),
+            )
+            .await;
+            assert_eq!(sent, 1, "wrapped {wrapped}");
+        }
+    }
+
+    /// A request redirected by a 307 is sent on with its body, its key
+    /// header kept for the same origin, and reported as sent once.
+    #[tokio::test]
+    async fn a_temporary_redirect_carries_the_body_on() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (received, requests) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for reply in [
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut head = String::new();
+                let mut content_length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:")
+                    {
+                        content_length = length.trim().parse::<usize>().unwrap();
+                    }
+                    head.push_str(&line);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0; content_length];
+                reader.read_exact(&mut body).unwrap();
+                drop(reader);
+                socket.write_all(reply.as_bytes()).unwrap();
+                let _ = received.send(head + &String::from_utf8_lossy(&body));
+            }
+        });
+        let sent = std::sync::Mutex::new(0);
+        let response = send_observed(
+            None,
+            "hosted",
+            &base_url,
+            reqwest::Client::new()
+                .post(format!("{base_url}/first"))
+                .header("authorization", "Bearer not-a-real-key-at-all")
+                .body("hello"),
+            |_| *sent.lock().unwrap() += 1,
+        )
+        .await
+        .expect("sent");
+        assert_eq!(response.status(), 200);
+        assert_eq!(*sent.lock().unwrap(), 1);
+        let first = requests.recv().unwrap();
+        let second = requests.recv().unwrap();
+        assert!(first.starts_with("POST /first"), "{first}");
+        assert!(second.starts_with("POST /next"), "{second}");
+        assert!(second.ends_with("\r\n\r\nhello"), "{second}");
+        assert!(
+            second
+                .to_ascii_lowercase()
+                .contains("authorization: bearer"),
+            "{second}"
+        );
     }
 }

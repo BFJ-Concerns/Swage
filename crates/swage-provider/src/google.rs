@@ -1301,27 +1301,25 @@ impl LlmProvider for GoogleProvider {
                     return;
                 }
             };
+            let departure = crate::call_wrapper::StreamDeparture::default();
             let response = match crate::call_wrapper::send_observed(
                 wrapper.as_ref(),
                 &provider_id,
                 &address,
                 request,
-                {
-                    let tx = tx.clone();
-                    move |rewritten| {
-                        crate::call_wrapper::report_rewritten(&tx, document, rewritten);
-                    }
-                },
+                departure.reporter(&tx, document),
             )
             .await
             {
                 Ok(r) => r,
                 Err(error) => {
-                    let _ = tx.send(crate::http::failure_chunk(GoogleProvider::redact_error(
-                        error.into(),
-                        api_key.as_deref(),
-                    )));
-                    return;
+                    return departure.fail(
+                        &tx,
+                        crate::http::failure_chunk(GoogleProvider::redact_error(
+                            error.into(),
+                            api_key.as_deref(),
+                        )),
+                    );
                 }
             };
 

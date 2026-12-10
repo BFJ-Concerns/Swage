@@ -1156,3 +1156,35 @@ async fn a_reply_echoing_its_address_hands_on_no_key() {
         assert!(!paths.lock().unwrap().is_empty(), "{name}");
     }
 }
+
+/// An attempt whose request could not reach its endpoint is recorded as
+/// not sent, by every adapter, wrapped or not.
+#[tokio::test]
+async fn an_unreachable_attempt_is_recorded_as_not_sent() {
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    for (name, build) in adapters() {
+        for wrapped in [false, true] {
+            let provider = swage_provider::retry::RetryProvider::new_erased(
+                build(keyed_config(&base_url, wrapped)),
+                swage_provider::retry::RetryConfig {
+                    max_retries: 0,
+                    ..Default::default()
+                },
+            );
+            let chunks: Vec<_> = provider.stream(request()).collect().await;
+            let settled = chunks.iter().rev().find_map(|chunk| match chunk {
+                StreamChunk::ProviderAttempt(record) if record.ended_at_ms.is_some() => {
+                    Some(record.outcome)
+                }
+                _ => None,
+            });
+            assert_eq!(
+                settled,
+                Some(swage_core::ProviderAttemptOutcome::NotSent),
+                "{name} wrapped {wrapped}: {chunks:?}"
+            );
+        }
+    }
+}
