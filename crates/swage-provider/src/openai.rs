@@ -18,6 +18,7 @@ use swage_core::{
 };
 
 use crate::http::{HttpClient, SseEvent, request_destination};
+use crate::inline_thinking::{InlineThinking, ReplyPiece};
 use crate::provider::{
     CallObservation, CallReport, LlmProvider, ModelOutputWitness, ProviderConfig,
     spawn_stream_forwarder,
@@ -852,7 +853,10 @@ impl OpenAiProvider {
         match choice.message.refusal.as_deref() {
             Some(refusal) if !refusal.is_empty() => (refusal.to_owned(), FinishReason::Refusal),
             _ => (
-                choice.message.content.clone().unwrap_or_default(),
+                crate::inline_thinking::split_reply(
+                    choice.message.content.as_deref().unwrap_or_default(),
+                )
+                .1,
                 Self::parse_finish_reason(choice.finish_reason.as_deref()),
             ),
         }
@@ -1045,6 +1049,43 @@ impl OpenAiProvider {
             details: delta.reasoning_details.clone(),
         })
     }
+}
+
+/// `chunks` with the reply's text read through `splitter`: an opening
+/// `<think>` block becomes reasoning, kept in `reasoning` to go back in the
+/// field it would have come in had the server separated it, and what is
+/// still held back goes out ahead of the end of the reply.
+fn separate_inline_thinking(
+    chunks: Vec<StreamChunk>,
+    splitter: &mut InlineThinking,
+    reasoning: &mut ChatReasoning,
+) -> Vec<StreamChunk> {
+    let mut separated = Vec::with_capacity(chunks.len());
+    let mut emit = |pieces: Vec<ReplyPiece>, separated: &mut Vec<StreamChunk>| {
+        for piece in pieces {
+            separated.push(match piece {
+                ReplyPiece::Reasoning(content) => {
+                    reasoning.reasoning_content.push_str(&content);
+                    StreamChunk::Reasoning {
+                        content,
+                        details: None,
+                    }
+                }
+                ReplyPiece::Text(content) => StreamChunk::Delta { content },
+            });
+        }
+    };
+    for chunk in chunks {
+        match chunk {
+            StreamChunk::Delta { content } => emit(splitter.push(&content), &mut separated),
+            chunk @ (StreamChunk::ToolUse { .. } | StreamChunk::Done { .. }) => {
+                emit(splitter.finish(), &mut separated);
+                separated.push(chunk);
+            }
+            chunk => separated.push(chunk),
+        }
+    }
+    separated
 }
 
 // ---------------------------------------------------------------------------
@@ -1276,6 +1317,7 @@ impl LlmProvider for OpenAiProvider {
             let mut tool_acc = ToolCallAccumulator::new();
             let mut refused = false;
             let mut reasoning = ChatReasoning::default();
+            let mut inline_thinking = InlineThinking::default();
             let mut output = ModelOutputWitness::default();
 
             let mut finish = None;
@@ -1296,12 +1338,14 @@ impl LlmProvider for OpenAiProvider {
                     }
                 };
 
-                for chunk in OpenAiProvider::parse_stream_event_chunks(
+                let parsed = OpenAiProvider::parse_stream_event_chunks(
                     &event,
                     &mut tool_acc,
                     &mut refused,
                     &mut reasoning,
-                ) {
+                );
+                for chunk in separate_inline_thinking(parsed, &mut inline_thinking, &mut reasoning)
+                {
                     match chunk {
                         StreamChunk::Done { .. } => finish = Some(chunk),
                         StreamChunk::Usage(reported) => {
@@ -1378,6 +1422,57 @@ mod tests {
             usage_position < done_position,
             "usage must reach the caller before completion"
         );
+    }
+
+    #[tokio::test]
+    async fn inline_thinking_is_kept_as_reasoning_and_not_as_the_reply() {
+        let frame = |content: &str| {
+            format!(
+                "data: {}\n\n",
+                serde_json::json!({"choices": [{"delta": {"content": content}, "finish_reason": null}]})
+            )
+        };
+        let body = [
+            frame("<thi"),
+            frame("nk>Weigh the "),
+            frame("options.</think>\n\n"),
+            frame("Take the second."),
+            "data: {\"choices\": [{\"delta\": {}, \"finish_reason\": \"stop\"}]}\n\n".to_owned(),
+            "data: [DONE]\n\n".to_owned(),
+        ]
+        .concat();
+        let server = crate::test_support::serve_sse_once(body);
+        let provider = OpenAiProvider::from_config(ProviderConfig::new(
+            "test-key",
+            "local-model",
+            server.base_url(),
+        ));
+        let chunks: Vec<_> = provider.stream(empty_completion_request()).collect().await;
+        drop(server);
+        let reply: String = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                StreamChunk::Delta { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        let shown: String = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                StreamChunk::Reasoning { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        let kept = chunks
+            .iter()
+            .find_map(|chunk| match chunk {
+                StreamChunk::NativeReasoning(kept) => Some(kept.item.clone()),
+                _ => None,
+            })
+            .expect("the block is kept as the round's reasoning");
+        assert_eq!(reply, "Take the second.");
+        assert_eq!(shown, "Weigh the options.");
+        assert_eq!(kept["reasoning_content"], "Weigh the options.");
     }
 
     // --- Message conversion ---
