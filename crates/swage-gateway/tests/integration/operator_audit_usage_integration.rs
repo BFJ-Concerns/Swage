@@ -559,6 +559,7 @@ async fn operator_usage_reports_run_level_and_aggregate_costs() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["run"]["kind"], "user_turn");
     assert_eq!(body["run"]["input_tokens"], 120);
     assert_eq!(body["run"]["output_tokens"], 45);
     assert_eq!(body["run"]["cost_microcents"], 700);
@@ -568,4 +569,24 @@ async fn operator_usage_reports_run_level_and_aggregate_costs() {
     assert_eq!(body["schedule"]["run_count"], 1);
     assert_eq!(body["schedule"]["input_tokens"], 120);
     assert_eq!(body["schedule"]["cost_microcents"], 700);
+
+    let (status, body) = get_json(
+        &router,
+        &format!(
+            "/api/operator/usage?run_kind=schedule_run&run_id={}",
+            usage_run.id
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["run"]["kind"], "schedule_run");
+    assert_eq!(body["run"]["input_tokens"], 120);
+
+    let (status, body) = get_json(
+        &router,
+        &format!("/api/operator/usage?run_kind=unknown&run_id={}", turn.id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["code"], "validation_error");
 }

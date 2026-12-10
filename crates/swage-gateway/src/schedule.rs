@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use std::sync::Arc;
-use swage_core::{ChatMessage, CompletionRequest, GatewayError, Role};
+use swage_core::{ChatMessage, CompletionRequest, GatewayError, Role, StorageError};
 use swage_protocol::client::schedule as wire;
 
 use swage_storage::{
@@ -2362,19 +2362,24 @@ pub(crate) async fn project_session_policy(
         SessionPolicy::Fresh {
             topic_id: Some(scope_id),
             agent_id,
-        } => {
-            let scope = state
-                .topic_store
-                .get(scope_id)
-                .await?
-                .ok_or(GatewayError::TopicNotFound { id: scope_id })?;
-            Ok(SessionPolicy::Fresh {
-                topic_id: scope.client_topic_id(),
-                agent_id,
-            })
-        }
+        } => Ok(SessionPolicy::Fresh {
+            topic_id: client_topic_id(state, scope_id).await?,
+            agent_id,
+        }),
         policy => Ok(policy),
     }
+}
+
+/// A missing scope, like the general scope, has no public topic ID.
+pub(crate) async fn client_topic_id(
+    state: &AppState,
+    scope_id: Uuid,
+) -> Result<Option<Uuid>, StorageError> {
+    Ok(state
+        .topic_store
+        .get(scope_id)
+        .await?
+        .and_then(|scope| scope.client_topic_id()))
 }
 
 /// The flags a gate declaration raises, derived from the gate as stored so

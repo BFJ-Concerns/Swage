@@ -267,6 +267,8 @@ fn typescript_bindings_are_regenerated() {
     hosting::RunListQuery::export_all(&cfg).expect("export supervised run query");
     hosting::RunListResponse::export_all(&cfg).expect("export supervised run list");
     hosting::RunDetailResponse::export_all(&cfg).expect("export supervised run detail");
+    hosting::OperatorUsageQuery::export_all(&cfg).expect("export operator usage query");
+    hosting::OperatorUsageResponse::export_all(&cfg).expect("export operator usage");
     hosting::AuditEventListResponse::export_all(&cfg).expect("export audit events");
     hosting::AgentDefinitionScopeQuery::export_all(&cfg).expect("export agent definition query");
     hosting::CreateAgentDefinitionRequest::export_all(&cfg)
