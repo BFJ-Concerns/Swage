@@ -68,6 +68,7 @@ pub async fn run_placeholder_turn(
     turn_id: Uuid,
 ) -> Result<String, GatewayError> {
     let input: crate::turn::TurnInput = input.into();
+    let has_step_dependencies = input.step_failure_plan.is_some();
     let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None).await?;
     let (ws_tx, mut ws_rx) = mpsc::unbounded_channel();
     let subscription = Arc::new(Mutex::new(SubscriptionState::new(false)));
@@ -93,10 +94,14 @@ pub async fn run_placeholder_turn(
             "turn {turn_id} not found after automated execution"
         ))
     })?;
-    if !matches!(
-        turn.state,
-        swage_storage::TurnState::Completed | swage_storage::TurnState::Incomplete
-    ) {
+    // Ordinary callers keep the no-response error when there is no reply.
+    // A partial reply from a failed turn cannot count as a successful output.
+    if (has_step_dependencies || turn.assistant_response.is_some())
+        && !matches!(
+            turn.state,
+            swage_storage::TurnState::Completed | swage_storage::TurnState::Incomplete
+        )
+    {
         return Err(GatewayError::RuntimeError(
             turn.failure_message
                 .unwrap_or_else(|| format!("The turn ended as {}.", turn.state)),
@@ -153,7 +158,11 @@ mod tests {
             serde_json::to_value(crate::error::error_code(&error)).unwrap(),
             "runtime_error"
         );
-        assert!(error.to_string().contains("turn ended as cancelled"));
+        assert!(
+            error
+                .to_string()
+                .contains("automated turn completed without assistant response")
+        );
         assert!(!error.to_string().contains("validation error"));
         assert!(!error.is_retriable());
         let api_error = crate::error::ApiError::from(error);
