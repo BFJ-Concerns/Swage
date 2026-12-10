@@ -777,9 +777,7 @@ async fn session_location_approval_authorises_only_the_granting_sessions_delegat
             },
         ],
     ]);
-    let mut config = ResolvedConfig::default();
-    config.sandbox.enabled = false;
-    config.sandbox.allow_degraded_execution = true;
+    let mut config = crate::support::unsandboxed_config_with_approvals(vec![]);
     config.runtime.communication.context_transfer.mode =
         swage_config::ContextTransferMode::Explicit;
     config
@@ -1614,11 +1612,8 @@ async fn native_approval_scope_with_workspace(scope: &str, read: bool, symlink: 
     }
     responses.extend([next(), native_done()]);
     let provider = MockProvider::new(responses);
-    let mut config = ResolvedConfig::default();
-    config.sandbox.enabled = false;
-    config.sandbox.allow_degraded_execution = true;
     // Only the out-of-workspace location gate is under test here.
-    config.runtime.tools.permissions.require_approval.clear();
+    let config = crate::support::unsandboxed_config_with_approvals(vec![]);
     let (router, addr, storage) =
         start_test_server_with_tools(provider, config.clone(), native_file_tools()).await;
     allow_tools_everywhere(&storage, FILE_WRITERS).await;
@@ -1918,9 +1913,7 @@ async fn native_file_approval_missing_read_keeps_workspace_and_granted_path_read
         ),
         native_done(),
     ]);
-    let mut config = ResolvedConfig::default();
-    config.sandbox.enabled = false;
-    config.sandbox.allow_degraded_execution = true;
+    let config = crate::support::unsandboxed_config_with_approvals(vec![]);
     let (router, addr, storage) =
         start_test_server_with_tools(provider, config, native_file_tools()).await;
     let (_, conversation) = http(&router, "POST", "/api/conversations").await;

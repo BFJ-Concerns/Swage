@@ -3689,6 +3689,7 @@ dependencies = [
  "serde_json",
  "swage-core",
  "swage-protocol",
+ "swage-sandbox",
  "swage-tool",
  "tempfile",
  "thiserror",

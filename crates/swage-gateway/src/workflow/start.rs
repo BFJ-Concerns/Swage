@@ -163,6 +163,7 @@ pub(crate) async fn run_saved_workflow_for_slot(
     let stop_start_on_drop = stop.clone().drop_guard();
     let starting = tokio::spawn({
         let state = state.clone();
+        let stopped = stop.clone();
         async move {
             let run = start_run(
                 state.clone(),
@@ -198,7 +199,14 @@ pub(crate) async fn run_saved_workflow_for_slot(
                 )
                 .await;
             }
-            let run = run.map_err(|error| host(error.to_string()))?;
+            // A start the Stop refused says so, not how the refusal was raised.
+            let run = run.map_err(|error| {
+                host(if stopped.is_cancelled() {
+                    "the turn was stopped".to_owned()
+                } else {
+                    error.to_string()
+                })
+            })?;
             // Until the run ends, the step owns it: a step that stops waiting —
             // timed out, or its turn stopped — cancels it, so it neither holds
             // a run slot nor delivers to no one later.

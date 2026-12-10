@@ -635,7 +635,8 @@ impl StepRunner {
                     Some(&call.step.id),
                     self.serving.stop.as_ref(),
                 ));
-                // Stopping the turn drops the wait, which cancels the run.
+                // Stopping the turn drops the wait, which cancels the run. A
+                // run that ended because of the Stop reads as the Stop.
                 match &self.serving.stop {
                     Some(stop) => tokio::select! {
                         biased;

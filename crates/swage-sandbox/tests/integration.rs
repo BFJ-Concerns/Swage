@@ -27,7 +27,6 @@ for line in s.makefile():
 
 #[tokio::test]
 async fn bubblewrap_agent_connects_when_socket_lies_under_tmp() {
-    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
     use swage_sandbox::{BubblewrapSandbox, Sandbox, SandboxConfig, find_bwrap};
 
@@ -45,9 +44,8 @@ async fn bubblewrap_agent_connects_when_socket_lies_under_tmp() {
     std::fs::write(&granted, "granted").unwrap();
     let agent = work.path().join("fake-agent");
     let script = work.path().join("agent-script");
-    std::fs::write(&script, FAKE_AGENT).unwrap();
+    swage_sandbox::fixtures::write_executable(&script, FAKE_AGENT);
     std::os::unix::fs::symlink(&script, &agent).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let tmp_root = tempfile::tempdir_in("/tmp").unwrap();
     let long_root = work.path().join("r".repeat(120));

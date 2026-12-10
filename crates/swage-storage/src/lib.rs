@@ -1,5 +1,6 @@
 //! Storage layer with SQLite persistence.
 
+pub mod branch_copy;
 mod context_report;
 pub use context_report::mask_context_report;
 mod message_attachments;

@@ -362,7 +362,6 @@ impl Sandbox for BubblewrapSandbox {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
@@ -401,17 +400,13 @@ mod tests {
     fn write_non_connecting_bwrap_script(dir: &Path) -> (PathBuf, PathBuf) {
         let pid_file = dir.join("bwrap.pid");
         let script_path = dir.join("bwrap");
-        fs::write(
+        crate::fixtures::write_executable(
             &script_path,
-            format!(
+            &format!(
                 "#!/bin/sh\necho $$ > '{}'\n/bin/sleep 60\n",
                 pid_file.display()
             ),
-        )
-        .unwrap();
-        let mut permissions = fs::metadata(&script_path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&script_path, permissions).unwrap();
+        );
         (script_path, pid_file)
     }
 
@@ -543,10 +538,7 @@ mod tests {
     ) -> (Result<(), SandboxError>, std::time::Duration) {
         let temp_dir = tempfile::tempdir().unwrap();
         let script_path = temp_dir.path().join("bwrap");
-        fs::write(&script_path, script).unwrap();
-        let mut permissions = fs::metadata(&script_path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&script_path, permissions).unwrap();
+        crate::fixtures::write_executable(&script_path, script);
         let previous_path = std::env::var_os("PATH");
         let test_path = match &previous_path {
             Some(path) => {
