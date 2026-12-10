@@ -86,7 +86,7 @@ impl Tool for PageActTool {
     fn description(&self) -> &str {
         "Acts on the page."
     }
-    fn approval_action_argument(&self) -> Option<&'static str> {
+    fn approval_action_argument(&self) -> Option<&str> {
         Some("action")
     }
     fn parameters(&self) -> serde_json::Value {

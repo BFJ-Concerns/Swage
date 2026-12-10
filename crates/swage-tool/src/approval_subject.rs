@@ -19,8 +19,22 @@
 //!
 //! ```rust,ignore
 //! // the tool's `Tool` implementation
-//! fn approval_action_argument(&self) -> Option<&'static str> {
+//! fn approval_action_argument(&self) -> Option<&str> {
 //!     Some("action")
+//! }
+//! ```
+//!
+//! A tool built from a declaration read at run time makes the same
+//! declaration from what it was built from. A plugin's manifest names the
+//! argument beside the tool's parameters (`action_argument`, in
+//! `swage_plugin::manifest::ToolDeclaration`), and the tool the gateway
+//! wraps it in returns the manifest's own string, which is why the name is
+//! borrowed from the tool:
+//!
+//! ```rust,ignore
+//! // the wrapper's `Tool` implementation
+//! fn approval_action_argument(&self) -> Option<&str> {
+//!     self.declaration.action_argument.as_deref()
 //! }
 //! ```
 //!
@@ -59,6 +73,10 @@
 //! [`without_ignored_arguments`](crate::normalisation::without_ignored_arguments)
 //! takes as `action_argument`. The value is compared exactly, so a tool
 //! whose schema lists its actions asks about exactly those.
+//! `swage_core::action_argument::listed_actions` reads that list from a
+//! tool's schema, and says what a schema must hold to list its actions. A
+//! plugin's manifest is refused unless its tool's schema does; a built-in's
+//! declaration is its author's to keep true of its schema.
 
 use serde_json::Value;
 use swage_protocol::client::question::QuestionSubject;
@@ -117,7 +135,7 @@ mod tests {
         fn description(&self) -> &str {
             "Acts on the page."
         }
-        fn approval_action_argument(&self) -> Option<&'static str> {
+        fn approval_action_argument(&self) -> Option<&str> {
             Some("action")
         }
         fn parameters(&self) -> Value {

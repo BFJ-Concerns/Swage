@@ -360,7 +360,7 @@ impl Tool for BrowserActTool {
         without_ignored_arguments(params, "action", act_definition::IGNORED)
     }
 
-    fn approval_action_argument(&self) -> Option<&'static str> {
+    fn approval_action_argument(&self) -> Option<&str> {
         Some("action")
     }
 
