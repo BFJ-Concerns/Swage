@@ -605,13 +605,18 @@ default = true
     let prior = &metadata["prior_state"];
     let decisions = prior["enablement"].as_array().unwrap();
     assert_eq!(decisions.len(), 2);
-    assert!(decisions.contains(&json!({"topic_id": null, "enabled": true})));
-    assert!(decisions.contains(&json!({"topic_id": fixture.topic, "enabled": false})));
+    assert!(decisions.contains(&json!({"scope": "install", "enabled": true})));
+    assert!(
+        decisions.contains(&json!({"scope": "topic", "topic_id": fixture.topic, "enabled": false}))
+    );
     assert_eq!(
         prior["settings"],
         json!([{
-            "section": "format", "dimension": null, "key": null, "revision": 1,
-            "values": {"loud": true, "phrase": swage_core::secret_masking::REDACTED_SECRET},
+            "section": "format", "label": "Format", "revision": 1, "values": "saved",
+            "fields": {
+                "loud": {"label": "Loud", "value": true},
+                "phrase": {"label": "Phrase", "value": swage_core::secret_masking::REDACTED_SECRET},
+            },
         }])
     );
     assert_eq!(

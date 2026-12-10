@@ -1795,6 +1795,13 @@ topic's own answer overrides the install's for that topic. A package whose
 tool takes the name of a built-in tool is refused when it is installed, and
 the refusal names the tool.
 
+A tool that takes its action as an argument can declare
+`action_argument = "<parameter name>"` in its `[[provides.tools]]` entry.
+The parameter must be required at the top level of its schema and list
+the action names in an `enum` of non-empty strings. A remembered approval
+then applies to the named action alone. A tool that omits
+`action_argument` is approved as a whole.
+
 An install enables the plugin in the same act, so a package installed to be
 used needs no second step. `POST /api/plugins` takes `source_path` and
 `enable`, where the plugin is enabled once installed:
@@ -1811,13 +1818,13 @@ route stand outside any topic, so they enable for the whole install; the
 install form offers the topic selected in Settings, or leaving enablement
 as it is, beside it.
 A request naming a topic that does not exist is refused before anything is
-installed. An install whose enabling fails stands; the error says the
-plugin is installed and that enabling it failed. The install and the
-enablement are each an audit event (`plugin_installed`, then
-`plugin_enabled`). `PUT /api/plugins/{name}/enablement` changes one scope's
+installed. The revision, enablement and their audit events
+(`plugin_installed` and `plugin_enabled`) commit together. If any write
+fails, the previous revision and enablement still apply. `PUT /api/plugins/{name}/enablement` changes one scope's
 answer afterwards: with a `topic_id`, that topic's own answer; with none,
-the install's. Settings → Plugins has a switch for the install and one for
-the selected topic. A session started without a topic is in the general
+the install's. The enablement event records the prior and new decisions.
+Settings → Plugins has a switch for the install and one for the selected
+topic. A session started without a topic is in the general
 scope, which is not a topic and has no switch in Settings: it takes the
 install's answer, unless a request has given the general scope an answer
 of its own by naming the general scope's stored ID as `topic_id`.
@@ -1829,8 +1836,9 @@ plugin's enablement in every scope, its secret bindings and its saved
 settings. The secret inventory, revision history, archived package copies
 and earlier audit events remain available. The gateway records a
 `plugin_removed` audit event with the cleared decisions, settings and bindings
-and their prior values. Registered secret material is masked. A removed
-plugin is not in Settings → Plugins or `GET /api/plugins`, where a plugin
+and their prior values. The event names the install scope explicitly and
+uses the settings section and field labels. Registered secret material is
+masked. A removed plugin is not in Settings → Plugins or `GET /api/plugins`, where a plugin
 with only inactive revisions is. Reinstalling the same name takes the next
 revision and uses the new package's defaults and the new install request's
 enablement.

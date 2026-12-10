@@ -7,12 +7,12 @@ use rusqlite::{OptionalExtension, params};
 use uuid::Uuid;
 
 use swage_core::StorageError;
-use swage_protocol::client::plugin::PluginInstallEnablement;
+use swage_protocol::client::plugin::{PluginInstallEnablement, PluginSettingsSection};
 
 use crate::model::{
     NewAuditEvent, NewPluginRevision, PluginEnablementRecord, PluginRevisionRecord,
     PluginSecretDeclaration, PluginSecretGrant, PluginSecretGrantChange, PluginSettingsRecord,
-    SecretRecord,
+    SecretRecord, plugin_settings_audit_state,
 };
 use crate::sqlite::SqliteStorage;
 use crate::store::PluginStore;
@@ -192,6 +192,70 @@ fn write_enablement(
     })
 }
 
+fn removed_settings(
+    conn: &rusqlite::Connection,
+    name: &str,
+    latest_revision: u32,
+) -> rusqlite::Result<Vec<serde_json::Value>> {
+    let mut query = conn.prepare(
+        "SELECT s.plugin_name, s.section, s.dimension, s.target_key, s.revision, s.setting_values,
+                s.changed_at, current_revision.manifest, original.manifest
+         FROM plugin_settings s
+         JOIN plugin_revisions current_revision
+             ON current_revision.plugin_name = s.plugin_name AND current_revision.revision = ?2
+         LEFT JOIN plugin_revisions original ON original.plugin_name = s.plugin_name AND original.revision = s.revision
+         WHERE s.plugin_name = ?1 ORDER BY s.section, s.dimension, s.target_key",
+    )?;
+    query
+        .query_map(params![name, latest_revision], |row| {
+            let setting = row_to_settings(row)?;
+            let current = parse_json(&row.get::<_, String>(7)?)?;
+            let original = row
+                .get::<_, Option<String>>(8)?
+                .as_deref()
+                .map(parse_json)
+                .transpose()?;
+            let section = |manifest: &serde_json::Value| {
+                manifest["provides"]["settings_sections"]
+                    .as_array()?
+                    .iter()
+                    .find(|section| section["name"].as_str() == Some(setting.section.as_str()))
+                    .and_then(|section| {
+                        serde_json::from_value::<PluginSettingsSection>(section.clone()).ok()
+                    })
+            };
+            // Current labels match Settings. Retired sections and fields keep the
+            // labels under which their values were originally saved.
+            let original = original.as_ref().and_then(section);
+            let mut declaration = section(&current).or_else(|| original.clone());
+            if let Some(declaration) = &mut declaration
+                && let Some(original) = original
+                && let Some(values) = setting.values.as_object()
+            {
+                for (name, field) in original.fields {
+                    if values.contains_key(&name) {
+                        declaration.fields.entry(name).or_insert(field);
+                    }
+                }
+            }
+            let target = (!setting.dimension.is_empty())
+                .then_some((setting.dimension.as_str(), setting.target_key.as_str()));
+            Ok(plugin_settings_audit_state(
+                &setting.section,
+                declaration.as_ref(),
+                &setting.values,
+                setting.revision,
+                target,
+                if target.is_some() {
+                    "override"
+                } else {
+                    "saved"
+                },
+            ))
+        })?
+        .collect()
+}
+
 #[async_trait]
 impl PluginStore for SqliteStorage {
     async fn record_plugin_revision(
@@ -306,22 +370,15 @@ impl PluginStore for SqliteStorage {
             if changed == 0 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             }
-            let prior_state = transaction.query_row(
+            let mut prior_state = transaction.query_row(
                 "SELECT json_object(
                     'enablement', json((
-                        SELECT json_group_array(json_object(
-                            'topic_id', NULLIF(scope, 'install'),
+                        SELECT json_group_array(json_patch(json_object(
+                            'scope', CASE scope WHEN 'install' THEN 'install' ELSE 'topic' END,
                             'enabled', json(CASE enabled WHEN 1 THEN 'true' ELSE 'false' END)
+                        ), CASE scope WHEN 'install' THEN '{}' ELSE json_object('topic_id', scope) END
                         ) ORDER BY scope)
                         FROM plugin_enablement WHERE plugin_name = ?1
-                    )),
-                    'settings', json((
-                        SELECT json_group_array(json_object(
-                            'section', section, 'dimension', NULLIF(dimension, ''),
-                            'key', NULLIF(target_key, ''), 'revision', revision,
-                            'values', json(setting_values)
-                        ) ORDER BY section, dimension, target_key)
-                        FROM plugin_settings WHERE plugin_name = ?1
                     )),
                     'secret_bindings', json((
                         SELECT json_group_array(json_object(
@@ -333,6 +390,7 @@ impl PluginStore for SqliteStorage {
                 [name],
                 |row| parse_json(&row.get::<_, String>(0)?),
             )?;
+            prior_state["settings"] = serde_json::json!(removed_settings(&transaction, name, revision)?);
             let mut metadata = serde_json::json!({
                 "revision": revision,
                 "source": "operator_http",
