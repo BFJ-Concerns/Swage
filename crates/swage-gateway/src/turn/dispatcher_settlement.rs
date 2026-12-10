@@ -14,9 +14,9 @@ use super::{
     AgentConfig, AppState, BuildAuditOwner, BuildScopes, CancellationToken, GatewayDispatcherBuild,
     GatewayDispatcherRequest, GatewayError, SandboxDegradationApproval,
     SandboxDegradationApprovalRequest, ServerEvent, TurnAttendance, TurnState, Uuid,
-    build_gateway_dispatcher, mpsc, record_build_audit, record_failed_turn_on_error,
-    record_sandbox_setup_failure, record_terminal_state, record_turn_isolation,
-    request_sandbox_degradation_approval, shutdown_sandbox_guard,
+    build_gateway_dispatcher, mpsc, record_build_audit, record_failed_state,
+    record_failed_turn_on_error, record_sandbox_setup_failure, record_terminal_state,
+    record_turn_isolation, request_sandbox_degradation_approval, shutdown_sandbox_guard,
 };
 use std::sync::Arc;
 use swage_protocol::client::permission::PermissionPreset;
@@ -109,8 +109,13 @@ pub(super) async fn settle_turn_dispatcher(
             )
             .await
             {
-                record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed)
-                    .await?;
+                record_failed_state(
+                    state,
+                    session_id,
+                    prepared_turn_id,
+                    &audit_error.to_string(),
+                )
+                .await?;
                 return Err(audit_error);
             }
             let approval = record_failed_turn_on_error(
@@ -302,7 +307,7 @@ pub(super) async fn settle_turn_dispatcher(
             "failed to shut down sandbox after degradation audit failure",
         )
         .await;
-        record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
+        record_failed_state(state, session_id, prepared_turn_id, &error.to_string()).await?;
         return Err(error);
     }
     // The turn's own statement of where it runs, written before anything
@@ -315,7 +320,7 @@ pub(super) async fn settle_turn_dispatcher(
             "failed to shut down sandbox after isolation record failure",
         )
         .await;
-        record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
+        record_failed_state(state, session_id, prepared_turn_id, &error.to_string()).await?;
         return Err(error);
     }
     Ok(SettledDispatcher::Ready(Box::new(dispatcher_build)))

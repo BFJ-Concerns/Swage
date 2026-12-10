@@ -97,7 +97,7 @@ pub(crate) use sandbox_policy::{SandboxGrants, TurnSandbox};
 pub use turn_input::TurnInput;
 pub(crate) use turn_input::*;
 use turn_release::{
-    record_agent_call_attempt_before_execution, record_failed_turn_on_error,
+    record_agent_call_attempt_before_execution, record_failed_state, record_failed_turn_on_error,
     record_inbound_refusal, record_terminal_state,
 };
 pub(crate) use workspace::*;
@@ -760,8 +760,9 @@ async fn coordinate_turn(
         )
         .await
     {
-        record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
-        return Err(GatewayError::ConfigError(error.to_string()));
+        let error = GatewayError::ConfigError(error.to_string());
+        record_failed_state(state, session_id, prepared_turn_id, &error.to_string()).await?;
+        return Err(error);
     }
 
     let closing_requests = [(
@@ -780,8 +781,9 @@ async fn coordinate_turn(
     {
         Ok(request) => request,
         Err(error) => {
-            record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
-            return Err(GatewayError::ConfigError(error.to_string()));
+            let error = GatewayError::ConfigError(error.to_string());
+            record_failed_state(state, session_id, prepared_turn_id, &error.to_string()).await?;
+            return Err(error);
         }
     };
     // The authored default is the provider's own default; a registered
@@ -798,8 +800,9 @@ async fn coordinate_turn(
     {
         Ok(drawn) => drawn,
         Err(error) => {
-            record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
-            return Err(GatewayError::ConfigError(error.to_string()));
+            let error = GatewayError::ConfigError(error.to_string());
+            record_failed_state(state, session_id, prepared_turn_id, &error.to_string()).await?;
+            return Err(error);
         }
     };
     // A session draws its image count only where the count is still open:
@@ -819,9 +822,10 @@ async fn coordinate_turn(
         {
             Ok(drawn) => drawn,
             Err(error) => {
-                record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed)
+                let error = GatewayError::ConfigError(error.to_string());
+                record_failed_state(state, session_id, prepared_turn_id, &error.to_string())
                     .await?;
-                return Err(GatewayError::ConfigError(error.to_string()));
+                return Err(error);
             }
         }
     } else {
@@ -841,8 +845,9 @@ async fn coordinate_turn(
     {
         Ok(drawn) => drawn,
         Err(error) => {
-            record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
-            return Err(GatewayError::ConfigError(error.to_string()));
+            let error = GatewayError::ConfigError(error.to_string());
+            record_failed_state(state, session_id, prepared_turn_id, &error.to_string()).await?;
+            return Err(error);
         }
     };
     let config = configuration::with_drawn_short_replies(config, drawn_short_replies);
@@ -856,8 +861,9 @@ async fn coordinate_turn(
     {
         Ok(frame) => frame,
         Err(error) => {
-            record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
-            return Err(GatewayError::ConfigError(error.to_string()));
+            let error = GatewayError::ConfigError(error.to_string());
+            record_failed_state(state, session_id, prepared_turn_id, &error.to_string()).await?;
+            return Err(error);
         }
     };
 
@@ -1089,7 +1095,7 @@ async fn coordinate_turn(
     let (before_inbound, admitted) = match inbound {
         Ok(inbound) => inbound,
         Err((_, InboundRefusal::Refused(error))) => {
-            record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
+            record_failed_state(state, session_id, prepared_turn_id, &error.to_string()).await?;
             return Err(error);
         }
         // A veto fails the turn and leaves an account in place of the
@@ -1299,7 +1305,7 @@ async fn coordinate_turn(
     )
     .await;
     if let Err(error) = delivery_result {
-        record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
+        record_failed_state(state, session_id, prepared_turn_id, &error.to_string()).await?;
         return Err(error);
     }
 
@@ -1320,7 +1326,7 @@ async fn coordinate_turn(
     {
         Ok(context_choices) => context_choices,
         Err(error) => {
-            record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
+            record_failed_state(state, session_id, prepared_turn_id, &error.to_string()).await?;
             return Err(error);
         }
     };
@@ -1841,6 +1847,12 @@ async fn coordinate_turn(
             let failed_turn_id = turn_id.unwrap_or(prepared_turn_id);
             // The agent never reached its own ending, so the turn is ended
             // here; a turn the agent had already ended keeps that ending.
+            if let Some(reason) =
+                projection::record_failure_explanation(state, session_id, failed_turn_id, &message)
+                    .await
+            {
+                tracing::error!(%reason, turn_id = %failed_turn_id, "turn record integrity lost");
+            }
             if let Err(error) = state
                 .storage
                 .update_turn_state(failed_turn_id, TurnState::Failed)
@@ -1849,12 +1861,6 @@ async fn coordinate_turn(
                 tracing::error!(%error, turn_id = %failed_turn_id, "failed to mark a turn whose agent task panicked as failed");
                 record_integrity_lost
                     .get_or_insert(format!("the turn's failure could not be recorded: {error}"));
-            }
-            if let Some(reason) =
-                projection::record_failure_explanation(state, session_id, failed_turn_id, &message)
-                    .await
-            {
-                tracing::error!(%reason, turn_id = %failed_turn_id, "turn record integrity lost");
             }
             let _ = ws_tx.send(ServerEvent::Error {
                 code: "internal_error".to_string(),

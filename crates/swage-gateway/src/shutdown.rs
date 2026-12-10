@@ -210,6 +210,20 @@ async fn recover_orphaned_turns_with_lifetime(
                     storage
                         .settle_started_tool_calls(turn.id, result, status)
                         .await?;
+                    // A drain cut off before its turn admitted the queued
+                    // messages leaves them unadmitted — whether the turn is
+                    // still open or shutdown already ended it — and their
+                    // accounts say so rather than wait on a turn that has
+                    // ended. A delegating turn admitted its input before it
+                    // delegated.
+                    if !delegating {
+                        storage
+                            .settle_queued_input(
+                                turn.id,
+                                swage_storage::QueuedInputAdmission::Unreached,
+                            )
+                            .await?;
+                    }
                     if turn.state.is_terminal() && !delegating {
                         continue;
                     }
@@ -227,16 +241,6 @@ async fn recover_orphaned_turns_with_lifetime(
                     if !delegating {
                         storage
                             .update_turn_state(turn.id, TurnState::Interrupted)
-                            .await?;
-                        // A drain cut off before its turn admitted the
-                        // queued messages leaves them unadmitted; their
-                        // accounts say so rather than wait on a turn that
-                        // has ended.
-                        storage
-                            .settle_queued_input(
-                                turn.id,
-                                swage_storage::QueuedInputAdmission::Unreached,
-                            )
                             .await?;
                     }
                 }
@@ -723,7 +727,21 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn recovery_accounts_queued_input_a_cut_off_drain_never_admitted() {
-        use swage_storage::store::{SessionStore, ThreadStore, TopicStore, TurnQueueStore};
+        recovery_accounts_a_cut_off_drain(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recovery_accounts_queued_input_of_a_turn_shutdown_interrupted() {
+        recovery_accounts_a_cut_off_drain(true).await;
+    }
+
+    /// A drain whose turn never admitted its queued input — still open, or
+    /// already interrupted by the shutdown that cut it off — leaves that
+    /// input accounted refused after recovery, with its message kept.
+    async fn recovery_accounts_a_cut_off_drain(interrupted_by_shutdown: bool) {
+        use swage_storage::store::{
+            MessageStore, SessionStore, ThreadStore, TopicStore, TurnQueueStore,
+        };
         use swage_storage::turn_input_account::InputOutcome;
 
         let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
@@ -766,6 +784,12 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        if interrupted_by_shutdown {
+            storage
+                .interrupt_turn_for_shutdown(drained.turn.id)
+                .await
+                .unwrap();
+        }
 
         recover_orphaned_turns(
             &*storage,
@@ -787,6 +811,14 @@ mod tests {
         let accounts = storage.turn_input_accounts(drained.turn.id).await.unwrap();
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].outcome, InputOutcome::Refused);
+        let kept = storage
+            .list_messages_by_thread(thread.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|message| message.turn_id == Some(drained.turn.id))
+            .count();
+        assert_eq!(kept, 1, "the unadmitted message stays in the transcript");
     }
 
     #[tokio::test]
@@ -2047,7 +2079,11 @@ mod tests {
             .expect("the queued inputs drain into a turn");
         let (person, channel) = (&drained.messages[0], &drained.messages[1]);
         storage
-            .refuse_queued_message(person.id, swage_storage::QueuedMessageRefusal::Kept)
+            .refuse_queued_message(
+                person.id,
+                swage_storage::QueuedMessageRefusal::Kept,
+                "refused",
+            )
             .await
             .unwrap()
             .expect("the person's input takes a failed turn of its own");

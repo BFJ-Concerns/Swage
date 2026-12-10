@@ -692,7 +692,11 @@ mod tests {
             .unwrap()
             .unwrap();
         let split = storage
-            .refuse_queued_message(batch.messages[0].id, QueuedMessageRefusal::Discarded)
+            .refuse_queued_message(
+                batch.messages[0].id,
+                QueuedMessageRefusal::Discarded,
+                "vetoed",
+            )
             .await
             .unwrap()
             .unwrap();
@@ -1779,15 +1783,20 @@ mod tests {
         };
 
         let kept = storage
-            .refuse_queued_message(two.id, QueuedMessageRefusal::Kept)
+            .refuse_queued_message(two.id, QueuedMessageRefusal::Kept, "refused")
             .await
             .unwrap()
             .expect("a queued row awaiting admission is refused");
         let vetoed = storage
-            .refuse_queued_message(three.id, QueuedMessageRefusal::Discarded)
+            .refuse_queued_message(three.id, QueuedMessageRefusal::Discarded, "vetoed")
             .await
             .unwrap()
             .expect("a queued row awaiting admission is refused");
+        for (turn_id, reason) in [(kept, "refused"), (vetoed, "vetoed")] {
+            let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
+            assert_eq!(turn.state, TurnState::Failed);
+            assert_eq!(turn.failure_message.as_deref(), Some(reason));
+        }
 
         let rows = storage.list_messages_by_thread(thread).await.unwrap();
         let of = |turn_id: Uuid| {
@@ -1846,7 +1855,7 @@ mod tests {
 
         assert_eq!(
             storage
-                .refuse_queued_message(two.id, QueuedMessageRefusal::Kept)
+                .refuse_queued_message(two.id, QueuedMessageRefusal::Kept, "refused")
                 .await
                 .unwrap(),
             None,

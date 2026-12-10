@@ -98,7 +98,7 @@ async fn inherited_queued_input_settles_in_branches_without_erasing_lineage() {
     );
 
     storage
-        .refuse_queued_message(vetoed.id, QueuedMessageRefusal::Discarded)
+        .refuse_queued_message(vetoed.id, QueuedMessageRefusal::Discarded, "vetoed")
         .await
         .expect("veto")
         .expect("existing awaiting input");

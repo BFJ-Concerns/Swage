@@ -3118,6 +3118,7 @@ impl MessageStore for MockStorage {
         &self,
         message_id: Uuid,
         refusal: swage_storage::QueuedMessageRefusal,
+        explanation: &str,
     ) -> Result<Option<Uuid>, StorageError> {
         let awaiting = {
             let db = self.db.lock().await;
@@ -3158,6 +3159,9 @@ impl MessageStore for MockStorage {
             .await?;
         {
             let mut db = self.db.lock().await;
+            if let Some(turn) = db.turns.get_mut(&refused.id) {
+                turn.failure_message = Some(explanation.to_owned());
+            }
             if let Some((_, account)) = db.turn_input_accounts.iter_mut().find(|(_, account)| {
                 account.message_id == message_id
                     && account.outcome

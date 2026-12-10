@@ -320,7 +320,10 @@ impl MessageStore for SqliteStorage {
         &self,
         message_id: Uuid,
         refusal: QueuedMessageRefusal,
+        explanation: &str,
     ) -> Result<Option<Uuid>, StorageError> {
+        let mut explanation = explanation.to_owned();
+        self.mask(&mut explanation);
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
             let awaiting = tx
@@ -374,8 +377,8 @@ impl MessageStore for SqliteStorage {
             .to_rfc3339();
             let now = Utc::now().to_rfc3339();
             tx.execute(
-                "INSERT INTO turns (id, thread_id, agent_id, user_input, state, created_at, completed_at, parent_turn_id, attended, delivery_targets, automation_owned)
-                 VALUES (?1, ?2, ?3, ?4, 'failed', ?5, ?6, NULL, ?7, '[]', ?8)",
+                "INSERT INTO turns (id, thread_id, agent_id, user_input, state, created_at, completed_at, parent_turn_id, attended, delivery_targets, automation_owned, failure_message)
+                 VALUES (?1, ?2, ?3, ?4, 'failed', ?5, ?6, NULL, ?7, '[]', ?8, ?9)",
                 params![
                     refused_turn_id.to_string(),
                     thread_id,
@@ -385,6 +388,7 @@ impl MessageStore for SqliteStorage {
                     now,
                     attended,
                     automation_owned,
+                    explanation,
                 ],
             )?;
             tx.execute(

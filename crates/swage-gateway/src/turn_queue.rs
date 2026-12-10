@@ -1514,6 +1514,17 @@ mod tests {
         }
     }
 
+    /// Every failed state the turns were given carried its reason as it was
+    /// written: no reader found a turn failed without why.
+    fn assert_every_failure_explained(storage: &crate::test_support::MockStorage) {
+        for write in storage.terminal_writes() {
+            assert!(
+                write.state != TurnState::Failed || write.failure_message.is_some(),
+                "a turn was failed before its reason was recorded"
+            );
+        }
+    }
+
     /// The user text of each request the model was sent.
     fn user_texts(
         captured: &std::sync::Mutex<Vec<swage_core::CompletionRequest>>,
@@ -1557,12 +1568,13 @@ mod tests {
     /// and each view learns what every row became.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refused_queued_message_does_not_take_its_neighbours_with_it() {
+        let storage = Arc::new(crate::test_support::MockStorage::new());
         let root = tempfile::tempdir().unwrap();
         let (provider, captured) =
             crate::test_support::CapturingMultiRoundProvider::new(vec![reply("answered")]);
         let (mut state, session_id) = crate::test_support::make_state_with_provider_and_root(
             Arc::new(provider),
-            Arc::new(crate::test_support::MockStorage::new()),
+            storage.clone(),
             Some(root.path().to_path_buf()),
         )
         .await;
@@ -1690,6 +1702,20 @@ mod tests {
             )),
             "the turn the admitted messages ran did not fail"
         );
+        assert_every_failure_explained(&storage);
+        let failed: Vec<_> = state
+            .storage
+            .list_turns_by_thread(thread.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|turn| turn.state == TurnState::Failed)
+            .collect();
+        assert!(
+            !failed.is_empty(),
+            "each refused message took a failed turn"
+        );
+        assert!(failed.iter().all(|turn| turn.failure_message.is_some()));
     }
 
     #[tokio::test]
@@ -1770,6 +1796,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn queued_input_is_admitted_as_a_direct_message_is() {
+        let storage = Arc::new(crate::test_support::MockStorage::new());
         let root = tempfile::tempdir().unwrap();
         let (provider, captured) = crate::test_support::CapturingMultiRoundProvider::new(vec![
             reply("first answer"),
@@ -1777,7 +1804,7 @@ mod tests {
         ]);
         let (mut state, session_id) = crate::test_support::make_state_with_provider_and_root(
             Arc::new(provider),
-            Arc::new(crate::test_support::MockStorage::new()),
+            storage.clone(),
             Some(root.path().to_path_buf()),
         )
         .await;
@@ -1916,6 +1943,7 @@ mod tests {
             ["my [redacted] plan".to_owned(), "next".to_owned()],
             "refused queued input never reaches the model"
         );
+        assert_every_failure_explained(&storage);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1989,10 +2017,11 @@ mod tests {
     /// ending cannot be taken for the queued turn's.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_person_turn_ends_before_the_queue_behind_it_starts() {
+        let storage = Arc::new(crate::test_support::MockStorage::new());
         let root = tempfile::tempdir().unwrap();
         let (mut state, session_id) = crate::test_support::make_state_with_storage_and_root(
             reply("queued answered"),
-            Arc::new(crate::test_support::MockStorage::new()),
+            storage.clone(),
             Some(root.path().to_path_buf()),
         )
         .await;
@@ -2050,6 +2079,7 @@ mod tests {
             }
         }
         assert_eq!(order, ["person_failed", "drained", "completed"]);
+        assert_every_failure_explained(&storage);
     }
 
     #[tokio::test(flavor = "multi_thread")]

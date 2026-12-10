@@ -93,6 +93,35 @@ pub(crate) async fn flush_turn_events(state: &AppState, turn_id: Uuid) -> bool {
     true
 }
 
+/// Fail the turn for `reason`, recording the reason before the failed state
+/// so that no reader finds the turn failed without why, and return the state
+/// the turn's row now holds. An acknowledged Stop still makes the ending a
+/// cancellation, which records no reason (`record_terminal_state`).
+pub(crate) async fn record_failed_state(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    reason: &str,
+) -> Result<TurnState, GatewayError> {
+    let turn_state = state
+        .turn_ownership
+        .session(session_id)
+        .conclude(turn_id, TurnState::Failed)
+        .await;
+    if turn_state == TurnState::Failed
+        && let Some(integrity) =
+            super::projection::record_failure_explanation(state, session_id, turn_id, reason).await
+    {
+        tracing::error!(%integrity, %turn_id, "turn record integrity lost");
+    }
+    state
+        .storage
+        .update_turn_state(turn_id, turn_state.clone())
+        .await?;
+    let recorded = state.storage.get_turn(turn_id).await?;
+    Ok(recorded.map_or(turn_state, |turn| turn.state))
+}
+
 /// Record the turn's terminal state and return the state the turn's row now
 /// holds. While the turn holds its session, an acknowledged Stop makes the
 /// ending a cancellation (`ownership::conclude`); a terminal state another
@@ -128,7 +157,7 @@ pub(super) async fn end_on_required_step(
     reason: &str,
     events: &tokio::sync::mpsc::UnboundedSender<ServerEvent>,
 ) -> Result<TurnState, GatewayError> {
-    let settled = record_terminal_state(state, session_id, turn_id, TurnState::Failed).await?;
+    let settled = record_failed_state(state, session_id, turn_id, reason).await?;
     let event = match settled {
         TurnState::Cancelled => ServerEvent::Cancelled { turn_id },
         TurnState::Interrupted => ServerEvent::Error {
@@ -230,21 +259,11 @@ pub(super) async fn refuse_queued_message(
     };
     let Some(turn_id) = state
         .storage
-        .refuse_queued_message(message_id, disposition)
+        .refuse_queued_message(message_id, disposition, &explanation.to_string())
         .await?
     else {
         return Ok(None);
     };
-    if let Some(reason) = super::projection::record_failure_explanation(
-        state,
-        session_id,
-        turn_id,
-        &explanation.to_string(),
-    )
-    .await
-    {
-        tracing::error!(%reason, %turn_id, "turn record integrity lost");
-    }
     match disposition {
         swage_storage::QueuedMessageRefusal::Kept => {
             if let Some(message) = state.storage.get_message(message_id).await? {
@@ -318,8 +337,7 @@ async fn settle_failed_turn_records(
         return Ok(());
     };
     if !turn.state.is_terminal() {
-        record_terminal_state(state, session_id, turn_id, TurnState::Failed).await?;
-        turn.state = TurnState::Failed;
+        turn.state = record_failed_state(state, session_id, turn_id, &error.to_string()).await?;
     }
     if !matches!(turn.state, TurnState::Failed | TurnState::Cancelled) {
         return Ok(());
@@ -504,7 +522,7 @@ pub(super) async fn record_agent_call_attempt_before_execution(
             "failed to shut down sandbox after agent call attempt recording failure",
         )
         .await;
-        record_terminal_state(state, session_id, prepared_turn_id, TurnState::Failed).await?;
+        record_failed_state(state, session_id, prepared_turn_id, &error.to_string()).await?;
         return Err(error);
     }
     Ok(())
@@ -519,7 +537,7 @@ pub(super) async fn record_failed_turn_on_error<T>(
     match result {
         Ok(value) => Ok(value),
         Err(error) => {
-            record_terminal_state(state, session_id, turn_id, TurnState::Failed).await?;
+            record_failed_state(state, session_id, turn_id, &error.to_string()).await?;
             Err(error)
         }
     }

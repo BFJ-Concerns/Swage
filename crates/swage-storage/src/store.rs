@@ -807,13 +807,15 @@ pub trait MessageStore: Send + Sync {
     /// with the rest: a failed turn on the same thread, attended as the
     /// draining turn was and created just before it, so that the draining
     /// turn stays the session's latest, which the row moves to (`Kept`) or which keeps no
-    /// row (`Discarded`). The draining turn's recorded input drops the
-    /// message's text. `None` when `message_id` is not a queued row still
+    /// row (`Discarded`), and which carries `explanation` as its failure
+    /// message from the moment it is failed. The draining turn's recorded
+    /// input drops the message's text. `None` when `message_id` is not a queued row still
     /// awaiting its live turn's admission, and nothing changes.
     async fn refuse_queued_message(
         &self,
         message_id: Uuid,
         refusal: QueuedMessageRefusal,
+        explanation: &str,
     ) -> Result<Option<Uuid>, StorageError>;
 
     /// Fetch all messages in a thread ordered by position ascending.
@@ -3237,6 +3239,7 @@ mod tests {
             &self,
             _: Uuid,
             _: QueuedMessageRefusal,
+            _: &str,
         ) -> Result<Option<Uuid>, StorageError> {
             unimplemented!()
         }
