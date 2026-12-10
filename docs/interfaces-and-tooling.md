@@ -2220,9 +2220,10 @@ and headers whose original value is sensitive or masked.
 
 Known transport credential values are masked in the wrapper's view,
 including matches split across network chunks: the provider's key, the
-user and password in its address, and any query value or path segment of
-sixteen bytes or more in the address you configured, which is also masked
-wherever the address is recorded. A value shorter than eight bytes — a
+user and password in its address, and in the address you configured each
+query value and each path segment that is not a plain lower-case word
+(`openai`, `deployments`), which are also masked wherever the address is
+recorded or a reply or error repeats them. A value shorter than eight bytes — a
 placeholder key such as `EMPTY` or `ollama` — is too short to mask safely,
 since ordinary text matches it: it is withheld as the credential header it
 travels in and is not looked for anywhere else. Continuing, or returning

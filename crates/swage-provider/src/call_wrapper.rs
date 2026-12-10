@@ -392,31 +392,35 @@ fn protected_header(name: &HeaderName) -> bool {
 /// whole of a credential header.
 const SHORTEST_MASKED: usize = 8;
 
-/// The shortest path segment or query value of a provider's configured
-/// address taken for a key. The ordinary parts of an address (`v1`,
-/// `openai`, `chat`) are shorter; a key is not.
-const SHORTEST_ADDRESS_KEY: usize = 16;
+/// Whether a path segment of a provider's configured address reads as an
+/// ordinary part of an address and not a key: a plain lower-case word
+/// (`openai`, `deployments`). A key mixes in digits, capitals or marks.
+fn plain_word(segment: &str) -> bool {
+    segment.bytes().all(|byte| byte.is_ascii_lowercase())
+}
 
 /// What in a provider's configured `address` may be a key: its user and
-/// password, each query value, and each path segment of at least
-/// [`SHORTEST_ADDRESS_KEY`] bytes, as written and decoded. Whoever records
-/// the address masks these as a wrapper's view does.
+/// password, each query value, and each path segment that is not a plain
+/// lower-case word, as written and decoded — each of at least
+/// [`SHORTEST_MASKED`] bytes, as every credential masked is. Whoever
+/// records the address masks these as a wrapper's view does.
 pub fn address_credentials(address: &str) -> Vec<String> {
     let Ok(url) = url::Url::parse(address.trim()) else {
         return Vec::new();
     };
     let mut parts = vec![url.username().to_owned()];
     parts.extend(url.password().map(str::to_owned));
-    let segments = url.path_segments().into_iter().flatten();
+    let segments = url
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .filter(|segment| !plain_word(segment));
     let values = url
         .query()
         .into_iter()
         .flat_map(|query| query.split('&'))
         .filter_map(|pair| pair.split_once('=').map(|(_, value)| value));
     for raw in segments.chain(values) {
-        if raw.len() < SHORTEST_ADDRESS_KEY {
-            continue;
-        }
         parts.push(raw.to_owned());
         let decoded = url::form_urlencoded::parse(format!("v={raw}").as_bytes())
             .next()
@@ -1128,41 +1132,45 @@ mod tests {
     /// request's address hands it back, and in the recorded destination.
     #[tokio::test]
     async fn a_key_anywhere_in_the_address_reaches_no_wrapper_and_no_record() {
-        let (base_url, _received) =
-            serve_once("not found: /proxy/path-key-0123456789abcdef/v1?key=query-key-0123456789");
-        let address =
-            format!("{base_url}/proxy/path-key-0123456789abcdef/v1?key=query-key-0123456789");
-        let wrapper = Recording::default();
-        let seen = Arc::clone(&wrapper.seen);
-        let wrapper: Arc<dyn CallWrapper> = Arc::new(wrapper);
-        let response = send(
-            Some(&wrapper),
-            "hosted",
-            &address,
-            reqwest::Client::new()
-                .post(&address)
-                .body("say path-key-0123456789abcdef"),
-        )
-        .await
-        .expect("sent");
-        assert!(
-            response
-                .text()
-                .await
-                .unwrap()
-                .contains("path-key-0123456789abcdef")
-        );
-        let seen = seen.lock().unwrap().join("\n");
-        assert!(!seen.contains("path-key"), "{seen}");
-        assert!(!seen.contains("query-key"), "{seen}");
-        assert!(seen.contains("REDACTED"), "{seen}");
+        for (path_key, query_key) in [
+            ("path-key-0123456789abcdef", "query-key-0123456789"),
+            ("sk-123456789", "0123456789abcde"),
+        ] {
+            let path = format!("/proxy/{path_key}/deployments/v1?key={query_key}");
+            let reply: &'static str = Box::leak(format!("not found: {path}").into_boxed_str());
+            let (base_url, _received) = serve_once(reply);
+            let address = format!("{base_url}{path}");
+            let wrapper = Recording::default();
+            let seen = Arc::clone(&wrapper.seen);
+            let wrapper: Arc<dyn CallWrapper> = Arc::new(wrapper);
+            let response = send(
+                Some(&wrapper),
+                "hosted",
+                &address,
+                reqwest::Client::new()
+                    .post(&address)
+                    .body(format!("say {path_key}")),
+            )
+            .await
+            .expect("sent");
+            assert!(response.text().await.unwrap().contains(path_key));
+            let seen = seen.lock().unwrap().join("\n");
+            assert!(!seen.contains(path_key), "{seen}");
+            assert!(!seen.contains(query_key), "{seen}");
+            assert!(seen.contains("REDACTED"), "{seen}");
 
-        let destination = crate::http::request_destination(&address, "/chat/completions")
-            .unwrap()
-            .url;
-        assert!(!destination.contains("path-key"), "{destination}");
-        assert!(!destination.contains("query-key"), "{destination}");
-        assert!(destination.contains("/v1"), "{destination}");
+            let destination = crate::http::request_destination(&address, "/chat/completions")
+                .unwrap()
+                .url;
+            assert!(!destination.contains(path_key), "{destination}");
+            assert!(!destination.contains(query_key), "{destination}");
+            assert!(destination.contains("/deployments/v1"), "{destination}");
+            let echoed = mask_address_credentials(reply, &address);
+            assert!(
+                !echoed.contains(path_key) && !echoed.contains(query_key),
+                "{echoed}"
+            );
+        }
     }
 
     /// A credential shorter than the masking rule allows is withheld as a

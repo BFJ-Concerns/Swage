@@ -203,6 +203,8 @@ mod tests {
         for base_url in [
             "http://models.example.com/v1?key=not-a-real-key-at-all",
             "http://models.example.com/proxy/not-a-real-key-at-all/v1",
+            "http://models.example.com/v1?api_key=not-real1",
+            "http://models.example.com/proxy/Not-Real1/v1",
         ] {
             assert_eq!(
                 ProviderConfig::keyless("model", base_url).plaintext_exposure(),
@@ -214,8 +216,11 @@ mod tests {
             );
         }
         assert_eq!(
-            ProviderConfig::keyless("model", "http://models.example.com/openai/v1?api-version=1")
-                .plaintext_exposure(),
+            ProviderConfig::keyless(
+                "model",
+                "http://models.example.com/openai/deployments/v1?api-version=1"
+            )
+            .plaintext_exposure(),
             None
         );
     }
