@@ -69,11 +69,11 @@ pub(super) async fn discover_models(
     let endpoint = call.endpoint();
 
     // A redirect can carry the credential header to another origin.
-    let client = call.client(&url, || {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(30))
-    })?;
+    let client = call.client(
+        &url,
+        || reqwest::Client::builder().timeout(Duration::from_secs(30)),
+        reqwest::redirect::Policy::none,
+    )?;
     let mut models = Vec::new();
     let mut page_token: Option<String> = None;
     let mut visited = HashSet::new();

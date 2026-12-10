@@ -1399,3 +1399,49 @@ async fn a_reply_id_or_event_name_repeating_the_address_hands_on_no_key() {
         }
     }
 }
+
+/// A request its endpoint received and redirected is reported as sent, and
+/// its attempt recorded as sent, though the redirect leads to an address
+/// that refuses the onward connection: by every adapter, wrapped or not,
+/// for 307 and 308.
+#[tokio::test]
+async fn a_request_redirected_to_a_refusing_address_was_sent() {
+    let (_closed, refused) = refusing();
+    for status in ["307 Temporary Redirect", "308 Permanent Redirect"] {
+        let location = format!("{refused}/next");
+        let (base_url, _paths) = endpoint(move |_| {
+            format!(
+                "HTTP/1.1 {status}\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+        });
+        for (name, build) in adapters() {
+            for wrapped in [false, true] {
+                let (sent, outcome, _) = keyed_call(build, &base_url, wrapped).await;
+                assert_eq!(sent, 1, "{status} {name} wrapped {wrapped}: {outcome}");
+                let provider = swage_provider::retry::RetryProvider::new_erased(
+                    build(keyed_config(&base_url, wrapped)),
+                    swage_provider::retry::RetryConfig {
+                        max_retries: 0,
+                        ..Default::default()
+                    },
+                );
+                let chunks: Vec<_> = provider.stream(request()).collect().await;
+                let settled = chunks.iter().rev().find_map(|chunk| match chunk {
+                    StreamChunk::ProviderAttempt(record) if record.ended_at_ms.is_some() => {
+                        Some(record.outcome)
+                    }
+                    _ => None,
+                });
+                assert_ne!(
+                    settled,
+                    Some(swage_core::ProviderAttemptOutcome::NotSent),
+                    "{status} {name} wrapped {wrapped}: {chunks:?}"
+                );
+                assert!(
+                    settled.is_some(),
+                    "{status} {name} wrapped {wrapped}: {chunks:?}"
+                );
+            }
+        }
+    }
+}

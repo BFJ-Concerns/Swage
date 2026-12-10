@@ -56,15 +56,17 @@ impl ListingCall {
         &self.endpoint
     }
 
-    /// The client `builder` describes for requests to `url`, made to follow
-    /// no redirect where a wrapper stands around the listing.
+    /// The client `builder` describes for requests to `url`, following
+    /// redirects as `follows` decides, and none where a wrapper stands
+    /// around the listing.
     pub(super) fn client(
         &self,
         url: &reqwest::Url,
         builder: impl Fn() -> reqwest::ClientBuilder,
+        follows: impl Fn() -> reqwest::redirect::Policy,
     ) -> Result<reqwest::Client, ApiError> {
         swage_provider::http::build_client_for(url.as_str(), || {
-            swage_provider::http::under_wrapper(self.wrapper.as_ref(), builder())
+            swage_provider::http::under_wrapper(self.wrapper.as_ref(), builder(), follows())
         })
         .map_err(|reason| {
             ApiError::validation(format!(
@@ -244,7 +246,13 @@ mod tests {
             failing.as_str(),
             Some(Arc::clone(&wrapper)),
         );
-        let client = call.client(&failing, reqwest::Client::builder).unwrap();
+        let client = call
+            .client(
+                &failing,
+                reqwest::Client::builder,
+                reqwest::redirect::Policy::default,
+            )
+            .unwrap();
         let response = call.send(client.get(failing)).await.unwrap();
         let error = call.failed_status(response).await;
         assert!(
@@ -254,7 +262,13 @@ mod tests {
 
         let moved = reqwest::Url::parse(&format!("{base_url}/moved")).unwrap();
         let call = ListingCall::new("hosted", &moved, moved.as_str(), Some(wrapper));
-        let client = call.client(&moved, reqwest::Client::builder).unwrap();
+        let client = call
+            .client(
+                &moved,
+                reqwest::Client::builder,
+                reqwest::redirect::Policy::default,
+            )
+            .unwrap();
         let error = call.send(client.get(moved)).await.unwrap_err();
         assert!(error.to_string().contains("returned a redirect (HTTP 307)"));
         assert_eq!(*redirected.lock().unwrap(), 0);
@@ -285,7 +299,13 @@ mod tests {
             reqwest::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
         let call = ListingCall::new("hosted", &url, url.as_str(), None);
-        let client = call.client(&url, reqwest::Client::builder).unwrap();
+        let client = call
+            .client(
+                &url,
+                reqwest::Client::builder,
+                reqwest::redirect::Policy::default,
+            )
+            .unwrap();
         let response = call.send(client.get(url)).await.unwrap();
         let error = tokio::time::timeout(
             std::time::Duration::from_millis(500),
@@ -371,7 +391,13 @@ mod tests {
                 let call = ListingCall::for_provider("hosted", &provider, Some(Arc::new(wrapper)))
                     .unwrap();
                 let url = super::super::listing_url(&provider).unwrap();
-                let client = call.client(&url, reqwest::Client::builder).unwrap();
+                let client = call
+                    .client(
+                        &url,
+                        reqwest::Client::builder,
+                        reqwest::redirect::Policy::default,
+                    )
+                    .unwrap();
                 let response = call.send(client.get(url)).await.unwrap();
                 let error = call.failed_status(response).await;
                 let seen = seen.lock().unwrap().join("");

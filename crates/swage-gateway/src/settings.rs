@@ -1995,7 +1995,11 @@ async fn discover_openai_compatible_models(
 ) -> Result<Vec<DiscoveredModel>, ApiError> {
     let url = listing_url(provider)?;
     let endpoint = call.endpoint();
-    let client = call.client(&url, reqwest::Client::builder)?;
+    let client = call.client(
+        &url,
+        reqwest::Client::builder,
+        reqwest::redirect::Policy::default,
+    )?;
     let mut request = client.get(url).timeout(std::time::Duration::from_secs(30));
     if let Some(api_key) = api_key {
         request = request.bearer_auth(api_key);

@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use swage_core::{ProviderAttemptDestination, ProviderError, StreamChunk};
 
-use crate::call_wrapper::{CallStopped, CallWrapper, ConnectionWatch, WrappedReply, stopped_in};
+use crate::call_wrapper::{
+    CallStopped, CallWrapper, ConnectionWatch, WrappedReply, stopped_in, watching_redirects,
+};
 use crate::provider::spawn_stream_forwarder;
 
 pub(crate) fn provider_client_builder(stream: bool) -> reqwest::ClientBuilder {
@@ -20,15 +22,18 @@ pub(crate) fn provider_client_builder(stream: bool) -> reqwest::ClientBuilder {
 }
 
 /// Make the client `builder` describes for `provider_id`'s requests to
-/// `address`, or the error a turn reports when this machine cannot make it —
-/// no certificate store to verify an HTTPS provider with, for instance.
+/// `address`, following redirects as `follows` decides where no wrapper
+/// stands around them ([`under_wrapper`]), or the error a turn reports when
+/// this machine cannot make it — no certificate store to verify an HTTPS
+/// provider with, for instance.
 pub(crate) fn build_provider_client(
     provider_id: &str,
     address: &str,
     wrapper: Option<&Arc<dyn CallWrapper>>,
     builder: impl Fn() -> reqwest::ClientBuilder,
+    follows: impl Fn() -> reqwest::redirect::Policy,
 ) -> Result<reqwest::Client, ProviderError> {
-    build_client_for(address, || under_wrapper(wrapper, builder())).map_err(|message| {
+    build_client_for(address, || under_wrapper(wrapper, builder(), follows())).map_err(|message| {
         ProviderError::ClientUnavailable {
             provider: provider_id.to_owned(),
             message,
@@ -37,21 +42,26 @@ pub(crate) fn build_provider_client(
 }
 
 /// `builder` for a client that sends provider calls, `wrapper` standing
-/// around them where one is placed. Its connections are watched
-/// ([`ConnectionWatch`]), so a call given up before it reached its endpoint
-/// is not taken for one sent. A client under a wrapper follows no redirect:
-/// the wrapper is asked about the address a request goes to, and a redirect
+/// around them where one is placed, following redirects as `follows`
+/// decides; the client's redirect policy is set here and nowhere else. Its
+/// connections and the redirects its endpoints answer with are watched
+/// ([`ConnectionWatch`]), so a call is taken for sent exactly when it
+/// reached an endpoint. A client under a wrapper follows no redirect: the
+/// wrapper is asked about the address a request goes to, and a redirect
 /// would carry the request on to one it was never asked about. The redirect
 /// comes back as the reply instead, which the wrapper reads like any other.
 pub fn under_wrapper(
     wrapper: Option<&Arc<dyn CallWrapper>>,
     builder: reqwest::ClientBuilder,
+    follows: reqwest::redirect::Policy,
 ) -> reqwest::ClientBuilder {
-    let builder = builder.connector_layer(ConnectionWatch);
-    match wrapper {
-        Some(_) => builder.redirect(reqwest::redirect::Policy::none()),
-        None => builder,
-    }
+    let follows = match wrapper {
+        Some(_) => reqwest::redirect::Policy::none(),
+        None => follows,
+    };
+    builder
+        .connector_layer(ConnectionWatch)
+        .redirect(watching_redirects(follows))
 }
 
 /// Make the client `builder` describes for requests to `address`, or say in
@@ -250,9 +260,13 @@ impl HttpClient {
         stream: bool,
         wrapper: Option<Arc<dyn CallWrapper>>,
     ) -> Result<Self, ProviderError> {
-        let client = build_provider_client(provider_id, &base_url, wrapper.as_ref(), || {
-            provider_client_builder(stream)
-        })?;
+        let client = build_provider_client(
+            provider_id,
+            &base_url,
+            wrapper.as_ref(),
+            || provider_client_builder(stream),
+            reqwest::redirect::Policy::default,
+        )?;
 
         Ok(Self {
             client,
@@ -652,9 +666,13 @@ mod tests {
     /// the cause, which a turn reports, never a panic.
     #[test]
     fn a_client_that_cannot_be_made_is_an_error_naming_the_cause() {
-        let error = build_provider_client("example", "http://127.0.0.1:1", None, || {
-            reqwest::Client::builder().user_agent("not\na header")
-        })
+        let error = build_provider_client(
+            "example",
+            "http://127.0.0.1:1",
+            None,
+            || reqwest::Client::builder().user_agent("not\na header"),
+            reqwest::redirect::Policy::default,
+        )
         .expect_err("an invalid header cannot make a client");
         let ProviderError::ClientUnavailable { provider, message } = &error else {
             panic!("unexpected error {error:?}");

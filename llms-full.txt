@@ -3841,12 +3841,15 @@ on what it was handed changes nothing) — after the rewrite records. An adapter
 `StreamChunk::ProviderRequestSent` where a wrapper replaced the body) once
 it has reached a connection to its endpoint (`call_wrapper::send_observed`,
 whose `transmit` hands the request to the client once and gives it up as
-soon as its caller withdraws it; `http::under_wrapper` puts
-`ConnectionWatch` on the client's connector, which tells `transmit` whether
-the request waits on a new connection or holds one, and a request that takes
-a connection the client already held counts as having left; the client's own
-redirect policy alone decides whether a 307 or 308 goes on), with the body a
-wrapper replaced it with (`as_sent`). A vetoed or withdrawn request, or one whose
+soon as its caller withdraws it; `http::under_wrapper`, the one place a
+provider client's redirect policy is set, puts `ConnectionWatch` on the
+client's connector and wraps the policy it is given
+(`call_wrapper::watching_redirects`), so `transmit` learns whether the
+request waits on a new connection, holds one, or was answered with a
+redirect; a request that reached an endpoint stays sent whatever a later
+hop does, and one that takes a connection the client already held counts
+as having left; that policy alone decides whether a 307 or 308 goes on),
+with the body a wrapper replaced it with (`as_sent`). A vetoed or withdrawn request, or one whose
 address never resolved or whose endpoint refused the connection, is never
 recorded as sent: a streaming adapter that fails before its request left
 says so with `StreamChunk::ProviderRequestNotSent`

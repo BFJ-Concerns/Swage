@@ -113,6 +113,7 @@ impl TranslatedProvider {
             url,
             config.call_wrapper(),
             || provider_client_builder(true),
+            reqwest::redirect::Policy::default,
         )?;
         let mut post = client.post(url).json(body);
         if let Some(key) = &config.api_key

@@ -195,6 +195,7 @@ impl OpenAiVoiceProvider {
             &self.base_url,
             self.call_wrapper.as_ref(),
             reqwest::Client::builder,
+            reqwest::redirect::Policy::default,
         )
     }
 

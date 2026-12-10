@@ -352,18 +352,39 @@ struct Connecting {
     opening: AtomicBool,
     /// The connector gave it one.
     opened: AtomicBool,
+    /// An endpoint answered it with a redirect, which the client's policy
+    /// was asked about ([`watching_redirects`]).
+    redirected: AtomicBool,
 }
 
 impl Connecting {
-    /// Whether the request has left: it was handed to the transport and
-    /// either went on a connection the connector opened for it, or needed
-    /// none opened — it took one the client already held. A client built
-    /// without [`ConnectionWatch`] tells nothing of its connections, so a
-    /// request handed to one counts as having left.
-    fn left(&self) -> bool {
-        self.handed.load(Ordering::SeqCst)
-            && (self.opened.load(Ordering::SeqCst) || !self.opening.load(Ordering::SeqCst))
+    /// Whether the request is known to have reached an endpoint: it went
+    /// on a connection the connector opened for it, or an endpoint answered
+    /// it with a redirect. Whatever later hops of the same request do, it
+    /// stays sent.
+    fn reached(&self) -> bool {
+        self.opened.load(Ordering::SeqCst) || self.redirected.load(Ordering::SeqCst)
     }
+
+    /// Whether the request has left: it reached an endpoint, or it was
+    /// handed to the transport and needed no connection opened — it took one
+    /// the client already held. A client built without [`ConnectionWatch`]
+    /// tells nothing of its connections, so a request handed to one counts
+    /// as having left.
+    fn left(&self) -> bool {
+        self.reached()
+            || (self.handed.load(Ordering::SeqCst) && !self.opening.load(Ordering::SeqCst))
+    }
+}
+
+/// `follows`, telling [`transmit`] that the request it is sending was
+/// answered with a redirect before `follows` decides whether it goes on.
+pub(crate) fn watching_redirects(follows: reqwest::redirect::Policy) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        let _ =
+            CONNECTING.try_with(|connecting| connecting.redirected.store(true, Ordering::SeqCst));
+        follows.redirect(attempt)
+    })
 }
 
 tokio::task_local! {
@@ -479,8 +500,12 @@ impl<F: FnOnce(Option<Bytes>)> Departure<F> {
     ) -> Result<reqwest::Response, SendError> {
         let left = match &outcome {
             Ok(_) => true,
+            // A connection error may be a later hop's, after a redirect:
+            // it says nothing of a request already known to have reached
+            // an endpoint.
             Err(Untransmitted::Transport(error)) => {
-                self.connecting.left() && !error.is_connect() && !error.is_builder()
+                self.connecting.reached()
+                    || (self.connecting.left() && !error.is_connect() && !error.is_builder())
             }
             Err(Untransmitted::Withdrawn) => self.connecting.left(),
         };
@@ -1577,10 +1602,15 @@ mod tests {
         }
     }
 
-    /// A client `builder` describes, its connections watched as every
-    /// client sending provider calls has them watched.
-    fn watched(builder: reqwest::ClientBuilder) -> reqwest::Client {
-        crate::http::under_wrapper(None, builder).build().unwrap()
+    /// A client `builder` describes, following redirects as `follows`
+    /// decides, watched as every client sending provider calls is.
+    fn watched(
+        builder: reqwest::ClientBuilder,
+        follows: reqwest::redirect::Policy,
+    ) -> reqwest::Client {
+        crate::http::under_wrapper(None, builder, follows)
+            .build()
+            .unwrap()
     }
 
     /// How many times a request was reported as sent when the call was
@@ -1613,7 +1643,10 @@ mod tests {
     async fn a_call_given_up_while_resolving_is_not_reported_as_sent() {
         for wrapped in [false, true] {
             let sent = reported_sent(
-                watched(reqwest::Client::builder().dns_resolver(Arc::new(Unresolving))),
+                watched(
+                    reqwest::Client::builder().dns_resolver(Arc::new(Unresolving)),
+                    reqwest::redirect::Policy::default(),
+                ),
                 "http://models.example.com/v1",
                 wrapped,
                 std::time::Duration::from_millis(100),
@@ -1636,7 +1669,10 @@ mod tests {
                 drop(socket);
             });
             let sent = reported_sent(
-                watched(reqwest::Client::builder()),
+                watched(
+                    reqwest::Client::builder(),
+                    reqwest::redirect::Policy::default(),
+                ),
                 &address,
                 wrapped,
                 std::time::Duration::from_millis(500),
@@ -1759,8 +1795,14 @@ mod tests {
     #[tokio::test]
     async fn a_temporary_redirect_is_followed_by_the_clients_policy() {
         for redirect in [307, 308] {
-            let (received, status, sent) =
-                after_a_redirect(watched(reqwest::Client::builder()), redirect).await;
+            let (received, status, sent) = after_a_redirect(
+                watched(
+                    reqwest::Client::builder(),
+                    reqwest::redirect::Policy::default(),
+                ),
+                redirect,
+            )
+            .await;
             assert_eq!(status, 200, "{redirect}");
             assert_eq!(sent, 1, "{redirect}");
             assert_eq!(
@@ -1779,8 +1821,10 @@ mod tests {
     #[tokio::test]
     async fn a_client_that_follows_no_redirect_is_not_carried_past_one() {
         for redirect in [307, 308] {
-            let client =
-                watched(reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()));
+            let client = watched(
+                reqwest::Client::builder(),
+                reqwest::redirect::Policy::none(),
+            );
             let (received, status, sent) = after_a_redirect(client, redirect).await;
             assert_eq!(status, redirect);
             assert_eq!(sent, 1, "{redirect}");
@@ -1811,9 +1855,12 @@ mod tests {
                     wrapped.then_some(&wrapper),
                     "hosted",
                     &base_url,
-                    watched(reqwest::Client::builder())
-                        .post(format!("{base_url}/first"))
-                        .body("hello"),
+                    watched(
+                        reqwest::Client::builder(),
+                        reqwest::redirect::Policy::default(),
+                    )
+                    .post(format!("{base_url}/first"))
+                    .body("hello"),
                 ),
             );
             let stopping = async {
@@ -1840,6 +1887,140 @@ mod tests {
             let rest: Vec<_> = requests.try_iter().collect();
             assert!(rest.is_empty(), "wrapped {wrapped}: {rest:?}");
         }
+    }
+
+    /// An endpoint keeping each connection open across requests: `/warm`
+    /// is answered 200, anything else with a 307 to `location`. Each
+    /// request's path is sent on the returned channel as it arrives.
+    fn keeping_alive(location: String) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (received, requests) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(mut socket) = socket else { return };
+                let received = received.clone();
+                let location = location.clone();
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(socket.try_clone().unwrap());
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let mut content_length = 0;
+                        loop {
+                            let mut header = String::new();
+                            if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                                break;
+                            }
+                            if let Some(length) =
+                                header.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                content_length = length.trim().parse::<usize>().unwrap();
+                            }
+                        }
+                        let mut body = vec![0; content_length];
+                        let _ = reader.read_exact(&mut body);
+                        let path = line
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let reply = if path == "/warm" {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_owned()
+                        } else {
+                            format!(
+                                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
+                            )
+                        };
+                        let _ = received.send(path);
+                        if socket.write_all(reply.as_bytes()).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (base_url, requests)
+    }
+
+    /// `client`, with a connection to `base_url` left in its pool.
+    async fn warmed(client: reqwest::Client, base_url: &str) -> reqwest::Client {
+        let warm = client.get(format!("{base_url}/warm")).send().await.unwrap();
+        assert_eq!(warm.bytes().await.unwrap(), "ok");
+        client
+    }
+
+    /// A request that went out on a connection the client already held and
+    /// was redirected is reported as sent, once, though the onward
+    /// connection is refused.
+    #[tokio::test]
+    async fn a_pooled_request_redirected_to_a_refusing_address_was_sent() {
+        let refusing = tokio::net::TcpSocket::new_v4().unwrap();
+        refusing.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let location = format!("http://{}/next", refusing.local_addr().unwrap());
+        let (base_url, requests) = keeping_alive(location);
+        let client = warmed(
+            watched(
+                reqwest::Client::builder(),
+                reqwest::redirect::Policy::default(),
+            ),
+            &base_url,
+        )
+        .await;
+        let sent = std::sync::Mutex::new(0);
+        let outcome = send_observed(
+            None,
+            "hosted",
+            &base_url,
+            client.post(format!("{base_url}/first")).body("hello"),
+            |_| *sent.lock().unwrap() += 1,
+        )
+        .await;
+        assert!(matches!(outcome, Err(SendError::Transport(_))));
+        assert_eq!(sent.into_inner().unwrap(), 1);
+        let paths: Vec<_> = requests.try_iter().collect();
+        assert_eq!(paths, ["/warm", "/first"]);
+        drop(refusing);
+    }
+
+    /// A request that went out on a connection the client already held,
+    /// withdrawn while its redirect's address is still being resolved, is
+    /// stopped as sent.
+    #[tokio::test]
+    async fn a_pooled_request_withdrawn_while_its_redirect_resolves_was_sent() {
+        let (base_url, requests) = keeping_alive("http://models.example.com/next".to_owned());
+        let client = warmed(
+            watched(
+                reqwest::Client::builder().dns_resolver(Arc::new(Unresolving)),
+                reqwest::redirect::Policy::default(),
+            ),
+            &base_url,
+        )
+        .await;
+        let token = CancellationToken::new();
+        let call = crate::withdrawal::within(
+            token.clone(),
+            send(
+                None,
+                "hosted",
+                &base_url,
+                client.post(format!("{base_url}/first")).body("hello"),
+            ),
+        );
+        let (outcome, ()) = tokio::join!(call, async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            token.cancel();
+        });
+        assert!(
+            matches!(outcome, Err(SendError::Withdrawn { sent: true, .. })),
+            "{:?}",
+            outcome.map(|response| response.status())
+        );
+        let paths: Vec<_> = requests.try_iter().collect();
+        assert_eq!(paths, ["/warm", "/first"]);
     }
 
     /// A request a wrapper sent with an empty body, given up before its
@@ -1874,9 +2055,12 @@ mod tests {
                 Some(&wrapper),
                 "hosted",
                 &address,
-                watched(reqwest::Client::builder())
-                    .post(&address)
-                    .body("hello"),
+                watched(
+                    reqwest::Client::builder(),
+                    reqwest::redirect::Policy::default(),
+                )
+                .post(&address)
+                .body("hello"),
                 |_| *sent.lock().unwrap() += 1,
             ),
         )

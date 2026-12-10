@@ -410,7 +410,11 @@ pub async fn discover_models(
     );
     let wrapper = state.provider_call_wrapper();
     let client = swage_provider::http::build_client_for(&url, || {
-        swage_provider::http::under_wrapper(wrapper.as_ref(), reqwest::Client::builder())
+        swage_provider::http::under_wrapper(
+            wrapper.as_ref(),
+            reqwest::Client::builder(),
+            reqwest::redirect::Policy::default(),
+        )
     })
     .map_err(|reason| ProviderError::ClientUnavailable {
         provider: serving.declaration.name.clone(),
