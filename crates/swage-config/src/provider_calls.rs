@@ -34,13 +34,15 @@
 //!
 //! # What the file may be
 //!
-//! A regular file at that path and nothing else. A link is refused rather
-//! than followed, and so are a directory, a named pipe and every other kind
-//! of entry, each without reading it: the sandbox holds the file read-only
-//! by mounting over its entry, which fixes a regular file's entry and no
-//! other's. [`ProviderCallPlacement::load`] is the one place that rule is
-//! kept, and [`ProviderCallPlacement::settle`] the one place the file is
-//! made.
+//! A regular file at that path, with no other name, and nothing else. A
+//! link is refused rather than followed, and so are a directory, a named
+//! pipe and every other kind of entry, each without reading it: the sandbox
+//! holds the file read-only by mounting over its entry, which fixes a
+//! regular file's entry and no other's. A file with a second name (a hard
+//! link) is refused too, since a command could write it through that other
+//! name. [`ProviderCallPlacement::load`] and
+//! [`ProviderCallPlacement::holdable`] are the one place that rule is kept,
+//! and [`ProviderCallPlacement::settle`] the one place the file is made.
 //!
 //! An absent file places nothing; the gateway's start writes it, whole, as
 //! one that places nothing, so that a running gateway has a file to hold.
@@ -127,6 +129,28 @@ impl ProviderCallPlacement {
             }
         }
         Ok(placement)
+    }
+
+    /// Whether the entry at the placement's path under `root` is one the
+    /// sandbox can hold read-only: a regular file with no other name. Where
+    /// it is not — absent, a link, a directory, a file with a second name —
+    /// the reason, in words for the person at the machine.
+    pub fn holdable(root: &Path) -> Result<(), String> {
+        let path = Self::path(root);
+        let kind = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => match unholdable(&metadata) {
+                None => return Ok(()),
+                Some(kind) => kind,
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "missing",
+            Err(error) => {
+                return Err(format!("{} could not be read: {error}", path.display()));
+            }
+        };
+        Err(format!(
+            "{} is {kind}, where the file that places what stands around provider calls must be a regular file with no other name; restart Swage to have it written again, or put the file itself in its place",
+            path.display()
+        ))
     }
 
     /// Read the placement kept under `root` as [`Self::load`] does, first
@@ -220,8 +244,8 @@ fn read_regular_file(path: &Path) -> Result<String, Unread> {
         }
     };
     let metadata = file.metadata().map_err(Unread::Failed)?;
-    if !metadata.is_file() {
-        return Err(Unread::NotRegular(entry_kind(&metadata.file_type())));
+    if let Some(kind) = unholdable(&metadata) {
+        return Err(Unread::NotRegular(kind));
     }
     let mut text = String::new();
     file.read_to_string(&mut text).map_err(Unread::Failed)?;
@@ -229,6 +253,22 @@ fn read_regular_file(path: &Path) -> Result<String, Unread> {
 }
 
 const REGULAR: &str = "a regular file";
+
+/// What the entry `metadata` describes is, where it is not a regular file
+/// with one name.
+fn unholdable(metadata: &std::fs::Metadata) -> Option<&'static str> {
+    if !metadata.is_file() {
+        return Some(entry_kind(&metadata.file_type()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if metadata.nlink() > 1 {
+            return Some("a file that has another name as well");
+        }
+    }
+    None
+}
 
 fn entry_kind(file_type: &std::fs::FileType) -> &'static str {
     if file_type.is_file() {
@@ -340,14 +380,29 @@ mod tests {
 
         std::fs::create_dir(&path).expect("directory");
         let problem = ProviderCallPlacement::load(root.path()).expect_err("a directory");
-        assert!(problem.to_string().contains("this is a directory"), "{problem}");
+        assert!(
+            problem.to_string().contains("this is a directory"),
+            "{problem}"
+        );
         std::fs::remove_dir(&path).expect("remove directory");
+
+        std::fs::hard_link(&elsewhere, &path).expect("second name");
+        let problem = ProviderCallPlacement::load(root.path()).expect_err("a second name");
+        assert!(problem.to_string().contains("another name"), "{problem}");
+        let refused = ProviderCallPlacement::holdable(root.path()).expect_err("a second name");
+        assert!(refused.contains("another name"), "{refused}");
+        std::fs::remove_file(&path).expect("remove second name");
+        let refused = ProviderCallPlacement::holdable(root.path()).expect_err("missing");
+        assert!(refused.contains("is missing"), "{refused}");
 
         let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("path");
         // SAFETY: `fifo` is a valid NUL-terminated path for the call's span.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
         let problem = ProviderCallPlacement::load(root.path()).expect_err("a named pipe");
-        assert!(problem.to_string().contains("this is a named pipe"), "{problem}");
+        assert!(
+            problem.to_string().contains("this is a named pipe"),
+            "{problem}"
+        );
     }
 
     /// An absent file is written whole as one that places nothing; a file
@@ -361,6 +416,7 @@ mod tests {
             ProviderCallPlacement::default()
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), EMPTY_PLACEMENT);
+        assert_eq!(ProviderCallPlacement::holdable(root.path()), Ok(()));
         // Nothing but the file itself is left beside it.
         let entries: Vec<_> = std::fs::read_dir(root.path())
             .unwrap()
@@ -395,7 +451,10 @@ mod tests {
             return;
         }
         let problem = settled.expect_err("unwritable root");
-        assert!(problem.to_string().contains("could not be written"), "{problem}");
+        assert!(
+            problem.to_string().contains("could not be written"),
+            "{problem}"
+        );
         assert!(!ProviderCallPlacement::path(root.path()).exists());
     }
 

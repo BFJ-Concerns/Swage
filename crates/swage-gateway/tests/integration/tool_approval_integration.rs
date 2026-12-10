@@ -2572,15 +2572,16 @@ async fn shipped_guidance_reads_without_approval_and_stays_read_only() {
 
 /// What stands around provider calls is placed by the person at the
 /// machine alone: a file tool can neither place a wrapper nor take one off,
-/// even with the data root itself attached read-write.
+/// by the file's own name or another, even with the data root itself
+/// attached read-write.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_placement_around_provider_calls_is_never_written_by_a_file_tool() {
     let guard = SwageHomeGuard::isolate();
     let data_root = guard._temp_dir.path().canonicalize().unwrap();
     let placement = data_root.join("provider-calls.toml");
     let placed = "[[wrappers]]\nplugin = \"sealed-calls\"\nwrapper = \"sealed\"\nrevision = 1\n";
-    // A placement file that links to a file elsewhere in a writable grant
-    // protects that file, which is the one the gateway reads.
+    // The same file under another name in a writable grant (a hard link)
+    // is refused by that name too.
     let linked = data_root.join("linked").join("placed.toml");
     let calls = [
         (
@@ -2622,9 +2623,7 @@ async fn the_placement_around_provider_calls_is_never_written_by_a_file_tool() {
         }
         if call_id == "linked" {
             std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
-            std::fs::write(&linked, placed).unwrap();
-            std::fs::remove_file(&placement).unwrap();
-            std::os::unix::fs::symlink(&linked, &placement).unwrap();
+            std::fs::hard_link(&placement, &linked).unwrap();
         }
         ws_send(
             &mut sink,
@@ -2654,7 +2653,7 @@ async fn the_placement_around_provider_calls_is_never_written_by_a_file_tool() {
         );
         match call_id {
             "create" => assert!(!placement.exists()),
-            "linked" => assert_eq!(std::fs::read_to_string(&linked).unwrap(), placed),
+            "linked" => assert_eq!(std::fs::read_to_string(&placement).unwrap(), placed),
             _ => assert_eq!(std::fs::read_to_string(&placement).unwrap(), placed),
         }
     }

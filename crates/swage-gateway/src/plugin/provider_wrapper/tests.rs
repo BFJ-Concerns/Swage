@@ -573,7 +573,10 @@ async fn a_start_records_a_change_of_placement_with_the_prior_and_the_new() {
     let recorded = changes().await;
     assert_eq!(recorded.len(), 1, "an unchanged placement adds nothing");
     assert_eq!(recorded[0].event_kind, "configuration_change");
-    assert_eq!(recorded[0].metadata["prior_state"], json!({ "wrappers": [] }));
+    assert_eq!(
+        recorded[0].metadata["prior_state"],
+        json!({ "wrappers": [] })
+    );
     assert_eq!(
         recorded[0].metadata["new_state"]["wrappers"][0]["plugin"],
         "attested-calls"
