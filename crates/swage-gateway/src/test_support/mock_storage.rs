@@ -3240,11 +3240,12 @@ impl TurnStore for MockStorage {
         Ok(())
     }
 
-    async fn end_stopped_turn(
+    async fn end_turn(
         &self,
         thread_id: Uuid,
         turn_id: Uuid,
         reply: Option<AppendMessage>,
+        ending: swage_storage::model::TurnEnding,
     ) -> Result<TurnState, StorageError> {
         let recorded = self
             .get_turn(turn_id)
@@ -3262,9 +3263,11 @@ impl TurnStore for MockStorage {
         let ending = if recorded.is_terminal() {
             recorded
         } else {
-            self.update_turn_state(turn_id, TurnState::Cancelled)
-                .await?;
-            TurnState::Cancelled
+            if let Some(reason) = ending.reason() {
+                self.record_turn_failure_message(turn_id, reason).await?;
+            }
+            self.update_turn_state(turn_id, ending.state()).await?;
+            ending.state()
         };
         let (result, status) = started_call_settlement(&ending);
         self.settle_started_tool_calls(turn_id, result, status)

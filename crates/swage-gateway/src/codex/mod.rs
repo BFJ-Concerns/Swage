@@ -13,7 +13,7 @@ use swage_agent::{
 use swage_codex::{AppServerClient, ClientError, ContentItem, DynamicToolSpec, ToolCallResponse};
 use swage_core::{ChatMessage, EffortControl, FinishReason, ResolvedEffort, Role, StorageError};
 use swage_storage::{
-    model::{AppendMessage, NewAuditEvent, NewToolCall, ThreadState, TurnState},
+    model::{AppendMessage, NewAuditEvent, NewToolCall, ThreadState, TurnEnding, TurnState},
     store::Storage,
 };
 use swage_tool::{
@@ -215,17 +215,19 @@ fn settle_provider_round(
     });
 }
 
+/// End a stopped turn in one write: cancelled by a person's Stop, or
+/// interrupted with shutdown's reason when the gateway is stopping.
 async fn settle_cancelled_turn(
     state: &AppState,
     request: &CodexTurnRequest,
 ) -> Result<(), AgentError> {
+    let ending = match state.turn_interruption.get() {
+        Some(reason) => TurnEnding::Interrupted(reason.clone()),
+        None => TurnEnding::Cancelled,
+    };
     state
         .storage
-        .update_turn_state(request.turn_id, TurnState::Cancelled)
-        .await?;
-    state
-        .storage
-        .update_state(request.thread_id, ThreadState::Idle)
+        .end_turn(request.thread_id, request.turn_id, None, ending)
         .await?;
     Ok(())
 }

@@ -713,19 +713,20 @@ pub trait TurnStore: Send + Sync {
     async fn list_child_turns(&self, parent_turn_id: Uuid) -> Result<Vec<Turn>, StorageError>;
     /// Update a turn's state, preserving a terminal state once recorded.
     async fn update_turn_state(&self, id: Uuid, state: TurnState) -> Result<(), StorageError>;
-    /// End a turn a Stop cut off, in one write: its partial `reply`, when
-    /// there is one, joins the transcript and becomes the turn's response;
-    /// an open turn ends `Cancelled`; every started call without a result is
-    /// settled as the turn's ending settles it; and the thread, if still
-    /// processing, goes idle. A turn something else ended first — shutdown's
-    /// interruption — keeps that ending, and its calls are settled by it.
-    /// A failed write leaves all of it unwritten. Returns the state the turn
-    /// ended in.
-    async fn end_stopped_turn(
+    /// End a turn cut short of its reply, in one write: its partial
+    /// `reply`, when there is one, joins the transcript and becomes the
+    /// turn's response; an open turn takes `ending`, with its reason as the
+    /// failure message unless an earlier one stands; every started call
+    /// without a result is settled as the turn's ending settles it; and the
+    /// thread, if still processing, goes idle. A turn something else ended
+    /// first keeps that ending, and its calls are settled by it. A failed
+    /// write leaves all of it unwritten. Returns the state the turn ended in.
+    async fn end_turn(
         &self,
         thread_id: Uuid,
         turn_id: Uuid,
         reply: Option<crate::model::AppendMessage>,
+        ending: crate::model::TurnEnding,
     ) -> Result<TurnState, StorageError>;
     /// Fail a turn still open, with `reason` as its failure message unless an
     /// earlier one stands, in one write: the turn never reads failed without
@@ -3235,11 +3236,12 @@ mod tests {
         ) -> Result<(), StorageError> {
             unimplemented!()
         }
-        async fn end_stopped_turn(
+        async fn end_turn(
             &self,
             _: Uuid,
             _: Uuid,
             _: Option<crate::model::AppendMessage>,
+            _: crate::model::TurnEnding,
         ) -> Result<TurnState, StorageError> {
             unimplemented!()
         }

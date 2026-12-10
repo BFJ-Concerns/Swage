@@ -649,6 +649,7 @@ mod approval_tests {
             request_judge: None,
             model_call_steps: None,
             required_step_failure: None,
+            interruption: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
@@ -1205,6 +1206,7 @@ mod approval_tests {
                 request_judge: None,
                 model_call_steps: None,
                 required_step_failure: None,
+                interruption: None,
                 delegation_handler: Some(Arc::new(ErroredDelegation(child_error.to_owned()))),
                 context_transfer_config: swage_config::ContextTransferConfig::default(),
                 compaction_summariser: None,
@@ -1505,6 +1507,7 @@ mod compaction_caller_tests {
             request_judge: None,
             model_call_steps: None,
             required_step_failure: None,
+            interruption: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,
@@ -1783,6 +1786,10 @@ pub struct Agent {
     /// text is held until they have run.
     pub(crate) model_call_steps: Option<Arc<dyn crate::model_call::ModelCallSteps>>,
     pub(crate) required_step_failure: Option<Arc<std::sync::OnceLock<String>>>,
+    /// Why the embedder is stopping every turn at once, set before it wakes
+    /// their cancellation tokens: a turn the stop cuts off ends interrupted
+    /// with this reason rather than cancelled as by a person's Stop.
+    pub(crate) interruption: Option<Arc<std::sync::OnceLock<String>>>,
 
     /// Handler for tool-as-delegation — called when the LLM invokes the
     /// "delegate" tool. When `None`, delegation tool calls return an error.
@@ -2481,16 +2488,15 @@ impl Agent {
             let tool_results = match tool_dispatch_result {
                 Ok(tool_results) => tool_results,
                 Err(error @ (AgentError::ApprovalTimedOut | AgentError::ToolQuestionTimedOut)) => {
-                    self.settle_interrupted_tool_calls(turn.id, &event_tx).await;
-                    if let Err(error) = self
-                        .persist_terminal_response(&execution, &accumulated, &mut reply_events)
-                        .await
-                    {
-                        let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
-                            turn_id: turn.id,
-                            reason: format!("partial response could not be persisted: {error}"),
-                        });
-                    }
+                    let reply = self.terminal_reply(&execution, &accumulated).await;
+                    self.end_turn_with_reply(
+                        thread_id,
+                        turn.id,
+                        reply,
+                        swage_storage::model::TurnEnding::Interrupted(error.to_string()),
+                        &mut reply_events,
+                    )
+                    .await;
                     return Err(error);
                 }
                 Err(AgentError::Cancelled) => {
@@ -2501,7 +2507,6 @@ impl Agent {
                         .await);
                 }
                 Err(error) => {
-                    self.settle_interrupted_tool_calls(turn.id, &event_tx).await;
                     self.record_failed_reply(
                         &execution,
                         &accumulated,
@@ -4669,8 +4674,6 @@ impl Agent {
     async fn interrupt_approval_gate(
         &self,
         approval_id: Uuid,
-        turn_id: Uuid,
-        thread_id: Uuid,
         reason: &str,
         cancelled: bool,
     ) -> Result<crate::approval::ApprovalGateOutcome, AgentError> {
@@ -4681,25 +4684,13 @@ impl Agent {
                 Some(reason),
             )
             .await?;
-        // A stopped turn is ended by whoever holds its partial reply, in the
-        // same write as that reply (`settle_stopped_turn`).
-        if cancelled {
-            return Ok(crate::approval::ApprovalGateOutcome::Interrupted);
-        }
-        self.storage
-            .update_turn_state(turn_id, TurnState::Interrupted)
-            .await?;
-        if self
-            .storage
-            .get(thread_id)
-            .await?
-            .is_some_and(|thread| thread.state != ThreadState::Idle)
-        {
-            self.storage
-                .update_state(thread_id, ThreadState::Idle)
-                .await?;
-        }
-        Ok(crate::approval::ApprovalGateOutcome::TimedOut)
+        // The turn is ended by whoever holds its partial reply, in the same
+        // write as that reply (`end_turn_with_reply`).
+        Ok(if cancelled {
+            crate::approval::ApprovalGateOutcome::Interrupted
+        } else {
+            crate::approval::ApprovalGateOutcome::TimedOut
+        })
     }
 
     /// The timer a question of `kind` runs under: the one its asker set
@@ -4905,8 +4896,6 @@ impl Agent {
                 // Stop does); this reason is kept only where nobody did.
                 self.interrupt_approval_gate(
                     approval.id,
-                    execution.turn_id,
-                    execution.thread_id,
                     crate::approval::TURN_STOPPED_REASON,
                     true,
                 )
@@ -4992,14 +4981,8 @@ impl Agent {
                     }
                     swage_core::ApprovalTimeoutPolicy::Interrupt => {
                         // Turn is interrupted — no further processing.
-                        self.interrupt_approval_gate(
-                            approval.id,
-                            execution.turn_id,
-                            execution.thread_id,
-                            "approval timed out",
-                            false,
-                        )
-                        .await
+                        self.interrupt_approval_gate(approval.id, "approval timed out", false)
+                            .await
                     }
                 }
             }
@@ -5030,18 +5013,29 @@ impl Agent {
         explanation: &str,
         failure: &AgentEvent,
     ) {
-        let explanation = self
-            .failure_explanation
-            .as_ref()
-            .and_then(|wording| wording.explain(failure))
-            .unwrap_or_else(|| explanation.to_owned());
-        if let Err(error) = self.storage.fail_turn(turn_id, &explanation).await {
+        let ending = self.failed_ending(explanation, failure);
+        if let Err(error) = self
+            .storage
+            .end_turn(thread_id, turn_id, None, ending)
+            .await
+        {
             tracing::warn!(%turn_id, %error, "failed to mark the turn failed with its reason");
         }
-        let _ = self
-            .storage
-            .update_state(thread_id, ThreadState::Idle)
-            .await;
+    }
+
+    /// A failed ending, in the embedder's words for `failure` where it
+    /// words the failures it tells, or else as `explanation`.
+    fn failed_ending(
+        &self,
+        explanation: &str,
+        failure: &AgentEvent,
+    ) -> swage_storage::model::TurnEnding {
+        swage_storage::model::TurnEnding::Failed(
+            self.failure_explanation
+                .as_ref()
+                .and_then(|wording| wording.explain(failure))
+                .unwrap_or_else(|| explanation.to_owned()),
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -5096,29 +5090,6 @@ impl Agent {
     // Leak detection
     // -----------------------------------------------------------------------
 
-    /// Dispatch has unwound. The parent may already have a precise outcome,
-    /// while a nested call whose future was dropped can still lack a result.
-    async fn settle_interrupted_tool_calls(
-        &self,
-        turn_id: Uuid,
-        event_tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
-    ) {
-        if let Err(error) = self
-            .storage
-            .settle_started_tool_calls(
-                turn_id,
-                swage_storage::store::INTERRUPTED_TOOL_RESULT,
-                swage_storage::store::INTERRUPTED_TOOL_STATUS,
-            )
-            .await
-        {
-            let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
-                turn_id,
-                reason: format!("interrupted tool calls could not be settled: {error}"),
-            });
-        }
-    }
-
     fn required_step_error(&self) -> Option<AgentError> {
         self.required_step_failure
             .as_ref()
@@ -5159,23 +5130,85 @@ impl Agent {
         explanation: &str,
         reply_events: &mut ReplyEvents<'_>,
     ) {
-        let event_tx = reply_events.sender;
-        let persisted = self
-            .persist_terminal_response(execution, text, reply_events)
-            .await;
-        self.fail_turn_and_idle(
-            execution.turn_id,
+        let reply = self.terminal_reply(execution, text).await;
+        let ending = self.failed_ending(explanation, &failure);
+        self.end_turn_with_reply(
             execution.thread_id,
-            explanation,
-            &failure,
+            execution.turn_id,
+            reply,
+            ending,
+            reply_events,
         )
         .await;
-        let _ = event_tx.send(failure);
-        if let Err(error) = persisted {
-            let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
-                turn_id: execution.turn_id,
-                reason: format!("partial response could not be persisted: {error}"),
+        let _ = reply_events.sender.send(failure);
+    }
+
+    /// The reply a turn ending short keeps: its text, or an empty reply
+    /// that owns the calls a tool-only turn recorded.
+    async fn terminal_reply(
+        &self,
+        execution: &TurnExecutionContext,
+        text: &str,
+    ) -> Option<swage_storage::model::AppendMessage> {
+        let content = self.scan_output(text);
+        if content.is_empty()
+            && self
+                .storage
+                .list_tool_calls_by_turn(execution.turn_id)
+                .await
+                .is_ok_and(|calls| calls.is_empty())
+        {
+            return None;
+        }
+        Some(self.assistant_reply(execution.thread_id, execution.turn_id, content))
+    }
+
+    fn assistant_reply(
+        &self,
+        thread_id: Uuid,
+        turn_id: Uuid,
+        content: String,
+    ) -> swage_storage::model::AppendMessage {
+        swage_storage::model::AppendMessage {
+            client_id: None,
+            thread_id,
+            attachments: Vec::new(),
+            turn_id: Some(turn_id),
+            role: Role::Assistant,
+            origin: swage_storage::MessageOrigin::Assistant,
+            delivered: false,
+            content,
+            agent_id: self.config.agent_id.clone(),
+        }
+    }
+
+    /// End a turn cut short of its reply: the `reply` it keeps, the calls
+    /// it started, its `ending` and its thread's state go into the record in
+    /// one write, so nothing reads the turn as ended without them. A write
+    /// that fails leaves the turn open for start-up recovery and says the
+    /// record is incomplete.
+    async fn end_turn_with_reply(
+        &self,
+        thread_id: Uuid,
+        turn_id: Uuid,
+        reply: Option<swage_storage::model::AppendMessage>,
+        ending: swage_storage::model::TurnEnding,
+        reply_events: &mut ReplyEvents<'_>,
+    ) {
+        let content = reply.as_ref().map(|reply| reply.content.clone());
+        if let Err(error) = self
+            .storage
+            .end_turn(thread_id, turn_id, reply, ending)
+            .await
+        {
+            tracing::error!(%turn_id, %error, "a turn's ending could not be recorded");
+            let _ = reply_events.sender.send(AgentEvent::RecordIntegrityLost {
+                turn_id,
+                reason: format!("the turn's ending could not be recorded: {error}"),
             });
+        }
+        if let Some(content) = content {
+            reply_events.finish(&content, None);
         }
     }
 
@@ -5217,11 +5250,9 @@ impl Agent {
         Ok(())
     }
 
-    /// End a stopped turn: its partial reply, the calls it started, its
-    /// ending and its thread's state go into the record in one write, so
-    /// nothing reads the turn as ended without them. A write that fails
-    /// leaves the turn open for start-up recovery and says the record is
-    /// incomplete.
+    /// End a stopped turn with its partial reply in one write
+    /// (`end_turn_with_reply`): cancelled by a person's Stop, or interrupted
+    /// with the embedder's reason when it is stopping every turn at once.
     async fn settle_stopped_turn(
         &self,
         thread_id: Uuid,
@@ -5229,32 +5260,14 @@ impl Agent {
         partial: &str,
         reply_events: &mut ReplyEvents<'_>,
     ) -> AgentError {
-        let reply = (!partial.is_empty()).then(|| swage_storage::model::AppendMessage {
-            client_id: None,
-            thread_id,
-            attachments: Vec::new(),
-            turn_id: Some(turn_id),
-            role: Role::Assistant,
-            origin: swage_storage::MessageOrigin::Assistant,
-            delivered: false,
-            content: self.scan_output(partial),
-            agent_id: self.config.agent_id.clone(),
-        });
-        let content = reply.as_ref().map(|reply| reply.content.clone());
-        if let Err(error) = self
-            .storage
-            .end_stopped_turn(thread_id, turn_id, reply)
-            .await
-        {
-            tracing::error!(%turn_id, %error, "a stopped turn's ending could not be recorded");
-            let _ = reply_events.sender.send(AgentEvent::RecordIntegrityLost {
-                turn_id,
-                reason: format!("the stopped turn's ending could not be recorded: {error}"),
-            });
-        }
-        if let Some(content) = content {
-            reply_events.finish(&content, None);
-        }
+        let reply = (!partial.is_empty())
+            .then(|| self.assistant_reply(thread_id, turn_id, self.scan_output(partial)));
+        let ending = match self.interruption.as_ref().and_then(|reason| reason.get()) {
+            Some(reason) => swage_storage::model::TurnEnding::Interrupted(reason.clone()),
+            None => swage_storage::model::TurnEnding::Cancelled,
+        };
+        self.end_turn_with_reply(thread_id, turn_id, reply, ending, reply_events)
+            .await;
         AgentError::Cancelled
     }
 
@@ -5493,6 +5506,7 @@ mod judge_seam_tests {
             request_judge: judge,
             model_call_steps: None,
             required_step_failure: None,
+            interruption: None,
             delegation_handler: None,
             context_transfer_config: swage_config::ContextTransferConfig::default(),
             compaction_summariser: None,

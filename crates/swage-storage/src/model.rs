@@ -1775,6 +1775,36 @@ pub fn call_order(records: &[ToolCallRecord], index: usize) -> Vec<i32> {
     order
 }
 
+/// How a turn that stops short of its reply ends: a person's Stop cancels
+/// it; something that stops it on its own — a shutdown, a question nobody
+/// answered in time — interrupts it, saying why; an error fails it, saying
+/// why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnEnding {
+    Cancelled,
+    Interrupted(String),
+    Failed(String),
+}
+
+impl TurnEnding {
+    /// The state the turn ends in.
+    pub fn state(&self) -> TurnState {
+        match self {
+            Self::Cancelled => TurnState::Cancelled,
+            Self::Interrupted(_) => TurnState::Interrupted,
+            Self::Failed(_) => TurnState::Failed,
+        }
+    }
+
+    /// Why the turn ended, where its ending says.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Cancelled => None,
+            Self::Interrupted(reason) | Self::Failed(reason) => Some(reason),
+        }
+    }
+}
+
 /// How a step's failure is told on its turn: as a notice on the reply that
 /// went on without the step, or as the failure that ends the turn.
 #[derive(Debug, Clone, PartialEq, Eq)]

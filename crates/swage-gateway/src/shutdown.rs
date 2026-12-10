@@ -33,7 +33,8 @@ use swage_agent::{AgentError, MessageRouter};
 use swage_core::{ApprovalTimeoutPolicy, MessageKind, StorageError};
 use swage_storage::MessageOrigin;
 use swage_storage::model::{
-    ApprovalState, NewAgentMessage, NewQueuedTurnInput, Session, ThreadState, Turn, TurnState,
+    ApprovalState, NewAgentMessage, NewQueuedTurnInput, Session, ThreadState, Turn, TurnEnding,
+    TurnState,
 };
 use swage_storage::store::{Storage, TopicStore};
 
@@ -83,19 +84,43 @@ pub async fn graceful_shutdown() {
 /// new connections at that point).
 pub async fn shutdown_active_turns(state: &AppState) {
     state.turn_shutdown_started.store(true, Ordering::Release);
+    // Shutdown owns interruption; a person's Stop owns cancellation. Each
+    // turn learns which before its token wakes, so it records the
+    // interruption itself, in the same write as its partial reply, its calls
+    // and its thread, and nothing reads it ended without them.
+    let _ = state.turn_interruption.set(TURN_SHUTDOWN_REASON.to_owned());
     let turns = state.turn_ownership.held().await;
     let count = turns.len();
+    // Halt workflow runs before cancelling held turns so their workers can
+    // distinguish shutdown from failure.
+    state.workflow_shutdown.cancel();
+    for held in &turns {
+        held.token.cancel();
+    }
+
+    if count > 0 {
+        // Give turn tasks a window to write partial responses and update their state.
+        time::sleep(Duration::from_millis(500)).await;
+        info!("Interrupted {count} active turns during shutdown");
+    }
+    // A turn whose task has not ended it by now — one waiting on a handler
+    // that ignores its token — is ended interrupted here, in one write with
+    // its calls and thread. Plugin invocations stop only after that: a
+    // handler the stop ends — a wrapper around a turn's provider call among
+    // them — then fails a turn whose ending is already the shutdown's.
     for session_id in turns.iter().map(|held| &held.session_id) {
-        // Shutdown owns interruption; a person's Stop owns cancellation.
-        // Record that distinction before waking the execution token, so a
-        // cooperative cancellation cannot win the terminal-state write.
         let interrupted: Result<(), StorageError> = async {
             for thread in state.storage.list_by_session(*session_id).await? {
                 for turn in state.storage.list_turns_by_thread(thread.id).await? {
                     if !turn.state.is_terminal() {
                         state
                             .storage
-                            .interrupt_turn_for_shutdown(turn.id, TURN_SHUTDOWN_REASON)
+                            .end_turn(
+                                thread.id,
+                                turn.id,
+                                None,
+                                TurnEnding::Interrupted(TURN_SHUTDOWN_REASON.to_owned()),
+                            )
                             .await?;
                     }
                 }
@@ -107,23 +132,7 @@ pub async fn shutdown_active_turns(state: &AppState) {
             warn!(%session_id, %error, "failed to record shutdown interruption");
         }
     }
-    // Parent cancellation also wakes children, so record their interruptions
-    // before cancelling any token. Plugin invocations stop only once every
-    // turn is recorded as interrupted: a handler the stop ends — a wrapper
-    // around a turn's provider call among them — then fails a turn whose
-    // ending is already the shutdown's. Halt workflow runs before cancelling
-    // held turns so their workers can distinguish shutdown from failure.
     state.plugin_invocations.stop();
-    state.workflow_shutdown.cancel();
-    for held in &turns {
-        held.token.cancel();
-    }
-
-    if count > 0 {
-        // Give turn tasks a window to write partial responses and update their state.
-        time::sleep(Duration::from_millis(500)).await;
-        info!("Interrupted {count} active turns during shutdown");
-    }
     // A record write a stopped turn left running on its own is waited for:
     // each is one write, so the wait is short.
     state.record_writes.close();

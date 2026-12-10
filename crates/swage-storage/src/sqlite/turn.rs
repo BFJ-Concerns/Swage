@@ -415,16 +415,23 @@ impl TurnStore for SqliteStorage {
         .await
     }
 
-    async fn end_stopped_turn(
+    async fn end_turn(
         &self,
         thread_id: Uuid,
         turn_id: Uuid,
         reply: Option<crate::model::AppendMessage>,
+        ending: crate::model::TurnEnding,
     ) -> Result<TurnState, StorageError> {
         let reply = reply.map(|mut reply| {
             self.mask(&mut reply.content);
             reply
         });
+        let reason = ending.reason().map(|reason| {
+            let mut reason = reason.to_owned();
+            self.mask(&mut reason);
+            reason
+        });
+        let ending = ending.state();
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
             let turn = turn_id.to_string();
@@ -455,10 +462,12 @@ impl TurnStore for SqliteStorage {
                 recorded
             } else {
                 tx.execute(
-                    "UPDATE turns SET state = 'cancelled', completed_at = ?2 WHERE id = ?1",
-                    params![&turn, Utc::now().to_rfc3339()],
+                    "UPDATE turns SET state = ?2, completed_at = ?3,
+                                      failure_message = COALESCE(failure_message, ?4)
+                     WHERE id = ?1",
+                    params![&turn, ending.to_string(), Utc::now().to_rfc3339(), reason],
                 )?;
-                TurnState::Cancelled
+                ending
             };
             let (result, status) = crate::store::started_call_settlement(&ending);
             super::tool_call::settle_started_calls(&tx, turn_id, result, status, None, &|text| {
@@ -929,7 +938,12 @@ mod tests {
         let turn_id = processing_turn_with_a_started_call(&storage, thread_id).await;
 
         let ended = storage
-            .end_stopped_turn(thread_id, turn_id, Some(stopped_reply(thread_id, turn_id)))
+            .end_turn(
+                thread_id,
+                turn_id,
+                Some(stopped_reply(thread_id, turn_id)),
+                crate::model::TurnEnding::Cancelled,
+            )
             .await
             .unwrap();
 
@@ -976,7 +990,12 @@ mod tests {
             .unwrap();
 
         let ended = storage
-            .end_stopped_turn(thread_id, turn_id, Some(stopped_reply(thread_id, turn_id)))
+            .end_turn(
+                thread_id,
+                turn_id,
+                Some(stopped_reply(thread_id, turn_id)),
+                crate::model::TurnEnding::Cancelled,
+            )
             .await
             .unwrap();
 
@@ -990,6 +1009,44 @@ mod tests {
             Some(crate::store::INTERRUPTED_TOOL_STATUS)
         );
         assert_eq!(calls[0].execution, None);
+    }
+
+    /// An interrupted ending keeps its reason beside its reply, and settles
+    /// the turn's calls as interrupted, in the same write.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_interrupted_turn_ends_with_its_reason_reply_and_calls() {
+        use crate::store::{ThreadStore, ToolCallStore};
+        let (storage, thread_id) = make_thread().await;
+        let turn_id = processing_turn_with_a_started_call(&storage, thread_id).await;
+
+        let ended = storage
+            .end_turn(
+                thread_id,
+                turn_id,
+                Some(stopped_reply(thread_id, turn_id)),
+                crate::model::TurnEnding::Interrupted("the gateway shut down".into()),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(ended, TurnState::Interrupted);
+        let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
+        assert_eq!(turn.state, TurnState::Interrupted);
+        assert_eq!(
+            turn.failure_message.as_deref(),
+            Some("the gateway shut down")
+        );
+        assert_eq!(turn.assistant_response.as_deref(), Some("half a reply"));
+        let calls = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
+        assert_eq!(
+            calls[0].status.as_deref(),
+            Some(crate::store::INTERRUPTED_TOOL_STATUS)
+        );
+        let thread = ThreadStore::get(&storage, thread_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(thread.state, crate::model::ThreadState::Idle);
     }
 
     /// A write that fails part-way leaves none of the ending behind: the
@@ -1011,7 +1068,12 @@ mod tests {
             .unwrap();
 
         storage
-            .end_stopped_turn(thread_id, turn_id, Some(stopped_reply(thread_id, turn_id)))
+            .end_turn(
+                thread_id,
+                turn_id,
+                Some(stopped_reply(thread_id, turn_id)),
+                crate::model::TurnEnding::Cancelled,
+            )
             .await
             .expect_err("the thread cannot be written");
 

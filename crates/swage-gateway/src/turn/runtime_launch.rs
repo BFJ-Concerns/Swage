@@ -362,6 +362,7 @@ pub(super) async fn launch_turn_runtime(
             )))
             .delegation_handler(Arc::new(GatewayDelegationHandler::new(state.clone())))
             .failure_explanation(Arc::new(failure_wording.clone()))
+            .interruption(Arc::clone(&state.turn_interruption))
             .context_transfer_config(config.runtime.communication.context_transfer.clone());
         if let Some(hook_registry) = state.hook_registry.clone() {
             agent_builder = agent_builder.hook_registry(hook_registry);
