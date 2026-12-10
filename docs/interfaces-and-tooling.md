@@ -2255,7 +2255,8 @@ its handlers through `swage.readSecret`, as for any plugin. Its settings
 sections hold for every call: a section that varies by model is refused
 at install, since a wrapper is not told which model a call is for.
 
-Declaring a wrapper places it nowhere. The install places wrappers in
+Declaring a wrapper places it nowhere: the **Plugins** panel lists the
+wrappers a plugin declares, and the install places them in
 `provider-calls.toml` in the data root:
 
 ```toml
