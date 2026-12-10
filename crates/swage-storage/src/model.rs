@@ -1686,12 +1686,14 @@ pub struct TurnRow {
 
 /// Where a turn's ending account begins among its rows, in position order.
 ///
-/// Whatever ends a turn short of a clean reply — an output limit, a content
-/// filter, a provider's refusal or failure — records why as delivered
-/// platform notices after the turn's last reply. The account is the run of
-/// such notices that closes the turn's transcript after that reply; the
-/// returned index is its first row, and equals `turn_rows.len()` where the
-/// turn has none.
+/// The account is the run of delivered platform messages that closes the
+/// turn's transcript after its last reply: what an output limit, a content
+/// filter, a provider's refusal or a provider's failure to finish the
+/// response records. The returned index is the account's first row, and
+/// equals `turn_rows.len()` where the turn has none. Other endings record
+/// their cause in the turn's own fields and leave no account here: an
+/// error the turn's failure_message carries, or an interruption by the
+/// gateway's shutdown or by recovery at its next start.
 pub fn ending_account_start<T>(turn_rows: &[T], row: impl Fn(&T) -> TurnRow) -> usize {
     let after_last_reply = turn_rows
         .iter()
