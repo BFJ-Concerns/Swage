@@ -3502,6 +3502,7 @@ mod tests {
                 &mut ToolCallAccumulator::new(),
                 &mut false,
                 &mut ChatReasoning::default(),
+                &mut InlineThinking::default(),
             );
             assert!(
                 matches!(
@@ -3523,6 +3524,7 @@ mod tests {
             &mut ToolCallAccumulator::new(),
             &mut false,
             &mut ChatReasoning::default(),
+            &mut InlineThinking::default(),
         );
         assert!(
             matches!(
