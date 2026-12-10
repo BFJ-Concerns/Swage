@@ -8,7 +8,7 @@
   import { randomUuid } from "../random-uuid";
   import { archiveMaterial, createMaterial, listSessionMaterials } from "../api/materials";
   import type { MessageAttachment } from "../protocol/MessageAttachment";
-  import type { StreamingStore } from "../stores/streaming";
+  import type { RefusedSend, StreamingStore } from "../stores/streaming";
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
   import type { Effort } from "../protocol/Effort";
   import AgentPicker from "./AgentPicker.svelte";
@@ -31,6 +31,9 @@
     canSelectAgent?: boolean;
     selectedAgentId?: string;
     sessionId?: string | null;
+    threadId?: string | null;
+    followDefault?: boolean;
+    onRefreshModels?: () => void;
   }
 
   let {
@@ -48,6 +51,9 @@
     canSelectAgent = false,
     selectedAgentId = $bindable(""),
     sessionId = null,
+    threadId = null,
+    followDefault = false,
+    onRefreshModels,
   }: Props = $props();
 
   let modelOverride = $state("");
@@ -57,6 +63,7 @@
   const modelChoiceNeeded = $derived(missingModel !== null);
   const modelSwitchedOff = $derived(missingModel !== null && switchedOffModels.includes(missingModel));
   const modelUnavailable = $derived(topicConfigurationError !== null || hasNoConfiguredModels || modelChoiceNeeded);
+  const canAttach = $derived(Boolean(sessionId) || (!modelUnavailable && modelOptions.length > 0));
 
   /** Each model by its listing's name, with its key beside a name two models share. */
   const modelLabels = $derived.by(() => {
@@ -79,7 +86,7 @@
   const modelFallback = $derived(modelChoiceNeeded ? "" : preferredModel && modelOptions.includes(preferredModel)
     ? preferredModel
     : selectedModelId ?? modelOptions[0] ?? "");
-  const selectedModel = $derived(offeredOverride || modelFallback);
+  const selectedModel = $derived(offeredOverride || (followDefault ? "" : modelFallback));
   let modelSessionId = $state<string | null | undefined>(undefined);
   let modelAgentId = $state<string | undefined>(undefined);
 
@@ -94,6 +101,23 @@
   let attachmentNotice = $state<string | null>(null);
   let pendingReads = $state(0);
   let sending = $state(false);
+  let refusal = $state<{ sessionId: string; threadId: string | null; reason: string } | null>(null);
+  const refusedHere = $derived((stream?.refusedSends ?? []).filter((send) => send.thread_id === threadId));
+
+  function restoreSend(send: RefusedSend): void {
+    if (!sessionId) return;
+    refusal = { sessionId, threadId, reason: send.reason };
+    content = [content, send.content].filter(Boolean).join("\n\n");
+    images = [...images, ...(send.attachments ?? []).map(({ url }, index) => ({
+      name: `Attachment ${images.length + index + 1}`, url,
+    }))];
+    store?.takeRefusedSend?.(sessionId, send.client_id);
+  }
+
+  $effect(() => {
+    const send = refusedHere[0];
+    if (send && !sending && !content && !images.length) restoreSend(send);
+  });
   let fileInput: HTMLInputElement | undefined = $state();
   let folderInput: HTMLInputElement | undefined = $state();
   let attachmentScope = $state<string | null | undefined>(undefined);
@@ -194,8 +218,8 @@
   // The session files register against: the one in view, or one created
   // for them when the composer stands on none.
   async function targetSession(): Promise<string | null> {
-    if (modelUnavailable) return null;
     if (sessionId) return sessionId;
+    if (!canAttach) throw new Error("Choose an available model to start a conversation for this attachment.");
     creatingSession = true;
     const created = await store?.ensureConversation?.(offeredOverride || null, selectedAgentId || null, selectedEffort || null) ?? null;
     await tick();
@@ -333,8 +357,6 @@
       modelOverride = "";
       modelSessionId = sessionId;
       modelAgentId = selectedAgentId;
-    } else if (sessionId && offeredOverride === selectedModelId) {
-      modelOverride = "";
     }
   });
 
@@ -372,14 +394,26 @@
     }
   });
 
-  export function sendRequest(text: string, attachments?: MessageAttachment[]) {
-    if (modelUnavailable) return;
+  export function sendBlockedReason(): string | null {
+    if (topicConfigurationError) return topicConfigurationError;
+    if (hasNoConfiguredModels) return "Offer a model in Settings before sending.";
+    if (modelChoiceNeeded) return "Choose another model in the composer, then send again.";
+    return null;
+  }
+
+  export function prepareSendRequest() {
+    const reason = sendBlockedReason();
+    if (reason) throw new Error(reason);
     const model = offeredOverride || null;
     const agent = selectedAgentId || null;
     const effort = selectedEffort || null;
-    return attachments?.length
+    return (text: string, attachments?: MessageAttachment[]) => attachments?.length
       ? store?.startTurn(text, model, agent, effort, attachments)
       : store?.startTurn(text, model, agent, effort);
+  }
+
+  export function sendRequest(text: string, attachments?: MessageAttachment[]) {
+    if (!modelUnavailable) return prepareSendRequest()(text, attachments);
   }
 
   function send() {
@@ -394,6 +428,7 @@
     const clearSentDraft = () => {
       images = images.filter((image) => !sentImages.includes(image));
       if (content.trim() === trimmed) content = "";
+      refusal = null;
       textarea?.focus();
     };
     const attachments = images.map(({ url }): MessageAttachment => ({ kind: "image_url", url }));
@@ -464,8 +499,8 @@
           void attachFolder(files);
         }}
       />
-      <button type="button" disabled={!store || pendingReads > 0 || modelUnavailable} onclick={() => fileInput?.click()}>Attach files</button>
-      <button type="button" disabled={!store || pendingReads > 0 || modelUnavailable} onclick={() => folderInput?.click()}>Attach folder</button>
+      <button type="button" disabled={!store || pendingReads > 0 || !canAttach} onclick={() => fileInput?.click()}>Attach files</button>
+      <button type="button" disabled={!store || pendingReads > 0 || !canAttach} onclick={() => folderInput?.click()}>Attach folder</button>
       <span class="attachment-hint">Images go with your next message; files and folders stay with this session for the agent to read.</span>
     </div>
     {#if pendingReads > 0}<p class="attachment-feedback" role="status">Attaching…</p>{/if}
@@ -514,9 +549,13 @@
               value={selectedModel}
               onchange={(event) => { modelOverride = event.currentTarget.value; }}
               aria-label="Model"
-              disabled={!store || isStreamingHere}
+              disabled={!store}
             >
-              {#if modelChoiceNeeded}<option value="" disabled>Choose a model</option>{/if}
+              {#if modelChoiceNeeded}
+                <option value="" disabled>Choose a model</option>
+              {:else if followDefault}
+                <option value="">Default · {modelLabels[modelFallback] ?? modelFallback}</option>
+              {/if}
               {#each modelOptions as modelId (modelId)}
                 <option value={modelId}>{modelLabels[modelId] ?? modelId}</option>
               {/each}
@@ -528,8 +567,19 @@
     {#if stopError}
       <p class="stop-notice" role="alert">Stop did not reach the turn: {stopError}</p>
     {/if}
+    {#if refusal && refusal.sessionId === sessionId && refusal.threadId === threadId}
+      <p class="model-guidance configuration-error" role="alert">{refusal.reason}</p>
+    {/if}
+    {#each refusedHere as refused (refused.client_id)}
+      <div class="model-guidance configuration-error">
+        <p role="alert">{refused.reason}</p>
+        <p>{refused.content || "Message with attachments"}</p>
+        <button type="button" disabled={sending} onclick={() => restoreSend(refused)}>Add to draft</button>
+      </div>
+    {/each}
     {#if topicConfigurationError !== null}
       <p class="model-guidance configuration-error" role="alert">{topicConfigurationError}</p>
+      {#if onRefreshModels}<button type="button" onclick={onRefreshModels}>Refresh models</button>{/if}
     {:else if modelChoiceNeeded}
       <p class="model-guidance configuration-error" role="alert">
         {#if missingModel === unmatchedModel}
@@ -541,7 +591,7 @@
       </p>
     {:else if hasNoConfiguredModels}
       <p class="model-guidance">
-        No models are configured. Add a provider in
+        No chat models are available. Check the model catalogue in
         <button type="button" onclick={() => onNavigate?.("/settings/providers")}>Settings</button>.
       </p>
     {/if}

@@ -98,7 +98,7 @@
 </script>
 
 <div class="field">
-  <div class="key">Models<small>Every model the provider's listing names is offered without being added. Switch one off to stop offering it; what is set on it is kept. The active default is marked.</small></div>
+  <div class="key">Models<small>Models listed for chat are offered automatically. You can switch a model off and keep its settings. The active default is marked.</small></div>
   <div class="val val-stack">
     {#if !codexUsable}<p class="sign-in-guidance warning">These models cannot be used until the ChatGPT account is signed in.</p>{/if}
     <div class="search-row">

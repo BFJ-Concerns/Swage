@@ -173,11 +173,14 @@
     displayPreferences?: DisplayPreferences;
     threadAbandoned?: boolean;
     onNavigate?: (path: string) => void;
+    sendBlockedReason?: () => string | null | undefined;
+    refreshSendModels?: () => Promise<void>;
     sendRequest?: (content: string, attachments?: MessageAttachment[]) => void | Promise<string | null>;
+    prepareSendRequest?: () => Props["sendRequest"];
   }
 
   let {
-    store, streamingStore, onNavigate, sendRequest,
+    store, streamingStore, onNavigate, sendRequest, sendBlockedReason, refreshSendModels, prepareSendRequest,
     displayPreferences = DEFAULT_DISPLAY_PREFERENCES,
     threadAbandoned = false,
   }: Props = $props();
@@ -349,6 +352,7 @@
 
   function errorSummary(detail: string, model?: string | null, interrupted = false): string {
     if (interrupted) return detail;
+    if (detail.startsWith("validation error: ")) return detail.slice("validation error: ".length);
     const { model: recordedModel, provider } = failureDiagnostic(detail);
     let reportedCause: string | undefined;
     const jsonStart = detail.indexOf("{");
@@ -489,16 +493,27 @@
   ) {
     if (branching || (request && !canContinueOnBranch) || !store?.branchFrom) return;
     const conversation = conversationInView;
+    const thread = threadInView;
     branching = true;
     branchError = null;
     try {
+      let sendOnBranch = retry;
+      if (request) {
+        if (refreshSendModels) {
+          await refreshSendModels();
+          await tick();
+        }
+        if (signal?.aborted || conversation !== conversationInView || thread !== threadInView) return;
+        const prepared = prepareSendRequest?.();
+        if (prepared) sendOnBranch = (input) => prepared(input.content, input.attachments);
+      }
       const child = request
         ? await (signal ? store.branchFrom(messageId, true, signal) : store.branchFrom(messageId, true))
         : await store.branchFrom(messageId);
       if (request && child) {
         await tick();
         if (!signal?.aborted && conversation === conversationInView && store.activeThreadId === child) {
-          await retry(request);
+          await sendOnBranch(request);
         }
       }
     } catch (error) {
@@ -858,8 +873,8 @@
           <p class="waiting-note" role="status">{send.unconfirmed}</p>
           <div class="error-actions">
             {#if !threadAbandoned}
-              <button type="button" class="branch-link" onclick={() => {
-                if (streamingStore?.clearUnconfirmedSend?.(send.client_id)) retry(send);
+              <button type="button" class="branch-link" disabled={Boolean(sendBlockedReason?.())} onclick={() => {
+                if (!sendBlockedReason?.() && streamingStore?.clearUnconfirmedSend?.(send.client_id)) retry(send);
               }}>Send again</button>
             {/if}
             <button type="button" class="branch-link"
