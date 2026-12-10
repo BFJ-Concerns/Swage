@@ -201,9 +201,9 @@ pub async fn send(
 
 /// [`send`], telling `sent` that the request left, with the body a wrapper
 /// had it sent with in place of the one built, where it replaced it. It is
-/// told once the transport has begun writing the request to a connection
-/// to its endpoint ([`transmit`]), as the request settles or is abandoned,
-/// and never for one a wrapper stopped, its caller withdrew, or that never
+/// told once the request has reached a connection to its endpoint
+/// ([`Connecting::left`]), as the request settles or is abandoned, and never
+/// for one a wrapper stopped, its caller withdrew first, or that never
 /// reached a connection — its address unresolved, its endpoint refusing.
 pub async fn send_observed(
     wrapper: Option<&Arc<dyn CallWrapper>>,
@@ -225,15 +225,8 @@ pub async fn send_observed(
         let (client, request) = request.build_split();
         let request =
             request.map_err(|error| SendError::Transport(address_masked(error, address)))?;
-        let departure = Departure::new(None, &request, sent);
-        let outcome = transmit(
-            &client,
-            request,
-            true,
-            &departure.departed,
-            withdrawn.as_ref(),
-        )
-        .await;
+        let departure = Departure::new(None, sent);
+        let outcome = transmit(&client, request, &departure.connecting, withdrawn.as_ref()).await;
         return departure.settle(outcome, provider, address);
     };
     let stopped = |reason: &str| CallStopped {
@@ -317,15 +310,8 @@ pub async fn send_observed(
     if is_withdrawn() {
         return Err(withdrawal());
     }
-    let departure = Departure::new(rewritten, &request, sent);
-    let outcome = transmit(
-        &client,
-        request,
-        false,
-        &departure.departed,
-        withdrawn.as_ref(),
-    )
-    .await;
+    let departure = Departure::new(rewritten, sent);
+    let outcome = transmit(&client, request, &departure.connecting, withdrawn.as_ref()).await;
     let response = departure.settle(outcome, provider, address)?;
     let response = match admitted.reply {
         Some(reader) => read_ahead(response, reader, secrets, provider.to_owned())
@@ -355,38 +341,107 @@ enum Untransmitted {
     Withdrawn,
 }
 
-/// Send `request` on `client`, setting `departed` as the transport first
-/// reads its body — which it does only once it holds a connection to the
-/// endpoint and is writing the request — and giving it up as soon as
-/// `withdrawn` is cancelled. A body read that way cannot be replayed by the
-/// transport, so where the call `follows` redirects and the endpoint
-/// answers 307 or 308, the request is handed to the client again with a
-/// body it can replay, and the client's own redirect policy decides whether
-/// and where it goes on; a call withdrawn by then is not handed on.
+/// How far a request handed to [`transmit`] got towards its endpoint, as
+/// the client's connector — under [`ConnectionWatch`] — and `transmit`
+/// itself tell it.
+#[derive(Default)]
+struct Connecting {
+    /// The transport was handed the request.
+    handed: AtomicBool,
+    /// The connector was asked for a new connection for it.
+    opening: AtomicBool,
+    /// The connector gave it one.
+    opened: AtomicBool,
+}
+
+impl Connecting {
+    /// Whether the request has left: it was handed to the transport and
+    /// either went on a connection the connector opened for it, or needed
+    /// none opened — it took one the client already held. A client built
+    /// without [`ConnectionWatch`] tells nothing of its connections, so a
+    /// request handed to one counts as having left.
+    fn left(&self) -> bool {
+        self.handed.load(Ordering::SeqCst)
+            && (self.opened.load(Ordering::SeqCst) || !self.opening.load(Ordering::SeqCst))
+    }
+}
+
+tokio::task_local! {
+    /// The request [`transmit`] is sending on this task.
+    static CONNECTING: Arc<Connecting>;
+}
+
+/// A layer over a client's connector that tells [`transmit`] when the
+/// request it is sending waits on a new connection, and when it has one.
+/// [`crate::http::under_wrapper`] puts it on every client a provider call is
+/// sent through.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConnectionWatch;
+
+impl<S> tower_layer::Layer<S> for ConnectionWatch {
+    type Service = WatchedConnector<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        WatchedConnector(inner)
+    }
+}
+
+/// A connector under [`ConnectionWatch`].
+#[derive(Clone, Debug)]
+pub struct WatchedConnector<S>(S);
+
+impl<S, R> tower_service::Service<R> for WatchedConnector<S>
+where
+    S: tower_service::Service<R>,
+    S::Future: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future =
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<S::Response, S::Error>> + Send>>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, destination: R) -> Self::Future {
+        // The client asks for a connection from within the request's own
+        // task, so the request being sent is the one on this task.
+        let watching = CONNECTING.try_with(Arc::clone).ok();
+        if let Some(connecting) = &watching {
+            connecting.opening.store(true, Ordering::SeqCst);
+        }
+        let connection = self.0.call(destination);
+        Box::pin(async move {
+            let connection = connection.await;
+            if let Some(connecting) = watching
+                && connection.is_ok()
+            {
+                connecting.opened.store(true, Ordering::SeqCst);
+            }
+            connection
+        })
+    }
+}
+
+/// Send `request` on `client`, recording in `connecting` how far it got,
+/// and give it up as soon as `withdrawn` is cancelled. Redirects are the
+/// client's own: its policy alone decides whether and where a request
+/// answered 307 or 308 goes on, and a call withdrawn before then goes
+/// nowhere further.
 async fn transmit(
     client: &reqwest::Client,
     request: reqwest::Request,
-    follows: bool,
-    departed: &Arc<AtomicBool>,
+    connecting: &Arc<Connecting>,
     withdrawn: Option<&CancellationToken>,
 ) -> Result<reqwest::Response, Untransmitted> {
-    let replay = if follows { request.try_clone() } else { None };
-    let response = until_withdrawn(withdrawn, client.execute(departing(request, departed))).await?;
-    let Some(replay) = replay.filter(|_| matches!(response.status().as_u16(), 307 | 308)) else {
-        return Ok(response);
-    };
-    drop(response);
-    if withdrawn.is_some_and(CancellationToken::is_cancelled) {
-        return Err(Untransmitted::Withdrawn);
-    }
-    until_withdrawn(withdrawn, client.execute(replay)).await
-}
-
-/// `sending`, given up as soon as `withdrawn` is cancelled.
-async fn until_withdrawn(
-    withdrawn: Option<&CancellationToken>,
-    sending: impl std::future::Future<Output = reqwest::Result<reqwest::Response>>,
-) -> Result<reqwest::Response, Untransmitted> {
+    let sending = CONNECTING.scope(Arc::clone(connecting), async {
+        connecting.handed.store(true, Ordering::SeqCst);
+        client.execute(request).await
+    });
     match withdrawn {
         Some(token) => tokio::select! {
             biased;
@@ -397,84 +452,20 @@ async fn until_withdrawn(
     }
 }
 
-/// `request` with a body in memory that sets `departed` as it is first
-/// read. A request with no body, or none held in memory, is sent as it is,
-/// and `departed` stays unset.
-fn departing(mut request: reqwest::Request, departed: &Arc<AtomicBool>) -> reqwest::Request {
-    if let Some(bytes) = marking_body(&request).map(Bytes::copy_from_slice) {
-        if bytes.is_empty() {
-            request.headers_mut().remove(CONTENT_LENGTH);
-        }
-        *request.body_mut() = Some(reqwest::Body::wrap(DepartingBody {
-            bytes: Some(bytes),
-            departed: Arc::clone(departed),
-        }));
-    }
-    request
-}
-
-/// The body of `request` that can mark it departed: one held in memory,
-/// which the transport reads only once it is sending.
-fn marking_body(request: &reqwest::Request) -> Option<&[u8]> {
-    request.body().and_then(reqwest::Body::as_bytes)
-}
-
-/// A request body held in memory that sets `departed` as the transport
-/// first reads it.
-struct DepartingBody {
-    bytes: Option<Bytes>,
-    departed: Arc<AtomicBool>,
-}
-
-impl http_body::Body for DepartingBody {
-    type Data = Bytes;
-    type Error = std::convert::Infallible;
-
-    fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
-        self.departed.store(true, Ordering::SeqCst);
-        std::task::Poll::Ready(
-            self.bytes
-                .take()
-                .map(|bytes| Ok(http_body::Frame::data(bytes))),
-        )
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.bytes.is_none()
-    }
-
-    // An empty body is told as one of unknown size, since the transport
-    // never reads a body it knows to be empty: over HTTP/1.1 it is then
-    // framed as an empty chunked body.
-    fn size_hint(&self) -> http_body::SizeHint {
-        match self.bytes.as_ref().map(Bytes::len) {
-            Some(0) => http_body::SizeHint::default(),
-            length => http_body::SizeHint::with_exact(length.unwrap_or(0) as u64),
-        }
-    }
-}
-
-/// A request handed to the transport, not yet known to have left. It has
-/// left once [`transmit`] marks it `departed`; a request whose body cannot
-/// mark it — it has none in memory — has left unless it could not be built
-/// or connected. Dropped while the transport still holds it, a request that
-/// has left counts as sent and one that has not counts as never sent.
+/// A request handed to [`transmit`], not yet known to have left. Settled or
+/// dropped while the transport still holds it, a request that has left
+/// ([`Connecting::left`]) counts as sent and one that has not counts as
+/// never sent.
 struct Departure<F: FnOnce(Option<Bytes>)> {
     sent: Option<(Option<Bytes>, F)>,
-    departed: Arc<AtomicBool>,
-    /// Whether `request`'s body can mark it departed.
-    marks: bool,
+    connecting: Arc<Connecting>,
 }
 
 impl<F: FnOnce(Option<Bytes>)> Departure<F> {
-    fn new(rewritten: Option<Bytes>, request: &reqwest::Request, sent: F) -> Self {
+    fn new(rewritten: Option<Bytes>, sent: F) -> Self {
         Self {
             sent: Some((rewritten, sent)),
-            departed: Arc::new(AtomicBool::new(false)),
-            marks: marking_body(request).is_some(),
+            connecting: Arc::default(),
         }
     }
 
@@ -486,14 +477,13 @@ impl<F: FnOnce(Option<Bytes>)> Departure<F> {
         provider: &str,
         address: &str,
     ) -> Result<reqwest::Response, SendError> {
-        let left = self.departed.load(Ordering::SeqCst)
-            || match &outcome {
-                Ok(_) => true,
-                Err(Untransmitted::Transport(error)) => {
-                    !self.marks && !error.is_connect() && !error.is_builder()
-                }
-                Err(Untransmitted::Withdrawn) => false,
-            };
+        let left = match &outcome {
+            Ok(_) => true,
+            Err(Untransmitted::Transport(error)) => {
+                self.connecting.left() && !error.is_connect() && !error.is_builder()
+            }
+            Err(Untransmitted::Withdrawn) => self.connecting.left(),
+        };
         if let Some((rewritten, sent)) = self.sent.take()
             && left
         {
@@ -512,7 +502,7 @@ impl<F: FnOnce(Option<Bytes>)> Departure<F> {
 impl<F: FnOnce(Option<Bytes>)> Drop for Departure<F> {
     fn drop(&mut self) {
         if let Some((rewritten, sent)) = self.sent.take()
-            && self.departed.load(Ordering::SeqCst)
+            && self.connecting.left()
         {
             sent(rewritten);
         }
@@ -1587,6 +1577,12 @@ mod tests {
         }
     }
 
+    /// A client `builder` describes, its connections watched as every
+    /// client sending provider calls has them watched.
+    fn watched(builder: reqwest::ClientBuilder) -> reqwest::Client {
+        crate::http::under_wrapper(None, builder).build().unwrap()
+    }
+
     /// How many times a request was reported as sent when the call was
     /// given up after `wait`, wrapped or not.
     async fn reported_sent(
@@ -1616,12 +1612,8 @@ mod tests {
     #[tokio::test]
     async fn a_call_given_up_while_resolving_is_not_reported_as_sent() {
         for wrapped in [false, true] {
-            let client = reqwest::Client::builder()
-                .dns_resolver(Arc::new(Unresolving))
-                .build()
-                .unwrap();
             let sent = reported_sent(
-                client,
+                watched(reqwest::Client::builder().dns_resolver(Arc::new(Unresolving))),
                 "http://models.example.com/v1",
                 wrapped,
                 std::time::Duration::from_millis(100),
@@ -1644,7 +1636,7 @@ mod tests {
                 drop(socket);
             });
             let sent = reported_sent(
-                reqwest::Client::new(),
+                watched(reqwest::Client::builder()),
                 &address,
                 wrapped,
                 std::time::Duration::from_millis(500),
@@ -1654,11 +1646,13 @@ mod tests {
         }
     }
 
-    /// An endpoint answering each request by its path: `/first` with a
-    /// 307 to `/next` once `go` says so, anything else with 200. Each
-    /// request's line and body are sent on `requests` as they arrive.
+    /// An endpoint answering each request by its path: `/first` with
+    /// `status` redirecting to `/next` once `go` says so, anything else with
+    /// 200. Each request's line and body are sent on `requests` as they
+    /// arrive.
     fn redirecting(
         go: std::sync::mpsc::Receiver<()>,
+        status: u16,
     ) -> (String, std::sync::mpsc::Receiver<String>) {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1695,9 +1689,11 @@ mod tests {
                 ));
                 let reply = if first {
                     let _ = go.recv();
-                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    format!(
+                        "HTTP/1.1 {status} Redirect\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
                 } else {
-                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_owned()
                 };
                 let _ = socket.write_all(reply.as_bytes());
             }
@@ -1705,14 +1701,15 @@ mod tests {
         (base_url, requests)
     }
 
-    /// What `client` sent for a POST to `/first` answered by a 307, and the
-    /// status it ended on.
-    async fn after_a_redirect(client: reqwest::Client) -> (Vec<String>, u16, usize) {
+    /// For a POST to `/first` answered by `redirect`: how many requests each
+    /// of `/first` and `/next` received, the status the call ended on, and
+    /// how many times it was reported as sent.
+    async fn after_a_redirect(client: reqwest::Client, redirect: u16) -> (Received, u16, usize) {
         let (go, wait) = std::sync::mpsc::channel();
         for _ in 0..4 {
             go.send(()).unwrap();
         }
-        let (base_url, requests) = redirecting(wait);
+        let (base_url, requests) = redirecting(wait, redirect);
         let sent = std::sync::Mutex::new(0);
         let response = send_observed(
             None,
@@ -1725,41 +1722,77 @@ mod tests {
         .expect("sent");
         let status = response.status().as_u16();
         drop(response);
+        // Give a request sent after the reply time to arrive.
+        std::thread::sleep(std::time::Duration::from_millis(100));
         (
-            requests.try_iter().collect(),
+            Received::of(requests.try_iter()),
             status,
             sent.into_inner().unwrap(),
         )
     }
 
-    /// A 307 is followed, body and all, as the client's own redirect policy
-    /// follows it, and the request is reported as sent once.
-    #[tokio::test]
-    async fn a_temporary_redirect_is_followed_by_the_clients_policy() {
-        let (requests, status, sent) = after_a_redirect(reqwest::Client::new()).await;
-        assert_eq!(status, 200);
-        assert_eq!(sent, 1);
-        assert_eq!(
-            requests.last().map(String::as_str),
-            Some("POST /next HTTP/1.1hello"),
-            "{requests:?}"
-        );
+    /// The requests an endpoint from [`redirecting`] received, by path.
+    #[derive(Debug, Default, PartialEq)]
+    struct Received {
+        first: Vec<String>,
+        next: Vec<String>,
     }
 
-    /// A client whose policy follows no redirect is not carried past one.
+    impl Received {
+        fn of(requests: impl Iterator<Item = String>) -> Self {
+            let mut received = Self::default();
+            for request in requests {
+                if request.starts_with("POST /first ") {
+                    received.first.push(request);
+                } else {
+                    received.next.push(request);
+                }
+            }
+            received
+        }
+    }
+
+    /// A 307 or 308 is followed, body and all, as the client's own redirect
+    /// policy follows it: the endpoint that redirected receives the request
+    /// once, the one it redirected to receives it once, and the request is
+    /// reported as sent once.
+    #[tokio::test]
+    async fn a_temporary_redirect_is_followed_by_the_clients_policy() {
+        for redirect in [307, 308] {
+            let (received, status, sent) =
+                after_a_redirect(watched(reqwest::Client::builder()), redirect).await;
+            assert_eq!(status, 200, "{redirect}");
+            assert_eq!(sent, 1, "{redirect}");
+            assert_eq!(
+                received,
+                Received {
+                    first: vec!["POST /first HTTP/1.1hello".to_owned()],
+                    next: vec!["POST /next HTTP/1.1hello".to_owned()],
+                },
+                "{redirect}"
+            );
+        }
+    }
+
+    /// A client whose policy follows no redirect sends the request once, to
+    /// the endpoint that redirected it, and nothing further.
     #[tokio::test]
     async fn a_client_that_follows_no_redirect_is_not_carried_past_one() {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
-        let (requests, status, sent) = after_a_redirect(client).await;
-        assert_eq!(status, 307);
-        assert_eq!(sent, 1);
-        assert!(
-            requests.iter().all(|request| !request.contains("/next")),
-            "{requests:?}"
-        );
+        for redirect in [307, 308] {
+            let client =
+                watched(reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()));
+            let (received, status, sent) = after_a_redirect(client, redirect).await;
+            assert_eq!(status, redirect);
+            assert_eq!(sent, 1, "{redirect}");
+            assert_eq!(
+                received,
+                Received {
+                    first: vec!["POST /first HTTP/1.1hello".to_owned()],
+                    next: Vec::new(),
+                },
+                "{redirect}"
+            );
+        }
     }
 
     /// A call withdrawn while the endpoint holds its request is given up
@@ -1769,7 +1802,7 @@ mod tests {
     async fn a_call_withdrawn_in_flight_follows_no_later_redirect() {
         for wrapped in [false, true] {
             let (go, wait) = std::sync::mpsc::channel();
-            let (base_url, requests) = redirecting(wait);
+            let (base_url, requests) = redirecting(wait, 307);
             let token = CancellationToken::new();
             let wrapper: Arc<dyn CallWrapper> = Arc::new(Recording::default());
             let call = crate::withdrawal::within(
@@ -1778,7 +1811,7 @@ mod tests {
                     wrapped.then_some(&wrapper),
                     "hosted",
                     &base_url,
-                    reqwest::Client::new()
+                    watched(reqwest::Client::builder())
                         .post(format!("{base_url}/first"))
                         .body("hello"),
                 ),
@@ -1804,7 +1837,8 @@ mod tests {
                 outcome.map(|response| response.status())
             );
             std::thread::sleep(std::time::Duration::from_millis(200));
-            assert!(requests.try_iter().next().is_none(), "wrapped {wrapped}");
+            let rest: Vec<_> = requests.try_iter().collect();
+            assert!(rest.is_empty(), "wrapped {wrapped}: {rest:?}");
         }
     }
 
@@ -1840,7 +1874,9 @@ mod tests {
                 Some(&wrapper),
                 "hosted",
                 &address,
-                reqwest::Client::new().post(&address).body("hello"),
+                watched(reqwest::Client::builder())
+                    .post(&address)
+                    .body("hello"),
                 |_| *sent.lock().unwrap() += 1,
             ),
         )

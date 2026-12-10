@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use swage_core::{ProviderAttemptDestination, ProviderError, StreamChunk};
 
-use crate::call_wrapper::{CallStopped, CallWrapper, WrappedReply, stopped_in};
+use crate::call_wrapper::{CallStopped, CallWrapper, ConnectionWatch, WrappedReply, stopped_in};
 use crate::provider::spawn_stream_forwarder;
 
 pub(crate) fn provider_client_builder(stream: bool) -> reqwest::ClientBuilder {
@@ -36,15 +36,18 @@ pub(crate) fn build_provider_client(
     })
 }
 
-/// `builder` for a client whose requests `wrapper` stands around. Such a
-/// client follows no redirect: the wrapper is asked about the address a
-/// request goes to, and a redirect would carry the request on to one it was
-/// never asked about. The redirect comes back as the reply instead, which
-/// the wrapper reads like any other.
+/// `builder` for a client that sends provider calls, `wrapper` standing
+/// around them where one is placed. Its connections are watched
+/// ([`ConnectionWatch`]), so a call given up before it reached its endpoint
+/// is not taken for one sent. A client under a wrapper follows no redirect:
+/// the wrapper is asked about the address a request goes to, and a redirect
+/// would carry the request on to one it was never asked about. The redirect
+/// comes back as the reply instead, which the wrapper reads like any other.
 pub fn under_wrapper(
     wrapper: Option<&Arc<dyn CallWrapper>>,
     builder: reqwest::ClientBuilder,
 ) -> reqwest::ClientBuilder {
+    let builder = builder.connector_layer(ConnectionWatch);
     match wrapper {
         Some(_) => builder.redirect(reqwest::redirect::Policy::none()),
         None => builder,
