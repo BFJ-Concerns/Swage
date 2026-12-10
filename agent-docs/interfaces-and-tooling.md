@@ -565,9 +565,13 @@ Settings discovery and a plugin adapter's `models()` both return.
   `reasoning_effort`; `off` without a switch field is sent as the level
   `EffortParameters::off_level()`: `off_level` where set, else `none`).
   Only llama-swap's `meta.llamaswap` reader (`read_llama_swap_meta`,
-  `settings/model_listing.rs`) sets `off_level`: to the listing's spelling of
-  `off` in `reasoning_levels`, where the block gives `reasoning_key` and no
-  `reasoning_toggle`. `read_openrouter` sets no `effort_parameters`.
+  `settings/model_listing.rs`) sets `off_level`: to the listing's trimmed
+  spelling of the level in `reasoning_levels` that matches `off` or `none`
+  case-insensitively (the last such, where several do), where the block
+  gives `reasoning_key` and no `reasoning_toggle` and `reasoning` is not
+  `false`. `reasoning: false` sets `effort` to `Some(EffortCapability::None)`
+  and no `effort_parameters`, whatever `reasoning_key`, `reasoning_toggle`
+  or `reasoning_levels` say. `read_openrouter` sets no `effort_parameters`.
 - Output limit: `OutputLimitSource::Listing` for a limit from `listed`.
 
 ### Storage
@@ -2091,8 +2095,9 @@ defined once as `swage_protocol::plugin::ReturnedImage` and published in
   the escaped quotes of an envelope's preview). A result
   replayed as `REDACTED_SECRET` carries no images, and an image whose path
   now holds a registered secret is left out.
-- In the main agent loop only (a turn-graph tool step returns its result
-  as text; a slot or hook handler's `swage.callTool` is refused by
+- In the main agent loop only (the turn graph has no tool step of its own:
+  a step after tool dispatch adds images through `settle_hooked_result`, as
+  above; a slot or hook handler's `swage.callTool` is refused by
   `SlotHost`), `Agent::carry_recent_result_images` runs on the assembled context
   before the compaction threshold check (where `AgentConfig.reads_images` is
   false — `turn_reads_images`, the routed model answering no — the context
@@ -2281,9 +2286,10 @@ terminated, recorded as `plugin_terminated` (metadata `serving`, `reason`; a rep
 (default 300); a process plugin provides tools only. The gateway tells a
 process why it stops (`PluginProcessStopReason`): `session_closed`,
 `idle`, `gateway_stopping`, `superseded` (a newer revision installed),
-`removed` (the plugin removed) or `boundary_changed` (the session's turns
-now run under another sandbox boundary; the process starts again under
-it).
+`removed` (the plugin removed) or `boundary_changed` (checked in
+`ProcessPlugin::invoke_tool`: at the next tool call, a serving process
+whose boundary differs from the call's is stopped and one is started under
+the call's boundary).
 
 Host grants (`HostGrant`) and the functions they add to `swage`; a function
 whose grant is absent is not defined:

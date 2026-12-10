@@ -622,7 +622,7 @@ specific first; a value one format gives is not replaced by another:
 
 | Format | Where it is found | What it gives |
 |---|---|---|
-| llama-swap model metadata | `meta.llamaswap` on each entry | `name`; `input` (a list naming `image` for a model that reads images; one that names something and not `text` marks a model that answers no chat); `type` (`embedding`, `rerank`, `asr`, `tts` and the like mark a model that answers no chat); `context`; `output`; `tools`; `reasoning` (false for a model that does not reason); `reasoning_levels` (a list, or one comma-separated string); `reasoning_default`; `reasoning_key`, the chat-template field the level goes in; `reasoning_toggle`, the chat-template field that switches reasoning on or off; `reasoning_replay` (`always`, `tool_rounds` or `never`) |
+| llama-swap model metadata | `meta.llamaswap` on each entry | `name`; `input` (a list naming `image` for a model that reads images; one that names something and not `text` marks a model that answers no chat); `type` (`embedding`, `rerank`, `asr`, `tts` and the like mark a model that answers no chat); `context`; `output`; `tools`; `reasoning` (false for a model that does not reason, which then has no effort control and no effort request fields, whatever the other `reasoning_` fields say); `reasoning_levels` (a list, or one comma-separated string); `reasoning_default`; `reasoning_key`, the chat-template field the level goes in; `reasoning_toggle`, the chat-template field that switches reasoning on or off; `reasoning_replay` (`always`, `tool_rounds` or `never`) |
 | OpenRouter | `architecture`, `top_provider`, `supported_parameters` and `reasoning` on each entry | Images from `architecture.input_modalities`; tools from `supported_parameters` naming `tools`; context window and output limit from `top_provider.context_length` and `top_provider.max_completion_tokens`; levels and the default level from `reasoning.supported_efforts` and `reasoning.default_effort`, switchable off unless `reasoning.mandatory` is true; a model whose `architecture.output_modalities` (or what follows the `->` of `architecture.modality`) or `input_modalities` names something and not `text` answers no chat |
 | A listing that says a model reasons and names no levels | Chutes's `supported_features` or OpenRouter's `supported_parameters` naming `reasoning`, or Phala's `reasoning.default_enabled` | That the model reasons, with a reasoning switch that starts on or off as `default_enabled` says, where it says; a model whose levels Swage documents for its id (an OpenAI reasoning model, say) keeps those levels in place of the switch, and its turns ask for no level unless one is chosen, since the listing named none; where `reasoning.mandatory` is true (said with or without the other signals), no effort control, so no request switches it off. On an `openrouter` provider the switch goes in OpenRouter's own `reasoning.enabled`; on an `openai` one, which documents no such field, it is carried only once a request field for it is named, by the owner or a listing |
 | Any OpenAI-compatible server | The entry itself | `name`, the context window from `context_length`, `context_window` or `max_model_len`, and the model's kind from `type` where a server names it (`chat`, `language` or `code` answer chat; `embedding`, `rerank`, `transcribe`, `moderation`, `image` and the like do not) |
@@ -799,8 +799,9 @@ template often do, names its own request fields:
   and `false` for `off`, which then sends no level;
 - with no switch field, the word its level field takes for `off`
   (`off_level`), where that is not `none`. A llama-swap listing that names
-  `off` among a model's `reasoning_levels`, and gives a `reasoning_key` but
-  no `reasoning_toggle`, sets it as the listing spells it. No other listing
+  `off` or `none`, in any case, among a model's `reasoning_levels`, and
+  gives a `reasoning_key` but no `reasoning_toggle`, sets it as the listing
+  spells it, `None` or `OFF` included. No other listing
   sets it, so the word stays `none` unless you set it by hand.
 
 Each field sits at the top level of the request body or inside its
@@ -1726,8 +1727,9 @@ absolute path, with its `media_type`, and its `width` and `height` where
 the image's header gives them; an entry whose image cannot be taken says
 why under `not_attached`, and the call still stands.
 
-Images reach the model from tool calls the main agent loop makes. A tool
-step of the turn graph returns its result as text, and a slot or hook
+Images reach the model from tool calls the main agent loop makes. A step
+of the turn graph placed after a tool's dispatch can add images to the result it is
+handed, and they are saved as the call's own; a slot or hook
 handler cannot call a tool at all: the host refuses its `swage.callTool`.
 The model reads the images with the tool's result only where it reads images
 (see [Models that read images](#models-that-read-images)). Elsewhere the
@@ -1827,13 +1829,15 @@ driver — declares a `[process]` instead of a script: a command in the
 package the gateway starts for a session on its first call to one of the
 plugin's tools, keeps for that session, and stops when the session closes,
 after `idle_secs` without a call (300 by default), when a newer revision of
-the plugin is installed, when the plugin is removed, when the session's
-turns move to another sandbox boundary (the process then starts again under
-the new one), or when the gateway stops. Each stop is announced to the
-process with its reason (`session_closed`, `idle`, `superseded`, `removed`,
-`boundary_changed` or `gateway_stopping`), and recorded
-as `plugin_process_started`, `plugin_process_stopped` and
-`plugin_process_exited` audit events. The process runs under the same
+the plugin is installed, when the plugin is removed, at the plugin's next
+tool call after the session's turns move to another sandbox boundary (the
+process then starts again under the new one), or when the gateway stops.
+Each stop is announced to the process with its reason (`session_closed`,
+`idle`, `superseded`, `removed`, `boundary_changed` or
+`gateway_stopping`). The audit trail records a start as
+`plugin_process_started`, an orderly stop as `plugin_process_stopped` with
+its reason, and a process that ends on its own as
+`plugin_process_exited`. The process runs under the same
 boundary the session's turn runs its commands under — the sandbox with its
 filesystem rules, the permitted fallback's rules alone, or none where the
 turn itself has none — with a clean environment, and speaks the
@@ -2759,8 +2763,9 @@ the filler did not serve as chosen, when it did not. Where the graph has a
 audit event, as every step's is, whether the pass finished or failed: what served it, the brief it was handed, and
 the pass it made or why it failed, a plugin that threw or answered with a
 pass its turn contradicts included. A graph that omits `curator` has no
-step to record, so an instruction from the Memory tab that runs there is
-recorded by its `memory_curated` event alone. The shapes are in the
+step to record, so an instruction from the Memory tab that runs there and
+finishes is recorded by its `memory_curated` event alone, and one that
+fails writes no such event. The shapes are in the
 `plugin-isolate` schema under `crates/swage-protocol/schema/`.
 
 A saved workflow's workers, in a step or in any run a conversation starts,
