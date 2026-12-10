@@ -393,7 +393,7 @@ impl super::Tool for ModelProviderTool {
                             summary.push(match answer {
                                 Some(true) => format!("Supplied reasoning of model {model} set to accepted"),
                                 Some(false) => format!("Supplied reasoning of model {model} set to not accepted"),
-                                None => format!("Supplied reasoning of model {model} returned to the protocol default"),
+                                None => format!("Supplied reasoning of model {model} returned to its listing or protocol default"),
                             });
                             actions.push("set_model_accepts_supplied_reasoning");
                         }
