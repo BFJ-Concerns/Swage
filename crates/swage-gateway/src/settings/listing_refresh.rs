@@ -1329,7 +1329,12 @@ mod tests {
     }
 
     async fn read_listing_again(state: &AppState) {
-        refresh_every_listing(state, &CancellationToken::new()).await;
+        refresh_every_listing(
+            state,
+            &ProviderKeys::new(&state.secret_manager),
+            &CancellationToken::new(),
+        )
+        .await;
     }
 
     /// A listing read that changes nothing of the owner's leaves

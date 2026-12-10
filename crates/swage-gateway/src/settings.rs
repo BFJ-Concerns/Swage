@@ -4056,6 +4056,7 @@ mod tests {
         let queried = state.active_config().providers.entries["local"].clone();
         let changed = listing_refresh::follow_listing(
             &state,
+            &crate::provider_keys::ProviderKeys::new(&state.secret_manager),
             "local",
             &queried,
             &[swage_protocol::client::settings::DiscoveredModel {
