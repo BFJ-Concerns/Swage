@@ -249,6 +249,15 @@ All notable changes to Swage are documented in this file.
 
 ### Changed
 
+- A data root made by release 0.0.2 opens under this release with its
+  stored data and configuration. Its store is rebuilt in this release's form
+  with every row, and a rebuild cut off part-way leaves the 0.0.2 store in
+  place. A data root made by 0.0.1, by a build of main between releases or
+  by a later build is still refused, now before anything under it is
+  written: `swage gateway start` writes no log there and clears no runtime
+  metadata, and the store and its files keep their bytes. The refusal names
+  the release that made the store where its schema is a past release's, and
+  says what to do.
 - The built-in browser offers three tools. `browser_act` handles clicks,
   typing, selections and scrolling alongside `browser_navigate` and
   `browser_snapshot`. Explicit grants and approval settings use
