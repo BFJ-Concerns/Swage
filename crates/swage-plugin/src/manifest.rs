@@ -677,6 +677,19 @@ impl PluginManifest {
                 "a package that provides a provider wrapper holds no grants and provides no tools, providers, slots, hooks or reply controls: its isolate is called for every request to a provider and must be serving nothing else; put the rest in a package of its own".into(),
             ));
         }
+        // A wrapper's handlers are handed a request's bytes, not the model
+        // it names, so a value saved for one model would reach no handler.
+        if let Some(section) = self
+            .provides
+            .settings_sections
+            .iter()
+            .find(|section| section.varies_by.is_some())
+        {
+            return Err(ManifestError::Invalid(format!(
+                "settings section '{}' varies by model, and a provider wrapper's handlers are not told which model a call is for; a package that provides a provider wrapper offers settings that hold for every call",
+                section.name
+            )));
+        }
         Ok(())
     }
 
@@ -887,6 +900,22 @@ mod tests {
         ))
         .expect_err("refused");
         assert!(twice.to_string().contains("declared twice"), "{twice}");
+
+        let section = "[[provides.settings_sections]]\nname = \"sealing\"\nlabel = \"Sealing\"\n[provides.settings_sections.fields.strict]\nlabel = \"Strict\"\ndefault = true\n";
+        PluginManifest::parse(&format!("{WRAPPER}\n{section}"))
+            .expect("a section that holds for every call");
+        let by_model = PluginManifest::parse(&format!(
+            "{WRAPPER}\n{}",
+            section.replace(
+                "label = \"Sealing\"\n",
+                "label = \"Sealing\"\nvaries_by = \"model\"\n"
+            )
+        ))
+        .expect_err("refused");
+        assert!(
+            by_model.to_string().contains("varies by model"),
+            "{by_model}"
+        );
     }
 
     #[test]
