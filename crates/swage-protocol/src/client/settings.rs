@@ -96,9 +96,10 @@ impl EffortCapability {
     pub fn levels_served_as_asked(&self) -> Vec<Effort> {
         let (mut levels, can_disable) = match self {
             Self::None => return Vec::new(),
-            // Every level reaches the switch as asked: `off` turns
-            // reasoning off and any other turns it on.
-            Self::Switch => return Effort::ALL.to_vec(),
+            // Only `off` reaches a switch as asked. Any other level turns
+            // reasoning on at the model's own depth, which is none of the
+            // named levels.
+            Self::Switch => return vec![Effort::Off],
             Self::Levels {
                 levels,
                 can_disable,

@@ -1839,7 +1839,7 @@ mod tests {
             .effort_levels["listed"]
                 .clone()
         };
-        assert_eq!(served(ProviderProtocol::OpenAi), Effort::ALL.to_vec());
+        assert_eq!(served(ProviderProtocol::OpenAi), vec![Effort::Off]);
         assert!(served(ProviderProtocol::OpenAiResponses).is_empty());
     }
 

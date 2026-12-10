@@ -168,7 +168,7 @@ mod tests {
         }
         assert_eq!(
             EffortCapability::Switch.levels_served_as_asked(),
-            Effort::ALL.to_vec()
+            vec![Effort::Off]
         );
     }
 

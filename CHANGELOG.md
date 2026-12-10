@@ -330,6 +330,14 @@ All notable changes to Swage are documented in this file.
   length. A key Swage does not know in a model's row or its capabilities,
   such as a misspelt `offerred`, is refused too, rather than dropped with
   the setting it meant left unset.
+- A model whose only effort control is a reasoning switch is no longer
+  counted as serving a named level. Settings and `model_list` offer it
+  `off` alone, a workflow call's attempt on it records no level, and a
+  call's `minEffort` above `off` is refused with the reason, since
+  switched on it reasons at its own depth.
+- A delegated turn whose model sets no output limit in a generation preset
+  sends the model's own limit, else its listing's, as an ordinary turn
+  does, and records it in its snapshot.
 - On a busy machine, a plugin's hook or added step is no longer cancelled
   by the stop of the entry the same plugin ran before it. Such a hook's
   rewrite was skipped, or a tool call was refused with "the plugin's

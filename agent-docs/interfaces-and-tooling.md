@@ -477,7 +477,11 @@ Settings discovery and a plugin adapter's `models()` both return.
   by `Protocol::carries_effort_parameters` (`openai`, `openrouter`).
   `EffortCapability::Switch` resolves to `EffortControl::Disabled` for `off`
   and `EffortControl::Enabled` otherwise; `carries_effort` admits it only
-  with a switch field. `runtime_launch::resolve_turn_effort` puts the
+  with a switch field. `levels_served_as_asked` gives a switch `[off]`
+  alone, and `ResolvedEffort::served_level` is `None` for `Enabled` as for
+  `Omitted`: the workflow attempt record and the `minEffort` check
+  (`workflow/agent_call.rs`) read it, so a switched-on request counts as
+  no named level. `runtime_launch::resolve_turn_effort` puts the
   fields on `ResolvedEffort.parameters` for a control that sends something;
   `openai.rs` `chat_effort_fields` writes them (default level field
   `reasoning_effort`; `off` without a switch field is sent as the level

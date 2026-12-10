@@ -736,6 +736,10 @@ Each field sits at the top level of the request body or inside its
 on or off has a switch-only control (`control = "switch"`): every level but
 `off` switches it on at the model's own depth, and `off` switches it off.
 Its turns record the control as switched on, noting that no level was sent.
+Since a switched-on model serves none of the named levels, Settings and the
+`model_list` tool offer only `off` for it, a workflow call's attempt records
+no level for it, and a call's `minEffort` refuses it unless the floor is
+`off`.
 
 These usually come from the provider's listing. To set them by hand:
 
