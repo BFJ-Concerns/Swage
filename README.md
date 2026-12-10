@@ -273,12 +273,15 @@ order. The data root contains:
   directories for sessions without a workspace.
 - `swage.db` — the SQLite store: conversations, turns, the audit trail, the
   knowledge base and workflow runs. A fresh store is built from the build's
-  one schema definition in a single transaction. A store made by a release
-  this build carries forward from is rebuilt in this build's form with all
-  its rows, the new file replacing the old in one rename, so a rebuild cut
-  off part-way leaves the release's store in place. Any other store is
-  refused before anything under the data root is written, and the refusal
-  says which build made it, as far as its schema tells, and what to do.
+  one schema definition in a single transaction. A store whose schema is
+  that of a release this build carries forward from is opened as it is
+  where that schema is still this build's, and otherwise rebuilt in this
+  build's form with all its rows. The release's store is only read while the
+  new one is built beside it, so a rebuild that fails or is cut off leaves it
+  as it was. Any other store is refused before anything under the data root
+  is written, and the refusal says whose schema the store has, as far as
+  this build knows, and what to do. One gateway, or one start, holds a data
+  root at a time.
 
 Configuration cascades Global → Topic → Agent; the more specific level
 extends or shadows the more general one.
