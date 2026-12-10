@@ -1840,6 +1840,16 @@ async fn coordinate_turn(
             // avoid double-sending to the client — the event loop already
             // forwarded the AgentEvent::Error.
             tracing::error!(error = %agent_err, "agent turn failed");
+            // An error that escaped the agent before it ended the turn — a
+            // storage write that failed, say — is the turn's cause when the
+            // hand-off fails it.
+            turn_release::explain_open_turn(
+                state,
+                session_id,
+                turn_id.unwrap_or(prepared_turn_id),
+                &agent_err.to_string(),
+            )
+            .await;
         }
         Err(join_err) => {
             tracing::error!(error = %join_err, "agent task panicked");
@@ -1908,22 +1918,22 @@ async fn coordinate_turn(
     // loudest surfaces left.
     if let Some(reason) = record_integrity_lost {
         tracing::error!(turn_id = ?turn_id, %reason, "turn record integrity lost");
-        if !cancelled
-            && let Err(error) = state
-                .storage
-                .force_turn_failure(turn_id.unwrap_or(prepared_turn_id))
-                .await
+        let message = format!("The turn's audit record is incomplete: {reason}");
+        if cancelled {
+            projection::record_failure_explanation(
+                state,
+                session_id,
+                turn_id.unwrap_or(prepared_turn_id),
+                &message,
+            )
+            .await;
+        } else if let Err(error) = state
+            .storage
+            .force_turn_failure(turn_id.unwrap_or(prepared_turn_id), &message)
+            .await
         {
             tracing::error!(error = %error, "failed to mark record-degraded turn as failed");
         }
-        let message = format!("The turn's audit record is incomplete: {reason}");
-        projection::record_failure_explanation(
-            state,
-            session_id,
-            turn_id.unwrap_or(prepared_turn_id),
-            &message,
-        )
-        .await;
         let _ = ws_tx.send(ServerEvent::Error {
             code: "turn_record_lost".to_string(),
             message,
@@ -1961,16 +1971,18 @@ async fn coordinate_turn(
                 // failed through the sanctioned override and the client
                 // told — not an error out of a turn that already answered.
                 tracing::error!(turn_id = %final_turn_id, %reason, error = %gap_error, "turn record integrity lost at the final-state read");
-                if let Err(error) = state.storage.force_turn_failure(final_turn_id).await {
-                    tracing::error!(error = %error, "failed to mark record-degraded turn as failed");
-                }
                 let message = format!(
                     "The turn's audit record is incomplete: the final state could not be read ({reason}) and the gap could not be recorded ({gap_error})"
                 );
                 // Kept on the turn as the other integrity failures are, so a
                 // reload and the turn's poll say what the live view was told.
-                projection::record_failure_explanation(state, session_id, final_turn_id, &message)
-                    .await;
+                if let Err(error) = state
+                    .storage
+                    .force_turn_failure(final_turn_id, &message)
+                    .await
+                {
+                    tracing::error!(error = %error, "failed to mark record-degraded turn as failed");
+                }
                 let _ = ws_tx.send(ServerEvent::Error {
                     code: "turn_record_lost".to_string(),
                     message,

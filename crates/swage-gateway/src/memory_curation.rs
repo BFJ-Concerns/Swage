@@ -656,7 +656,11 @@ async fn run_curator_pass(
     if let Some(reason) = steps.runner.stopped() {
         // The curator's turn has answered, but the enclosing pass depends
         // on this step. Keep the reply and writes as the partial record.
-        state.storage.force_turn_failure(turn_id).await?;
+        let error = GatewayError::RequiredStepFailed(reason.to_owned());
+        state
+            .storage
+            .force_turn_failure(turn_id, &error.to_string())
+            .await?;
         crate::turn::turn_release::publish_recorded_ending(
             state,
             curator_session_id,
@@ -664,7 +668,7 @@ async fn run_curator_pass(
             false,
         )
         .await;
-        return Err(GatewayError::RequiredStepFailed(reason.to_owned()));
+        return Err(error);
     }
     if failures.is_some() {
         crate::turn::turn_release::publish_recorded_ending(

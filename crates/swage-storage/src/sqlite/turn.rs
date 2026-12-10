@@ -379,7 +379,7 @@ impl TurnStore for SqliteStorage {
         .await
     }
 
-    async fn force_turn_failure(&self, id: Uuid) -> Result<(), StorageError> {
+    async fn force_turn_failure(&self, id: Uuid, reason: &str) -> Result<(), StorageError> {
         let _current = self
             .get_turn(id)
             .await?
@@ -391,12 +391,15 @@ impl TurnStore for SqliteStorage {
         // Deliberately no terminal guard: the record durability escalation
         // must be able to fail a turn the agent already marked Completed —
         // a known-incomplete record must not stand as a completed turn.
+        let mut reason = reason.to_owned();
+        self.mask(&mut reason);
         self.with_conn(move |conn| {
             let now_str = Utc::now().to_rfc3339();
             conn.execute(
-                "UPDATE turns SET state = 'failed', completed_at = COALESCE(completed_at, ?1)
+                "UPDATE turns SET state = 'failed', completed_at = COALESCE(completed_at, ?1),
+                                  failure_message = COALESCE(failure_message, ?3)
                  WHERE id = ?2",
-                params![&now_str, id.to_string()],
+                params![&now_str, id.to_string(), reason],
             )?;
             Ok(())
         })
@@ -681,9 +684,16 @@ mod tests {
         assert_eq!(unchanged.state, TurnState::Completed);
 
         // …which is exactly why the durability escalation has its own write.
-        storage.force_turn_failure(turn.id).await.unwrap();
+        storage
+            .force_turn_failure(turn.id, "the record is incomplete")
+            .await
+            .unwrap();
         let forced = storage.get_turn(turn.id).await.unwrap().unwrap();
         assert_eq!(forced.state, TurnState::Failed);
+        assert_eq!(
+            forced.failure_message.as_deref(),
+            Some("the record is incomplete")
+        );
         assert!(forced.completed_at.is_some());
     }
 

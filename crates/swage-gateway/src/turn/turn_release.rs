@@ -24,24 +24,32 @@ use super::{
 /// events have reached its listeners.
 ///
 /// The returned permission drains the queue unless the turn was cancelled
-/// or interrupted. If the record cannot be read, let the queue drain so
-/// it does not wait for a person who may not be there.
+/// or interrupted, or a Stop was acknowledged before the turn's ending was
+/// chosen here: a runtime that records its own ending (the native agent,
+/// Codex) never passes through `conclude`, so a Stop acknowledged while it
+/// wrote that ending still keeps the queue standing, whatever the record
+/// says. If the record cannot be read, let the queue drain so it does not
+/// wait for a person who may not be there.
 pub(crate) async fn hand_off(
     state: &AppState,
     owner: OwnedTurn,
     error: Option<&GatewayError>,
 ) -> Option<DrainPermission> {
     let (session_id, turn_id) = (owner.session_id(), owner.id());
+    let mut ending = None;
     let recorded = match state.storage.get_turn(turn_id).await {
-        Ok(Some(turn)) if turn.state.is_terminal() => turn.state,
+        Ok(Some(turn)) if turn.state.is_terminal() => {
+            ending = Some(owner.conclude(turn.state.clone()).await);
+            turn.state
+        }
         Ok(Some(_)) => {
-            let ending = owner.conclude(TurnState::Failed).await;
-            if let Err(error) = state.storage.update_turn_state(turn_id, ending).await {
-                tracing::error!(%session_id, %turn_id, %error, "a turn its coordinator left open could not be failed");
-            }
-            match state.storage.get_turn(turn_id).await {
-                Ok(Some(turn)) => turn.state,
-                _ => TurnState::Failed,
+            let reason = error.map_or_else(|| UNSETTLED_TURN_REASON.to_owned(), |e| e.to_string());
+            match record_failed_state(state, session_id, turn_id, &reason).await {
+                Ok(recorded) => recorded,
+                Err(error) => {
+                    tracing::error!(%session_id, %turn_id, %error, "a turn its coordinator left open could not be failed");
+                    TurnState::Failed
+                }
             }
         }
         Ok(None) => TurnState::Failed,
@@ -65,9 +73,38 @@ pub(crate) async fn hand_off(
             _ => {}
         }
     }
-    let permission = owner.release(recorded).await;
+    let permission = owner.release(ending.unwrap_or(recorded)).await;
     crate::service::announce_session_updated(&state.broadcast, session_id);
     permission
+}
+
+/// Why a turn failed when nothing recorded a cause before its coordinator
+/// returned with the turn still open.
+const UNSETTLED_TURN_REASON: &str = "The turn stopped before it could record how it ended.";
+
+/// Keep `reason` as the explanation of a turn its runtime gave up on while
+/// the turn is still open, so that the failure `hand_off` gives it reads
+/// with its cause. A turn that has already ended keeps its own record.
+pub(crate) async fn explain_open_turn(
+    state: &AppState,
+    session_id: Uuid,
+    turn_id: Uuid,
+    reason: &str,
+) {
+    match state.storage.get_turn(turn_id).await {
+        Ok(Some(turn)) if !turn.state.is_terminal() => {
+            if let Some(integrity) =
+                super::projection::record_failure_explanation(state, session_id, turn_id, reason)
+                    .await
+            {
+                tracing::error!(%integrity, %turn_id, "turn record integrity lost");
+            }
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(%turn_id, %error, "the turn could not be read to keep why it failed");
+        }
+    }
 }
 
 /// Deliver the events a turn sent through its session relay

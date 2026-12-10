@@ -605,6 +605,31 @@ impl DelegationExecutor {
                         }
                     }
                 }
+                // An error that escaped the child before it ended its turn —
+                // a storage write that failed, say — ends the turn with that
+                // error as its cause, kept before the turn reads as failed.
+                if let Err(error) = &result
+                    && !matches!(error, AgentError::Cancelled)
+                    && matches!(
+                        self.storage.get_turn(turn_id).await,
+                        Ok(Some(ref turn)) if !turn.state.is_terminal()
+                    )
+                {
+                    if let Err(record_error) = self
+                        .storage
+                        .record_turn_failure_message(turn_id, &error.to_string())
+                        .await
+                    {
+                        tracing::warn!(%turn_id, %record_error, "failed to record the delegated turn's failure");
+                    }
+                    if let Err(update_error) = self
+                        .storage
+                        .update_turn_state(turn_id, TurnState::Failed)
+                        .await
+                    {
+                        tracing::warn!(%turn_id, %update_error, "failed to mark the delegated turn failed");
+                    }
+                }
                 result
             }
             Err(error) => {

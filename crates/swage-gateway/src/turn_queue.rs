@@ -2167,6 +2167,75 @@ mod tests {
         assert!(state.occupied_sessions().await.is_empty());
     }
 
+    /// A runtime that records its own ending never passes through
+    /// `conclude`: a Stop acknowledged while it wrote that ending still keeps
+    /// the queue standing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_acknowledged_while_the_runtime_records_its_ending_keeps_the_queue() {
+        let (state, session_id) = make_state_with_session(reply("Answered.")).await;
+        let thread = resolve_thread_for_session(state.storage.as_ref(), session_id, None)
+            .await
+            .unwrap();
+        let running = state
+            .storage
+            .create_turn(swage_storage::model::NewTurn {
+                thread_id: thread.id,
+                agent_id: "gateway".into(),
+                state: TurnState::Pending,
+                user_input: Some("first".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let owner = state
+            .turn_ownership
+            .session(session_id)
+            .claim()
+            .await
+            .unwrap()
+            .start(running.id, CancellationToken::new());
+        queue_input(
+            &state,
+            session_id,
+            thread.id,
+            TurnInput::text("second"),
+            Some(running.id),
+        )
+        .await
+        .unwrap();
+
+        // The runtime records its ending; the person's Stop lands before the
+        // hand-off.
+        state
+            .storage
+            .update_turn_state(running.id, TurnState::Completed)
+            .await
+            .unwrap();
+        let stopped = state
+            .turn_ownership
+            .session(session_id)
+            .stop(async |_| {})
+            .await;
+        assert_eq!(stopped, Some(running.id), "the Stop is acknowledged");
+
+        let permission = crate::turn::turn_release::hand_off(&state, owner, None).await;
+        assert!(
+            permission.is_none(),
+            "an acknowledged Stop hands nothing on"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            state
+                .storage
+                .list_queued_turn_inputs(session_id)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "the queue stands, as the Stop left it"
+        );
+    }
+
     /// Wait for the session's queue to run as a turn that ends completed.
     async fn completed_turn_on(state: &AppState, thread_id: Uuid) -> swage_storage::Turn {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {

@@ -1099,3 +1099,77 @@ async fn settlement_identical_failure_bound_ends_unattended_turn_with_cause() {
         }
     }
 }
+
+/// Every failed state the store was given carried its reason as it was
+/// written, and the session's one turn ended failed.
+async fn assert_failed_with_its_reason(storage: &MockStorage, session_id: Uuid) {
+    let thread = storage.list_by_session(session_id).await.unwrap().remove(0);
+    let turns = storage.list_turns_by_thread(thread.id).await.unwrap();
+    assert_eq!(turns[0].state, TurnState::Failed);
+    assert!(
+        turns[0].failure_message.is_some(),
+        "the turn keeps its cause"
+    );
+    for write in storage.terminal_writes() {
+        assert!(
+            write.state != TurnState::Failed || write.failure_message.is_some(),
+            "a turn was failed before its reason was recorded"
+        );
+    }
+}
+
+fn streamed_reply() -> Vec<StreamChunk> {
+    vec![
+        StreamChunk::Delta {
+            content: "An answer".to_string(),
+        },
+        StreamChunk::Done {
+            finish_reason: None,
+        },
+    ]
+}
+
+/// A storage write the agent cannot make ends its turn with that error as
+/// the cause.
+#[tokio::test]
+async fn a_reply_the_agent_cannot_record_fails_its_turn_with_the_cause() {
+    let storage = Arc::new(MockStorage::new());
+    storage.fail_append_message_at(2);
+    let (state, session_id) = make_state_with_storage(streamed_reply(), Arc::clone(&storage)).await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let _ = process_turn(
+        &state,
+        session_id,
+        None,
+        "message".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await;
+
+    assert_failed_with_its_reason(&storage, session_id).await;
+}
+
+/// A turn whose audit record is lost, and whose loss cannot be recorded
+/// either, is failed with that account as its reason.
+#[tokio::test]
+async fn a_turn_whose_record_is_lost_is_failed_with_why() {
+    let storage = Arc::new(MockStorage::new());
+    storage.fail_snapshot_writes();
+    storage.fail_audit_writes();
+    let (state, session_id) = make_state_with_storage(streamed_reply(), Arc::clone(&storage)).await;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let _ = process_turn(
+        &state,
+        session_id,
+        None,
+        "message".to_string(),
+        tx,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await;
+
+    assert_failed_with_its_reason(&storage, session_id).await;
+}

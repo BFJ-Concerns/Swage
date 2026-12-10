@@ -2806,11 +2806,18 @@ impl TurnStore for MockStorage {
         Ok(())
     }
 
-    async fn force_turn_failure(&self, id: Uuid) -> Result<(), StorageError> {
+    async fn force_turn_failure(&self, id: Uuid, reason: &str) -> Result<(), StorageError> {
         let mut db = self.db.lock().await;
         if let Some(turn) = db.turns.get_mut(&id) {
             turn.completed_at.get_or_insert_with(chrono::Utc::now);
+            turn.failure_message
+                .get_or_insert_with(|| reason.to_owned());
             turn.state = TurnState::Failed;
+            self.terminal_writes.lock().unwrap().push(TerminalWrite {
+                state: TurnState::Failed,
+                failure_message: turn.failure_message.clone(),
+                structured_output: turn.structured_output.clone(),
+            });
         }
         Ok(())
     }

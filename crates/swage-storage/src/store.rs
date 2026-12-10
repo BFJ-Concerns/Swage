@@ -703,8 +703,10 @@ pub trait TurnStore: Send + Sync {
     /// The one sanctioned terminal-to-terminal transition: the record
     /// durability escalation, where a turn whose record is known-incomplete
     /// must not stand as `Completed`. Every other caller uses
-    /// `update_turn_state`.
-    async fn force_turn_failure(&self, id: Uuid) -> Result<(), StorageError>;
+    /// `update_turn_state`. `reason` becomes the turn's failure message in
+    /// the same write, unless an earlier one stands, so the turn never reads
+    /// failed without why.
+    async fn force_turn_failure(&self, id: Uuid, reason: &str) -> Result<(), StorageError>;
     /// Find all non-terminal turns for a given agent.
     ///
     /// Used by an inter-agent cancel, as its broadest fallback, and by an
@@ -3133,7 +3135,7 @@ mod tests {
         async fn update_turn_state(&self, _: Uuid, _: TurnState) -> Result<(), StorageError> {
             unimplemented!()
         }
-        async fn force_turn_failure(&self, _: Uuid) -> Result<(), StorageError> {
+        async fn force_turn_failure(&self, _: Uuid, _: &str) -> Result<(), StorageError> {
             unimplemented!()
         }
         async fn find_in_progress_by_agent(
