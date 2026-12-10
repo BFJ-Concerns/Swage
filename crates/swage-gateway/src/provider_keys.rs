@@ -512,6 +512,28 @@ mod tests {
         assert!(!state.provider_keys_unread());
     }
 
+    /// A save that changes nothing about voice still builds the voice
+    /// provider again where it was built without its key, so clearing the
+    /// mark leaves nothing keyless behind.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_save_rebuilds_a_voice_provider_built_without_its_key() {
+        let (state, _home) = gateway();
+        let late = env_secret(&state.secret_manager, "SWAGE_PROVIDER_KEYS_VOICE", None).await;
+        save_provider_sending(&state, &late.reference).await;
+        assert!(state.provider_keys_unread());
+        let keyless_voice = state.active_voice_provider();
+
+        unsafe { std::env::set_var("SWAGE_PROVIDER_KEYS_VOICE", "sk-voice") };
+        save_provider_sending(&state, &late.reference).await;
+        assert!(!state.provider_keys_unread());
+        assert!(!Arc::ptr_eq(&keyless_voice, &state.active_voice_provider()));
+
+        // Built with its key, an unrelated save keeps it.
+        let keyed_voice = state.active_voice_provider();
+        save_provider_sending(&state, &late.reference).await;
+        assert!(Arc::ptr_eq(&keyed_voice, &state.active_voice_provider()));
+    }
+
     /// Providers built while a key could not be read are built again once
     /// it reads; built with every key, they are left as they are.
     #[tokio::test(flavor = "multi_thread")]

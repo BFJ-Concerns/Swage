@@ -955,7 +955,10 @@ pub(crate) async fn change_catalogue_with_keys(
         crate::startup::build_tool_dispatcher(&runtime_config, state.storage.clone());
     // Keep observed speech failures until the voice configuration changes or a
     // speech retry succeeds; an unrelated settings save is not a voice check.
-    let voice_provider = if runtime_config.runtime.voice == previous_config.runtime.voice
+    // A voice provider built while a key could not be read is built again,
+    // since installing this change clears the mark that would rebuild it.
+    let voice_provider = if !state.provider_keys_unread()
+        && runtime_config.runtime.voice == previous_config.runtime.voice
         && runtime_config.providers == previous_config.providers
         && runtime_config.models == previous_config.models
         && requested_providers
