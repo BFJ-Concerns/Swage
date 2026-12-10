@@ -406,20 +406,47 @@ impl CompletionRecorder {
     }
 
     /// Record on a task of its own, so that neither a caller that stops
-    /// waiting nor a stream dropped mid-read loses the record.
+    /// waiting nor a stream dropped mid-read loses the record; the
+    /// gateway's stop waits for it ([`completion_records_written`]).
     fn record_detached(&self, account: CompletionAccount) {
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 let duration_ms =
                     u64::try_from(account.started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 let recorder = self.clone();
-                handle.spawn(async move { recorder.record(account, duration_ms).await });
+                RECORDS_BEING_WRITTEN.spawn_on(
+                    async move { recorder.record(account, duration_ms).await },
+                    &handle,
+                );
             }
             Err(_) => tracing::warn!(
                 model = %account.model,
                 "completion dropped outside a runtime was not recorded"
             ),
         }
+    }
+}
+
+/// The completion records being written on tasks of their own. The
+/// adapters that write them are built before the gateway's state exists,
+/// and one gateway runs in a process, so the set is the process's.
+static RECORDS_BEING_WRITTEN: std::sync::LazyLock<tokio_util::task::TaskTracker> =
+    std::sync::LazyLock::new(tokio_util::task::TaskTracker::new);
+
+/// Wait, for at most `within`, until every completion record already being
+/// written has been written, so a gateway that stops just after a
+/// completion ends keeps its record.
+pub(crate) async fn completion_records_written(within: std::time::Duration) {
+    let written = async {
+        while !RECORDS_BEING_WRITTEN.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    if tokio::time::timeout(within, written).await.is_err() {
+        tracing::warn!(
+            pending = RECORDS_BEING_WRITTEN.len(),
+            "the gateway stopped before every completion record was written"
+        );
     }
 }
 
@@ -776,6 +803,86 @@ mod tests {
         )
     }
 
+    /// A completion that ends just before the gateway stops is recorded:
+    /// the stop waits for the records still being written.
+    #[test]
+    fn a_completion_ended_just_before_the_gateway_stops_is_recorded() {
+        let storage = Arc::new(crate::test_support::MockStorage::new());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        std::thread::scope(|scope| {
+            runtime.block_on(async {
+                let backend = Arc::clone(&storage) as Arc<dyn Storage>;
+                let provider = RecordingProvider::new(
+                    Arc::new(swage_provider::UnsupportedLlmProvider::for_model(
+                        "refused",
+                        "fixture-model",
+                    )),
+                    Arc::clone(&backend),
+                    SecretManager::new(backend),
+                );
+                // The store is busy as the completion ends, and frees only
+                // once the gateway has begun to stop, so its record is still
+                // being written then.
+                let busy = storage.db.lock().await;
+                let _ = provider.complete(request(None)).await;
+                scope.spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    drop(busy);
+                });
+                completion_records_written(std::time::Duration::from_secs(10)).await;
+            });
+            runtime.shutdown_background();
+        });
+
+        let reader = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let recorded = reader.block_on(async {
+            storage
+                .list_audit_events()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|event| event.event_kind == "completion")
+                .count()
+        });
+        assert_eq!(recorded, 1);
+    }
+
+    /// A request the provider chain refuses for naming a model no provider
+    /// serves leaves a `completion` event, as any refused call does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_chain_refusing_an_unserved_model_records_the_refusal() {
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let backend = Arc::clone(&storage) as Arc<dyn Storage>;
+        let chain = crate::startup::build_provider_chain(
+            vec![Box::new(recording(&storage))],
+            swage_provider::retry::RetryConfig::default(),
+            &backend,
+            &SecretManager::new(Arc::clone(&backend)),
+        );
+        let unserved = CompletionRequest {
+            model: Some("elsewhere".into()),
+            ..request(None)
+        };
+        assert!(chain.complete(unserved).await.is_err());
+
+        let events = completions(&storage, 1).await;
+        assert_eq!(events[0].metadata["outcome"], "failed");
+        assert!(
+            events[0].metadata["error"]
+                .as_str()
+                .unwrap()
+                .contains("no provider is configured for model 'elsewhere'"),
+            "{:?}",
+            events[0].metadata
+        );
+    }
+
     /// Detached records land on a spawned task; wait until `count` exist.
     async fn completions(storage: &SqliteStorage, count: usize) -> Vec<swage_storage::AuditEvent> {
         for _ in 0..200 {
@@ -1059,6 +1166,10 @@ mod tests {
         let chain = crate::startup::build_provider_chain(
             vec![recorded(&storage), recorded(&storage)],
             swage_provider::retry::RetryConfig::default(),
+            &(Arc::clone(&storage) as Arc<dyn swage_storage::Storage>),
+            &crate::secret::SecretManager::new(
+                Arc::clone(&storage) as Arc<dyn swage_storage::Storage>
+            ),
         );
         let turn_id = Uuid::new_v4();
         let _: Vec<StreamChunk> = COMPLETION_ATTRIBUTION

@@ -747,13 +747,43 @@ writes or anywhere else — is read again, alone
 value); the operation's other keys are kept. Each operation's keys are
 dropped with it.
 
-Rotating, revoking or restoring a governed secret through
-`/api/secrets/{id}/rotate`, `revoke` or `restore` builds the running
-providers again before the route answers wherever a configured provider
-sends that secret, holding the lock every configuration change holds, so
-the providers never keep the old value. Providers built while a key could
-not be read are built again by the next hourly listing sweep, once the key
-reads.
+A provider configured with a key that cannot be read — a secret revoked,
+missing or not a provider key, a file or variable absent — is built to
+refuse every request with that reason and sends nothing; only a provider
+configured with neither field is the keyless endpoint it names. The voice
+provider on such a key answers that voice is unavailable, naming the reason.
+
+The gateway records what each running provider was built with for its key:
+a fingerprint of the key, never the key, or that it could not be read
+(`KeysBuilt` in `provider_keys.rs`). Rotating, revoking or restoring a
+governed secret through `/api/secrets/{id}/rotate`, `revoke` or `restore`
+builds again, before the route answers, the running providers that send it,
+holding the lock every configuration change holds. The change and that
+rebuild run on a task of their own, so a request dropped meanwhile, or a
+change that commits and then fails, as on a failed audit write, is still
+followed. The voice provider is built again only where it sends that
+secret, so another provider's key leaves it, and its observed speech state,
+as it is.
+
+Each hourly listing sweep reads a provider's key again before its listing
+where the secret has changed since the sweep read it, and ends by building
+again every running provider whose key now reads otherwise than it was
+built with, through the reads the sweep already made: a key that could not
+be read and now can, one that no longer can, and one changed where the
+gateway does not see it, such as a file-backed secret's file edited in place.
+Such an outside edit therefore reaches the running
+providers at the next sweep, a settings save or a restart, whichever comes
+first. A sweep stopped by shutdown builds nothing. A settings save that
+writes its configuration installs the change on a task of its own, so a
+caller that stops waiting, or a later write that fails, such as the
+listings file, leaves nothing written that the running providers do not
+follow.
+
+A turn under way holds a provider handle that follows a key's change: its
+first model call after the providers were built again for a key is served
+by a provider resolved afresh, so a key revoked or rotated during a turn is
+not sent from that turn's next model call on (`KeyFollowingProvider`). A
+model call already sent completes with the key it was sent with.
 
 For credentials sent over `http://` to a non-loopback address,
 `plaintext_credentials` applies to provider requests and model discovery.
@@ -2191,16 +2221,20 @@ field. A completion's reply reports the provider-facing model ID, and its
 
 `swage.model()` needs no grant: `PluginHost::model` answers a
 `SessionModel { model, accepts_supplied_reasoning, drops_earlier_reasoning, reads_images, supports_tools }`
-for the model the conversation selects. The conversation's requests name
-that model. The gateway's provider routes each request to the first
-provider configured for the model it names, or to the selected model's
-when it names none, and no other provider answers it
-(`ModelRouterProvider`, `crates/swage-provider/src/model_router.rs`), so
-another model's answer never stands under it; each `completion` event names
-the model that served. A request naming a model no provider is configured
-for is refused rather than sent to any provider under that name, and a
-completion asking for a Codex entry is refused, since Codex serves no
-completions. Like every
+for the model the conversation selects. A `swage.complete` that names
+`model` is sent through an adapter built for that catalogue entry's route
+alone (`named_route` and `pinned_completion_provider` in
+`plugin/completion.rs` and `startup.rs`). One that names none goes through
+the conversation's provider, whose requests name the selected model; that
+provider routes each request to the first provider configured for the model
+it names, or to the selected model's when it names none, and no other
+provider answers it (`ModelRouterProvider`,
+`crates/swage-provider/src/model_router.rs`), so another model's answer
+never stands under it; each `completion` event names the model that served.
+A request naming a model no provider is configured for is refused rather
+than sent to any provider under that name, and the refusal is recorded as a
+`completion` event; a completion asking for a Codex entry is refused, since
+Codex serves no completions. Like every
 host call, it is refused once the invocation has read a secret. It answers
 in a slot, step or hook using the turn's captured configuration,
 including a context-program body (`CompositionHost` forwards to its slot

@@ -700,8 +700,11 @@ pub(crate) async fn change_catalogue_with_keys(
     ) -> Result<SettingsEdit, ApiError>,
 ) -> Result<SettingsResponse, ApiError> {
     // Serialise with every other writer of the configuration: settings
-    // saves, security saves and permanent approvals.
-    let _config_update = state.config_updates.lock().await;
+    // saves, security saves and permanent approvals. Owned, so the task
+    // that installs the change holds it however this caller ends.
+    let config_update = std::sync::Arc::clone(&state.config_updates)
+        .lock_owned()
+        .await;
     let prior_settings = load_settings(state).await?;
     let mut request = saved_document(&prior_settings);
     let mut listings = state.active_config().models.listings;
@@ -910,75 +913,44 @@ pub(crate) async fn change_catalogue_with_keys(
                 ))
             })?;
     }
-    write_config_atomically(&path, &body).await?;
-    if listings_changed {
-        write_config_atomically(
-            &swage_config::ModelListings::path(&state.config_root),
-            &runtime_config.models.listings.to_json(),
-        )
-        .await?;
-    }
-    let cleanup = if previous_keys
-        .iter()
-        .any(|key| !runtime_config.models.keys_with_settings().contains(key))
-    {
-        state
-            .plugins
-            .prune_model_settings(&runtime_config.models)
-            .await
-    } else {
-        Ok(())
-    };
-    // An existing credential is rotated only once the configuration naming
-    // it is written; a failed write leaves it as it was.
-    let mut failed_credentials = Vec::new();
-    let mut rotations = HashMap::new();
-    for (provider_id, write) in credentials {
-        match write.apply(state).await {
-            Ok(Some(rotation)) => {
-                rotations.insert(provider_id, rotation);
-            }
-            Ok(None) => {}
-            Err(error) => failed_credentials.push(format!(
-                "{provider_id} ({})",
-                ApiError::from(error).message()
-            )),
-        }
-    }
-    // Keys read before this change waited for the lock, or before the
-    // credentials above were written, are read again where their secret has
-    // changed since, here or anywhere else; the rest are reused, by this
-    // change and by the operation that holds them.
-    keys.forget_changed().await;
-    let provider = crate::startup::create_state_provider(state, &runtime_config, keys).await;
-    let tool_dispatcher =
-        crate::startup::build_tool_dispatcher(&runtime_config, state.storage.clone());
-    // Keep observed speech failures until the voice configuration changes or a
-    // speech retry succeeds; an unrelated settings save is not a voice check.
-    // A voice provider built while a key could not be read is built again,
-    // since installing this change clears the mark that would rebuild it.
-    let voice_provider = if !state.provider_keys_unread()
-        && runtime_config.runtime.voice == previous_config.runtime.voice
+    // Once the configuration is written the change is installed whatever
+    // follows: on a task of its own, so a caller dropped meanwhile leaves
+    // nothing written that the running gateway does not follow, and with
+    // any later write's failure answered only once the change runs.
+    let voice_settings_unchanged = runtime_config.runtime.voice == previous_config.runtime.voice
         && runtime_config.providers == previous_config.providers
-        && runtime_config.models == previous_config.models
-        && requested_providers
-            .values()
-            .all(|provider| provider.api_key.as_deref().is_none_or(str::is_empty))
-    {
-        state.active_voice_provider()
-    } else {
-        crate::startup::create_voice_provider(&runtime_config, keys, state.storage.as_ref()).await
-    };
-    state
-        .browser_runtime
-        .apply_launch(crate::browser::BrowserConfig::from_tool_config(
-            &runtime_config.runtime.tools.browser,
-            &state.config_root,
+        && runtime_config.models == previous_config.models;
+    // The task logs under the caller's span and subscriber, as the change
+    // would inline.
+    let installed = tokio::spawn(
+        tracing::instrument::WithSubscriber::with_current_subscriber(
+            tracing::Instrument::in_current_span(install_catalogue_change(CatalogueInstall {
+                state: state.clone(),
+                keys: keys.clone(),
+                config_update,
+                path,
+                body,
+                listings_changed,
+                runtime_config,
+                previous_keys,
+                credentials,
+                voice_settings_unchanged,
+            })),
+        ),
+    )
+    .await
+    .map_err(|error| {
+        ApiError::internal(format!(
+            "Applying the settings stopped before it finished: {error}"
         ))
-        .await;
-    state.replace_runtime(runtime_config, provider, tool_dispatcher);
-    state.replace_voice_provider(voice_provider);
-    state.note_provider_keys_unread(keys.any_failed().await);
+    })??;
+    let InstalledCatalogue {
+        config_update: _config_update,
+        listing_write,
+        cleanup,
+        rotations,
+        failed_credentials,
+    } = installed;
 
     let audit = SettingsAudit {
         before: &prior_settings,
@@ -1016,6 +988,7 @@ pub(crate) async fn change_catalogue_with_keys(
             .broadcast
             .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
     }
+    listing_write?;
     cleanup.map_err(|error| ApiError::internal(format!(
         "Settings saved, but overrides for removed models could not be discarded from storage: {error}"
     )))?;
@@ -1029,6 +1002,144 @@ pub(crate) async fn change_catalogue_with_keys(
         ));
     }
     Ok(response)
+}
+
+/// A catalogue change ready to write and install, owned so that it runs to
+/// its end on a task of its own.
+struct CatalogueInstall {
+    state: AppState,
+    keys: crate::provider_keys::ProviderKeys,
+    config_update: tokio::sync::OwnedMutexGuard<()>,
+    path: std::path::PathBuf,
+    body: String,
+    listings_changed: bool,
+    runtime_config: swage_config::ResolvedConfig,
+    previous_keys: std::collections::HashSet<String>,
+    credentials: Vec<(String, CredentialWrite)>,
+    /// Whether the change leaves everything the voice provider is built
+    /// from as it was, its key apart.
+    voice_settings_unchanged: bool,
+}
+
+/// What installing a catalogue change left to answer for.
+struct InstalledCatalogue {
+    config_update: tokio::sync::OwnedMutexGuard<()>,
+    listing_write: Result<(), ApiError>,
+    cleanup: Result<(), String>,
+    rotations: HashMap<String, CredentialRotation>,
+    failed_credentials: Vec<String>,
+}
+
+/// Write the configuration, then install the change in the running gateway
+/// whatever else fails: the listings file, the cleanup of removed models'
+/// overrides, a pasted credential. Only a configuration that could not be
+/// written leaves the running gateway as it was.
+async fn install_catalogue_change(
+    install: CatalogueInstall,
+) -> Result<InstalledCatalogue, ApiError> {
+    let CatalogueInstall {
+        state,
+        keys,
+        config_update,
+        path,
+        body,
+        listings_changed,
+        runtime_config,
+        previous_keys,
+        credentials,
+        voice_settings_unchanged,
+    } = install;
+    let state = &state;
+    write_config_atomically(&path, &body).await?;
+    let listing_write = if listings_changed {
+        write_config_atomically(
+            &swage_config::ModelListings::path(&state.config_root),
+            &runtime_config.models.listings.to_json(),
+        )
+        .await
+        .map_err(|error| {
+            ApiError::internal(format!(
+                "Settings saved, but the providers' listings could not be written: {}",
+                error.message()
+            ))
+        })
+    } else {
+        Ok(())
+    };
+    let cleanup = if previous_keys
+        .iter()
+        .any(|key| !runtime_config.models.keys_with_settings().contains(key))
+    {
+        state
+            .plugins
+            .prune_model_settings(&runtime_config.models)
+            .await
+            .map_err(|error| error.to_string())
+    } else {
+        Ok(())
+    };
+    // An existing credential is rotated only once the configuration naming
+    // it is written; a failed write leaves it as it was.
+    let mut failed_credentials = Vec::new();
+    let mut rotations = HashMap::new();
+    let wrote_credentials = !credentials.is_empty();
+    for (provider_id, write) in credentials {
+        match write.apply(state).await {
+            Ok(Some(rotation)) => {
+                rotations.insert(provider_id, rotation);
+            }
+            Ok(None) => {}
+            Err(error) => failed_credentials.push(format!(
+                "{provider_id} ({})",
+                ApiError::from(error).message()
+            )),
+        }
+    }
+    // Keys read before this change waited for the lock, or before the
+    // credentials above were written, are read again where their secret has
+    // changed since, here or anywhere else; the rest are reused, by this
+    // change and by the operation that holds them.
+    keys.forget_changed().await;
+    let provider = crate::startup::create_state_provider(state, &runtime_config, &keys).await;
+    let tool_dispatcher =
+        crate::startup::build_tool_dispatcher(&runtime_config, state.storage.clone());
+    // Keep observed speech failures until the voice configuration changes,
+    // its key reads otherwise than it was built with, or a speech retry
+    // succeeds; an unrelated settings save is not a voice check.
+    let voice_provider = if voice_settings_unchanged
+        && crate::provider_keys::voice_key_unchanged(state, &keys, &runtime_config).await
+    {
+        None
+    } else {
+        Some(
+            crate::startup::create_voice_provider(&runtime_config, &keys, state.storage.as_ref())
+                .await,
+        )
+    };
+    let built = keys.built().await;
+    state
+        .browser_runtime
+        .apply_launch(crate::browser::BrowserConfig::from_tool_config(
+            &runtime_config.runtime.tools.browser,
+            &state.config_root,
+        ))
+        .await;
+    state.replace_runtime(runtime_config, provider, tool_dispatcher);
+    state.note_chat_keys_built(built.chat);
+    if let Some(voice_provider) = voice_provider {
+        state.replace_voice_provider(voice_provider);
+        state.note_voice_key_built(built.voice);
+    }
+    if wrote_credentials {
+        state.note_provider_keys_changed();
+    }
+    Ok(InstalledCatalogue {
+        config_update,
+        listing_write,
+        cleanup,
+        rotations,
+        failed_credentials,
+    })
 }
 
 /// The models a provider's listing names, with what it declares of each,

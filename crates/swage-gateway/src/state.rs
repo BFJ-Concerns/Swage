@@ -74,10 +74,14 @@ pub struct AppState {
     pub config_root: PathBuf,
     /// Serialises config file updates and their corresponding runtime snapshots.
     pub(crate) config_updates: Arc<AsyncMutex<()>>,
-    /// Whether the running providers were built while a provider's key
-    /// could not be read (`provider_keys`), so they are built again once it
-    /// reads.
-    provider_keys_unread: Arc<AtomicBool>,
+    /// What the running providers were given for their keys
+    /// (`provider_keys`), so a provider whose key now reads otherwise is
+    /// built again.
+    keys_built: Arc<std::sync::Mutex<crate::provider_keys::KeysBuilt>>,
+    /// How many times the running providers have been built again for a
+    /// key's change; a turn under way resolves its provider afresh when it
+    /// moves.
+    provider_key_changes: Arc<std::sync::atomic::AtomicU64>,
     /// Persistent storage backend (sessions, threads, turns, messages, tool calls).
     pub storage: Arc<dyn Storage>,
     /// Topic storage backend. Separate from `storage` because `TopicStore` is
@@ -362,7 +366,8 @@ impl AppState {
             test_root: None,
             config_root,
             config_updates: Arc::new(AsyncMutex::new(())),
-            provider_keys_unread: Arc::default(),
+            keys_built: Arc::default(),
+            provider_key_changes: Arc::default(),
             storage: storage.clone(),
             topic_store,
             voice_provider: Arc::new(RwLock::new(Arc::new(UnsupportedVoiceProvider::new(
@@ -598,16 +603,53 @@ impl AppState {
         self.clear_restart_required();
     }
 
-    /// Record whether the providers just installed were built while a
-    /// provider's key could not be read.
-    pub(crate) fn note_provider_keys_unread(&self, unread: bool) {
-        self.provider_keys_unread.store(unread, Ordering::Release);
+    /// Record what the chat providers just installed were given for their
+    /// keys, by provider id.
+    pub(crate) fn note_chat_keys_built(
+        &self,
+        chat: std::collections::HashMap<String, crate::provider_keys::BuiltKey>,
+    ) {
+        self.keys_built
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .chat = chat;
     }
 
-    /// Whether the running providers were built while a provider's key
-    /// could not be read.
-    pub(crate) fn provider_keys_unread(&self) -> bool {
-        self.provider_keys_unread.load(Ordering::Acquire)
+    /// Record what the voice provider just installed was given for its key,
+    /// with the provider whose key it is.
+    pub(crate) fn note_voice_key_built(
+        &self,
+        voice: Option<(String, crate::provider_keys::BuiltKey)>,
+    ) {
+        self.keys_built
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .voice = voice;
+    }
+
+    /// What the running providers were given for their keys.
+    pub(crate) fn keys_built(&self) -> crate::provider_keys::KeysBuilt {
+        self.keys_built
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Note that a provider key has changed, so each turn under way
+    /// resolves its provider afresh for its next model call.
+    pub(crate) fn note_provider_keys_changed(&self) {
+        self.provider_key_changes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// How many provider key changes have been noted.
+    pub(crate) fn provider_key_changes(&self) -> u64 {
+        self.provider_key_changes.load(Ordering::Acquire)
+    }
+
+    /// The count of provider key changes, shared, for a provider handle to
+    /// follow.
+    pub(crate) fn provider_key_change_counter(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        Arc::clone(&self.provider_key_changes)
     }
 
     /// Swap the live provider alone — once installed plugins have loaded
