@@ -386,7 +386,8 @@ impl LlmProvider for CircuitBreakerProvider {
                                         ));
                                     next_is_recorded = true;
                                 }
-                                StreamChunk::ProviderClientUnavailable { .. } => {
+                                StreamChunk::ProviderClientUnavailable { .. }
+                                | StreamChunk::ProviderCallStopped { .. } => {
                                     next_is_recorded = true;
                                 }
                                 StreamChunk::ProviderAnomaly { message } => {

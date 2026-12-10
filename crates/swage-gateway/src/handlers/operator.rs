@@ -5,7 +5,7 @@ use axum::extract::{Query, State};
 use uuid::Uuid;
 
 use swage_protocol::hosting::{
-    OperatorHistoryResponse, RunDetailResponse, RunListQuery, RunListResponse,
+    OperatorHistoryResponse, RunDetailResponse, RunKind, RunListQuery, RunListResponse,
 };
 
 use crate::{
@@ -68,10 +68,10 @@ pub async fn list_operator_runs(
 /// `GET /api/operator/runs/:kind/:id` — inspect one supervised run in detail.
 pub async fn get_operator_run(
     State(state): State<AppState>,
-    Path((kind, id)): Path<(String, Uuid)>,
+    Path((kind, id)): Path<(RunKind, Uuid)>,
 ) -> Result<Json<RunDetailResponse>, ApiError> {
     Ok(Json(
-        crate::supervision::get_run_detail(&state, &kind, id).await?,
+        crate::supervision::get_run_detail(&state, kind, id).await?,
     ))
 }
 

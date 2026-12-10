@@ -9,7 +9,8 @@ pub(super) const DESCRIPTION: &str = "List the model providers this installation
      `list` returns every provider under its id with its display name, protocol, endpoint and \
      whether a credential is stored for it, and under each provider its models: every model the \
      person has set up on it and every model named by the provider's own model listing, which \
-     is what its endpoint reports it serves. Models the person has switched off are among them. \
+     is what its endpoint reports it serves, less any the listing says cannot hold a \
+     conversation, such as an embedding model. Models the person has switched off are among them. \
      Each model is given under its id in the catalogue, with the provider's own name for it \
      (`model_id`), its aliases, `capabilities`, which holds the settings made for the model \
      itself, and `offered`, which is false for a model the person has switched off and true for \
@@ -140,7 +141,7 @@ pub(super) fn parameters() -> Value {
             },
             "accepts_supplied_reasoning": {
                 "type": ["boolean", "null"],
-                "description": "For update: whether the model takes reasoning it did not produce. An installed plugin can put reasoning on an assistant message before a request is sent, reasoning the plugin wrote or another model produced. True sends that reasoning to this model in its provider's own form. False leaves it out of the request and records, beside the request, that it was left out and why. The model's own earlier reasoning is not affected: `reasoning_replay` governs that. Null clears the model's own answer, so that the default for its provider's `protocol` applies; the result names the answer then in force and its source. No protocol refuses this argument, though a model on a `codex` provider is sent no supplied reasoning whatever the answer. Most providers take reasoning back only in the form their own model returned it, which is why most protocols default to false: give true where the person says this model's endpoint takes reasoning written elsewhere, since an endpoint sent reasoning it does not take can refuse the request, and false where an endpoint refuses requests that carry it."
+                "description": "For update: whether the model takes reasoning it did not produce. An installed plugin can put reasoning on an assistant message before a request is sent, reasoning the plugin wrote or another model produced. True sends that reasoning to this model in its provider's own form. False leaves it out of the request and records, beside the request, that it was left out and why. The model's own earlier reasoning is not affected: `reasoning_replay` governs that. Null clears the model's own answer, so that false applies where its provider's listing says the model does not reason, else the default for its provider's `protocol`; the result names the answer then in force and its source. No protocol refuses this argument, though a model on a `codex` provider is sent no supplied reasoning whatever the answer. Most providers take reasoning back only in the form their own model returned it, which is why most protocols default to false: give true where the person says this model's endpoint takes reasoning written elsewhere, since an endpoint sent reasoning it does not take can refuse the request, and false where an endpoint refuses requests that carry it."
             },
             "drops_earlier_reasoning": {
                 "type": ["boolean", "null"],

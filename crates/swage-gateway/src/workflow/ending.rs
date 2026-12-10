@@ -8,20 +8,26 @@
 use std::collections::HashMap;
 
 use serde_json::Value;
+use swage_core::StorageError;
 use swage_protocol::client::workflow::{
-    WorkflowAttemptCause, WorkflowCutShortCause, WorkflowJournalEntryKind, WorkflowJournalResult,
-    WorkflowPartialResult, WorkflowPartialResults, WorkflowRunEnding, WorkflowRunTerminalAccount,
-    WorkflowWorkerAccount, WorkflowWorkerPartition, WorkflowWorkerTermination,
-    WorkflowWorktreeCompletion,
+    WorkflowAttemptCause, WorkflowBudget, WorkflowCutShortCause, WorkflowJournalEntryKind,
+    WorkflowJournalResult, WorkflowPartialResult, WorkflowPartialResults, WorkflowRunCancellation,
+    WorkflowRunEnding, WorkflowRunTerminalAccount, WorkflowWorkerAccount, WorkflowWorkerPartition,
+    WorkflowWorkerTermination, WorkflowWorktreeCompletion,
 };
+use swage_storage::model::{WorkflowCutShortSettlement, WorkflowRunFinalisation};
 use swage_storage::{Storage, WorkflowJournalRecord};
 use uuid::Uuid;
+
+use super::budget::{terminal_budget_intent, terminal_reading_with_settlements};
 
 use super::cancellation::recorded_cancellation;
 use super::journal::{
     agent_call_attempt_turns, has_workflow_worker, interrupt_outstanding_rounds,
     is_agent_call_admission_refusal, journal_result_from_storage, recorded_dispatch_attempts,
 };
+
+use crate::state::AppState;
 
 /// The error recorded for an entry still in flight when its run is cancelled.
 pub(super) const CANCELLED_JOURNAL_SETTLEMENT: &str = "WorkflowCancelledError: run cancelled";
@@ -218,65 +224,119 @@ pub(super) fn worker_account(
     })
 }
 
-/// Account for every worker the run dispatched, at the instant it ends.
-///
-/// The journal is read once, and read here rather than later, because an
-/// entry still `started` when the run ends is exactly the worker the ending
-/// cut short — a fact that stops being legible as soon as anything else
-/// touches the entry. An ending nobody was alive to observe — a gateway death
-/// — leaves its workers `unsettled` rather than dressed as cut short by a
-/// process that arrived long afterwards. An observed ending settles the
-/// entries and provider rounds it caught in flight.
-pub(super) async fn account_for_run_end(
-    storage: &dyn Storage,
+pub(super) struct WorkflowRunOutcome {
+    pub expected_state: &'static str,
+    pub state: &'static str,
+    pub output: Option<Value>,
+    pub handover: Option<Value>,
+    pub error: Option<String>,
+    pub cancellation: Option<WorkflowRunCancellation>,
+}
+
+pub(super) async fn finalise_workflow_run(
+    state: &AppState,
     run_id: Uuid,
-    ending: WorkflowRunEnding,
-) -> Option<WorkflowRunTerminalAccount> {
-    let journal = match storage.list_workflow_journal(run_id).await {
-        Ok(journal) => journal,
-        Err(error) => {
-            tracing::warn!(
-                %run_id,
-                %error,
-                "could not read the journal to account for the run's end"
-            );
-            return None;
-        }
-    };
-    let ending = refine_ending(ending, &journal);
-    let cut_short = cut_short_termination(&ending);
-    let account = match terminal_account_from_journal(&journal, ending.clone(), cut_short.clone()) {
-        Ok(account) => account,
-        Err(problem) => {
-            tracing::warn!(%run_id, %problem, "could not account for the run's end");
-            return None;
-        }
-    };
-    if let Some(cut_short) = cut_short {
-        interrupt_cut_short_worker_rounds(storage, run_id, &journal).await;
-        let termination =
-            serde_json::to_value(cut_short).expect("worker termination serialises to JSON");
+    budget: &WorkflowBudget,
+    outcome: WorkflowRunOutcome,
+) -> Result<bool, StorageError> {
+    let storage = state.storage.as_ref();
+    let journal = storage.list_workflow_journal(run_id).await?;
+    let ending = refine_ending(
+        ending_of_terminal_state(outcome.state, outcome.error.as_deref()),
+        &journal,
+    );
+    let termination = cut_short_termination(&ending);
+    let mut account = terminal_account_from_journal(&journal, ending.clone(), termination.clone())
+        .map_err(StorageError::QueryFailed)?;
+    if matches!(ending, WorkflowRunEnding::Cancelled) {
+        account.cancellation = match outcome.cancellation {
+            Some(cancellation) => Some(cancellation),
+            None => recorded_cancellation(storage, run_id).await?,
+        };
+    }
+    let mut metadata = HashMap::new();
+    if termination.is_some() {
         for entry in journal.iter().filter(|entry| entry.status == "started") {
-            if let Err(error) = storage
-                .cut_short_workflow_journal_entry(
-                    entry.id,
-                    termination.clone(),
-                    run_end_settlement_detail(&ending),
-                    cut_short_worker_metadata(storage, entry).await,
-                )
-                .await
-            {
-                tracing::warn!(
-                    %run_id,
-                    journal_entry_id = %entry.id,
-                    %error,
-                    "could not settle cut-short workflow journal entry"
-                );
-                return None;
+            if let Some(details) = cut_short_worker_metadata(storage, entry).await {
+                metadata.insert(entry.id, details);
             }
         }
     }
-    Some(account)
+    if outcome.expected_state == "running" && termination.is_some() {
+        interrupt_cut_short_worker_rounds(storage, run_id, &journal).await;
+    }
+    let reading = terminal_reading_with_settlements(&journal, budget, &metadata);
+    let placements = retained_placements(&account);
+    let claim = state.worktree_host.retain(run_id, &placements).await;
+    #[cfg(test)]
+    if outcome.expected_state == "parked" {
+        super::staged_pauses::workflow_cleanup_test_hook::pause_at(
+            run_id,
+            super::staged_pauses::workflow_cleanup_test_hook::Point::ParkedCancellationRetained,
+        )
+        .await;
+    }
+    let finalisation = WorkflowRunFinalisation {
+        expected_state: outcome.expected_state,
+        state: outcome.state,
+        output: outcome.output,
+        handover: outcome.handover,
+        error: outcome.error,
+        account: serde_json::to_value(account).expect("terminal account serialises"),
+        cut_short: termination.map(|termination| WorkflowCutShortSettlement {
+            error: run_end_settlement_detail(&ending),
+            termination: serde_json::to_value(termination).expect("termination serialises"),
+            metadata,
+        }),
+        held_worker_closures: super::held_worker::held_worker_closures(&journal, run_id),
+        journal_len: journal.len(),
+        journal_last_completion: journal
+            .iter()
+            .filter_map(|entry| entry.completed_order)
+            .max()
+            .unwrap_or(0),
+        budget_intent: terminal_budget_intent(run_id),
+        budget_reading: reading,
+    };
+    let settled = storage
+        .try_finalise_workflow_run(run_id, finalisation)
+        .await;
+    match settled {
+        Ok(Some(entries)) => {
+            for entry in entries {
+                state.broadcast_terminal_workflow_entry(&entry);
+            }
+            if placements.is_empty() {
+                state.worktree_host.release(run_id).await;
+            }
+            if outcome.expected_state == "parked" && matches!(ending, WorkflowRunEnding::Cancelled)
+            {
+                interrupt_cut_short_worker_rounds(storage, run_id, &journal).await;
+            }
+            Ok(true)
+        }
+        unsuccessful => {
+            if let Some(claim) = claim {
+                state.worktree_host.withdraw(run_id, claim).await;
+            }
+            unsuccessful.map(|_| false)
+        }
+    }
+}
+
+/// When a run cannot resume, report its outstanding workers as unsettled.
+pub(super) async fn account_for_interrupted_run(
+    storage: &dyn Storage,
+    run_id: Uuid,
+    reason: String,
+) -> Result<WorkflowRunTerminalAccount, StorageError> {
+    let journal = storage.list_workflow_journal(run_id).await?;
+    terminal_account_from_journal(
+        &journal,
+        WorkflowRunEnding::InterruptedWithoutResume { reason },
+        None,
+    )
+    .map_err(StorageError::QueryFailed)
 }
 
 /// Capture the spend from every started worker's recorded attempts before

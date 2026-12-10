@@ -87,7 +87,7 @@ use projection::{ProjectedTurn, TurnProjection, project_agent_events};
 pub(crate) use provider_record::*;
 pub(crate) use runtime_launch::effort_capability_for_model;
 use runtime_launch::{RuntimeLaunch, launch_turn_runtime};
-pub(crate) use runtime_launch::{requested_effort, served_effort};
+pub(crate) use runtime_launch::{requested_effort, served_effort, settle_output_limit};
 use sandbox_approval::{
     SandboxDegradationApproval, SandboxDegradationApprovalRequest,
     request_sandbox_degradation_approval,
@@ -669,12 +669,26 @@ async fn coordinate_turn(
         state,
         config,
         model_key.as_deref(),
-        session.selected_model_id.as_deref(),
-        session_id,
+        &session,
         &attachments,
     )
     .await?;
     let effective_model_source = model_source.unwrap_or(effective_model_source);
+    // A conversation that has no model of its own keeps the one its first
+    // turn runs on, so that a later change of the default, or a listing
+    // dropping that model, does not move it to another model unasked.
+    if model_key.is_none()
+        && session
+            .selected_model_id
+            .as_deref()
+            .is_none_or(|model| model.trim().is_empty())
+        && config.models.entries.contains_key(&config.models.default)
+    {
+        state
+            .storage
+            .set_session_selected_model(session_id, Some(config.models.default.clone()))
+            .await?;
+    }
 
     // Skill discovery, topic memory loading, and assembly search paths all use
     // the root retained when this application state was constructed.

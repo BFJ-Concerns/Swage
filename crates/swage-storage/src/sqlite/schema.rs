@@ -771,7 +771,7 @@ mod tests {
         let result = swage_core::compact_tool_result_for_model_with_reference(
             "command not found",
             true,
-            swage_core::tool_result_reference(&turn_id, call_id),
+            swage_core::tool_result_reference(&turn_id, call_id, None),
         );
         conn.execute(
             "INSERT INTO tool_calls
@@ -804,7 +804,7 @@ mod tests {
         assert_eq!(result.kind, "tool_result");
         assert_eq!(result.preview, "command not found");
         assert_eq!(result.is_error, Some(true));
-        let expected_ref = swage_core::tool_result_reference(&turn_id, call_id);
+        let expected_ref = swage_core::tool_result_reference(&turn_id, call_id, None);
         assert_eq!(
             result.full_result_ref.as_deref(),
             Some(expected_ref.as_str())

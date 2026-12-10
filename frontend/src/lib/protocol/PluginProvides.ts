@@ -13,6 +13,12 @@ export type PluginProvides = { tools: Array<ProvidedTool>,
  */
 providers?: Array<string>,
 /**
+ * Wrappers the package can stand around the install's provider calls,
+ * by the name declared in the package. Declaring one places it
+ * nowhere: `provider-calls.toml` in the data root does that.
+ */
+provider_wrappers?: Array<string>,
+/**
  * Turn slots the plugin fills, by the slot's name.
  */
 slots?: Array<string>,
