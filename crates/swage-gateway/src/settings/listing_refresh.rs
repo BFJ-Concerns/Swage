@@ -735,7 +735,10 @@ mod tests {
 
         let config = state.active_config();
         assert_eq!(config.models.default, "local/only");
-        assert_eq!(config.providers.default, "local");
+        assert_eq!(
+            config.providers.default, "",
+            "the default provider the owner cleared is not set by Swage's choice"
+        );
         assert!(config.models.entries["local/only"].aliases.is_empty());
         assert!(!read_config_file(&home).contains("aliases"));
         server.abort();
@@ -1145,6 +1148,54 @@ mod tests {
             swage_config::ModelListings::path(home.path()).exists(),
             "the listing is saved apart from the configuration"
         );
+        server.abort();
+    }
+
+    /// The first listing read of a gateway started from an owner's file
+    /// that names a provider and nothing else, no default provider
+    /// included, settles a default and leaves the file as written.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_listing_read_leaves_a_file_naming_only_a_provider_as_written() {
+        let listing = Arc::new(Mutex::new(Some(
+            json!({"data": [{"id": "a"}, {"id": "b"}]}),
+        )));
+        let (base_url, server) = listing_endpoint(Arc::clone(&listing)).await;
+        let home = SwageHomeGuard::new();
+        let owners = format!(
+            "# Only a provider; Swage offers what it lists.\n\
+             [providers.entries.local]\nprotocol = \"openai\"\nbase_url = \"{base_url}\"\n"
+        );
+        std::fs::write(home.path().join("config.toml"), &owners).unwrap();
+        let config = swage_config::load_resolved_config_from(
+            home.path(),
+            &ScopeLocation::General,
+            "default",
+        )
+        .unwrap();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let state = AppState::new_with_config_root(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            storage as Arc<dyn TopicStore>,
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            config,
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+
+        read_listing_again(&state).await;
+        assert_eq!(state.active_config().models.default, "local/a");
+        *listing.lock().unwrap() = Some(json!({"data": [{"id": "b"}]}));
+        read_listing_again(&state).await;
+        assert_eq!(state.active_config().models.default, "local/b");
+        assert_eq!(read_config_file(&home), owners);
+        let reloaded = swage_config::load_resolved_config_from(
+            home.path(),
+            &ScopeLocation::General,
+            "default",
+        )
+        .unwrap();
+        assert_eq!(reloaded.models.default, "local/b");
         server.abort();
     }
 

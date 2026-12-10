@@ -430,7 +430,8 @@ fn saved_document(settings: &SettingsResponse) -> SaveSettingsRequest {
     }
 }
 
-/// The default model and provider a save leaves, and whose choice it is.
+/// The default model a save leaves, whose choice it is, and the default
+/// provider, which only the owner sets.
 ///
 /// A default the save names is the owner's, and is kept while it is offered
 /// or merely missing from its listing. Swage chooses one instead where the
@@ -504,18 +505,13 @@ fn settle_default_model(
         .entries
         .remove(&key)
         .expect("the chosen key is offered");
-    // The default provider is the owner's setting: Swage's choice moves it
-    // only where it names no provider.
-    let provider_id = if providers.contains_key(&default_provider) {
-        default_provider
-    } else {
-        row.provider_id.clone()
-    };
+    // The default provider is the owner's setting, written to
+    // `config.toml`: Swage's choice leaves it as the document has it.
     requested_models
         .entry(key.clone())
         .or_insert_with(|| row.into());
     listings.settled_default = Some(key.clone());
-    (key, provider_id)
+    (key, default_provider)
 }
 
 /// What `config.toml` holds of the catalogue: the owner's providers, the
