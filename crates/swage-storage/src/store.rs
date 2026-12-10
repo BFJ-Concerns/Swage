@@ -1168,10 +1168,13 @@ pub trait SkillActivationStore: Send + Sync {
 pub trait PluginStore: Send + Sync {
     /// Record an installed revision as the plugin's active one; the plugin's
     /// earlier revisions become inactive in the same write. A revision number
-    /// already recorded for the plugin is refused.
+    /// already recorded for the plugin is refused. Commit any requested
+    /// enablement and both audit records with the revision.
     async fn record_plugin_revision(
         &self,
         revision: NewPluginRevision,
+        enable: swage_protocol::client::plugin::PluginInstallEnablement,
+        session_id: Option<Uuid>,
     ) -> Result<PluginRevisionRecord, StorageError>;
 
     /// Every recorded revision of every plugin, by name then revision.
@@ -1182,12 +1185,13 @@ pub trait PluginStore: Send + Sync {
     async fn remove_plugin(&self, name: &str, revision: u32) -> Result<(), StorageError>;
 
     /// Set whether `plugin_name` is enabled for the install (`topic_id`
-    /// absent) or for one topic, replacing that scope's earlier answer.
+    /// absent) or for one topic. Record the prior and new decisions with the write.
     async fn set_plugin_enablement(
         &self,
         plugin_name: &str,
         topic_id: Option<Uuid>,
         enabled: bool,
+        session_id: Option<Uuid>,
     ) -> Result<PluginEnablementRecord, StorageError>;
 
     /// Every enablement row, by plugin name.
@@ -1651,6 +1655,7 @@ pub trait WorkflowStore: Send + Sync {
         account: serde_json::Value,
         journal_error: Option<&str>,
         journal_termination: Option<serde_json::Value>,
+        journal_metadata: std::collections::HashMap<Uuid, serde_json::Value>,
     ) -> Result<bool, StorageError>;
     /// A boot's interruption pass, in one transaction: every run still
     /// `running` is marked `interrupted` (the process that ran it is gone;
@@ -1866,6 +1871,7 @@ pub trait WorkflowStore: Send + Sync {
         id: Uuid,
         termination: serde_json::Value,
         error_message: &str,
+        terminal_metadata: Option<serde_json::Value>,
     ) -> Result<WorkflowJournalRecord, StorageError>;
     async fn list_workflow_journal(
         &self,
@@ -3416,6 +3422,8 @@ mod tests {
         async fn record_plugin_revision(
             &self,
             _: NewPluginRevision,
+            _: swage_protocol::client::plugin::PluginInstallEnablement,
+            _: Option<Uuid>,
         ) -> Result<PluginRevisionRecord, StorageError> {
             unimplemented!()
         }
@@ -3430,6 +3438,7 @@ mod tests {
             _: &str,
             _: Option<Uuid>,
             _: bool,
+            _: Option<Uuid>,
         ) -> Result<PluginEnablementRecord, StorageError> {
             unimplemented!()
         }
@@ -3802,6 +3811,7 @@ mod tests {
             _: serde_json::Value,
             _: Option<&str>,
             _: Option<serde_json::Value>,
+            _: std::collections::HashMap<Uuid, serde_json::Value>,
         ) -> Result<bool, StorageError> {
             unimplemented!()
         }
@@ -4008,6 +4018,7 @@ mod tests {
             _: Uuid,
             _: serde_json::Value,
             _: &str,
+            _: Option<serde_json::Value>,
         ) -> Result<WorkflowJournalRecord, StorageError> {
             unimplemented!()
         }

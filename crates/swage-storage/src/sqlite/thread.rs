@@ -1387,29 +1387,15 @@ mod tests {
 
         let first = storage
             .create_message(NewMessage {
-                thread_id: parent.id,
-                attachments: Vec::new(),
-                turn_id: None,
-                role: Role::User,
-                origin: crate::model::MessageOrigin::User,
-                delivered: false,
-                content: "hello".into(),
-                position: 0,
                 agent_id: "agent-1".into(),
+                ..crate::fixtures::new_message(parent.id, Role::User, "hello", 0)
             })
             .await
             .unwrap();
         storage
             .create_message(NewMessage {
-                thread_id: parent.id,
-                attachments: Vec::new(),
-                turn_id: None,
-                role: Role::Assistant,
-                origin: crate::model::MessageOrigin::Assistant,
-                delivered: false,
-                content: "world".into(),
-                position: 1,
                 agent_id: "agent-1".into(),
+                ..crate::fixtures::new_message(parent.id, Role::Assistant, "world", 1)
             })
             .await
             .unwrap();
@@ -1473,15 +1459,9 @@ mod tests {
             .unwrap();
         let reply = storage
             .create_message(NewMessage {
-                thread_id: parent.id,
-                attachments: Vec::new(),
                 turn_id: Some(failed.id),
-                role: Role::Assistant,
-                origin: crate::model::MessageOrigin::Assistant,
-                delivered: false,
-                content: "partial".into(),
-                position: 0,
                 agent_id: "agent-1".into(),
+                ..crate::fixtures::new_message(parent.id, Role::Assistant, "partial", 0)
             })
             .await
             .unwrap();
@@ -2046,29 +2026,17 @@ mod tests {
             .unwrap();
         let request = storage
             .create_message(NewMessage {
-                thread_id: parent.id,
-                attachments: Vec::new(),
                 turn_id: Some(turn.id),
-                role: Role::User,
-                origin: crate::model::MessageOrigin::User,
-                delivered: false,
-                content: "ask".into(),
-                position: 0,
                 agent_id: "agent-1".into(),
+                ..crate::fixtures::new_message(parent.id, Role::User, "ask", 0)
             })
             .await
             .unwrap();
         storage
             .create_message(NewMessage {
-                thread_id: parent.id,
-                attachments: Vec::new(),
                 turn_id: Some(turn.id),
-                role: Role::Assistant,
-                origin: crate::model::MessageOrigin::Assistant,
-                delivered: false,
-                content: "answer".into(),
-                position: 1,
                 agent_id: "agent-1".into(),
+                ..crate::fixtures::new_message(parent.id, Role::Assistant, "answer", 1)
             })
             .await
             .unwrap();
@@ -2171,15 +2139,9 @@ mod tests {
             display_summary: None,
         };
         let reply = |position, text: &str| NewMessage {
-            thread_id: parent.id,
-            attachments: Vec::new(),
             turn_id: Some(turn.id),
-            role: Role::Assistant,
-            origin: crate::model::MessageOrigin::Assistant,
-            delivered: false,
-            content: text.into(),
-            position,
             agent_id: parent.agent_id.clone(),
+            ..crate::fixtures::new_message(parent.id, Role::Assistant, text, position)
         };
         let reasoning = swage_core::NativeReasoning {
             format: swage_core::NativeReasoningFormat::AnthropicMessages,
@@ -2366,15 +2328,9 @@ mod tests {
             .unwrap();
         storage
             .create_message(NewMessage {
-                thread_id: parent.id,
-                attachments: Vec::new(),
                 turn_id: Some(parent_turn.id),
-                role: Role::User,
-                origin: crate::model::MessageOrigin::User,
-                delivered: false,
-                content: "use a tool".into(),
-                position: 0,
                 agent_id: "agent-1".into(),
+                ..crate::fixtures::new_message(parent.id, Role::User, "use a tool", 0)
             })
             .await
             .unwrap();
@@ -2437,15 +2393,9 @@ mod tests {
 
         let assistant_message = storage
             .create_message(NewMessage {
-                thread_id: parent.id,
-                attachments: Vec::new(),
                 turn_id: Some(parent_turn.id),
-                role: Role::Assistant,
-                origin: crate::model::MessageOrigin::Assistant,
-                delivered: false,
-                content: "done".into(),
-                position: 1,
                 agent_id: "agent-1".into(),
+                ..crate::fixtures::new_message(parent.id, Role::Assistant, "done", 1)
             })
             .await
             .unwrap();
@@ -2572,15 +2522,10 @@ mod tests {
         {
             storage
                 .create_message(NewMessage {
-                    thread_id: parent.id,
-                    attachments: Vec::new(),
                     turn_id: Some(turn.id),
-                    role,
                     origin,
-                    delivered: false,
-                    content: "text".into(),
-                    position: position as i32,
                     agent_id: "agent-1".into(),
+                    ..crate::fixtures::new_message(parent.id, role, "text", position as i32)
                 })
                 .await
                 .unwrap();
@@ -2681,15 +2626,9 @@ mod tests {
 
         let assistant_message = storage
             .create_message(NewMessage {
-                thread_id: parent.id,
-                attachments: Vec::new(),
                 turn_id: Some(parent_turn.id),
-                role: Role::Assistant,
-                origin: crate::model::MessageOrigin::Assistant,
-                delivered: false,
-                content: "done".into(),
-                position: 0,
                 agent_id: "agent-1".into(),
+                ..crate::fixtures::new_message(parent.id, Role::Assistant, "done", 0)
             })
             .await
             .unwrap();
@@ -2755,15 +2694,10 @@ mod tests {
         ] {
             let message = storage
                 .create_message(NewMessage {
-                    thread_id: parent.id,
-                    attachments: Vec::new(),
                     turn_id: Some(turn.id),
-                    role,
                     origin,
-                    delivered: false,
-                    content: content.into(),
-                    position,
                     agent_id: "agent-1".into(),
+                    ..crate::fixtures::new_message(parent.id, role, content, position)
                 })
                 .await
                 .unwrap();
@@ -2818,15 +2752,9 @@ mod tests {
         ] {
             let message = storage
                 .create_message(NewMessage {
-                    thread_id: parent.id,
-                    attachments: Vec::new(),
                     turn_id: Some(turn_id),
-                    role: Role::User,
-                    origin: crate::model::MessageOrigin::User,
-                    delivered: false,
-                    content: content.into(),
-                    position,
                     agent_id: "agent-1".into(),
+                    ..crate::fixtures::new_message(parent.id, Role::User, content, position)
                 })
                 .await
                 .unwrap();
@@ -2900,29 +2828,17 @@ mod tests {
             .unwrap();
         let user_message = storage
             .create_message(NewMessage {
-                thread_id: parent.id,
-                attachments: Vec::new(),
                 turn_id: Some(parent_turn.id),
-                role: Role::User,
-                origin: crate::model::MessageOrigin::User,
-                delivered: false,
-                content: "use a tool".into(),
-                position: 0,
                 agent_id: "agent-1".into(),
+                ..crate::fixtures::new_message(parent.id, Role::User, "use a tool", 0)
             })
             .await
             .unwrap();
         storage
             .create_message(NewMessage {
-                thread_id: parent.id,
-                attachments: Vec::new(),
                 turn_id: Some(parent_turn.id),
-                role: Role::Assistant,
-                origin: crate::model::MessageOrigin::Assistant,
-                delivered: false,
-                content: "done".into(),
-                position: 1,
                 agent_id: "agent-1".into(),
+                ..crate::fixtures::new_message(parent.id, Role::Assistant, "done", 1)
             })
             .await
             .unwrap();
@@ -2987,29 +2903,15 @@ mod tests {
 
         let msg_a = storage
             .create_message(NewMessage {
-                thread_id: parent_a.id,
-                attachments: Vec::new(),
-                turn_id: None,
-                role: Role::User,
-                origin: crate::model::MessageOrigin::User,
-                delivered: false,
-                content: "a".into(),
-                position: 0,
                 agent_id: "agent-1".into(),
+                ..crate::fixtures::new_message(parent_a.id, Role::User, "a", 0)
             })
             .await
             .unwrap();
         let msg_b = storage
             .create_message(NewMessage {
-                thread_id: parent_b.id,
-                attachments: Vec::new(),
-                turn_id: None,
-                role: Role::User,
-                origin: crate::model::MessageOrigin::User,
-                delivered: false,
-                content: "b".into(),
-                position: 0,
                 agent_id: "agent-1".into(),
+                ..crate::fixtures::new_message(parent_b.id, Role::User, "b", 0)
             })
             .await
             .unwrap();

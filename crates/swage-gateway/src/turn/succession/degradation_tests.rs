@@ -499,19 +499,11 @@ async fn continuity_degradation_successor_keeps_established_facts_beside_the_dia
     .await;
     let thread_id = seed_history(&storage, session_id, 8).await;
     storage
-        .append_message(AppendMessage {
-            client_id: None,
+        .append_message(swage_storage::fixtures::append_message(
             thread_id,
-            attachments: vec![],
-            turn_id: None,
-            role: swage_core::Role::User,
-            origin: swage_storage::MessageOrigin::User,
-            delivered: false,
-            content:
-                "CHECKS: compile passed; render passed; fixture validated. Current work: dashboard."
-                    .into(),
-            agent_id: "gateway".into(),
-        })
+            swage_core::Role::User,
+            "CHECKS: compile passed; render passed; fixture validated. Current work: dashboard.",
+        ))
         .await
         .unwrap();
     let (validated_turn, calls) = seed_finished_turn(
@@ -542,15 +534,13 @@ async fn continuity_degradation_successor_keeps_established_facts_beside_the_dia
         .unwrap();
     storage
         .append_message(AppendMessage {
-            client_id: None,
-            thread_id,
-            attachments: vec![],
             turn_id: Some(validated_turn),
-            role: swage_core::Role::Assistant,
             origin: swage_storage::MessageOrigin::Assistant,
-            delivered: false,
-            content: "Fixture work completed.".into(),
-            agent_id: "gateway".into(),
+            ..swage_storage::fixtures::append_message(
+                thread_id,
+                swage_core::Role::Assistant,
+                "Fixture work completed.",
+            )
         })
         .await
         .unwrap();

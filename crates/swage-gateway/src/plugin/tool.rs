@@ -98,6 +98,10 @@ impl Tool for BoundTool {
         self.declaration.parameters.clone()
     }
 
+    fn approval_action_argument(&self) -> Option<&str> {
+        self.declaration.action_argument.as_deref()
+    }
+
     fn requires_device_execution(&self) -> bool {
         true
     }
@@ -132,6 +136,14 @@ impl Tool for PluginTool {
 
     fn parameters(&self) -> Value {
         self.declaration.parameters.clone()
+    }
+
+    /// The argument the plugin's manifest names as saying what a call does,
+    /// so that a plugin's tool is asked about as a built-in of the same
+    /// shape is: one action at a time where the manifest declares one, and
+    /// as a whole where it declares none.
+    fn approval_action_argument(&self) -> Option<&str> {
+        self.declaration.action_argument.as_deref()
     }
 
     /// The isolate lives in the gateway process, so the call never goes to

@@ -345,6 +345,7 @@ impl swage_storage::WorkflowStore for MockStorage {
         _: Uuid,
         _: serde_json::Value,
         _: &str,
+        _: Option<serde_json::Value>,
     ) -> Result<swage_storage::WorkflowJournalRecord, StorageError> {
         unimplemented!()
     }
@@ -377,6 +378,7 @@ impl swage_storage::WorkflowStore for MockStorage {
         _: serde_json::Value,
         _: Option<&str>,
         _: Option<serde_json::Value>,
+        _: std::collections::HashMap<Uuid, serde_json::Value>,
     ) -> Result<bool, StorageError> {
         unimplemented!()
     }
@@ -2403,20 +2405,9 @@ impl ThreadStore for MockStorage {
             let message_id = Uuid::new_v4();
             db.messages.push(swage_storage::Message {
                 id: message_id,
-                client_id: message.client_id,
                 thread_id: branch.child_thread_id,
                 attachments: Vec::new(),
-                turn_id: message.turn_id,
-                role: message.role,
-                origin: message.origin,
-                delivered: message.delivered,
-                history: message.history,
-                content: message.content,
-                position: message.position,
-                agent_id: message.agent_id,
-                tool_call_id: message.tool_call_id,
-                tool_name: message.tool_name,
-                created_at: message.created_at,
+                ..message
             });
         }
         db.thread_branches.push(branch.clone());
@@ -2976,21 +2967,17 @@ impl MessageStore for MockStorage {
 
     async fn create_message(&self, message: NewMessage) -> Result<Message, StorageError> {
         let m = Message {
-            id: Uuid::new_v4(),
-            client_id: None,
-            thread_id: message.thread_id,
             attachments: message.attachments,
             turn_id: message.turn_id,
-            role: message.role,
             origin: message.origin,
             delivered: message.delivered,
-            history: swage_storage::MessageHistory::Replay,
-            content: message.content,
-            position: message.position,
             agent_id: message.agent_id,
-            tool_call_id: None,
-            tool_name: None,
-            created_at: chrono::Utc::now(),
+            ..swage_storage::fixtures::message(
+                message.thread_id,
+                message.role,
+                message.content,
+                message.position,
+            )
         };
         self.db.lock().await.messages.push(m.clone());
         Ok(m)
@@ -3155,21 +3142,19 @@ impl MessageStore for MockStorage {
             .max()
             .map_or(0, |max_position| max_position + 1);
         let created = Message {
-            id: Uuid::new_v4(),
             client_id: message.client_id,
-            thread_id: message.thread_id,
             attachments: message.attachments,
             turn_id: message.turn_id,
-            role: message.role,
             origin: message.origin,
             delivered: message.delivered,
             history,
-            content: message.content,
-            position,
             agent_id: message.agent_id,
-            tool_call_id: None,
-            tool_name: None,
-            created_at: chrono::Utc::now(),
+            ..swage_storage::fixtures::message(
+                message.thread_id,
+                message.role,
+                message.content,
+                position,
+            )
         };
         db.messages.push(created.clone());
         Ok(created)
@@ -3360,6 +3345,8 @@ impl PluginStore for MockStorage {
     async fn record_plugin_revision(
         &self,
         _revision: NewPluginRevision,
+        _: swage_protocol::client::plugin::PluginInstallEnablement,
+        _: Option<Uuid>,
     ) -> Result<PluginRevisionRecord, StorageError> {
         Err(StorageError::QueryFailed(
             "plugin installs are not exercised in turn tests".to_owned(),
@@ -3378,6 +3365,7 @@ impl PluginStore for MockStorage {
         _plugin_name: &str,
         _topic_id: Option<Uuid>,
         _enabled: bool,
+        _: Option<Uuid>,
     ) -> Result<PluginEnablementRecord, StorageError> {
         Err(StorageError::QueryFailed(
             "plugin enablement is not exercised in turn tests".to_owned(),
@@ -4164,14 +4152,15 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
                 self.append_message_with_history(
                     swage_storage::model::AppendMessage {
                         client_id: item.client_id,
-                        thread_id,
                         turn_id: Some(turn.id),
-                        role: Role::User,
                         origin: item.origin,
-                        delivered: false,
-                        content: item.content.clone(),
                         attachments: item.attachments.clone(),
                         agent_id: agent_id.to_string(),
+                        ..swage_storage::fixtures::append_message(
+                            thread_id,
+                            Role::User,
+                            item.content.clone(),
+                        )
                     },
                     swage_storage::MessageHistory::TranscriptOnly,
                 )

@@ -13,7 +13,6 @@ use swage_core::{
     ToolCompletionRequest, ToolCompletionResponse,
 };
 use swage_provider::LlmProvider;
-use swage_storage::model::AppendMessage;
 use swage_storage::store::{MessageStore, ThreadStore};
 use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
@@ -33,26 +32,17 @@ pub(super) async fn seed_history(storage: &MockStorage, session_id: Uuid, count:
         .expect("default thread")
         .id;
     for index in 0..count {
+        let role = if index % 2 == 0 {
+            swage_core::Role::User
+        } else {
+            swage_core::Role::Assistant
+        };
         storage
-            .append_message(AppendMessage {
-                client_id: None,
+            .append_message(swage_storage::fixtures::append_message(
                 thread_id,
-                attachments: Vec::new(),
-                turn_id: None,
-                role: if index % 2 == 0 {
-                    swage_core::Role::User
-                } else {
-                    swage_core::Role::Assistant
-                },
-                origin: if index % 2 == 0 {
-                    swage_storage::MessageOrigin::User
-                } else {
-                    swage_storage::MessageOrigin::Assistant
-                },
-                delivered: false,
-                content: format!("history message {index}"),
-                agent_id: "gateway".to_string(),
-            })
+                role,
+                format!("history message {index}"),
+            ))
             .await
             .expect("seed history over the compaction threshold");
     }

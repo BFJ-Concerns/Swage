@@ -490,9 +490,10 @@ describe("TopicSettingsPage", () => {
       canonical_path: "/work/source", is_missing: true, permissions: ["read", "write"],
       is_trusted: true, is_default: true, created_at: "2026-05-26T10:00:00Z",
     };
-    vi.mocked(topicsApi.listTopicWorkspaces).mockResolvedValue([missing]);
+    const moved = { ...missing, path: "/work/moved", canonical_path: "/work/moved", is_missing: false };
+    vi.mocked(topicsApi.listTopicWorkspaces).mockResolvedValueOnce([missing]).mockResolvedValueOnce([moved]);
     vi.mocked(topicsApi.relinkTopicWorkspace).mockRejectedValueOnce(new Error("folder does not exist"))
-      .mockResolvedValueOnce({ ...missing, path: "/work/moved", canonical_path: "/work/moved", is_missing: false });
+      .mockResolvedValueOnce(moved);
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "workspaces" } });
     await flushUi();
     const input = document.querySelector<HTMLInputElement>('input[aria-label="Replacement path for Source"]')!;
@@ -514,6 +515,10 @@ describe("TopicSettingsPage", () => {
     await flushUi();
     expect(topicsApi.relinkTopicWorkspace).toHaveBeenCalledWith("topic-1", "workspace-1", "/work/moved");
     expect(topicsApi.listTopicWorkspaces).toHaveBeenCalledTimes(2);
+    expect(document.querySelector(".workspace-details")?.textContent).toContain("/work/moved");
+    expect(document.querySelector(".workspace-details")?.textContent).not.toContain("/work/source");
+    expect(document.querySelector('[aria-label="Replacement path for Source"]')).toBeNull();
+    expect(relink.isConnected).toBe(false);
     expect(topicsApi.detachTopicWorkspace).not.toHaveBeenCalled();
   });
 

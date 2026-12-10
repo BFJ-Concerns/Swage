@@ -16,15 +16,8 @@ async fn a_stored_attachment_outside_the_contract_fails_the_history_rebuild() {
     let thread_id = Uuid::new_v4();
     storage
         .append_message(AppendMessage {
-            client_id: None,
-            thread_id,
             attachments: vec![serde_json::json!({"kind": "hologram", "url": "x"})],
-            turn_id: None,
-            role: Role::User,
-            origin: swage_storage::MessageOrigin::User,
-            delivered: false,
-            content: "look".into(),
-            agent_id: "gateway".into(),
+            ..swage_storage::fixtures::append_message(thread_id, Role::User, "look")
         })
         .await
         .unwrap();
@@ -52,30 +45,22 @@ async fn delivered_delegation_results_survive_the_history_rebuild() {
     // model. Pin both halves.
     storage
         .append_message(AppendMessage {
-            client_id: None,
-            thread_id,
-            attachments: Vec::new(),
-            turn_id: None,
-            role: Role::User,
             origin: swage_storage::MessageOrigin::Delegation,
             delivered: true,
-            content: "Delegated agent researcher completed:\nGathered 3 sources.".into(),
-            agent_id: "gateway".into(),
+            ..swage_storage::fixtures::append_message(
+                thread_id,
+                Role::User,
+                "Delegated agent researcher completed:\nGathered 3 sources.",
+            )
         })
         .await
         .unwrap();
     storage
-        .append_message(AppendMessage {
-            client_id: None,
+        .append_message(swage_storage::fixtures::append_message(
             thread_id,
-            attachments: Vec::new(),
-            turn_id: None,
-            role: Role::Tool,
-            origin: swage_storage::MessageOrigin::Tool,
-            delivered: false,
-            content: "orphaned tool row".into(),
-            agent_id: "gateway".into(),
-        })
+            Role::Tool,
+            "orphaned tool row",
+        ))
         .await
         .unwrap();
 
@@ -119,15 +104,9 @@ async fn delivered_material_is_framed_for_the_model_and_an_addressed_brief_is_no
     ] {
         storage
             .append_message(AppendMessage {
-                client_id: None,
-                thread_id,
-                attachments: Vec::new(),
-                turn_id: None,
-                role: Role::User,
                 origin,
                 delivered,
-                content: content.into(),
-                agent_id: "gateway".into(),
+                ..swage_storage::fixtures::append_message(thread_id, Role::User, content)
             })
             .await
             .unwrap();
@@ -173,15 +152,9 @@ async fn a_long_delivered_tool_result_replays_inside_the_whole_frame() {
     ] {
         storage
             .append_message(AppendMessage {
-                client_id: None,
-                thread_id,
-                attachments: Vec::new(),
                 turn_id: Some(turn_id),
-                role,
                 origin,
-                delivered: false,
-                content: content.into(),
-                agent_id: "gateway".into(),
+                ..swage_storage::fixtures::append_message(thread_id, role, content)
             })
             .await
             .unwrap();
@@ -295,15 +268,12 @@ async fn an_interrupted_turns_tool_round_is_settled_at_recovery_and_replayed() {
         .unwrap();
     storage
         .append_message(AppendMessage {
-            client_id: None,
-            thread_id: thread.id,
-            attachments: Vec::new(),
             turn_id: Some(turn.id),
-            role: Role::User,
-            origin: swage_storage::MessageOrigin::User,
-            delivered: false,
-            content: "append the marker, then run the long job".into(),
-            agent_id: "gateway".into(),
+            ..swage_storage::fixtures::append_message(
+                thread.id,
+                Role::User,
+                "append the marker, then run the long job",
+            )
         })
         .await
         .unwrap();
@@ -425,15 +395,9 @@ async fn assistantless_delegated_round_follows_the_delegated_task() {
     for content in ["Inherited Background Context", "Delegated Task"] {
         storage
             .append_message(AppendMessage {
-                client_id: None,
-                thread_id,
-                attachments: Vec::new(),
                 turn_id: Some(turn_id),
-                role: Role::User,
-                origin: swage_storage::MessageOrigin::User,
-                delivered: false,
-                content: content.into(),
                 agent_id: "child".into(),
+                ..swage_storage::fixtures::append_message(thread_id, Role::User, content)
             })
             .await
             .unwrap();

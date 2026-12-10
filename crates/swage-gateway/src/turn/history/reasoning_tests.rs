@@ -10,7 +10,7 @@ use tokio::sync::{Mutex, mpsc};
 use super::*;
 
 use crate::subscription::SubscriptionState;
-use crate::test_support::{CapturingMultiRoundProvider, EchoMockTool};
+use crate::test_support::{CapturingMultiRoundProvider, echo_tool};
 use crate::turn::process_turn;
 
 fn kept(provider: &str, signature: &str) -> NativeReasoning {
@@ -278,7 +278,7 @@ async fn two_turns_returning(
     .await
     .expect("create default thread");
 
-    let tool: Arc<dyn crate::tool::Tool> = Arc::new(EchoMockTool);
+    let tool: Arc<dyn crate::tool::Tool> = Arc::new(echo_tool());
     let done = || StreamChunk::Done {
         finish_reason: None,
     };

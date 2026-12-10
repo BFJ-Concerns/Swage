@@ -11,7 +11,7 @@ use swage_storage::store::{ApprovalStore, ThreadStore, ToolCallStore, TurnStore}
 use super::*;
 
 use crate::test_support::{
-    CapturingMultiRoundProvider, EchoMockTool, MockProvider, MockStorage, SwageHomeGuard,
+    CapturingMultiRoundProvider, MockProvider, MockStorage, SwageHomeGuard, echo_tool,
     make_state_with_capturing_approval_gated_echo, make_state_with_provider_and_root,
 };
 use crate::turn::test_support::{location_question, tool_question};
@@ -172,7 +172,7 @@ async fn concurrent_approval_decisions(websocket: [bool; 2]) {
         config,
         state.active_provider(),
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
         ]),
     );
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -673,7 +673,7 @@ async fn expired_live_waiter(check_turn: bool, websocket: bool) {
         config,
         state.active_provider(),
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
         ]),
     );
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -900,7 +900,7 @@ async fn approval_settlement_round_state(root: &std::path::Path) -> (AppState, U
         config,
         state.active_provider(),
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
         ]),
     );
     (state, session_id)

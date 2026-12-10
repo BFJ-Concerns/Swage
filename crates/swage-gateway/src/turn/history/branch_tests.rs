@@ -152,15 +152,8 @@ async fn append_user(
 ) -> Message {
     storage
         .append_message(AppendMessage {
-            client_id: None,
-            thread_id: thread,
             turn_id: turn,
-            role: Role::User,
-            origin: MessageOrigin::User,
-            content: content.into(),
-            agent_id: "gateway".into(),
-            delivered: false,
-            attachments: Vec::new(),
+            ..swage_storage::fixtures::append_message(thread, Role::User, content)
         })
         .await
         .expect("user message")

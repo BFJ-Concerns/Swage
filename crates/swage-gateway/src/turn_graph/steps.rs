@@ -638,8 +638,9 @@ impl StepRunner {
                 // Stopping the turn drops the wait, which cancels the run.
                 match &self.serving.stop {
                     Some(stop) => tokio::select! {
-                        result = run => result,
+                        biased;
                         () = stop.cancelled() => Err(StepFailure::host("the turn was stopped")),
+                        result = run => result,
                     },
                     None => run.await,
                 }

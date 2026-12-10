@@ -11,7 +11,7 @@ use super::*;
 
 use crate::subscription::SubscriptionState;
 use crate::test_support::{
-    CapturingMultiRoundProvider, EchoMockTool, MultiRoundMockProvider, provider_witness_chunks,
+    CapturingMultiRoundProvider, MultiRoundMockProvider, echo_tool, provider_witness_chunks,
     spawn_rejecting_capture_endpoint,
 };
 use crate::turn::{TurnInput, process_turn};
@@ -915,7 +915,7 @@ async fn a_step_before_the_model_call_is_handed_the_rounds_messages_masked() {
         Arc::new(provider) as Arc<dyn LlmProvider>,
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
         ]),
         None,
         root.path().to_owned(),
@@ -1063,7 +1063,7 @@ async fn a_step_before_the_model_call_edits_what_each_round_sends() {
         Arc::new(provider) as Arc<dyn LlmProvider>,
         swage_config::ResolvedConfig::default(),
         crate::tool::ToolDispatcher::allow_all(vec![
-            Arc::new(EchoMockTool) as Arc<dyn crate::tool::Tool>
+            Arc::new(echo_tool()) as Arc<dyn crate::tool::Tool>
         ]),
         None,
         root.path().to_owned(),
@@ -1338,7 +1338,14 @@ async fn supplied_reasoning_is_sent_or_recorded_as_left_out_from_every_step_site
                 None,
                 root.path().to_owned(),
             );
-            state.replace_provider(crate::startup::create_state_provider(&state, &config).await);
+            state.replace_provider(
+                crate::startup::create_state_provider(
+                    &state,
+                    &config,
+                    &crate::provider_keys::ProviderKeys::new(&state.secret_manager),
+                )
+                .await,
+            );
             let plugin = root.path().join("reasoning-steps");
             std::fs::create_dir_all(&plugin).unwrap();
             // A body is served by the plugin's slot named for the turn
@@ -1514,7 +1521,12 @@ async fn a_context_program_plugin_completes_on_the_turns_own_model() {
     }
     let storage_for_provider: Arc<dyn swage_storage::store::Storage> = storage.clone();
     let secrets = crate::secret::SecretManager::new(storage_for_provider.clone());
-    let runtime = crate::startup::create_provider(&config, &secrets, &storage_for_provider).await;
+    let runtime = crate::startup::create_provider(
+        &config,
+        &crate::provider_keys::ProviderKeys::new(&secrets),
+        &storage_for_provider,
+    )
+    .await;
     let root = tempfile::tempdir().unwrap();
     let state = AppState::new_with_config_root(
         storage.clone(),
