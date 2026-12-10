@@ -562,6 +562,21 @@ impl StepRunner {
         input: Value,
         decode: impl FnOnce(Value) -> Result<T, String>,
     ) -> Result<T, StepFailure> {
+        self.transform_with_record(call, input, async move |value, recorded| {
+            decode(value).map(|decoded| (decoded, recorded))
+        })
+        .await
+    }
+
+    /// Run a transform whose output needs settling before it can be used
+    /// or recorded. The decoder supplies the settled audit value alongside
+    /// the value passed to the next step.
+    pub(crate) async fn transform_with_record<T>(
+        &self,
+        call: StepInvocation<'_>,
+        input: Value,
+        decode: impl AsyncFnOnce(Value, Value) -> Result<(T, Value), String>,
+    ) -> Result<T, StepFailure> {
         let mut implementation = None;
         let mut fallback = None;
         let secrets = StepSecrets::mask(&self.state, input);
@@ -633,13 +648,19 @@ impl StepRunner {
                 Err(StepFailure::host("the kernel has no added step of its own"))
             }
         };
-        let mut recorded = None;
-        let result = value.and_then(|value| {
-            recorded = Some(value.clone());
-            decode(secrets.restore_calls(value))
-                .map_err(|refusal| StepFailure::told(refusal.clone(), refusal))
-        });
-        let mut result = result.map_err(|failure| failure.for_step(&call.step.id));
+        let result = match value {
+            Ok(value) => decode(secrets.restore_calls(value.clone()), value)
+                .await
+                .map_err(|refusal| StepFailure::told(refusal.clone(), refusal)),
+            Err(failure) => Err(failure),
+        };
+        let (mut result, recorded) = match result {
+            Ok((decoded, recorded)) => (Ok(decoded), Ok(recorded)),
+            Err(failure) => {
+                let failure = failure.for_step(&call.step.id);
+                (Err(failure.clone()), Err(failure))
+            }
+        };
         let notice = record_step(
             &self.state,
             call,
@@ -653,10 +674,7 @@ impl StepRunner {
                 failures: self.failures.as_deref(),
                 cancellation: self.serving.stop.as_ref(),
             },
-            match &result {
-                Ok(_) => Ok(recorded.unwrap_or(Value::Null)),
-                Err(failure) => Err(failure.clone()),
-            },
+            recorded,
         )
         .await;
         if let Err(failure) = &mut result {
