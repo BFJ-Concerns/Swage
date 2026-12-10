@@ -22,10 +22,22 @@ use swage_core::ChatMessage;
 /// bytes a provider caches, so a change of wording is read once uncached by
 /// every conversation under way.
 pub fn turn_time_text(began: DateTime<Utc>) -> String {
-    format!(
-        "[Platform note: this message reached you on {}.]",
-        shown(began).format("%A %Y-%m-%d at %H:%M:%S UTC")
-    )
+    shown(began).format(WORDS).to_string()
+}
+
+/// [`turn_time_text`]'s words, as the time is formatted into them.
+const WORDS: &str = "[Platform note: this message reached you on %A %Y-%m-%d at %H:%M:%S UTC.]";
+
+/// The time a message part states, where the part is the time a turn began
+/// as [`stamped`] adds it; `None` for any other part.
+pub fn turn_time_in(part: &swage_core::ContentPart) -> Option<DateTime<Utc>> {
+    let swage_core::ContentPart::Text { text } = part else {
+        return None;
+    };
+    let words = text.strip_prefix(SEPARATOR)?;
+    chrono::NaiveDateTime::parse_from_str(words, WORDS)
+        .ok()
+        .map(|time| time.and_utc())
 }
 
 /// `began` as the words give it, to the second. A clock shown to the second
@@ -119,6 +131,8 @@ mod tests {
             ]
         );
         assert!(message.is_from_person());
+        assert_eq!(turn_time_in(&message.content()[1]), Some(began));
+        assert_eq!(turn_time_in(&message.content()[0]), None);
         let once = opening_stamped(vec![ChatMessage::new(Role::User, "Hello")], began);
         assert_eq!(once[0].content(), message.content());
         assert_eq!(

@@ -163,14 +163,9 @@ async fn each_turn_carries_its_time_and_a_later_turn_repeats_the_earlier_request
         let requests = captured.lock().unwrap();
         let opening = requests.last().unwrap().messages.last().unwrap().clone();
         assert_eq!(opening.role(), Role::User);
-        let text = opening.text_content();
-        let (asked, stamp) = text
-            .split_once("\n\nCurrent time: ")
-            .unwrap_or_else(|| panic!("the opening message carries no time: {text:?}"));
-        assert_eq!(asked, "What time is it?");
-        let time = chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S UTC")
-            .expect("UTC time to the second")
-            .and_utc();
+        assert_eq!(crate::test_support::said(&opening), "What time is it?");
+        let time = crate::test_support::turn_time_of(&opening)
+            .unwrap_or_else(|| panic!("the opening message carries no time: {opening:?}"));
         assert!(
             time >= before && time < after + chrono::Duration::seconds(1),
             "{time} must be at or after {before} and less than one second after {after}"

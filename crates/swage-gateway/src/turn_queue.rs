@@ -1480,13 +1480,7 @@ mod tests {
                     .filter(|message| message.role() == Role::User)
                     // The turn's opening carries the time it began after
                     // what was said.
-                    .map(|message| {
-                        let text = message.text_content();
-                        text.split("\n\nCurrent time: ")
-                            .next()
-                            .unwrap_or_default()
-                            .to_owned()
-                    })
+                    .map(crate::test_support::said)
                     .collect()
             })
             .collect()

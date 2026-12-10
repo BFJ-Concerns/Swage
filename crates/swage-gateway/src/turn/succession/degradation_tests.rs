@@ -421,12 +421,8 @@ async fn a_turn_whose_window_no_longer_shows_a_wall_gets_its_full_history() {
             .messages
             .iter()
             .filter(|message| message.role() != swage_core::Role::System)
-            .map(|message| {
-                // Each turn's opening carries the time it began.
-                let text = message.text_content();
-                let said = text.split("\n\nCurrent time: ").next().unwrap_or_default();
-                (message.role(), said.to_owned())
-            })
+            // Each turn's opening carries the time it began.
+            .map(|message| (message.role(), crate::test_support::said(message)))
             .collect();
     assert_eq!(
         conversation, unsuccessed,

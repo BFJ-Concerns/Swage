@@ -9,7 +9,7 @@ use swage_protocol::client::workflow::{
 };
 use swage_storage::{
     AgentDefinitionStore, AuditStore, ContextSnapshotStore, NewWorkflowRun, SessionStore,
-    SqliteStorage, Storage, TaskDefinitionStore, TopicStore, TurnStore, WorkflowStore,
+    SqliteStorage, Storage, TaskDefinitionStore, ThreadStore, TopicStore, TurnStore, WorkflowStore,
 };
 use swage_workflow::{
     AgentCallRequest, AgentSessionRef, ResolvedWorkerPlacement, WorkflowHostError,
@@ -755,12 +755,23 @@ async fn workflow_journal_preserves_and_recomposes_call_scoped_context() {
             .iter_mut()
             .find(|element| element["name"] == "history")
             .expect("history element");
+        let thread = storage
+            .list_by_session(result.session_id.expect("session id"))
+            .await
+            .expect("call threads")
+            .remove(0);
+        let turn = storage
+            .list_turns_by_thread(thread.id)
+            .await
+            .expect("call turns")
+            .remove(0);
+        let time = swage_context::turn_time::turn_time_text(turn.created_at);
         let text = history["full_text"].as_str().expect("history text");
-        let (before, after) = text
-            .split_once("Current time: ")
-            .expect("the call's opening carries its time");
-        let after = &after["2026-01-01 00:00:00 UTC".len()..];
-        history["full_text"] = Value::String(format!("{before}Current time: <call time>{after}"));
+        assert!(
+            text.contains(&time),
+            "the call's opening carries its time: {text}"
+        );
+        history["full_text"] = Value::String(text.replace(&time, "<call time>"));
         reports.push(report);
     }
     assert_ne!(
@@ -2281,9 +2292,7 @@ async fn declared_fallback_model_retries_only_before_output_and_records_the_serv
             requests[0]
                 .messages
                 .iter()
-                .filter(|message| {
-                    message.text_content().split("\n\nCurrent time: ").next() == Some("answer")
-                })
+                .filter(|message| { crate::test_support::said(message) == "answer" })
                 .count(),
             1,
             "an unknown primary must pass the original prompt to its fallback exactly once"
@@ -2376,9 +2385,7 @@ async fn declared_fallback_model_retries_only_before_output_and_records_the_serv
             requests[1]
                 .messages
                 .iter()
-                .filter(|message| {
-                    message.text_content().split("\n\nCurrent time: ").next() == Some("answer")
-                })
+                .filter(|message| { crate::test_support::said(message) == "answer" })
                 .count(),
             1,
             "the fallback must reuse the primary prompt rather than append it again"

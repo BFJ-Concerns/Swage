@@ -147,7 +147,7 @@ async fn an_image_attachment_is_recorded_and_reaches_the_provider_as_a_content_p
         .split_last()
         .expect("the message carries parts");
     assert!(
-        matches!(stamp, ContentPart::Text { text } if text.starts_with("\n\nCurrent time: ")),
+        swage_context::turn_time::turn_time_in(stamp).is_some(),
         "{stamp:?}"
     );
     assert_eq!(

@@ -868,9 +868,7 @@ async fn step_failure_reports_on_the_reply_and_preserves_the_fallback() {
                 let parts = message
                     .content()
                     .iter()
-                    .filter(|part| {
-                        !matches!(part, swage_core::ContentPart::Text { text } if text.starts_with("\n\nCurrent time: "))
-                    })
+                    .filter(|part| swage_context::turn_time::turn_time_in(part).is_none())
                     .cloned()
                     .collect();
                 let message = swage_core::ChatMessage::new_parts(message.role(), parts);
