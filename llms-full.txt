@@ -1926,8 +1926,10 @@ Settings discovery and a plugin adapter's `models()` both return.
   `off_level` an optional string, carried
   by `Protocol::carries_effort_parameters` (`openai`, `openrouter`).
   `EffortCapability::Switch` resolves to `EffortControl::Disabled` for `off`
-  and `EffortControl::Enabled` otherwise; `carries_effort` admits it only
-  with a switch field. `levels_served_as_asked` gives a switch `[off]`
+  and `EffortControl::Enabled` otherwise; `carries_effort` admits it on
+  `openai` only with a switch field, and on `openrouter` without one, where
+  `ProviderConfig::with_own_reasoning_switch` (set by `concrete_provider`)
+  has `chat_effort_fields` write `Enabled` as `reasoning: {enabled: true}`. `levels_served_as_asked` gives a switch `[off]`
   alone, and `ResolvedEffort::served_level` is `None` for `Enabled` as for
   `Omitted`: the workflow attempt record and the `minEffort` check
   (`workflow/agent_call.rs`) read it, so a switched-on request counts as

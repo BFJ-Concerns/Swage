@@ -280,6 +280,10 @@ pub struct ProviderConfig {
     /// Whether requests ask the model for short replies, as the model's
     /// configuration answers it.
     pub(crate) asks_for_short_replies: bool,
+    /// Whether the endpoint switches reasoning on through its own
+    /// `reasoning.enabled` field (OpenRouter), where the model names no
+    /// switch field of its own.
+    pub(crate) switches_reasoning_itself: bool,
 }
 
 impl ProviderConfig {
@@ -298,6 +302,7 @@ impl ProviderConfig {
             accepts_supplied_reasoning: false,
             reads_images: false,
             asks_for_short_replies: false,
+            switches_reasoning_itself: false,
         }
     }
 
@@ -312,6 +317,7 @@ impl ProviderConfig {
             accepts_supplied_reasoning: false,
             reads_images: false,
             asks_for_short_replies: false,
+            switches_reasoning_itself: false,
         }
     }
 
@@ -354,6 +360,14 @@ impl ProviderConfig {
     #[must_use]
     pub fn with_short_replies(mut self, asked: bool) -> Self {
         self.asks_for_short_replies = asked;
+        self
+    }
+
+    /// Set whether the endpoint switches reasoning on through its own
+    /// `reasoning.enabled` field, as OpenRouter's does.
+    #[must_use]
+    pub fn with_own_reasoning_switch(mut self, switches: bool) -> Self {
+        self.switches_reasoning_itself = switches;
         self
     }
 
@@ -492,6 +506,7 @@ impl
             accepts_supplied_reasoning: model.accepts_supplied_reasoning(&provider.protocol).answer,
             reads_images: model.reads_images(&provider.protocol).answer,
             asks_for_short_replies: model.asks_for_short_replies(provider).answer,
+            switches_reasoning_itself: provider.protocol == swage_config::Protocol::OpenRouter,
         })
     }
 }

@@ -295,6 +295,7 @@ impl ModelEndpointConfig {
         self.capabilities.effort == Some(swage_core::EffortCapability::Switch)
             && self.capabilities.effort_parameters.is_none()
             && protocol.carries_effort_parameters()
+            && !protocol.carries_effort(&swage_core::EffortCapability::Switch, None)
     }
 
     /// The effort control the owner's own row gives the model on
@@ -488,7 +489,8 @@ impl Protocol {
     /// whatever its shape. A capability the adapter would drop is one the
     /// product cannot honour.
     /// A switch-only control is carried by a Chat Completions adapter
-    /// where `parameters` name the field that switches it.
+    /// where `parameters` name the field that switches it, and on
+    /// OpenRouter, whose endpoint takes `reasoning.enabled`, without one.
     pub fn carries_effort(
         &self,
         capability: &swage_core::EffortCapability,
@@ -498,7 +500,10 @@ impl Protocol {
 
         match (self, capability) {
             (_, EffortCapability::None) | (Self::Plugin, _) => true,
-            (Self::OpenAi | Self::OpenRouter, EffortCapability::Switch) => {
+            // OpenRouter switches reasoning through its own
+            // `reasoning.enabled` where the model names no field.
+            (Self::OpenRouter, EffortCapability::Switch) => true,
+            (Self::OpenAi, EffortCapability::Switch) => {
                 parameters.is_some_and(|parameters| parameters.switch.is_some())
             }
             (
@@ -1347,6 +1352,40 @@ pub use swage_protocol::client::settings_section::HierarchyLevel;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A switch a listing gives with no request field is served on
+    /// OpenRouter, whose endpoint takes `reasoning.enabled`, and on a plain
+    /// Chat Completions endpoint only once a field is named for it.
+    #[test]
+    fn a_listed_switch_without_a_field_is_served_where_the_endpoint_switches_itself() {
+        let mut model = ModelEndpointConfig {
+            listed: ListedCapabilities {
+                effort: Some(swage_core::EffortCapability::Switch),
+                ..ListedCapabilities::default()
+            },
+            ..ModelEndpointConfig::default()
+        };
+        assert_eq!(
+            model.served_effort(&Protocol::OpenRouter),
+            swage_core::EffortCapability::Switch
+        );
+        assert_eq!(
+            model.served_effort(&Protocol::OpenAi),
+            swage_core::EffortCapability::None
+        );
+        model.capabilities.effort_parameters = Some(EffortParameters {
+            level: None,
+            switch: Some(swage_protocol::client::settings::RequestParameter {
+                key: "enable_thinking".into(),
+                placement: swage_protocol::client::settings::ParameterPlacement::ChatTemplateKwargs,
+            }),
+            off_level: None,
+        });
+        assert_eq!(
+            model.served_effort(&Protocol::OpenAi),
+            swage_core::EffortCapability::Switch
+        );
+    }
 
     /// A listing that says the model does not reason answers that it takes
     /// no supplied reasoning; one that says it reasons leaves the protocol

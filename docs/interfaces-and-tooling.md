@@ -614,7 +614,7 @@ specific first; a value one format gives is not replaced by another:
 |---|---|---|
 | llama-swap model metadata | `meta.llamaswap` on each entry | `name`; `input` (a list naming `image` for a model that reads images; one without `text` marks a model that answers no chat); `type` (`embedding`, `rerank`, `asr`, `tts` and the like mark a model that answers no chat); `context`; `output`; `tools`; `reasoning` (false for a model that does not reason); `reasoning_levels` (a list, or one comma-separated string); `reasoning_default`; `reasoning_key`, the chat-template field the level goes in; `reasoning_toggle`, the chat-template field that switches reasoning on or off; `reasoning_replay` (`always`, `tool_rounds` or `never`) |
 | OpenRouter | `architecture`, `top_provider`, `supported_parameters` and `reasoning` on each entry | Images from `architecture.input_modalities`; tools from `supported_parameters` naming `tools`; context window and output limit from `top_provider.context_length` and `top_provider.max_completion_tokens`; levels and the default level from `reasoning.supported_efforts` and `reasoning.default_effort`, switchable off unless `reasoning.mandatory` is true; a model with no text among `architecture.output_modalities` (or after the `->` of `architecture.modality`) or `input_modalities` answers no chat |
-| A listing that says a model reasons and names no levels | Chutes's `supported_features` or OpenRouter's `supported_parameters` naming `reasoning`, or Phala's `reasoning.default_enabled` | That the model reasons, with a reasoning switch unless `reasoning.mandatory` is true. The switch is carried only once a request field for it is named, by the owner or a listing |
+| A listing that says a model reasons and names no levels | Chutes's `supported_features` or OpenRouter's `supported_parameters` naming `reasoning`, or Phala's `reasoning.default_enabled` | That the model reasons, with a reasoning switch unless `reasoning.mandatory` is true. On an `openrouter` provider the switch goes in OpenRouter's own `reasoning.enabled`; on an `openai` one, which documents no such field, it is carried only once a request field for it is named, by the owner or a listing |
 | Any OpenAI-compatible server | The entry itself | `name`, the context window from `context_length`, `context_window` or `max_model_len`, and the model's kind from `type` where a server names it (`chat`, `language` or `code` answer chat; `embedding`, `rerank`, `transcribe`, `moderation`, `image` and the like do not) |
 
 Effort levels are read by Swage's names (`minimal`, `low`, `medium`,
@@ -742,6 +742,9 @@ Each field sits at the top level of the request body or inside its
 on or off has a switch-only control (`control = "switch"`): every level but
 `off` switches it on at the model's own depth, and `off` switches it off.
 Its turns record the control as switched on, noting that no level was sent.
+On an `openrouter` provider a switch whose model names no field of its own
+is switched on through OpenRouter's `reasoning.enabled`, and switched off
+as a level, with `none` in `reasoning_effort`.
 Since a switched-on model serves none of the named levels, Settings and the
 `model_list` tool offer only `off` for it, a workflow call's attempt records
 no level for it, and a call's `minEffort` refuses it unless the floor is
