@@ -22,7 +22,7 @@ use crate::workflow::run_projection::get_run;
 use crate::workflow::start::{source_hash, start_inline_run};
 use crate::workflow::test_support::{
     ScriptedRecordingProvider, WorkflowTestApi, scripted_text_output, wait_for_run_state,
-    wait_for_terminal, workflow_journey, workflow_worker_test_config,
+    wait_for_terminal, workflow_journey, workflow_test_config,
 };
 
 struct OrderedFailingProvider {
@@ -402,7 +402,7 @@ async fn concurrent_failures_attribute_handover_to_the_terminal_call() {
                 run_id: Arc::clone(&run_id),
                 concurrent_entered: Arc::new(Notify::new()),
             }),
-            workflow_worker_test_config(),
+            workflow_test_config(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
             root.path().to_path_buf(),

@@ -963,18 +963,37 @@ fn shipped_skill_read_root(ctx: &dyn ToolContext) -> Option<PathBuf> {
 }
 
 /// The file that places what stands around provider calls
-/// (`swage_config::ProviderCallPlacement`). No grant opens it to a write,
-/// the data root's included, so a tool can neither place a wrapper nor take
-/// one off. A placement file that links elsewhere is read from where it
-/// leads, and a write target is compared once resolved, so the file is
-/// named as it resolves wherever it exists.
+/// (`swage_config::ProviderCallPlacement`), at its path under the resolved
+/// data root, whether or not it exists. No grant opens it to a write, the
+/// data root's included, so a tool can neither place a wrapper nor take one
+/// off: a write target is compared once resolved, so the path is refused by
+/// any name that resolves to it, and a target that is the same file under
+/// another name is refused by [`is_provider_call_placement`].
 fn provider_call_placement_file(ctx: &dyn ToolContext) -> Option<PathBuf> {
     let gateway = ctx
         .as_any()
         .downcast_ref::<crate::tool_executor::GatewayToolContext>()?;
     let data_root = canonical_existing_root(&gateway.app_state()?.config_root).ok()?;
-    let placement = swage_config::ProviderCallPlacement::path(&data_root);
-    Some(std::fs::canonicalize(&placement).unwrap_or(placement))
+    Some(swage_config::ProviderCallPlacement::path(&data_root))
+}
+
+/// Whether `path` is the placement file: its path, or the same file under
+/// another name (a hard link).
+fn is_provider_call_placement(placement: &Path, path: &Path) -> bool {
+    if path == placement {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let (Ok(placed), Ok(target)) = (
+            std::fs::symlink_metadata(placement),
+            std::fs::metadata(path),
+        ) {
+            return placed.dev() == target.dev() && placed.ino() == target.ino();
+        }
+    }
+    false
 }
 
 /// Only the artefact subtree confers read authority. A linked output directory
@@ -1002,7 +1021,8 @@ fn require_runtime_read_only(
             ),
         });
     }
-    if provider_call_placement_file(ctx).is_some_and(|file| path == file) {
+    if provider_call_placement_file(ctx).is_some_and(|file| is_provider_call_placement(&file, path))
+    {
         return Err(ToolError::ExecutionFailed {
             name: tool_name.to_owned(),
             message: format!(

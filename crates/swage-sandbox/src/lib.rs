@@ -16,6 +16,8 @@ mod config;
 pub mod egress;
 mod environment;
 mod fallback;
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod fixtures;
 pub mod ipc;
 mod landlock;
 mod process;

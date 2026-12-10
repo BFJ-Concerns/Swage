@@ -107,7 +107,9 @@ pub fn new_message(
     }
 }
 
-/// A text message record with a fresh identity, eligible for history replay.
+/// A text message record with a fresh identity, marked for history replay.
+/// It carries no tool call id, so a `Role::Tool` record built here is dropped
+/// when history is rebuilt; a replayed tool result needs its call's id set.
 pub fn message(thread_id: Uuid, role: Role, content: impl Into<String>, position: i32) -> Message {
     Message {
         id: Uuid::new_v4(),

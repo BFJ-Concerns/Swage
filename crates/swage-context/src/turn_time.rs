@@ -69,23 +69,32 @@ fn stamp(began: DateTime<Utc>) -> String {
     format!("{SEPARATOR}{}", turn_time_text(began))
 }
 
-/// `history` with the message at `opening`, where that is a person's
-/// message that does not already carry it, carrying the time the turn it
-/// opens began.
-pub fn opening_stamped(
+/// `message` carrying the time `began` in place of any turn time it
+/// carried.
+pub fn restamped(message: ChatMessage, began: DateTime<Utc>) -> ChatMessage {
+    message
+        .without_parts(|part| turn_time_in(part).is_some())
+        .with_text_part(stamp(began))
+}
+
+/// `history` with each user-role message from `first` on that does not
+/// already carry it carrying the time the turn they were sent in began:
+/// material handed down with a task as well as the task, as the history
+/// rebuild dates every message stored with a turn.
+pub fn turn_stamped(
     mut history: Vec<ChatMessage>,
-    opening: usize,
+    first: usize,
     began: DateTime<Utc>,
 ) -> Vec<ChatMessage> {
     let stamp = stamp(began);
-    let Some(message) = history.get_mut(opening) else {
-        return history;
-    };
-    let carries = message.content().last().is_some_and(
-        |part| matches!(part, swage_core::ContentPart::Text { text } if *text == stamp),
-    );
-    if message.is_from_person() && !carries {
-        *message = message.clone().with_text_part(stamp);
+    for message in history.iter_mut().skip(first) {
+        let carries = message.content().last().is_some_and(
+            |part| matches!(part, swage_core::ContentPart::Text { text } if *text == stamp),
+        );
+        let sent = message.role() == swage_core::Role::User && !message.carries_tool_result();
+        if sent && !carries {
+            *message = message.clone().with_text_part(stamp.clone());
+        }
     }
     history
 }
@@ -136,11 +145,15 @@ mod tests {
         assert!(message.is_from_person());
         assert_eq!(turn_time_in(&message.content()[1]), Some(began));
         assert_eq!(turn_time_in(&message.content()[0]), None);
-        let once = opening_stamped(vec![ChatMessage::new(Role::User, "Hello")], 0, began);
+        let once = turn_stamped(vec![ChatMessage::new(Role::User, "Hello")], 0, began);
         assert_eq!(once[0].content(), message.content());
         assert_eq!(
-            opening_stamped(once.clone(), 0, began)[0].content(),
+            turn_stamped(once.clone(), 0, began)[0].content(),
             message.content()
         );
+        let later = began + chrono::Duration::minutes(5);
+        let retried = restamped(message, later);
+        assert_eq!(retried.content().len(), 2);
+        assert_eq!(turn_time_in(&retried.content()[1]), Some(later));
     }
 }

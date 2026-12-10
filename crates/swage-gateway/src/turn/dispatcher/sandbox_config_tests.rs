@@ -274,6 +274,8 @@ fn a_grant_equal_to_a_masked_path_is_carried_beside_its_mask() {
         policy.write_paths
     );
 
+    // A data root holds its placement file from the gateway's start.
+    swage_config::ProviderCallPlacement::settle(&data_root).unwrap();
     let at_root = AgentConfig::new("worker").with_tool_root(
         &data_root,
         vec![data_root.clone()],
@@ -865,19 +867,35 @@ fn the_placement_around_provider_calls_is_never_writable_in_the_sandbox() {
     assert!(elsewhere.masked_paths.contains(&sandbox_path(&data_root)));
     assert!(!elsewhere.read_only_paths.contains(&placement));
 
-    // A placement file that links into a granted directory holds the file
-    // it leads to read-only, which is the one the gateway reads.
+    // Where nothing can be held at the path — the file is missing, is a
+    // link, or has a second name a command could write it through — a
+    // command granted the data root is not started; one granted elsewhere
+    // still is.
+    let refused = |what: &str| {
+        let agent_config = AgentConfig::new("worker").with_tool_root(
+            &data_root,
+            vec![data_root.clone()],
+            crate::turn::ToolRootSource::ManagedScratch,
+        );
+        let error = build_sandbox_config(
+            &agent_config,
+            None,
+            &roots,
+            &swage_config::ResolvedConfig::default(),
+        )
+        .expect_err(what);
+        assert!(error.to_string().contains(what), "{error}");
+        policy_with_root(&project);
+    };
     let linked = project.join("placed.toml");
     std::fs::write(&linked, "wrappers = []\n").unwrap();
     std::fs::remove_file(&placement).unwrap();
     std::os::unix::fs::symlink(&linked, &placement).unwrap();
-    let linked = sandbox_path(&linked.canonicalize().unwrap());
-    let through_link = policy_with_root(&project);
-    assert!(
-        through_link.read_only_paths.contains(&linked),
-        "{:?}",
-        through_link.read_only_paths
-    );
+    refused("is a link");
+    std::fs::remove_file(&placement).unwrap();
+    refused("is missing");
+    std::fs::hard_link(&linked, &placement).unwrap();
+    refused("has another name");
 }
 
 /// The network a sandboxed command reaches follows the setting: the host's
@@ -891,6 +909,10 @@ fn the_sandbox_shares_the_host_network_unless_the_setting_confines_it() {
         data_root: workspace.path().join("data-root"),
         environment: Default::default(),
     };
+    // The grant reaches the data root, which holds its placement file from
+    // the gateway's start.
+    std::fs::create_dir_all(&roots.data_root).unwrap();
+    swage_config::ProviderCallPlacement::settle(&roots.data_root).unwrap();
     let agent_config = AgentConfig::new("worker").with_tool_root(
         workspace.path(),
         vec![workspace.path().to_path_buf()],

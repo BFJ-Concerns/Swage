@@ -38,8 +38,12 @@ impl From<ProviderMessage> for ChatMessage {
 /// within that shape, or text the step wrote under a conversational role.
 /// Reasoning is supplied only for what the model said, and never beside the
 /// model's own reasoning for the same message, which a provider would read
-/// as one account. Empty supplied reasoning is none. A refusal reads after
-/// the message's position, as "message 3 is …".
+/// as one account. Empty supplied reasoning is none. Whether a user message
+/// is delivered material ([`ChatMessage::is_delivered`]) is as the step
+/// says, in either shape: a message handed back keeps the mark it came
+/// with, and the step alone knows whether text it wrote is someone's
+/// message to the agent. The mark is taken on a user message only. A
+/// refusal reads after the message's position, as "message 3 is …".
 pub fn step_message(
     message: swage_protocol::plugin::isolate::StepMessage,
 ) -> Result<ChatMessage, String> {
@@ -50,8 +54,20 @@ pub fn step_message(
             role,
             content,
             supplied_reasoning,
-        } => ChatMessage::new(role.into(), content).with_supplied_reasoning(supplied_reasoning),
+            delivered,
+        } => {
+            let mut message =
+                ChatMessage::new(role.into(), content).with_supplied_reasoning(supplied_reasoning);
+            message.0.delivered = delivered;
+            message
+        }
     };
+    if message.0.delivered && message.role() != Role::User {
+        return Err(format!(
+            "is a {} message marked as delivered: only a user message is delivered material",
+            message.role()
+        ));
+    }
     if message
         .0
         .supplied_reasoning
@@ -164,6 +180,7 @@ impl ChatMessage {
             tool_replay: None,
             reasoning: Vec::new(),
             supplied_reasoning: None,
+            delivered: false,
         })
     }
 
@@ -184,6 +201,7 @@ impl ChatMessage {
             tool_replay: Some(replay),
             reasoning: Vec::new(),
             supplied_reasoning: None,
+            delivered: false,
         })
     }
 
@@ -207,6 +225,7 @@ impl ChatMessage {
             tool_replay: None,
             reasoning: Vec::new(),
             supplied_reasoning: None,
+            delivered: false,
         })
     }
 
@@ -231,6 +250,7 @@ impl ChatMessage {
             tool_replay: None,
             reasoning: Vec::new(),
             supplied_reasoning: None,
+            delivered: false,
         })
     }
 
@@ -249,7 +269,15 @@ impl ChatMessage {
             tool_replay: None,
             reasoning: Vec::new(),
             supplied_reasoning: None,
+            delivered: false,
         })
+    }
+
+    /// This message without the content parts `drop` picks out.
+    #[must_use]
+    pub fn without_parts(mut self, drop: impl Fn(&ContentPart) -> bool) -> Self {
+        self.0.content.retain(|part| !drop(part));
+        self
     }
 
     /// This message with `text` as a further part after its content.
@@ -386,16 +414,38 @@ impl ChatMessage {
         self
     }
 
+    /// Whether this user-role message is material delivered to the agent — a
+    /// delegated agent's result, a notice from the platform — and not
+    /// someone's message to it. The role cannot say so, since a provider
+    /// accepts such material on no other. Whoever builds a user-role
+    /// message from a record of how it arrived marks it
+    /// ([`with_delivered`](Self::with_delivered)); no provider is sent the
+    /// mark.
+    pub fn is_delivered(&self) -> bool {
+        self.0.delivered
+    }
+
+    /// This message, marked or not as delivered material
+    /// ([`is_delivered`](Self::is_delivered)). Only a user-role message
+    /// takes the mark: every other role already says who its message is
+    /// from, so one under another role stays unmarked.
+    #[must_use]
+    pub fn with_delivered(mut self, delivered: bool) -> Self {
+        self.0.delivered = delivered && self.0.role == Role::User;
+        self
+    }
+
+    /// Whether a person sent this message: a user-role message that is
+    /// neither a tool result replayed in that role nor delivered material
+    /// ([`is_delivered`](Self::is_delivered)). A conversation cut down to
+    /// fit keeps from one on, so that it opens where a person spoke.
+    pub fn is_from_person(&self) -> bool {
+        self.0.role == Role::User && !self.carries_tool_result() && !self.0.delivered
+    }
+
     /// Whether this message carries a tool's result, in either stored shape:
     /// a tool-role message answering a call id, or the user-role message a
     /// tool round's results are replayed in.
-    /// Whether a person sent this message: a user-role message that is not
-    /// a tool result replayed in that role. A conversation cut down to fit
-    /// keeps from one on, so that it opens where a person spoke.
-    pub fn is_from_person(&self) -> bool {
-        self.0.role == Role::User && !self.carries_tool_result()
-    }
-
     pub fn carries_tool_result(&self) -> bool {
         self.0.role == Role::Tool
             || self.0.tool_call_id.is_some()
@@ -901,6 +951,55 @@ mod tests {
         assert_eq!(sanitized[0].role(), Role::Assistant);
         assert_eq!(sanitized[1].role(), Role::Tool);
         assert_eq!(sanitized[1].tool_call_id(), Some("call_a"));
+    }
+
+    /// A user-role message says whether it is delivered material, and one
+    /// that is was not sent by a person. The mark crosses to a step and
+    /// back in either shape a step returns, and no other role takes it.
+    #[test]
+    fn delivered_material_is_marked_on_a_user_message_only() {
+        let request = ChatMessage::new(Role::User, "Summarise the report.");
+        assert!(request.is_from_person());
+        assert!(
+            serde_json::to_value(&request)
+                .expect("a message")
+                .get("delivered")
+                .is_none()
+        );
+
+        let result =
+            ChatMessage::new(Role::User, "The report runs to nine pages.").with_delivered(true);
+        assert!(result.is_delivered());
+        assert!(!result.is_from_person());
+
+        let handed = serde_json::to_value(&result).expect("a message");
+        assert_eq!(handed["delivered"], true);
+        let returned = step_message_value(&handed).expect("a whole delivered message");
+        assert_eq!(returned, result);
+
+        let written = step_message_value(&serde_json::json!({
+            "role": "user",
+            "content": "Reference: the style guide.",
+            "delivered": true,
+        }))
+        .expect("delivered text");
+        assert!(written.is_delivered());
+        let asked = step_message_value(&serde_json::json!({
+            "role": "user",
+            "content": "Go on.",
+        }))
+        .expect("a request as text");
+        assert!(asked.is_from_person());
+
+        let reply = ChatMessage::new(Role::Assistant, "Done.").with_delivered(true);
+        assert!(!reply.is_delivered());
+        let refusal = step_message_value(&serde_json::json!({
+            "role": "assistant",
+            "content": "Done.",
+            "delivered": true,
+        }))
+        .expect_err("a delivered assistant message");
+        assert!(refusal.contains("only a user message"), "{refusal}");
     }
 
     /// Reasoning a step supplies rides on the assistant message it is for,

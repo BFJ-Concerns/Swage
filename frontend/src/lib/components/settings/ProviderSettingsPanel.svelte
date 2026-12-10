@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { discoverModels, fetchProviderSecrets, fetchProviderSignIn, signOutProvider, startProviderSignIn } from "../../api/settings";
-  import { listPlugins, listProviderCallWrappers } from "../../api/plugins";
+  import { readPluginListing } from "../../api/plugins";
   import type { ProviderCallPlacement } from "../../protocol/ProviderCallPlacement";
   import type { ModelSettings, ProviderSettings, SettingsResponse } from "../../types";
   import type { ProviderSignInState } from "../../protocol/ProviderSignInState";
@@ -91,11 +91,18 @@
   // configured adapter missing from the list may yet be installed.
   let adapterListing = $state<"loading" | "failed" | "loaded">("loading");
 
-  async function loadAdapters(): Promise<void> {
+  // What stands around every provider call: shown, never edited here, and
+  // unknown until the listing is read.
+  let providerCalls = $state<ProviderCallPlacement | null>(null);
+  // The adapters and what stands around every provider call come from one
+  // reading of the installed plugins; where it fails, both are unknown and
+  // the panel says so with a way to read again.
+  async function loadPluginListing(): Promise<void> {
     adapterListing = "loading";
     try {
+      const listing = await readPluginListing();
       const choices = new Map<string, ProviderAdapterChoice>();
-      for (const plugin of await listPlugins()) {
+      for (const plugin of listing.plugins) {
         for (const provider of plugin.provides.providers ?? []) {
           const location = `providers.${provider}`;
           const shared = plugin.variant_of.includes(location);
@@ -107,22 +114,12 @@
         }
       }
       adapters = [...choices.values()];
+      providerCalls = listing.provider_calls;
       adapterListing = "loaded";
     } catch {
       adapters = [];
+      providerCalls = null;
       adapterListing = "failed";
-    }
-  }
-  // What stands around every provider call: shown, never edited here.
-  let providerCalls = $state<ProviderCallPlacement>({ file: "", wrappers: [] });
-
-  async function loadProviderCalls(): Promise<void> {
-    try {
-      providerCalls = await listProviderCallWrappers();
-    } catch {
-      // The same listing feeds the adapters, whose failure the panel shows
-      // with a way to retry; that retry reads this again.
-      providerCalls = { file: "", wrappers: [] };
     }
   }
   const providerIds = $derived(Object.keys(settings.providers).sort());
@@ -130,8 +127,7 @@
   const modelIds = $derived(Object.keys(settings.models).filter((id) => settings.models[id].offered !== false).sort());
   const defaultModel = $derived(settings.models[settings.default_model] ?? null);
   onMount(() => {
-    void loadAdapters();
-    void loadProviderCalls();
+    void loadPluginListing();
     const focused = focusProvider && settings.providers[focusProvider] ? focusProvider : null;
     selectedProvider = focused || settings.default_provider || providerIds[0] || "";
     if (selectedProvider) void loadModels();
@@ -458,11 +454,13 @@
 </script>
 
 <div class="provider-settings-surface">
-  <ProviderCallWrappers placement={providerCalls} />
+  {#if providerCalls}
+    <ProviderCallWrappers placement={providerCalls} />
+  {/if}
   <ProviderDefaultModel models={settings.models} providerName={providerDisplayName} {modelIds} defaultModel={settings.default_model} automatic={!!settings.default_model_automatic} onselect={setDefaultModel} />
   <ProviderCreation kinds={offeredKinds} {adapters} onpick={pickProviderKind} onconnect={commitEndpointProvider} onclearerror={() => error = null} />
   {#if adapterListing === "failed"}
-    <p role="status">Could not list installed plugins. <button type="button" class="opt" onclick={() => { void loadAdapters(); void loadProviderCalls(); }}>Retry</button></p>
+    <p role="status">Could not list installed plugins or what stands around provider calls. <button type="button" class="opt" onclick={() => void loadPluginListing()}>Retry</button></p>
   {/if}
 
 {#each providerIds as id, ix (id)}

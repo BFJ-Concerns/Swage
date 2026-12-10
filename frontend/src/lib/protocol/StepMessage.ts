@@ -13,5 +13,16 @@ import type { TextRole } from "./TextRole";
  * record says why. A message that also carries the model's own `reasoning`
  * cannot take supplied reasoning: clear `reasoning` to supply it in its
  * place.
+ *
+ * A user message may carry `delivered: true`, in either shape: it is
+ * material delivered to the agent, such as a delegated agent's result or
+ * a notice, and not someone's message to it. A message the step received
+ * carries the mark where the host holds it, and keeps it when handed back
+ * as it came. A step marks a user message it writes that nobody sent the
+ * agent, such as reference material it placed in the conversation, and
+ * leaves a request unmarked. When the conversation is cut down to fit,
+ * it is kept from an unmarked user message on, and a summary keeps such a
+ * message as the request it serves. The mark is refused on a message
+ * under another role.
  */
-export type StepMessage = ProviderMessage | { role: TextRole, content: string, supplied_reasoning?: string | null, };
+export type StepMessage = ProviderMessage | { role: TextRole, content: string, supplied_reasoning?: string | null, delivered?: boolean, };

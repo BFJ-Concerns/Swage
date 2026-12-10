@@ -504,8 +504,8 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
                 .iter()
                 .map(|message| stamped(message))
                 .collect::<Vec<_>>(),
-            [true, false],
-            "the first message the turn stored carries its time"
+            [true, true],
+            "each message the turn stored carries its time"
         );
     }
 

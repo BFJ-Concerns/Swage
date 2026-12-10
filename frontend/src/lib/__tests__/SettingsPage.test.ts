@@ -21,7 +21,9 @@ import * as skillsApi from "../api/skills";
 import * as workflowApi from "../api/workflows";
 import * as operatorApi from "../api/operator";
 import * as pluginsApi from "../api/plugins";
+import type { PluginListResponse } from "../protocol/PluginListResponse";
 import type { PluginSummary } from "../protocol/PluginSummary";
+import type { ProviderCallPlacement } from "../protocol/ProviderCallPlacement";
 import { makeSchedule } from "./fixtures/schedules";
 
 const protocolDefaults = {
@@ -71,7 +73,7 @@ vi.mock("../api/workflows", () => ({
 
 vi.mock("../api/plugins", () => ({
   listPlugins: vi.fn(async () => []),
-  listProviderCallWrappers: vi.fn(async () => ({ file: "", wrappers: [] })),
+  readPluginListing: vi.fn(async () => ({ plugins: [], provider_calls: { file: "", wrappers: [] } })),
   getPluginSettingsSection: vi.fn(async () => ({ revision: 1, values: { mode: "normal" }, overridden: false })),
 }));
 
@@ -138,6 +140,11 @@ function pluginWithProviders(name: string, providers: string[], sharedLocations:
   };
 }
 
+// One reading of the installed plugins, with what stands around provider calls.
+function listing(plugins: PluginSummary[], providerCalls: ProviderCallPlacement = { file: "", wrappers: [] }): PluginListResponse {
+  return { plugins, provider_calls: providerCalls };
+}
+
 function choose(select: HTMLSelectElement, value: string): void {
   select.value = value;
   select.dispatchEvent(new Event("change", { bubbles: true }));
@@ -166,6 +173,7 @@ describe("SettingsPage", () => {
     listedCountsAfterSave = {};
     window.localStorage.clear();
     vi.mocked(pluginsApi.listPlugins).mockReset().mockResolvedValue([]);
+    vi.mocked(pluginsApi.readPluginListing).mockReset().mockResolvedValue(listing([]));
     vi.mocked(settingsApi.fetchProviderSecrets).mockReset().mockResolvedValue({ secrets: [], managed_backend: { status: "ready", detail: "", key_source: null } });
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(emptySettings());
     vi.mocked(settingsApi.saveSettings).mockImplementation(async (payload: SettingsPayload) => ({
@@ -801,11 +809,11 @@ describe("SettingsPage", () => {
   });
 
   it("adds a provider served by the installed plugin adapter chosen for it", async () => {
-    vi.mocked(pluginsApi.listPlugins).mockResolvedValue([
+    vi.mocked(pluginsApi.readPluginListing).mockResolvedValue(listing([
       pluginWithProviders("catalogue-provider", ["catalogue"]),
       pluginWithProviders("ledger-provider", ["ledger", "archive"], ["providers.archive"]),
       pluginWithProviders("archive-alternate", ["archive"], ["providers.archive"]),
-    ]);
+    ]));
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     buttonContaining("Add provider").click(); await flushUi();
@@ -858,13 +866,13 @@ describe("SettingsPage", () => {
   });
 
   it("shows what stands around every provider call, and where it is set, without a control to change it", async () => {
-    vi.mocked(pluginsApi.listProviderCallWrappers).mockResolvedValueOnce({
+    vi.mocked(pluginsApi.readPluginListing).mockResolvedValueOnce(listing([], {
       file: "/home/person/.swage/provider-calls.toml",
       wrappers: [
         { plugin: "attested-calls", wrapper: "attested", revision: 2, problem: null },
         { plugin: "sealed-calls", wrapper: "sealed", revision: 3, problem: "the wrapper 'sealed' of plugin 'sealed-calls' placed around provider calls in provider-calls.toml is not installed" },
       ],
-    });
+    }));
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     const placement = document.querySelector<HTMLElement>('[aria-label="Around every provider call"]')!;
@@ -875,10 +883,28 @@ describe("SettingsPage", () => {
     expect(placement.textContent).toContain("/home/person/.swage/provider-calls.toml");
     expect(placement.querySelector('[role="alert"]')?.textContent).toContain("is not installed");
     expect(placement.querySelectorAll("button, input, select")).toHaveLength(0);
+    expect(placement.textContent).toContain("Codex app server pass none");
+    expect(pluginsApi.readPluginListing).toHaveBeenCalledTimes(1);
+  });
+
+  it("says what stands around provider calls is unknown where the listing fails, and reads it again", async () => {
+    vi.mocked(pluginsApi.readPluginListing).mockRejectedValueOnce(new Error("503 Service Unavailable"))
+      .mockResolvedValue(listing([], {
+        file: "/home/person/.swage/provider-calls.toml",
+        wrappers: [{ plugin: "attested-calls", wrapper: "attested", revision: 2, problem: null }],
+      }));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    expect(document.querySelector('[aria-label="Around every provider call"]')).toBeNull();
+    expect(document.body.textContent).toContain("Could not list installed plugins or what stands around provider calls");
+    buttonNamed("Retry").click();
+    await flushUi();
+    expect(document.querySelector('[aria-label="Around every provider call"]')?.textContent).toContain("attested · attested-calls");
+    expect(pluginsApi.readPluginListing).toHaveBeenCalledTimes(2);
   });
 
   it("offers no plugin kind while no installed plugin declares an adapter", async () => {
-    vi.mocked(pluginsApi.listPlugins).mockResolvedValue([pluginWithProviders("notes", [])]);
+    vi.mocked(pluginsApi.readPluginListing).mockResolvedValue(listing([pluginWithProviders("notes", [])]));
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
     buttonContaining("Add provider").click(); await flushUi();
@@ -887,7 +913,7 @@ describe("SettingsPage", () => {
   });
 
   it("saves a plugin provider's changed adapter and keeps one no longer installed in view", async () => {
-    vi.mocked(pluginsApi.listPlugins).mockResolvedValue([pluginWithProviders("ledger-provider", ["ledger"])]);
+    vi.mocked(pluginsApi.readPluginListing).mockResolvedValue(listing([pluginWithProviders("ledger-provider", ["ledger"])]));
     const settings = configuredProvider("stored");
     settings.providers.proxy = { ...settings.providers.proxy, protocol: "plugin", adapter: "catalogue-provider/catalogue" };
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
@@ -930,7 +956,7 @@ describe("SettingsPage", () => {
   });
 
   it("reads the listing again for the provider's current adapter", async () => {
-    vi.mocked(pluginsApi.listPlugins).mockResolvedValue([pluginWithProviders("catalogue-provider", ["catalogue"]), pluginWithProviders("ledger-provider", ["ledger"])]);
+    vi.mocked(pluginsApi.readPluginListing).mockResolvedValue(listing([pluginWithProviders("catalogue-provider", ["catalogue"]), pluginWithProviders("ledger-provider", ["ledger"])]));
     const settings = configuredProvider("stored");
     settings.providers.proxy = { ...settings.providers.proxy, protocol: "plugin", adapter: "catalogue-provider/catalogue" };
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
@@ -948,8 +974,8 @@ describe("SettingsPage", () => {
   });
 
   it("retries the first plugin listing from the Providers screen", async () => {
-    vi.mocked(pluginsApi.listPlugins).mockRejectedValueOnce(new Error("503 Service Unavailable"))
-      .mockResolvedValue([pluginWithProviders("catalogue-provider", ["catalogue"])]);
+    vi.mocked(pluginsApi.readPluginListing).mockRejectedValueOnce(new Error("503 Service Unavailable"))
+      .mockResolvedValue(listing([pluginWithProviders("catalogue-provider", ["catalogue"])]));
     component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
     await flushUi();
 
@@ -1038,7 +1064,7 @@ describe("SettingsPage", () => {
   });
 
   it("does not call an adapter missing when the installed plugins could not be listed", async () => {
-    vi.mocked(pluginsApi.listPlugins).mockRejectedValueOnce(new Error("503 Service Unavailable"));
+    vi.mocked(pluginsApi.readPluginListing).mockRejectedValueOnce(new Error("503 Service Unavailable"));
     const settings = configuredProvider("stored");
     settings.providers.proxy = { ...settings.providers.proxy, protocol: "plugin", adapter: "catalogue-provider/catalogue" };
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
@@ -1048,7 +1074,7 @@ describe("SettingsPage", () => {
     expect(adapter().selectedOptions[0].textContent).toBe("catalogue-provider/catalogue");
     expect(document.body.textContent).not.toContain("not installed");
     expect(document.body.textContent).toContain("Could not list installed plugins");
-    vi.mocked(pluginsApi.listPlugins).mockResolvedValue([pluginWithProviders("catalogue-provider", ["catalogue"])]);
+    vi.mocked(pluginsApi.readPluginListing).mockResolvedValue(listing([pluginWithProviders("catalogue-provider", ["catalogue"])]));
     buttonNamed("Retry").click();
     await flushUi();
     expect(adapter().selectedOptions[0].textContent).toBe("catalogue — catalogue-provider");

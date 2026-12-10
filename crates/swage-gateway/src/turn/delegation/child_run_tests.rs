@@ -978,6 +978,18 @@ async fn delegate_tool_executes_child_agent_and_resumes_parent_turn() {
         child_request_text.contains("Delegated Task\n\nSummarise this request"),
         "delegated provider request should fence the task separately: {child_request_text}"
     );
+    // The task carries the time the child's turn began, as the inherited
+    // background does, so a budget that drops the background ahead of the
+    // task still leaves the request dated.
+    let task = captured_requests[1]
+        .messages
+        .iter()
+        .find(|message| crate::test_support::said(message).contains("Delegated Task"))
+        .expect("the delegated task is sent");
+    assert!(
+        crate::test_support::turn_time_of(task).is_some(),
+        "the delegated task carries its turn's time: {task:?}"
+    );
     assert!(
         child_request_text.contains("Use the agent-owned specialist skill."),
         "delegated provider request should activate the target agent's own skill instructions: {child_request_text}"

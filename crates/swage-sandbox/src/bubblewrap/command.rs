@@ -433,13 +433,10 @@ mod tests {
     fn probe_reports_a_bubblewrap_that_cannot_start_with_its_own_words() {
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("bwrap");
-        std::fs::write(
+        crate::fixtures::write_executable(
             &fake,
             "#!/bin/sh\necho 'bwrap: No permissions to create new namespace' >&2\nexit 1\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        );
         let error = probe_with(&fake).unwrap_err().to_string();
         assert!(error.contains("cannot start a sandbox here"), "{error}");
         assert!(
@@ -452,9 +449,7 @@ mod tests {
     fn probe_accepts_a_bubblewrap_that_starts() {
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("bwrap");
-        std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        crate::fixtures::write_executable(&fake, "#!/bin/sh\nexit 0\n");
         probe_with(&fake).unwrap();
     }
 

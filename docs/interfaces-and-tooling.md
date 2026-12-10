@@ -2189,8 +2189,9 @@ model listing read for Settings, and speech and transcription. A retried
 request is handed to it again for each attempt. Codex conversations run in
 the Codex app server and pass no wrapper.
 
-The manifest declares the wrapper by name, and the script supplies its two
-handlers with `swage.provide.providerWrapper(name, { request, reply })`:
+The manifest declares the wrapper by name, and the script supplies its
+handlers with `swage.provide.providerWrapper(name, { request, reply })`;
+`reply` may be left out, and a wrapper without one reads no reply:
 
 ```toml
 name = "sealed-calls"
@@ -2205,8 +2206,8 @@ name = "sealed"
 
 | Handler | Receives | Answers |
 |---|---|---|
-| `request` | `call_id`, `provider` (the name Settings lists it under), `method`, `url` (endpoint origin only), `headers` (by lower-case name, without the provider's credential), `body`, and the `session_id` and `turn_id` the call serves where it serves one | `{ action: "continue" }`; `{ action: "rewrite", body, headers }` to replace the body or set writable headers; or `{ action: "veto", reason }` to send nothing |
-| `reply` | `{ call_id, part }`, where `part` is the `head` (`status`, `headers`) once, then the `body` in parts, then `end` | `continue` to pass the part on as it arrived, `{ action: "rewrite", bytes }` to pass other bytes in its place (empty bytes hold what has arrived until a later part), or `{ action: "veto", reason }` to read no more |
+| `request` | `call_id`, `provider` (the provider's configured id, its key under `providers` in `config.toml`), `method`, `url` (endpoint origin only), `headers` (by lower-case name, without the provider's credential; a header that appears more than once comes once, its values joined with `, `), `body`, and the `session_id` and `turn_id` the call serves where it serves one | `{ action: "continue" }`; `{ action: "rewrite", body, headers }` to replace the body or set writable headers; or `{ action: "veto", reason }` to send nothing |
+| `reply` | `{ call_id, part }`, where `part` is the `head` (`status`, `headers`) once, then the `body` in parts, then `end`; a call that ends any other way ends in `unfinished` instead | `continue` to pass the part on as it arrived, `{ action: "rewrite", bytes }` to pass other bytes in its place (empty bytes hold what has arrived until a later part), or `{ action: "veto", reason }` to read no more; the answer to `unfinished` is not read |
 
 The endpoint origin gives the scheme, host and port. The gateway keeps
 the path, query and any user information private. The address and method
@@ -2226,13 +2227,27 @@ headers, omit `body` from the rewrite.
 Bytes cross as `{ text }` where they are UTF-8 and `{ base64 }` where they
 are not; a wrapper may answer in either form. The parts of several calls
 may arrive interleaved, so a wrapper keeps what it needs between a request
-and its reply under `call_id`. The exact shapes are the
-`plugin-provider-call` schema under `crates/swage-protocol/schema/`.
+and its reply under `call_id`, and lets it go at the call's `end` or
+`unfinished`: every call whose request a wrapper with a `reply` handler let
+go ends in one of the two, whether the reply was read, the request could
+not be sent, another wrapper stopped it, the reply failed, or whoever made
+the call went away. The exact shapes are the `plugin-provider-call` schema
+under `crates/swage-protocol/schema/`.
+
+A reply is read only by the program that let its request go. The isolate
+starts its program afresh when a handler throws, is stopped or reaches a
+limit, or reads a secret, and what the script kept goes with the old
+program; a call whose reply then arrives is stopped, with a reason saying
+the wrapper started afresh, rather than read by a program that never saw
+its request. A wrapper that reads a secret in `request` therefore has no
+program left to read that call's reply: give it no `reply` handler.
 
 A package that provides a wrapper holds no grants and provides no tools,
 adapters, slots, hooks or reply controls: its isolate is called for every
 request to a provider and serves nothing else. Its declared secrets reach
-its handlers through `swage.readSecret`, as for any plugin.
+its handlers through `swage.readSecret`, as for any plugin. Its settings
+sections hold for every call: a section that varies by model is refused
+at install, since a wrapper is not told which model a call is for.
 
 Declaring a wrapper places it nowhere. The install places wrappers in
 `provider-calls.toml` in the data root:
@@ -2251,15 +2266,23 @@ revision = 3
 
 A request passes the wrappers in the order listed, and its reply passes
 them in reverse, so the last listed is nearest the endpoint. The gateway
-reads the file once as it starts and does not start on one it cannot read,
-that places a wrapper twice, or that is a link rather than the file itself.
-Where there is no file, it writes one that places nothing, with a comment
-saying how to place a wrapper, so the file always exists to be protected. Nothing the
-gateway serves writes it: no settings route, no control in Settings, no
-file tool, even with the data root itself granted, and a sandboxed command
-that is granted the data root sees the file read-only. To place or remove a
-wrapper, edit the file at the machine and restart Swage. **Settings →
-Providers** shows what is placed, in order, and where the file is.
+reads the file once as it starts, after it has accepted the data root, and
+does not start on one it cannot read, that places a wrapper twice, or that
+is anything but a regular file with no other name: a link, a directory or
+a hard link is refused rather than read. Where there is no file, it writes
+one that places nothing, with a comment saying how to place a wrapper,
+whole or not at all. A start that reads a different placement from the
+last one records the change in the audit trail as a
+`configuration_change`, with the placement before and after.
+
+Nothing the gateway serves makes, replaces or writes the file: no settings
+route, no control in Settings, and no file tool, by the file's own name or
+another, even with the data root itself granted. A sandboxed command that
+is granted the data root sees the file read-only, and is not started while
+the file is missing or is anything but a regular file with one name; a
+restart writes a missing one again. To place or remove a wrapper, edit the
+file at the machine and restart Swage. **Settings → Providers** shows what
+is placed, in order, and where the file is.
 
 Each entry names the plugin revision it places. Installing another
 revision, removing the plugin or the plugin failing to load does not take
@@ -2282,21 +2305,26 @@ fails with the reason shown in the conversation — a `veto` reason as the
 wrapper wrote it — and `swage.complete` hands the plugin that asked a
 `ProviderError` carrying it.
 
-The audit record keeps a `provider_call_stopped` event against the plugin
-for each stop, with the call's id, the wrapper and revision, the provider,
-the address, whether the stop came before the request was sent or while
-its reply was read, the reason and the turn. A request a wrapper rewrote
-leaves a `provider_call_rewritten` event under the same fields with the
-body that wrapper passed on and the headers it set, so the last such event
-of a call holds the bytes that left the machine and its events together
-hold every header set on it; the turn's provider attempts record the body
-as the gateway built it. A request a wrapper let go unchanged leaves a
-`provider_call_admitted` event under the same fields, so every call a
-placed wrapper stood around is recorded against the revision that decided
-it. A reply a wrapper rewrote leaves one
-`provider_call_reply_rewritten` event for that wrapper, written when the
-reply ends or is stopped or abandoned, listing each part it rewrote with
-the bytes it was handed and the bytes it passed on.
+Every event of a wrapped call is recorded against the plugin with the
+call's id, the wrapper and revision, the provider, the address and the
+turn. A `provider_call_stopped` event records each stop, with whether it
+came before the request was sent or while its reply was read, and the
+reason. A request a wrapper rewrote leaves a `provider_call_rewritten`
+event with the body that wrapper passed on and the headers it set, so the
+last such event of a call holds the bytes that left the machine and its
+events together hold every header set on it; the turn's provider attempts
+record the body as the gateway built it. A request a wrapper let go
+unchanged leaves a `provider_call_admitted` event, so every call a placed
+wrapper stood around is recorded against the revision that decided it. A
+reply a wrapper rewrote leaves one `provider_call_reply_rewritten` event
+for that wrapper, listing each part it rewrote with the bytes it was
+handed and the bytes it passed on. A call that ended with nothing else
+saying how — its caller went away, its request could not be sent, or its
+reply failed — leaves a `provider_call_abandoned` event for each wrapper
+it reached, with how far the call got. A call's events are written in
+order, and a Stop, a dropped caller or a shutdown does not cut them short.
+A registered secret is masked from recorded bytes as they decode, in
+base64 or cut across two parts of a reply.
 
 #### Reply controls and settings sections
 
@@ -2655,6 +2683,14 @@ workflow:
   that is not the assistant's, or beside the model's own `reasoning` on the
   same message, is refused: clear `reasoning` to supply it in its place.
   The inspector's provider request shows the reasoning as it was sent.
+  A user message, in either shape, may carry `delivered: true`: it is
+  material delivered to the agent, such as a delegated agent's result or
+  a notice, and not someone's message to it. A message the step received
+  keeps the mark when handed back as it came. A step sets it on a user
+  message it writes that nobody sent the agent, such as reference
+  material, and leaves a request unmarked. A conversation cut down to fit
+  is kept from an unmarked user message on. The mark is refused on a
+  message under another role, and no provider is sent it.
   A before step runs on every round, the first
   included, after the steps after `context_program`. On the Codex runtime
   it runs once a turn, over the context the thread is handed, because

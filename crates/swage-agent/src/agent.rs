@@ -2109,10 +2109,11 @@ impl Agent {
                     closing_account_requested,
                 ) {
                     closing_account_requested = true;
-                    llm_request.messages.push(ChatMessage::new(
-                        Role::User,
-                        self.config.closing_account_request.clone(),
-                    ));
+                    // The platform's request, not the person's.
+                    llm_request.messages.push(
+                        ChatMessage::new(Role::User, self.config.closing_account_request.clone())
+                            .with_delivered(true),
+                    );
                     continue 'outer;
                 }
                 if closing_account_requested && round_text.trim().is_empty() {
@@ -2695,7 +2696,8 @@ impl Agent {
                 );
 
                 let assistant_msg = ChatMessage::new(Role::Assistant, &accumulated);
-                let feedback_msg = ChatMessage::new(Role::User, feedback);
+                // The platform's notice, not the person's request.
+                let feedback_msg = ChatMessage::new(Role::User, feedback).with_delivered(true);
                 let mut updated_messages = llm_request.messages.clone();
                 updated_messages.push(assistant_msg);
                 updated_messages.push(feedback_msg);

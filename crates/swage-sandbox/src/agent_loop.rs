@@ -375,7 +375,6 @@ mod tests {
         )
     }
 
-    /// Echo tool — returns its input parameters unchanged.
     /// Failing tool — always returns an error.
     struct FailingTool;
 

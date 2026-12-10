@@ -13,7 +13,9 @@ export type ProviderCallRequest = {
  */
 call_id: string,
 /**
- * The provider the request is for, by the name Settings lists it under.
+ * The provider the request is for, by its configured id: the key it
+ * has under `providers` in `config.toml`, which Settings shows beside
+ * its name.
  */
 provider: string,
 /**
@@ -27,8 +29,9 @@ method: string,
 url: string,
 /**
  * The request's headers as the gateway built them, by lower-case name,
- * without any that carries the provider's credential. A header whose
- * value is not text is left out.
+ * without any that carries the provider's credential. A header that
+ * appears more than once is handed once, its values joined with `, `
+ * in the order they appear. A value that is not text is left out.
  */
 headers: { [key in string]: string },
 /**

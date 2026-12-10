@@ -264,7 +264,6 @@ impl Sandbox for FallbackSandbox {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
@@ -303,17 +302,13 @@ mod tests {
     fn write_non_connecting_child_script(dir: &Path) -> (PathBuf, PathBuf) {
         let pid_file = dir.join("child.pid");
         let script_path = dir.join("non_connecting_child.sh");
-        fs::write(
+        crate::fixtures::write_executable(
             &script_path,
-            format!(
+            &format!(
                 "#!/bin/sh\necho $$ > '{}'\n/bin/sleep 60\n",
                 pid_file.display()
             ),
-        )
-        .unwrap();
-        let mut permissions = fs::metadata(&script_path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&script_path, permissions).unwrap();
+        );
         (script_path, pid_file)
     }
 

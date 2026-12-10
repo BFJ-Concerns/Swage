@@ -26,7 +26,7 @@ use crate::workflow::test_support::{
     journalled_agent_call, only_agent_call, scripted_text_output, send_worker_call,
     spawn_worker_call_host, stored_worker_liveness, wait_for_open_worker_round, wait_for_run_state,
     wait_for_terminal, worker_call_record_fixture, worker_call_request, workflow_journey,
-    workflow_worker_test_config,
+    workflow_test_config,
 };
 
 struct ParkedFirstDeltaProvider {
@@ -338,7 +338,7 @@ async fn get_run_shows_worker_liveness_before_first_evidence_and_after_settlemen
             Arc::clone(&storage) as Arc<dyn Storage>,
             Arc::clone(&storage) as Arc<dyn TopicStore>,
             Arc::new(provider) as Arc<dyn swage_provider::LlmProvider>,
-            workflow_worker_test_config(),
+            workflow_test_config(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
             root.path().to_path_buf(),
@@ -475,7 +475,7 @@ async fn get_run_keeps_liveness_across_live_to_durable_handoff() {
             Arc::clone(&storage) as Arc<dyn Storage>,
             Arc::clone(&storage) as Arc<dyn TopicStore>,
             Arc::new(provider) as Arc<dyn swage_provider::LlmProvider>,
-            workflow_worker_test_config(),
+            workflow_test_config(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
             root.path().to_path_buf(),
