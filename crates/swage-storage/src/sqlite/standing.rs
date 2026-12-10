@@ -13,6 +13,8 @@ use swage_core::StorageError;
 use super::release_steps::{self, Release};
 use super::schema;
 
+mod live_wal;
+
 /// What opening a store has to do with it.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Standing {
@@ -40,9 +42,9 @@ const SETTLING: Duration = Duration::from_secs(5);
 /// release's, whose step then has nothing to do (`release_steps`), so no
 /// store skips a step that would change its rows.
 ///
-/// A store with a journal is read through a private copy, so SQLite can
-/// rebuild an index or roll back an interrupted transaction without changing
-/// the original. A read whose files changed is tried again.
+/// Read a live WAL through one SQLite snapshot. If the index is missing
+/// or the journal needs recovery, use a private copy and retry if the
+/// original files change while copying.
 pub(super) fn read(path: &Path, carried: &[Release]) -> Result<Standing, StorageError> {
     read_settling(path, carried, SETTLING, || {})
 }
@@ -59,6 +61,17 @@ fn read_settling(
         let before = store_stamp(path).map_err(|error| look_failed(path, error))?;
         if let Some(after_look) = after_look.take() {
             after_look();
+        }
+        if before.main.as_ref().is_some_and(|file| file.len > 0)
+            && before.wal.is_some()
+            && before.journal.as_ref().is_none_or(|file| file.len == 0)
+            && with_suffix(path, "-shm").is_file()
+        {
+            match live_wal::read(path, carried) {
+                Ok(Some(standing)) => return Ok(standing),
+                Err(error @ StorageError::UnknownSchema { .. }) => return Err(error),
+                _ => {} // Retry through a private copy if the index could not be used.
+            }
         }
         let result = if before.main.as_ref().is_none_or(|file| file.len == 0) {
             Ok(Standing::Empty)
@@ -386,6 +399,57 @@ mod tests {
             files(root) == before,
             "reading creates no file under the root"
         );
+    }
+
+    #[test]
+    fn live_wal_schema_reads_tolerate_commits_and_checkpointing() {
+        for (definitions, carried, expected) in [
+            (schema::SCHEMA, &[][..], Ok(Standing::Current)),
+            (
+                ANOTHER_BUILDS,
+                &[release_steps::Release {
+                    version: "0.0.1-test",
+                    definitions: ANOTHER_BUILDS,
+                    step: &release_steps::Step::BY_NAME,
+                }][..],
+                Ok(Standing::ReleaseSchema(0)),
+            ),
+            (ANOTHER_BUILDS, &[][..], Err(())),
+        ] {
+            for checkpoint in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let path = directory.path().join("swage.db");
+                let writer = Connection::open(&path).unwrap();
+                writer.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+                writer.execute_batch(definitions).unwrap();
+
+                let mut before_read = None;
+                let standing = read_settling(&path, carried, std::time::Duration::ZERO, || {
+                    writer
+                        .execute_batch(
+                            "CREATE TABLE IF NOT EXISTS committed_probe (id INTEGER);
+                         DROP TABLE committed_probe;",
+                        )
+                        .unwrap();
+                    if checkpoint {
+                        writer
+                            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                            .unwrap();
+                    }
+                    before_read = Some(files(directory.path()));
+                });
+
+                match (&expected, standing) {
+                    (Ok(expected), Ok(standing)) => assert_eq!(*expected, standing),
+                    (Err(()), Err(StorageError::UnknownSchema { .. })) => {}
+                    (expected, standing) => panic!("{expected:?}, got {standing:?}"),
+                }
+                assert!(
+                    files(directory.path()) == before_read.unwrap(),
+                    "a WAL snapshot preserves the database and sidecar bytes"
+                );
+            }
+        }
     }
 
     /// A store whose last connection closes while it is read: SQLite folds
