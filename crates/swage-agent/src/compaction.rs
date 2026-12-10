@@ -359,15 +359,13 @@ fn counting_request(messages: &[ChatMessage], model: Option<&str>) -> Completion
 /// summary's length: the request sets no output limit of its own, so the
 /// summary is not cut short of what the model itself can write.
 ///
-/// One message the summariser reads is not replaced: where the cut falls
-/// inside a run of tool rounds, the person's message that began them is
-/// shown in its place and stays in the conversation, between the summary
-/// and the rounds kept. Nothing in the request marks that message, so the
-/// text has the summariser tell the case from where the earlier part ends.
-/// A part can end that way with the message replaced after all, when a
-/// stopped round is followed by the person's next message and that message
-/// opens what is kept, so the text still asks for the request to be named
-/// and the summary stands without the message.
+/// One message the summariser reads is not replaced: where the earlier part
+/// ends on tool rounds after a person's message, that message is shown in
+/// its place and stays in the conversation, directly after the summary
+/// ([`outliving_request`]). Nothing in the request marks that message, so
+/// the text has the summariser tell the case from where the earlier part
+/// ends. A part ending on a person's message with nothing after it is
+/// replaced whole, which the text's account of that ending does not say.
 const SUMMARY_INSTRUCTIONS: &str = "\
 You write the summary an assistant continues a conversation from. The earlier \
 part of the conversation is being replaced by your summary: the assistant \
@@ -446,7 +444,7 @@ async fn try_summarise(
     // rounds, so the conversation still opens on it; the cut must still
     // leave something else to summarise.
     let summarises_something = |position: usize| {
-        let carries = opening_person(&messages, conversation[position]).is_some();
+        let carries = outliving_request(&messages, conversation[position]).is_some();
         !messages[conversation[position]].carries_tool_result() && position > usize::from(carries)
     };
     let half = conversation.len() / 2;
@@ -458,11 +456,11 @@ async fn try_summarise(
         return SummaryOutcome::unchanged(messages, None);
     };
     let cut = conversation[kept_from];
-    let carried = opening_person(&messages, cut);
-    // The summariser reads the person's message a cut inside a tool loop
-    // carries, in its place, so that it knows what the rounds it summarises
-    // were for; the message itself stays in the conversation and is not
-    // among those the summary replaces.
+    let carried = outliving_request(&messages, cut);
+    // The summariser reads the request the cut carries in its place, so
+    // that it knows what the rounds it summarises were for; the message
+    // itself stays in the conversation and is not among those the summary
+    // replaces.
     let (standing, read): (Vec<ChatMessage>, Vec<ChatMessage>) = messages[..cut]
         .iter()
         .cloned()
@@ -737,6 +735,30 @@ fn opening_person(messages: &[ChatMessage], start: usize) -> Option<usize> {
     messages[..start]
         .iter()
         .rposition(ChatMessage::is_from_person)
+}
+
+/// The person's message that outlives a summary of the messages before
+/// `cut`: the one the kept messages must open with ([`opening_person`]), or
+/// else the last the earlier part holds where only tool rounds follow it
+/// there, as when a turn stopped mid-loop and the person wrote again. The
+/// summariser is told that a part ending on a request's rounds leaves the
+/// request in the conversation, so the cut keeps it in either case. A part
+/// ending on a person's message with nothing after it is summarised whole:
+/// keeping that message would leave nothing to summarise where it is the
+/// part's only content.
+fn outliving_request(messages: &[ChatMessage], cut: usize) -> Option<usize> {
+    opening_person(messages, cut).or_else(|| {
+        let earlier = &messages[..cut.min(messages.len())];
+        let request = earlier.iter().rposition(ChatMessage::is_from_person)?;
+        let round = |message: &ChatMessage| {
+            message.carries_tool_result() || message.raised_call_ids().next().is_some()
+        };
+        let after: Vec<&ChatMessage> = earlier[request + 1..]
+            .iter()
+            .filter(|message| message.role() != Role::System)
+            .collect();
+        (!after.is_empty() && after.iter().all(|message| round(message))).then_some(request)
+    })
 }
 
 /// A retained suffix starts with a whole tool round. Prefer dropping the
@@ -1725,6 +1747,45 @@ mod tests {
             messages.len() - outcome.removed + 1,
             "one summary stands for the messages removed"
         );
+    }
+
+    /// A turn stopped mid-loop leaves its request unanswered, and the
+    /// person writes again. The earlier part then ends on that request's
+    /// rounds, which the summariser is told leaves the request in the
+    /// conversation, so it stays, directly after the summary.
+    #[tokio::test]
+    async fn a_stopped_request_the_summary_text_says_stays_does_stay() {
+        let round = |id: &str| {
+            let call = swage_core::ToolCall {
+                call_id: id.into(),
+                name: "file_read".into(),
+                arguments: serde_json::json!({"path": id}),
+            };
+            vec![
+                ChatMessage::assistant_tool_calls("", vec![call]),
+                ChatMessage::tool_result(id, format!("contents of {id}")),
+            ]
+        };
+        let mut messages = vec![text_msg(Role::User, "first request")];
+        messages.extend(round("a"));
+        messages.push(text_msg(Role::User, "second request"));
+        messages.extend(round("b"));
+        let provider = SummaryProvider::new("summary");
+        let outcome = try_summarise(messages.clone(), provider.as_ref(), None, None, None).await;
+        let texts: Vec<String> = outcome
+            .messages
+            .iter()
+            .map(ChatMessage::text_content)
+            .collect();
+        assert_eq!(
+            texts[0], "Summary of earlier conversation: summary",
+            "{texts:?}"
+        );
+        assert_eq!(texts[1], "first request", "{texts:?}");
+        assert_eq!(texts[2], "second request", "{texts:?}");
+        assert_eq!(outcome.removed, 2);
+        let request = provider.requests.lock().unwrap()[0].messages[0].text_content();
+        assert!(request.contains("first request"), "{request}");
     }
 
     #[tokio::test]
