@@ -11,7 +11,6 @@ fn test_config(temp_dir: &tempfile::TempDir) -> SandboxConfig {
         .working_directory(temp_dir.path())
         .write_path(temp_dir.path())
         .tool_call_timeout(std::time::Duration::from_secs(10))
-        .llm_request_timeout(std::time::Duration::from_secs(10))
         .shutdown_grace_period(std::time::Duration::from_secs(5))
         .build()
         .expect("sandbox config should build")
@@ -230,7 +229,6 @@ async fn bubblewrap_sandbox_reads_broadly_masks_private_paths_and_reaches_the_ne
         .read_only_path(&granted)
         .masked_path(home.path().join(".netrc"))
         .tool_call_timeout(std::time::Duration::from_secs(15))
-        .llm_request_timeout(std::time::Duration::from_secs(10))
         .shutdown_grace_period(std::time::Duration::from_secs(5))
         .build()
         .unwrap();

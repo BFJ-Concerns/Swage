@@ -1,27 +1,21 @@
 //! Integration tests for the swage-sandbox crate.
 //!
-//! These tests exercise interactions between multiple sandbox subsystems:
-//! IPC protocol + transport + connections + process management + LLM proxying +
-//! sandbox implementations. Each test requires outputs from two or more tasks
-//! to function — no single worker could write these in isolation.
+//! These tests exercise tool dispatch over IPC and sandbox process startup.
 
 use serde_json::json;
-use swage_core::{ChatMessage, CompletionRequest, CompletionResponse, FinishReason, Role};
+use swage_sandbox::SandboxConfig;
 use swage_sandbox::ipc::agent::AgentConnection;
 use swage_sandbox::ipc::host::HostConnection;
 use swage_sandbox::ipc::message::IpcMessage;
 use swage_sandbox::ipc::transport::IpcTransport;
-use swage_sandbox::llm_handler::HostLlmHandler;
-use swage_sandbox::{IpcCompletionProvider, SandboxConfig};
 
 // ---------------------------------------------------------------------------
 // Test 1: IPC protocol roundtrip over actual Unix domain socket
 // Spans: message types + transport + host conn + agent conn
-// Journey: host dispatches tool call to agent, agent returns result;
-//          agent sends LLM request to host, host returns response.
+// The host dispatches a tool call and the child returns its result.
 // ---------------------------------------------------------------------------
 #[tokio::test]
-async fn ipc_roundtrip_tool_call_and_llm_request() {
+async fn ipc_roundtrip_tool_call() {
     // Create a connected Unix socket pair — real socket, not in-memory.
     let (host_stream, agent_stream) = tokio::net::UnixStream::pair().unwrap();
 
@@ -69,70 +63,7 @@ async fn ipc_roundtrip_tool_call_and_llm_request() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 2: LLM proxy end-to-end through IPC
-// Spans: IPC provider + LLM handler + transport
-//           + connections + messages
-// Journey: sandboxed agent requests LLM completion → IPC → host handler
-//          dispatches to mock provider → response flows back with usage.
-// ---------------------------------------------------------------------------
-#[tokio::test]
-async fn llm_proxy_completion_through_ipc() {
-    let (host_stream, agent_stream) = tokio::net::UnixStream::pair().unwrap();
-
-    let config = SandboxConfig::builder()
-        .working_directory(std::env::temp_dir())
-        .build()
-        .unwrap();
-
-    let mut host_conn = HostConnection::new(IpcTransport::new(host_stream), &config);
-    let agent_conn = AgentConnection::new(IpcTransport::new(agent_stream));
-
-    // Mock provider: returns a fixed response for any completion request.
-    let llm_handler = HostLlmHandler::new(|_req: CompletionRequest| async {
-        Ok(CompletionResponse {
-            content: "The answer is 42.".to_string(),
-            input_tokens: 10,
-            output_tokens: 5,
-            usage_reported: true,
-            finish_reason: FinishReason::Stop,
-            provider_stop_reason: None,
-            cost: Some(0.001),
-            model: None,
-        })
-    });
-
-    // Agent side: use IpcCompletionProvider to make a completion request.
-    let agent_handle = tokio::spawn(async move {
-        let provider = IpcCompletionProvider::new(agent_conn);
-        provider
-            .complete(CompletionRequest {
-                effort: None,
-                messages: vec![ChatMessage::new(Role::User, "What is the meaning of life?")],
-                model: None,
-                max_tokens: Some(100),
-                temperature: None,
-                stop_sequences: None,
-                metadata: None,
-                tool_definitions: vec![],
-            })
-            .await
-    });
-
-    // Host side: receive the LLM request and handle it.
-    let llm_request = host_conn.receive_llm_request().await.unwrap();
-    let llm_response = llm_handler.handle_request(llm_request).await.unwrap();
-    host_conn.send_llm_response(llm_response).await.unwrap();
-
-    // Verify the agent received the response correctly.
-    let response = agent_handle.await.unwrap().unwrap();
-    assert_eq!(response.content, "The answer is 42.");
-    assert_eq!(response.input_tokens, 10);
-    assert_eq!(response.output_tokens, 5);
-    assert_eq!(response.finish_reason, FinishReason::Stop);
-}
-
-// ---------------------------------------------------------------------------
-// Test 3: bubblewrap startup with the host socket under /tmp
+// Bubblewrap startup with the host socket under /tmp
 // Journey: the gateway's runtime directory lies under /tmp, or is too long
 //          for a Unix socket path so the socket falls back under /tmp; bwrap
 //          overlays /tmp with a tmpfs, yet the agent must still connect.

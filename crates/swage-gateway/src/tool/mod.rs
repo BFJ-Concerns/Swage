@@ -49,6 +49,16 @@ pub use swage_tool::dispatch::ToolDispatcher;
 pub use swage_tool::registry::ToolRegistry;
 pub use swage_tool::tool::Tool;
 
+/// Apply the same built-in patterns when settling a result and verifying its
+/// stored digest for replay.
+pub(crate) fn redact_credential_patterns(text: &str) -> String {
+    use std::sync::LazyLock;
+    use swage_safety::LeakDetector;
+
+    static DETECTOR: LazyLock<LeakDetector> = LazyLock::new(LeakDetector::default);
+    DETECTOR.scan(text)
+}
+
 /// How a call spoke of one field of a stored thing: left it out, set it to
 /// null, or gave a value. An update needs all three — an omitted field
 /// keeps its stored value, a null clears an optional one. As a request

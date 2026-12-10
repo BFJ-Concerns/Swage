@@ -79,9 +79,6 @@ pub struct SandboxPolicy {
     /// Session tool settings carried to the child, which builds its tools
     /// from them.
     pub tool_runtime: Option<crate::client::settings::ToolConfig>,
-    /// Per-LLM-request IPC timeout.
-    #[ts(type = "{ secs: number, nanos: number }")]
-    pub llm_request_timeout: Duration,
 }
 
 /// A file the sandbox shows at `path` with the content of `source`, a
@@ -128,8 +125,6 @@ pub struct SandboxPolicyBuilder {
     // 30 second default — tools that run external commands need headroom.
     tool_call_timeout: Duration,
     tool_runtime: Option<crate::client::settings::ToolConfig>,
-    // 60 second default — LLM requests can take a while for large completions.
-    llm_request_timeout: Duration,
 }
 
 impl SandboxPolicyBuilder {
@@ -145,7 +140,6 @@ impl SandboxPolicyBuilder {
             shutdown_grace_period: Duration::from_secs(5),
             tool_call_timeout: Duration::from_secs(30),
             tool_runtime: None,
-            llm_request_timeout: Duration::from_secs(60),
         }
     }
 
@@ -213,12 +207,6 @@ impl SandboxPolicyBuilder {
         self
     }
 
-    /// Overrides the per-LLM-request IPC timeout (default: 60s).
-    pub fn llm_request_timeout(mut self, duration: Duration) -> Self {
-        self.llm_request_timeout = duration;
-        self
-    }
-
     /// Validates the builder state and returns a [`SandboxPolicy`].
     ///
     /// Fails if `working_directory` was not set.
@@ -251,7 +239,6 @@ impl SandboxPolicyBuilder {
                 },
             ),
             tool_runtime: self.tool_runtime,
-            llm_request_timeout: self.llm_request_timeout,
         })
     }
 }
