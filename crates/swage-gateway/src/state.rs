@@ -143,6 +143,11 @@ pub struct AppState {
     /// signals reach that cleanup without signalling the HTTP shutdown token.
     pub(crate) turn_shutdown_started: Arc<AtomicBool>,
 
+    /// Record writes a stopped turn leaves running on their own once the
+    /// work that started them was dropped; shutdown waits for them, so the
+    /// record of what a stopped turn did is not lost at exit.
+    pub(crate) record_writes: tokio_util::task::TaskTracker,
+
     /// Waiting gates retain their slot while a decision is being recorded.
     /// The sender is claimed under the map lock; an empty slot means another
     /// request owns the decision, rather than that the gate was abandoned.
@@ -391,6 +396,7 @@ impl AppState {
             broadcast,
             shutdown_signal: CancellationToken::new(),
             turn_shutdown_started: Arc::new(AtomicBool::new(false)),
+            record_writes: tokio_util::task::TaskTracker::new(),
             approval_channels: Arc::new(Mutex::new(HashMap::new())),
             hook_registry,
             plugin_invocations: Default::default(),

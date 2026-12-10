@@ -93,7 +93,10 @@ pub async fn shutdown_active_turns(state: &AppState) {
             for thread in state.storage.list_by_session(*session_id).await? {
                 for turn in state.storage.list_turns_by_thread(thread.id).await? {
                     if !turn.state.is_terminal() {
-                        state.storage.interrupt_turn_for_shutdown(turn.id).await?;
+                        state
+                            .storage
+                            .interrupt_turn_for_shutdown(turn.id, TURN_SHUTDOWN_REASON)
+                            .await?;
                     }
                 }
             }
@@ -121,7 +124,19 @@ pub async fn shutdown_active_turns(state: &AppState) {
         time::sleep(Duration::from_millis(500)).await;
         info!("Interrupted {count} active turns during shutdown");
     }
+    // A record write a stopped turn left running on its own is waited for:
+    // each is one write, so the wait is short.
+    state.record_writes.close();
+    if time::timeout(RECORD_WRITES_WAIT, state.record_writes.wait())
+        .await
+        .is_err()
+    {
+        warn!("record writes left by stopped turns were still running at shutdown");
+    }
 }
+
+/// How long shutdown waits for record writes stopped turns left running.
+const RECORD_WRITES_WAIT: Duration = Duration::from_secs(5);
 
 /// Transition all in-progress turns to Interrupted.
 ///
@@ -235,6 +250,18 @@ async fn recover_orphaned_turns_with_lifetime(
                             )
                             .await?;
                     }
+                    // Every turn the gateway was stopping says why, whoever
+                    // owned it: one shutdown interrupted says so (a store
+                    // from before that write kept the reason may lack it),
+                    // and one still open is interrupted here.
+                    let reason = match turn.state {
+                        TurnState::Interrupted => Some(TURN_SHUTDOWN_REASON),
+                        ref state if !state.is_terminal() => Some(TURN_RECOVERY_REASON),
+                        _ => None,
+                    };
+                    if let Some(reason) = reason.filter(|_| turn.failure_message.is_none()) {
+                        storage.record_turn_failure_message(turn.id, reason).await?;
+                    }
                     if turn.state.is_terminal() && !delegating {
                         continue;
                     }
@@ -250,9 +277,6 @@ async fn recover_orphaned_turns_with_lifetime(
                     // Enqueueing the continuation consumes the delegation
                     // recovery mark. Until then the turn remains recoverable.
                     if !delegating {
-                        storage
-                            .record_turn_failure_message(turn.id, TURN_RECOVERY_REASON)
-                            .await?;
                         storage
                             .update_turn_state(turn.id, TurnState::Interrupted)
                             .await?;
@@ -807,7 +831,7 @@ mod tests {
             .unwrap();
         if interrupted_by_shutdown {
             storage
-                .interrupt_turn_for_shutdown(drained.turn.id)
+                .interrupt_turn_for_shutdown(drained.turn.id, TURN_SHUTDOWN_REASON)
                 .await
                 .unwrap();
         }
@@ -2147,7 +2171,7 @@ mod tests {
             .await
             .unwrap();
         storage
-            .interrupt_turn_for_shutdown(parent.id)
+            .interrupt_turn_for_shutdown(parent.id, TURN_SHUTDOWN_REASON)
             .await
             .unwrap();
         let router = MessageRouter::new(storage.clone(), None);
@@ -2241,7 +2265,7 @@ mod tests {
             "the batch as drained was attended"
         );
         storage
-            .interrupt_turn_for_shutdown(drained.turn.id)
+            .interrupt_turn_for_shutdown(drained.turn.id, TURN_SHUTDOWN_REASON)
             .await
             .unwrap();
 
@@ -2642,6 +2666,70 @@ mod tests {
         );
     }
 
+    /// A turn the gateway was stopping says why after the restart whoever
+    /// owned it: one shutdown ended without its reason says the gateway
+    /// shut down, and a delegating parent recovery interrupts says the
+    /// gateway stopped under it.
+    #[tokio::test]
+    async fn recovery_leaves_every_turn_the_gateway_was_stopping_with_its_reason() {
+        let storage = Arc::new(MockStorage::new());
+        let topic = storage.general_scope().await.unwrap();
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap();
+        let mut turns = Vec::new();
+        for state in [TurnState::Processing, TurnState::Delegating] {
+            let thread = ThreadStore::create(
+                &*storage,
+                NewThread {
+                    session_id: session.id,
+                    agent_id: "gateway".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+            let turn = storage
+                .create_turn(NewTurn {
+                    thread_id: thread.id,
+                    agent_id: "gateway".to_string(),
+                    state,
+                    user_input: Some("work".to_string()),
+                    parent_turn_id: None,
+                })
+                .await
+                .unwrap();
+            turns.push(turn.id);
+        }
+        // Ended by a shutdown that kept no reason.
+        storage
+            .update_turn_state(turns[0], TurnState::Interrupted)
+            .await
+            .unwrap();
+
+        recover_orphaned_turns(
+            &*storage,
+            &*storage,
+            &MessageRouter::new(storage.clone(), None),
+        )
+        .await
+        .expect("recovery should not fail");
+
+        let reasons: Vec<_> =
+            futures::future::join_all(turns.iter().map(|id| storage.get_turn(*id)))
+                .await
+                .into_iter()
+                .map(|turn| turn.unwrap().unwrap().failure_message)
+                .collect();
+        assert_eq!(
+            reasons,
+            vec![
+                Some(TURN_SHUTDOWN_REASON.to_owned()),
+                Some(TURN_RECOVERY_REASON.to_owned())
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn recovery_interrupts_orphaned_turns_for_non_gateway_agents() {
         let storage = Arc::new(MockStorage::new());
@@ -2841,7 +2929,7 @@ mod tests {
         // The stop's first write landed; the turn's task never set the
         // thread idle.
         storage
-            .interrupt_turn_for_shutdown(turn.id)
+            .interrupt_turn_for_shutdown(turn.id, TURN_SHUTDOWN_REASON)
             .await
             .expect("interrupt for shutdown");
 

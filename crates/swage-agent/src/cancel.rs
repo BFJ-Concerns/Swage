@@ -351,11 +351,29 @@ mod tests {
             self.inner.fail_turn(id, reason).await
         }
 
+        async fn end_stopped_turn(
+            &self,
+            thread_id: Uuid,
+            turn_id: Uuid,
+            reply: Option<swage_storage::model::AppendMessage>,
+        ) -> Result<TurnState, StorageError> {
+            self.inner.end_stopped_turn(thread_id, turn_id, reply).await
+        }
+
         async fn force_turn_failure(&self, id: Uuid, reason: &str) -> Result<(), StorageError> {
             self.inner.force_turn_failure(id, reason).await
         }
 
         async fn append_step_failure_notice(&self, _: Uuid, _: &str) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+
+        async fn record_told_step_failure(
+            &self,
+            _: Uuid,
+            _: &swage_storage::model::StepFailureTelling,
+            _: swage_storage::model::NewAuditEvent,
+        ) -> Result<(), StorageError> {
             unimplemented!()
         }
 

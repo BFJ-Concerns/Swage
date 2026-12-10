@@ -2136,15 +2136,8 @@ impl Agent {
 
                 for call in &round_tool_calls {
                     // Re-check cancellation before each tool execution.
+                    // The stop arm below ends the turn with its partial reply.
                     if cancel_token.is_cancelled() {
-                        let _ = self
-                            .storage
-                            .update_turn_state(turn.id, TurnState::Cancelled)
-                            .await;
-                        let _ = self
-                            .storage
-                            .update_state(thread_id, ThreadState::Idle)
-                            .await;
                         return Err(AgentError::Cancelled);
                     }
 
@@ -2502,47 +2495,10 @@ impl Agent {
                 }
                 Err(AgentError::Cancelled) => {
                     // This function owns the accumulated partial: no cancellation
-                    // from tool dispatch may leave without persisting it here.
-                    self.persist_cancelled_partial(
-                        thread_id,
-                        turn.id,
-                        &accumulated,
-                        &mut reply_events,
-                    )
-                    .await;
-                    // Settle every started row without a recorded result as
-                    // the turn's ending settles it. Completion certainty
-                    // remains separate.
-                    let (result, status) = self.stopped_call_settlement(turn.id).await;
-                    if let Err(error) = self
-                        .storage
-                        .settle_started_tool_calls(turn.id, result, status)
-                        .await
-                    {
-                        tracing::error!(turn_id = %turn.id, %error,
-                            "cancelled tool call's record could not be settled");
-                        let reason =
-                            format!("cancelled tool call's record could not be settled: {error}");
-                        let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
-                            turn_id: turn.id,
-                            reason: reason.clone(),
-                        });
-                        let _ = event_tx.send(AgentEvent::Error {
-                            message: reason,
-                            provider_failure: false,
-                        });
-                    }
-                    // The turn ends once its reply and its calls are in
-                    // the record, so nothing reads it as ended without them.
-                    let _ = self
-                        .storage
-                        .update_turn_state(turn.id, TurnState::Cancelled)
-                        .await;
-                    let _ = self
-                        .storage
-                        .update_state(thread_id, ThreadState::Idle)
-                        .await;
-                    return Err(AgentError::Cancelled);
+                    // from tool dispatch may leave without recording it here.
+                    return Err(self
+                        .settle_stopped_turn(thread_id, turn.id, &accumulated, &mut reply_events)
+                        .await);
                 }
                 Err(error) => {
                     self.settle_interrupted_tool_calls(turn.id, &event_tx).await;
@@ -3635,8 +3591,10 @@ impl Agent {
                 }
             }
         }
-        // The turn's ending is recorded by whoever holds its partial reply,
-        // once that reply is saved (`process_turn_streaming`'s stop arm).
+        // The call is settled with the turn's ending, by whoever holds its
+        // partial reply (`settle_stopped_turn`), or by shutdown's recovery:
+        // which of a Stop and a shutdown ended the turn decides how. Until
+        // then its record keeps what the call had reached.
         let execution_outcome = swage_protocol::client::conversation::ToolExecution::cancelled(
             ctx.execution_started
                 .load(std::sync::atomic::Ordering::SeqCst),
@@ -3647,41 +3605,26 @@ impl Agent {
             &call.arguments,
             &execution_outcome,
         ));
-        let (result, status) = self.stopped_call_settlement(execution.turn_id).await;
-        if let Some(record_id) = ctx.tool_call_record_id {
-            let model_result = swage_core::compact_tool_result_for_model_with_reference(
-                result,
-                true,
-                swage_core::tool_result_reference(
-                    &execution.turn_id.to_string(),
-                    &call.call_id,
-                    Some(record_id),
-                ),
-            );
-            if let Err(error) = self
+        if let Some(record_id) = ctx.tool_call_record_id
+            && let Err(error) = self
                 .storage
-                .update_tool_call_result(
+                .record_cut_off_tool_call(
                     record_id,
-                    result,
-                    &model_result,
-                    status,
+                    execution_outcome,
                     duration_ms as i64,
-                    false,
-                    None,
-                    Some(execution_outcome),
                     admitted_as.clone(),
                 )
                 .await
-            {
-                let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
-                    turn_id: execution.turn_id,
-                    reason: format!(
-                        "cancelled tool '{}' could not be settled: {error}",
-                        call.name
-                    ),
-                });
-            }
+        {
+            let _ = event_tx.send(AgentEvent::RecordIntegrityLost {
+                turn_id: execution.turn_id,
+                reason: format!(
+                    "how far cancelled tool '{}' got could not be recorded: {error}",
+                    call.name
+                ),
+            });
         }
+        let (result, status) = swage_storage::store::started_call_settlement(&TurnState::Cancelled);
         let _ = event_tx.send(AgentEvent::ToolEnd {
             admitted_as,
             execution: Some(execution_outcome),
@@ -3692,23 +3635,6 @@ impl Agent {
             duration_ms: Some(duration_ms),
         });
         Err(AgentError::Cancelled)
-    }
-
-    /// How a call the cancel token cut off settles. The gateway's shutdown
-    /// records the turn interrupted before it wakes the token Stop uses, so
-    /// a call it cut off is interrupted with its turn; any other wake is a
-    /// stop, which cancels the call.
-    async fn stopped_call_settlement(&self, turn_id: Uuid) -> (&'static str, &'static str) {
-        let interrupted = self
-            .storage
-            .get_turn(turn_id)
-            .await
-            .is_ok_and(|turn| turn.is_some_and(|turn| turn.state == TurnState::Interrupted));
-        swage_storage::store::started_call_settlement(if interrupted {
-            &TurnState::Interrupted
-        } else {
-            &TurnState::Cancelled
-        })
     }
 
     fn mask_admitted_invocation(
@@ -4464,10 +4390,7 @@ impl Agent {
                         Ok((feedback, true, "expired".to_string()).into())
                     }
                     ApprovalGateOutcome::TimedOut => Err(AgentError::ApprovalTimedOut),
-                    ApprovalGateOutcome::Interrupted => {
-                        // State transitions already done by handle_approval_gate.
-                        Err(AgentError::Cancelled)
-                    }
+                    ApprovalGateOutcome::Interrupted => Err(AgentError::Cancelled),
                 }
             }
             Err(swage_core::ToolError::RequiresLocationApproval {
@@ -4758,15 +4681,13 @@ impl Agent {
                 Some(reason),
             )
             .await?;
+        // A stopped turn is ended by whoever holds its partial reply, in the
+        // same write as that reply (`settle_stopped_turn`).
+        if cancelled {
+            return Ok(crate::approval::ApprovalGateOutcome::Interrupted);
+        }
         self.storage
-            .update_turn_state(
-                turn_id,
-                if cancelled {
-                    TurnState::Cancelled
-                } else {
-                    TurnState::Interrupted
-                },
-            )
+            .update_turn_state(turn_id, TurnState::Interrupted)
             .await?;
         if self
             .storage
@@ -4778,11 +4699,7 @@ impl Agent {
                 .update_state(thread_id, ThreadState::Idle)
                 .await?;
         }
-        Ok(if cancelled {
-            crate::approval::ApprovalGateOutcome::Interrupted
-        } else {
-            crate::approval::ApprovalGateOutcome::TimedOut
-        })
+        Ok(crate::approval::ApprovalGateOutcome::TimedOut)
     }
 
     /// The timer a question of `kind` runs under: the one its asker set
@@ -5300,7 +5217,11 @@ impl Agent {
         Ok(())
     }
 
-    /// Keep the partial reply and leave the turn cancelled and its thread idle.
+    /// End a stopped turn: its partial reply, the calls it started, its
+    /// ending and its thread's state go into the record in one write, so
+    /// nothing reads the turn as ended without them. A write that fails
+    /// leaves the turn open for start-up recovery and says the record is
+    /// incomplete.
     async fn settle_stopped_turn(
         &self,
         thread_id: Uuid,
@@ -5308,60 +5229,33 @@ impl Agent {
         partial: &str,
         reply_events: &mut ReplyEvents<'_>,
     ) -> AgentError {
-        self.persist_cancelled_partial(thread_id, turn_id, partial, reply_events)
-            .await;
-        let _ = self
-            .storage
-            .update_turn_state(turn_id, TurnState::Cancelled)
-            .await;
-        let _ = self
-            .storage
-            .update_state(thread_id, ThreadState::Idle)
-            .await;
-        AgentError::Cancelled
-    }
-
-    async fn persist_cancelled_partial(
-        &self,
-        thread_id: Uuid,
-        turn_id: Uuid,
-        text: &str,
-        reply_events: &mut ReplyEvents<'_>,
-    ) {
-        if text.is_empty() {
-            return;
-        }
-
-        let safe_content = self.scan_output(text);
+        let reply = (!partial.is_empty()).then(|| swage_storage::model::AppendMessage {
+            client_id: None,
+            thread_id,
+            attachments: Vec::new(),
+            turn_id: Some(turn_id),
+            role: Role::Assistant,
+            origin: swage_storage::MessageOrigin::Assistant,
+            delivered: false,
+            content: self.scan_output(partial),
+            agent_id: self.config.agent_id.clone(),
+        });
+        let content = reply.as_ref().map(|reply| reply.content.clone());
         if let Err(error) = self
             .storage
-            .append_message(swage_storage::model::AppendMessage {
-                client_id: None,
-                thread_id,
-                attachments: Vec::new(),
-                turn_id: Some(turn_id),
-                role: Role::Assistant,
-                origin: swage_storage::MessageOrigin::Assistant,
-                delivered: false,
-                content: safe_content.clone(),
-                agent_id: self.config.agent_id.clone(),
-            })
+            .end_stopped_turn(thread_id, turn_id, reply)
             .await
         {
-            tracing::warn!(
-                %turn_id,
-                %error,
-                "failed to persist cancelled turn's partial assistant message"
-            );
+            tracing::error!(%turn_id, %error, "a stopped turn's ending could not be recorded");
+            let _ = reply_events.sender.send(AgentEvent::RecordIntegrityLost {
+                turn_id,
+                reason: format!("the stopped turn's ending could not be recorded: {error}"),
+            });
         }
-        if let Err(error) = self.storage.update_response(turn_id, &safe_content).await {
-            tracing::warn!(
-                %turn_id,
-                %error,
-                "failed to persist cancelled turn's partial response"
-            );
+        if let Some(content) = content {
+            reply_events.finish(&content, None);
         }
-        reply_events.finish(&safe_content, None);
+        AgentError::Cancelled
     }
 
     fn scan_schema_reply(&self, text: &str) -> String {

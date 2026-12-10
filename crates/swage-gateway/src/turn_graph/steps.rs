@@ -28,6 +28,7 @@ use swage_plugin::InvocationContext;
 use swage_protocol::client::turn_graph::{StepFailureAction, StepFiller, StepPosition};
 use swage_provider::LlmProvider;
 use swage_storage::NewAuditEvent;
+use swage_storage::model::StepFailureTelling;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -162,8 +163,8 @@ pub(crate) async fn record_step(
         })
         .and_then(|policy| policy.actions.get(&call.step.id).copied());
     let mut notice = None;
-    let mut reported = false;
     let mut stopped = None;
+    let mut telling = None;
     if let (Some(action), Some(failure)) = (action, &failure) {
         let mut message = match secrets.as_ref().ok().and(failure.reason()) {
             Some(reason) if !reason.trim().is_empty() => reason.to_owned(),
@@ -172,35 +173,13 @@ pub(crate) async fn record_step(
         if let Ok(values) = &secrets {
             swage_core::secret_masking::mask_record_text(&mut message, values);
         }
-        let write = match action {
-            StepFailureAction::Report => {
-                state
-                    .storage
-                    .append_step_failure_notice(record.turn_id, &message)
-                    .await
-            }
+        telling = Some(match action {
+            StepFailureAction::Report => StepFailureTelling::Notice(message.clone()),
             StepFailureAction::Stop => {
                 stopped = Some(message.clone());
-                state
-                    .storage
-                    .record_turn_failure_message(record.turn_id, &message)
-                    .await
+                StepFailureTelling::TurnFailure(message.clone())
             }
-        };
-        match write {
-            Ok(()) => reported = true,
-            Err(error) => {
-                tracing::warn!(%error, turn_id = %record.turn_id, "could not record step failure notice");
-                let _ = crate::record_durability::record_reconstruction_gap(
-                    state.storage.as_ref(),
-                    Some(record.session_id),
-                    record.turn_id,
-                    "step failure notice",
-                    &error,
-                )
-                .await;
-            }
-        }
+        });
         notice = Some(message);
     }
     let mut metadata = json!({
@@ -214,7 +193,7 @@ pub(crate) async fn record_step(
         "outcome": outcome,
         "failure": failure.as_ref().map(ToString::to_string),
         "failure_action": action,
-        "reported": reported,
+        "reported": telling.is_some(),
         "stopped": stopped.is_some(),
         "notice": notice,
         "result": result,
@@ -230,18 +209,43 @@ pub(crate) async fn record_step(
             metadata["result"] = Value::Null;
         }
     }
-    if let Err(error) = state
-        .storage
-        .create_audit_event(NewAuditEvent {
-            id: Uuid::new_v4().to_string(),
-            session_id: Some(record.session_id),
-            entity_kind: "turn_graph".into(),
-            entity_id: call.step.id.clone(),
-            event_kind: "turn_graph_step".into(),
-            summary: format!("Turn graph step {outcome}"),
-            metadata,
-        })
-        .await
+    let event = |metadata| NewAuditEvent {
+        id: Uuid::new_v4().to_string(),
+        session_id: Some(record.session_id),
+        entity_kind: "turn_graph".into(),
+        entity_id: call.step.id.clone(),
+        event_kind: "turn_graph_step".into(),
+        summary: format!("Turn graph step {outcome}"),
+        metadata,
+    };
+    // A told failure and the event saying it was told are one write; where
+    // that write fails, the event still records the visit, untold, beside a
+    // gap in the turn's record.
+    let unreported = match &telling {
+        Some(telling) => match state
+            .storage
+            .record_told_step_failure(record.turn_id, telling, event(metadata.clone()))
+            .await
+        {
+            Ok(()) => None,
+            Err(error) => {
+                tracing::warn!(%error, turn_id = %record.turn_id, "could not record step failure notice");
+                let _ = crate::record_durability::record_reconstruction_gap(
+                    state.storage.as_ref(),
+                    Some(record.session_id),
+                    record.turn_id,
+                    "step failure notice",
+                    &error,
+                )
+                .await;
+                metadata["reported"] = json!(false);
+                Some(metadata)
+            }
+        },
+        None => Some(metadata),
+    };
+    if let Some(metadata) = unreported
+        && let Err(error) = state.storage.create_audit_event(event(metadata)).await
     {
         tracing::warn!(%error, "could not record turn graph step");
     }
@@ -685,6 +689,16 @@ impl StepRunner {
         };
         if let Some(owned) = &mut pending.0 {
             owned.result = recorded.clone();
+            // The record is decided as the turn stood when it began: one
+            // the Stop then drops is written again as it was decided, not
+            // as a stopped turn's.
+            if !owned
+                .cancellation
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                owned.cancellation = None;
+            }
         }
         let notice = record_step(
             &self.state,
@@ -713,8 +727,9 @@ impl StepRunner {
 /// A step that ran and whose record is still to be written. Dropped while
 /// armed — its turn stopped, and the future taking the step's value dropped
 /// with it, as a Stop drops a tool's dispatch — it writes the record on its
-/// own, with what was taken of the value by then. The record's write may
-/// itself have been under way, so a record written then can stand twice.
+/// own, with what was taken of the value by then, as it was decided when
+/// its write began. That write is one: a record dropped before it lands is
+/// written once here.
 struct PendingStepRecord(Option<OwnedStepRecord>);
 
 struct OwnedStepRecord {
@@ -741,27 +756,33 @@ impl Drop for PendingStepRecord {
             tracing::warn!(turn_id = %owned.turn_id, step = %owned.step.id, "a stopped step's record could not be written: no runtime");
             return;
         };
-        std::mem::drop(runtime.spawn(async move {
-            record_step(
-                &owned.state,
-                StepInvocation {
-                    graph_revision: owned.graph_revision,
-                    step: &owned.step,
-                },
-                StepRecord {
-                    session_id: owned.session_id,
-                    turn_id: owned.turn_id,
-                    site: owned.site,
-                    implementation: owned.implementation.as_deref(),
-                    fallback: owned.fallback.as_deref(),
-                    input: Some(&owned.input),
-                    failures: owned.failures.as_deref(),
-                    cancellation: owned.cancellation.as_ref(),
-                },
-                owned.result,
-            )
-            .await;
-        }));
+        // Tracked, so a shutdown waits for the record before the process
+        // exits.
+        let writes = owned.state.record_writes.clone();
+        std::mem::drop(writes.spawn_on(
+            async move {
+                record_step(
+                    &owned.state,
+                    StepInvocation {
+                        graph_revision: owned.graph_revision,
+                        step: &owned.step,
+                    },
+                    StepRecord {
+                        session_id: owned.session_id,
+                        turn_id: owned.turn_id,
+                        site: owned.site,
+                        implementation: owned.implementation.as_deref(),
+                        fallback: owned.fallback.as_deref(),
+                        input: Some(&owned.input),
+                        failures: owned.failures.as_deref(),
+                        cancellation: owned.cancellation.as_ref(),
+                    },
+                    owned.result,
+                )
+                .await;
+            },
+            &runtime,
+        ));
     }
 }
 
@@ -887,6 +908,154 @@ mod tests {
             "{:?}",
             recorded[0].metadata
         );
+    }
+
+    /// A step whose failure is to be reported, its record dropped by a Stop
+    /// while it waited to be written, is written as it was decided: the
+    /// notice the conversation shows and the event saying it was reported
+    /// agree.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reported_step_failure_a_stop_cut_off_is_still_reported_once() {
+        use swage_protocol::client::turn_graph::{TurnSlot, TurnStep};
+        use swage_storage::model::{NewThread, NewTurn};
+        use swage_storage::store::{AuditStore, SessionStore, ThreadStore, TopicStore, TurnStore};
+
+        let root = tempfile::tempdir().unwrap();
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+        let topic = storage.general_scope().await.unwrap();
+        let session = storage
+            .create_session(swage_storage::fixtures::new_session(topic.id))
+            .await
+            .unwrap();
+        let thread = ThreadStore::create(
+            &*storage,
+            NewThread {
+                session_id: session.id,
+                agent_id: session.agent_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: thread.id,
+                agent_id: session.agent_id.clone(),
+                state: swage_storage::TurnState::Processing,
+                user_input: Some("go".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let provider: Arc<dyn LlmProvider> =
+            Arc::new(crate::test_support::MockProvider::new(Vec::new()));
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage.clone(),
+            provider.clone(),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            root.path().to_owned(),
+        );
+        let plugin = root.path().join("failing-step");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(
+            plugin.join("plugin.toml"),
+            "name = \"failing-step\"\nversion = \"1\"\ndescription = \"A step.\"\nscript = \"plugin.js\"\n[[provides.slots]]\nname = \"fail\"",
+        )
+        .unwrap();
+        std::fs::write(
+            plugin.join("plugin.js"),
+            "swage.provide.slot(\"fail\", (value) => { throw new Error(\"the step broke\"); });",
+        )
+        .unwrap();
+        state.plugins.install(&plugin, &[], None).await.unwrap();
+        state
+            .plugins
+            .set_enablement("failing-step", None, true, None)
+            .await
+            .unwrap();
+        let config = state.active_config();
+        let context =
+            crate::plugin::slot::slot_context(Some(session.id), &session.agent_id, root.path());
+        let policy = Arc::new(StepFailurePolicy {
+            actions: BTreeMap::from([("fail".to_owned(), StepFailureAction::Report)]),
+            stopped: Arc::new(OnceLock::new()),
+            settling: tokio::sync::Mutex::new(()),
+            stop_signal: CancellationToken::new(),
+        });
+        let stop = CancellationToken::new();
+        let runner = StepRunner::for_turn(
+            &state,
+            "tool_dispatch",
+            &StepTurn {
+                config: &config,
+                context: &context,
+                topic_id: topic.id,
+                session_id: session.id,
+                turn_id: turn.id,
+                graph_revision: 1,
+                provider: &provider,
+                stop: Some(&stop),
+                failures: Some(&policy),
+            },
+        );
+        let step = TurnStep {
+            id: "fail".into(),
+            slot: TurnSlot::ToolDispatch,
+            position: StepPosition::After,
+            filler: StepFiller::Plugin {
+                name: "failing-step".into(),
+            },
+            placed_by: None,
+        };
+
+        // The record waits on the policy while the Stop drops it.
+        let held = policy.settling.lock().await;
+        let run = runner.transform(
+            StepInvocation {
+                graph_revision: 1,
+                step: &step,
+            },
+            json!({ "call_id": "call-1", "content": "found", "is_error": false }),
+            Ok::<_, String>,
+        );
+        tokio::select! {
+            _ = run => panic!("the record waits on the policy"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+        }
+        stop.cancel();
+        drop(held);
+
+        let recorded = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let steps: Vec<_> = storage
+                    .list_audit_events()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|event| event.event_kind == "turn_graph_step")
+                    .collect();
+                if !steps.is_empty() {
+                    return steps;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the dropped record is written");
+        state.record_writes.close();
+        state.record_writes.wait().await;
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].metadata["failure_action"], json!("report"));
+        assert_eq!(recorded[0].metadata["reported"], json!(true));
+        let notices = storage
+            .get_turn(turn.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .step_failure_notices;
+        assert_eq!(notices.len(), 1, "{notices:?}");
     }
 
     /// What a step hands back as it was given is the site's own; what it

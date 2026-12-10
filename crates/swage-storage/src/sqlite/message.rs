@@ -13,6 +13,66 @@ use crate::model::{
 use crate::sqlite::SqliteStorage;
 use crate::store::MessageStore;
 
+/// Append `message`, its content already masked, after the last message of
+/// its thread, in the caller's write.
+pub(super) fn insert_appended_message(
+    conn: &rusqlite::Connection,
+    message: AppendMessage,
+    history: MessageHistory,
+) -> rusqlite::Result<Message> {
+    let id = Uuid::new_v4();
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+    let position = conn.query_row(
+        "SELECT COALESCE(MAX(position) + 1, 0)
+         FROM messages
+         WHERE thread_id = ?1",
+        params![message.thread_id.to_string()],
+        |row| row.get::<_, i32>(0),
+    )?;
+
+    conn.execute(
+        "INSERT INTO messages
+             (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, delivered, transcript_only, client_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        params![
+            id.to_string(),
+            message.thread_id.to_string(),
+            message.turn_id.map(|turn_id| turn_id.to_string()),
+            message.role.to_string(),
+            &message.content,
+            position,
+            &message.agent_id,
+            Option::<&str>::None,
+            Option::<&str>::None,
+            &now_str,
+            encode_attachments(&message.attachments)?,
+            message.origin.as_str(),
+            message.delivered,
+            history == MessageHistory::TranscriptOnly,
+            message.client_id.map(|id| id.to_string()),
+        ],
+    )?;
+
+    Ok(Message {
+        id,
+        client_id: message.client_id,
+        thread_id: message.thread_id,
+        attachments: message.attachments,
+        turn_id: message.turn_id,
+        role: message.role,
+        origin: message.origin,
+        delivered: message.delivered,
+        history,
+        content: message.content,
+        position,
+        agent_id: message.agent_id,
+        tool_call_id: None,
+        tool_name: None,
+        created_at: now,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Row mapping
 // ---------------------------------------------------------------------------
@@ -181,60 +241,8 @@ impl MessageStore for SqliteStorage {
         history: MessageHistory,
     ) -> Result<Message, StorageError> {
         self.mask(&mut message.content);
-        self.with_conn(|conn| {
-            let id = Uuid::new_v4();
-            let now = Utc::now();
-            let now_str = now.to_rfc3339();
-            let position = conn.query_row(
-                "SELECT COALESCE(MAX(position) + 1, 0)
-                 FROM messages
-                 WHERE thread_id = ?1",
-                params![message.thread_id.to_string()],
-                |row| row.get::<_, i32>(0),
-            )?;
-
-            conn.execute(
-                "INSERT INTO messages
-                     (id, thread_id, turn_id, role, content, position, agent_id, tool_call_id, tool_name, created_at, attachments, origin, delivered, transcript_only, client_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-                params![
-                    id.to_string(),
-                    message.thread_id.to_string(),
-                    message.turn_id.map(|turn_id| turn_id.to_string()),
-                    message.role.to_string(),
-                    &message.content,
-                    position,
-                    &message.agent_id,
-                    Option::<&str>::None,
-                    Option::<&str>::None,
-                    &now_str,
-                    encode_attachments(&message.attachments)?,
-                    message.origin.as_str(),
-                    message.delivered,
-                    history == MessageHistory::TranscriptOnly,
-                    message.client_id.map(|id| id.to_string()),
-                ],
-            )?;
-
-            Ok(Message {
-                id,
-                client_id: message.client_id,
-                thread_id: message.thread_id,
-                attachments: message.attachments,
-                turn_id: message.turn_id,
-                role: message.role,
-                origin: message.origin,
-                delivered: message.delivered,
-                history,
-                content: message.content,
-                position,
-                agent_id: message.agent_id,
-                tool_call_id: None,
-                tool_name: None,
-                created_at: now,
-            })
-        })
-        .await
+        self.with_conn(|conn| insert_appended_message(conn, message, history))
+            .await
     }
 
     async fn settle_queued_input(

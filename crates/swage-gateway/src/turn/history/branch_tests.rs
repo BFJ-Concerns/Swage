@@ -206,7 +206,7 @@ async fn branching_past_a_replyless_interruption_keeps_its_successful_tool_repla
         .await
         .expect("call without a model-safe result");
     storage
-        .interrupt_turn_for_shutdown(turn.id)
+        .interrupt_turn_for_shutdown(turn.id, crate::shutdown::TURN_SHUTDOWN_REASON)
         .await
         .expect("interrupt");
     let later = append_user(&storage, root, None, "Continue from here").await;

@@ -292,65 +292,6 @@ fn copy_tool_calls_for_branch(
     Ok(())
 }
 
-/// Settle the calls a copied ending left unsettled as that ending settles
-/// them, stamped `settled_at`: the time the source's ending stood, so a later
-/// cut through the copy reads the settlement as part of the ending and not
-/// as work done after it.
-fn settle_copied_calls(
-    conn: &rusqlite::Connection,
-    child_turn_id: &str,
-    state: &TurnState,
-    settled_at: &str,
-) -> rusqlite::Result<()> {
-    let (result, status) = crate::store::started_call_settlement(state);
-    let turn_id = parse_uuid(child_turn_id)?;
-    let mut stmt = conn.prepare(
-        "SELECT id, call_id, execution FROM tool_calls WHERE turn_id = ?1 AND status IS NULL",
-    )?;
-    let started = stmt
-        .query_map(params![child_turn_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(stmt);
-    for (id, call_id, execution) in started {
-        let execution = execution
-            .map(|encoded| serde_json::from_str(&encoded))
-            .transpose()
-            .map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    2,
-                    rusqlite::types::Type::Text,
-                    Box::new(error),
-                )
-            })?;
-        let (model_result, execution) = crate::store::started_call_settled_record(
-            turn_id,
-            &call_id,
-            parse_uuid(&id)?,
-            execution,
-            result,
-            status,
-        );
-        let execution = execution
-            .map(|value| serde_json::to_string(&value))
-            .transpose()
-            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-        conn.execute(
-            "UPDATE tool_calls
-             SET result = ?1, model_result = ?2, status = ?3, duration_ms = 0, truncated = 0,
-                 total_bytes = NULL, execution = ?4, settled_at = ?5
-             WHERE id = ?6",
-            params![result, model_result, status, execution, settled_at, id],
-        )?;
-    }
-    Ok(())
-}
-
 /// Wraps a bare `String` as a `std::error::Error` for row-mapping conversions.
 ///
 /// `ThreadState::from_str` produces a `String` on error, which cannot be
@@ -860,8 +801,19 @@ impl ThreadStore for SqliteStorage {
                         // here as that ending settles it, in the same
                         // write as the branch: start-up recovery leaves
                         // copies as they are.
+                        // Stamped with the time the source's ending stood,
+                        // so a later cut through the copy reads the
+                        // settlement as part of the ending.
                         let settled_at = ended_at.map_or(through, |ended| ended.min(through));
-                        settle_copied_calls(&tx, &child_turn_id, &child_state, &settled_at.to_rfc3339())?;
+                        let (result, status) = crate::store::started_call_settlement(&child_state);
+                        super::tool_call::settle_started_calls(
+                            &tx,
+                            parse_uuid(&child_turn_id)?,
+                            result,
+                            status,
+                            Some(&settled_at.to_rfc3339()),
+                            &|text| self.mask(text),
+                        )?;
                     }
                     turn_id_map.insert(original_turn_id.to_owned(), child_turn_id);
                 }
@@ -924,6 +876,29 @@ impl ThreadStore for SqliteStorage {
                     branched_from_message_id.to_string(),
                     &now_str,
                 ],
+            )?;
+            // The lineage is audit-trail material, kept with the branch:
+            // a reader reconstructs where a branch came from without
+            // opening the thread, and no branch stands without it.
+            super::audit::insert_audit_event_at(
+                &tx,
+                crate::model::NewAuditEvent {
+                    id: Uuid::new_v4().to_string(),
+                    session_id: Some(parent.session_id),
+                    entity_kind: "thread".to_owned(),
+                    entity_id: child_thread_id.to_string(),
+                    event_kind: "thread_branched".to_owned(),
+                    summary: format!(
+                        "Branched thread {child_thread_id} from thread {parent_thread_id} at message {branched_from_message_id}"
+                    ),
+                    metadata: serde_json::json!({
+                        "child_thread_id": child_thread_id,
+                        "parent_thread_id": parent_thread_id,
+                        "branched_from_message_id": branched_from_message_id,
+                        "before": before,
+                    }),
+                },
+                now,
             )?;
 
             tx.commit()?;

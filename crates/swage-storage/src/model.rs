@@ -1775,6 +1775,14 @@ pub fn call_order(records: &[ToolCallRecord], index: usize) -> Vec<i32> {
     order
 }
 
+/// How a step's failure is told on its turn: as a notice on the reply that
+/// went on without the step, or as the failure that ends the turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepFailureTelling {
+    Notice(String),
+    TurnFailure(String),
+}
+
 /// A tool call within a turn — persisted for conversation history.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCallRecord {

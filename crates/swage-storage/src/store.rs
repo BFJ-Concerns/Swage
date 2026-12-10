@@ -687,8 +687,23 @@ pub trait TurnStore: Send + Sync {
     ) -> Result<Turn, StorageError>;
 
     async fn get_turn(&self, id: Uuid) -> Result<Option<Turn>, StorageError>;
-    /// Interrupt a live turn while retaining any delegation it was waiting on.
-    async fn interrupt_turn_for_shutdown(&self, id: Uuid) -> Result<(), StorageError> {
+    /// Interrupt a live turn while retaining any delegation it was waiting
+    /// on, with `reason` as its failure message unless an earlier one
+    /// stands, in one write: the turn reads why it was interrupted whoever
+    /// owned it and whether or not its task outlives the shutdown. A turn
+    /// already ended keeps its ending.
+    async fn interrupt_turn_for_shutdown(
+        &self,
+        id: Uuid,
+        reason: &str,
+    ) -> Result<(), StorageError> {
+        let live = self
+            .get_turn(id)
+            .await?
+            .is_some_and(|turn| !turn.state.is_terminal());
+        if live {
+            self.record_turn_failure_message(id, reason).await?;
+        }
         self.update_turn_state(id, TurnState::Interrupted).await
     }
     /// List all turns for a thread ordered by created_at ascending.
@@ -698,6 +713,20 @@ pub trait TurnStore: Send + Sync {
     async fn list_child_turns(&self, parent_turn_id: Uuid) -> Result<Vec<Turn>, StorageError>;
     /// Update a turn's state, preserving a terminal state once recorded.
     async fn update_turn_state(&self, id: Uuid, state: TurnState) -> Result<(), StorageError>;
+    /// End a turn a Stop cut off, in one write: its partial `reply`, when
+    /// there is one, joins the transcript and becomes the turn's response;
+    /// an open turn ends `Cancelled`; every started call without a result is
+    /// settled as the turn's ending settles it; and the thread, if still
+    /// processing, goes idle. A turn something else ended first — shutdown's
+    /// interruption — keeps that ending, and its calls are settled by it.
+    /// A failed write leaves all of it unwritten. Returns the state the turn
+    /// ended in.
+    async fn end_stopped_turn(
+        &self,
+        thread_id: Uuid,
+        turn_id: Uuid,
+        reply: Option<crate::model::AppendMessage>,
+    ) -> Result<TurnState, StorageError>;
     /// Fail a turn still open, with `reason` as its failure message unless an
     /// earlier one stands, in one write: the turn never reads failed without
     /// why, and a write that cannot keep the reason leaves the turn open.
@@ -763,6 +792,16 @@ pub trait TurnStore: Send + Sync {
     /// Append a failure reported on a reply that took its site's fallback.
     async fn append_step_failure_notice(&self, id: Uuid, message: &str)
     -> Result<(), StorageError>;
+    /// Tell a step's failure on turn `id` as `telling` says, and record the
+    /// step's visit `event`, in one write: what the conversation shows of
+    /// the failure and the event saying it was told are kept together or
+    /// not at all.
+    async fn record_told_step_failure(
+        &self,
+        id: Uuid,
+        telling: &crate::model::StepFailureTelling,
+        event: crate::model::NewAuditEvent,
+    ) -> Result<(), StorageError>;
     /// Persist the validated structured output for a completed turn.
     ///
     /// Called when output schema validation succeeds. The `output` value is
@@ -914,6 +953,20 @@ pub trait ToolCallStore: Send + Sync {
         admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
     ) -> Result<(), StorageError>;
 
+    /// Record what a started call had reached when its turn's cancellation
+    /// cut it off — how far its execution got, how long it ran, and what it
+    /// was handed to execution as — leaving it unsettled: whoever ends the
+    /// turn settles it as that ending settles every started call, and a
+    /// cancelled settlement keeps this execution. A settled call is left as
+    /// it is.
+    async fn record_cut_off_tool_call(
+        &self,
+        id: Uuid,
+        execution: swage_protocol::client::conversation::ToolExecution,
+        duration_ms: i64,
+        admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
+    ) -> Result<(), StorageError>;
+
     /// Fetch all tool calls for a turn, ordered by position ascending.
     async fn list_tool_calls_by_turn(
         &self,
@@ -950,7 +1003,7 @@ pub trait ToolCallStore: Send + Sync {
                 result,
                 &model_result,
                 status,
-                0,
+                record.duration_ms.unwrap_or(0),
                 false,
                 None,
                 execution,
@@ -3174,6 +3227,22 @@ mod tests {
 
     #[async_trait]
     impl TurnStore for StubStorage {
+        async fn record_told_step_failure(
+            &self,
+            _: Uuid,
+            _: &crate::model::StepFailureTelling,
+            _: NewAuditEvent,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn end_stopped_turn(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            _: Option<crate::model::AppendMessage>,
+        ) -> Result<TurnState, StorageError> {
+            unimplemented!()
+        }
         async fn create_attributed_turn(
             &self,
             _: NewTurn,
@@ -3399,6 +3468,15 @@ mod tests {
         async fn record_tool_call_handover(
             &self,
             _: Uuid,
+            _: Option<swage_protocol::client::conversation::ToolInvocation>,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn record_cut_off_tool_call(
+            &self,
+            _: Uuid,
+            _: swage_protocol::client::conversation::ToolExecution,
+            _: i64,
             _: Option<swage_protocol::client::conversation::ToolInvocation>,
         ) -> Result<(), StorageError> {
             unimplemented!()

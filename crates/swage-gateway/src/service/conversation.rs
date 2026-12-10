@@ -824,31 +824,23 @@ impl ConversationService {
             )
             .await?;
 
-        // The lineage is audit-trail material: a reader reconstructs where a
-        // branch came from without opening the thread.
-        self.storage
-            .create_audit_event(NewAuditEvent {
-                id: Uuid::new_v4().to_string(),
-                session_id: Some(session_id),
-                entity_kind: "thread".to_owned(),
-                entity_id: branch.child_thread_id.to_string(),
-                event_kind: "thread_branched".to_owned(),
-                summary: format!(
-                    "Branched thread {} from thread {} at message {}",
-                    branch.child_thread_id,
-                    branch.parent_thread_id,
-                    branch.branched_from_message_id
-                ),
-                metadata: serde_json::json!({
-                    "child_thread_id": branch.child_thread_id,
-                    "parent_thread_id": branch.parent_thread_id,
-                    "branched_from_message_id": branch.branched_from_message_id,
-                    "before": req.before.unwrap_or(false),
-                }),
-            })
-            .await?;
-
-        self.branch_response(branch).await
+        // The branch is made, with its lineage in the audit trail: a read
+        // that fails now still answers, so a retry never makes a second.
+        match self.branch_response(branch.clone()).await {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                tracing::warn!(%error, child_thread_id = %branch.child_thread_id,
+                    "a made branch could not be read back; answering with what was made");
+                Ok(ConversationBranchResponse {
+                    child_thread_id: branch.child_thread_id,
+                    parent_thread_id: branch.parent_thread_id,
+                    branched_from_message_id: branch.branched_from_message_id,
+                    branched_from_preview: None,
+                    state: swage_storage::ThreadState::Idle.to_string(),
+                    created_at: branch.created_at,
+                })
+            }
+        }
     }
 
     /// List branches created within a conversation, each with its thread's

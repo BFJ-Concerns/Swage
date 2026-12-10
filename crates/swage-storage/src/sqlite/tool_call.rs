@@ -11,6 +11,86 @@ use crate::model::{NewToolCall, ToolCallRecord};
 use crate::sqlite::SqliteStorage;
 use crate::store::ToolCallStore;
 
+/// Settle every started call of `turn_id` that has no recorded result with
+/// `result` and `status`, in the caller's write, and say how many it
+/// settled. The settlement is stamped `settled_at` where given, and
+/// otherwise at the turn's recorded ending where it has one: settling the
+/// calls an ending left behind is part of that ending, so a branch cut
+/// after the ending reads it as such and not as work done later. `mask`
+/// masks registered secret values in the result the model is given, which
+/// names the call.
+pub(super) fn settle_started_calls(
+    conn: &rusqlite::Connection,
+    turn_id: Uuid,
+    result: &str,
+    status: &str,
+    settled_at: Option<&str>,
+    mask: &dyn Fn(&mut String),
+) -> rusqlite::Result<usize> {
+    let turn = turn_id.to_string();
+    let settled_at = match settled_at {
+        Some(at) => at.to_owned(),
+        None => conn
+            .query_row(
+                "SELECT completed_at FROM turns WHERE id = ?1",
+                params![&turn],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .unwrap_or_else(|| Utc::now().to_rfc3339()),
+    };
+    let mut stmt = conn.prepare(
+        "SELECT id, call_id, execution FROM tool_calls WHERE turn_id = ?1 AND status IS NULL",
+    )?;
+    let started = stmt
+        .query_map(params![&turn], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    for (id, call_id, execution) in &started {
+        let execution = execution
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+        let record_id = Uuid::parse_str(id).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
+        let (mut model_result, execution) = crate::store::started_call_settled_record(
+            turn_id, call_id, record_id, execution, result, status,
+        );
+        mask(&mut model_result);
+        let execution = execution
+            .map(|value| serde_json::to_string(&value))
+            .transpose()
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        conn.execute(
+            "UPDATE tool_calls
+             SET result = ?1, model_result = ?2, status = ?3, duration_ms = COALESCE(duration_ms, 0), truncated = 0,
+                 total_bytes = NULL, execution = ?4, settled_at = ?5
+             WHERE id = ?6 AND status IS NULL",
+            params![result, model_result, status, execution, &settled_at, id],
+        )?;
+    }
+    Ok(started.len())
+}
+
 // ---------------------------------------------------------------------------
 // Row mapping
 // ---------------------------------------------------------------------------
@@ -272,6 +352,58 @@ impl ToolCallStore for SqliteStorage {
                 params![&admitted_tool, &admitted_arguments, &id],
             )?;
             Ok(())
+        })
+        .await
+    }
+
+    async fn record_cut_off_tool_call(
+        &self,
+        id: Uuid,
+        execution: swage_protocol::client::conversation::ToolExecution,
+        duration_ms: i64,
+        admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
+    ) -> Result<(), StorageError> {
+        let (mut admitted_tool, mut admitted_arguments) = admitted_as
+            .map(|call| (Some(call.tool), Some(call.arguments.to_string())))
+            .unwrap_or_default();
+        self.mask_option(&mut admitted_tool);
+        self.mask_option(&mut admitted_arguments);
+        let execution =
+            serde_json::to_string(&execution).map_err(|error| StorageError::Serialisation {
+                message: error.to_string(),
+            })?;
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE tool_calls
+                 SET execution = ?2, duration_ms = ?3, admitted_tool = ?4, admitted_arguments = ?5
+                 WHERE id = ?1 AND status IS NULL",
+                params![
+                    id.to_string(),
+                    execution,
+                    duration_ms,
+                    &admitted_tool,
+                    &admitted_arguments
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn settle_started_tool_calls(
+        &self,
+        turn_id: Uuid,
+        result: &str,
+        status: &str,
+    ) -> Result<usize, StorageError> {
+        let mut result = result.to_owned();
+        self.mask(&mut result);
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let settled =
+                settle_started_calls(&tx, turn_id, &result, status, None, &|text| self.mask(text))?;
+            tx.commit()?;
+            Ok(settled)
         })
         .await
     }
