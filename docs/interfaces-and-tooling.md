@@ -2148,7 +2148,12 @@ right. Whether the plugin is enabled for the install or a topic does not
 bear on it.
 
 Whatever goes wrong stops the call; nothing is ever sent round a placed
-wrapper. A handler that throws, is stopped at a limit or answers something
+wrapper. A wrapped request follows no redirect: a redirect comes back as
+the reply, which the wrappers read like any other, so a request never
+goes on to an address they were not asked about. A wrapper reads every
+reply to its end, failure replies included, and a reply counts as
+finished only once it has: a stop there fails the call even after the
+provider's final event. A handler that throws, is stopped at a limit or answers something
 that is not a decision stops the call with a reason that names the wrapper
 and keeps the script's own error for the gateway's log. A stopped call is
 not retried and no other provider is tried in its place. A turn it stops
@@ -2161,9 +2166,13 @@ for each stop, with the call's id, the wrapper and revision, the provider,
 the address, whether the stop came before the request was sent or while
 its reply was read, the reason and the turn. A request a wrapper rewrote
 leaves a `provider_call_rewritten` event under the same fields with the
-body that wrapper passed on, so the last such event of a call holds the
-bytes that left the machine; the turn's provider attempts record the body
-as the gateway built it.
+body that wrapper passed on and the headers it set, so the last such event
+of a call holds the bytes that left the machine and its events together
+hold every header set on it; the turn's provider attempts record the body
+as the gateway built it. A reply a wrapper rewrote leaves one
+`provider_call_reply_rewritten` event for that wrapper, written when the
+reply ends or is stopped or abandoned, listing each part it rewrote with
+the bytes it was handed and the bytes it passed on.
 
 #### Reply controls and settings sections
 

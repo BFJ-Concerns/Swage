@@ -2262,10 +2262,17 @@ circuit breaker): a placement that cannot be met (`placement_problem`:
 not installed, another revision serving, wrapper not declared, did not
 load; enablement is ignored), a handler that throws or answers no decision
 (script error to the log only), or a `veto`. A turn fails with the reason
-as its failure message. Each stop records `provider_call_stopped` and each
-rewrite `provider_call_rewritten` (body as passed on) against the plugin,
-with `call_id`, `wrapper`, `revision`, `provider`, `url`, `turn_id` and
-the session. `GET /api/plugins` carries `provider_calls` (file path, each
+as its failure message. Each stop records `provider_call_stopped`, each
+request rewrite `provider_call_rewritten` (`body` as passed on, `headers`
+set) and each wrapper's reply rewrites one `provider_call_reply_rewritten`
+(`parts`: `part`, `handed`, `passed`; written at the reply's end, its stop,
+or on drop) against the plugin, with `call_id`, `wrapper`, `revision`,
+`provider`, `url`, `turn_id` and the session. A client built under a
+wrapper follows no redirect (`http::under_wrapper`, applied by
+`build_provider_client` and `ListingCall::client`). A failure reply's body
+is read through the wrappers (`http::failure_text`), and a stream reads
+its body to the end after the terminal event (`http::read_to_end`, and
+past `[DONE]`) before it counts as finished. `GET /api/plugins` carries `provider_calls` (file path, each
 placed wrapper with `problem`) for Settings → Providers, read-only.
 `require_runtime_read_only` refuses file-tool writes to the file under any
 grant; the sandbox binds it read-only where a write grant reaches it.
