@@ -679,19 +679,42 @@ model under `[context]`; switching it off, giving it an alias or choosing
 an effort writes its row. A model with a row is yours:
 it stays when the listing drops it, marked **Not in the provider's listing**
 (`missing_from_listing`), with what was last listed. A model with no row
-leaves the catalogue when the listing drops it, and comes back when the
-listing names it again. **Remove** on a row deletes what you set on it; a
+leaves the catalogue when the listing drops it, unless it is the default
+you chose, and comes back when the listing names it again. **Remove** on a row deletes what you set on it; a
 model the listing still names is then offered from the listing again.
 
 A listing describes the endpoint it was read from. Pointing a provider at
 another address, adapter or credential sets its last listing aside until
-the new endpoint's listing is read. An install whose default you have not
-chosen takes the first model offered, by key, once a listing offers one,
-and keeps that choice in `model-listings.json`, not in `config.toml`. When
-a listing drops the model Swage chose, the first model still offered
-becomes the default in its place; a default you chose stays, marked
-missing, until you choose another. A listing read never offers a
+the new endpoint's listing is read. A listing read never offers a
 switched-off model again or changes what is set on it.
+
+#### The default model
+
+The default model is yours once you pick one in Settings, the model Swage
+had chosen included; Settings says when the default in force is Swage's
+choice. A default you chose is written to `config.toml` and stays offered
+whatever its listing later says of it: dropped, described as a model that
+answers no chat, or not read at all because `model-listings.json` is lost
+or unreadable. It is then marked missing from the listing until a listing
+names it again or you choose another.
+
+An install whose default you have not chosen takes one Swage chooses: the
+first model offered, by key. That choice is kept in `model-listings.json`,
+not in `config.toml`, and is made again from what is still offered when
+the listing drops the model, when the model is switched off, and when the
+gateway starts with no choice saved, so a root starts with a default
+whichever of the two files is missing or out of date. The gateway's log
+says at start which default it settled, and whether `config.toml` set it.
+A save made while Swage's default is in force leaves the `default` line of
+`config.toml` as it is on disk, a default you wrote there by hand and not
+yet restarted into included, and does not take Swage's choice for yours.
+Swage's choice never sets the default provider, which only you set.
+
+A save is judged on what it changes. A diagnosis model under `[context]`
+that a listing has since dropped, or that you wrote there by hand and have
+not restarted into, refuses no save that leaves it alone; naming a model
+the catalogue does not offer, or switching off a model a diagnosis setting
+names, is refused, naming the setting.
 
 A conversation keeps the model it was started on, or the one last chosen
 for it. When that model leaves the catalogue, because its listing drops it
@@ -719,7 +742,11 @@ A listing that names a new model, or declares something new about one,
 changes the saved listing and nothing you set: what you set stays as it is,
 and goes on overriding it. A listing read writes `model-listings.json`
 alone and leaves `config.toml` as it is on disk, an edit you have made by
-hand and not yet restarted into included. Each change is written to the audit trail as a change to the
+hand and not yet restarted into included. Listings are followed in the
+order they were asked for: one answered after a later read of the same
+provider has been followed is dropped. A save that changes both files
+writes `model-listings.json` first, so one cut off between them leaves
+`config.toml` as it was. Each change is written to the audit trail as a change to the
 provider's configuration by `model_listing`, with the provider's models
 before and after. A listing that cannot be read changes nothing; its models
 keep what was last listed, and the gateway logs a warning.

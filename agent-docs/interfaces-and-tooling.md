@@ -435,16 +435,36 @@ Settings discovery and a plugin adapter's `models()` both return.
   to `withheld`. Each non-missing listed model no row names is added to
   `entries` as `listing_key(provider, model)` = `<provider>/<model>` with
   `from_listing = true`; a missing one, or one whose listing says
-  `answers_chat = false`, is dropped. `every_row()` is
+  `answers_chat = false`, is dropped unless its key is `default`. A
+  `default` nothing serves (listings lost or unread) is served under its
+  listing key, marked `missing_from_listing`, where its key splits into a
+  configured provider and a model id. `merge::resolve` then keeps an
+  owner's `default` and clears `listings.settled_default`, or with none
+  calls `ModelCatalogConfig::settle_automatic_default` (Swage's earlier
+  choice while offered, else the same upstream model, else the first key)
+  and records it there; `default_is_automatic()` reads which.
+  `PartialConfig::from(ResolvedConfig)` writes an automatic default as
+  empty so overlays settle it again. `every_row()` is
   `entries` then `withheld`. Everything that chooses or resolves a model
   reads `entries`, so a withheld model is offered nowhere. Validation
   judges every row and refuses a withheld default by name.
 - Writing: `settings::change_catalogue` (behind `change_settings`) edits the
-  Settings document and the listings together, writes `config.toml` then
-  `model-listings.json`, applies and records them. A row served
-  `from_listing` that `sets_nothing_of_its_own` and is not named as the
-  default or a diagnosis model is not written; every written row is the
-  owner's. `ModelListings::retain_current` drops a listing whose provider
+  Settings document and the listings together, writes `model-listings.json`
+  then `config.toml`, applies and records them. A row served
+  `from_listing` that `sets_nothing_of_its_own` and is not newly named as
+  the owner's default or a diagnosis model is not written; every written
+  row is the owner's. `settle_default_model` decides the default:
+  `default_model_automatic` on the wire (`SettingsResponse`,
+  `SaveSettingsRequest`, `ModelCatalogueBaseline`) leaves it to Swage, but
+  a `default_model` other than the one in force is the owner's pick; an
+  owner's default the save switches off is replaced by Swage's. While
+  Swage's default stands, the file's `models.default` line is written as it
+  is on disk. `save_settings` sets `providers.default` from the default's
+  row only when the page picked the default. Diagnosis settings are judged
+  by `diagnosis_models_the_save_breaks` against what the save changes (a
+  newly named model must be offered; an offered one it names must not be
+  switched off); load validation's `context.diagnosis_*` problems are not
+  applied to a save. `ModelListings::retain_current` drops a listing whose provider
   is gone or reaches another endpoint.
 - Precedence: `ModelEndpointConfig` resolves each value as own setting →
   `listed` → protocol default and reports the source (`Sourced<T>`,
@@ -467,9 +487,10 @@ Settings discovery and a plugin adapter's `models()` both return.
   listing through `ModelListings::follow` (models it no longer names are
   marked `missing`; another endpoint's listing is replaced) inside
   `change_catalogue` (`ConfigChangeCaller::MODEL_LISTING`, action
-  `follow_model_listing`, `SettingsEntity::ModelProvider`), writes nothing
-  when nothing changed, and gives an install with an empty `default_model`
-  the first listed model as a written row. Triggers: `discover_models` for
+  `follow_model_listing`, `SettingsEntity::ModelProvider`) and writes
+  nothing when nothing changed. Each read takes a `ListingRead` from
+  `AppState::listing_reads` before its request; `follow_listing` drops a
+  listing older than the provider's latest followed read. Triggers: `discover_models` for
   a saved endpoint (no draft, or a draft naming the saved endpoint and
   credential), and `spawn_periodic_refresh` (at start, then hourly, every
   non-Codex provider; started in `startup.rs`, aborted at shutdown). A
