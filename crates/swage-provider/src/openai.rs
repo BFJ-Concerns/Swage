@@ -1565,8 +1565,22 @@ impl LlmProvider for OpenAiProvider {
             let mut usage = crate::provider::ReportedUsage::default();
 
             let mut ended = false;
+            // Set at the finish event, the provider's last word: what follows
+            // it — usage, [DONE] — is read until then, and nothing in it
+            // undoes the reply.
+            let mut settles_by = None;
+            let mut held_open = false;
             let terminal = 'events: loop {
-                let chunks = match sse_stream.next().await {
+                let next = match settles_by {
+                    None => sse_stream.next().await,
+                    Some(deadline) => tokio::time::timeout_at(deadline, sse_stream.next())
+                        .await
+                        .unwrap_or_else(|_| {
+                            held_open = true;
+                            None
+                        }),
+                };
+                let chunks = match next {
                     // The provider's last word: the rest of the body is
                     // read in settling the reply, and a later failure to
                     // read it does not undo the reply.
@@ -1597,7 +1611,23 @@ impl LlmProvider for OpenAiProvider {
 
                 for chunk in chunks {
                     match chunk {
-                        StreamChunk::Done { .. } => finish = Some(chunk),
+                        StreamChunk::Done { .. } => {
+                            finish = Some(chunk);
+                            settles_by.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + crate::http::WRAPPED_END_LIMIT
+                            });
+                        }
+                        StreamChunk::Error { .. } if finish.is_some() => {
+                            for held in reply_pieces(inline_thinking.finish()) {
+                                if let Some(held) = output.observe(held)
+                                    && tx.send(held).is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            ended = true;
+                            break;
+                        }
                         StreamChunk::Usage(reported) => {
                             if let Some(growth) = usage.growth(reported)
                                 && tx.send(StreamChunk::Usage(growth)).is_err()
@@ -1653,7 +1683,12 @@ impl LlmProvider for OpenAiProvider {
             {
                 return;
             }
-            crate::http::end_reply(&tx, sse_stream.as_mut(), terminal, metadata.wrapped).await;
+            if held_open {
+                // The rest was read for as long as a wrapped reply's end is.
+                let _ = tx.send(terminal);
+            } else {
+                crate::http::end_reply(&tx, sse_stream.as_mut(), terminal, metadata.wrapped).await;
+            }
         })
     }
 }

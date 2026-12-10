@@ -836,3 +836,119 @@ async fn a_request_is_recorded_as_sent_only_as_it_left() {
         );
     }
 }
+
+/// Each adapter's reply finished by its provider, with the event that
+/// finishes it, as a body to send.
+fn finished_replies() -> [(&'static str, Build, String); 4] {
+    [
+        (
+            "chat completions",
+            |config| Box::new(OpenAiProvider::from_config(config)),
+            events(
+                &[json!({"choices":[{"delta":{},"finish_reason":"content_filter"}]})],
+                false,
+            ),
+        ),
+        (
+            "responses",
+            |config| Box::new(ResponsesProvider::from_config(config)),
+            events(
+                &[
+                    json!({"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"}}}),
+                ],
+                true,
+            ),
+        ),
+        (
+            "anthropic",
+            |config| Box::new(AnthropicProvider::from_config(config)),
+            events(
+                &[
+                    json!({"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":1}}}),
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}),
+                    json!({"type":"content_block_stop","index":0}),
+                    json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}),
+                    json!({"type":"message_stop"}),
+                ],
+                true,
+            ),
+        ),
+        (
+            "google",
+            |config| Box::new(GoogleProvider::from_config(config)),
+            events(
+                &[
+                    json!({"candidates":[{"content":{"parts":[{"text":"hello"}]},"finishReason":"SAFETY"}]}),
+                ],
+                false,
+            ),
+        ),
+    ]
+}
+
+/// What follows a provider's final event — a malformed frame, an error —
+/// does not undo the reply, wrapped or not, and nothing sends it again.
+#[tokio::test]
+async fn a_malformed_frame_after_the_final_event_does_not_resend_the_reply() {
+    for (name, build, finished) in finished_replies() {
+        for wrapped in [false, true] {
+            let body = format!("{finished}data: {{not json\n\ndata: [DONE]\n\n");
+            let (base_url, paths) = endpoint(move |_| streamed(body.clone()));
+            let mut config = ProviderConfig::new("test-key", "test-model", &base_url);
+            if wrapped {
+                config = config
+                    .with_call_wrapper(Some(Arc::new(Probe::default()) as Arc<dyn CallWrapper>));
+            }
+            let chunks: Vec<_> =
+                swage_provider::retry::RetryProvider::new_erased(build(config), Default::default())
+                    .stream(request())
+                    .collect()
+                    .await;
+            assert_eq!(
+                paths.lock().unwrap().len(),
+                1,
+                "{name} wrapped {wrapped}: {chunks:?}"
+            );
+            assert!(
+                !chunks
+                    .iter()
+                    .any(|chunk| matches!(chunk, StreamChunk::Error { .. })),
+                "{name} wrapped {wrapped}: {chunks:?}"
+            );
+        }
+    }
+}
+
+/// A body held open after the provider's final event settles the reply
+/// within the bound a wrapped reply's end is read for, wrapped or not.
+#[tokio::test]
+async fn a_body_held_open_after_the_final_event_settles_within_its_bound() {
+    for (name, build, finished) in finished_replies() {
+        for wrapped in [false, true] {
+            // One wrapped case is enough to wait out the bound.
+            if wrapped && name != "chat completions" {
+                continue;
+            }
+            let base_url = held_open(finished.clone());
+            let mut config = ProviderConfig::new("test-key", "test-model", &base_url);
+            if wrapped {
+                config = config
+                    .with_call_wrapper(Some(Arc::new(Probe::default()) as Arc<dyn CallWrapper>));
+            }
+            let chunks: Vec<_> = tokio::time::timeout(
+                Duration::from_secs(12),
+                build(config).stream(request()).collect(),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{name} wrapped {wrapped} never settled"));
+            assert!(
+                matches!(
+                    chunks.last(),
+                    Some(StreamChunk::Done { .. } | StreamChunk::ProviderAnomaly { .. })
+                ),
+                "{name} wrapped {wrapped}: {chunks:?}"
+            );
+        }
+    }
+}
