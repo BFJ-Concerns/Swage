@@ -128,10 +128,9 @@ impl TranslatedProvider {
         round: &dyn EndpointRound,
         post: reqwest::RequestBuilder,
     ) -> Result<Exchange, ProviderError> {
-        let response = post
-            .send()
-            .await
-            .map_err(|error| ProviderError::StreamError(error.to_string()))?;
+        let response =
+            crate::call_wrapper::send(config.call_wrapper(), config.provider_id_or(label), post)
+                .await?;
         let http_status = response.status().as_u16();
         let request_id = response
             .headers()
@@ -154,7 +153,14 @@ impl TranslatedProvider {
             ));
         }
         let answer: Value = response.json().await.map_err(|error| {
-            ProviderError::ProviderAnomaly(format!("the endpoint's answer was not JSON: {error}"))
+            crate::call_wrapper::stopped_in(&error).map_or_else(
+                || {
+                    ProviderError::ProviderAnomaly(format!(
+                        "the endpoint's answer was not JSON: {error}"
+                    ))
+                },
+                Into::into,
+            )
         })?;
         let reply = round.read_reply(&answer).await?;
         Ok(Exchange {
@@ -442,9 +448,7 @@ impl LlmProvider for TranslatedProvider {
                     ProviderError::ProviderAnomaly(message) => {
                         StreamChunk::ProviderAnomaly { message }
                     }
-                    error => StreamChunk::Error {
-                        message: error.to_string(),
-                    },
+                    error => crate::http::failure_chunk(error),
                 });
             };
             let round = match translator.bind().await {
@@ -458,10 +462,7 @@ impl LlmProvider for TranslatedProvider {
             };
             let post = match Self::prepare_post(&config, &label, &url, &body) {
                 Ok(post) => post,
-                Err(error) => {
-                    let _ = tx.send(crate::http::failure_chunk(error));
-                    return;
-                }
+                Err(error) => return fail(error),
             };
             let sent = request_document(&label, &model, body);
             if tx

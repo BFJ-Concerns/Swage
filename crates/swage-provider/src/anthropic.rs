@@ -629,9 +629,7 @@ async fn forward_anthropic_stream(
                 if tx.send(witness.witness_chunk()).is_err() {
                     return;
                 }
-                let _ = tx.send(StreamChunk::Error {
-                    message: error.to_string(),
-                });
+                let _ = tx.send(crate::http::failure_chunk(error));
                 return;
             }
             Ok(event) => event,
@@ -1684,11 +1682,9 @@ impl LlmProvider for AnthropicProvider {
                 .await
             {
                 Ok(s) => s,
-                Err(e) => {
-                    stated_output_limits.learn_from_refusal(caller, &body, &e);
-                    let _ = tx.send(StreamChunk::Error {
-                        message: e.to_string(),
-                    });
+                Err(error) => {
+                    stated_output_limits.learn_from_refusal(caller, &body, &error);
+                    let _ = tx.send(crate::http::failure_chunk(error));
                     return;
                 }
             };

@@ -1031,10 +1031,8 @@ impl LlmProvider for ResponsesProvider {
                 .await
             {
                 Ok(s) => s,
-                Err(e) => {
-                    let _ = tx.send(StreamChunk::Error {
-                        message: e.to_string(),
-                    });
+                Err(error) => {
+                    let _ = tx.send(crate::http::failure_chunk(error));
                     return;
                 }
             };
@@ -1068,6 +1066,10 @@ async fn forward_responses_stream(
     }
     while let Some(result) = sse_stream.next().await {
         let event = match result {
+            Err(error @ ProviderError::CallStopped { .. }) => {
+                let _ = tx.send(crate::http::failure_chunk(error));
+                return;
+            }
             Err(error) => {
                 let message = if witness.has_content() {
                     format!("the Responses reply was cut off: {error}")
