@@ -1,5 +1,7 @@
 //! Governed secrets (`/api/secrets`): listing, creating, generating,
 //! rotating, revoking, restoring and validating them, never revealing a value.
+//! A secret a provider sends is in the running providers as it now stands
+//! by the time a rotation, revocation or restoration answers.
 
 use axum::{extract::State, http::StatusCode};
 use uuid::Uuid;
@@ -56,7 +58,14 @@ pub async fn rotate_secret(
     Path(id): Path<Uuid>,
     Json(req): Json<RotateSecretRequest>,
 ) -> Result<Json<SecretResponse>, ApiError> {
-    Ok(Json(state.secret_manager.rotate_secret(id, req).await?))
+    Ok(Json(
+        crate::provider_keys::rebuild_for_secret(
+            &state,
+            id,
+            state.secret_manager.rotate_secret(id, req),
+        )
+        .await?,
+    ))
 }
 
 /// `POST /api/secrets/:id/revoke` — revoke a governed secret.
@@ -64,7 +73,14 @@ pub async fn revoke_secret(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<SecretResponse>, ApiError> {
-    Ok(Json(state.secret_manager.revoke_secret(id).await?))
+    Ok(Json(
+        crate::provider_keys::rebuild_for_secret(
+            &state,
+            id,
+            state.secret_manager.revoke_secret(id),
+        )
+        .await?,
+    ))
 }
 
 /// `POST /api/secrets/:id/restore` — restore a previously revoked secret.
@@ -72,7 +88,14 @@ pub async fn restore_secret(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<SecretResponse>, ApiError> {
-    Ok(Json(state.secret_manager.restore_secret(id).await?))
+    Ok(Json(
+        crate::provider_keys::rebuild_for_secret(
+            &state,
+            id,
+            state.secret_manager.restore_secret(id),
+        )
+        .await?,
+    ))
 }
 
 /// `POST /api/secrets/:id/validate` — resolve and validate a governed secret.

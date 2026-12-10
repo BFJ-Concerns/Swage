@@ -256,6 +256,9 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
     {
         state.replace_provider(create_state_provider(&state, &config, &startup_keys).await);
     }
+    // A provider whose key could not be read is built without it; the next
+    // listing sweep builds the providers again once it reads.
+    state.note_provider_keys_unread(startup_keys.any_failed().await);
     // The turn graph's revisions come up from their records; an install
     // with none starts on the shipped graph.
     if let Err(error) = state.turn_graph.load().await {
@@ -663,13 +666,22 @@ fn model_provider_config(
     }
 }
 
+/// A provider key as read, with when its governed secret had last changed
+/// as the read began; `None` where the key comes from no governed secret.
+pub(crate) struct ProviderKeyRead {
+    pub(crate) key: Option<String>,
+    pub(crate) secret_changed_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 /// The key sent to `provider`'s endpoint, by turns and model discovery
 /// alike: its governed credential, which must be stored as a provider key,
-/// else the environment variable it names, else none.
-pub(crate) async fn provider_api_key(
+/// else the environment variable it names, else none. Read through
+/// [`crate::provider_keys::ProviderKeys`], which shares one read across an
+/// operation.
+pub(crate) async fn read_provider_api_key(
     provider: &swage_config::ProviderEndpointConfig,
     secret_manager: &crate::secret::SecretManager,
-) -> Result<Option<String>, swage_core::ProviderError> {
+) -> Result<ProviderKeyRead, swage_core::ProviderError> {
     if let Some(reference) = provider.api_key_secret_ref.as_deref() {
         let resolved = secret_manager.resolve(reference).await.map_err(|error| {
             swage_core::ProviderError::Auth {
@@ -684,16 +696,27 @@ pub(crate) async fn provider_api_key(
                 ),
             });
         }
-        return Ok(Some(resolved.value));
+        // The record is read before the value, so a rotation landing
+        // between the two shows as a change.
+        return Ok(ProviderKeyRead {
+            key: Some(resolved.value),
+            secret_changed_at: Some(resolved.record.updated_at),
+        });
     }
-    if let Some(api_key_env) = provider.api_key_env.as_deref() {
-        return std::env::var(api_key_env)
-            .map(Some)
-            .map_err(|_| swage_core::ProviderError::Auth {
-                provider: format!("environment variable '{api_key_env}' is not set"),
-            });
-    }
-    Ok(None)
+    let key = match provider.api_key_env.as_deref() {
+        Some(api_key_env) => {
+            Some(
+                std::env::var(api_key_env).map_err(|_| swage_core::ProviderError::Auth {
+                    provider: format!("environment variable '{api_key_env}' is not set"),
+                })?,
+            )
+        }
+        None => None,
+    };
+    Ok(ProviderKeyRead {
+        key,
+        secret_changed_at: None,
+    })
 }
 
 async fn create_telegram_client(

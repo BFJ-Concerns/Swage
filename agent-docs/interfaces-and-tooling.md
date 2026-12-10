@@ -728,7 +728,7 @@ A provider entry in `config.toml` has two credential fields
 | `api_key_secret_ref` | Resolved through `SecretManager` using `secret://{backend}/{id}` | Secret-access audit; active values redact captured provider requests and provider-attempt errors |
 | `api_key_env` | Direct `std::env::var` read when the provider runtime is built; legacy path with a warning | No secret-access audit or value-based redaction; pattern-based safety filtering still applies |
 
-`provider_api_key` in `swage-gateway/src/startup.rs` checks
+`read_provider_api_key` in `swage-gateway/src/startup.rs` checks
 `api_key_secret_ref` first; if absent, it falls back to `api_key_env`. The
 resolved secret must have `material_kind` `"provider_key"`. OAuth-token
 records are not provider-key secrets. The gateway's start, a settings save
@@ -737,12 +737,23 @@ the gateway starts belongs to the start) each read a provider's key once,
 through a `ProviderKeys` (`swage-gateway/src/provider_keys.rs`) the
 operation holds: every model's adapter, the voice provider and the listing
 request share that read, so a listing of hundreds of models makes one secret
-access per operation. A save that writes a provider credential reads afresh
-after the write. A listing read whose catalogue change waited behind another
-change reuses its keys for the rebuild only if no governed secret they read
-has been rotated, revoked or restored since (`ProviderKeys::still_current`,
-which reads the secret's record and not its value). Each operation's keys
-are dropped with it.
+access per operation. Two providers naming one governed secret share its
+read however they spell the reference, and a read that failed is not kept:
+the next part of the operation that asks reads it again. Before a catalogue
+change builds the providers, any governed secret the operation read that has
+been rotated, revoked or restored since — by the change's own credential
+writes or anywhere else — is read again, alone
+(`ProviderKeys::forget_changed`, which reads the secret's record and not its
+value); the operation's other keys are kept. Each operation's keys are
+dropped with it.
+
+Rotating, revoking or restoring a governed secret through
+`/api/secrets/{id}/rotate`, `revoke` or `restore` builds the running
+providers again before the route answers wherever a configured provider
+sends that secret, holding the lock every configuration change holds, so
+the providers never keep the old value. Providers built while a key could
+not be read are built again by the next hourly listing sweep, once the key
+reads.
 
 For credentials sent over `http://` to a non-loopback address,
 `plaintext_credentials` applies to provider requests and model discovery.
