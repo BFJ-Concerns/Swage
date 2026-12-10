@@ -760,8 +760,9 @@ give the two ways out:
   `enabled = false` under `[sandbox]` in the install's `config.toml`. It is
   recorded as a security relaxation, and Settings → Security turns it back on.
 
-Until one is taken, an attended conversation asks before a turn runs
-without sandbox isolation. Allowing it lets that turn run, and lets the
+Until one is taken, an attended conversation under the **Workspace** preset
+asks before a turn runs without sandbox isolation; an attended
+**Read-only** turn fails as an unattended one does. Allowing it lets that turn run, and lets the
 conversation's later attended turns run without the sandbox, without asking
 again, whenever theirs cannot start; a turn whose sandbox does start still
 runs in it. The approval never reaches unattended work. A refusal leaves

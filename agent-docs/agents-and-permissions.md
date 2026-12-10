@@ -804,7 +804,11 @@ install's `sandbox_enabled = false` through the security settings route.
 When `enabled` is true and the machine cannot sandbox, or a turn's sandbox
 fails to start, the recovery path depends on the turn's attendance:
 
-- **Attended turns** (interactive client connected) — the turn pauses with
+- **Attended turns under the `Workspace` preset** (interactive client
+  connected; `dispatcher_settlement.rs` asks only where
+  `config.sandbox.enabled`, `TurnAttendance::Attended` and
+  `PermissionPreset::Workspace` all hold, so an attended `ReadOnly` turn
+  takes the failure path) — the turn pauses with
   the `unsandboxed` question, naming what stops the sandbox and the ways out
   (make bubblewrap work and restart, or turn the sandbox off for the
   install). An approval is offered for the session and remembered there as

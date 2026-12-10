@@ -207,8 +207,9 @@ Per-turn sandboxing is on by default. Sandbox-eligible tool calls run under
 bubblewrap, with Landlock restrictions on kernels that support it. Tools
 that need live gateway state run in the gateway process for local sessions.
 Sessions targeting a remote device use that device's execution path. If
-sandbox setup fails, an attended turn asks whether to continue without the
-sandbox. An unattended turn fails and reports the cause. `sandbox.allow_degraded_execution = true`
+sandbox setup fails, an attended turn under the Workspace preset asks
+whether to continue without the sandbox. Any other turn fails and reports
+the cause. `sandbox.allow_degraded_execution = true`
 skips that approval.
 
 To run a topic without the sandbox, set this in its `config.toml`; its turns
@@ -309,6 +310,40 @@ network such as a LAN or a tailnet. The host firewall must also allow the port
 before other machines can connect. [Pairing beyond
 loopback](docs/interfaces-and-tooling.md#pairing-beyond-loopback) covers each
 client and how the gate can be relaxed.
+
+### Running in a container
+
+The per-turn sandbox starts bubblewrap with every namespace unshared, which
+a container commonly does not permit; the gateway then reports at start
+that the machine cannot sandbox. In a container, let the container be the
+boundary and switch the sandbox off. Four settings make that work:
+
+- **Sandbox off.** Set `enabled = false` under `[sandbox]` in the install's
+  `config.toml`. Each turn's record then says the sandbox was switched off
+  (`sandbox_disabled`), rather than that it failed.
+- **One data root on a volume.** Point `SWAGE_HOME` at a directory on a
+  mounted volume. The store, `config.toml`, the log and, with `SWAGE_HOME`
+  set, the runtime metadata under `run/` all live there.
+- **Bound inside, published to loopback.** Bind the gateway to every
+  address inside the container and publish its port to the host's loopback
+  alone, for example `-p 127.0.0.1:3000:3000`.
+- **The access gate relaxed.** The gate exempts only a request from
+  loopback or from the one address the gateway is bound to, and bound to
+  `0.0.0.0` there is no such address. A request through a published port
+  arrives from the container network, typically its gateway address, so
+  the gate treats it as coming from another machine. With the port
+  published to the host's loopback alone, set `access = "off"` under
+  `[server]`; otherwise pair each client as for any network gateway.
+
+```toml
+[server]
+host = "0.0.0.0"
+port = 3000
+access = "off"
+
+[sandbox]
+enabled = false
+```
 
 ### A second, isolated instance
 
