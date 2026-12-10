@@ -2152,10 +2152,13 @@ A provider entry in `config.toml` has two credential fields
 | `api_key_secret_ref` | Resolved through `SecretManager` using `secret://{backend}/{id}` | Secret-access audit; active values redact captured provider requests and provider-attempt errors |
 | `api_key_env` | Direct `std::env::var` read when the provider runtime is built; legacy path with a warning | No secret-access audit or value-based redaction; pattern-based safety filtering still applies |
 
-`resolve_provider_config` in `swage-gateway/src/startup.rs` checks
+`provider_api_key` in `swage-gateway/src/startup.rs` checks
 `api_key_secret_ref` first; if absent, it falls back to `api_key_env`. The
 resolved secret must have `material_kind` `"provider_key"`. OAuth-token
-records are not provider-key secrets.
+records are not provider-key secrets. Building the gateway's provider — at
+start, on a settings save, after a listing read — reads each provider's key
+once and gives it to every model of that provider, so a listing of hundreds
+of models makes one secret access.
 
 For credentials sent over `http://` to a non-loopback address,
 `plaintext_credentials` applies to provider requests and model discovery.

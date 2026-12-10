@@ -6,7 +6,7 @@
 //! (inline execution).
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap, hash_map::Entry},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
     sync::Arc,
@@ -645,11 +645,22 @@ async fn resolve_provider_config(
     model: &swage_config::ModelEndpointConfig,
     secret_manager: &crate::secret::SecretManager,
 ) -> Result<swage_provider::ProviderConfig, swage_core::ProviderError> {
+    let api_key = provider_api_key(provider, secret_manager).await?;
+    Ok(model_provider_config(provider, model, api_key))
+}
+
+/// The connection a model's adapter is built with: its provider's endpoint,
+/// the model's upstream id, and the provider's key where it has one.
+fn model_provider_config(
+    provider: &swage_config::ProviderEndpointConfig,
+    model: &swage_config::ModelEndpointConfig,
+    api_key: Option<String>,
+) -> swage_provider::ProviderConfig {
     let base_url = provider.request_base_url().to_string();
-    Ok(match provider_api_key(provider, secret_manager).await? {
+    match api_key {
         Some(api_key) => swage_provider::ProviderConfig::new(api_key, &model.model_id, base_url),
         None => swage_provider::ProviderConfig::keyless(&model.model_id, base_url),
-    })
+    }
 }
 
 /// The key sent to `provider`'s endpoint, by turns and model discovery
@@ -1386,8 +1397,6 @@ async fn create_provider_with_retry(
     plugin_host: Option<(&crate::state::AppState, bool)>,
     retry: swage_provider::retry::RetryConfig,
 ) -> Arc<dyn swage_provider::LlmProvider> {
-    use swage_provider::ProviderConfig;
-
     if default_provider_model(config).is_none() {
         tracing::warn!(
             "No default provider/model pair is configured. \
@@ -1399,7 +1408,10 @@ async fn create_provider_with_retry(
     }
 
     let mut providers = Vec::new();
-    let mut warned_providers = BTreeSet::new();
+    // A provider's key is read once however many of its models are built: a
+    // hosted provider's listing can name hundreds, and each read of a
+    // governed credential is an audited access.
+    let mut provider_keys: HashMap<&str, Option<String>> = HashMap::new();
     for model_id in ordered_runtime_model_ids(config) {
         let Some(model_endpoint) = config.models.entries.get(&model_id) else {
             continue;
@@ -1420,42 +1432,36 @@ async fn create_provider_with_retry(
             continue;
         }
 
-        // Configuration construction owns the advisory; credential resolution
-        // is also used by voice and must not repeat it.
-        if provider_endpoint.api_key_secret_ref.is_none()
-            && provider_endpoint.api_key_env.is_some()
-            && warned_providers.insert(&model_endpoint.provider_id)
-        {
-            tracing::warn!(
-                "Provider '{}' is using legacy api_key_env credential resolution. \
-                 Store the credential in Settings > Providers to create a governed provider_key secret \
-                 and set api_key_secret_ref.",
-                model_endpoint.provider_id
-            );
-        }
-
-        let provider_config = match resolve_provider_config(
-            provider_endpoint,
-            model_endpoint,
-            secret_manager,
-        )
-        .await
-        {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(
-                    model_id,
-                    provider_id = %model_endpoint.provider_id,
-                    "Provider not fully configured: {e}. \
-                     The server will start, but this model will fail \
-                     until its API key is set."
-                );
-                ProviderConfig::keyless(
-                    &model_endpoint.model_id,
-                    provider_endpoint.request_base_url(),
-                )
+        let api_key = match provider_keys.entry(model_endpoint.provider_id.as_str()) {
+            Entry::Occupied(known) => known.get().clone(),
+            Entry::Vacant(unread) => {
+                // Configuration construction owns the advisory; credential
+                // resolution is also used by voice and must not repeat it.
+                if provider_endpoint.api_key_secret_ref.is_none()
+                    && provider_endpoint.api_key_env.is_some()
+                {
+                    tracing::warn!(
+                        "Provider '{}' is using legacy api_key_env credential resolution. \
+                         Store the credential in Settings > Providers to create a governed provider_key secret \
+                         and set api_key_secret_ref.",
+                        model_endpoint.provider_id
+                    );
+                }
+                let api_key = provider_api_key(provider_endpoint, secret_manager)
+                    .await
+                    .unwrap_or_else(|e| {
+                        tracing::warn!(
+                            provider_id = %model_endpoint.provider_id,
+                            "Provider not fully configured: {e}. \
+                             The server will start, but this provider's models \
+                             will fail until its API key is set."
+                        );
+                        None
+                    });
+                unread.insert(api_key).clone()
             }
         };
+        let provider_config = model_provider_config(provider_endpoint, model_endpoint, api_key);
         providers.push(
             recorded_completion_adapter(
                 swage_config::ProviderRoute {
@@ -3906,5 +3912,78 @@ mod tests {
                 .any(|event| event.event_kind == "accessed"),
             "secret access should be audited"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_provider_credential_is_read_once_however_many_models_it_serves() {
+        let storage =
+            Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+        let secret_manager = crate::secret::SecretManager::new(
+            Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>
+        );
+        unsafe {
+            std::env::set_var("SWAGE_PROVIDER_KEY_READ_ONCE_TEST", "listed-provider-key");
+        }
+        let secret = secret_manager
+            .create_secret(crate::secret::CreateSecretRequest {
+                name: "Hosted provider key".into(),
+                material_kind: "provider_key".into(),
+                owner_kind: "service".into(),
+                backend_kind: "env".into(),
+                scope_kind: "gateway".into(),
+                scope_id: None,
+                metadata: None,
+                value: None,
+                external_reference: Some("SWAGE_PROVIDER_KEY_READ_ONCE_TEST".into()),
+            })
+            .await
+            .expect("secret should be created");
+        let hosted = ProviderEndpointConfig {
+            api_key_secret_ref: Some(secret.reference),
+            ..endpoint(Protocol::OpenAi, "https://hosted.invalid".into())
+        };
+        let config = swage_config::ResolvedConfig {
+            providers: ProviderCatalogConfig {
+                default: "hosted".to_string(),
+                entries: [
+                    ("hosted".to_string(), hosted),
+                    (
+                        "local".to_string(),
+                        endpoint(Protocol::OpenAi, "http://127.0.0.1:9".into()),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            },
+            models: ModelCatalogConfig {
+                default: "hosted-a".to_string(),
+                entries: (0..50)
+                    .map(|n| (format!("hosted-{n}"), model("hosted", &format!("wire-{n}"))))
+                    .chain([
+                        ("hosted-a".to_string(), model("hosted", "wire-a")),
+                        ("local-a".to_string(), model("local", "local-wire")),
+                    ])
+                    .collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let provider = create_provider(
+            &config,
+            &secret_manager,
+            &(Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>),
+        )
+        .await;
+
+        assert_eq!(provider.model_id(), "wire-a");
+        let accesses = storage
+            .list_audit_events()
+            .await
+            .expect("audit events")
+            .into_iter()
+            .filter(|event| event.event_kind == "accessed")
+            .count();
+        assert_eq!(accesses, 1, "one read of the hosted provider's key");
     }
 }
