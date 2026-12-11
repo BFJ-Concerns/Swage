@@ -448,7 +448,9 @@ All notable changes to Swage are documented in this file.
   A browser action that a Stop cuts short names what it acted on and where
   the page then stood, such as a click that had already reached a new
   page. A finished browser action's result names the element it acted on,
-  which its arguments give only as a snapshot reference.
+  which its arguments give only as a snapshot reference. A cancelled or
+  interrupted call's card no longer says that later turns receive its full
+  result.
 - A workflow run's Stop always ends the run. A Stop that arrives while the
   run is parking ends it rather than leaving it parked to wake later; one
   that arrives after the script returned, while its workers finish, is
