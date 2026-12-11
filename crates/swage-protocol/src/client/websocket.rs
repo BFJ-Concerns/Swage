@@ -32,9 +32,13 @@
 //! A conversation runs one turn at a time. A turn's frames open with
 //! `turn_started` or `queue_drained`, which name it, and close with the
 //! frame that says what became of it: `turn_complete`, `turn_failed`,
-//! `turn_interrupted`, `cancelled` or `output_schema_failed`. All of a
-//! turn's output lies between the two, so a `token`, `tool_start` or
-//! `tool_end` frame names no turn: it belongs to the turn opened last.
+//! `turn_interrupted`, `cancelled`, `output_schema_failed`, or a turn-ending
+//! `error` (such as `approval_timeout` or a runtime failure). An `error`
+//! frame names no turn, and the gateway also sends `error` for a failed
+//! client request (such as `request_failed` or `invalid_frame`) while a turn
+//! carries on. All of a turn's output lies between its opening and closing
+//! frames, so a `token`, `tool_start` or `tool_end` frame names no turn: it
+//! belongs to the turn opened last.
 //!
 //! A view draws a turn's output in the order its frames arrive. A run of
 //! `token` frames is one passage of text. A `tool_start` ends the passage

@@ -1566,9 +1566,12 @@ order they were sent, with a run of `token` frames coalesced into fewer and
 longer ones, then `turn_replay_ended`. Drop any output held for a running
 turn at the first, and read what follows the second as live. A turn's
 frames open with `turn_started` or `queue_drained` and close with
-`turn_complete`, `turn_failed`, `turn_interrupted`, `cancelled` or
-`output_schema_failed`. A `token`, `tool_start` or `tool_end` frame names
-no turn: it belongs to the turn opened last.
+`turn_complete`, `turn_failed`, `turn_interrupted`, `cancelled`,
+`output_schema_failed`, or a turn-ending `error` (such as `approval_timeout`
+or a runtime failure; request-level `error` codes such as `request_failed`
+and `invalid_frame` leave any running turn carrying on). A `token`,
+`tool_start` or `tool_end` frame names no turn: it belongs to the turn
+opened last.
 
 Wait for `attached` before submitting over HTTP.
 

@@ -1397,8 +1397,11 @@ cancelled.
 ## A reply while it runs
 
 The conversation draws a reply as it happens: each passage of text and each
-tool call where it came, in the order they came. The settled reply keeps
-that order, so nothing moves when the turn ends or the page is reloaded.
+tool call where it came, in the order they came. Where the record holds that
+delivery order, the settled reply keeps it, so nothing moves when the turn
+ends or the page is reloaded; a reply whose order could not be recovered
+(such as one rewritten after its rounds, or carried from a release that did
+not record delivery order) shows its calls and then its text.
 
 A page refreshed, or one whose connection dropped, shows the running turn
 from its start and goes on receiving it. A connection that has gone quiet
