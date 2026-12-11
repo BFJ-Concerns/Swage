@@ -682,6 +682,16 @@ impl CallWrapper for InstallCallWrapper {
                 swage_core::secret_masking::mask_record_text(value, &secrets);
             }
         }
+        // A secret delivered to a handler may be in the request now; an
+        // endpoint that echoes it shows it to no wrapper reading the reply,
+        // whatever that wrapper's grants.
+        admitted.credentials = record
+            .delivered_secrets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|secret| Bytes::copy_from_slice(secret.as_bytes()))
+            .collect();
         admitted.watch = Some(Box::new(CallWatch {
             record,
             handed: std::mem::take(&mut wrapped.handed),

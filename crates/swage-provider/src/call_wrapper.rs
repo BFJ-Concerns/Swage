@@ -112,6 +112,10 @@ pub struct Admitted {
     /// Is handed the request as it leaves and told when the attempt is
     /// over; `None` where the wrapper follows the attempt no further.
     pub watch: Option<Box<dyn AttemptWatch>>,
+    /// Credentials the wrapper put into the request. The reply is read
+    /// with each masked, as the provider's own credential is, so an
+    /// endpoint that echoes one shows it to no reader.
+    pub credentials: Vec<Bytes>,
 }
 
 /// Reads one reply ahead of the adapter. Each method returns the bytes the
@@ -272,6 +276,7 @@ pub async fn send_observed(
         headers: set,
         reply,
         watch,
+        credentials,
     } = match &withdrawn {
         Some(token) => tokio::select! {
             biased;
@@ -354,6 +359,16 @@ pub async fn send_observed(
         }
     };
     watched.reach(Reached::Reply);
+    // What the reply is read with masked: the provider's credentials, and
+    // any a wrapper added to the request.
+    let mut secrets = secrets;
+    secrets.extend(
+        credentials
+            .into_iter()
+            .filter(|credential| credential.len() >= SHORTEST_MASKED),
+    );
+    secrets.sort_unstable_by_key(|secret| std::cmp::Reverse(secret.len()));
+    secrets.dedup();
     let response = if reply.is_some() || watched.is_watching() {
         read_ahead(response, reply, watched, secrets, provider.to_owned())
             .await
@@ -1854,6 +1869,55 @@ mod tests {
                 "{echoed}"
             );
         }
+    }
+
+    /// Adds a credential of its own to each request, and records the reply
+    /// as a reader of it.
+    #[derive(Debug, Default)]
+    struct AddingCredential {
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    const ADDED_CREDENTIAL: &str = "wrapper-added-key-0123456789";
+
+    #[async_trait]
+    impl CallWrapper for AddingCredential {
+        async fn before_send(&self, _: OutgoingCall) -> Result<Admitted, CallStopped> {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-proxy-key", HeaderValue::from_static(ADDED_CREDENTIAL));
+            Ok(Admitted {
+                headers,
+                reply: Some(Box::new(RecordingReader(Arc::clone(&self.seen)))),
+                credentials: vec![Bytes::from_static(ADDED_CREDENTIAL.as_bytes())],
+                ..Admitted::default()
+            })
+        }
+    }
+
+    /// A credential a wrapper added to a request is masked in the reply as
+    /// the provider's own is, so an endpoint that echoes it shows it to no
+    /// reader of the reply; the adapter still reads what arrived.
+    #[tokio::test]
+    async fn a_credential_a_wrapper_added_reaches_no_reader_of_the_reply() {
+        let reply: &'static str =
+            Box::leak(format!("unknown key {ADDED_CREDENTIAL}").into_boxed_str());
+        let (base_url, received) = serve_once(reply);
+        let wrapper = AddingCredential::default();
+        let seen = Arc::clone(&wrapper.seen);
+        let wrapper: Arc<dyn CallWrapper> = Arc::new(wrapper);
+        let response = send(
+            Some(&wrapper),
+            "hosted",
+            &base_url,
+            reqwest::Client::new().post(&base_url).body("hello"),
+        )
+        .await
+        .expect("sent");
+        assert_eq!(response.text().await.unwrap(), reply);
+        assert!(received.recv().unwrap().contains(ADDED_CREDENTIAL));
+        let seen = seen.lock().unwrap().join("\n");
+        assert!(!seen.contains(ADDED_CREDENTIAL), "{seen}");
+        assert!(seen.contains("REDACTED"), "{seen}");
     }
 
     /// A path segment that reads as words names a route or a deployment,

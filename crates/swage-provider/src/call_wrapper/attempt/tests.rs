@@ -81,6 +81,7 @@ impl CallWrapper for Watching {
                 provider: call.provider,
                 stops_leaving: self.stops_leaving,
             })),
+            credentials: Vec::new(),
         })
     }
 }

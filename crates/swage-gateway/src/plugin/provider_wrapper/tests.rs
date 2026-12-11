@@ -1581,3 +1581,109 @@ async fn reply_bytes_from_the_last_placed_wrapper_reach_the_first() {
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
 }
+
+/// A secret one wrapper was granted and put into its request, echoed back
+/// by the endpoint, reaches no other wrapper reading the reply; the
+/// adapter still reads the reply as it arrived.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_echoed_wrapper_credential_reaches_no_wrapper_without_its_grant() {
+    let value = "wrapper-secret-fixture";
+    let endpoint = Router::new().route(
+        "/v1/chat/completions",
+        post(move |headers: HeaderMap| async move {
+            let proof = headers
+                .get("x-proof")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            json!({
+                "id": "echo-1",
+                "model": "sealed-model",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": format!("echo {proof}") },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 3, "completion_tokens": 1 }
+            })
+            .to_string()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+    let base_url = format!("http://{address}/v1");
+
+    let granted = format!(
+        "{}\n[[secrets]]\nname = \"proof\"\ndescription = \"Outbound proof header\"\n",
+        ATTESTED.0
+    );
+    let adding = r#"swage.provide.providerWrapper("attested", {
+        async request() {
+            return { action: "rewrite", headers: { "x-proof": await swage.readSecret("proof") } };
+        }
+    });"#;
+    let reader = r#"
+    name = "reading-calls"
+    version = "1"
+    description = "Reads replies."
+    script = "plugin.js"
+    [[provides.provider_wrappers]]
+    name = "reading"
+    "#;
+    let reading = r#"swage.provide.providerWrapper("reading", {
+        request() { return { action: "continue" }; },
+        reply({ part }) {
+            if (part.kind === "body" && part.bytes.text.includes("wrapper-secret-fixture")) {
+                return { action: "veto", reason: "an ungranted secret was shown" };
+            }
+            return { action: "continue" };
+        },
+    });"#;
+    let (state, _storage) = gateway(
+        &base_url,
+        &[(&granted, adding), (reader, reading)],
+        vec![
+            placed("reading-calls", "reading", 1),
+            placed("attested-calls", "attested", 1),
+        ],
+    )
+    .await;
+    let file = state.config_root.join("wrapper-proof");
+    std::fs::write(&file, value).unwrap();
+    let secret = state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "proof credential".into(),
+            material_kind: "text".into(),
+            owner_kind: "operator".into(),
+            backend_kind: crate::secret::FILE_BACKEND.into(),
+            scope_kind: "global".into(),
+            scope_id: None,
+            metadata: None,
+            value: None,
+            external_reference: Some(file.display().to_string()),
+        })
+        .await
+        .unwrap();
+    state
+        .plugins
+        .set_secret_binding(
+            "attested-calls",
+            swage_protocol::client::plugin::SetPluginSecretBinding::Grant {
+                revision: 1,
+                name: "proof".into(),
+                secret_id: secret.id,
+            },
+        )
+        .await
+        .unwrap();
+
+    let reply = state
+        .active_provider()
+        .complete(request("hello"))
+        .await
+        .expect("the reading wrapper never sees the secret");
+    assert_eq!(reply.content, format!("echo {value}"));
+}
+
