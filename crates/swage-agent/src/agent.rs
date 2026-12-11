@@ -384,6 +384,7 @@ mod approval_tests {
             let mut scope = TurnApprovalScope::default();
             let cancel = tokio_util::sync::CancellationToken::new();
             let gate = agent.handle_approval_gate(
+                AgentError::ApprovalTimedOut,
                 &execution,
                 shell_question(),
                 Some("shell".into()),
@@ -446,6 +447,7 @@ mod approval_tests {
         let mut scope = TurnApprovalScope::default();
         let cancel = tokio_util::sync::CancellationToken::new();
         let gate = agent.handle_approval_gate(
+            AgentError::ApprovalTimedOut,
             &execution,
             shell_question(),
             Some("shell".into()),
@@ -544,6 +546,7 @@ mod approval_tests {
         let mut scope = TurnApprovalScope::default();
         let cancel = tokio_util::sync::CancellationToken::new();
         let gate = agent.handle_approval_gate(
+            AgentError::ApprovalTimedOut,
             &execution,
             shell_question(),
             Some("shell".into()),
@@ -676,6 +679,7 @@ mod approval_tests {
         let mut scope = TurnApprovalScope::default();
         let cancel = tokio_util::sync::CancellationToken::new();
         let gate = agent.handle_approval_gate(
+            AgentError::ApprovalTimedOut,
             &execution,
             shell_question(),
             Some("shell".into()),
@@ -749,6 +753,7 @@ mod approval_tests {
         let mut scope = TurnApprovalScope::default();
         let cancel = tokio_util::sync::CancellationToken::new();
         let gate = agent.handle_approval_gate(
+            AgentError::ApprovalTimedOut,
             &execution,
             shell_question(),
             Some("shell".into()),
@@ -860,6 +865,7 @@ mod approval_tests {
         let (agent, execution) = approval_fixture(registrar).await;
         let outcome = agent
             .handle_approval_gate(
+                AgentError::ApprovalTimedOut,
                 &execution,
                 shell_question(),
                 Some("shell".into()),
@@ -919,6 +925,7 @@ mod approval_tests {
         let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
         let outcome = agent
             .handle_approval_gate(
+                AgentError::ApprovalTimedOut,
                 &execution,
                 shell_question(),
                 Some("shell".into()),
@@ -972,6 +979,7 @@ mod approval_tests {
         let recorder = TraceRecorder::default();
         let outcome = recorder
             .capture(agent.handle_approval_gate(
+                AgentError::ApprovalTimedOut,
                 &execution,
                 shell_question(),
                 Some("shell".into()),
@@ -1036,6 +1044,7 @@ mod approval_tests {
 
         let outcome = agent
             .handle_approval_gate(
+                AgentError::ApprovalTimedOut,
                 &execution,
                 QuestionSubject::ToolCall {
                     tool: "file_write".into(),
@@ -2292,6 +2301,7 @@ impl Agent {
                                             self.question_timer(subject.kind(), timeout, None);
                                         match self
                                             .handle_approval_gate(
+                                                AgentError::ApprovalTimedOut,
                                                 &execution,
                                                 subject,
                                                 Some(call.name.clone()),
@@ -2871,16 +2881,15 @@ impl Agent {
             let _ = event_tx.send(failed);
             return Err(AgentError::StorageFailed(error));
         }
-        self.storage
-            .update_turn_state(
-                turn.id,
-                if incomplete_reason.is_some() {
-                    TurnState::Incomplete
-                } else {
-                    TurnState::Completed
-                },
-            )
-            .await?;
+        if let Some(account) = &incomplete_account {
+            self.storage
+                .end_turn_with_reason(turn.id, TurnState::Incomplete, &account.content)
+                .await?;
+        } else {
+            self.storage
+                .update_turn_state(turn.id, TurnState::Completed)
+                .await?;
+        }
 
         // 12. Thread → Idle.
         self.storage
@@ -3031,7 +3040,13 @@ impl Agent {
                         Some(StreamChunk::Done { finish_reason: Some(swage_core::FinishReason::Refusal) }) => {
                             record_witness(&mut latest_witness);
                             self.persist_terminal_response(execution, &format!("{accumulated_prefix}{text}"), reply_events).await?;
-                            self.storage.update_turn_state(execution.turn_id, TurnState::Refused).await?;
+                            let reason = provider_stop_reason.as_deref().map_or_else(
+                                || "The model refused this request.".to_owned(),
+                                |reason| format!("The model refused this request. The provider said: {reason}"),
+                            );
+                            self.storage
+                                .end_turn_with_reason(execution.turn_id, TurnState::Refused, &reason)
+                                .await?;
                             self.storage.update_state(execution.thread_id, ThreadState::Idle).await?;
                             let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                                 turn_id: execution.turn_id,
@@ -3677,6 +3692,10 @@ fn compact_tool_error_detail(message: &str) -> String {
     shortened
 }
 
+/// How long a stopped call's nested calls are given to settle their own
+/// records before the turn's ending settles what is left.
+const NESTED_CALLS_SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl Agent {
     #[allow(clippy::too_many_arguments)]
     async fn race_tool_dispatch(
@@ -3734,13 +3753,28 @@ impl Agent {
             // Whatever is running the call hears the stop and may still answer
             // it (`crate::stopped_call`). An answered call is the caller's to
             // record, as any call's answer is; only a cut-off call is settled
-            // here.
+            // here. Dropping `dispatch` at the end of this block lets whatever
+            // the tool reports as it unwinds land in `ctx.progress` below.
             crate::stopped_call::stop_call(&ctx, dispatch).await
         };
         let execution_outcome = match stopped {
             crate::stopped_call::StoppedCall::Answered(result) => return Ok(result),
             crate::stopped_call::StoppedCall::CutOff(execution) => execution,
         };
+        // Calls it ran on the session's behalf settle their own records,
+        // each with what it had done, possibly on another task: they are
+        // given a moment to, so the turn is not told ended before them.
+        if !ctx
+            .progress
+            .nested_calls_settled(NESTED_CALLS_SETTLE_LIMIT)
+            .await
+        {
+            tracing::warn!(
+                turn_id = %execution.turn_id,
+                call_id = %call.call_id,
+                "calls nested in a stopped call had not settled in time; the turn's ending settles them"
+            );
+        }
         // The turn's ending is recorded by whoever holds its partial reply,
         // once that reply is saved (`process_turn_streaming`'s stop arm).
         let duration_ms = dispatch_started_at.elapsed().as_millis() as u64;
@@ -3749,7 +3783,15 @@ impl Agent {
             &call.arguments,
             &execution_outcome,
         ));
-        let (result, status) = self.stopped_call_settlement(execution.turn_id).await;
+        let (settlement, status) = self.stopped_call_settlement(execution.turn_id).await;
+        let mut raw_result = swage_storage::store::cut_short_result(
+            settlement,
+            ctx.progress.cut_short_account().as_deref(),
+        );
+        self.storage
+            .registered_secret_values()
+            .mask(&mut raw_result);
+        let result = &self.scan_output(&dispatcher.scan_output_text(&raw_result));
         if let Some(record_id) = ctx.tool_call_record_id {
             let model_result = swage_core::compact_tool_result_for_model_with_reference(
                 result,
@@ -3796,21 +3838,10 @@ impl Agent {
         Err(AgentError::Cancelled)
     }
 
-    /// How a call the cancel token cut off settles. The gateway's shutdown
-    /// records the turn interrupted before it wakes the token Stop uses, so
-    /// a call it cut off is interrupted with its turn; any other wake is a
-    /// stop, which cancels the call.
+    /// How a call the cancel token cut off settles
+    /// ([`swage_storage::store::cut_short_settlement`]).
     async fn stopped_call_settlement(&self, turn_id: Uuid) -> (&'static str, &'static str) {
-        let interrupted = self
-            .storage
-            .get_turn(turn_id)
-            .await
-            .is_ok_and(|turn| turn.is_some_and(|turn| turn.state == TurnState::Interrupted));
-        swage_storage::store::started_call_settlement(if interrupted {
-            &TurnState::Interrupted
-        } else {
-            &TurnState::Cancelled
-        })
+        swage_storage::store::cut_short_settlement(self.storage.as_ref(), turn_id).await
     }
 
     fn mask_admitted_invocation(
@@ -4063,6 +4094,7 @@ impl Agent {
 
         match self
             .handle_approval_gate(
+                AgentError::ApprovalTimedOut,
                 execution,
                 subject,
                 Some(action.name.clone()),
@@ -4484,6 +4516,7 @@ impl Agent {
                     .await;
                 match self
                     .handle_approval_gate(
+                        AgentError::ApprovalTimedOut,
                         execution,
                         subject,
                         Some(gated_name.clone()),
@@ -4851,7 +4884,7 @@ impl Agent {
         turn_id: Uuid,
         thread_id: Uuid,
         reason: &str,
-        cancelled: bool,
+        timeout_error: Option<AgentError>,
     ) -> Result<crate::approval::ApprovalGateOutcome, AgentError> {
         self.storage
             .update_approval_state(
@@ -4860,16 +4893,17 @@ impl Agent {
                 Some(reason),
             )
             .await?;
-        self.storage
-            .update_turn_state(
-                turn_id,
-                if cancelled {
-                    TurnState::Cancelled
-                } else {
-                    TurnState::Interrupted
-                },
-            )
-            .await?;
+        let outcome = if let Some(error) = timeout_error {
+            self.storage
+                .end_turn_with_reason(turn_id, TurnState::Interrupted, &error.to_string())
+                .await?;
+            crate::approval::ApprovalGateOutcome::TimedOut
+        } else {
+            self.storage
+                .update_turn_state(turn_id, TurnState::Cancelled)
+                .await?;
+            crate::approval::ApprovalGateOutcome::Interrupted
+        };
         if self
             .storage
             .get(thread_id)
@@ -4880,11 +4914,7 @@ impl Agent {
                 .update_state(thread_id, ThreadState::Idle)
                 .await?;
         }
-        Ok(if cancelled {
-            crate::approval::ApprovalGateOutcome::Interrupted
-        } else {
-            crate::approval::ApprovalGateOutcome::TimedOut
-        })
+        Ok(outcome)
     }
 
     /// The timer a question of `kind` runs under: the one its asker set
@@ -4926,6 +4956,7 @@ impl Agent {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn handle_approval_gate(
         &self,
+        timeout_error: AgentError,
         execution: &TurnExecutionContext,
         subject: QuestionSubject,
         tool_name: Option<String>,
@@ -5093,7 +5124,7 @@ impl Agent {
                     execution.turn_id,
                     execution.thread_id,
                     crate::approval::TURN_STOPPED_REASON,
-                    true,
+                    None,
                 )
                 .await
             }
@@ -5182,7 +5213,7 @@ impl Agent {
                             execution.turn_id,
                             execution.thread_id,
                             "approval timed out",
-                            false,
+                            Some(timeout_error),
                         )
                         .await
                     }

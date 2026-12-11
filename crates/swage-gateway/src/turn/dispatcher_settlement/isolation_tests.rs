@@ -614,12 +614,37 @@ async fn unattended_sandbox_failure_records_unattended_attendance() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn sandbox_interrupt_expiry_publishes_the_recorded_ending() {
+    use swage_storage::{AuditEventFilter, SessionStore, ThreadStore, TopicStore};
+
     let mut config = sandboxed_turn_config();
     config.runtime.hitl.timeout = Some(0);
     config.runtime.hitl.timeout_policy = ApprovalTimeoutPolicy::Interrupt;
-    let (state, session_id) = make_state_with_config(vec![], config).await;
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage
+        .create_session(swage_storage::fixtures::new_session(topic.id))
+        .await
+        .unwrap();
+    let session_id = session.id;
+    ThreadStore::create(
+        &*storage,
+        swage_storage::model::NewThread {
+            session_id,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let state = AppState::for_test(
+        storage.clone(),
+        storage,
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
+        config,
+        crate::tool::ToolDispatcher::allow_all([]),
+        None,
+    );
     state.fail_next_dispatcher_builds(1);
     let (listener, mut events) = mpsc::unbounded_channel();
     state.listen_to_session(session_id, listener).await;
@@ -657,6 +682,22 @@ async fn sandbox_interrupt_expiry_publishes_the_recorded_ending() {
     let turn = state.storage.get_turn(turn_id).await.unwrap().unwrap();
     assert_eq!(turn.state, TurnState::Interrupted);
     assert_eq!(turn.failure_message.as_deref(), Some(explanation.as_str()));
+    let audit = state
+        .storage
+        .list_audit_events_filtered(AuditEventFilter {
+            entity_kind: Some("turn".into()),
+            entity_id: Some(turn_id.to_string()),
+            event_kind: Some("state_transition".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let interruption = audit
+        .iter()
+        .find(|event| event.metadata["to_state"] == "interrupted")
+        .expect("the sandbox timeout interrupted the turn");
+    assert_eq!(interruption.metadata["reason"], explanation);
+
     let request = request.expect("the recorded request must reach open views");
     assert_eq!(request.turn_id, Some(turn_id));
     assert_eq!(

@@ -4722,6 +4722,7 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
     async fn enqueue_delegation_continuation(
         &self,
         parent_turn_id: Uuid,
+        reason: &str,
         input: swage_storage::NewQueuedTurnInput,
     ) -> Result<swage_storage::QueuedTurnInput, StorageError> {
         use swage_storage::ChannelInboundMessageState::{Pending, Presented};
@@ -4762,6 +4763,9 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         }
         let parent = db.turns.get_mut(&parent_turn_id).unwrap();
         parent.state = TurnState::Interrupted;
+        parent
+            .failure_message
+            .get_or_insert_with(|| reason.to_owned());
         parent.resume_delegation = false;
         parent.completed_at = Some(chrono::Utc::now());
         Ok(enqueue_mock_turn_input(&mut db, input, Uuid::new_v4()))

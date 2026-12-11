@@ -180,28 +180,23 @@ pub(super) async fn settle_turn_dispatcher(
                 }
                 outcome @ (SandboxDegradationApproval::Interrupted
                 | SandboxDegradationApproval::Cancelled) => {
-                    record_terminal_state(
-                        state,
-                        session_id,
-                        prepared_turn_id,
+                    let timeout_reason =
+                        "Turn interrupted because approval to run without the sandbox timed out.";
+                    let (ending, reason) =
                         if matches!(outcome, SandboxDegradationApproval::Cancelled) {
-                            TurnState::Cancelled
+                            (TurnState::Cancelled, None)
                         } else {
-                            TurnState::Interrupted
-                        },
-                    )
-                    .await?;
+                            (TurnState::Interrupted, Some(timeout_reason))
+                        };
+                    record_terminal_state(state, session_id, prepared_turn_id, ending, reason)
+                        .await?;
                     let recorded = state.storage.get_turn(prepared_turn_id).await?;
                     if let Some(turn) = recorded {
                         let event = match turn.state {
                             TurnState::Interrupted => {
-                                let message = turn.failure_message.unwrap_or_else(|| {
-                                    "Turn interrupted because approval to run without the sandbox timed out.".into()
-                                });
-                                state
-                                    .storage
-                                    .record_turn_failure_message(prepared_turn_id, &message)
-                                    .await?;
+                                let message = turn
+                                    .failure_message
+                                    .unwrap_or_else(|| timeout_reason.into());
                                 Some(ServerEvent::TurnInterrupted {
                                     turn_id: prepared_turn_id,
                                     code: "approval_timeout".into(),

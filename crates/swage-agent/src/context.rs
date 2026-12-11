@@ -62,6 +62,8 @@ pub struct AgentToolContext {
     /// Exact durable row for this invocation, independent of provider call IDs.
     pub tool_call_record_id: Option<Uuid>,
     pub execution_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// What the call reports it has done, read if a Stop cuts it short.
+    pub progress: swage_tool::context::CallProgress,
     /// What the dispatcher handed to execution for this context's call.
     /// Clones of the context share it, so the dispatch that follows an
     /// approval reports into the admission the call is settled from.
@@ -98,6 +100,7 @@ impl AgentToolContext {
             questions: None,
             tool_call_record_id: None,
             execution_started: Default::default(),
+            progress: Default::default(),
             admission: Default::default(),
             stop: Default::default(),
             agent_id: agent_id.into(),
@@ -143,6 +146,10 @@ impl ToolContext for AgentToolContext {
     fn mark_execution_started(&self) {
         self.execution_started
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn call_progress(&self) -> Option<&swage_tool::context::CallProgress> {
+        Some(&self.progress)
     }
 
     fn call_stop(&self) -> Option<&swage_tool::call_stop::CallStop> {
