@@ -97,7 +97,7 @@ pub fn output_file(directory: &Path) -> PathBuf {
 /// is in, private to this account; or refuse either where another account
 /// made it or can write to it, since what is kept there says which process
 /// to stop.
-pub(super) fn make_private(directory: &Path) -> io::Result<()> {
+pub(crate) fn make_private(directory: &Path) -> io::Result<()> {
     swage_config::discovery::create_private_dir_all(directory)?;
     check_private(directory)
 }

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use swage_client::{error::ClientError, runtime::RuntimeMetadata};
 
-use crate::data_root_lock::HoldRefused;
+use crate::data_root_hold::{DataRootHold, HoldRefused};
 use crate::launch::{LaunchRecord, Observed, Phase, ProcessIdentity};
 
 use super::StopArgs;
@@ -60,7 +60,7 @@ pub(super) fn refuse_if_root_in_use(root: &Path) -> Result<(), ClientError> {
     {
         return Ok(());
     }
-    match crate::launch::Succession::reserve(root).and_then(crate::launch::Succession::hold) {
+    match DataRootHold::acquire(root) {
         Ok(_) => Ok(()),
         Err(HoldRefused::Taken(_)) => Err(ClientError::GatewayAlreadyRunning {
             reason: format!(

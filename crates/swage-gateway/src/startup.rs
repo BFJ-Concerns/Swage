@@ -45,24 +45,40 @@ pub async fn run_gateway(
     port: Option<u16>,
     host: Option<String>,
     log: Option<PathBuf>,
-    hold: &mut Option<crate::data_root_lock::DataRootLock>,
+    hold: &mut Option<crate::data_root_hold::DataRootHold>,
 ) -> Result<(), String> {
-    use crate::launch::{CommitRefused, Launch, Succession};
+    use crate::data_root_hold::DataRootHold;
+    use crate::launch::{CommitRefused, Launch};
 
     let stop = CancellationToken::new();
     let signals = crate::shutdown::watch_startup_signals(stop.clone())
         .map_err(|error| format!("Cannot watch gateway shutdown signals: {error}"))?;
-    let root = swage_config::discovery::effective_root_path();
     if hold.is_none() {
-        *hold = Some(
-            Succession::reserve(&root)
-                .and_then(Succession::hold)
-                .map_err(|error| error.to_string())?,
-        );
+        let root = swage_config::discovery::effective_root_path();
+        *hold = Some(DataRootHold::acquire(&root).map_err(|error| error.to_string())?);
     }
+    let held = hold.as_ref().expect("gateway has its startup hold");
+    let root = held.path().to_path_buf();
+    let check_root = || {
+        if held.names_held_directory() {
+            Ok(())
+        } else {
+            Err(format!(
+                "The data root {} no longer names the held directory. Check the path and start again.",
+                root.display()
+            ))
+        }
+    };
+    check_root()?;
     let directory = crate::launch::directory(&root).map_err(|error| error.to_string())?;
     let mut launch = Launch::begin(&directory, &root, stop.clone())
         .map_err(|error| format!("Cannot record gateway startup: {error}"))?;
+    if !held.holds_directory_lock() {
+        eprintln!(
+            "The account's hold on {} is active. Another account holds the directory lock used by Swage 0.0.3.",
+            root.display()
+        );
+    }
     let db_path = root.join(STORE_FILE);
     let checked = async {
         launch.reading_store();
@@ -75,7 +91,7 @@ pub async fn run_gateway(
         if stop.is_cancelled() {
             return Err("Gateway startup was stopped before the store committed.".into());
         }
-        let (port, host) = crate::cli::install::with_saved_defaults(port, host)
+        let (port, host) = crate::cli::install::with_saved_defaults(&root, port, host)
             .map_err(|error| error.to_string())?;
         let mut config = swage_config::load_running_config_from(&root).map_err(|error| {
             error
@@ -97,6 +113,7 @@ pub async fn run_gateway(
         let listener = tokio::net::TcpListener::bind(address)
             .await
             .map_err(|error| format!("Failed to bind to {address}: {error}"))?;
+        check_root()?;
         Ok::<_, String>((prepared, config, listener))
     }
     .await;
@@ -151,6 +168,14 @@ async fn run_admitted(
     admitted: &mut crate::launch::Admitted,
     stop: CancellationToken,
 ) -> Result<(), String> {
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok().map(PathBuf::from);
+    let metadata_path = RuntimeMetadata::metadata_path_for(
+        std::env::var("SWAGE_HOME")
+            .is_ok()
+            .then_some(root.as_path()),
+        runtime_dir.as_deref(),
+        &root,
+    );
     swage_sandbox::configure_environment_passthrough(
         config.sandbox.environment_passthrough.clone(),
     );
@@ -466,7 +491,7 @@ async fn run_admitted(
         state.shutdown_signal.cancel();
         return Err("The gateway was stopped before it began serving.".into());
     }
-    metadata.save().map_err(|error| {
+    metadata.save_to(&metadata_path).map_err(|error| {
         state.shutdown_signal.cancel();
         format!("Failed to write runtime metadata: {error}")
     })?;
@@ -627,7 +652,7 @@ async fn run_admitted(
     state.worktree_host.shutdown().await;
 
     // Step 12c: Remove runtime metadata now that the gateway has stopped.
-    if let Err(e) = RuntimeMetadata::remove() {
+    if let Err(e) = RuntimeMetadata::remove_at(&metadata_path) {
         warn!("Failed to remove runtime metadata on shutdown: {e}");
     }
     served.map_err(|error| format!("Gateway server failed: {error}"))

@@ -7,8 +7,8 @@ use swage_client::{error::ClientError, http::GatewayClient, runtime::RuntimeMeta
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::data_root_lock::{DataRootLock, HoldRefused};
-use crate::launch::{Boundary, LaunchRecord, Observed, Phase, ProcessIdentity, Succession};
+use crate::data_root_hold::{DataRootHold, HoldRefused};
+use crate::launch::{Boundary, LaunchRecord, Observed, Phase, ProcessIdentity};
 
 use super::{StartArgs, recovery::GatewayLifecycleEnvironment};
 
@@ -17,17 +17,17 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 pub async fn run(args: &StartArgs) -> Result<(), ClientError> {
     let root = swage_config::discovery::effective_root_path();
-    let reservation = Succession::reserve(&root).map_err(hold_error)?;
-    let directory = reservation.directory().to_owned();
-    let hold = reservation.hold().map_err(hold_error)?;
-    run_holding(args, None, &root, &directory, hold).await
+    let hold = DataRootHold::acquire(&root).map_err(hold_error)?;
+    run_holding(args, None, hold).await
 }
 
 pub(super) fn hold_error(error: HoldRefused) -> ClientError {
     let reason = error.to_string();
     match error {
         HoldRefused::Taken(_) => ClientError::GatewayAlreadyRunning { reason },
-        HoldRefused::Failed(_) => ClientError::GatewayStartFailed { reason },
+        HoldRefused::Failed(_) | HoldRefused::Moved(_) => {
+            ClientError::GatewayStartFailed { reason }
+        }
     }
 }
 
@@ -40,10 +40,16 @@ fn failed(reason: impl Into<String>) -> ClientError {
 pub(super) async fn run_holding(
     args: &StartArgs,
     environment: Option<&GatewayLifecycleEnvironment>,
-    root: &Path,
-    directory: &Path,
-    hold: DataRootLock,
+    hold: DataRootHold,
 ) -> Result<(), ClientError> {
+    let root = hold.path();
+    let directory = match environment {
+        Some(environment) => crate::launch::directory_in(environment.runtime_dir(), root),
+        None => crate::launch::directory(root),
+    }
+    .map_err(|source| ClientError::MetadataIo { source })?;
+    crate::launch::make_launch_directory(&directory)
+        .map_err(|source| ClientError::MetadataIo { source })?;
     let metadata_path =
         environment.map_or_else(RuntimeMetadata::metadata_path, |env| env.metadata_path());
     if let Some(metadata) = find_running(args, root, &metadata_path).await? {
@@ -61,11 +67,11 @@ pub(super) async fn run_holding(
     if let Some(environment) = environment {
         environment.apply_to_command(&mut command);
     }
-    hold.pass_to(&mut command);
-
     use std::os::unix::process::CommandExt;
     if args.foreground {
+        hold.pass_to(&mut command);
         let error = command.exec();
+        hold.not_passed();
         return Err(failed(format!(
             "Cannot execute foreground gateway: {error}"
         )));
@@ -74,8 +80,8 @@ pub(super) async fn run_holding(
     let stop = CancellationToken::new();
     let signals = crate::shutdown::watch_startup_signals(stop.clone())
         .map_err(|error| failed(error.to_string()))?;
-    let log = gateway_log_path(args.log_file.as_deref(), environment);
-    let output = crate::launch::output_file(directory);
+    let log = gateway_log_path(args.log_file.as_deref(), root);
+    let output = crate::launch::output_file(&directory);
     let (stdout, stderr) = open_detached_output(&output, false)
         .map_err(|source| ClientError::MetadataIo { source })?;
     command.arg("--log-file").arg(&log);
@@ -84,14 +90,20 @@ pub(super) async fn run_holding(
         .stderr(stderr)
         .stdin(std::process::Stdio::null());
     command.process_group(0);
-    let mut child = tokio::process::Command::from(command)
-        .spawn()
-        .map_err(|source| ClientError::MetadataIo { source })?;
+    hold.pass_to(&mut command);
+    let mut child = match tokio::process::Command::from(command).spawn() {
+        Ok(child) => child,
+        Err(source) => {
+            hold.not_passed();
+            signals.abort();
+            return Err(ClientError::MetadataIo { source });
+        }
+    };
     drop(hold);
     let pid = child.id().expect("spawned child has a PID");
     let process = ProcessIdentity::of(pid).ok();
     let observe = async || {
-        let observed = LaunchRecord::observe(directory)
+        let observed = LaunchRecord::observe(&directory)
             .map_err(|error| error.to_string())?
             .filter(|entry| process == Some(entry.record.process));
         if observed.is_none() && !process.is_some_and(|process| process.is_running()) {
@@ -314,17 +326,9 @@ fn describe_boundary(boundary: &Boundary) -> String {
     }
 }
 
-/// Returns the caller's log path, or the default under the canonical Swage root.
-pub(crate) fn gateway_log_path(
-    log_file: Option<&str>,
-    environment: Option<&super::recovery::GatewayLifecycleEnvironment>,
-) -> PathBuf {
-    log_file
-        .map(PathBuf::from)
-        .unwrap_or_else(|| match environment {
-            Some(environment) => environment.swage_home().join("gateway.log"),
-            None => swage_config::discovery::effective_root_path().join("gateway.log"),
-        })
+/// The chosen output file, or a gateway log under the held root.
+fn gateway_log_path(log_file: Option<&str>, root: &Path) -> PathBuf {
+    log_file.map_or_else(|| root.join("gateway.log"), PathBuf::from)
 }
 
 /// Builds the argument list for spawning the binary in server mode.
@@ -419,13 +423,13 @@ mod tests {
     #[test]
     fn log_path_uses_swage_root() {
         let swage_home = SwageHomeGuard::new();
-        let path = gateway_log_path(None, None);
+        let path = gateway_log_path(None, swage_home.path());
         assert_eq!(path, swage_home.path().join("gateway.log"));
     }
 
     #[test]
     fn explicit_log_path_is_preserved() {
-        let path = gateway_log_path(Some("relative/logs/gateway.txt"), None);
+        let path = gateway_log_path(Some("relative/logs/gateway.txt"), Path::new("/unused"));
         assert_eq!(path, PathBuf::from("relative/logs/gateway.txt"));
     }
 

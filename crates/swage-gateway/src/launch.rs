@@ -23,8 +23,7 @@
 //!
 //! Whether a root is in use is asked of its hold, and never of the record
 //! or of runtime metadata: a root that cannot be reserved and held
-//! ([`Succession`]) has a start or a gateway on it. The record then says
-//! which process that is and what it is doing, before runtime metadata
+//! has a start or a gateway on it. The record then says which process that is and what it is doing, before runtime metadata
 //! does: a launch that is checking or carrying has a record and nothing
 //! else. A root that is held with no record where the command looks is in
 //! use all the same, by a gateway that keeps its record under another
@@ -49,9 +48,9 @@
 //! 1. **Before.** Hold the root and begin the record. Read the store and
 //!    prepare it without changing it (`SqliteStorage::prepare`), then check
 //!    everything else that can refuse the start: the configuration loads,
-//!    the address binds. Nothing under the root is changed: the one thing
-//!    made there is the rebuilt form of a release's store, in files of its
-//!    own beside the store, which go when the launch is given up. What a
+//!    the address binds. The hold uses an account-private lock file. A
+//!    release's rebuilt store is prepared in separate files that go when
+//!    preparation is dropped. What a
 //!    detached launch prints goes to [`output_file`], outside the root, and
 //!    a refusal is given to the record ([`Launch::refuse`]); the starting
 //!    command reads both back to the person. Stale runtime metadata is left
@@ -92,10 +91,9 @@
 //!
 //! How a restart settles which process holds the root next, and which root
 //! a service's next gateway opens, before the running gateway is stopped:
-//! [`Succession`], whose module says the whole of it.
+//! see [`DataRootHold`](crate::data_root_hold::DataRootHold) and the gateway CLI.
 
 mod record;
-mod succession;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -104,10 +102,10 @@ use swage_core::StorageError;
 use swage_storage::{CommittedStore, PreparedStore};
 use tokio_util::sync::CancellationToken;
 
+pub(crate) use record::make_private as make_launch_directory;
 pub use record::{
     Boundary, LaunchRecord, Observed, Phase, ProcessIdentity, directory, directory_in, output_file,
 };
-pub use succession::Succession;
 
 /// A launch before its commit, kept by the gateway process that holds the
 /// root. It ends in [`Launch::commit`] or [`Launch::refuse`]; one that is
@@ -304,14 +302,20 @@ mod tests {
             }
         }
 
-        /// What a command watching the root reads of the launch on it.
-        fn observed(&self) -> Option<Observed> {
-            let directory = directory_in(Some(self.runtime.path()), &self.root).unwrap();
-            LaunchRecord::observe(&directory).unwrap()
+        fn directory(&self) -> PathBuf {
+            directory_in(Some(self.runtime.path()), &self.root).unwrap()
         }
 
-        fn files_under_root(&self) -> usize {
-            std::fs::read_dir(&self.root).unwrap().count()
+        /// What a command watching the root reads of the launch on it.
+        fn observed(&self) -> Option<Observed> {
+            LaunchRecord::observe(&self.directory()).unwrap()
+        }
+
+        fn filenames_under_root(&self) -> Vec<std::ffi::OsString> {
+            std::fs::read_dir(&self.root)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect()
         }
     }
 
@@ -324,8 +328,8 @@ mod tests {
 
         // The start reserves the root, holds it, and begins its record
         // before it reads the store.
-        let reserved = Succession::reserve_in(Some(machine.runtime.path()), &machine.root).unwrap();
-        let directory = reserved.directory().to_path_buf();
+        let reserved = crate::data_root_hold::DataRootHold::reserve(&machine.root).unwrap();
+        let directory = machine.directory();
         let hold = reserved.hold().unwrap();
         let mut launch = Launch::begin(&directory, &machine.root, stop).unwrap();
         let seen = machine.observed().expect("the launch is recorded");
@@ -338,7 +342,10 @@ mod tests {
         let prepared =
             SqliteStorage::prepare(&machine.root.join("swage.db"), |from| launch.carrying(from))
                 .unwrap();
-        assert_eq!(machine.files_under_root(), 0, "nothing is written yet");
+        assert_eq!(
+            machine.filenames_under_root(),
+            [crate::data_root_hold::LOCK_FILE]
+        );
         assert_eq!(
             machine.observed().unwrap().record.boundary,
             Boundary::Before
@@ -375,9 +382,9 @@ mod tests {
     fn a_launch_stopped_before_its_commit_leaves_the_root_as_it_was() {
         let machine = Machine::new();
         let stop = CancellationToken::new();
-        let reserved = Succession::reserve_in(Some(machine.runtime.path()), &machine.root).unwrap();
-        let directory = reserved.directory().to_path_buf();
-        let _hold = reserved.hold().unwrap();
+        let reserved = crate::data_root_hold::DataRootHold::reserve(&machine.root).unwrap();
+        let directory = machine.directory();
+        let hold = reserved.hold().unwrap();
         let mut launch = Launch::begin(&directory, &machine.root, stop.clone()).unwrap();
         let prepared =
             SqliteStorage::prepare(&machine.root.join("swage.db"), |from| launch.carrying(from))
@@ -394,7 +401,8 @@ mod tests {
             .expect_err("a stopped launch does not commit");
         assert!(matches!(refused, CommitRefused::Stopped), "{refused:?}");
 
-        assert_eq!(machine.files_under_root(), 0);
+        drop(hold);
+        assert!(machine.filenames_under_root().is_empty());
         let seen = machine.observed().unwrap().record;
         assert_eq!(seen.boundary, Boundary::Before);
         assert_eq!(

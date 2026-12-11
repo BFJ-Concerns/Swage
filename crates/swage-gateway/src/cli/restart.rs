@@ -5,7 +5,7 @@ use std::path::Path;
 use swage_client::{error::ClientError, runtime::RuntimeMetadata};
 
 use crate::cli::{RestartArgs, StartArgs};
-use crate::launch::Succession;
+use crate::data_root_hold::DataRootHold;
 
 pub async fn run(args: &RestartArgs) -> Result<(), ClientError> {
     let mut start = StartArgs {
@@ -44,14 +44,28 @@ pub async fn run(args: &RestartArgs) -> Result<(), ClientError> {
             ),
         },
     )?;
-    let root = environment.swage_home();
-    let reservation =
-        Succession::reserve_in(environment.runtime_dir(), root).map_err(|reason| {
-            ClientError::GatewayRestartRefused {
-                reason: reason.to_string(),
-            }
+    let reservation = DataRootHold::reserve(environment.swage_home()).map_err(|reason| {
+        ClientError::GatewayRestartRefused {
+            reason: reason.to_string(),
+        }
+    })?;
+    let holders = reservation
+        .holders()
+        .map_err(|error| ClientError::GatewayRestartRefused {
+            reason: format!(
+                "Cannot identify the holder of {}: {error}",
+                reservation.path().display()
+            ),
         })?;
-    refuse_unknown_store(root)?;
+    if !holders.contains(&pid) {
+        return Err(ClientError::GatewayRestartRefused {
+            reason: format!(
+                "Gateway PID {pid} does not hold the data root {}.",
+                reservation.path().display()
+            ),
+        });
+    }
+    refuse_unknown_store(reservation.path())?;
     let bind = super::recovery::recover_explicit_bind(pid);
     start.port = start.port.or(bind.port);
     start.host = start.host.or(bind.host);
@@ -60,12 +74,11 @@ pub async fn run(args: &RestartArgs) -> Result<(), ClientError> {
     } else if let Some(metadata) = &metadata {
         super::stop::run_with_metadata(metadata).await?;
     }
-    let directory = reservation.directory().to_owned();
     let hold = reservation
         .hold_once_released(super::stop::SHUTDOWN_TIMEOUT)
         .await
         .map_err(super::start::hold_error)?;
-    super::start::run_holding(&start, Some(&environment), root, &directory, hold).await
+    super::start::run_holding(&start, Some(&environment), hold).await
 }
 
 pub(super) fn refuse_unknown_store(root: &Path) -> Result<(), ClientError> {

@@ -752,7 +752,124 @@ async fn assert_detached_start_forwards_shutdown(signal: libc::c_int) {
     assert!(!launch.record.process.is_running());
     assert!(!probe.root.path().join("swage.db").exists());
     assert!(!probe.root.path().join("gateway.log").exists());
+    assert!(
+        !probe
+            .root
+            .path()
+            .join(swage_gateway::data_root_hold::LOCK_FILE)
+            .exists()
+    );
     assert!(!probe.metadata_path().exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_account_cannot_block_gateway_start_or_restart_with_a_directory_lock() {
+    use std::os::unix::fs::PermissionsExt;
+    use swage_gateway::data_root_hold::{LOCK_FILE, second_account};
+
+    GatewayProbe::new()
+        .journey(async |probe| {
+            let root = probe.root.path();
+            second_account::open_to_other_accounts(root);
+            let Some(_directory_lock) = second_account::lock_directory(root) else {
+                return;
+            };
+
+            probe.start().await;
+            let first_pid = probe.pid();
+            let lock = root.join(LOCK_FILE);
+            assert_eq!(
+                fs::metadata(&lock)
+                    .expect("gateway lock exists")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            let read = second_account::command("cat")
+                .env("LC_ALL", "C")
+                .arg(&lock)
+                .output()
+                .expect("probe lock-file access as the second account");
+            assert!(!read.status.success(), "{read:?}");
+            assert!(
+                String::from_utf8_lossy(&read.stderr).contains("Permission denied"),
+                "{read:?}"
+            );
+
+            let competing = probe.run(&["gateway", "start", "--port", "0"]).await;
+            assert!(!competing.status.success(), "{competing:?}");
+            assert!(
+                String::from_utf8_lossy(&competing.stderr)
+                    .contains("Another gateway is running or starting")
+            );
+            assert_eq!(probe.pid(), first_pid);
+
+            let restarted = probe.run(&["gateway", "restart", "--port", "0"]).await;
+            probe
+                .assert_ready_after_start(restarted, Some(first_pid), 0)
+                .await;
+            assert_ne!(probe.pid(), first_pid);
+            probe.stop().await;
+            assert!(!lock.exists(), "orderly stop removes the account lock file");
+
+            let refused = probe.run(&["gateway", "start", "--host", "invalid"]).await;
+            assert!(!refused.status.success(), "{refused:?}");
+            assert!(String::from_utf8_lossy(&refused.stderr).contains("Invalid gateway host"));
+            assert!(
+                !lock.exists(),
+                "a refused detached start removes the account lock file"
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standalone_restart_refuses_a_root_alias_that_now_names_another_directory() {
+    use std::os::unix::fs::symlink;
+
+    GatewayProbe::new()
+        .journey(async |probe| {
+            let alias = probe.runtime.path().join("root-alias");
+            symlink(probe.root.path(), &alias).expect("create a path to the gateway root");
+            let started = probe
+                .command()
+                .env("SWAGE_HOME", &alias)
+                .args(["gateway", "start", "--port", "0"])
+                .output()
+                .await
+                .expect("start gateway through the root alias");
+            probe.assert_ready_after_start(started, None, 0).await;
+            let running =
+                RuntimeMetadata::load_from(&probe.metadata_path()).expect("ready gateway metadata");
+
+            let other = probe.runtime.path().join("another-root");
+            fs::create_dir(&other).expect("create the unrelated root");
+            fs::remove_file(&alias).expect("clear the gateway alias");
+            symlink(&other, &alias).expect("point the alias at the unrelated root");
+            let refused = probe.run(&["gateway", "restart", "--port", "0"]).await;
+            assert!(!refused.status.success(), "{refused:?}");
+            assert!(
+                String::from_utf8_lossy(&refused.stderr).contains("does not hold the data root")
+            );
+            assert_eq!(probe.pid(), running.pid);
+            GatewayClient::new(&running.address)
+                .health()
+                .await
+                .expect("the original gateway still serves");
+            assert!(
+                fs::read_dir(other)
+                    .expect("read the unrelated root")
+                    .next()
+                    .is_none()
+            );
+            probe.stop().await;
+            assert!(
+                !probe.metadata_path().exists(),
+                "shutdown removes metadata from the held root"
+            );
+        })
+        .await;
 }
 
 /// Exercise the real cgroup check with a disposable user unit. Hosts

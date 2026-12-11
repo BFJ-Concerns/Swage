@@ -620,7 +620,7 @@ async fn an_unwritable_metadata_directory_reports_the_child_error() {
 #[tokio::test]
 async fn stop_reports_a_held_root_before_there_is_a_metadata_record() {
     let root = crate::support::scratch_tempdir();
-    let held = swage_gateway::data_root_lock::DataRootLock::acquire(root.path()).unwrap();
+    let held = swage_gateway::data_root_hold::DataRootHold::acquire(root.path()).unwrap();
     for args in [&["gateway", "stop"][..], &["gateway", "stop", "--force"]] {
         let output = isolated_cli(root.path()).args(args).output().await.unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);

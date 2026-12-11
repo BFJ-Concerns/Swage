@@ -1,4 +1,9 @@
 //! Preserve systemd ownership when restarting a supervised gateway.
+//!
+//! The unit's next invocation determines its data root. Read the service
+//! manager's environment and check that root before asking for a restart.
+//! The replacement takes its own hold and publishes a launch record under
+//! the runtime directory resolved from that same environment.
 
 use std::{collections::BTreeMap, path::Path, time::Duration};
 

@@ -106,10 +106,17 @@ fn build_sandbox_agent_tools(config: Option<&swage_sandbox::SandboxConfig>) -> V
 
 fn main() {
     // SAFETY: this is process entry, before the Tokio runtime starts threads.
-    let mut root_hold = unsafe {
-        swage_gateway::data_root_lock::DataRootLock::take_inherited(
+    let inherited = unsafe {
+        swage_gateway::data_root_hold::DataRootHold::take_inherited(
             &swage_config::discovery::effective_root_path(),
         )
+    };
+    let mut root_hold = match inherited.transpose() {
+        Ok(hold) => hold,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -125,17 +132,17 @@ fn main() {
     }
 }
 
-async fn run(root_hold: &mut Option<swage_gateway::data_root_lock::DataRootLock>) -> Option<i32> {
+async fn run(root_hold: &mut Option<swage_gateway::data_root_hold::DataRootHold>) -> Option<i32> {
     let args: Vec<_> = std::env::args_os().collect();
     if args
         .get(1)
         .is_some_and(|arg| arg == swage_sandbox::SANDBOX_EXEC_FLAG)
     {
         match swage_sandbox::run_sandboxed_command(args[2..].to_vec()).await {
-            Ok(code) => std::process::exit(code),
+            Ok(code) => return Some(code),
             Err(error) => {
                 eprintln!("{error}");
-                std::process::exit(1);
+                return Some(1);
             }
         }
     }
@@ -143,10 +150,10 @@ async fn run(root_hold: &mut Option<swage_gateway::data_root_lock::DataRootLock>
     // binary recognises that shape by the leading `-Y`.
     if swage_gateway::git_signer::is_signing_invocation(&args) {
         match swage_gateway::git_signer::run_signer(&args[1..]).await {
-            Ok(code) => std::process::exit(code),
+            Ok(code) => return Some(code),
             Err(error) => {
                 eprintln!("swage: commit not signed: {error}");
-                std::process::exit(1);
+                return Some(1);
             }
         }
     }
@@ -157,11 +164,18 @@ async fn run(root_hold: &mut Option<swage_gateway::data_root_lock::DataRootLock>
         .await
         {
             eprintln!("{error}");
-            std::process::exit(1);
+            return Some(1);
         }
         return None;
     }
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            let code = error.exit_code();
+            let _ = error.print();
+            return Some(code);
+        }
+    };
 
     if cli.sandbox_mode {
         let result = async {
@@ -171,7 +185,7 @@ async fn run(root_hold: &mut Option<swage_gateway::data_root_lock::DataRootLock>
         .await;
         if let Err(error) = result {
             eprintln!("Error: {error}");
-            std::process::exit(1);
+            return Some(1);
         }
         return None;
     }
@@ -235,7 +249,7 @@ async fn run(root_hold: &mut Option<swage_gateway::data_root_lock::DataRootLock>
         }
     };
 
-    std::process::exit(to_exit_code(result));
+    Some(to_exit_code(result))
 }
 
 /// Map a handler result to a process exit code.

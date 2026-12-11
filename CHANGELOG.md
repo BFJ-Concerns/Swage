@@ -370,6 +370,10 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
+- On Linux, another account with read access to a Swage data root can no
+  longer block gateway start or restart by locking the directory. Swage
+  holds an account-private lock file through startup and shutdown.
+
 - A read of a provider's listing no longer rewrites `config.toml`: a
   comment, or an edit made by hand and not yet restarted into, is kept.
   A save that changes nothing the file holds leaves it as it is.
