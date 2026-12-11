@@ -149,7 +149,7 @@ gateway after hand-editing `config.toml`. A model's `provider_id` selects
 its route, including the saved protocol and URL. An unusable route fails
 visibly instead of silently using another configured provider.
 
-Choose **Close settings (×)**, then **Start** under **New session**, and ask
+Choose **Sessions** in the bar on the left, and in the new session it opens ask
 for a small tool action, such as using the shell to print the working
 directory. Handle any sandbox or tool approval when it appears, after
 provider setup. [First session](docs/first-session.md) covers topics
