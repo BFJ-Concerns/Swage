@@ -68,6 +68,7 @@ pub struct GatewayToolContext {
     /// The policy the turn's dispatcher decides this call under, for a tool
     /// that decides its own reach — a browser destination — the same way.
     call_policy: Option<swage_tool::session_policy::TurnCallPolicy>,
+    can_read_topic_security: bool,
     admission: Option<Arc<crate::session_authority::Admission>>,
     invocation: Option<ToolInvocation>,
     base: SerializableToolContext,
@@ -116,6 +117,7 @@ impl GatewayToolContext {
         Self {
             questions: ctx.questions(),
             call_policy: None,
+            can_read_topic_security: false,
             admission: None,
             invocation: ctx
                 .as_any()
@@ -170,6 +172,10 @@ impl GatewayToolContext {
     /// The policy the turn decides this call under; absent outside a turn.
     pub fn call_policy(&self) -> Option<swage_tool::session_policy::TurnCallPolicy> {
         self.call_policy
+    }
+
+    pub(crate) fn can_read_topic_security(&self) -> bool {
+        self.can_read_topic_security
     }
 
     pub(crate) fn admission(&self) -> Option<&Arc<crate::session_authority::Admission>> {
@@ -392,6 +398,7 @@ pub struct GatewayExecutionStrategy {
     /// The policy the dispatcher this strategy serves decides its calls
     /// under, handed to each call's context.
     call_policy: Option<swage_tool::session_policy::TurnCallPolicy>,
+    can_read_topic_security: bool,
     admission: Option<Arc<crate::session_authority::Admission>>,
     plugin_completion_config: Option<Arc<ResolvedConfig>>,
 }
@@ -416,6 +423,7 @@ impl GatewayExecutionStrategy {
             session_dispatcher: None,
             process_placement: None,
             call_policy: None,
+            can_read_topic_security: false,
             admission: None,
             plugin_completion_config: None,
         }
@@ -456,6 +464,11 @@ impl GatewayExecutionStrategy {
         self
     }
 
+    pub(crate) fn with_topic_security_read(mut self, allowed: bool) -> Self {
+        self.can_read_topic_security = allowed;
+        self
+    }
+
     /// The policy the dispatcher this strategy serves decides its calls
     /// under.
     pub fn with_call_policy(mut self, policy: swage_tool::session_policy::TurnCallPolicy) -> Self {
@@ -473,6 +486,7 @@ impl GatewayExecutionStrategy {
                 .with_session_dispatcher(self.session_dispatcher.clone())
                 .with_process_placement(self.process_placement.clone())
                 .with_call_policy(self.call_policy);
+        gateway_ctx.can_read_topic_security = self.can_read_topic_security;
         gateway_ctx.admission = self.admission.clone();
         gateway_ctx.python_execution = self.python_execution.clone();
         gateway_ctx.plugin_completion_config = self.plugin_completion_config.clone();
