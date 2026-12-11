@@ -119,6 +119,11 @@ async fn configuration_bundle_switches_the_preset_and_refuses_further_calls_unde
             arguments: json!({"action": "save", "scope": "topic", "topic_id": topic.id, "sandbox_enabled": false}),
         },
         StreamChunk::ToolUse {
+            call_id: "same-preset".into(),
+            name: "session_permission_preset".into(),
+            arguments: json!({"action": "switch", "preset": "workspace"}),
+        },
+        StreamChunk::ToolUse {
             call_id: "switch".into(),
             name: "session_permission_preset".into(),
             arguments: json!({"action": "switch", "preset": "read_only"}),
@@ -232,9 +237,20 @@ async fn configuration_bundle_switches_the_preset_and_refuses_further_calls_unde
         assert_eq!(refused.status.as_deref(), Some("error"));
         assert!(refused.model_result.as_deref().unwrap().contains(guidance));
     }
-    let switched = call("switch");
+    for (id, status, preset) in [
+        ("same-preset", "unchanged", "workspace"),
+        ("switch", "changed", "read_only"),
+    ] {
+        let result = call(id);
+        assert_eq!(result.status.as_deref(), Some("success"));
+        let replay: swage_core::CompactToolReplay =
+            serde_json::from_str(result.model_result.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&replay.preview).unwrap(),
+            json!({"status": status, "previous_preset": "workspace", "preset": preset}),
+        );
+    }
     let refused = call("later");
-    assert_eq!(switched.status.as_deref(), Some("success"));
     assert_eq!(
         serde_json::to_value(refused.execution).unwrap()["stage"],
         "not_started"

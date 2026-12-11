@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
+use super::security_settings::SecuritySettingsResponse;
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct CreateTopicRequest {
@@ -45,7 +47,19 @@ pub struct TopicResponse {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub effective_default_model: Option<String>,
-    /// Why the topic's configuration could not be resolved, if it was refused.
+    /// Workspace attachments in the topic listing, including their grants and availability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub workspaces: Option<Vec<WorkspaceAttachmentResponse>>,
+    /// The topic's security settings in the listing, as shown in Settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub security: Option<SecuritySettingsResponse>,
+    /// Why the listing could not read the topic's security settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub security_error: Option<String>,
+    /// Why the topic's default model could not be resolved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, as = "Option<_>")]
     pub configuration_error: Option<String>,

@@ -16,7 +16,7 @@ use swage_tool::{
 use uuid::Uuid;
 
 use crate::config_change::ConfigChangeCaller;
-use crate::service::{TopicService, UpdateTopicRequest};
+use crate::service::UpdateTopicRequest;
 
 pub struct TopicTool;
 
@@ -73,8 +73,7 @@ impl super::Tool for TopicTool {
             "Topic settings require a gateway session.",
         )?;
         match request {
-            Request::List => TopicService::for_gateway(state)
-                .list_topics()
+            Request::List => crate::service::topic::list_topics(state)
                 .await
                 .map(|topics| json!(topics))
                 .map_err(|error| super::configuration_call_error(NAME, error.into())),

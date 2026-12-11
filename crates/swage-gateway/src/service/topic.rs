@@ -1,5 +1,6 @@
 use std::{path::PathBuf, sync::Arc};
 
+use swage_protocol::client::security_settings::SettingsScope;
 use uuid::Uuid;
 
 use crate::config_change::{ConfigChange, ConfigChangeCaller, record_config_change};
@@ -89,6 +90,9 @@ impl TopicService {
             slug: topic.slug.to_string(),
             tags: topic.tags,
             effective_default_model: default_model,
+            workspaces: None,
+            security: None,
+            security_error: None,
             configuration_error,
             created_at: topic.created_at,
         })
@@ -161,17 +165,6 @@ impl TopicService {
         self.topic_to_response(topic)
     }
 
-    /// List all topics.
-    pub async fn list_topics(&self) -> Result<TopicListResponse, GatewayError> {
-        let topics = self.topic_store.list_all().await?;
-        Ok(TopicListResponse {
-            topics: topics
-                .into_iter()
-                .map(|topic| self.topic_to_response(topic))
-                .collect::<Result<_, _>>()?,
-        })
-    }
-
     /// Get a topic by ID.
     pub async fn get_topic(&self, id: Uuid) -> Result<TopicResponse, GatewayError> {
         self.topic_store
@@ -241,6 +234,33 @@ impl TopicService {
 
         Ok(())
     }
+}
+
+/// List topics with their workspace attachments and security settings.
+pub(crate) async fn list_topics(state: &AppState) -> Result<TopicListResponse, GatewayError> {
+    let service = TopicService::for_gateway(state);
+    let topics = service.topic_store.list_all().await?;
+    let mut entries = Vec::with_capacity(topics.len());
+    for topic in topics {
+        let mut entry = service.topic_to_response(topic)?;
+        let attachments = state
+            .storage
+            .list_workspace_attachments_by_topic(entry.id)
+            .await?;
+        entry.workspaces = Some(
+            attachments
+                .into_iter()
+                .map(super::workspace_attachment::current_workspace_response)
+                .collect(),
+        );
+        let scope = SettingsScope::Topic { topic_id: entry.id };
+        match crate::security_settings::read_security_settings(state, scope).await {
+            Ok(security) => entry.security = Some(security),
+            Err(error) => entry.security_error = Some(error.message().to_owned()),
+        }
+        entries.push(entry);
+    }
+    Ok(TopicListResponse { topics: entries })
 }
 
 /// Update the topic's authored fields and attribute the change to its caller.

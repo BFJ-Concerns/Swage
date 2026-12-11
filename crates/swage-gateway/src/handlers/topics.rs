@@ -37,10 +37,7 @@ pub async fn create_topic(
 pub async fn list_topics(
     State(state): State<AppState>,
 ) -> Result<Json<TopicListResponse>, ApiError> {
-    let config = state.active_config();
-    let svc = TopicService::new(state.topic_store, state.config_root).with_config(config);
-    let resp = svc.list_topics().await?;
-    Ok(Json(resp))
+    Ok(Json(crate::service::topic::list_topics(&state).await?))
 }
 
 /// `GET /api/topics/:id` — get a topic by ID.

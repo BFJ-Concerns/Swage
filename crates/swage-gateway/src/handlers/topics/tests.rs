@@ -110,6 +110,150 @@ async fn get_spaces_returns_200_with_list() {
     assert!(body["topics"].is_array());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn topic_list_reports_settings_and_attachments_through_http_and_the_tool() {
+    use serde_json::json;
+    use swage_storage::{NewTopic, TopicSlug};
+    use swage_tool::{context::MockToolContext, tool::Tool};
+
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = TopicStore::create(
+        storage.as_ref(),
+        NewTopic {
+            name: "Research".into(),
+            slug: TopicSlug::new("research").unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let topic_dir = topic.location().data_dir(root.path());
+    std::fs::create_dir_all(&topic_dir).unwrap();
+    std::fs::write(
+        topic_dir.join("config.toml"),
+        "permission_preset = \"read_only\"\n[sandbox]\nenabled = false\nnetwork = \"none\"\n",
+    )
+    .unwrap();
+    let inherited = TopicStore::create(
+        storage.as_ref(),
+        NewTopic {
+            name: "Writing".into(),
+            slug: TopicSlug::new("writing").unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut config = swage_config::ResolvedConfig::default();
+    config.runtime.tools.permissions.require_approval =
+        vec![swage_config::model::RequireApprovalEntry::Simple(
+            "shell".into(),
+        )];
+    let state = crate::state::AppState::new_with_config_root(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+        root.path().to_path_buf(),
+    );
+    let workspace = tempfile::tempdir().unwrap();
+    let attachment = crate::service::WorkspaceAttachmentService::from_state(state.clone())
+        .attach_workspace(
+            topic.id,
+            crate::service::CreateWorkspaceAttachmentRequest {
+                path: workspace.path().to_str().unwrap().into(),
+                label: Some("Source".into()),
+                set_as_default: true,
+                active_session_id: None,
+                permissions: vec!["read".into()],
+            },
+        )
+        .await
+        .unwrap();
+    workspace.close().unwrap();
+
+    let context = crate::tool_executor::GatewayToolContext::new(
+        &MockToolContext::new("gateway", Uuid::new_v4().to_string()),
+        tokio::sync::mpsc::unbounded_channel().0,
+        storage,
+    )
+    .with_app_state(Some(state.clone()));
+    let tool = crate::tool::topic::TopicTool;
+    let router = crate::server::build_router(state);
+    let get = |path: String| {
+        let router = router.clone();
+        async move {
+            let response = router
+                .oneshot(Request::get(path).body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            body_json(response).await
+        }
+    };
+    let list = get("/api/topics".into()).await;
+    assert_eq!(
+        list,
+        tool.execute(json!({"action": "list"}), &context)
+            .await
+            .unwrap()
+    );
+    let topics = list["topics"].as_array().unwrap();
+    assert_eq!(topics.len(), 2);
+    let entry = topics
+        .iter()
+        .find(|entry| entry["id"] == json!(topic.id))
+        .unwrap();
+    let workspaces = get(format!("/api/topics/{}/workspaces", topic.id)).await;
+    assert_eq!(entry["workspaces"], workspaces["workspaces"]);
+    let workspace = &entry["workspaces"][0];
+    assert_eq!(workspace["id"], json!(attachment.id));
+    assert_eq!(workspace["is_missing"], true);
+    assert_eq!(workspace["is_default"], true);
+    assert_eq!(workspace["is_trusted"], true);
+    assert_eq!(workspace["permissions"], json!(["read"]));
+    let settings = get(format!("/api/topics/{}/settings/security", topic.id)).await;
+    assert_eq!(entry["security"], settings);
+    let effective = &entry["security"]["effective"];
+    assert_eq!(effective["sandbox_enabled"], false);
+    assert_eq!(effective["sandbox_network"], "none");
+    assert_eq!(effective["permission_preset"], "read_only");
+    assert_eq!(effective["require_approval"].as_array().unwrap().len(), 1);
+
+    let other = topics
+        .iter()
+        .find(|entry| entry["id"] == json!(inherited.id))
+        .unwrap();
+    assert_eq!(other["workspaces"], json!([]));
+    assert_eq!(other["security"]["effective"]["sandbox_enabled"], true);
+    assert_eq!(
+        other["security"]["effective"]["permission_preset"],
+        "workspace"
+    );
+    assert_eq!(
+        other["security"]["effective"]["require_approval"],
+        effective["require_approval"]
+    );
+
+    std::fs::write(topic_dir.join("config.toml"), "[sandbox").unwrap();
+    let list = get("/api/topics".into()).await;
+    let topics = list["topics"].as_array().unwrap();
+    let entry = topics
+        .iter()
+        .find(|entry| entry["id"] == json!(topic.id))
+        .unwrap();
+    assert_eq!(entry["workspaces"], workspaces["workspaces"]);
+    assert!(entry.get("security").is_none());
+    assert!(entry["security_error"].is_string());
+    assert!(entry["configuration_error"].is_string());
+    let other = topics
+        .iter()
+        .find(|entry| entry["id"] == json!(inherited.id))
+        .unwrap();
+    assert!(other["security"].is_object());
+}
+
 // -----------------------------------------------------------------------
 // GET /api/topics/:id
 // -----------------------------------------------------------------------

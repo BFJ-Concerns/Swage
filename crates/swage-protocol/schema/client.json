@@ -11368,7 +11368,7 @@
       "description": "A topic the user can choose. The general scope — the scope of a session\nstarted without a topic — is never listed here: it is not a topic, and a\nsession in it carries no `topic_id` on the wire.",
       "properties": {
         "configuration_error": {
-          "description": "Why the topic's configuration could not be resolved, if it was refused.",
+          "description": "Why the topic's default model could not be resolved.",
           "type": [
             "string",
             "null"
@@ -11396,6 +11396,24 @@
         "name": {
           "type": "string"
         },
+        "security": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecuritySettingsResponse"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The topic's security settings in the listing, as shown in Settings."
+        },
+        "security_error": {
+          "description": "Why the listing could not read the topic's security settings.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "slug": {
           "type": "string"
         },
@@ -11406,6 +11424,16 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "workspaces": {
+          "description": "Workspace attachments in the topic listing, including their grants and availability.",
+          "items": {
+            "$ref": "#/$defs/WorkspaceAttachmentResponse"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         }
       },
       "required": [
