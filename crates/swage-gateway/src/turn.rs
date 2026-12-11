@@ -77,7 +77,8 @@ pub(crate) use configuration::*;
 pub(crate) use context::*;
 use context_selection::{AssemblySettings, ContextProgram, TurnAssembler, select_context_assembly};
 pub(crate) use delegation::*;
-use detached_delivery::deliver_detached_results;
+pub(crate) use detached_delivery::ThreadDeliveries;
+use detached_delivery::{DeliveryPoint, deliver_detached_results};
 pub(crate) use dispatcher::*;
 use dispatcher_settlement::{DispatcherSettlement, SettledDispatcher, settle_turn_dispatcher};
 pub use entry_points::process_turn;
@@ -818,6 +819,11 @@ async fn coordinate_turn(
         }
     };
     *prepared_turn_slot = Some(prepared_turn_id);
+    // A Stop withdraws the turn's provider calls before it cancels the turn.
+    let provider_withdrawal = held.as_ref().map_or_else(
+        || cancel_token.clone(),
+        |owned| owned.provider_withdrawal().clone(),
+    );
 
     if session.dispatch_bounds.task_definition_id.is_some()
         && let Err(error) = crate::experimentation::select_session_variant(
@@ -990,7 +996,10 @@ async fn coordinate_turn(
     // reported beside the ones that ran.
     let (active_graph, step_failures) = match step_failure_plan {
         Some(plan) => (Arc::clone(&plan.graph), Some(plan.into_policy())),
-        None => (served_graph(state, topic_id, workflow_run_id).await?, None),
+        None => (
+            served_graph(state, topic_id, workflow_run_id).await?,
+            Some(Arc::default()),
+        ),
     };
     let conversation_position = crate::plugin::conversation_position::for_turn(
         state.storage.as_ref(),
@@ -1303,7 +1312,8 @@ async fn coordinate_turn(
     ))
     .await;
 
-    // Step 7: Deliver completed detached delegations (turn/detached_delivery.rs).
+    // Step 7: Deliver detached delegations' results still waiting for this
+    // thread (turn/detached_delivery.rs).
     // A storage failure here fails the turn — with the same explicit cleanup
     // as the surrounding error paths, so the thread is not left guarded by a
     // stale Pending turn.
@@ -1312,7 +1322,7 @@ async fn coordinate_turn(
         session_id,
         &session.agent_id,
         thread_id,
-        prepared_turn_id,
+        DeliveryPoint::Turn(prepared_turn_id),
     )
     .await;
     if let Err(error) = delivery_result {
@@ -1704,6 +1714,10 @@ async fn coordinate_turn(
             failures: step_failures.as_ref(),
         },
         &model_choices,
+        agent_config
+            .tool_output_directory
+            .as_deref()
+            .unwrap_or(&agent_config.working_directory),
     );
     let agent_handle = launch_turn_runtime(
         state,
@@ -1732,6 +1746,7 @@ async fn coordinate_turn(
             compaction_focus,
             event_tx,
             cancel_token,
+            provider_withdrawal,
             admission: Arc::clone(&admission),
         },
     )
@@ -1920,6 +1935,22 @@ async fn coordinate_turn(
             .get_or_insert(format!("terminal account could not be persisted: {error}"));
     }
 
+    // A detached child that ended while this turn ran is reported with its
+    // reply: the reply could give only the state the child had at launch.
+    // A failed delivery leaves the result pending in the mailbox, where the
+    // thread's next turn delivers it as it begins.
+    if let Err(error) = deliver_detached_results(
+        state,
+        session_id,
+        &session.agent_id,
+        thread_id,
+        DeliveryPoint::Turn(turn_id.unwrap_or(prepared_turn_id)),
+    )
+    .await
+    {
+        tracing::warn!(%error, %session_id, "detached results that ended during the turn could not be delivered with its reply; the next turn delivers them");
+    }
+
     // The durability contract's escalation (record_durability.rs): a turn
     // whose record is known-incomplete must not end looking auditable.
     // force_turn_failure, not update_turn_state: the agent has usually
@@ -2096,32 +2127,17 @@ pub async fn cancel_turn(state: &AppState, session_id: Uuid) -> Result<(), Gatew
 pub(crate) const STOPPED_BY_PERSON: &str = "stopped by the person";
 
 /// Settle the questions `turn_id` is waiting on as stopped by the person,
-/// ahead of the turn's own settlement, which keeps a reason already written.
-/// A question that cannot be settled here is still settled by the turn.
+/// before the turn is cancelled, so the turn's own settlement finds them
+/// decided and keeps the person's reason. A question the write misses is
+/// settled by the turn's cancellation as stopped before it was answered;
+/// the Stop goes ahead either way.
 async fn record_questions_stopped(state: &AppState, turn_id: Uuid) {
-    use swage_protocol::client::question::QuestionOwner;
-    let pending = match state.storage.list_all_pending().await {
-        Ok(pending) => pending,
-        Err(error) => {
-            tracing::warn!(%error, %turn_id, "could not list the stopped turn's questions");
-            return;
-        }
-    };
-    for approval in pending
-        .iter()
-        .filter(|approval| approval.owner == QuestionOwner::Turn(turn_id))
+    if let Err(error) = state
+        .storage
+        .record_turn_questions_stopped(turn_id, STOPPED_BY_PERSON)
+        .await
     {
-        if let Err(error) = state
-            .storage
-            .update_approval_state(
-                approval.id,
-                swage_storage::ApprovalState::Expired,
-                Some(STOPPED_BY_PERSON),
-            )
-            .await
-        {
-            tracing::warn!(%error, approval_id = %approval.id, "could not record a stopped question");
-        }
+        tracing::warn!(%error, %turn_id, "could not record the stopped turn's questions");
     }
 }
 
@@ -2499,16 +2515,16 @@ mod output_scratch_regressions {
         .await
         .unwrap();
         let output_session = if delegated {
-            let children = storage
+            let mut children = storage
                 .list_sessions_by_agent_id("artifact-worker")
                 .await
                 .unwrap();
             assert_eq!(children.len(), 1, "expected a delegated shell turn");
-            children[0].id
+            children.pop().unwrap()
         } else {
-            session_id
+            storage.get_session(session_id).await.unwrap().unwrap()
         };
-        let thread = storage.list_by_session(output_session).await.unwrap()[0].id;
+        let thread = storage.list_by_session(output_session.id).await.unwrap()[0].id;
         let turn = storage
             .list_turns_by_thread(thread)
             .await
@@ -2525,13 +2541,20 @@ mod output_scratch_regressions {
                 .as_str()
                 .unwrap_or_else(|| panic!("shell call did not retain output: {result}")),
         );
-        // Delegation uses the dispatching turn as its workspace context.
-        let workspace_owner = if delegated {
-            turn.parent_turn_id.expect("dispatching turn")
-        } else {
-            session_id
-        };
-        let output = managed_scratch_workspace(root.path(), &topic.location(), workspace_owner);
+        let output = configuration::session_tool_output_directory(
+            root.path(),
+            &topic.location(),
+            output_session.id,
+            output_session.metadata.as_ref(),
+        );
+        if delegated {
+            let parent_output = managed_scratch_workspace(
+                root.path(),
+                &topic.location(),
+                turn.parent_turn_id.expect("dispatching turn"),
+            );
+            assert_ne!(output, parent_output, "the child owns its output directory");
+        }
         assert_eq!(
             path,
             output

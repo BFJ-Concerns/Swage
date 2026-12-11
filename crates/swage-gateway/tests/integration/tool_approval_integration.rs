@@ -1154,6 +1154,25 @@ async fn tool_approval_timeout_interrupt_policy() {
         .expect("the reloaded conversation should include the interrupted turn");
     assert_eq!(message["turn_state"], "interrupted");
     assert_eq!(message["failure_message"], error["message"]);
+
+    let turn_id = approval["turn_id"].as_str().unwrap();
+    let (status, audit) = http(
+        &router,
+        "GET",
+        &format!("/api/operator/audit-events?entity_kind=turn&entity_id={turn_id}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let interruption = audit["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| {
+            event["event_kind"] == "state_transition"
+                && event["metadata"]["to_state"] == "interrupted"
+        })
+        .expect("approval timeout should record an interruption");
+    assert_eq!(interruption["metadata"]["reason"], reason);
 }
 
 /// Journey: Pending approval survives WebSocket reconnection — re-emitted to

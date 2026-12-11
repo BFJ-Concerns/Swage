@@ -653,6 +653,11 @@ async fn gateway_start_refuses_another_builds_data_root_leaving_its_bytes() {
     }
 }
 
+/// A start on a release's store that refuses — over the configuration the
+/// carry reads, what stands around provider calls, or the managed-secret
+/// key — leaves the store and every file beside it as the release left
+/// them, so that release can still open it; the refusals over the
+/// placement and the key come before the carry.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn carry_refusal_leaves_the_release_store_and_its_neighbours_intact() {
@@ -700,6 +705,7 @@ aliases = ["local/listed"]
     let listings = root.join("model-listings.json");
     let topic = root.join("topics/research/config.toml");
     let key = root.join("secrets/managed-secret.key");
+    let placement = root.join("provider-calls.toml");
     let provider = swage_config::ProviderEndpointConfig {
         protocol: swage_config::Protocol::OpenAi,
         base_url: Some("http://127.0.0.1:9/v1".into()),
@@ -719,6 +725,18 @@ aliases = ["local/listed"]
         ),
         (&listings, None, "provider's saved listing is missing"),
         (&key, Some("invalid"), "managed secret key"),
+        (
+            &placement,
+            Some("wrappers = ["),
+            "what stands around provider calls could not be read",
+        ),
+        (
+            &placement,
+            Some(
+                "[[wrappers]]\nplugin = \"absent-calls\"\nwrapper = \"absent\"\nrevision = 1\n[[wrappers]]\nplugin = \"absent-calls\"\nwrapper = \"absent\"\nrevision = 1\n",
+            ),
+            "placed twice",
+        ),
     ] {
         let previous = std::fs::read(file).ok();
         match broken {
@@ -752,6 +770,40 @@ aliases = ["local/listed"]
             None => std::fs::remove_file(file).unwrap(),
         }
     }
+
+    // An address already taken is refused before the carry too. The
+    // occupant closes what it accepts, so a start asking whether a gateway
+    // is already there is answered at once.
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = occupied.local_addr().unwrap().port().to_string();
+    let occupant = occupied.try_clone().unwrap();
+    std::thread::spawn(move || {
+        for connection in occupant.incoming() {
+            drop(connection);
+        }
+    });
+    let before = files_below(&root);
+    for args in [
+        &["gateway", "start", "--foreground"][..],
+        &["gateway", "start"],
+        &["--server-mode", "gateway", "start"],
+    ] {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_swage"))
+            .env("SWAGE_HOME", &root)
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env_remove(swage_storage::MANAGED_SECRET_KEY_ENV)
+            .args(args)
+            .args(["--host", "127.0.0.1", "--port", &port])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}: {stderr}");
+        assert!(stderr.contains("Failed to bind"), "{args:?}: {stderr}");
+        assert_eq!(files_below(&root), before, "{args:?}: an address taken");
+    }
+    drop(occupied);
 
     // With the files restored, retry the carry and read the selection back.
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_swage"))
@@ -917,4 +969,124 @@ async fn a_refused_restart_leaves_the_gateway_running_and_its_metadata_as_it_was
         "{}",
         String::from_utf8_lossy(&stop.stderr)
     );
+}
+
+#[tokio::test]
+async fn malformed_provider_placement_refuses_start_before_opening_the_store_or_making_a_key() {
+    let scratch = crate::support::scratch_tempdir();
+    let root = scratch.path().join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(root.join("runtime")).unwrap();
+    let placement = root.join("provider-calls.toml");
+    std::fs::write(&placement, "wrappers = [").unwrap();
+    let output = isolated_cli(&root)
+        .env_remove(swage_storage::MANAGED_SECRET_KEY_ENV)
+        .args([
+            "gateway",
+            "start",
+            "--foreground",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("what stands around provider calls could not be read"),
+        "{stderr}"
+    );
+    assert!(!root.join("swage.db").exists());
+    assert!(!root.join("secrets/managed-secret.key").exists());
+    assert_eq!(std::fs::read_to_string(placement).unwrap(), "wrappers = [");
+}
+
+#[tokio::test]
+async fn occupied_address_refuses_start_before_regenerating_shipped_resources() {
+    let scratch = crate::support::scratch_tempdir();
+    let root = scratch.path().join("root");
+    for directory in [
+        "runtime",
+        "generated/shipped-skills",
+        "generated/shipped-plugins",
+    ] {
+        std::fs::create_dir_all(root.join(directory)).unwrap();
+    }
+    for tree in ["shipped-skills", "shipped-plugins"] {
+        std::fs::write(
+            root.join("generated").join(tree).join("sentinel"),
+            "keep this file",
+        )
+        .unwrap();
+    }
+    let before = files_below(&root);
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = occupied.local_addr().unwrap().port().to_string();
+    let output = isolated_cli(&root)
+        .args([
+            "--server-mode",
+            "gateway",
+            "start",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port,
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Failed to bind"), "{stderr}");
+    assert_eq!(before, files_below(&root));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn inherited_start_refuses_an_ancestor_redirect_before_reading_the_new_placement() {
+    use std::os::unix::fs::symlink;
+    use swage_gateway::data_root_lock::DataRootLock;
+
+    let scratch = crate::support::scratch_tempdir();
+    let first = scratch.path().join("first");
+    let second = scratch.path().join("second");
+    let route = scratch.path().join("route");
+    for root in [&first, &second] {
+        std::fs::create_dir_all(root.join("data")).unwrap();
+    }
+    symlink(&first, &route).unwrap();
+    let configured = route.join("data");
+    let hold = DataRootLock::acquire(&configured).unwrap();
+    std::fs::write(
+        second.join("data/provider-calls.toml"),
+        "other_root_marker = true\n",
+    )
+    .unwrap();
+    let before = files_below(&second);
+    std::fs::remove_file(&route).unwrap();
+    symlink(&second, &route).unwrap();
+    let mut start = std::process::Command::new(env!("CARGO_BIN_EXE_swage"));
+    hold.pass_to(&mut start);
+    let output = start
+        .env("SWAGE_HOME", &configured)
+        .env("XDG_RUNTIME_DIR", scratch.path())
+        .args([
+            "--server-mode",
+            "gateway",
+            "start",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("does not name the directory"), "{stderr}");
+    assert!(!stderr.contains("other_root_marker"), "{stderr}");
+    assert_eq!(files_below(&second), before);
 }

@@ -45,6 +45,9 @@ impl ChildProcessManager {
             }
         }
 
+        // A cancelled startup or a dropped sandbox can release the final
+        // handle before graceful shutdown is possible.
+        command.kill_on_drop(true);
         let child = command.spawn().map_err(|e| SandboxError::SpawnFailed {
             message: format!("failed to spawn child process: {e}"),
         })?;

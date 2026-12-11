@@ -34,10 +34,11 @@ impl Sandbox for RetryingShutdownSandbox {
         Ok(())
     }
 
-    async fn execute_tool(
+    async fn execute_tool_with_stop(
         &self,
         _tool_name: &str,
         _params: serde_json::Value,
+        _stop: Option<&swage_tool::call_stop::CallStop>,
     ) -> Result<ToolCallResult, SandboxError> {
         unimplemented!("not used by SandboxGuard tests")
     }

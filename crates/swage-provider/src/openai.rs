@@ -7,7 +7,7 @@
 use std::pin::Pin;
 
 use async_trait::async_trait;
-use futures::{Stream, StreamExt};
+use futures::Stream;
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use swage_core::{
@@ -614,12 +614,21 @@ impl OpenAiProvider {
         report: &CallReport<'_>,
     ) -> Result<ChatCompletionsResponse, ProviderError> {
         let client = self.make_http_client(false)?;
-        report(CallObservation::RequestSent {
-            model: body.model.clone(),
-            request: Self::request_document(body, false),
-        });
-        let response: ChatCompletionsResponse =
-            client.post_json(CHAT_COMPLETIONS_PATH, body).await?;
+        let response: ChatCompletionsResponse = client
+            .post_json(
+                CHAT_COMPLETIONS_PATH,
+                body,
+                |rewritten: Option<bytes::Bytes>| {
+                    report(CallObservation::RequestSent {
+                        model: body.model.clone(),
+                        request: crate::call_wrapper::as_sent(
+                            Self::request_document(body, false),
+                            rewritten.as_ref(),
+                        ),
+                    });
+                },
+            )
+            .await?;
         if let Some(model) = &response.model {
             report(CallObservation::ResponseModel(model.clone()));
         }
@@ -1157,6 +1166,43 @@ impl OpenAiProvider {
     /// `reasoning` gathers the stream's reasoning in the form it is sent
     /// back in, and `inline` reads reasoning the server leaves in the reply's
     /// text out of it.
+    /// What an event after the finish event adds to the reply: the
+    /// reasoning the finished choice sends late, usage, or the provider's
+    /// failure, which ends the read without undoing the reply. Its content,
+    /// tool calls and any further finish are not the reply's, and a frame
+    /// that cannot be read adds nothing.
+    fn parse_late_event_chunks(
+        event: &SseEvent,
+        reasoning: &mut ChatReasoning,
+        inline: &mut InlineThinking,
+    ) -> Vec<StreamChunk> {
+        let Ok(chunk) = serde_json::from_str::<StreamingChunk>(&event.data) else {
+            return match serde_json::from_str(&event.data) {
+                Ok(ErrorFrame {
+                    error: Some(reason),
+                    usage,
+                }) if !reason.is_null() => {
+                    let usage = usage.and_then(|usage| serde_json::from_value(usage).ok());
+                    error_frame_chunks(&reason, usage.as_ref())
+                }
+                _ => Vec::new(),
+            };
+        };
+        if let Some(error) = chunk.error.as_ref().filter(|error| !error.is_null()) {
+            return error_frame_chunks(error, chunk.usage.as_ref());
+        }
+        let mut chunks = Vec::new();
+        if let Some(choice) = chunk.choices.first() {
+            reasoning.observe(&choice.delta);
+            if let Some(late) = Self::parse_reasoning_delta(&choice.delta) {
+                chunks.extend(reply_pieces(inline.reasoning_given_apart()));
+                chunks.push(late);
+            }
+        }
+        chunks.extend(chunk.usage.as_ref().map(stream_usage));
+        chunks
+    }
+
     fn parse_stream_event_chunks(
         event: &SseEvent,
         tool_acc: &mut ToolCallAccumulator,
@@ -1574,6 +1620,8 @@ impl LlmProvider for OpenAiProvider {
         let client = self.make_http_client(true);
         let origin = self.config.reasoning_origin(ADAPTER, &body.model);
 
+        let document = Self::request_document(&body, true);
+
         spawn_stream_forwarder(move |tx| async move {
             let client = match client {
                 Ok(client) => client,
@@ -1582,15 +1630,18 @@ impl LlmProvider for OpenAiProvider {
                     return;
                 }
             };
+            let departure = crate::call_wrapper::StreamDeparture::default();
             let (metadata, sse_stream) = match client
-                .post_stream(CHAT_COMPLETIONS_PATH, &body, HeaderMap::new())
+                .post_stream(
+                    CHAT_COMPLETIONS_PATH,
+                    &body,
+                    HeaderMap::new(),
+                    departure.reporter(&tx, document),
+                )
                 .await
             {
                 Ok(s) => s,
-                Err(e) => {
-                    let _ = tx.send(crate::http::failure_chunk(e));
-                    return;
-                }
+                Err(e) => return departure.fail(&tx, crate::http::failure_chunk(e)),
             };
 
             tokio::pin!(sse_stream);
@@ -1604,8 +1655,34 @@ impl LlmProvider for OpenAiProvider {
             let mut usage = crate::provider::ReportedUsage::default();
 
             let mut ended = false;
+            // Heard at the finish event, the provider's last word: what
+            // follows it — late reasoning, usage, [DONE] — is read for a
+            // bounded time, and nothing in it undoes the reply.
+            let mut read_on = crate::http::ReadOn::default();
             let terminal = 'events: loop {
-                let chunks = match sse_stream.next().await {
+                let next = read_on.next(&mut sse_stream).await;
+                let chunks = match next {
+                    // The provider's last word: the rest of the body is
+                    // read in settling the reply, and a later failure to
+                    // read it does not undo the reply.
+                    Some(Ok(event)) if event.data == crate::http::END_OF_EVENTS => {
+                        ended = true;
+                        reply_pieces(inline_thinking.finish()).collect()
+                    }
+                    Some(Err(error))
+                        if finish.is_some()
+                            && !matches!(error, ProviderError::CallStopped { .. }) =>
+                    {
+                        ended = true;
+                        reply_pieces(inline_thinking.finish()).collect()
+                    }
+                    // The provider's last word is in: what follows it adds
+                    // the finished choice's late reasoning and usage alone.
+                    Some(Ok(event)) if finish.is_some() => OpenAiProvider::parse_late_event_chunks(
+                        &event,
+                        &mut reasoning,
+                        &mut inline_thinking,
+                    ),
                     Some(Ok(event)) => OpenAiProvider::parse_stream_event_chunks(
                         &event,
                         &mut tool_acc,
@@ -1622,8 +1699,21 @@ impl LlmProvider for OpenAiProvider {
 
                 for chunk in chunks {
                     match chunk {
-                        // Later frames can still carry reasoning and usage.
-                        StreamChunk::Done { .. } => finish = Some(chunk),
+                        StreamChunk::Done { .. } => {
+                            finish = Some(chunk);
+                            read_on.heard();
+                        }
+                        StreamChunk::Error { .. } if finish.is_some() => {
+                            for held in reply_pieces(inline_thinking.finish()) {
+                                if let Some(held) = output.observe(held)
+                                    && tx.send(held).is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            ended = true;
+                            break;
+                        }
                         StreamChunk::Usage(reported) => {
                             if let Some(growth) = usage.growth(reported)
                                 && tx.send(StreamChunk::Usage(growth)).is_err()
@@ -1679,7 +1769,14 @@ impl LlmProvider for OpenAiProvider {
             {
                 return;
             }
-            crate::http::end_reply(&tx, sse_stream.as_mut(), terminal, metadata.wrapped).await;
+            read_on
+                .end(
+                    &tx,
+                    sse_stream.as_mut(),
+                    terminal,
+                    metadata.wrapped.as_ref(),
+                )
+                .await;
         })
     }
 }
@@ -1692,6 +1789,7 @@ impl LlmProvider for OpenAiProvider {
 mod tests {
     use super::*;
     use crate::test_support::{empty_completion_request, local_provider_config};
+    use futures::StreamExt;
     use swage_config::effort_control::openai_effort_capability;
     use swage_core::{ChatMessage, Role, ToolCall};
     use swage_core::{Effort, ReasoningReplay};
@@ -1970,6 +2068,48 @@ mod tests {
 
         let chunks = streamed(&[content_frame(held), finish.into()]).await;
         assert_eq!(reply_of(&chunks), "");
+    }
+
+    /// After the finish event the finished choice's late reasoning and the
+    /// usage still count; content, tool calls, a further finish and a frame
+    /// that cannot be read do not, and none of them ends the read before
+    /// the usage that follows.
+    #[tokio::test]
+    async fn after_the_finish_only_late_reasoning_and_usage_count() {
+        let chunks = streamed(&[
+            content_frame("Answer"),
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n".into(),
+            content_frame(" and more"),
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"late","function":{"name":"try_it","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#.to_owned() + "\n\n",
+            "data: not a frame\n\n".into(),
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"Plan\"}}]}\n\n".into(),
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\n"
+                .into(),
+            "data: [DONE]\n\n".into(),
+        ])
+        .await;
+        assert_eq!(reply_of(&chunks), "Answer");
+        assert_eq!(reasoning_of(&chunks), "Plan");
+        assert!(
+            !chunks
+                .iter()
+                .any(|chunk| matches!(chunk, StreamChunk::ToolUse { .. })),
+            "{chunks:?}"
+        );
+        assert!(
+            chunks.iter().any(|chunk| matches!(chunk,
+                StreamChunk::Usage(usage) if usage.input_tokens == 4 && usage.output_tokens == 2)),
+            "{chunks:?}"
+        );
+        assert!(
+            matches!(
+                chunks.last(),
+                Some(StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Stop)
+                })
+            ),
+            "{chunks:?}"
+        );
     }
 
     #[tokio::test]

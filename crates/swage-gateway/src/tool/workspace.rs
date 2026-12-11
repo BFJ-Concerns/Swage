@@ -973,7 +973,11 @@ fn provider_call_placement_file(ctx: &dyn ToolContext) -> Option<PathBuf> {
     let gateway = ctx
         .as_any()
         .downcast_ref::<crate::tool_executor::GatewayToolContext>()?;
-    let data_root = canonical_existing_root(&gateway.app_state()?.config_root).ok()?;
+    let state = gateway.app_state()?;
+    if let Some(held) = &state.provider_call_placement_file {
+        return Some(held.path().to_path_buf());
+    }
+    let data_root = canonical_existing_root(&state.config_root).ok()?;
     Some(swage_config::ProviderCallPlacement::path(&data_root))
 }
 
@@ -994,6 +998,179 @@ fn is_provider_call_placement(placement: &Path, path: &Path) -> bool {
         }
     }
     false
+}
+
+/// How [`open_beneath_for_write`] opens the file a native tool changes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum WriteOpening {
+    /// An existing file, as it is.
+    Existing,
+    /// The file and any directory missing above it are made where absent.
+    Create,
+    /// As `Create`, with every write going to the file's end.
+    CreateAppending,
+}
+
+/// Open `path`, which lies beneath the permitted `root` it was resolved
+/// against, or is that place itself, for writing. Each directory below the
+/// nearest existing directory at or above `root` is opened from the one
+/// above it and never through a link, as the file itself is, so a
+/// directory replaced by a link after the path's write access was checked
+/// cannot carry the write outside `root`.
+#[cfg(unix)]
+pub(crate) fn open_beneath_for_write(
+    root: &Path,
+    path: &Path,
+    opening: WriteOpening,
+) -> io::Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+
+    let at = |dir: &std::fs::File, name: &CString, flags: i32| -> io::Result<std::fs::File> {
+        // SAFETY: the directory descriptor and NUL-terminated name remain
+        // valid throughout the call; a successful open returns a newly owned
+        // descriptor.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                flags | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                0o666,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd is a successful openat result, owned exclusively here.
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    };
+    let outside = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the path is not beneath the place it was permitted in",
+        )
+    };
+    // A place permitted as a single file, or one not made yet, is reached
+    // from the nearest directory above it that exists.
+    let mut anchor = root;
+    while !anchor.is_dir() {
+        anchor = anchor.parent().ok_or_else(outside)?;
+    }
+    if !path.starts_with(root) {
+        return Err(outside());
+    }
+    let relative = path.strip_prefix(anchor).map_err(|_| outside())?;
+    let mut names = Vec::new();
+    for component in relative.components() {
+        let Component::Normal(component) = component else {
+            return Err(outside());
+        };
+        names.push(CString::new(component.as_bytes()).map_err(io::Error::other)?);
+    }
+    let file_name = names.pop().ok_or_else(outside)?;
+    let create = !matches!(opening, WriteOpening::Existing);
+    let mut dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(anchor)?;
+    for name in &names {
+        // SAFETY: the descriptor and name are valid for this call.
+        if create && unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o777) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error);
+            }
+        }
+        dir = at(&dir, name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+    }
+    let flags = libc::O_WRONLY
+        | match opening {
+            WriteOpening::Existing => 0,
+            WriteOpening::Create => libc::O_CREAT,
+            WriteOpening::CreateAppending => libc::O_CREAT | libc::O_APPEND,
+        };
+    at(&dir, &file_name, flags)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn open_beneath_for_write(
+    root: &Path,
+    path: &Path,
+    opening: WriteOpening,
+) -> io::Result<std::fs::File> {
+    let _ = root;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    if !matches!(opening, WriteOpening::Existing) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        options.create(true);
+    }
+    options.append(matches!(opening, WriteOpening::CreateAppending));
+    options.open(path)
+}
+
+/// One open file's new contents for [`write_whole`].
+pub(crate) struct WholeWrite {
+    pub(crate) file: std::fs::File,
+    pub(crate) contents: Vec<u8>,
+    /// Whether the contents replace what the file holds, rather than
+    /// following it.
+    pub(crate) replace: bool,
+}
+
+/// Write each file's new contents in turn, stopping at the first that
+/// fails, whose index is given with its error. The writes run on a thread
+/// of their own: once begun they finish even where the tool's caller stops
+/// waiting for them, so a Stop never leaves a file emptied or half written.
+pub(crate) async fn write_whole(writes: Vec<WholeWrite>) -> Result<(), (usize, io::Error)> {
+    tokio::task::spawn_blocking(move || {
+        for (index, mut write) in writes.into_iter().enumerate() {
+            use std::io::Write as _;
+            (|| {
+                if write.replace {
+                    write.file.set_len(0)?;
+                }
+                write.file.write_all(&write.contents)?;
+                write.file.flush()
+            })()
+            .map_err(|error| (index, error))?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|error| Err((0, io::Error::other(error))))
+}
+
+/// Check the descriptor that will be changed. A path can name a different
+/// file by the time the tool opens it.
+#[cfg(unix)]
+pub(super) fn require_open_file_not_placement(
+    ctx: &dyn ToolContext,
+    metadata: &std::fs::Metadata,
+) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let same_file = |placed: std::fs::Metadata| {
+        placed.dev() == metadata.dev() && placed.ino() == metadata.ino()
+    };
+    let held = ctx
+        .as_any()
+        .downcast_ref::<crate::tool_executor::GatewayToolContext>()
+        .and_then(|ctx| ctx.app_state())
+        .and_then(|state| state.provider_call_placement_file.as_ref())
+        .map(|held| held.file().metadata())
+        .transpose()?;
+    let at_path = provider_call_placement_file(ctx).and_then(|path| std::fs::metadata(path).ok());
+    if held.is_some_and(same_file) || at_path.is_some_and(same_file) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "what stands around provider calls is set only by the person at the machine",
+        ));
+    }
+    Ok(())
 }
 
 /// Only the artefact subtree confers read authority. A linked output directory
@@ -1159,6 +1336,79 @@ fn resolve_existing_prefix(path: &Path, requested: &str) -> Result<PathBuf, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A directory replaced by a link after a path's write access was
+    /// checked does not carry the write outside the permitted place; the
+    /// file is opened, and missing directories made, beneath it.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_is_opened_beneath_its_place_and_never_through_a_swapped_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("workspace");
+        let outside = directory.path().join("outside");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("target.txt"), "outside").unwrap();
+        let root = root.canonicalize().unwrap();
+
+        let made = open_beneath_for_write(
+            &root,
+            &root.join("new/deeper/file.txt"),
+            WriteOpening::Create,
+        );
+        assert!(made.is_ok(), "{made:?}");
+        assert!(root.join("new/deeper/file.txt").is_file());
+
+        // The checked directory is swapped for a link to somewhere else.
+        std::fs::remove_dir(root.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
+        for opening in [
+            WriteOpening::Existing,
+            WriteOpening::Create,
+            WriteOpening::CreateAppending,
+        ] {
+            assert!(
+                open_beneath_for_write(&root, &root.join("sub/target.txt"), opening).is_err(),
+                "{opening:?}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(outside.join("target.txt")).unwrap(),
+            "outside"
+        );
+        assert!(
+            open_beneath_for_write(&root, &outside.join("target.txt"), WriteOpening::Existing)
+                .is_err()
+        );
+    }
+
+    /// A whole write its caller stops waiting for still finishes: the file
+    /// is never left emptied or half written.
+    #[tokio::test]
+    async fn a_whole_write_finishes_after_its_caller_stops_waiting() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("notes.md");
+        std::fs::write(&path, "the old contents").unwrap();
+        let contents = vec![b'x'; 16 << 20];
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let mut writing = Box::pin(write_whole(vec![WholeWrite {
+            file,
+            contents: contents.clone(),
+            replace: true,
+        }]));
+        // Begun, then let go, as a Stop lets go of a tool's dispatch.
+        let _ = futures::poll!(&mut writing);
+        drop(writing);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::fs::metadata(&path).unwrap().len() != contents.len() as u64 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the write did not finish"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), contents);
+    }
 
     fn tmp_workspace() -> tempfile::TempDir {
         tempfile::TempDir::new().expect("create temp dir")

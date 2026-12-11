@@ -17,6 +17,7 @@ pub mod provider;
 pub mod responses;
 pub mod translated;
 pub mod voice;
+pub mod withdrawal;
 
 // Reliability decorators
 pub mod builder;
@@ -35,7 +36,10 @@ mod transcript;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-pub use call_wrapper::{Admitted, CallStopped, CallWrapper, OutgoingCall, ReplyReader};
+pub use call_wrapper::{
+    Admitted, AttemptEnd, AttemptWatch, CallStopped, CallWrapper, EndCause, LeavingRequest,
+    OutgoingCall, Reached, ReplyReader, RewriteTarget,
+};
 pub use credential_transport::{PlaintextCredentialVerdict, PlaintextExposure};
 pub use provider::{
     CallObservation, CallReport, LlmProvider, ProviderConfig, UnsupportedLlmProvider,

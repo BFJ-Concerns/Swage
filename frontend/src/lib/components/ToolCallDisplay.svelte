@@ -93,6 +93,12 @@
     return toolCall.status === "error" ? "Call failed." : null;
   });
   const isFailed = $derived(outcomeText !== null);
+  // A call cut short has no result of its own to hand later turns: its
+  // result is the account of how it ended.
+  const isCutShort = $derived(
+    toolCall.status === "cancelled" || toolCall.status === "interrupted" ||
+    toolCall.execution?.outcome === "cancelled",
+  );
   const displayedTool = $derived(toolCall.admitted_as?.tool ?? toolCall.tool);
   const displayedArguments = $derived(toolCall.admitted_as ? toolCall.admitted_as.arguments : toolCall.arguments);
   const argumentSummary = $derived(argsSummary(displayedArguments, toolCall.admitted_as ? null : toolCall.summary));
@@ -295,7 +301,7 @@
     {/if}
   </div>
 
-  {#if typeof toolCall.model_replay_truncated === "boolean"}
+  {#if typeof toolCall.model_replay_truncated === "boolean" && !isCutShort}
     <p class="model-delivery">{toolCall.model_replay_truncated ? "Later turns receive a preview." : "Later turns receive the full result."}</p>
   {:else if awaitsRecord && (toolCall.status === "success" || toolCall.status === "error")}
     <!-- The line is held open for what the record will say, so the card
