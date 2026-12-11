@@ -1022,11 +1022,13 @@ answered or the turn is cancelled.
 
 A question its turn was stopped before it was answered is settled
 `Expired` with a reason saying who stopped it. The person's Stop
-(`turn::cancel_turn`) cancels the turn's token and then, still holding the
-session's turn slot, writes "stopped by the person" to each pending
-question owned by that turn (`record_questions_stopped`, owner
-`QuestionOwner::Turn(turn_id)`). A reason already written is kept:
-`update_approval_state` changes only a pending row. Where nothing else
+(`turn::cancel_turn`), holding the session's turn slot, writes "stopped by
+the person" to each pending question owned by that turn
+(`record_questions_stopped`, owner `QuestionOwner::Turn(turn_id)`) and only
+then cancels the turn's token, so each question's one change of state, and
+the audit event it raises, carries the reason that ended it. A reason
+already written is kept: `record_turn_questions_stopped` and
+`update_approval_state` change only a pending row. Where nothing else
 wrote one (a delegation's cancel, shutdown, or a Stop whose listing or
 write of the questions failed, which is logged and not retried), the
 agent's approval gate writes `TURN_STOPPED_REASON` ("its turn was stopped

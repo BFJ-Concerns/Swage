@@ -181,8 +181,10 @@ impl SessionTurns {
 
     /// Stop wins until the owner has selected its terminal state. An
     /// acknowledged Stop keeps the queue standing even if admission then fails.
-    /// Signal cancellation immediately. The owner waits for `record_stop`
-    /// under the slot lock before settling the turn.
+    /// `record_stop` runs before cancellation is signalled, so each question
+    /// the turn is waiting on is settled with the Stop's reason before the
+    /// turn's own cancellation can settle it with another. The owner waits
+    /// under the slot lock, so it settles the turn after both.
     pub async fn stop(&self, record_stop: impl AsyncFnOnce(Uuid)) -> Option<Uuid> {
         let mut slot = self.slot.lock().await;
         let Slot::Running {
@@ -194,8 +196,8 @@ impl SessionTurns {
             return None;
         };
         *stop_requested = true;
-        token.cancel();
         record_stop(*turn_id).await;
+        token.cancel();
         Some(*turn_id)
     }
 
@@ -528,8 +530,10 @@ mod tests {
     use swage_protocol::client::{turn::MessageAttachment, websocket::ServerEvent};
     use swage_storage::{MessageOrigin, NewQueuedTurnInput};
 
+    /// A Stop records its questions while the turn still runs, so the
+    /// turn's own cancellation finds them decided and leaves their reason.
     #[tokio::test]
-    async fn stop_signals_execution_before_recording_questions() {
+    async fn stop_records_questions_before_signalling_execution() {
         let ownership = TurnOwnership::default();
         let session = ownership.session(Uuid::new_v4());
         let turn_id = Uuid::new_v4();
@@ -539,11 +543,12 @@ mod tests {
             session
                 .stop(async |id| {
                     assert_eq!(id, turn_id);
-                    assert!(token.is_cancelled());
+                    assert!(!token.is_cancelled());
                 })
                 .await,
             Some(turn_id)
         );
+        assert!(token.is_cancelled());
         assert_eq!(
             owner.conclude(TurnState::Completed).await,
             TurnState::Cancelled

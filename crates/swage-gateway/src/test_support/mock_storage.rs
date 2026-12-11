@@ -4310,19 +4310,14 @@ impl ApprovalStore for MockStorage {
         &self,
         turn_id: Uuid,
         reason: &str,
-        unattributed: &str,
     ) -> Result<u64, StorageError> {
         let mut db = self.db.lock().await;
         let mut recorded = 0;
         for approval in db.approvals.values_mut().filter(|approval| {
             approval.owner == swage_protocol::client::question::QuestionOwner::Turn(turn_id)
+                && approval.state == ApprovalState::Pending
         }) {
-            match approval.state {
-                ApprovalState::Pending => approval.decided_at = Some(chrono::Utc::now()),
-                ApprovalState::Expired
-                    if approval.decision_reason.as_deref() == Some(unattributed) => {}
-                _ => continue,
-            }
+            approval.decided_at = Some(chrono::Utc::now());
             approval.state = ApprovalState::Expired;
             approval.decision_reason = Some(reason.to_owned());
             recorded += 1;

@@ -1488,16 +1488,13 @@ pub trait ApprovalStore: Send + Sync {
         reason: Option<&str>,
     ) -> Result<bool, StorageError>;
 
-    /// Record each question `turn_id` asked as expired for `reason`: one
-    /// still pending, and one its turn's own cancellation already expired
-    /// for `unattributed`, the reason kept where nobody had said who stopped
-    /// the turn. A question answered or expired for any other reason keeps
-    /// it. Returns how many questions were recorded.
+    /// Record each question `turn_id` asked that is still pending as expired
+    /// for `reason`. A question already answered or expired keeps its
+    /// decision and reason. Returns how many questions were recorded.
     async fn record_turn_questions_stopped(
         &self,
         turn_id: Uuid,
         reason: &str,
-        unattributed: &str,
     ) -> Result<u64, StorageError>;
 
     /// Mark as Expired any pending approval whose parent turn no longer exists.
@@ -3762,7 +3759,6 @@ mod tests {
         async fn record_turn_questions_stopped(
             &self,
             _: Uuid,
-            _: &str,
             _: &str,
         ) -> Result<u64, StorageError> {
             unimplemented!()

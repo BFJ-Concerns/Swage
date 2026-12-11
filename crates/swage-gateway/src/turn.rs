@@ -2094,17 +2094,14 @@ pub async fn cancel_turn(state: &AppState, session_id: Uuid) -> Result<(), Gatew
 pub(crate) const STOPPED_BY_PERSON: &str = "stopped by the person";
 
 /// Settle the questions `turn_id` is waiting on as stopped by the person,
-/// ahead of the turn's own settlement, which keeps a reason already written.
-/// The turn's cancellation, signalled first, may have expired a question
-/// before this runs; that one takes the person's reason too.
+/// before the turn is cancelled, so the turn's own settlement finds them
+/// decided and keeps the person's reason. A question the write misses is
+/// settled by the turn's cancellation as stopped before it was answered;
+/// the Stop goes ahead either way.
 async fn record_questions_stopped(state: &AppState, turn_id: Uuid) {
     if let Err(error) = state
         .storage
-        .record_turn_questions_stopped(
-            turn_id,
-            STOPPED_BY_PERSON,
-            swage_agent::approval::TURN_STOPPED_REASON,
-        )
+        .record_turn_questions_stopped(turn_id, STOPPED_BY_PERSON)
         .await
     {
         tracing::warn!(%error, %turn_id, "could not record the stopped turn's questions");
