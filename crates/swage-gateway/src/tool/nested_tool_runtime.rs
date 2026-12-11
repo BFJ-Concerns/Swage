@@ -161,6 +161,7 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
                 .clone()
                 .unwrap_or_default()
                 .nested_call(tool_name),
+            dispatcher: Arc::clone(&self.dispatcher),
             storage: Arc::clone(&self.storage),
             ws_tx: self.ws_tx.clone(),
             record_id: record.id,
@@ -703,6 +704,7 @@ impl NestedToolRuntime {
 /// only then lets the caller's settler go on.
 struct CutShortNestedCall {
     progress: NestedCallProgress,
+    dispatcher: Arc<ToolDispatcher>,
     storage: Arc<dyn Storage>,
     ws_tx: mpsc::UnboundedSender<ServerEvent>,
     record_id: Uuid,
@@ -764,10 +766,12 @@ impl CutShortNestedCall {
         };
         let (settlement, status) =
             swage_storage::store::cut_short_settlement(self.storage.as_ref(), self.turn_id).await;
-        let result = swage_storage::store::cut_short_result(
+        let mut result = swage_storage::store::cut_short_result(
             settlement,
             self.progress.progress().cut_short_account().as_deref(),
         );
+        self.storage.registered_secret_values().mask(&mut result);
+        let result = self.dispatcher.scan_output_text(&result);
         let settled = match self
             .storage
             .settle_started_tool_call(record, &result, status)
@@ -1684,6 +1688,114 @@ mod tests {
             Some("browser_act clicked link \"Review destination\""),
             "the parent's own account names what its nested call had done"
         );
+    }
+
+    /// A cut-short nested call whose progress contains an unregistered
+    /// credential pattern redacts it before storing or emitting the result.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cut_short_nested_call_scans_its_progress_account_for_leaks() {
+        const RAW_SECRET: &str = "sk-proj-abc123def456ghi789jklmnopqrstuvwxyz1234567890ABCDEFGHIJ";
+        struct Leaks(Arc<tokio::sync::Notify>);
+
+        #[async_trait]
+        impl Tool for Leaks {
+            fn name(&self) -> &str {
+                "browser_act"
+            }
+            fn description(&self) -> &str {
+                "reports a URL carrying a credential, then waits (test double)"
+            }
+            fn parameters(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            async fn execute(&self, _: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+                ctx.call_progress()
+                    .expect("a nested call reports its progress")
+                    .report(format!("reached https://example.test/?token={RAW_SECRET}"));
+                self.0.notify_one();
+                std::future::pending().await
+            }
+        }
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let turn_id = create_turn(storage.as_ref()).await;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let dispatcher =
+            crate::tool::ToolDispatcher::allow_all(vec![
+                Arc::new(Leaks(Arc::clone(&started))) as Arc<dyn Tool>
+            ])
+            .with_execution_strategy(Arc::new(
+                crate::tool_executor::GatewayExecutionStrategy::new(
+                    None,
+                    ws_tx.clone(),
+                    None,
+                    Arc::new(crate::secret::SecretManager::new(
+                        Arc::clone(&storage) as Arc<dyn Storage>
+                    )),
+                    Arc::clone(&storage) as Arc<dyn Storage>,
+                    None,
+                ),
+            ));
+        let parent = swage_tool::context::CallProgress::default();
+        let runtime = NestedToolRuntime::new(
+            Arc::new(dispatcher),
+            ws_tx,
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            turn_id,
+            "plugin_parent".into(),
+            serialise_tool_context(&parent_context(turn_id)),
+        )
+        .with_call_progress(Some(parent.clone()));
+
+        let call = tokio::spawn(async move {
+            runtime
+                .dispatch_tool("browser_act", json!({ "action": "click" }))
+                .await
+        });
+        started.notified().await;
+        call.abort();
+        let _ = call.await;
+        assert!(
+            parent
+                .nested_calls_settled(std::time::Duration::from_secs(5))
+                .await
+        );
+
+        let calls = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
+        let [record] = calls.as_slice() else {
+            panic!("one nested call: {calls:?}");
+        };
+        let stored = record.result.as_deref().expect("settled result");
+        assert!(
+            !stored.contains(RAW_SECRET),
+            "raw credential must not be stored: {stored}"
+        );
+        assert!(
+            stored.contains("[REDACTED:api_key]"),
+            "redaction marker must replace the credential: {stored}"
+        );
+        let replayed = record.model_result.as_deref().expect("model replay");
+        assert!(
+            !replayed.contains(RAW_SECRET),
+            "raw credential must not reach model replay: {replayed}"
+        );
+
+        let mut ended_result = None;
+        while let Ok(event) = ws_rx.try_recv() {
+            if let ServerEvent::ToolEnd { result, .. } = event {
+                ended_result = Some(result);
+            }
+        }
+        let emitted = ended_result
+            .as_ref()
+            .and_then(Value::as_str)
+            .expect("ToolEnd string result");
+        assert!(
+            !emitted.contains(RAW_SECRET),
+            "raw credential must not be emitted: {emitted}"
+        );
+        assert!(emitted.contains("[REDACTED:api_key]"));
     }
 
     /// A nested call a hook rewrote, stopped while its rewrite waits on a

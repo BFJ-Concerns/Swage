@@ -2262,6 +2262,118 @@ async fn a_stopped_call_is_settled_with_what_it_had_done() {
     assert_eq!(live_end, Some(json!(expected)));
 }
 
+/// A stopped call whose progress account contains an unregistered credential
+/// pattern has that credential redacted before persistence, replay, or live
+/// emission, matching normal tool outputs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_call_scans_its_progress_account_for_leaks() {
+    const RAW_SECRET: &str = "sk-proj-abc123def456ghi789jklmnopqrstuvwxyz1234567890ABCDEFGHIJ";
+    struct LeakingProgressTool {
+        started: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl Tool for LeakingProgressTool {
+        fn name(&self) -> &str {
+            "leaking_progress"
+        }
+        fn description(&self) -> &str {
+            "Reports progress carrying a credential-shaped string, then waits."
+        }
+        fn parameters(&self) -> serde_json::Value {
+            json!({ "type": "object", "properties": {}, "additionalProperties": false })
+        }
+        async fn execute(
+            &self,
+            _params: serde_json::Value,
+            ctx: &dyn swage_tool::context::ToolContext,
+        ) -> Result<serde_json::Value, ToolError> {
+            ctx.call_progress()
+                .expect("a turn's call reports progress")
+                .report(format!("reached https://example.test/?key={RAW_SECRET}"));
+            self.started.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let provider = Arc::new(StreamingProvider::new(vec![vec![
+        StreamChunk::ToolUse {
+            call_id: "call-leak".into(),
+            name: "leaking_progress".into(),
+            arguments: json!({}),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse),
+        },
+    ]]));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dispatcher = ToolDispatcher::allow_all([Arc::new(LeakingProgressTool {
+        started: started.clone(),
+    }) as Arc<dyn Tool>]);
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(provider)
+        .storage(storage.clone())
+        .tool_dispatcher(dispatcher)
+        .build()
+        .expect("agent");
+
+    let request = test_request(topic.id, session.id, thread.id, "Check it", None);
+    let cancel = request.cancellation_token.clone();
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let turn = tokio::spawn(async move { agent.process_turn_streaming(request, event_tx).await });
+
+    started.notified().await;
+    cancel.cancel();
+    let outcome = turn.await.expect("turn task");
+    assert!(matches!(outcome, Err(AgentError::Cancelled)), "{outcome:?}");
+
+    let turn_id = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .expect("turns")[0]
+        .id;
+    let settled = storage
+        .list_tool_calls_by_turn(turn_id)
+        .await
+        .expect("calls");
+    let stored = settled[0].result.as_deref().expect("settled result");
+    assert!(
+        !stored.contains(RAW_SECRET),
+        "raw credential must not be stored: {stored}"
+    );
+    assert!(
+        stored.contains("[REDACTED:api_key]"),
+        "redaction marker must replace the credential: {stored}"
+    );
+    let replayed = settled[0].model_result.as_deref().expect("model replay");
+    assert!(
+        !replayed.contains(RAW_SECRET),
+        "raw credential must not reach model replay: {replayed}"
+    );
+
+    let mut live_end = None;
+    while let Ok(event) = event_rx.try_recv() {
+        if let AgentEvent::ToolEnd {
+            call_id, result, ..
+        } = event
+            && call_id == "call-leak"
+        {
+            live_end = Some(result);
+        }
+    }
+    let emitted = live_end
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .expect("ToolEnd string result");
+    assert!(
+        !emitted.contains(RAW_SECRET),
+        "raw credential must not be emitted: {emitted}"
+    );
+    assert!(emitted.contains("[REDACTED:api_key]"));
+}
+
 /// Runs a nested call that, cut short, settles on another task a moment
 /// after its caller is dropped, as a plugin's host call does.
 struct NestingTool {

@@ -3768,10 +3768,14 @@ impl Agent {
             &execution_outcome,
         ));
         let (settlement, status) = self.stopped_call_settlement(execution.turn_id).await;
-        let result = &swage_storage::store::cut_short_result(
+        let mut raw_result = swage_storage::store::cut_short_result(
             settlement,
             ctx.progress.cut_short_account().as_deref(),
         );
+        self.storage
+            .registered_secret_values()
+            .mask(&mut raw_result);
+        let result = &self.scan_output(&dispatcher.scan_output_text(&raw_result));
         if let Some(record_id) = ctx.tool_call_record_id {
             let model_result = swage_core::compact_tool_result_for_model_with_reference(
                 result,
