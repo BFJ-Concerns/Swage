@@ -11542,6 +11542,24 @@
       "description": "A frame the gateway sends on a follow stream. Every frame is about the\none submission the stream was opened with.",
       "oneOf": [
         {
+          "description": "The gateway reserved an ID for this connection's submission.",
+          "properties": {
+            "turn_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "const": "ready",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "turn_id"
+          ],
+          "type": "object"
+        },
+        {
           "description": "The gateway holds the submission.",
           "properties": {
             "state": {
@@ -11598,6 +11616,53 @@
           },
           "required": [
             "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A provisional admission returned the submission to the queue.",
+          "properties": {
+            "type": {
+              "const": "requeued",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The provider stopped the reply early.",
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "type": {
+              "const": "incomplete",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The gateway could not keep a complete audit record for this turn.",
+          "properties": {
+            "message": {
+              "type": "string"
+            },
+            "type": {
+              "const": "record_lost",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "message"
           ],
           "type": "object"
         },

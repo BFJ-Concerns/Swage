@@ -4,18 +4,21 @@ All notable changes to Swage are documented in this file.
 
 ## Unreleased
 
+### Before upgrading
+
+- If an installation default or a diagnosis model uses a listing key that
+  two configured providers could generate, add a model row at that key
+  naming its provider and model ID. Startup requires an unambiguous
+  choice.
+
 ### Added
 
-- A client can make a submission and follow it on a stream of its own:
-  a WebSocket at `/api/turns/follow` takes one `submit` frame carrying the
-  body `POST /api/turns` takes, and answers `accepted` (or
-  `not_accepted`), `started`, the reply's `token`s, each
-  `approval_required` and `approval_settled`, and last `ended`, carrying
-  what `GET /api/turns/{turn_id}` answers from then on. Any number may
-  follow one conversation, beside its browser view, and a followed
-  submission asks its questions and waits for the answers where one made
-  with `POST /api/turns` runs unattended. The frames are the
-  `TurnFollowEvent` schema in the client contract.
+- A client can submit a turn and follow it on its own WebSocket at
+  `/api/turns/follow`. The gateway sends the polling ID in `ready` before
+  the client submits. The stream carries tokens and the settled outcome
+  or an audit error. Any number of clients may follow their submissions
+  in the same conversation while it is open in a browser. Followed
+  submissions use the same unattended policy as `POST /api/turns`.
 - `GET /api/turns/{turn_id}` names, for a turn that has ended, the models
   and providers that supplied its reply or part of it (`serving_models`,
   each with `model_id`, `provider` and the configured `provider_id` where
@@ -23,6 +26,11 @@ All notable changes to Swage are documented in this file.
   attributed after the conversation moves to another model. A failed or
   interrupted attempt counts where its output reached the turn, and a
   Codex turn names what its app server reported serving it.
+- `swage run` follows its own submission while a browser can view the
+  conversation. It activates a skill named at the start of the prompt,
+  applies the unattended approval policy and reports incomplete replies.
+- Stopping a turn during inbound admission returns the untouched inputs to
+  the front of the queue. The open conversation shows them waiting again.
 
 - A model takes its capabilities from what its provider's model listing
   declares: display name, context window, output limit, whether it reads

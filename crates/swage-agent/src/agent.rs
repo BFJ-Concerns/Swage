@@ -1808,6 +1808,55 @@ pub struct Agent {
 // Message processing — the core execution loop
 // ---------------------------------------------------------------------------
 
+/// The record a Stop leaves of `attempt`: a settlement the provider already
+/// queued where one waits, otherwise ended now, as not sent where the
+/// request was still held (`left`, or a `ProviderRequestLeft` waiting)
+/// and as interrupted otherwise.
+fn settle_attempt_on_stop(
+    stream: &mut (impl futures::Stream<Item = swage_core::StreamChunk> + Unpin),
+    mut attempt: swage_core::ProviderAttemptRecord,
+    mut left: Option<bool>,
+) -> swage_core::ProviderAttemptRecord {
+    use futures::{FutureExt, StreamExt};
+
+    // The provider may already have settled the attempt while Stop was
+    // competing with the next stream read. Preserve a settlement already
+    // waiting at the receiver, with bounded work so a chatty stream cannot
+    // delay cancellation.
+    for _ in 0..64 {
+        let Some(Some(chunk)) = stream.next().now_or_never() else {
+            break;
+        };
+        if matches!(chunk, swage_core::StreamChunk::ProviderRequestLeft) {
+            left = Some(true);
+        }
+        if let swage_core::StreamChunk::ProviderAttempt(record) = chunk
+            && record.id == attempt.id
+        {
+            let round = attempt.round;
+            attempt = record;
+            attempt.round = round;
+            if attempt.ended_at_ms.is_some() {
+                return attempt;
+            }
+        }
+    }
+    attempt.ended_at_ms = Some(
+        chrono::Utc::now()
+            .timestamp_millis()
+            .try_into()
+            .unwrap_or_default(),
+    );
+    // A request still held when the stream was dropped never left.
+    if left == Some(false) {
+        attempt.outcome = swage_core::ProviderAttemptOutcome::NotSent;
+        attempt.error = Some("the turn was stopped before its request was sent".to_owned());
+    } else {
+        attempt.outcome = swage_core::ProviderAttemptOutcome::Interrupted;
+    }
+    attempt
+}
+
 impl Agent {
     /// Process a turn through the streaming execution path.
     ///
@@ -2975,18 +3024,11 @@ impl Agent {
                     // A stopped turn sends nothing more: dropping the
                     // stream ends its attempt and any retry it would start,
                     // before the stop's settlement is written.
+                    let settled_attempt = active_attempt.take()
+                        .map(|record| settle_attempt_on_stop(&mut stream, record, attempt_left));
                     drop(stream);
                     record_witness(&mut latest_witness);
-                    if let Some(mut record) = active_attempt.take() {
-                        record.ended_at_ms = Some(chrono::Utc::now().timestamp_millis().try_into().unwrap_or_default());
-                        // A request still held when the stream was dropped
-                        // never left.
-                        if attempt_left == Some(false) {
-                            record.outcome = swage_core::ProviderAttemptOutcome::NotSent;
-                            record.error = Some("the turn was stopped before its request was sent".to_owned());
-                        } else {
-                            record.outcome = swage_core::ProviderAttemptOutcome::Interrupted;
-                        }
+                    if let Some(record) = settled_attempt {
                         let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record });
                     }
                     // Where steps after the model call hold the round's
@@ -3327,6 +3369,53 @@ impl ReplyEvents<'_> {
 
 #[cfg(test)]
 mod reply_event_tests {
+    #[test]
+    fn stop_keeps_an_attempts_already_buffered_settlement() {
+        use swage_core::{ProviderAttemptOutcome, ProviderAttemptRecord, StreamChunk};
+        let active = ProviderAttemptRecord {
+            id: "attempt".into(),
+            round: 2,
+            attempt: 1,
+            provider: "mock".into(),
+            provider_id: Some("test-provider".into()),
+            model_id: "mock".into(),
+            contributed_output: false,
+            route_id: "direct".into(),
+            destination: None,
+            request: None,
+            started_at_ms: 1,
+            ended_at_ms: None,
+            outcome: ProviderAttemptOutcome::Outstanding,
+            usage: None,
+            error: None,
+        };
+        let mut pending = futures::stream::pending();
+        assert_eq!(
+            super::settle_attempt_on_stop(&mut pending, active.clone(), None).outcome,
+            ProviderAttemptOutcome::Interrupted
+        );
+
+        for outcome in [
+            ProviderAttemptOutcome::Succeeded,
+            ProviderAttemptOutcome::Failed,
+        ] {
+            let settled = ProviderAttemptRecord {
+                outcome,
+                round: 0,
+                ended_at_ms: Some(2),
+                contributed_output: true,
+                ..active.clone()
+            };
+            let mut ready = futures::stream::iter([StreamChunk::ProviderAttempt(settled)]);
+            let recorded = super::settle_attempt_on_stop(&mut ready, active.clone(), None);
+            assert_eq!(recorded.outcome, outcome);
+            assert_eq!(recorded.ended_at_ms, Some(2));
+            assert_eq!(recorded.round, active.round);
+            assert_eq!(recorded.provider_id, active.provider_id);
+            assert!(recorded.contributed_output);
+        }
+    }
+
     use super::*;
 
     #[test]

@@ -193,14 +193,14 @@ fn api_stated_output_limit(error: &ProviderError) -> Option<u32> {
 /// refused. A stated limit is the endpoint's own word, so it stands over the
 /// documented table's figure for a model that table names.
 #[derive(Default)]
-struct StatedOutputLimits(std::sync::Mutex<std::collections::HashMap<String, u32>>);
+pub struct StatedOutputLimits(std::sync::Mutex<std::collections::HashMap<String, u32>>);
 
 impl StatedOutputLimits {
     fn key(model: &str) -> String {
         model.trim().to_ascii_lowercase()
     }
 
-    fn get(&self, model: &str) -> Option<u32> {
+    pub fn get(&self, model: &str) -> Option<u32> {
         self.0
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -226,7 +226,9 @@ impl StatedOutputLimits {
             self.0
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .insert(Self::key(&body.model), stated);
+                .entry(Self::key(&body.model))
+                .and_modify(|limit| *limit = (*limit).min(stated))
+                .or_insert(stated);
         }
     }
 }
@@ -977,6 +979,12 @@ impl AnthropicProvider {
             config,
             stated_output_limits: Default::default(),
         }
+    }
+
+    /// Share learned limits between adapters connecting to the same endpoint.
+    pub fn with_stated_output_limits(mut self, limits: std::sync::Arc<StatedOutputLimits>) -> Self {
+        self.stated_output_limits = limits;
+        self
     }
 
     /// Build the default headers required by every Anthropic API request.
@@ -1961,6 +1969,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_late_refusal_cannot_raise_a_learned_limit() {
+        let provider = provider_at("127.0.0.1:1".parse().unwrap(), "claude-haiku-4-5");
+        let request = provider
+            .build_request_for_completion(&crate::test_support::empty_completion_request(), false);
+        assert_eq!(request.max_tokens, 64_000);
+        for limit in [16_000, 32_000] {
+            let (_, _, body) = output_limit_refusal(request.max_tokens, limit);
+            provider.stated_output_limits.learn_from_refusal(
+                None,
+                &request,
+                &ProviderError::HttpError { status: 400, body },
+            );
+        }
+        assert_eq!(provider.output_limit(&request.model), Some(16_000));
+    }
+
     /// The retry layer over this adapter, with no transient retries: a
     /// resend at a learned output limit must not depend on that budget.
     fn retrying(provider: AnthropicProvider) -> crate::retry::RetryProvider {
@@ -2039,16 +2064,18 @@ mod tests {
             (200, "application/json", fixture.to_owned()),
             (200, "application/json", fixture.to_owned()),
         ]);
-        let provider = retrying(provider_at(address, "claude-haiku-4-5"));
-        assert_eq!(provider.output_limit("claude-haiku-4-5"), Some(64_000));
-
-        for _ in 0..2 {
+        let limits = std::sync::Arc::new(StatedOutputLimits::default());
+        for expected in [64_000, 16_000] {
+            let provider = retrying(
+                provider_at(address, "claude-haiku-4-5").with_stated_output_limits(limits.clone()),
+            );
+            assert_eq!(provider.output_limit("claude-haiku-4-5"), Some(expected));
             let reply = provider
                 .complete(crate::test_support::empty_completion_request())
                 .await;
             assert!(reply.is_ok(), "{reply:?}");
+            assert_eq!(provider.output_limit("claude-haiku-4-5"), Some(16_000));
         }
-        assert_eq!(provider.output_limit("claude-haiku-4-5"), Some(16_000));
         assert_eq!(sent_output_limits(server), [64_000, 16_000, 16_000]);
     }
 

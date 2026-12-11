@@ -968,6 +968,58 @@ describe("SettingsPage", () => {
     await vi.waitFor(() => expect(note()).toBe("The provider's listing names 3 models."));
   });
 
+  it("retries a failed Settings revision without waiting for another change", async () => {
+    const settings = configuredProvider("stored");
+    settings.listed_model_counts = { proxy: 2 };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    const revision = writable(0);
+    const revisionValue = fromStore(revision);
+    component = mount(SettingsPage, {
+      target: document.body,
+      props: { tab: "providers", get settingsRevision() { return revisionValue.current; } },
+    });
+    await flushUi();
+
+    const live = configuredProvider("stored");
+    live.listed_model_counts = { proxy: 3 };
+    vi.mocked(settingsApi.fetchSettings)
+      .mockRejectedValueOnce(new Error("temporary failure"))
+      .mockResolvedValue(live);
+    revision.set(1);
+    await vi.waitFor(() => {
+      expect(document.querySelector(".listing-note")?.textContent).toBe(
+        "The provider's listing names 3 models.",
+      );
+    }, { timeout: 4_000 });
+  });
+
+  it("keeps the saved listing count when discovery fails", async () => {
+    const settings = configuredProvider("stored");
+    settings.listed_model_counts = { proxy: 2 };
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    vi.mocked(settingsApi.discoverModels).mockRejectedValue(new Error("unreachable"));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+
+    expect(document.querySelector(".listing-note")?.textContent).toBe(
+      "The provider's listing names 2 models.",
+    );
+  });
+
+  it("lets the automatic default become the owner's from its model row", async () => {
+    const settings = configuredProvider("stored");
+    settings.default_model_automatic = true;
+    vi.mocked(settingsApi.fetchSettings).mockResolvedValue(settings);
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+
+    buttonContaining("Make default").click();
+    await waitForSaveCall();
+    const sent = vi.mocked(settingsApi.saveSettings).mock.calls.at(-1)![0];
+    expect(sent.default_model).toBe(settings.default_model);
+    expect(sent.default_model_automatic).toBe(false);
+  });
+
   it("reads the listing again for the provider's current adapter", async () => {
     vi.mocked(pluginsApi.readPluginListing).mockResolvedValue(listing([pluginWithProviders("catalogue-provider", ["catalogue"]), pluginWithProviders("ledger-provider", ["ledger"])]));
     const settings = configuredProvider("stored");

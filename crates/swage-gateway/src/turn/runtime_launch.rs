@@ -192,29 +192,26 @@ pub(crate) fn requested_effort(
     selected_model_id: Option<&str>,
     config: &swage_config::ResolvedConfig,
 ) -> Result<Option<swage_core::Effort>, GatewayError> {
-    Ok(match effort_override {
-        Some(effort) => Some(effort),
-        None => session_metadata
-            .and_then(|metadata| metadata.get("effort"))
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|error| {
-                GatewayError::ConfigError(format!("session effort is invalid: {error}"))
-            })?
-            .or_else(|| {
-                match selected_model_id.filter(|model_id| !model_id.trim().is_empty()) {
-                    Some(model_id) => resolve_model_catalogue_entry(&config.models, model_id)
-                        .and_then(|(_, model)| config.model_default_effort(model)),
-                    None => config
-                        .models
-                        .entries
-                        .get(&config.models.default)
-                        .and_then(|model| config.model_default_effort(model)),
-                }
-                .map(|default| default.value)
-            }),
-    })
+    if let Some(effort) = effort_override {
+        return Ok(Some(effort));
+    }
+    if let Some(effort) = session_metadata.and_then(|metadata| metadata.get("effort")) {
+        return serde_json::from_value(effort.clone()).map_err(|error| {
+            GatewayError::ConfigError(format!("session effort is invalid: {error}"))
+        });
+    }
+    Ok(
+        match selected_model_id.filter(|model_id| !model_id.trim().is_empty()) {
+            Some(model_id) => resolve_model_catalogue_entry(&config.models, model_id)
+                .and_then(|(_, model)| config.model_default_effort(model)),
+            None => config
+                .models
+                .entries
+                .get(&config.models.default)
+                .and_then(|model| config.model_default_effort(model)),
+        }
+        .map(|default| default.value),
+    )
 }
 
 /// What the coordinator resolved for starting the turn's runtime: borrowed

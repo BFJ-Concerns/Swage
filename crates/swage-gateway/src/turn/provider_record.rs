@@ -152,6 +152,27 @@ pub(crate) async fn apply_provider_snapshot_event(
                     // with: what was redacted when it left still stands.
                     None => recorded_attempt_request(report_json, &record.id),
                 };
+                // The Messages adapter can lower max_tokens between attempts.
+                // Take the value of each newly sent request, keeping the
+                // launch source when the adapter sent what was resolved.
+                if record.ended_at_ms.is_none()
+                    && record.provider == "anthropic"
+                    && let Some(tokens) = record
+                        .request
+                        .as_ref()
+                        .and_then(|request| request.pointer("/body/max_tokens"))
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|tokens| u32::try_from(tokens).ok())
+                    && report_json["provider_visible"]["output_limit"]["tokens"] != tokens
+                {
+                    record_output_limit_snapshot(
+                        report_json,
+                        swage_core::ResolvedOutputLimit {
+                            tokens,
+                            source: swage_core::OutputLimitSource::Adapter,
+                        },
+                    );
+                }
                 let capture = ProviderRequestCapture {
                     round: record.round,
                     attempt_id: Some(record.id.clone()),

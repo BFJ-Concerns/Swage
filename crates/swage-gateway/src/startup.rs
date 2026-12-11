@@ -1669,6 +1669,7 @@ pub(crate) async fn pinned_completion_provider(
             ),
         });
     }
+    let limits = state.route_output_limits();
     let provider_config = resolve_provider_config(
         route.endpoint,
         route.model,
@@ -1682,6 +1683,7 @@ pub(crate) async fn pinned_completion_provider(
         &state.storage,
         Some((state, false)),
         config,
+        Some(&limits),
     )
     .await;
     Ok(build_provider_chain(
@@ -1714,12 +1716,29 @@ fn runtime_serves_selected_route(
 /// what an adapter built for the turn knows before its first request.
 pub(crate) fn adapter_output_limit(state: &crate::state::AppState, key: &str) -> Option<u32> {
     let runtime = state.active_config();
-    let model = runtime.models.entries.get(key)?;
+    let model = runtime
+        .models
+        .entries
+        .get(key)
+        .or_else(|| runtime.models.withheld.get(key))?;
     let endpoint = runtime.providers.entries.get(&model.provider_id)?;
+    if !model.offered {
+        return swage_provider::documented_output_limit(&endpoint.protocol, &model.model_id);
+    }
     if runtime_serves_route(&runtime, key, model, endpoint) {
         state.active_provider().output_limit(&model.model_id)
     } else {
-        swage_provider::documented_output_limit(&endpoint.protocol, &model.model_id)
+        let stated = (endpoint.protocol == swage_config::Protocol::Anthropic)
+            .then(|| {
+                state
+                    .route_output_limits()
+                    .for_endpoint(&model.provider_id, endpoint.request_base_url())
+                    .get(&model.model_id)
+            })
+            .flatten();
+        stated.or_else(|| {
+            swage_provider::documented_output_limit(&endpoint.protocol, &model.model_id)
+        })
     }
 }
 
@@ -1882,6 +1901,9 @@ async fn create_provider_with_retry(
         ));
     }
 
+    let limits = plugin_host
+        .filter(|(_, use_install_plugins)| !use_install_plugins)
+        .map(|(state, _)| state.route_output_limits());
     let mut providers = Vec::new();
     // Warned about once each, however many of their models are built.
     let mut warned_providers = BTreeSet::new();
@@ -1958,6 +1980,7 @@ async fn create_provider_with_retry(
                 storage,
                 plugin_host,
                 config,
+                limits.as_deref(),
             )
             .await,
         );
@@ -1979,6 +2002,7 @@ async fn recorded_completion_adapter(
     storage: &Arc<dyn swage_storage::store::Storage>,
     plugin_host: Option<(&crate::state::AppState, bool)>,
     config: &swage_config::ResolvedConfig,
+    limits: Option<&crate::state::RouteOutputLimits>,
 ) -> Box<dyn swage_provider::LlmProvider> {
     let swage_config::ProviderRoute {
         model_key,
@@ -2005,6 +2029,9 @@ async fn recorded_completion_adapter(
                 .with_short_replies(serving.short_replies),
             plugin_host,
             config,
+            limits
+                .filter(|_| endpoint.protocol == swage_config::Protocol::Anthropic)
+                .map(|limits| limits.for_endpoint(provider_id, endpoint.request_base_url())),
         ),
         Err(reason) => Box::new(swage_provider::UnsupportedLlmProvider::for_model(
             reason,
@@ -2051,11 +2078,17 @@ fn concrete_provider(
     provider_config: swage_provider::ProviderConfig,
     plugin_host: Option<(&crate::state::AppState, bool)>,
     config: &swage_config::ResolvedConfig,
+    limits: Option<Arc<swage_provider::anthropic::StatedOutputLimits>>,
 ) -> Box<dyn swage_provider::LlmProvider> {
     match endpoint.protocol {
-        swage_config::Protocol::Anthropic => Box::new(
-            swage_provider::anthropic::AnthropicProvider::from_config(provider_config),
-        ),
+        swage_config::Protocol::Anthropic => {
+            let provider =
+                swage_provider::anthropic::AnthropicProvider::from_config(provider_config);
+            Box::new(match limits {
+                Some(limits) => provider.with_stated_output_limits(limits),
+                None => provider,
+            })
+        }
         swage_config::Protocol::OpenAi => Box::new(
             swage_provider::openai::OpenAiProvider::from_config(provider_config),
         ),

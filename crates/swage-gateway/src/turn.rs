@@ -1294,6 +1294,8 @@ async fn coordinate_turn(
         }
     }
 
+    state.turn_followers.started(prepared_turn_id);
+
     Box::pin(crate::plugin::slot::observe(
         &turn_start_hooks,
         "turn_start",
