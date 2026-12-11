@@ -80,6 +80,47 @@ function toolResponse(response, id, name, input, text) {
   response.end();
 }
 
+// A reply that says something and then calls a tool, as a model narrating
+// its work does: the text arrives in pieces, the call after it.
+async function narratedToolResponse(response, chunks, pause, id, name, input) {
+  startTextResponse(response);
+  for (const text of chunks) {
+    event(response, "content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } });
+    await delay(pause);
+  }
+  event(response, "content_block_stop", { type: "content_block_stop", index: 0 });
+  event(response, "content_block_start", { type: "content_block_start", index: 1, content_block: { type: "tool_use", id, name, input: {} } });
+  event(response, "content_block_delta", { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: JSON.stringify(input) } });
+  event(response, "content_block_stop", { type: "content_block_stop", index: 1 });
+  event(response, "message_delta", { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: chunks.length } });
+  event(response, "message_stop", { type: "message_stop" });
+  response.end();
+}
+
+/** Whether the request carries the result of the call with this id. */
+function hasToolResult(messages, id) {
+  return messages.some((message) => Array.isArray(message.content)
+    && message.content.some((block) => block.type === "tool_result" && block.tool_use_id === id));
+}
+
+// A turn of three rounds, text and a call in each of the first two: the
+// order they arrive in is the order a view must show.
+async function narratedRounds(response, messages, pause) {
+  if (hasToolResult(messages, "narrated-second")) {
+    await textResponse(response, ["Third passage, ", "after both calls."], pause);
+  } else if (hasToolResult(messages, "narrated-first")) {
+    await narratedToolResponse(
+      response, ["Second passage, ", "between the calls. "], pause,
+      "narrated-second", "file_list", { path: "." },
+    );
+  } else {
+    await narratedToolResponse(
+      response, ["First passage, ", "before any call. "], pause,
+      "narrated-first", "file_list", { path: "." },
+    );
+  }
+}
+
 async function handle(request, response) {
   if (request.method !== "POST" || !request.url?.startsWith("/v1/messages")) {
     response.writeHead(404).end();
@@ -116,7 +157,14 @@ async function handle(request, response) {
     : lastContent?.filter((block) => block.type === "text").map((block) => block.text).join("");
   const definitionResult = Array.isArray(lastContent) && lastContent.find((block) =>
     block.type === "tool_result" && ["create-e2e-agent", "refuse-e2e-agent"].includes(block.tool_use_id));
-  if (lastText === "accepted before disconnect") {
+  // The request a tool round answers is the last message a person wrote;
+  // the rounds of this turn are the messages after it.
+  const asked = body.messages.findLastIndex((message) => message.role === "user"
+    && (typeof message.content === "string" || message.content.some((block) => block.type === "text")));
+  const narrated = /narrate (\d+)ms between calls/.exec(JSON.stringify(body.messages[asked]?.content ?? ""));
+  if (narrated) {
+    await narratedRounds(response, body.messages.slice(asked + 1), Number(narrated[1]));
+  } else if (lastText === "accepted before disconnect") {
     await textResponse(response, ["The accepted request finished."], 3500);
   } else if (lastText === "finish an off-screen turn") {
     await textResponse(response, ["The turn began. ", "The off-screen turn finished."], 2_500);
