@@ -853,6 +853,7 @@ async fn output_limit_marks_an_ordinary_reply_incomplete_live_and_on_reload() {
         let messages = detail["messages"].as_array().unwrap();
         let reply = messages.iter().find(|m| m["role"] == "assistant").unwrap();
         assert_eq!(reply["content"], "The comparison ends at a");
+        assert!(reply["failure_message"].is_null());
         assert_eq!(
             reply["turn_state"],
             if limited { "incomplete" } else { "completed" }
@@ -869,6 +870,7 @@ async fn output_limit_marks_an_ordinary_reply_incomplete_live_and_on_reload() {
                     .unwrap()
                     .contains("output token limit reached (length)")
             );
+            assert_incomplete_audit_matches_account(&gateway, accounts[0]).await;
             assert!(
                 after_completion
                     .iter()
@@ -966,6 +968,26 @@ async fn content_filter_account_carries_the_providers_explanation() {
             "(content_filter). The provider said: prompt blocked (SAFETY): Specific provider policy explanation."
         ),
         "{account}"
+    );
+    assert_incomplete_audit_matches_account(&gateway, account).await;
+}
+
+async fn assert_incomplete_audit_matches_account(gateway: &LiveTestGateway, account: &Value) {
+    let turn_id = account["turn_id"].as_str().unwrap();
+    let (status, audit) = http(
+        gateway,
+        "GET",
+        &format!("/api/operator/audit-events?entity_kind=turn&entity_id={turn_id}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        audit["events"].as_array().unwrap().iter().any(|event| {
+            event["event_kind"] == "state_transition"
+                && event["metadata"]["to_state"] == "incomplete"
+                && event["metadata"]["reason"] == account["content"]
+        }),
+        "{audit}"
     );
 }
 

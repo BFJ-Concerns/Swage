@@ -384,6 +384,7 @@ mod approval_tests {
             let mut scope = TurnApprovalScope::default();
             let cancel = tokio_util::sync::CancellationToken::new();
             let gate = agent.handle_approval_gate(
+                AgentError::ApprovalTimedOut,
                 &execution,
                 shell_question(),
                 Some("shell".into()),
@@ -446,6 +447,7 @@ mod approval_tests {
         let mut scope = TurnApprovalScope::default();
         let cancel = tokio_util::sync::CancellationToken::new();
         let gate = agent.handle_approval_gate(
+            AgentError::ApprovalTimedOut,
             &execution,
             shell_question(),
             Some("shell".into()),
@@ -544,6 +546,7 @@ mod approval_tests {
         let mut scope = TurnApprovalScope::default();
         let cancel = tokio_util::sync::CancellationToken::new();
         let gate = agent.handle_approval_gate(
+            AgentError::ApprovalTimedOut,
             &execution,
             shell_question(),
             Some("shell".into()),
@@ -676,6 +679,7 @@ mod approval_tests {
         let mut scope = TurnApprovalScope::default();
         let cancel = tokio_util::sync::CancellationToken::new();
         let gate = agent.handle_approval_gate(
+            AgentError::ApprovalTimedOut,
             &execution,
             shell_question(),
             Some("shell".into()),
@@ -749,6 +753,7 @@ mod approval_tests {
         let mut scope = TurnApprovalScope::default();
         let cancel = tokio_util::sync::CancellationToken::new();
         let gate = agent.handle_approval_gate(
+            AgentError::ApprovalTimedOut,
             &execution,
             shell_question(),
             Some("shell".into()),
@@ -860,6 +865,7 @@ mod approval_tests {
         let (agent, execution) = approval_fixture(registrar).await;
         let outcome = agent
             .handle_approval_gate(
+                AgentError::ApprovalTimedOut,
                 &execution,
                 shell_question(),
                 Some("shell".into()),
@@ -919,6 +925,7 @@ mod approval_tests {
         let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
         let outcome = agent
             .handle_approval_gate(
+                AgentError::ApprovalTimedOut,
                 &execution,
                 shell_question(),
                 Some("shell".into()),
@@ -972,6 +979,7 @@ mod approval_tests {
         let recorder = TraceRecorder::default();
         let outcome = recorder
             .capture(agent.handle_approval_gate(
+                AgentError::ApprovalTimedOut,
                 &execution,
                 shell_question(),
                 Some("shell".into()),
@@ -1036,6 +1044,7 @@ mod approval_tests {
 
         let outcome = agent
             .handle_approval_gate(
+                AgentError::ApprovalTimedOut,
                 &execution,
                 QuestionSubject::ToolCall {
                     tool: "file_write".into(),
@@ -2300,6 +2309,7 @@ impl Agent {
                                             self.question_timer(subject.kind(), timeout, None);
                                         match self
                                             .handle_approval_gate(
+                                                AgentError::ApprovalTimedOut,
                                                 &execution,
                                                 subject,
                                                 Some(call.name.clone()),
@@ -2874,16 +2884,15 @@ impl Agent {
             let _ = event_tx.send(failed);
             return Err(AgentError::StorageFailed(error));
         }
-        self.storage
-            .update_turn_state(
-                turn.id,
-                if incomplete_reason.is_some() {
-                    TurnState::Incomplete
-                } else {
-                    TurnState::Completed
-                },
-            )
-            .await?;
+        if let Some(account) = &incomplete_account {
+            self.storage
+                .end_turn_with_reason(turn.id, TurnState::Incomplete, &account.content)
+                .await?;
+        } else {
+            self.storage
+                .update_turn_state(turn.id, TurnState::Completed)
+                .await?;
+        }
 
         // 12. Thread → Idle.
         self.storage
@@ -3034,7 +3043,13 @@ impl Agent {
                         Some(StreamChunk::Done { finish_reason: Some(swage_core::FinishReason::Refusal) }) => {
                             record_witness(&mut latest_witness);
                             self.persist_terminal_response(execution, &format!("{accumulated_prefix}{text}"), reply_events).await?;
-                            self.storage.update_turn_state(execution.turn_id, TurnState::Refused).await?;
+                            let reason = provider_stop_reason.as_deref().map_or_else(
+                                || "The model refused this request.".to_owned(),
+                                |reason| format!("The model refused this request. The provider said: {reason}"),
+                            );
+                            self.storage
+                                .end_turn_with_reason(execution.turn_id, TurnState::Refused, &reason)
+                                .await?;
                             self.storage.update_state(execution.thread_id, ThreadState::Idle).await?;
                             let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                                 turn_id: execution.turn_id,
@@ -4059,6 +4074,7 @@ impl Agent {
 
         match self
             .handle_approval_gate(
+                AgentError::ApprovalTimedOut,
                 execution,
                 subject,
                 Some(action.name.clone()),
@@ -4480,6 +4496,7 @@ impl Agent {
                     .await;
                 match self
                     .handle_approval_gate(
+                        AgentError::ApprovalTimedOut,
                         execution,
                         subject,
                         Some(gated_name.clone()),
@@ -4847,7 +4864,7 @@ impl Agent {
         turn_id: Uuid,
         thread_id: Uuid,
         reason: &str,
-        cancelled: bool,
+        timeout_error: Option<AgentError>,
     ) -> Result<crate::approval::ApprovalGateOutcome, AgentError> {
         self.storage
             .update_approval_state(
@@ -4856,16 +4873,17 @@ impl Agent {
                 Some(reason),
             )
             .await?;
-        self.storage
-            .update_turn_state(
-                turn_id,
-                if cancelled {
-                    TurnState::Cancelled
-                } else {
-                    TurnState::Interrupted
-                },
-            )
-            .await?;
+        let outcome = if let Some(error) = timeout_error {
+            self.storage
+                .end_turn_with_reason(turn_id, TurnState::Interrupted, &error.to_string())
+                .await?;
+            crate::approval::ApprovalGateOutcome::TimedOut
+        } else {
+            self.storage
+                .update_turn_state(turn_id, TurnState::Cancelled)
+                .await?;
+            crate::approval::ApprovalGateOutcome::Interrupted
+        };
         if self
             .storage
             .get(thread_id)
@@ -4876,11 +4894,7 @@ impl Agent {
                 .update_state(thread_id, ThreadState::Idle)
                 .await?;
         }
-        Ok(if cancelled {
-            crate::approval::ApprovalGateOutcome::Interrupted
-        } else {
-            crate::approval::ApprovalGateOutcome::TimedOut
-        })
+        Ok(outcome)
     }
 
     /// The timer a question of `kind` runs under: the one its asker set
@@ -4922,6 +4936,7 @@ impl Agent {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn handle_approval_gate(
         &self,
+        timeout_error: AgentError,
         execution: &TurnExecutionContext,
         subject: QuestionSubject,
         tool_name: Option<String>,
@@ -5089,7 +5104,7 @@ impl Agent {
                     execution.turn_id,
                     execution.thread_id,
                     crate::approval::TURN_STOPPED_REASON,
-                    true,
+                    None,
                 )
                 .await
             }
@@ -5178,7 +5193,7 @@ impl Agent {
                             execution.turn_id,
                             execution.thread_id,
                             "approval timed out",
-                            false,
+                            Some(timeout_error),
                         )
                         .await
                     }

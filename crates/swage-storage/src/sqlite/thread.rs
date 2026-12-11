@@ -1461,6 +1461,17 @@ mod tests {
             child_turns[0].failure_message.as_deref(),
             Some("the provider's stream broke")
         );
+        let events = crate::AuditStore::list_audit_events_filtered(
+            &storage,
+            crate::model::AuditEventFilter {
+                entity_kind: Some("turn".into()),
+                entity_id: Some(child_turns[0].id.to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(events.is_empty(), "the copy never ran: {events:?}");
     }
 
     /// How a turn's started call stands when the turn ends.
