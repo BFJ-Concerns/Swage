@@ -1303,12 +1303,18 @@ CREATE TABLE provider_round_reasoning (
 -- The text a round that kept reasoning or called tools settled its reply on,
 -- so that a later request can put that text back in the round it came in,
 -- beside the reasoning that came with it, rather than only in the turn's
--- reply.
+-- reply. `withheld` is 1 where views had been sent none of the reply's text
+-- when the round ended, so they were sent this text after the round's
+-- calls: with the text of the next round that was sent, or when the turn
+-- ended. Text that hooks, a pattern scan or an output schema may yet rewrite
+-- is kept from views so, and text that may be a document holding a
+-- registered secret.
 CREATE TABLE provider_round_text (
     turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
     round INTEGER NOT NULL,
     text TEXT NOT NULL,
     recorded_at TEXT NOT NULL,
+    withheld INTEGER NOT NULL DEFAULT 0 CHECK (withheld IN (0, 1)),
     PRIMARY KEY (turn_id, round)
 );
 

@@ -1750,8 +1750,11 @@ A failed, interrupted or cancelled turn keeps its explanation text and its
 tool calls in the conversation after a reload. A `MessageView` carries its
 text and its tool calls as `parts`, in the order they happened:
 `{"type":"text","text":…}` and `{"type":"tool_call","call":…}`, the text
-parts joined being `content`. A reply whose order was not recorded carries
-its calls and then its whole text as one part. Calls appear on assistant
+parts joined being `content`. Text the gateway kept from views while it
+ran (hooks or an output schema may rewrite a reply until its turn ends)
+comes where views were sent it, after the calls made before then. A reply
+whose order was not recorded carries its calls and then its whole text as
+one part. Calls appear on assistant
 messages, including a partial reply. If the turn has no assistant message,
 the last message carries the calls after its text. The last message
 carries `failure_message` when present, including the reason a required

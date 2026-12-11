@@ -162,6 +162,7 @@ impl ProviderRoundStore for SqliteStorage {
         turn_id: Uuid,
         round: i64,
         text: String,
+        text_withheld: bool,
         reasoning: Vec<swage_core::NativeReasoning>,
     ) -> Result<(), StorageError> {
         let rows = reasoning
@@ -183,9 +184,17 @@ impl ProviderRoundStore for SqliteStorage {
                 )?;
             }
             tx.execute(
-                "INSERT INTO provider_round_text (turn_id, round, text, recorded_at) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (turn_id, round) DO UPDATE SET text = excluded.text, recorded_at = excluded.recorded_at",
-                params![turn_id.to_string(), round, text, chrono::Utc::now().to_rfc3339()],
+                "INSERT INTO provider_round_text (turn_id, round, text, recorded_at, withheld)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (turn_id, round) DO UPDATE SET text = excluded.text,
+                     recorded_at = excluded.recorded_at, withheld = excluded.withheld",
+                params![
+                    turn_id.to_string(),
+                    round,
+                    text,
+                    chrono::Utc::now().to_rfc3339(),
+                    text_withheld
+                ],
             )?;
             tx.commit()
         })
@@ -224,12 +233,14 @@ impl ProviderRoundStore for SqliteStorage {
     ) -> Result<Vec<ProviderRoundText>, StorageError> {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT round, text FROM provider_round_text WHERE turn_id=?1 ORDER BY round ASC",
+                "SELECT round, text, withheld FROM provider_round_text
+                 WHERE turn_id=?1 ORDER BY round ASC",
             )?;
             let rows = stmt.query_map(params![turn_id.to_string()], |row| {
                 Ok(ProviderRoundText {
                     round: row.get(0)?,
                     text: row.get(1)?,
+                    withheld: row.get(2)?,
                 })
             })?;
             rows.collect()

@@ -3251,6 +3251,7 @@ impl Agent {
                     execution.turn_id,
                     round as i64,
                     text.clone(),
+                    reply_events.withholds_text(),
                     native_reasoning.clone(),
                 )
                 .await?;
@@ -3284,6 +3285,12 @@ struct ReplyEvents<'a> {
 }
 
 impl ReplyEvents<'_> {
+    /// Whether views have been sent none of the text pushed so far: it is
+    /// kept to be sent with later text, or when the reply ends.
+    fn withholds_text(&self) -> bool {
+        matches!(self.text, ReplyText::Held | ReplyText::Start(_))
+    }
+
     fn push(&mut self, text: &str) {
         match &mut self.text {
             ReplyText::Held => {}

@@ -166,8 +166,8 @@ fn copy_round_reasoning_for_branch(
         params![source_turn_id, child_turn_id, through],
     )?;
     conn.execute(
-        "INSERT INTO provider_round_text (turn_id, round, text, recorded_at)
-         SELECT ?2, round, text, recorded_at FROM provider_round_text
+        "INSERT INTO provider_round_text (turn_id, round, text, recorded_at, withheld)
+         SELECT ?2, round, text, recorded_at, withheld FROM provider_round_text
          WHERE turn_id = ?1 AND (?3 IS NULL OR recorded_at <= ?3)",
         params![source_turn_id, child_turn_id, through],
     )?;
@@ -2136,7 +2136,13 @@ mod tests {
             .await
             .unwrap();
         storage
-            .record_provider_round_reply(turn.id, 0, "early round".into(), vec![reasoning.clone()])
+            .record_provider_round_reply(
+                turn.id,
+                0,
+                "early round".into(),
+                false,
+                vec![reasoning.clone()],
+            )
             .await
             .unwrap();
         storage
@@ -2174,7 +2180,7 @@ mod tests {
             .await
             .unwrap();
         storage
-            .record_provider_round_reply(turn.id, 2, "late round".into(), vec![reasoning])
+            .record_provider_round_reply(turn.id, 2, "late round".into(), false, vec![reasoning])
             .await
             .unwrap();
         storage
@@ -2367,6 +2373,7 @@ mod tests {
             parent_turn.id,
             2,
             "Looking.".into(),
+            false,
             vec![reasoning.clone()],
         )
         .await

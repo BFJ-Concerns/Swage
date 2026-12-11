@@ -3175,6 +3175,10 @@ pub struct ProviderRoundReasoning {
 pub struct ProviderRoundText {
     pub round: i64,
     pub text: String,
+    /// Views had been sent none of the reply's text when the round ended,
+    /// so this text reached them after the round's calls: with the text of
+    /// the next round that was sent, or when the turn ended.
+    pub withheld: bool,
 }
 
 /// A run's outcome and the journal changes that must become visible with it.

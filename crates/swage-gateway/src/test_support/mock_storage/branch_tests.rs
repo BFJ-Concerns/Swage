@@ -351,7 +351,13 @@ async fn batched_turn(storage: &dyn BranchStore, topic_id: Uuid) -> (Uuid, Vec<U
         .await
         .unwrap();
     storage
-        .record_provider_round_reply(turn.id, 1, "Looking.".into(), vec![native_reasoning()])
+        .record_provider_round_reply(
+            turn.id,
+            1,
+            "Looking.".into(),
+            false,
+            vec![native_reasoning()],
+        )
         .await
         .unwrap();
     storage
@@ -391,7 +397,7 @@ async fn batched_turn(storage: &dyn BranchStore, topic_id: Uuid) -> (Uuid, Vec<U
             .id,
     );
     storage
-        .record_provider_round_reply(turn.id, 2, "After.".into(), vec![native_reasoning()])
+        .record_provider_round_reply(turn.id, 2, "After.".into(), false, vec![native_reasoning()])
         .await
         .unwrap();
     storage
