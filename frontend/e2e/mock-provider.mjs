@@ -134,6 +134,23 @@ function sections(count) {
   return text.match(/[\s\S]{1,8}/g);
 }
 
+// The text of a message without the line the gateway closes it with to say
+// when it arrived, so a scripted reply is chosen by what was asked.
+const ARRIVAL_NOTE = /\n\n\[Platform note: this message reached you on [^\]]*\]$/;
+
+function saidAlone(content) {
+  const text = typeof content === "string"
+    ? content
+    : content?.filter((block) => block.type === "text").map((block) => block.text).join("");
+  return text?.replace(ARRIVAL_NOTE, "");
+}
+
+// A message's content as recorded for a journey to read: text as it was
+// said, blocks as they were sent.
+function asSaid(content) {
+  return typeof content === "string" ? saidAlone(content) : content;
+}
+
 async function handle(request, response) {
   if (request.method !== "POST" || !request.url?.startsWith("/v1/messages")) {
     response.writeHead(404).end();
@@ -146,7 +163,7 @@ async function handle(request, response) {
     await appendFile(
       process.env.SWAGE_E2E_PROVIDER_REQUESTS,
       `${JSON.stringify({
-        prompt: body.messages.at(-1)?.content ?? null,
+        prompt: asSaid(body.messages.at(-1)?.content) ?? null,
         system: body.system ?? null,
         effort: body.output_config?.effort ?? null,
         model: body.model,
@@ -165,9 +182,7 @@ async function handle(request, response) {
 
   const serialised = JSON.stringify(body.messages);
   const lastContent = body.messages.at(-1)?.content;
-  const lastText = typeof lastContent === "string"
-    ? lastContent
-    : lastContent?.filter((block) => block.type === "text").map((block) => block.text).join("");
+  const lastText = saidAlone(lastContent);
   const definitionResult = Array.isArray(lastContent) && lastContent.find((block) =>
     block.type === "tool_result" && ["create-e2e-agent", "refuse-e2e-agent"].includes(block.tool_use_id));
   // The request a tool round answers is the last message a person wrote;
