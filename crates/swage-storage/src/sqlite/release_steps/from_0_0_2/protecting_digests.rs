@@ -1,4 +1,4 @@
-//! The two stored digests 0.0.2 and 0.0.3 took with SHA-256 that protect
+//! The stored digests 0.0.2 and 0.0.3 took with SHA-256 that protect
 //! something, taken again with SHA-384 as the next form checks them.
 //!
 //! - A tool call's compact replay (`tool_calls.model_result`) records the
@@ -16,8 +16,18 @@
 //!   a fingerprint of that key, and a row is decrypted only under the key
 //!   it names. The step reads the key from the data root, and gives each
 //!   row the release fingerprinted with it the next form's fingerprint of
-//!   the same key. A row under any other key could not be decrypted by the
-//!   release either, and is left as it is.
+//!   the same key. A row under another key, or any row where the data root
+//!   holds no key, is marked unconfirmed with the release's `key_source`
+//!   kept after the mark: it is then read with whichever key is current
+//!   where the cipher authenticates it, so restoring the right key after the
+//!   carry still reads it.
+//! - A workflow journal entry's `args_hash` is the hash a replayed call must
+//!   match before the entry's recorded result answers it. Each is taken
+//!   again from the entry's stored request, or from that request without the
+//!   fields the gateway adds when it records an agent call
+//!   (`provider_route`, `catalogue_model`, `admission_refused`), whichever
+//!   has the release's hash. An entry neither has is given no hash, so a
+//!   replay never takes its recorded result.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use std::sync::LazyLock;
@@ -28,13 +38,14 @@ use swage_core::CompactToolReplay;
 use swage_safety::LeakDetector;
 
 use super::super::super::carry::Failure;
-use super::super::super::secret::{MANAGED_SECRET_KEY_ENV, key_source_of};
+use super::super::super::secret::{MANAGED_SECRET_KEY_ENV, UNCONFIRMED_KEY_SOURCE, key_source_of};
 use super::super::DataRoot;
 
 /// Take the release's protecting digests again in the next form.
 pub(super) fn take_again(conn: &Connection, data_root: &dyn DataRoot) -> Result<(), Failure> {
     take_replay_digests_again(conn)?;
-    take_key_fingerprints_again(conn, data_root)
+    take_key_fingerprints_again(conn, data_root)?;
+    take_journal_hashes_again(conn)
 }
 
 /// The lowercase hex SHA-256 of `bytes`, as the release took it.
@@ -156,40 +167,44 @@ fn take_replay_digests_again(conn: &Connection) -> Result<(), Failure> {
 }
 
 fn take_key_fingerprints_again(conn: &Connection, data_root: &dyn DataRoot) -> Result<(), Failure> {
-    let held: i64 = conn.query_row("SELECT COUNT(*) FROM managed_secret_values", [], |row| {
-        row.get(0)
-    })?;
-    if held == 0 {
+    let mut statement =
+        conn.prepare("SELECT secret_id, key_source FROM managed_secret_values ORDER BY secret_id")?;
+    let held = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    if held.is_empty() {
         return Ok(());
     }
-    // Without a key, or with one the release could not decrypt with either,
-    // no row's fingerprint is the release's of the data root's key.
-    let Some(encoded) = data_root.managed_secret_key().map_err(Failure)? else {
-        return Ok(());
-    };
-    let Some(key) = BASE64
-        .decode(encoded.trim())
-        .ok()
-        .filter(|key| key.len() == 32)
-    else {
-        return Ok(());
-    };
-    let released = format!(
-        "env:{MANAGED_SECRET_KEY_ENV}:{}",
-        &release_digest(&key)[..16]
-    );
-    let current = key_source_of(&key);
+    // The data root's key, where it holds one that could encrypt a secret.
+    let key = data_root
+        .managed_secret_key()
+        .map_err(Failure)?
+        .and_then(|encoded| BASE64.decode(encoded.trim()).ok())
+        .filter(|key| key.len() == 32);
+    let confirmed = key.as_deref().map(|key| {
+        let released = format!(
+            "env:{MANAGED_SECRET_KEY_ENV}:{}",
+            &release_digest(key)[..16]
+        );
+        (released, key_source_of(key))
+    });
 
-    let mut statement = conn.prepare(
-        "SELECT secret_id FROM managed_secret_values WHERE key_source = ?1 ORDER BY secret_id",
-    )?;
-    let secrets = statement
-        .query_map([&released], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    for secret in secrets {
+    for (secret, released) in held {
+        let (key_source, summary) = match &confirmed {
+            Some((of_key, current)) if *of_key == released => (
+                current.clone(),
+                "the managed secret names its key by the key's SHA-384 fingerprint",
+            ),
+            _ => (
+                format!("{UNCONFIRMED_KEY_SOURCE}{released}"),
+                "the data root's key is not the one the managed secret names, so the secret is read with whichever key its cipher accepts",
+            ),
+        };
         conn.execute(
             "UPDATE managed_secret_values SET key_source = ?2 WHERE secret_id = ?1",
-            params![secret, current],
+            params![secret, key_source],
         )?;
         record(
             conn,
@@ -197,8 +212,76 @@ fn take_key_fingerprints_again(conn: &Connection, data_root: &dyn DataRoot) -> R
             "secret",
             &secret,
             "managed_secret_key_source_carried",
-            "the managed secret names its key by the key's SHA-384 fingerprint",
-            serde_json::json!({ "release_key_source": released, "key_source": current }),
+            summary,
+            serde_json::json!({ "release_key_source": released, "key_source": key_source }),
+        )?;
+    }
+    Ok(())
+}
+
+/// The fields the gateway adds to an agent call's request when it records
+/// the entry, after hashing the request the script made.
+const RECORDED_AGENT_CALL_FIELDS: [&str; 3] =
+    ["provider_route", "catalogue_model", "admission_refused"];
+
+fn take_journal_hashes_again(conn: &Connection) -> Result<(), Failure> {
+    let mut statement =
+        conn.prepare("SELECT id, args_hash, request_json FROM workflow_journal ORDER BY id")?;
+    let entries = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut taken_again = 0_usize;
+    for (id, released, request) in entries {
+        let request: Option<serde_json::Value> = serde_json::from_str(&request).ok();
+        let as_made = request.clone().map(|mut request| {
+            if let Some(fields) = request.as_object_mut() {
+                for field in RECORDED_AGENT_CALL_FIELDS {
+                    fields.remove(field);
+                }
+            }
+            request
+        });
+        let hash = [request, as_made]
+            .into_iter()
+            .flatten()
+            .find(|request| release_digest(&swage_core::canonical_json_bytes(request)) == released)
+            .map(|request| swage_core::journal_args_hash(&request));
+        conn.execute(
+            "UPDATE workflow_journal SET args_hash = ?2 WHERE id = ?1",
+            params![id, hash.clone().unwrap_or_default()],
+        )?;
+        if hash.is_some() {
+            taken_again += 1;
+        } else {
+            record(
+                conn,
+                None,
+                "workflow_journal",
+                &id,
+                "journal_hash_carried",
+                "the hash of this entry's request could not be taken again from what the store kept, so a replay never takes its recorded result",
+                serde_json::json!({ "release_args_hash": released }),
+            )?;
+        }
+    }
+    if taken_again > 0 {
+        record(
+            conn,
+            None,
+            "store",
+            "workflow_journal",
+            "journal_hash_carried",
+            &format!(
+                "{taken_again} workflow journal entries took their request's hash again with SHA-384"
+            ),
+            serde_json::json!({ "taken_again": taken_again }),
         )?;
     }
     Ok(())
@@ -357,7 +440,87 @@ mod tests {
                  VALUES ('{id}', 'aes256-gcm-siv-v1', '{key_source}', 'bm9uY2U=', 'Y2lwaGVy', '2026-12-01T09:00:00Z');\n"
             ));
         }
+        rows.push_str(
+            "INSERT INTO workflow_runs (id, topic_id, source_hash, args_json, budget_json, state, engine_version, created_at,
+                                        dispatch_bound_agent_ids_json, dispatch_bound_task_definition_ids_json, models_json)
+             VALUES ('run-1', 'topic-general', 'source', '{}', '{}', 'completed', 'engine', '2026-12-01T09:04:00Z', '[]', '[]', '{}');\n",
+        );
+        let release_hash = |request: &serde_json::Value| {
+            release_digest(&swage_core::canonical_json_bytes(request))
+        };
+        let as_made = serde_json::json!({"prompt": "draft", "max_attempts": 1});
+        let mut as_recorded = as_made.clone();
+        as_recorded["provider_route"] = "house".into();
+        as_recorded["catalogue_model"] = "house/large".into();
+        for (seq, (id, kind, hash, request)) in [
+            (
+                "as-hashed",
+                "timer",
+                release_hash(&serde_json::json!({"ms": 5})),
+                serde_json::json!({"ms": 5}),
+            ),
+            (
+                "augmented",
+                "agent_call",
+                release_hash(&as_made),
+                as_recorded,
+            ),
+            (
+                "unhashed",
+                "timer",
+                "test".to_owned(),
+                serde_json::json!({"ms": 9}),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            rows.push_str(&format!(
+                "INSERT INTO workflow_journal (id, run_id, seq, kind, status, args_hash, request_json, started_at)
+                 VALUES ('{id}', 'run-1', {seq}, '{kind}', 'completed', '{hash}', '{request}', '2026-12-01T09:05:00Z');\n"
+            ));
+        }
         rows
+    }
+
+    /// A data root that holds no managed secret key.
+    struct HoldsNoKey;
+
+    impl DataRoot for HoldsNoKey {
+        fn models(&self, _: &ScopeLocation, _: &str) -> Result<ModelCatalogConfig, String> {
+            Ok(ModelCatalogConfig::default())
+        }
+
+        fn managed_secret_key(&self) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+    }
+
+    /// Carried with no key, every secret keeps the release's `key_source`
+    /// behind the unconfirmed mark, so the key restored later still reads it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_secret_carried_without_its_key_stays_readable_by_it() {
+        let (_directory, path) = made_by_release::store("0.0.2", &rows());
+
+        let storage = SqliteStorage::open_in_data_root(&path, &HoldsNoKey)
+            .expect("a 0.0.2 store carries forward and opens");
+
+        let key_sources: Vec<String> = storage
+            .with_conn(|conn| {
+                conn.prepare("SELECT key_source FROM managed_secret_values ORDER BY secret_id")?
+                    .query_map([], |row| row.get(0))?
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            key_sources,
+            [&KEY[..], &[9; 32]].map(|key| format!(
+                "{}env:SWAGE_MANAGED_SECRET_KEY:{}",
+                super::UNCONFIRMED_KEY_SOURCE,
+                &release_digest(key)[..16]
+            ))
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -367,7 +530,7 @@ mod tests {
         let storage = SqliteStorage::open_in_data_root(&path, &KeepsKey)
             .expect("a 0.0.2 store carries forward and opens");
 
-        let (replays, key_sources, recorded) = storage
+        let (replays, key_sources, journal, recorded) = storage
             .with_conn(|conn| {
                 let pairs = |query: &str| {
                     conn.prepare(query)?
@@ -379,9 +542,11 @@ mod tests {
                 Ok((
                     pairs("SELECT id, model_result FROM tool_calls ORDER BY id")?,
                     pairs("SELECT secret_id, key_source FROM managed_secret_values ORDER BY secret_id")?,
+                    pairs("SELECT id, args_hash FROM workflow_journal ORDER BY seq")?,
                     pairs(
                         "SELECT entity_id, summary FROM audit_events
-                         WHERE event_kind IN ('replay_digest_carried', 'managed_secret_key_source_carried')
+                         WHERE event_kind IN ('replay_digest_carried', 'managed_secret_key_source_carried',
+                                              'journal_hash_carried')
                          ORDER BY entity_id",
                     )?,
                 ))
@@ -420,9 +585,32 @@ mod tests {
 
         let current = super::key_source_of(&KEY);
         assert_eq!(key_sources[0], ("under-key".into(), current));
-        assert!(
-            key_sources[1].1.ends_with(&release_digest(&[9; 32])[..16]),
-            "a row under another key is left as it was"
+        assert_eq!(
+            key_sources[1].1,
+            format!(
+                "{}env:SWAGE_MANAGED_SECRET_KEY:{}",
+                super::UNCONFIRMED_KEY_SOURCE,
+                &release_digest(&[9; 32])[..16]
+            ),
+            "a row under another key is marked unconfirmed, keeping the release's fingerprint"
+        );
+
+        assert_eq!(
+            journal,
+            [
+                (
+                    "as-hashed".to_owned(),
+                    swage_core::journal_args_hash(&serde_json::json!({"ms": 5}))
+                ),
+                (
+                    "augmented".to_owned(),
+                    swage_core::journal_args_hash(
+                        &serde_json::json!({"prompt": "draft", "max_attempts": 1})
+                    )
+                ),
+                ("unhashed".to_owned(), String::new()),
+            ],
+            "each entry's hash is taken again from the request the script made"
         );
 
         assert_eq!(
@@ -430,7 +618,14 @@ mod tests {
                 .iter()
                 .map(|(entity, _)| entity.as_str())
                 .collect::<Vec<_>>(),
-            ["tool_calls", "under-key", "unmatched"],
+            [
+                "tool_calls",
+                "under-key",
+                "under-other-key",
+                "unhashed",
+                "unmatched",
+                "workflow_journal"
+            ],
             "each row decided, and the count taken again"
         );
     }

@@ -4322,7 +4322,7 @@ deterministic and independent of scheduler timing.
 
 ### Replay matching
 
-Journal entries store `args_hash` — SHA-256 of the canonical JSON
+Journal entries store `args_hash` — SHA-384 of the canonical JSON
 serialisation of the request (computed by `journal_args_hash`). On
 replay, the current request's hash is compared against the recorded
 entry's hash. A mismatch produces `NondeterministicReplayError`, which

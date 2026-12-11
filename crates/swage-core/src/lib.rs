@@ -13,6 +13,7 @@ pub mod delivered_material;
 pub mod dispatch;
 pub mod effort;
 pub mod error;
+pub mod journal_hash;
 pub mod message;
 pub mod message_rendering;
 pub mod messaging;
@@ -56,6 +57,7 @@ pub use error::{
     PermissionDeniedReason, ProviderError, QuestionTimer, RuntimeError, SafetyError, SandboxError,
     SecretError, StorageError, SwageError, ToolError,
 };
+pub use journal_hash::{canonical_json_bytes, journal_args_hash};
 pub use message::{
     ChatMessage, ContentPart, IncompleteToolRound, NativeReasoning, NativeReasoningFormat, Role,
     ToolReplayPart, ToolResultImage, incomplete_tool_round, step_message, step_message_value,

@@ -3752,7 +3752,7 @@ dependencies = [
  "futures",
  "serde",
  "serde_json",
- "sha2",
+ "swage-core",
  "swage-isolate",
  "swage-protocol",
  "tempfile",

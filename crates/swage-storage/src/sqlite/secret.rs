@@ -124,7 +124,11 @@ impl ManagedSecretEncryptor {
                 "managed secret encryption algorithm '{algorithm}' is not supported"
             )));
         }
-        if key_source != self.key_source {
+        // A row whose key could not be confirmed when its store was carried
+        // forward is decrypted with the current key, which the cipher's
+        // authentication accepts or refuses.
+        let unconfirmed = key_source.strip_prefix(UNCONFIRMED_KEY_SOURCE);
+        if unconfirmed.is_none() && key_source != self.key_source {
             return Err(StorageError::QueryFailed(format!(
                 "managed secret encryption key mismatch: row expects '{key_source}' but current key is '{}'",
                 self.key_source
@@ -144,10 +148,14 @@ impl ManagedSecretEncryptor {
         let plaintext = self
             .cipher
             .decrypt(nonce, ciphertext.as_ref())
-            .map_err(|error| {
-                StorageError::QueryFailed(format!(
+            .map_err(|error| match unconfirmed {
+                Some(release_key_source) => StorageError::QueryFailed(format!(
+                    "managed secret encryption key mismatch: the row was stored under '{release_key_source}', which could not be confirmed when the store was carried forward, and the current key '{}' does not decrypt it",
+                    self.key_source
+                )),
+                None => StorageError::QueryFailed(format!(
                     "managed secret decryption failed with {MANAGED_SECRET_ALGORITHM}: {error}"
-                ))
+                )),
             })?;
         String::from_utf8(plaintext).map_err(|error| {
             StorageError::QueryFailed(format!(
@@ -156,6 +164,12 @@ impl ManagedSecretEncryptor {
         })
     }
 }
+
+/// The prefix of a `key_source` whose key could not be confirmed when the
+/// store was carried forward from a release that fingerprinted keys
+/// differently; the release's `key_source` follows it. Such a row is read
+/// with whatever key is current, and only where the cipher authenticates it.
+pub(super) const UNCONFIRMED_KEY_SOURCE: &str = "unconfirmed:";
 
 /// The `key_source` a managed secret encrypted with `key` records: where the
 /// key is read from and its fingerprint, the opening eight bytes of its
@@ -531,6 +545,49 @@ mod tests {
             std::env::set_var(MANAGED_SECRET_KEY_ENV, BASE64.encode([7_u8; 32]));
         }
         guard
+    }
+
+    fn encryptor_for(key: [u8; 32]) -> ManagedSecretEncryptor {
+        ManagedSecretEncryptor {
+            cipher: Aes256GcmSiv::new_from_slice(&key).unwrap(),
+            key_source: key_source_of(&key),
+        }
+    }
+
+    /// A row carried forward with its key unconfirmed is read by the key
+    /// that encrypted it, whenever that key is current, and by no other.
+    #[test]
+    fn an_unconfirmed_row_is_read_by_the_key_its_cipher_accepts() {
+        let right = encryptor_for([7; 32]);
+        let stored = right.encrypt_value("held value").unwrap();
+        let unconfirmed =
+            format!("{UNCONFIRMED_KEY_SOURCE}env:{MANAGED_SECRET_KEY_ENV}:4bb06f8e4e3a7715");
+
+        let read = |encryptor: &ManagedSecretEncryptor| {
+            encryptor.decrypt_value(
+                &stored.algorithm,
+                &unconfirmed,
+                &stored.nonce_b64,
+                &stored.ciphertext_b64,
+            )
+        };
+        assert_eq!(read(&right).unwrap(), "held value");
+        let refused = read(&encryptor_for([9; 32])).unwrap_err().to_string();
+        assert!(
+            refused.contains("could not be confirmed") && refused.contains("4bb06f8e4e3a7715"),
+            "{refused}"
+        );
+        assert!(
+            right
+                .decrypt_value(
+                    &stored.algorithm,
+                    &format!("env:{MANAGED_SECRET_KEY_ENV}:4bb06f8e4e3a7715"),
+                    &stored.nonce_b64,
+                    &stored.ciphertext_b64,
+                )
+                .is_err(),
+            "a row naming another key without the mark is still refused"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
