@@ -111,7 +111,7 @@ override, but `undefined` at the call site falls back to the default.
 | `close(worker)` | `Promise<void>` | Closes a held worker. Repeated calls with the same JS worker object are no-ops. |
 | `wait({ watches?, timerMs? })` | `Promise<WakeResult>` | Races handle completions against a journalled timer. Returns `{wake: "completion", handle, value/error}` or `{wake: "timer"}`. |
 | `workflow(name, args?)` | `Promise<Value>` | Child workflow call. Only present when `capabilities.composition` is true. |
-| `deliver(payload, options?)` | `Promise<EffectReceipt>` | Delivery effect. Only present when `capabilities.delivery` is true. |
+| `deliver(payload, options?)` | `Promise<EffectReceipt>` | Delivery effect. Only present when `capabilities.delivery` is true, which the script's `delivery_grant` (`CreateWorkflowScriptRequest`, `UpdateWorkflowScriptRequest`: an array of targets, each with `kind` `webhook` (`url`, optional `secret_ref`) or `surface` (`surface_id`, a surface in the run's topic), and a `name`) makes it. `payload` is `{content: string, metadata?: Value}`; `options` is `{target?: string}`, the `name` of a granted target, defaulting to the first granted `webhook` target. A target not granted rejects with `DeliveryNotGrantedError` (`workflow_delivery::capability_from_grant`). Resolves to `{delivered: bool, target: string, effect_seq: number}`. |
 | `postEvent(kind, payload?)` | `Promise<Value>` | Appends to the run's durable pending-event queue and resolves to the stored event `{ seq, kind, payload, source }`. `kind` is any namespaced name — two or more non-empty segments joined by `.`, `:` or `/`, each made of ASCII letters, digits, `_` and `-` (`worker.report`, `decision.needed`); a bare word such as `escalation` is refused with `RunEventError`, and so is `worker-report`, which is one segment. |
 | `awaitEvent({ kinds })` | `Promise<Value>` | Parks the run until an undelivered event whose `kind` is in `kinds` (each namespaced) arrives, and resolves to the earliest such event in the same `{ seq, kind, payload, source }` shape, marking it delivered. Replay returns the recorded event. |
 | `hold({ content, verdicts })` | `Promise<{ verdict }>` | Parks the run on a decision: `content` is the question, `verdicts` the accepted answers (at least two distinct strings, or the raise is refused). Resolves with the chosen verdict once an agent holding the `workflow_hold` tool answers; see *Decision holds*. |
@@ -579,11 +579,16 @@ reaches the recorded wind-down transition. The `replayed_working_credit`
 field accumulates this spend and is folded into `closing_limit` when
 wind-down latches.
 
-Replay constructs `closing_limit` from
-`completed_agent_tokens_before(replay, transition_seq) +
-reserved_closing_tokens + replayed_working_credit`, scanning the journal
-for completed agent-call token counts before the transition — not from
-the live `accounting.spent` counter.
+Replay constructs the shared ledger's `closing_limit` from
+`fallback_agent_usage_before(replay, transition_seq) +
+reserved_closing_tokens + replayed_working_credit` (`workflow/budget.rs`),
+not from the live `accounting.spent` counter. `working_usage` scans the
+journal's `agent_call` entries for the ledger's working spend: each settled
+attempt's recorded charges (`completed` entries from their `result`,
+`failed` entries from their `terminal_metadata`), and for an entry with
+none, before the transition, its recorded usage (a `completed` call's
+`usage`, a `failed` call's recorded spend). A route's own wind-down
+rebuilds its `closing_limit` the same way from that route's spend.
 
 ### Attempt attribution
 
@@ -1087,7 +1092,7 @@ turn completed without token counts from the provider) and
 | Field | Type | Notes |
 |---|---|---|
 | `started_at` | `DateTime<Utc>` | The call's journal entry's `started_at`, set when `create_workflow_journal_intent` created the entry, before the worker runs; a re-executed unfinished entry keeps its existing time. |
-| `first_evidence_at` | `Option<DateTime<Utc>>` | When the first provider evidence arrived. `None` if the worker settled without producing any evidence (e.g. refused at admission or cut short before a response). |
+| `first_evidence_at` | `Option<DateTime<Utc>>` | When the worker's first `token` or `tool_start` event arrived (`record_workflow_worker_evidence`, `workflow/agent_call.rs`); no other provider event sets it. `None` if the worker settled with neither (e.g. refused at admission or cut short before a response). |
 
 Liveness stamps are persisted at settlement and appear on the live run
 surface during execution.

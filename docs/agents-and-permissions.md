@@ -104,7 +104,8 @@ the model when starting a session.
 At run time, a turn whose agent's definition chooses a model the catalogue
 no longer offers is refused, naming the agent and the model, rather than run
 on the default model, unless the conversation or the request chooses a
-model of its own.
+model of its own, or the task the turn runs names one. A task's model that
+is no longer offered is refused the same way, naming the task.
 Approval requirements belong in configuration files, not in a definition.
 
 After creating or editing, reload the page. Open **Settings → Agents** to
@@ -294,9 +295,10 @@ carry, naming the row. Named levels go with an Anthropic, OpenAI (Chat
 Completions or Responses) or OpenRouter provider, and a thinking budget
 with a Google one. A switch goes with OpenRouter, or with an
 OpenAI-compatible provider when the row names the request field that
-switches it; a row that declares a switch and names no field is not
-refused, and the model has no effort control until the provider's listing
-names the field. A plugin adapter's provider takes every shape, and a
+switches it. On an OpenAI-compatible provider, a row that declares a
+switch and names no request field at all is not refused, and the model
+has no effort control until the provider's listing names the field; one
+that names its effort's fields but no switch field is refused. A plugin adapter's provider takes every shape, and a
 Codex provider named levels without `off`. A control the provider's listing
 declares is never refused this way: one the provider cannot carry gives
 the model no control.
@@ -810,7 +812,8 @@ rules. Where Python itself cannot run, as when no Python runtime is found,
 the tool refuses each call with the reason.
 
 On a machine that can sandbox, a turn whose sandbox still fails to start is
-handled the same way: an attended turn asks, an unattended one fails.
+handled the same way: an attended turn under the **Workspace** preset asks,
+and any other turn fails.
 
 ## Approval flow
 
@@ -911,6 +914,7 @@ A tool's own entry in `require_approval` can set a timer for its calls
 alone, with an object in place of a plain string:
 
 ```toml
+[tools]
 require_approval = ["file_write", { tool = "shell", timeout = 600 }]
 ```
 
@@ -1206,14 +1210,15 @@ prompts, briefings, skills) is rendered afresh from its sources. The summary
 is written against the carried elements, so it records what the conversation
 established rather than restating what the context already says.
 
-Wherever Swage cuts a conversation down to fit, the history it keeps opens
-on a user message, never on the model's own turn or a tool result, and a
-tool-using exchange is kept from the request that began it. Each cut gets
-there its own way:
+Wherever Swage cuts a conversation down to fit, it keeps history that
+opens on a user message rather than on the model's own turn or a tool
+result, and keeps a tool-using exchange from the request that began it,
+wherever the history holds a user message to open on. Each cut gets there
+its own way, and each says below what it does where it cannot:
 
 - **Succession**, splitting summary from kept history, moves the split
   forward to the next user message, or back to the nearest earlier one
-  where there is none after it.
+  where there is none after it. With neither, the turn has no successor.
 - **A context `budget`** too small for the whole history drops whole old
   rounds, oldest first, until what is left fits and opens on a user
   message, or until no droppable round is left. System messages and the
@@ -1222,7 +1227,13 @@ there its own way:
 - **The agent's own truncation** keeps the most recent rounds and, where
   they do not open on a user message, puts the request they answer back
   in front of them, so the opening request is kept while the rounds
-  between are dropped.
+  between are dropped. A message a summary kept is kept only where the
+  cut also has room for the turn's own latest request; otherwise the
+  latest request is kept. A cut never leaves the system messages alone,
+  and in a conversation where every user message is delivered material,
+  such as a delegated agent's result, the cut opens on one of those
+  messages: where it does not already start on one, it reaches back to the
+  latest one before it.
 
 ### Wall-triggered succession
 
