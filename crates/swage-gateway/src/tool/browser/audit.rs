@@ -181,7 +181,8 @@ impl Drop for BrowserAudit {
         if !self.receipt.started {
             return;
         }
-        if let Some(progress) = self.progress.take()
+        if !self.failed
+            && let Some(progress) = self.progress.take()
             && let Some(account) = self.account()
         {
             progress.report(account);
@@ -214,13 +215,11 @@ pub(super) async fn finish_audit(
     full_snapshot: Option<BrowserArtifact>,
     screenshot: Option<BrowserArtifact>,
 ) -> Result<(Option<String>, Option<String>), ToolError> {
-    // A finished call answers with its own result.
-    record.progress = None;
     let artifacts = [full_snapshot, screenshot];
     let paths = artifacts
         .each_ref()
         .map(|artifact| artifact.as_ref().map(|file| file.path.clone()));
-    if let Some(storage) = record.storage.take() {
+    let audit_result = if let Some(storage) = record.storage.take() {
         let event = record.event("completed", paths.each_ref().map(|path| path.as_deref()));
         let audit_write = tokio::spawn(async move {
             store_browser_audit(storage.as_ref(), event).await?;
@@ -234,10 +233,15 @@ pub(super) async fn finish_audit(
             .map_err(|error| ToolError::ExecutionFailed {
                 name: record.tool_name.clone(),
                 message: format!("failed to record browser audit event: {error}"),
-            })?;
+            })
     } else {
         commit_artifacts(artifacts);
-    }
+        Ok(())
+    };
+    // A finished call answers with its own outcome; keep progress live
+    // across the audit await above so a Stop mid-write still reports it.
+    record.progress = None;
+    audit_result?;
     let [full_snapshot, screenshot] = paths;
     Ok((full_snapshot, screenshot))
 }
@@ -341,5 +345,36 @@ mod tests {
         );
         finish_audit(record, None, None).await.expect("finished");
         assert_eq!(progress.account(), None);
+    }
+
+    /// A Stop arriving while `finish_audit` awaits its spawned audit write
+    /// still reports what the browser had done before the call was dropped.
+    #[tokio::test]
+    async fn dropping_finish_audit_during_audit_write_still_reports_progress() {
+        let progress = CallProgress::default();
+        let mut record = click(&progress);
+        record.storage = Some(Arc::new(
+            swage_storage::sqlite::SqliteStorage::in_memory().unwrap(),
+        ));
+        record.receipt.url_after = Some("https://en.wikipedia.org/wiki/Scotland".into());
+        record.receipt.title_after = Some("Scotland - Wikipedia".into());
+        record.receipt.navigated = Some(true);
+
+        let mut fut = Box::pin(finish_audit(record, None, None));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            fut.as_mut().poll(&mut cx).is_pending(),
+            "first poll suspends awaiting the spawned audit write"
+        );
+        drop(fut);
+
+        assert_eq!(
+            progress.account().as_deref(),
+            Some(
+                "clicked link \"Scotland\" on https://en.wikipedia.org/wiki/United_Kingdom; \
+                 the browser then reached https://en.wikipedia.org/wiki/Scotland \
+                 (\"Scotland - Wikipedia\")"
+            )
+        );
     }
 }
