@@ -589,8 +589,6 @@ pub(crate) const CLOSING_LIMIT: Duration = Duration::from_secs(2);
 #[derive(Default)]
 pub(crate) struct ReadOn {
     settles_by: Option<tokio::time::Instant>,
-    /// The bound passed while the stream was still open.
-    held_open: bool,
 }
 
 impl ReadOn {
@@ -599,12 +597,11 @@ impl ReadOn {
     pub(crate) async fn next<S: Stream + Unpin>(&mut self, events: &mut S) -> Option<S::Item> {
         match self.settles_by {
             None => events.next().await,
+            // A part a wrapper is deciding on stays in the stream when the
+            // bound passes, for `end` to read on as the reply closes.
             Some(deadline) => tokio::time::timeout_at(deadline, events.next())
                 .await
-                .unwrap_or_else(|_| {
-                    self.held_open = true;
-                    None
-                }),
+                .unwrap_or(None),
         }
     }
 
@@ -620,7 +617,9 @@ impl ReadOn {
 
     /// Settle the reply on `terminal` as [`end_reply_by`] does, reading
     /// what remains of `events` no later than the bound set at the last
-    /// word, and none of it where that bound has already passed.
+    /// word. Where that bound has already passed, a wrapped reply is closed
+    /// at once and a stop a wrapper was already deciding on is still read
+    /// for [`CLOSING_LIMIT`].
     pub(crate) async fn end(
         self,
         tx: &tokio::sync::mpsc::UnboundedSender<StreamChunk>,
@@ -628,11 +627,7 @@ impl ReadOn {
         terminal: StreamChunk,
         wrapped: Option<&WrappedReply>,
     ) {
-        if self.held_open {
-            let _ = tx.send(terminal);
-        } else {
-            end_reply_by(tx, events, terminal, wrapped, self.settles_by).await;
-        }
+        end_reply_by(tx, events, terminal, wrapped, self.settles_by).await;
     }
 }
 
@@ -1097,6 +1092,35 @@ mod tests {
             }));
             let wrapped = WrappedReply::default();
             end_reply(&tx, deciding, done(), Some(&wrapped)).await;
+            assert!(wrapped.is_closed());
+            let settled = rx.try_recv().unwrap();
+            assert_eq!(
+                matches!(settled, StreamChunk::ProviderCallStopped { .. }),
+                stopped,
+                "{deciding_for:?}: {settled:?}"
+            );
+        }
+    }
+
+    /// A reply read on past its last word whose bound passes while a
+    /// wrapper is still deciding on a part is closed, and the stop the
+    /// wrapper decides within [`CLOSING_LIMIT`] ends the call.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_being_decided_as_the_read_on_bound_passes_ends_the_call() {
+        for (deciding_for, stopped) in [
+            (WRAPPED_END_LIMIT + CLOSING_LIMIT / 2, true),
+            (WRAPPED_END_LIMIT + CLOSING_LIMIT * 2, false),
+        ] {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut deciding = Box::pin(futures::stream::once(async move {
+                tokio::time::sleep(deciding_for).await;
+                Err(stop())
+            }));
+            let mut read_on = ReadOn::default();
+            read_on.heard();
+            assert!(read_on.next(&mut deciding).await.is_none(), "the bound passed");
+            let wrapped = WrappedReply::default();
+            read_on.end(&tx, deciding, done(), Some(&wrapped)).await;
             assert!(wrapped.is_closed());
             let settled = rx.try_recv().unwrap();
             assert_eq!(
