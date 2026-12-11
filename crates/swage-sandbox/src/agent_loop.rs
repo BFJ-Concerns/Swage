@@ -106,9 +106,10 @@ impl ToolContext for SandboxToolContext {
 ///
 /// Sends `Ready`, then dispatches incoming messages until `Shutdown` arrives:
 ///
-/// - `ToolCallRequest` → look up tool, execute, send `ToolCallResult`
-/// - `Shutdown` → send `ShutdownAck`, return `Ok`
-/// - Anything else → send `ErrorMessage(Protocol)`, continue
+/// A request returns a tool result, or a matching error if dispatch is
+/// refused. A cancel drops a matching execution and is ignored after it
+/// answers. Shutdown ends the loop after acknowledgement. Unexpected frames
+/// get a protocol error.
 ///
 /// This function is `pub(crate)` so tests can inject a pre-connected
 /// `AgentConnection` without touching the filesystem or environment.
@@ -176,7 +177,7 @@ pub(crate) async fn run_loop(
                                     request_id,
                                     Value::Null,
                                     duration_ms,
-                                    Some("tool call cancelled".into()),
+                                    Some(crate::ipc::message::TOOL_CALL_CANCELLED.into()),
                                 )
                                 .await?;
                             }
@@ -241,6 +242,7 @@ async fn execute_until_cancelled(
     tokio::pin!(execution);
     loop {
         tokio::select! {
+            biased;
             result = &mut execution => return Ok(ToolOutcome::Finished(result)),
             message = conn.receive_message() => match message? {
                 IpcMessage::ToolCallCancel { request_id: cancelled } if cancelled == request_id => {

@@ -20,11 +20,10 @@
 //! - **Whatever runs the call's work attends the stop**, with
 //!   [`CallStop::attend`], for as long as it is able to answer one: an
 //!   execution strategy that hands the call to a worker it can ask, or a
-//!   tool that can tell what it had done. Attending is what earns the wait;
-//!   a call nobody attends is dropped the moment its turn stops.
+//!   tool that can tell what it had done. Attending earns time to answer.
 //! - **Whoever holds the turn's stop raises it once**, with
-//!   [`CallStop::raise`], and where the call is attended goes on awaiting
-//!   the dispatch until the instant `raise` returned, never longer. The
+//!   [`CallStop::raise`]. It awaits dispatch for an attended or answered
+//!   call until the instant `raise` returned. The
 //!   wait is [`STOP_ANSWER_WAIT`] for every call: the one who waits sets it,
 //!   and [`AttendedStop::raised`] hands the same instant to the one who
 //!   answers, so neither keeps a clock of its own.
@@ -32,7 +31,9 @@
 //!   returned.** The answer leaves through the dispatcher as any other
 //!   does, past leak detection and the call hook, and is recorded by the one
 //!   path that records a call's result, masked as every result is. Nothing
-//!   is handed to the record around the dispatcher.
+//!   is handed to the record around the dispatcher. A strategy that has
+//!   received its worker's answer calls `AttendedStop::answered` before
+//!   returning so the dispatcher keeps its time to finish handling it.
 //! - **A call that was cut off says how far it got**, with
 //!   [`AttendedStop::cut_off`], and returns the error that gives it. The
 //!   error is the return's shape and nothing reads its text where a stop is
@@ -66,7 +67,10 @@
 //!     };
 //!     let mut stop = stop.attend();
 //!     let answer_by = tokio::select! {
-//!         reply = worker.reply() => return reply,
+//!         reply = worker.reply() => {
+//!             stop.answered();
+//!             return reply;
+//!         }
 //!         answer_by = stop.raised() => answer_by,
 //!     };
 //!     // The worker is told to stop, and says within the time left what
@@ -74,13 +78,17 @@
 //!     match worker.cancel(answer_by).await {
 //!         // It had finished before the cancel reached it: the call's own
 //!         // answer, whether a result or a failure.
-//!         Some(reply) => reply,
+//!         Some(reply) => {
+//!             stop.answered();
+//!             reply
+//!         }
 //!         // It stopped the work part-way, or never said.
 //!         None => Err(stop.cut_off(CutOff::Started, tool_name)),
 //!     }
 //! }
 //! ```
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -123,6 +131,7 @@ struct Shared {
     /// Its receivers are the parties attending.
     answer_by: watch::Sender<Option<Instant>>,
     cut_off: Mutex<Option<CutOff>>,
+    answered: AtomicBool,
 }
 
 impl Default for CallStop {
@@ -131,6 +140,7 @@ impl Default for CallStop {
             shared: Arc::new(Shared {
                 answer_by: watch::channel(None).0,
                 cut_off: Mutex::default(),
+                answered: AtomicBool::new(false),
             }),
         }
     }
@@ -159,9 +169,9 @@ impl CallStop {
     }
 
     /// Stop the call. Returns the instant its answer is due by where
-    /// something attends the stop, which is how long the caller goes on
-    /// awaiting the call's dispatch; `None` where nothing does, and the
-    /// dispatch can be dropped at once. Raising a stop again changes
+    /// something attends the stop or has handed a reply to the dispatcher.
+    /// The caller awaits the dispatch until then. With neither, the dispatch
+    /// can be dropped at once. Raising a stop again changes
     /// nothing: the first instant stands.
     pub fn raise(&self) -> Option<Instant> {
         let due = Instant::now() + STOP_ANSWER_WAIT;
@@ -170,8 +180,11 @@ impl CallStop {
             answer_by.get_or_insert(due);
             first
         });
-        let attended = self.shared.answer_by.receiver_count() > 0;
-        attended.then(|| *self.shared.answer_by.borrow()).flatten()
+        let awaiting_answer = self.shared.answer_by.receiver_count() > 0
+            || self.shared.answered.load(Ordering::Acquire);
+        awaiting_answer
+            .then(|| *self.shared.answer_by.borrow())
+            .flatten()
     }
 
     /// How far the call had got, where whatever ran it said it was cut off
@@ -203,6 +216,12 @@ impl AttendedStop {
             // other way.
             _ => std::future::pending().await,
         }
+    }
+
+    /// Give the dispatcher time to finish handling a reply already received.
+    /// The strategy can drop its subscription once it has the reply.
+    pub fn answered(self) {
+        self.stop.shared.answered.store(true, Ordering::Release);
     }
 
     /// Say the stop cut the call off at `how_far`, and make the error its
@@ -239,6 +258,13 @@ mod tests {
         let stop = CallStop::default();
         drop(stop.attend());
         assert_eq!(stop.raise(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_keeps_the_dispatchers_wait_after_attendance_ends() {
+        let stop = CallStop::default();
+        stop.attend().answered();
+        assert_eq!(stop.raise(), Some(Instant::now() + STOP_ANSWER_WAIT));
     }
 
     #[tokio::test(start_paused = true)]

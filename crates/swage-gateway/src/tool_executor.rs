@@ -345,9 +345,13 @@ impl ToolExecutionStrategy for SandboxedExecutor {
         _tool: &dyn Tool,
         tool_name: &str,
         params: &Value,
-        _ctx: &dyn ToolContext,
+        ctx: &dyn ToolContext,
     ) -> Result<Value, ToolError> {
-        match self.sandbox.execute_tool(tool_name, params.clone()).await {
+        match self
+            .sandbox
+            .execute_tool_with_stop(tool_name, params.clone(), ctx.call_stop())
+            .await
+        {
             Ok(result) => match result.error {
                 // The sandboxed tool itself reported a failure.
                 Some(message) => Err(ToolError::ExecutionFailed {
@@ -797,7 +801,7 @@ mod tests {
             Ok(())
         }
 
-        async fn execute_tool(
+        async fn execute_tool_with_stop(
             &self,
             tool_name: &str,
             params: Value,
@@ -806,6 +810,7 @@ mod tests {
 
             match &*self.response.lock().await {
                 MockResponse::Success(output) => Ok(ToolCallResult {
+            _stop: Option<&swage_tool::call_stop::CallStop>,
                     output: output.clone(),
                     duration_ms: 0,
                     error: None,
