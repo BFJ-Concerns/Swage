@@ -429,6 +429,70 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_publishes_its_endpoint_and_key_when_the_cache_write_fails() {
+        let _key = crate::secret::tests::with_secret_env().await;
+        let (state, home) = configured("http://127.0.0.1:65535/v1").await;
+        let endpoint = state.active_config().providers.entries["local"].clone();
+        let keys = ProviderKeys::new(&state.secret_manager);
+        follow_listing(
+            &state,
+            &keys,
+            state.listing_reads.begin(),
+            "local",
+            &endpoint,
+            &[DiscoveredModel {
+                id: "listed".into(),
+                listed: ListedCapabilities::default(),
+            }],
+        )
+        .await
+        .unwrap();
+        let cache = swage_config::ModelListings::path(home.path());
+        std::fs::remove_file(&cache).unwrap();
+        std::fs::create_dir(&cache).unwrap();
+
+        let mut request =
+            super::super::saved_document(&crate::settings::load_settings(&state).await.unwrap());
+        let replacement = "http://127.0.0.1:65534/v1";
+        let key = "new-test-provider-key";
+        let provider = request.providers.get_mut("local").unwrap();
+        provider.base_url = Some(replacement.into());
+        provider.api_key = Some(key.into());
+        let mut events = state.broadcast.subscribe();
+
+        let error = crate::settings::save_settings(&state, request)
+            .await
+            .unwrap_err();
+        let reloaded = swage_config::load_running_config_from(home.path()).unwrap();
+        let saved = &reloaded.providers.entries["local"];
+        let active = state.active_config();
+        assert_eq!(saved.base_url.as_deref(), Some(replacement));
+        assert_eq!(&active.providers.entries["local"], saved);
+        assert!(!active.models.entries.contains_key("local/listed"));
+        let reference = saved.api_key_secret_ref.as_deref().unwrap();
+        let credential = state.secret_manager.resolve(reference).await.unwrap();
+        assert_eq!(credential.value, key);
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+            matches!(
+                event,
+                swage_protocol::client::websocket::ServerEvent::SettingsChanged
+            )
+        }));
+        let audit = state.storage.list_audit_events().await.unwrap();
+        assert!(audit.iter().any(|event| {
+            event.entity_kind == "model_provider"
+                && event.entity_id == "local"
+                && event.metadata["new_state"]["providers"]["local"]["base_url"]
+                    == "http://127.0.0.1:65534"
+        }));
+        assert!(
+            error
+                .message()
+                .contains("model listing cache could not be written")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cancelled_save_finishes_publication_after_the_first_write() {
         let (state, home) = configured("http://127.0.0.1:65535/v1").await;
         let endpoint = state.active_config().providers.entries["local"].clone();

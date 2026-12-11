@@ -1278,12 +1278,20 @@ pub(super) async fn change_catalogue_on_publish(
         if write_settings {
             write_config_atomically(&path, &body).await?;
         }
-        if listings_changed {
-            write_config_atomically(
+        let mut listing_write_error = None;
+        if listings_changed
+            && let Err(error) = write_config_atomically(
                 &swage_config::ModelListings::path(&state.config_root),
                 &runtime_config.models.listings.to_json(),
             )
-            .await?;
+            .await
+        {
+            if !write_settings {
+                return Err(error);
+            }
+            // The file now names the new settings. Publish them and their
+            // credentials even if the derived cache could not be replaced.
+            listing_write_error = Some(error);
         }
         let cleanup = if previous_keys
             .iter()
@@ -1401,6 +1409,12 @@ pub(super) async fn change_catalogue_on_publish(
                     failed_credentials.join(", ")
                 ),
             ));
+        }
+        if let Some(error) = listing_write_error {
+            return Err(ApiError::internal(format!(
+                "Settings saved and applied, but the model listing cache could not be written: {}",
+                error.message()
+            )));
         }
         Ok(response)
     }.with_current_subscriber())
