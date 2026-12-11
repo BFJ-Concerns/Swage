@@ -2340,7 +2340,10 @@ user and password in its address, and in the address you configured each
 query value and each path segment that holds a digit or a symbol, or a
 run of letters longer than a word (a segment that reads as words, such as
 `deployments` or `my-deployment`, is a route, not a key), which are also masked wherever the address is
-recorded or a reply or error repeats them. A value shorter than eight bytes — a
+recorded or a reply or error repeats them. A secret the gateway delivered
+to a wrapper deciding on the request is masked in the reply every wrapper
+reads, its own included, so an endpoint that echoes it shows it to none.
+A value shorter than eight bytes — a
 placeholder key such as `EMPTY` or `ollama` — is too short to mask safely,
 since ordinary text matches it: it is withheld as the credential header it
 travels in and is not looked for anywhere else. Continuing, or returning
@@ -2357,9 +2360,10 @@ handed `end` when the reply was read to its end, and `unfinished` when the
 call ended any other way: the request could not be sent, another wrapper
 stopped it, a handler answered something that is not a decision, the reply
 failed, or whoever made the call went away. A wrapper that stopped the
-reply itself is handed neither, and nor is one whose program has since
-ended, which lets go of the call's state with it, or whose gateway is
-shutting down. Body parts reach the wrappers in reverse placement order,
+reply at its head or a body part is handed `unfinished` too, since it had
+no `end`; one that stopped it at `end` is handed nothing more. Nor is
+anything handed to a wrapper whose program has since ended, which lets go
+of the call's state with it, or whose gateway is shutting down. Body parts reach the wrappers in reverse placement order,
 each handed the bytes the wrapper nearer the endpoint passed on. The exact
 shapes are the `plugin-provider-call` schema
 under `crates/swage-protocol/schema/`.
@@ -2415,9 +2419,11 @@ Nothing the gateway serves makes, replaces or writes the file: no settings
 route, no control in Settings, and no file tool, by the file's own name or
 another, even with the data root itself granted. A sandboxed command that
 is granted the data root sees the file read-only, mounted from the file
-the gateway opened as it started, and is not started while the file is
-missing or is anything but a regular file with one name; a restart writes
-a missing one again. Changing which file the path names takes effect at
+the gateway opened and checked as it started, whatever the path has since
+come to name; the entry is not checked again at each launch. An edit made
+to that same file in place shows to the next command, while the gateway
+acts on the placement it read until it restarts. A restart checks the
+entry again, and writes a missing one. Changing which file the path names takes effect at
 the next start. To place or remove a wrapper, edit the file at the machine
 and restart Swage. **Settings → Providers** shows where the file is and
 what it places, in order, or that it places nothing.
@@ -2446,7 +2452,10 @@ as the provider gave it, and it is not sent again. A wrapper with no
 `reply` handler leaves the adapter to finish reading as it would with no
 wrapper. A handler that throws, is stopped at a limit or answers something
 that is not a decision stops the call with a reason that names the wrapper
-and keeps the script's own error for the gateway's log. A stopped call is
+and keeps the script's own error for the gateway's log. A wrapper placed
+as one of several variants at a location is named by that location alone,
+so that a conversation is not told which variant serves it; the record
+names the plugin. A stopped call is
 not retried and no other provider is tried in its place. A turn it stops
 fails with the reason shown in the conversation — a `veto` reason as the
 wrapper wrote it — and `swage.complete` hands the plugin that asked a
@@ -2459,9 +2468,13 @@ turn. A rewrite a wrapper answers is recorded as it is answered, as
 wrapper's answer and before the request leaves, it commits a
 `provider_call_rewritten` event for each accepted rewrite, with the body
 that wrapper passed on where it replaced the body and the headers it set,
-and, for a turn's attempt, the request as it is ready to send; the turn
-inspector joins that record to the attempt by its id, and the attempt's
-outcome says whether the request was sent. Where that write fails the
+and, for a turn's attempt, a `provider_call_leaving` event holding the
+request as it is ready to send; the turn inspector joins that record to
+the attempt by its id. The attempt's outcome is `not_sent` where the
+request never reached the transport. A Stop once the transport has it
+records `interrupted`, which does not say whether the request reached the
+endpoint: the wrapper's `provider_call_stopped` or
+`provider_call_abandoned` event says how far the call got. Where that write fails the
 request is not sent. A request a wrapper let go unchanged leaves a
 `provider_call_admitted` event, so every call a placed wrapper stood
 around is recorded against the revision that decided it.

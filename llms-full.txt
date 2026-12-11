@@ -2461,6 +2461,12 @@ reads.
 
 For credentials sent over `http://` to a non-loopback address,
 `plaintext_credentials` applies to provider requests and model discovery.
+A credential is a configured key or one the base URL carries
+(`call_wrapper::address_carries_key`): a user or password, a query value
+of at least eight bytes, or a path segment with a run of twenty or more
+letters and digits and no separator. A route such as
+`deployments/gpt-4o-mini` carries none, though `address_credentials`
+still masks it where it is recorded.
 The provider form under **Settings → Providers** exposes the policy as
 **Plaintext credentials**.
 
@@ -4145,7 +4151,10 @@ header's values are joined with `, `. The URL carries the endpoint origin
 alone. Credential headers and sensitive values are withheld. Other
 headers and body bytes are shown with known transport credential values
 masked, as written or with JSON escapes standing for their characters
-(`call_wrapper::credential_values`, `redact`): credential headers, the
+(`call_wrapper::credential_values`, `redact`); the reply is read with the
+values a wrapper's admission names in `Admitted::credentials` masked too,
+which the gateway fills with every secret it delivered to a request
+handler: credential headers, the
 address's user and password as written and decoded, and
 `address_credentials` of the configured address `send` is given — each
 query value, and each path segment that does not read as words
@@ -4159,8 +4168,8 @@ which `request_destination`, `failure_text`, a successful reply's JSON
 masked the same way (`call_wrapper::address_masked`). A value shorter than `SHORTEST_MASKED` (8) bytes is
 withheld as its header only and not searched for. Continuing or returning the visible body bytes unchanged passes
 the original. A change to a masked body or reply part stops the call. Such a refusal
-is told to the call's reader with what was refused
-(`ReplyReader::refused`, `RefusedRewrite`), which records
+ends the attempt's watch with what was refused (`EndCause::Refused` and its
+`RewriteTarget`), and `CallWatch::over` records
 `provider_call_stopped` against the wrapper that made the refused change —
 the last to set the refused header, the last to change the body, or the
 first to change the bytes of the refused reply part (a rewrite that passes
@@ -4181,16 +4190,22 @@ with the body a wrapper replaced it with (`as_sent`). A vetoed request,
 one withdrawn before it left, or one whose address never resolved or whose
 endpoint refused the connection, is never recorded as sent; one withdrawn
 after it reached an endpoint is stopped as sent (`SendError::Withdrawn`
-with `sent: true`), and no later redirect is followed for it: a streaming adapter that fails before its request left
+with `sent: true`), which the retry layer settles as interrupted where the
+stream's own withdrawal token is cancelled, as the turn does, and no later redirect is followed for it: a streaming adapter that fails before its request left
 says so with `StreamChunk::ProviderRequestNotSent`
 (`call_wrapper::StreamDeparture`), and the retry layer records that attempt
-as not sent. A streaming adapter's request starts held:
+as not sent. A streaming adapter's request starts held, the plugin-translated
+adapter's included (`call_wrapper::Marked`):
 `StreamChunk::ProviderRequestHeld` hands the turn a
 `swage_core::RequestDeparture` that the transport marks the moment it is
 handed the request (`Departing::marks`, set in `transmit`), so a Stop reads
 it directly and records the attempt as not sent only where it is still
 unmarked (`settle_attempt_on_stop`); one stopped after the hand-off,
-whether or not a connection was yet open, is recorded as interrupted. The
+whether or not a connection was yet open, is recorded as interrupted. A
+person's Stop withdraws the turn's provider calls before it records its
+questions (`OwnedTurn::provider_withdrawal`, handed to the agent as
+`TurnRequest::provider_withdrawal`), and a withdrawn round reads nothing
+more and waits for the turn's cancellation. The
 inspector shows a rewritten request as it left.
 Request rewrites that set a protected credential, routing, connection,
 framing or masked header stop before the request is sent. A package with
