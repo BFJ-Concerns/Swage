@@ -30,7 +30,7 @@ use swage_provider::LlmProvider;
 use swage_storage::{
     SqliteStorage,
     model::{NewThread, NewTurn, TurnState},
-    store::{ProviderRoundStore, SessionStore, ThreadStore, TurnStore},
+    store::{ProviderRoundStore, SessionStore, ThreadStore, ToolCallStore, TurnStore},
 };
 
 use crate::support::{CapturingProvider, live_http_json, scratch_tempdir, start_live_server};
@@ -1277,8 +1277,35 @@ async fn an_interrupted_turn_keeps_its_tool_calls_after_restart() {
     assert_eq!(status_of("call-shell"), "interrupted");
 }
 
+struct WaitingTool(Arc<tokio::sync::Notify>);
+
+#[async_trait::async_trait]
+impl swage_gateway::tool::Tool for WaitingTool {
+    fn name(&self) -> &str {
+        "wait"
+    }
+
+    fn description(&self) -> &str {
+        "Waits until cancelled."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    async fn execute(
+        &self,
+        _params: Value,
+        _context: &dyn swage_tool::context::ToolContext,
+    ) -> Result<Value, swage_core::ToolError> {
+        self.0.notify_one();
+        std::future::pending().await
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn shutdown_audits_the_running_turns_reason() {
+async fn shutdown_audits_why_the_turn_and_its_running_tool_were_interrupted() {
+    let tool_started = Arc::new(tokio::sync::Notify::new());
     let (chunks, receiver) = tokio::sync::mpsc::channel(10);
     let storage = Arc::new(SqliteStorage::in_memory().unwrap());
     let state = AppState::for_test(
@@ -1286,7 +1313,9 @@ async fn shutdown_audits_the_running_turns_reason() {
         storage.clone(),
         Arc::new(ChannelProvider::new("channel-model", vec![receiver])),
         swage_config::ResolvedConfig::default(),
-        swage_gateway::tool::ToolDispatcher::allow_all(vec![]),
+        swage_gateway::tool::ToolDispatcher::allow_all([
+            Arc::new(WaitingTool(tool_started.clone())) as Arc<dyn swage_gateway::tool::Tool>,
+        ]),
         None,
     );
     let router = build_router(state.clone());
@@ -1301,16 +1330,24 @@ async fn shutdown_audits_the_running_turns_reason() {
     )
     .await;
     chunks
-        .send(StreamChunk::Delta {
-            content: "Working".into(),
+        .send(StreamChunk::ToolUse {
+            call_id: "wait-1".into(),
+            name: "wait".into(),
+            arguments: json!({}),
         })
         .await
         .unwrap();
+    chunks
+        .send(StreamChunk::Done {
+            finish_reason: None,
+        })
+        .await
+        .unwrap();
+    drop(chunks);
     ws_recv_uncorrelated_request(&mut read, "Keep working").await;
-    assert_eq!(
-        ws_recv_until(&mut read, |event| event["type"] == "token").await["content"],
-        "Working"
-    );
+    tokio::time::timeout(Duration::from_secs(5), tool_started.notified())
+        .await
+        .expect("the tool reached execution");
     let thread = storage
         .list_by_session(session_id.parse().unwrap())
         .await
@@ -1322,6 +1359,13 @@ async fn shutdown_audits_the_running_turns_reason() {
         .unwrap()
         .remove(0);
     assert_eq!(turn.state, TurnState::Processing);
+
+    let call = storage
+        .list_tool_calls_by_turn(turn.id)
+        .await
+        .unwrap()
+        .remove(0);
+    assert!(call.status.is_none());
 
     swage_gateway::shutdown::shutdown_active_turns(&state).await;
 
@@ -1349,6 +1393,26 @@ async fn shutdown_audits_the_running_turns_reason() {
         .expect("the audit contains the interruption");
     assert_eq!(interrupted["metadata"]["from_state"], "processing");
     assert_eq!(interrupted["metadata"]["reason"], reason);
+
+    let (status, audit) = http(
+        &router,
+        "GET",
+        &format!(
+            "/api/operator/audit-events?entity_kind=tool_call&entity_id={}",
+            call.id
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let [event] = audit["events"].as_array().unwrap().as_slice() else {
+        panic!("expected a single settlement event for the call: {audit}");
+    };
+    assert_eq!(event["metadata"]["status"], "interrupted");
+    assert_eq!(event["metadata"]["reason"], reason);
+    assert_eq!(
+        event["metadata"]["result"],
+        swage_storage::store::INTERRUPTED_TOOL_RESULT
+    );
 }
 
 /// Proves: cancellation aborts the LLM stream, a cancelled event is sent,

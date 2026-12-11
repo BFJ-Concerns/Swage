@@ -1471,6 +1471,14 @@ CREATE TRIGGER trg_tool_calls_settled_audit
                 'display_summary', NEW.display_summary,
                 'arguments', NEW.arguments,
                 'result', NEW.result,
+                -- The call's outcome can be unknown even when the reason
+                -- its turn cut it off is known.
+                'reason', CASE WHEN NEW.status = 'interrupted' THEN (
+                    SELECT CASE
+                        WHEN state IN ('interrupted', 'failed') THEN failure_message
+                        WHEN state IN ('refused', 'incomplete') THEN provider_ending_reason
+                    END FROM turns WHERE id = NEW.turn_id
+                ) END,
                 'truncated', NEW.truncated <> 0,
                 'admitted_as', CASE WHEN NEW.admitted_tool IS NULL THEN NULL
                     ELSE json_object(

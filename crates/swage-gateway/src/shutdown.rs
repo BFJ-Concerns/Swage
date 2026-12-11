@@ -107,6 +107,7 @@ pub async fn shutdown_active_turns(state: &AppState) {
                     session_id,
                     turn_id,
                     swage_storage::TurnState::Cancelled,
+                    None,
                 )
                 .await
                 .map(|_| ())
@@ -219,50 +220,23 @@ async fn recover_orphaned_turns_with_lifetime(
                     let delegating = turn.parent_turn_id.is_none()
                         && (turn.state == TurnState::Delegating || turn.resume_delegation);
                     if delegating {
-                        delegating_parents.push((session.clone(), turn.clone()));
-                    }
-
-                    // A settlement may have failed after a turn completed;
-                    // otherwise an outstanding call was cut off. Replay the
-                    // explanation that matches the persisted turn state.
-                    let ending = if turn.state.is_terminal() {
-                        &turn.state
-                    } else {
-                        &TurnState::Interrupted
-                    };
-                    let (result, status) = swage_storage::store::started_call_settlement(ending);
-                    storage
-                        .settle_started_tool_calls(turn.id, result, status)
-                        .await?;
-                    // A drain cut off before its turn admitted the queued
-                    // messages leaves them unadmitted — whether the turn is
-                    // still open or shutdown already ended it — and their
-                    // accounts say so rather than wait on a turn that has
-                    // ended. A delegating turn admitted its input before it
-                    // delegated.
-                    if !delegating {
-                        storage
-                            .settle_queued_input(
-                                turn.id,
-                                swage_storage::QueuedInputAdmission::Unreached,
-                            )
-                            .await?;
-                    }
-                    if turn.state.is_terminal() && !delegating {
+                        recovered_turns += 1;
+                        delegating_parents.push((session.clone(), turn));
                         continue;
                     }
-                    recovered_turns += 1;
 
-                    warn!(
-                        agent_id = %turn.agent_id,
-                        turn_id = %turn.id,
-                        thread_id = %turn.thread_id,
-                        "Recovered orphaned turn from a previous shutdown"
-                    );
+                    // A drain cut off before admitting queued messages leaves
+                    // them unadmitted, including if shutdown already ended it.
+                    storage
+                        .settle_queued_input(
+                            turn.id,
+                            swage_storage::QueuedInputAdmission::Unreached,
+                        )
+                        .await?;
 
-                    // Enqueueing the continuation consumes the delegation
-                    // recovery mark. Until then the turn remains recoverable.
-                    if !delegating {
+                    let ending = if turn.state.is_terminal() {
+                        turn.state
+                    } else {
                         storage
                             .end_turn_with_reason(
                                 turn.id,
@@ -270,7 +244,16 @@ async fn recover_orphaned_turns_with_lifetime(
                                 TURN_RECOVERY_REASON,
                             )
                             .await?;
-                    }
+                        recovered_turns += 1;
+                        warn!(
+                            agent_id = %turn.agent_id,
+                            turn_id = %turn.id,
+                            thread_id = %turn.thread_id,
+                            "Recovered orphaned turn from a previous shutdown"
+                        );
+                        TurnState::Interrupted
+                    };
+                    settle_recovered_calls(storage, turn.id, &ending).await?;
                 }
             }
         }
@@ -282,6 +265,20 @@ async fn recover_orphaned_turns_with_lifetime(
     }
 
     Ok(recovered_turns)
+}
+
+// The ending is durable before calls settle so their audit entries can
+// include its reason. A later startup retries any settlement left unfinished.
+async fn settle_recovered_calls(
+    storage: &dyn Storage,
+    turn_id: uuid::Uuid,
+    ending: &TurnState,
+) -> Result<(), StorageError> {
+    let (result, status) = swage_storage::store::started_call_settlement(ending);
+    storage
+        .settle_started_tool_calls(turn_id, result, status)
+        .await?;
+    Ok(())
 }
 
 /// Why an incomplete child stopped, as its own record says: the ending
@@ -908,7 +905,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn recovery_settles_started_calls_on_terminal_turns() {
+    async fn recovery_audits_why_started_calls_could_not_report() {
         use swage_storage::model::NewToolCall;
         use swage_storage::store::ToolCallStore;
         let (storage, thread_id) = make_sqlite_with_thread().await;
@@ -916,6 +913,7 @@ mod tests {
             TurnState::Completed,
             TurnState::Cancelled,
             TurnState::Interrupted,
+            TurnState::Processing,
         ] {
             let turn = storage
                 .create_turn(NewTurn {
@@ -948,7 +946,14 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            storage.update_turn_state(turn.id, state).await.unwrap();
+            match state {
+                TurnState::Interrupted => storage
+                    .interrupt_turn_for_shutdown(turn.id, TURN_SHUTDOWN_REASON)
+                    .await
+                    .unwrap(),
+                TurnState::Processing => {}
+                _ => storage.update_turn_state(turn.id, state).await.unwrap(),
+            }
         }
         assert_eq!(
             recover_orphaned_turns(
@@ -958,8 +963,9 @@ mod tests {
             )
             .await
             .unwrap(),
-            0
+            1
         );
+        let mut interruption_reasons = Vec::new();
         for turn in storage.list_turns_by_thread(thread_id).await.unwrap() {
             let call = storage
                 .list_tool_calls_by_turn(turn.id)
@@ -995,7 +1001,32 @@ mod tests {
                 "replay must explain the missing result for {:?}",
                 turn.state
             );
+            let events = swage_storage::AuditStore::list_audit_events_filtered(
+                &*storage,
+                swage_storage::model::AuditEventFilter {
+                    entity_kind: Some("tool_call".into()),
+                    entity_id: Some(call.id.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let [event] = events.as_slice() else {
+                panic!("expected one call settlement event: {events:?}");
+            };
+            if turn.state == TurnState::Interrupted {
+                let reason = event.metadata["reason"].as_str().unwrap();
+                assert_eq!(turn.failure_message.as_deref(), Some(reason));
+                assert_interruption_audit(&storage, turn.id, reason).await;
+                interruption_reasons.push(reason.to_owned());
+            } else {
+                assert!(event.metadata["reason"].is_null());
+            }
         }
+        interruption_reasons.sort_unstable();
+        let mut expected = [TURN_RECOVERY_REASON, TURN_SHUTDOWN_REASON];
+        expected.sort_unstable();
+        assert_eq!(interruption_reasons, expected);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1851,6 +1882,8 @@ mod tests {
         .await
         .expect("SQLite recovery must enqueue the chat continuation");
 
+        assert_interruption_audit(&storage, original.turn.id, TURN_RECOVERY_REASON).await;
+
         let queued = storage.list_queued_turn_inputs(session_id).await.unwrap();
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].origin, MessageOrigin::Delegation);
@@ -2208,6 +2241,8 @@ mod tests {
             .await
             .unwrap();
 
+        assert_interruption_audit(&storage, parent.id, TURN_SHUTDOWN_REASON).await;
+
         let queued = storage
             .list_queued_turn_inputs(thread.session_id)
             .await
@@ -2316,13 +2351,13 @@ mod tests {
     /// delegating is left to its own recovery: its children's fates reach
     /// the record, and no continuation is queued beside the run's or the
     /// call's own.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn recovery_queues_no_continuation_for_an_automations_delegating_turn() {
         use swage_core::MessageKind;
         use swage_storage::model::NewAgentMessage;
         use swage_storage::store::{AgentMessageStore, TurnQueueStore};
 
-        let storage = Arc::new(MockStorage::new());
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
         let topic = storage.general_scope().await.unwrap();
         let session = storage
             .create_session(NewSession {
@@ -2429,6 +2464,7 @@ mod tests {
             storage.get_turn(parent.id).await.unwrap().unwrap().state,
             TurnState::Interrupted
         );
+        assert_interruption_audit(&storage, parent.id, TURN_RECOVERY_REASON).await;
     }
 
     /// A middle tier of a nested delegation — a delegating turn that is
@@ -2927,6 +2963,32 @@ mod tests {
 
     /// Helper: create an in-memory SqliteStorage with a single session and
     /// thread, returning `(storage, thread_id)`.
+    async fn assert_interruption_audit(
+        storage: &swage_storage::SqliteStorage,
+        turn_id: Uuid,
+        reason: &str,
+    ) {
+        let events = swage_storage::AuditStore::list_audit_events_filtered(
+            storage,
+            swage_storage::model::AuditEventFilter {
+                entity_kind: Some("turn".into()),
+                entity_id: Some(turn_id.to_string()),
+                event_kind: Some("state_transition".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let interruptions: Vec<_> = events
+            .iter()
+            .filter(|event| event.metadata["to_state"] == "interrupted")
+            .collect();
+        let [event] = interruptions.as_slice() else {
+            panic!("expected one interruption: {events:?}");
+        };
+        assert_eq!(event.metadata["reason"], reason);
+    }
+
     async fn make_sqlite_with_thread() -> (Arc<swage_storage::SqliteStorage>, uuid::Uuid) {
         use swage_storage::model::{NewSession, NewThread};
         use swage_storage::store::{SessionStore, TopicStore};
@@ -3063,6 +3125,13 @@ mod tests {
         let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
         assert_eq!(turn.state, TurnState::Interrupted);
 
+        assert_interruption_audit(
+            &storage,
+            turn_id,
+            "approval timed out during gateway downtime",
+        )
+        .await;
+
         assert_eq!(counts.rejected_by_timeout, 0);
         assert_eq!(counts.interrupted_by_timeout, 1);
     }
@@ -3100,9 +3169,48 @@ mod tests {
             );
             let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
             assert_eq!(turn.state, TurnState::Interrupted);
+            assert_interruption_audit(
+                &storage,
+                turn_id,
+                "the gateway restarted before the question was answered",
+            )
+            .await;
+
             assert_eq!(counts.unanswered_at_restart, 1);
             assert_eq!(counts.rejected_by_timeout, 0);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn expiring_a_turn_question_without_a_waiter_audits_the_timeout() {
+        use swage_storage::ApprovalStore;
+
+        let (storage, thread_id) = make_sqlite_with_thread().await;
+        let (turn_id, approval_id) = seed_approval(
+            &storage,
+            thread_id,
+            Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+            ApprovalTimeoutPolicy::Interrupt,
+        )
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage.clone(),
+            Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all([]),
+            None,
+            root.path().to_path_buf(),
+        );
+        let approval = storage.get_approval(approval_id).await.unwrap().unwrap();
+        let turn = storage.get_turn(turn_id).await.unwrap();
+
+        crate::approval_scope::expire_approval(&state, &approval, turn)
+            .await
+            .unwrap();
+
+        assert_interruption_audit(&storage, turn_id, "approval timed out").await;
     }
 
     /// Empty storage: recovery should succeed and return zero counts.

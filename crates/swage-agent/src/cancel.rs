@@ -1003,6 +1003,29 @@ mod tests {
 
         let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
         assert_eq!(turn.state, TurnState::Interrupted);
+
+        let events = swage_storage::AuditStore::list_audit_events_filtered(
+            storage.as_ref(),
+            swage_storage::model::AuditEventFilter {
+                entity_kind: Some("turn".into()),
+                entity_id: Some(turn_id.to_string()),
+                event_kind: Some("state_transition".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let interruptions: Vec<_> = events
+            .iter()
+            .filter(|event| event.metadata["to_state"] == "interrupted")
+            .collect();
+        let [event] = interruptions.as_slice() else {
+            panic!("expected one interruption: {events:?}");
+        };
+        assert_eq!(
+            event.metadata["reason"],
+            "A shutdown request interrupted the agent."
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

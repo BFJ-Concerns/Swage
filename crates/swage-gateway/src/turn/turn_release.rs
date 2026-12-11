@@ -354,13 +354,21 @@ pub(crate) async fn record_terminal_state(
     session_id: Uuid,
     turn_id: Uuid,
     turn_state: TurnState,
+    interruption_reason: Option<&str>,
 ) -> Result<TurnState, GatewayError> {
     let turn_state = state
         .turn_ownership
         .session(session_id)
         .conclude(turn_id, turn_state)
         .await;
-    write_ending(state, session_id, turn_id, turn_state.clone(), "").await?;
+    if let (TurnState::Interrupted, Some(reason)) = (&turn_state, interruption_reason) {
+        state
+            .storage
+            .end_turn_with_reason(turn_id, TurnState::Interrupted, reason)
+            .await?;
+    } else {
+        write_ending(state, session_id, turn_id, turn_state.clone(), "").await?;
+    }
     let recorded = state.storage.get_turn(turn_id).await?;
     Ok(recorded.map_or(turn_state, |turn| turn.state))
 }
