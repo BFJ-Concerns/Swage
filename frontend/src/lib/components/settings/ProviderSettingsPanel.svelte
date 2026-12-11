@@ -183,10 +183,10 @@
   // What a saved provider's listing names, as the gateway last saved it,
   // models that answer no chat included; the page takes the gateway's
   // count again whenever a listing read changes it.
-  const listedCount = $derived(discoveredFrom === discoverySource(selectedProvider) && discovered
+  const listedCount = $derived(discoverySource(selectedProvider)
     ? selectedProvider in savedProviders
       ? settings.listed_model_counts?.[selectedProvider] ?? null
-      : unsavedListedCount
+      : discoveredFrom === discoverySource(selectedProvider) && discovered ? unsavedListedCount : null
     : null);
   // Discover again after Settings accepts a changed endpoint or credential,
   // and as soon as a first provider is saved, so its models are offered
@@ -467,7 +467,7 @@
   {@const provider = settings.providers[id]}
   <ProviderConfiguration
     {secrets} {secretsError} onretrysecrets={() => void loadSecrets()} {adapters} {adapterListing} {id} index={ix} bind:provider={settings.providers[id]} kindLabel={provider.protocol === "openai" && provider.base_url ? "OpenAI compatible" : PROVIDER_KINDS.find((kind) => kind.protocol === provider.protocol)?.label ?? provider.protocol} displayName={providerDisplayName(id)} models={providerModels(id)} {modelEffortChoices}
-    defaultModel={settings.default_model} saved={!!savedProviders[id]} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
+    defaultModel={settings.default_model} automaticDefault={!!settings.default_model_automatic} saved={!!savedProviders[id]} bind:baseUrlDraft={() => baseUrlDrafts[id], (text) => { const { [id]: _dropped, ...rest } = baseUrlDrafts; baseUrlDrafts = text === undefined ? rest : { ...rest, [id]: text }; }} signInState={signInByProvider[id]}
     {deviceCode} selected={selectedProvider === id} discoveryWaiting={selectedProvider === id && discoveryWaitingForSave(id)} query={modelQuery} {listedCount} {isPersisting}
     onremoveprovider={removeProvider} onmanualadd={addManualModel} onremovemodel={removeModel} ondefault={setDefaultModel}
     onselect={selectProvider} onquery={updateModelQuery} onrefresh={refreshModels}

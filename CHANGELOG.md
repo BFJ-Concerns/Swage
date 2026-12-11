@@ -4,6 +4,13 @@ All notable changes to Swage are documented in this file.
 
 ## Unreleased
 
+### Before upgrading
+
+- If an installation default or a diagnosis model uses a listing key that
+  two configured providers could generate, add a model row at that key
+  naming its provider and model ID. Startup requires an unambiguous
+  choice.
+
 ### Added
 
 - A client can submit a turn and follow it on its own WebSocket at

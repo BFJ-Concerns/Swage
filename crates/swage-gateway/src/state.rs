@@ -34,6 +34,28 @@ use crate::{
     telegram::TelegramClient, tool::ToolDispatcher, websocket::ServerEvent,
 };
 
+/// Endpoint limits shared by turn-specific adapters until the live provider
+/// is replaced. In-flight adapters retain the old connection's generation.
+#[derive(Default)]
+pub(crate) struct RouteOutputLimits(
+    Mutex<HashMap<(String, String), Arc<swage_provider::anthropic::StatedOutputLimits>>>,
+);
+
+impl RouteOutputLimits {
+    pub(crate) fn for_endpoint(
+        &self,
+        provider: &str,
+        endpoint: &str,
+    ) -> Arc<swage_provider::anthropic::StatedOutputLimits> {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry((provider.to_owned(), endpoint.to_owned()))
+            .or_default()
+            .clone()
+    }
+}
+
 /// A gate's sender and its claim, retained until the gate settles.
 pub struct ApprovalWaiter {
     pub(crate) sender: Option<oneshot::Sender<ApprovalDecision>>,
@@ -208,6 +230,7 @@ pub struct AppState {
     pub runtime_config: Arc<RwLock<ResolvedConfig>>,
     /// Hot-swapped provider catalogue used by new turns.
     pub runtime_provider: Arc<RwLock<Arc<dyn LlmProvider>>>,
+    route_output_limits: Arc<RwLock<Arc<RouteOutputLimits>>>,
     /// Hot-swapped base tool dispatcher used to build new turn dispatchers.
     pub runtime_tool_dispatcher: Arc<RwLock<Arc<ToolDispatcher>>>,
     /// One long-lived Codex App Server, started lazily by sign-in, discovery,
@@ -431,6 +454,7 @@ impl AppState {
             page_token: Arc::new(crate::page_token::PageToken::generate()),
             runtime_config: Arc::new(RwLock::new(config)),
             runtime_provider: Arc::new(RwLock::new(provider)),
+            route_output_limits: Arc::default(),
             runtime_tool_dispatcher: Arc::new(RwLock::new(tool_dispatcher)),
             browser_runtime,
             codex_supervisor,
@@ -639,10 +663,7 @@ impl AppState {
             .runtime_config
             .write()
             .unwrap_or_else(|error| error.into_inner()) = config;
-        *self
-            .runtime_provider
-            .write()
-            .unwrap_or_else(|error| error.into_inner()) = provider;
+        self.replace_provider(provider);
         *self
             .runtime_tool_dispatcher
             .write()
@@ -663,10 +684,21 @@ impl AppState {
         self.provider_keys_unread.load(Ordering::Acquire)
     }
 
+    pub(crate) fn route_output_limits(&self) -> Arc<RouteOutputLimits> {
+        self.route_output_limits
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
     /// Swap the live provider alone — once installed plugins have loaded
     /// and can serve the provider entries they speak for — leaving the
     /// configuration and tool dispatcher as they are.
     pub fn replace_provider(&self, provider: Arc<dyn LlmProvider>) {
+        *self
+            .route_output_limits
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Arc::default();
         *self
             .runtime_provider
             .write()

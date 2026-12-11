@@ -150,7 +150,7 @@ Each configurable domain is one tool whose name is also its grant and the
 | Tool | Actions | Changes |
 |---|---|---|
 | `agent_definition` | see [Creating and editing definitions](#creating-and-editing-definitions) | Authored definitions, global or the conversation's topic |
-| `model_provider` | `list`; `update` with `provider`, `model` and at least one of `default_effort` (a level or `null` to clear), `reasoning_replay` (`off`, `tool_rounds`, `every_request`, or `null` to clear the model's own value so its listing's value, else the provider's default, applies; refused for a `codex` or `plugin` provider), `accepts_supplied_reasoning` and `drops_earlier_reasoning` (`true`, `false`, or `null` to clear the model's own answer, so that for `accepts_supplied_reasoning` false applies where the listing says the model does not reason, and otherwise the protocol's default; refused for no protocol), `reads_images` and `supports_tools` (`true`, `false`, or `null` to clear the model's own answer so its listing's value, else the protocol's default, applies; `reads_images = true` refused for a provider whose protocol cannot carry images, and on such a protocol `ModelEndpointConfig::reads_images` answers `false` before consulting either) and `make_default: true` | The install's providers and models. `list` and `update` give each model's `context_window`, `output_limit`, `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `reads_images` and `supports_tools` in force, each with a `<name>_source` (`model`, `listing` or `protocol_default`; null where no source gives a value), its own `capabilities`, and `missing_from_listing` when the provider's listing no longer names it. A `default_effort` level set or changed on a model served no effort control is refused, naming the model, with none of the call's settings applied (`unserved_new_default_efforts`, `settings.rs`); a level the model already had is kept, and clearing one is never refused. A model on a provider whose protocol is `codex` or `plugin` is given as `off` from `protocol_default`, and an `update` carrying `reasoning_replay` for it, `null` included, is refused as a validation error with none of the call's settings applied and no change recorded. An `update` naming several settings is recorded as `update_model_settings`, one naming a single setting under that setting's action. Adding providers or models, endpoints and credentials stay in Settings; no credential is returned or accepted. |
+| `model_provider` | `list`; `update` with `provider`, `model` and at least one of `default_effort` (a level or `null` to clear), `reasoning_replay` (`off`, `tool_rounds`, `every_request`, or `null` to clear the model's own value so its listing's value, else the provider's default, applies; refused for a `codex` or `plugin` provider), `accepts_supplied_reasoning` and `drops_earlier_reasoning` (`true`, `false`, or `null` to clear the model's own answer, so that for `accepts_supplied_reasoning` false applies where the listing says the model does not reason, and otherwise the protocol's default; refused for no protocol), `reads_images` and `supports_tools` (`true`, `false`, or `null` to clear the model's own answer so its listing's value, else the protocol's default, applies; `reads_images = true` refused for a provider whose protocol cannot carry images, and on such a protocol `ModelEndpointConfig::reads_images` answers `false` before consulting either) and `make_default: true` | The install's providers and models. `list` and `update` give each model's `context_window`, `output_limit`, `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `reads_images` and `supports_tools` in force, each with a `<name>_source` (`model`, `listing` or `protocol_default`, plus `provider` for an output limit the endpoint stated, or null where no source gives a value), its own `capabilities`, and `missing_from_listing` when the provider's listing no longer names it. A `default_effort` level set or changed on a model served no effort control is refused, naming the model, with none of the call's settings applied (`unserved_new_default_efforts`, `settings.rs`); a level the model already had is kept, and clearing one is never refused. A model on a provider whose protocol is `codex` or `plugin` is given as `off` from `protocol_default`, and an `update` carrying `reasoning_replay` for it, `null` included, is refused as a validation error with none of the call's settings applied and no change recorded. An `update` naming several settings is recorded as `update_model_settings`, one naming a single setting under that setting's action. Adding providers or models, endpoints and credentials stay in Settings; no credential is returned or accepted. |
 | `topic` | `list`; `update` with `topic_id` and at least one of `name`, `description`, `tags` | A topic's name, description and tags. `tags` and `description` replace the stored value. A rename keeps the topic's `slug` and directory. |
 | `security_settings` | `read`, `save` with `scope` (`install` or `topic`, `topic_id` defaulting to the session's topic) | `sandbox_enabled`, `sandbox_network`, `require_approval`, `access_gate` (install only), `permission_preset`; `null` clears a scope's setting |
 | `session_permission_preset` | `read`; `switch` with `preset` | The calling session's preset, with no confirmation question |
@@ -230,8 +230,8 @@ row has its own `default_effort`. The options are those levels
 (`served_effort(protocol).choices()`), with **On** beside `off` where
 `switch_on` is set (a switch, saved as `switch_on` or kept as the level
 already saved), a first option that clears the row's value (labelled
-`From listing (<level>)` where the listing declares a default, the level
-read as Off or On on a switch, else `No effort`), and the row's own value
+`From listing (<level>)` when a listed default applies to the effective
+choices, with Off or On for a switch, else `No effort`), and the row's own value
 as a disabled `(unavailable)` option when it is not among the levels and
 the control is not a switch (on a switch, a saved level other than `off`
 is the **On** option). It sets the row's `default_effort`.
@@ -2032,14 +2032,16 @@ Settings discovery and a plugin adapter's `models()` both return.
   reads `entries`, so a withheld model is offered nowhere. Validation
   judges every row and refuses a withheld default by name.
 - Writing: `settings::change_catalogue` (behind `change_settings`) edits the
-  Settings document and the listings together, writes `model-listings.json`
-  where the listings changed and then `config.toml` only where the owner's
-  configuration differs from the one on disk (a listing-only change, or a
-  save that changes nothing, leaves the file's bytes and comments as they
-  are), applies and records them. A row served
-  `from_listing` that `sets_nothing_of_its_own` and is not newly named as
-  the owner's default or a diagnosis model is not written; every written
-  row is the owner's. `settle_default_model` decides the default:
+  Settings document and the listings together. It writes `config.toml`
+  before replacing `model-listings.json`, then applies and records the
+  change. A listing-only change or a save that leaves the owner’s settings
+  unchanged preserves the configuration file and its comments. Publication
+  finishes under the configuration lock if the caller
+  disconnects. The gateway matches listing rows by catalogue key, provider
+  ID and upstream model ID. It omits a matched row from the file while it
+  sets nothing of its own and the save names it as neither the owner's
+  default nor a diagnosis model. Every row in the file belongs to the
+  owner. `settle_default_model` decides the default:
   `default_model_automatic` on the wire (`SettingsResponse`,
   `SaveSettingsRequest`, `ModelCatalogueBaseline`) leaves it to Swage, but
   a `default_model` other than the one in force is the owner's pick; an
@@ -2048,19 +2050,22 @@ Settings discovery and a plugin adapter's `models()` both return.
   is on disk where the save's rows serve it (an offered row, and an
   unambiguous key where the row is the listing's), else cleared. `save_settings` sets `providers.default` from the default's
   row only when the page picked the default. Diagnosis settings are judged
-  by `diagnosis_models_the_save_breaks` against what the save changes (a
-  newly named model must be offered; an offered one it names must not be
-  switched off); load validation's `context.diagnosis_*` problems are not
-  applied to a save. `ModelListings::retain_current` drops a listing whose provider
+  by `diagnosis_models_the_save_breaks` against the running and on-disk
+  configuration. A newly named model must be offered. The save refuses an
+  edit that makes an existing diagnosis choice ambiguous, switches it off
+  or removes its owner row or alias. `ModelListings::retain_current` drops a listing whose provider
   is gone or reaches another endpoint.
 - Output limit: `turn::model_output_limit` is the one rule (caller or
   preset → own → listed → adapter), used by `output_limit_for_model` for a
   turn and by `model_provider`'s `InForce::of`, which takes the adapter's
   answer from `startup::adapter_output_limit` (the running provider where
-  `runtime_serves_route` holds, else `documented_output_limit`) and reports
-  `provider` where that differs from the documented figure. The Anthropic
-  adapter keeps limits an endpoint stated (`StatedOutputLimits`, in memory
-  only) over its documented table.
+  `runtime_serves_route` holds, otherwise the endpoint's learned limit or
+  `documented_output_limit`) and reports `provider` where that differs
+  from the documented figure. The Anthropic adapter keeps limits an
+  endpoint stated in memory over its documented table. Turn-specific
+  adapters share these limits by endpoint until the running provider is
+  replaced. The provider-visible turn record takes the sent limit from the
+  attempt when a resend changes it.
 - Scope-file guard: `settings/scope_files.rs::files_refused_after` runs on a
   protocol change or a provider's or model's removal, walks
   `swage_config::discover`/`discover_agents`, and reports each
@@ -2071,8 +2076,9 @@ Settings discovery and a plugin adapter's `models()` both return.
   `CapabilitySource` `model`/`listing`/`protocol_default`; `ModelAnswer`
   carries `source`): `context_window_in_force`, `output_limit_in_force`,
   `default_effort_in_force(protocol)` (a listing's on/off default only
-  where the switch is what `served_effort` serves; callers holding a
-  catalogue entry use `ResolvedConfig::model_default_effort`),
+  where the switch is what `served_effort` serves, and a named default only
+  when the effective choices serve its level; callers holding a catalogue
+  entry use `ResolvedConfig::model_default_effort`),
   `declared_effort`, `effort_parameters`,
   `served_effort`, `reasoning_replay_in_force` (listing before the drawn
   session variant), `reads_images`, `supports_tools`. Load validation checks

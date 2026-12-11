@@ -11,6 +11,7 @@
     models: [string, ModelSettings][];
     modelEffortChoices: SettingsResponse["model_effort_choices"];
     defaultModel: string;
+    automaticDefault: boolean;
     codexUsable: boolean;
     /** Whether the gateway also reads the listing as it starts and every hour, as it does for every provider but Codex. */
     listingReadOnItsOwn: boolean;
@@ -36,7 +37,7 @@
     onrefresh: (id: string) => void;
   }
 
-  let { providerId, providerName, models, modelEffortChoices, defaultModel, codexUsable, listingReadOnItsOwn, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, carriesImages, readsImages, supportsTools, selected, query, listedCount, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh }: Props = $props();
+  let { providerId, providerName, models, modelEffortChoices, defaultModel, automaticDefault, codexUsable, listingReadOnItsOwn, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, carriesImages, readsImages, supportsTools, selected, query, listedCount, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh }: Props = $props();
 
   /** The provider's rows a search names by model id, listed name or catalogue key. */
   const shownModels = $derived.by(() => {
@@ -148,7 +149,7 @@
         </div>
         <div class="opt-row row-actions">
           <label class="model-offered" title={defaultModel === modelKey ? "Whether this model is offered wherever a model is chosen. Switching the default off makes another offered model the default, or leaves none where no other is offered." : "Whether this model is offered wherever a model is chosen."}><input type="checkbox" checked={offered} aria-label={`Offer ${modelKey}`} onchange={(event) => { model.offered = event.currentTarget.checked; }} /><span>Offered</span></label>
-          <button type="button" class="opt" class:active={defaultModel === modelKey} disabled={!codexUsable || !offered || defaultModel === modelKey} onclick={() => ondefault(modelKey)}>{defaultModel === modelKey ? "Default" : "Use"}</button>
+          <button type="button" class="opt" class:active={defaultModel === modelKey} disabled={!codexUsable || !offered || (defaultModel === modelKey && !automaticDefault)} onclick={() => ondefault(modelKey)}>{defaultModel === modelKey ? automaticDefault ? "Make default" : "Default" : "Use"}</button>
           {#if !model.from_listing}<button type="button" class="opt opt-warn" onclick={() => onremove(modelKey)} title={model.missing_from_listing ? "Remove the model and what is set on it." : "Remove what is set on the model. A model the provider's listing names is then offered from the listing as it stands."}>Remove</button>{/if}
         </div>
       </div>

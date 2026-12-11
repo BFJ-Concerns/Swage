@@ -153,6 +153,7 @@ describe("OperatorHistoryPane", () => {
         changes: [
           { path: ["context", "assembly"], label: "Context assembly", prior: "default", new: "compact" },
           { path: ["default_model"], label: "Default model", prior: "sonnet", new: "sol" },
+          { path: ["default_model_automatic"], label: "Default model", prior: true, new: false },
           { path: ["judge", "model"], label: "Judge model", prior: null, new: "unset" },
         ],
         recorded_at: "2026-10-04T10:00:00Z",
@@ -170,6 +171,7 @@ describe("OperatorHistoryPane", () => {
     expect(rows).toEqual([
       ["Context assembly", '"default"', '"compact"'],
       ["Default model", '"sonnet"', '"sol"'],
+      ["Default model", "Chosen by Swage", "Chosen by you"],
       // A setting recorded as null reads unset; the word as a value stays quoted.
       ["Judge model", "unset", '"unset"'],
     ]);

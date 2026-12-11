@@ -58,7 +58,7 @@ pub(super) async fn discover_models(
         models.extend(page.data.into_iter().map(|model| DiscoveredModel {
             id: model.id,
             listed: ListedCapabilities {
-                name: Some(model.display_name),
+                name: super::model_listing::string_value(&model.display_name),
                 ..ListedCapabilities::default()
             },
         }));
