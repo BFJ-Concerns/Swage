@@ -287,27 +287,53 @@ fn websocket_url(address: &str, path: &str) -> Result<String, String> {
 pub struct GatewayTurnFollower(GatewayWebSocket);
 
 impl GatewayTurnFollower {
-    pub async fn submit(
+    /// Connect before submitting, so the caller knows the ID even if the
+    /// socket closes while the submission is being accepted.
+    pub async fn connect(
         address: &str,
         token: Option<&str>,
-        request: swage_protocol::client::turn::SubmitTurnRequest,
-    ) -> Result<Self, ClientError> {
-        use swage_protocol::client::turn_follow::{TURN_FOLLOW_PATH, TurnFollowRequest};
+    ) -> Result<(Self, uuid::Uuid), ClientError> {
+        use swage_protocol::client::turn_follow::{TURN_FOLLOW_PATH, TurnFollowEvent};
 
         let failure = |message: String| ClientError::WebSocketFailed {
             address: address.to_owned(),
             message,
         };
         let url = websocket_url(address, TURN_FOLLOW_PATH).map_err(failure)?;
-        let mut socket = GatewayWebSocket::connect_url(address, &url, token).await?;
+        let mut follower = Self(GatewayWebSocket::connect_url(address, &url, token).await?);
+        match follower.next_event().await? {
+            Some(TurnFollowEvent::Ready { turn_id }) => Ok((follower, turn_id)),
+            _ => Err(failure("gateway did not reserve a submission ID".into())),
+        }
+    }
+
+    pub async fn submit(
+        address: &str,
+        token: Option<&str>,
+        request: swage_protocol::client::turn::SubmitTurnRequest,
+    ) -> Result<Self, ClientError> {
+        let (mut follower, _) = Self::connect(address, token).await?;
+        follower.send_submission(request).await?;
+        Ok(follower)
+    }
+
+    pub async fn send_submission(
+        &mut self,
+        request: swage_protocol::client::turn::SubmitTurnRequest,
+    ) -> Result<(), ClientError> {
+        use swage_protocol::client::turn_follow::TurnFollowRequest;
+
+        let failure = |message: String| ClientError::WebSocketFailed {
+            address: self.0.address.clone(),
+            message,
+        };
         let frame = serde_json::to_string(&TurnFollowRequest::Submit { request })
             .map_err(|error| failure(error.to_string()))?;
-        socket
+        self.0
             .inner
             .send(Message::Text(frame.into()))
             .await
-            .map_err(|error| failure(error.to_string()))?;
-        Ok(Self(socket))
+            .map_err(|error| failure(error.to_string()))
     }
 
     pub async fn next_event(

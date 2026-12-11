@@ -32,8 +32,11 @@
 
   // A recorded value as it stood; a setting held unset, or absent on that
   // side of the change, is recorded as null.
-  function formatValue(value: unknown): string {
+  function formatValue(value: unknown, path: string[]): string {
     if (value == null) return "unset";
+    if (path.length === 1 && path[0] === "default_model_automatic" && typeof value === "boolean") {
+      return value ? "Chosen by Swage" : "Chosen by you";
+    }
     return JSON.stringify(value);
   }
 
@@ -191,7 +194,7 @@
                   <thead><tr><th scope="col">Setting</th><th scope="col">Prior</th><th scope="col">New</th></tr></thead>
                   <tbody>
                     {#each event.changes as change (JSON.stringify(change.path))}
-                      <tr><th scope="row">{change.label}</th><td>{formatValue(change.prior)}</td><td>{formatValue(change.new)}</td></tr>
+                      <tr><th scope="row">{change.label}</th><td>{formatValue(change.prior, change.path)}</td><td>{formatValue(change.new, change.path)}</td></tr>
                     {/each}
                   </tbody>
                 </table>

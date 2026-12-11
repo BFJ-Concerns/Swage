@@ -954,10 +954,18 @@ async fn credential_matching_event_type_preserves_websocket_completion() {
     .await
     .expect("the completion event should arrive");
     assert_eq!(streamed, "literal [REDACTED_SECRET] came back");
-    assert_eq!(
-        client.poll_turn(turn_id).await.unwrap().state.as_str(),
-        "completed"
-    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let poll = client.poll_turn(turn_id).await.unwrap();
+            if poll.state.has_ended() {
+                assert_eq!(poll.state.as_str(), "completed");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the completion audit should settle");
 }
 
 #[tokio::test(flavor = "multi_thread")]

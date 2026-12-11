@@ -370,6 +370,9 @@ impl LlmProvider for RetryProvider {
                 {
                     return;
                 }
+                if tx.is_closed() {
+                    return;
+                }
                 let mut stream = inner.stream(request.clone());
                 let mut output_started = false;
                 let mut pending_chunks = Vec::new();
@@ -1111,6 +1114,7 @@ mod tests {
         call_count: Arc<Mutex<u32>>,
         fail_count: u32,
         error: ProviderError,
+        before_retry_snapshot: Option<Box<dyn Fn() + Send + Sync>>,
     }
 
     impl FailN {
@@ -1119,6 +1123,7 @@ mod tests {
                 call_count: Arc::new(Mutex::new(0)),
                 fail_count,
                 error,
+                before_retry_snapshot: None,
             }
         }
     }
@@ -1127,6 +1132,15 @@ mod tests {
     impl LlmProvider for FailN {
         fn model_id(&self) -> &str {
             "mock"
+        }
+
+        fn provider_request_snapshot(&self, _: &CompletionRequest, _: bool) -> serde_json::Value {
+            if *self.call_count.lock().unwrap() > 0
+                && let Some(pause) = &self.before_retry_snapshot
+            {
+                pause();
+            }
+            serde_json::json!({})
         }
 
         async fn complete(
@@ -1888,6 +1902,38 @@ mod tests {
             1,
             "abandoning the stream during backoff must cancel the retry"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_the_stream_after_admitting_a_retry_prevents_the_request() {
+        let mut inner = FailN::new(1, ProviderError::StreamError("transient".into()));
+        let calls = inner.call_count.clone();
+        let (reached, waiting) = tokio::sync::oneshot::channel();
+        let reached = Mutex::new(Some(reached));
+        let (resume, released) = std::sync::mpsc::channel();
+        let released = Mutex::new(released);
+        inner.before_retry_snapshot = Some(Box::new(move || {
+            reached.lock().unwrap().take().unwrap().send(()).unwrap();
+            released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }));
+        let retry = RetryProvider::new(inner, zero_backoff());
+        let mut stream = retry.stream(completion_req());
+        assert!(matches!(
+            stream.next().await,
+            Some(StreamChunk::ProviderAttempt(_))
+        ));
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(stream);
+        resume.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(*calls.lock().unwrap(), 1);
     }
 
     #[tokio::test]
