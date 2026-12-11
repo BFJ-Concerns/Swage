@@ -950,3 +950,70 @@ async fn a_waiting_request_runs_on_its_admitted_key_or_not_at_all() {
     assert!(error.to_string().contains("'admitted'"), "{error}");
     assert!(captured_request.lock().expect("capture lock").is_none());
 }
+
+/// A turn that a switch to Read-only stops while its admission waits ends
+/// stopped, not failed on the model refusal admission meets afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_stopped_by_an_authority_change_during_admission_ends_stopped() {
+    let (storage, session_id) = make_storage_with_session().await;
+    storage
+        .set_session_selected_model(session_id, Some("switched-off".into()))
+        .await
+        .unwrap();
+    let (provider, _) = CapturingProvider::new(vec![]);
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        crate::test_support::with_mock_provider_entries(catalogue_with_switched_off_model()),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let thread = ThreadStore::list_by_session(storage.as_ref(), session_id)
+        .await
+        .unwrap()
+        .remove(0);
+
+    // Admission waits on the settings while the switch stops the turn.
+    let settings = Arc::clone(&state.config_updates).lock_owned().await;
+    let turn = tokio::spawn({
+        let state = state.clone();
+        async move {
+            crate::turn::process_person_turn(
+                &state,
+                session_id,
+                None,
+                TurnInput::from("hello"),
+                Arc::new(Mutex::new(SubscriptionState::new(true))),
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while storage
+            .list_turns_by_thread(thread.id)
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the turn is claimed");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let switch = tokio::spawn({
+        let state = state.clone();
+        async move {
+            let mut transition = state.session_authority.transition(session_id).await;
+            transition.stop_and_drain().await;
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    drop(settings);
+
+    assert!(turn.await.unwrap().is_err());
+    switch.await.unwrap();
+    let turns = storage.list_turns_by_thread(thread.id).await.unwrap();
+    assert_eq!(turns[0].state, swage_storage::TurnState::Cancelled);
+}

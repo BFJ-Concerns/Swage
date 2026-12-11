@@ -671,7 +671,7 @@ async fn coordinate_turn(
         task_defines_output_retries,
         browser,
         pin_default_model,
-    ) = {
+    ) = match async {
         let _settings = state.config_updates.lock().await;
         let (mut config, output_retries) =
             resolve_turn_admission_config(state, &scope, &session, instructions.as_deref()).await?;
@@ -733,14 +733,32 @@ async fn coordinate_turn(
             .for_turn(session_id.to_string(), &config)
             .await
             .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;
-        (
+        Ok::<_, GatewayError>((
             config,
             model_source,
             selected_model_id,
             output_retries,
             Arc::new(browser),
             pin_default_model,
-        )
+        ))
+    }
+    .await
+    {
+        Ok(admitted) => admitted,
+        Err(error) => {
+            // A change to the session's authority, a switch to Read-only for
+            // one, stops the work admitted to it. A turn it stopped while
+            // admission ran ends stopped, whatever admission met after.
+            if admission.is_stopped_by_transition()
+                && let Some(turn_id) = existing_turn_id
+            {
+                state
+                    .storage
+                    .update_turn_state(turn_id, TurnState::Cancelled)
+                    .await?;
+            }
+            return Err(error);
+        }
     };
 
     // Skill discovery, topic memory loading, and assembly search paths all use
