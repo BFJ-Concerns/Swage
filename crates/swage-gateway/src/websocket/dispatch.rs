@@ -73,7 +73,7 @@ fn spawn_person_turn(
     state: &AppState,
     session_id: Uuid,
     thread_id: Option<Uuid>,
-    input: turn::TurnInput,
+    mut input: turn::TurnInput,
     tx: mpsc::UnboundedSender<ServerEvent>,
 ) {
     let state = state.clone();
@@ -120,11 +120,13 @@ fn spawn_person_turn(
             Err(error) => return send_failed(error),
         };
         // A message that waits takes its choice of model now, as the
-        // conversation's, so the queue runs it on the model it was sent for.
-        if let Some(choice) = input.model_choice.as_deref()
-            && let Err(error) = select_conversation_model(&state, session_id, choice).await
-        {
-            return send_failed(error);
+        // conversation's, and waits holding the key it was sent for, so a
+        // later message's choice does not move it.
+        if let Some(choice) = input.model_choice.take() {
+            match select_conversation_model(&state, session_id, &choice).await {
+                Ok(key) => input.model_choice = Some(key),
+                Err(error) => return send_failed(error),
+            }
         }
         if let Err(error) =
             crate::turn_queue::queue_input(&state, session_id, thread.id, input, found_holding)
@@ -496,7 +498,7 @@ async fn select_conversation_model(
     state: &AppState,
     session_id: Uuid,
     model: &str,
-) -> Result<(), GatewayError> {
+) -> Result<String, GatewayError> {
     let session = state
         .storage
         .get_session(session_id)
@@ -516,10 +518,10 @@ async fn select_conversation_model(
     let key = turn::resolve_offered_model_key(&config, model)?;
     state
         .storage
-        .set_session_selected_model(session_id, Some(key))
+        .set_session_selected_model(session_id, Some(key.clone()))
         .await?;
     crate::service::announce_session_updated(&state.broadcast, session_id);
-    Ok(())
+    Ok(key)
 }
 
 pub(super) fn normalise_selected_model_id(selected_model_id: Option<String>) -> Option<String> {

@@ -72,8 +72,9 @@ pub(crate) enum QueueAttendance {
 
 /// Accept a person's message that cannot start a turn of its own — a turn
 /// holds the session (`found_holding`), or messages already wait — hold it
-/// durably and tell every open view it is queued. Returns the queued view;
-/// the caller answers its client with it.
+/// durably and tell every open view it is queued. A model chosen with the
+/// message, which must be a catalogue key, is the model its turn runs on.
+/// Returns the queued view; the caller answers its client with it.
 pub async fn queue_input(
     state: &AppState,
     session_id: Uuid,
@@ -81,12 +82,13 @@ pub async fn queue_input(
     input: TurnInput,
     found_holding: Option<Uuid>,
 ) -> Result<QueuedMessageView, GatewayError> {
+    let requested_model = input.model_choice.clone();
     queue_input_with_options(
         state,
         session_id,
         thread_id,
         input,
-        None,
+        requested_model,
         None,
         QueueAttendance::Attended,
         found_holding,
