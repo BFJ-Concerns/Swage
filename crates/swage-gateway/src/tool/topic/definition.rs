@@ -4,34 +4,51 @@ use swage_tool::normalisation::IgnoredArguments;
 pub(super) const DESCRIPTION: &str = "List this installation's topics with their current configuration, or change one \
      topic's name, description or tags. A topic is shared context a session can be started \
      in: its memory, its attached workspaces and its own configuration. `list` returns every \
-     topic with its id, name, description, tags, the model its sessions use by default, the \
-     folders attached to it as `workspaces`, its security checks as `security` and, as \
-     `slug`, the name of the directory that holds its memory, files and configuration. \
-     `update` changes the fields it is given on one topic; a field left out keeps its \
-     value. It returns the topic without `workspaces` or `security`, which only `list` \
-     gives.\n\n\
+     topic with its id, name, description and tags; as `effective_default_model`, the model \
+     its sessions use by default; as `workspaces`, the folders attached to it; as \
+     `security`, its security checks, for an agent that is also granted \
+     `security_settings`; and, as `slug`, the name of the directory that holds its memory, \
+     files and configuration. `update` changes the fields it is given on one topic; a field \
+     left out keeps its value. It returns the topic without `workspaces` or `security`, \
+     which only `list` gives.\n\n\
      It applies when the person asks which topics exist, how one is set up, which folders \
      it works in or what its sessions may do without asking, or asks for a topic to be \
      renamed, described or tagged. `list` only reads the security checks. To change a \
      topic's checks or the preset its new sessions start under, or to read the \
      installation's own settings, which no topic's entry holds, use `security_settings`. \
      The agents a topic can choose from are read and changed with `agent_definition`.\n\n\
+     A topic's security checks belong to `security_settings`, so `list` gives them only \
+     to an agent granted that tool as well. Without it, no entry carries `security` or \
+     `security_error`, and the rest of each entry is complete. Their absence then says \
+     nothing about a topic's checks: tell the person the checks are outside what you can \
+     read, not that the topic sets none.\n\n\
      Each entry of `workspaces` is one attached folder. Its `permissions` are `read` and \
      `write` for a folder sessions may change, and `read` alone for one attached to be \
      read. `is_trusted` is false where the person has revoked trust in the folder, and \
      sessions then get no file access to it and none of its instruction files. \
-     `is_default` marks the folder a session in the topic works in when none is chosen \
-     for it, and `is_missing` a folder whose path was not on disk when the list was made. \
-     `security` is what `security_settings` returns when it reads that topic: as \
-     `effective`, the checks in force for its sessions; as `overrides`, the settings the \
-     topic holds of its own over the installation's; and as `relaxed`, each check \
-     standing below its shipped default with the scope that relaxed it.\n\n\
-     A topic whose settings could not all be read is still listed, with a reason where \
-     the reading failed. `security_error` stands in place of `security` and says why the \
-     topic's security checks could not be read. `configuration_error` says why the \
-     topic's configuration gave no default model, and the model is then left out. Each \
-     explains only its own gap: a topic can carry either, both or neither, and whatever \
-     else its entry holds stands as given.\n\n\
+     `is_default` marks the folder the topic is set to start a session in when none is \
+     chosen for it. It is that setting and not a report of use: a default that is \
+     untrusted or missing is passed over. `is_missing` is true for a folder the gateway \
+     did not find at its path when the list was made. That covers two cases, which \
+     `path_error` tells apart. Without `path_error`, the gateway looked and the path is \
+     not on disk. With it, the gateway could not look, for lack of permission on the path \
+     or a like failure, and `path_error` gives the reason: the folder may well be there, \
+     so report it as one the gateway cannot read, not as gone.\n\n\
+     `security` is the reading `security_settings` gives when it reads that topic, with \
+     the fields that tool's description names. Its `effective` describes the topic and no \
+     one session: the checks the topic's sessions run under, and the preset a new session \
+     starts under. A session whose preset has since been switched asks and is confined as \
+     its own preset says.\n\n\
+     One topic's failed reading never costs the list its other topics. A topic whose \
+     settings could not all be read is still listed, with a reason in place of the part \
+     that failed. `workspaces_error` stands in place of `workspaces` and says why the \
+     topic's attached folders could not be read. `security_error` stands in place of \
+     `security` and says why its security checks could not be read. \
+     `configuration_error` says why the topic's configuration could not be read for its \
+     default model, and `effective_default_model` is then null; null with no \
+     `configuration_error` means no default model is configured for the topic. Each \
+     explains only its own gap: a topic can carry any of them or none, and whatever else \
+     its entry holds stands as given.\n\n\
      Renaming a topic changes the name people see and nothing else. Its memory, files and \
      configuration stay in the directory the topic was given when it was created, its \
      workspaces stay attached, and its sessions go on finding them. `slug` therefore stays \
@@ -55,7 +72,7 @@ pub(super) fn parameters() -> Value {
             "action": {
                 "type": "string",
                 "enum": ["list", "update"],
-                "description": "Use list alone to read every topic with its settings, its attached workspaces and its security checks. Use update to change one topic's name, description or tags; it needs `topic_id` and at least one of `name`, `description` and `tags`, and changes nothing else about the topic."
+                "description": "Use list alone to read every topic with its settings, its attached workspaces and, for an agent also granted `security_settings`, its security checks. Use update to change one topic's name, description or tags; it needs `topic_id` and at least one of `name`, `description` and `tags`, and changes nothing else about the topic."
             },
             "topic_id": {
                 "type": "string",
