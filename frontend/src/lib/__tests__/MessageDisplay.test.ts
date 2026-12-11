@@ -606,6 +606,62 @@ describe("assistant Markdown time blanks", () => {
 // Settled partial responses
 // ---------------------------------------------------------------------------
 
+describe("a reply's text as it streams", () => {
+  const passages = "# Findings\n\nThe first paragraph, with `code`.\n\n```rust\nfn main() {}\n```\n\n- one\n- two\n\nThe last paragraph.";
+
+  function streamedMarkup(): string {
+    const content = document.querySelector(".message.streaming .message-content")!.cloneNode(true) as Element;
+    content.querySelector(".cursor")?.remove();
+    return content.innerHTML.replace(/<!--.*?-->/g, "");
+  }
+
+  it("shows at every token what the finished reply shows for the same text", () => {
+    const store = makeConversationStore([]);
+    const streamingStore = createStreamingStore({ conversationStore: store });
+    streamingStore.startTurn("Report the findings");
+    component = mount(MessageDisplay, { target: document.body, props: { store, streamingStore } });
+    const settled = document.createElement("div");
+
+    for (let length = 3; length < passages.length + 3; length += 3) {
+      streamingStore.handleServerEvent({ type: "token", content: passages.slice(length - 3, length) });
+      flushSync();
+
+      const finished = mount(MessageDisplay, {
+        target: settled,
+        props: {
+          store: makeConversationStore([makeAssistantMessage(passages.slice(0, length))]),
+          streamingStore: makeStreamingStore(),
+        },
+      });
+      flushSync();
+      const expected = settled.querySelector(".message.assistant .message-content")!.innerHTML.replace(/<!--.*?-->/g, "");
+      unmount(finished);
+      expect(streamedMarkup(), JSON.stringify(passages.slice(0, length))).toBe(expected);
+    }
+  });
+
+  it("leaves a finished block's elements in place while later text arrives", () => {
+    const store = makeConversationStore([]);
+    const streamingStore = createStreamingStore({ conversationStore: store });
+    streamingStore.startTurn("Report the findings");
+    component = mount(MessageDisplay, { target: document.body, props: { store, streamingStore } });
+    const [early, late] = [passages.slice(0, passages.indexOf("- one")), passages.slice(passages.indexOf("- one"))];
+
+    streamingStore.handleServerEvent({ type: "token", content: early });
+    flushSync();
+    const heading = document.querySelector(".message.streaming h1");
+    const code = document.querySelector(".message.streaming pre");
+    for (const character of late) {
+      streamingStore.handleServerEvent({ type: "token", content: character });
+      flushSync();
+    }
+
+    expect(document.querySelector(".message.streaming h1")).toBe(heading);
+    expect(document.querySelector(".message.streaming pre")).toBe(code);
+    expect(document.querySelector(".message.streaming")!.textContent).toContain("The last paragraph.");
+  });
+});
+
 describe("settled partial responses", () => {
   it("renders settled partial content only once after the turn ends", () => {
     const partialContent = "The response reached this point";

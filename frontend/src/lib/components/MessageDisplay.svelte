@@ -112,6 +112,7 @@
   import type { ConversationStore } from "../stores/conversations";
   import type { StreamingStore } from "../stores/streaming";
   import { authorLabel, isPersonsMessage } from "../message-authorship";
+  import { createStreamedMarkdown } from "../streamed-markdown";
   import {
     DEFAULT_DISPLAY_PREFERENCES,
     type DisplayPreferences,
@@ -367,6 +368,10 @@
     providerRetry ? Math.max(1, Math.ceil(providerRetry.wait_ms / 1000)) : 0,
   );
   const shouldRenderMarkdown = $derived(displayPreferences.conversation_rendering === "markdown");
+  // The running reply's text as Markdown blocks, each rendered once it is
+  // complete and not again as the text grows.
+  const streamedMarkdown = createStreamedMarkdown(renderMarkdown);
+  const streamedBlocks = $derived(shouldRenderMarkdown ? streamedMarkdown.blocks(streamedContent) : []);
   // A turn blocked on the user's decision is not generating: its approval
   // card speaks for it, so no empty generating bubble stands in. A reply
   // action's question does not hold the turn, which keeps generating.
@@ -796,9 +801,11 @@
         <span class="role-label">Assistant</span>
         <div class="message-content assistant-content markdown-body riso-tables">
           {#if shouldRenderMarkdown}
-            <!-- Incremental markdown render — re-parses on each token. -->
-            <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-            {@html renderMarkdown(streamedContent)}
+            <!-- A block's elements stay in place while later text arrives. -->
+            {#each streamedBlocks as block, index (index)}
+              <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+              {@html block}
+            {/each}
           {:else}
             <div class="plain-body">{streamedContent}</div>
           {/if}

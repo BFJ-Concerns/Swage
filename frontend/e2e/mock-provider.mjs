@@ -121,6 +121,19 @@ async function narratedRounds(response, messages, pause) {
   }
 }
 
+// A long reply of Markdown sections, each a heading, a paragraph, a list
+// and a fenced block, sent a few characters at a time: "write <N> sections",
+// or "write <N> sections <M>ms apart" to set the time between pieces.
+function sections(count) {
+  const text = Array.from({ length: count }, (_, index) => [
+    `## Section ${index + 1}`,
+    `Paragraph ${index + 1} explains its section with *emphasis*, \`code\` and enough words to wrap.`,
+    "- a first point\n- a second point",
+    `\`\`\`js\nconst section = ${index + 1};\nconsole.log(section);\n\`\`\``,
+  ].join("\n\n")).join("\n\n");
+  return text.match(/[\s\S]{1,8}/g);
+}
+
 async function handle(request, response) {
   if (request.method !== "POST" || !request.url?.startsWith("/v1/messages")) {
     response.writeHead(404).end();
@@ -161,9 +174,13 @@ async function handle(request, response) {
   // the rounds of this turn are the messages after it.
   const asked = body.messages.findLastIndex((message) => message.role === "user"
     && (typeof message.content === "string" || message.content.some((block) => block.type === "text")));
-  const narrated = /narrate (\d+)ms between calls/.exec(JSON.stringify(body.messages[asked]?.content ?? ""));
+  const askedText = JSON.stringify(body.messages[asked]?.content ?? "");
+  const narrated = /narrate (\d+)ms between calls/.exec(askedText);
+  const long = /write (\d+) sections(?: (\d+)ms apart)?/.exec(askedText);
   if (narrated) {
     await narratedRounds(response, body.messages.slice(asked + 1), Number(narrated[1]));
+  } else if (long) {
+    await textResponse(response, sections(Number(long[1])), Number(long[2] ?? "1"));
   } else if (lastText === "accepted before disconnect") {
     await textResponse(response, ["The accepted request finished."], 3500);
   } else if (lastText === "finish an off-screen turn") {
