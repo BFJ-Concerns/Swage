@@ -910,6 +910,60 @@ fn a_model_refusal_names_a_remedy_for_what_was_tried() {
     }
 }
 
+/// While every model is switched off, no model can be chosen, so every
+/// refusal says to switch one on: whether the conversation kept a model, an
+/// upgrade could not match its choice, or it made no choice, and whichever
+/// model a message names.
+#[test]
+fn with_every_model_switched_off_each_refusal_says_to_switch_one_on() {
+    let mut config = catalogue_with_switched_off_model();
+    let mut default = config.models.entries.remove("default").unwrap();
+    default.offered = false;
+    config.models.withheld.insert("default".into(), default);
+    let fresh = || swage_storage::fixtures::session(uuid::Uuid::new_v4());
+    let sessions = [
+        swage_storage::Session {
+            selected_model_id: Some("switched-off".into()),
+            ..fresh()
+        },
+        swage_storage::Session {
+            unmatched_model_choice: Some("old-choice".into()),
+            ..fresh()
+        },
+        fresh(),
+    ];
+    for default_key in ["default", ""] {
+        config.models.default = default_key.into();
+        for session in &sessions {
+            for (model_use, retry) in [
+                (ModelUse::Message, "send the message again"),
+                (ModelUse::Image, "attach the image again"),
+                (ModelUse::ReplyControl, "use the control again"),
+            ] {
+                let error = conversation_model_config(config.clone(), session, model_use)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains(&format!("Switch one on and {retry}.")),
+                    "{default_key:?} {:?}: {error}",
+                    session.selected_model_id
+                );
+            }
+        }
+        for key in ["switched-off", "default", "gone"] {
+            for error in [
+                resolve_offered_model_key(&config, key).unwrap_err(),
+                resolve_requested_turn_model(&config, key).unwrap_err(),
+            ] {
+                assert!(
+                    error.to_string().contains("Switch one on"),
+                    "{key}: {error}"
+                );
+            }
+        }
+    }
+}
+
 /// A request that waited for its turn runs on the key it was admitted with:
 /// when that model has gone and another answers to the key as an alias,
 /// the turn is refused rather than run on the other model.

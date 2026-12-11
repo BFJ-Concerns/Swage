@@ -894,6 +894,11 @@ pub(crate) fn resolve_requested_turn_model(
     config: &swage_config::ResolvedConfig,
     requested_model: &str,
 ) -> Result<String, GatewayError> {
+    ensure_any_model_offered(
+        &config.models,
+        "this request",
+        "Switch one on and try again.",
+    )?;
     if config.models.withheld.contains_key(requested_model) {
         return Err(GatewayError::ValidationError(format!(
             "unknown model '{requested_model}': it is switched off in Settings. Choose an offered model."
@@ -929,6 +934,11 @@ pub(crate) fn resolve_offered_model_key(
     if config.models.entries.contains_key(key) {
         return Ok(key.to_owned());
     }
+    ensure_any_model_offered(
+        &config.models,
+        "this conversation",
+        "Switch one on and send the message again.",
+    )?;
     let reason = if config.models.withheld.contains_key(key) {
         "is switched off in Settings"
     } else if matches!(config.models.lookup(key), Ok(Some(_)) | Err(_)) {
@@ -962,11 +972,29 @@ pub(crate) fn ensure_some_model_offered(
     remedy: &str,
 ) -> Result<(), GatewayError> {
     if models.default.is_empty() && !models.withheld.is_empty() {
-        return Err(GatewayError::ValidationError(format!(
-            "No model is offered for {subject}: every model it could run on is switched off in Settings. {remedy}"
-        )));
+        return Err(every_model_switched_off(subject, remedy));
+    }
+    ensure_any_model_offered(models, subject, remedy)
+}
+
+/// Refuse a catalogue that offers nothing because every model in it is
+/// switched off. Checked before any refusal whose remedy is to choose
+/// another model, which nobody can do until one is switched on.
+pub(crate) fn ensure_any_model_offered(
+    models: &swage_config::ModelCatalogConfig,
+    subject: &str,
+    remedy: &str,
+) -> Result<(), GatewayError> {
+    if models.entries.is_empty() && !models.withheld.is_empty() {
+        return Err(every_model_switched_off(subject, remedy));
     }
     Ok(())
+}
+
+fn every_model_switched_off(subject: &str, remedy: &str) -> GatewayError {
+    GatewayError::ValidationError(format!(
+        "No model is offered for {subject}: every model it could run on is switched off in Settings. {remedy}"
+    ))
 }
 
 pub(crate) fn ensure_model_offered(
@@ -1038,6 +1066,8 @@ pub(crate) fn conversation_model_config(
     session: &swage_storage::Session,
     model_use: ModelUse,
 ) -> Result<swage_config::ResolvedConfig, GatewayError> {
+    let switch_on = format!("Switch one on and {}.", model_use.retry());
+    ensure_any_model_offered(&config.models, "this conversation", &switch_on)?;
     if let Some(refusal) = unmatched_model_refusal(session, &model_use.choose_another()) {
         return Err(GatewayError::ValidationError(refusal));
     }
@@ -1046,11 +1076,7 @@ pub(crate) fn conversation_model_config(
         .as_deref()
         .filter(|key| !key.trim().is_empty());
     let config = effective_session_config(config, selected);
-    ensure_some_model_offered(
-        &config.models,
-        "this conversation",
-        &format!("Switch one on and {}.", model_use.retry()),
-    )?;
+    ensure_some_model_offered(&config.models, "this conversation", &switch_on)?;
     if !config.models.default.is_empty() {
         let subject = if selected.is_some() {
             "This conversation's model".to_owned()

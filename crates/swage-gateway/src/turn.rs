@@ -446,7 +446,17 @@ async fn resolve_turn_end(
         .await?,
         ..crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path)
     };
-    let provider: Arc<dyn swage_provider::LlmProvider> = if let Some(refusal) =
+    let provider: Arc<dyn swage_provider::LlmProvider> = if let Err(error) =
+        ensure_any_model_offered(
+            &config.models,
+            "this conversation",
+            "Switch one on and try again.",
+        ) {
+        config.models.default.clear();
+        Arc::new(swage_provider::UnsupportedLlmProvider::new(
+            error.to_string(),
+        ))
+    } else if let Some(refusal) =
         unmatched_model_refusal(&session, "Choose an offered model and try again.")
     {
         config.models.default.clear();
@@ -709,6 +719,11 @@ async fn coordinate_turn(
             admitted_key = admitted.key;
         }
         let (config, model_source, selected_model_id) = if let Some(key) = admitted_key {
+            ensure_any_model_offered(
+                &config.models,
+                "the workflow call",
+                "Switch one on and try again.",
+            )?;
             ensure_model_offered(
                 &config.models,
                 &key,

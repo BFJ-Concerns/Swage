@@ -1165,7 +1165,7 @@ async fn resolve_agent_call_config(
     catalogue_scope: Option<&swage_storage::WorkflowCatalogueScope>,
     request: &AgentCallRequest,
 ) -> Result<(swage_config::ResolvedConfig, Option<String>), AgentCallRouteError> {
-    let (agent_id, selected_model, task_id) = match request.session.as_ref() {
+    let (agent_id, selected_model, task_id, unmatched_refusal) = match request.session.as_ref() {
         Some(session_ref) => {
             let session = state
                 .storage
@@ -1173,24 +1173,22 @@ async fn resolve_agent_call_config(
                 .await
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| format!("session {} no longer exists", session_ref.session_id))?;
-            if let Some(refusal) = crate::turn::unmatched_model_refusal(
+            let unmatched_refusal = crate::turn::unmatched_model_refusal(
                 &session,
                 "Choose an offered model and try again.",
-            ) {
-                return Err(AgentCallRouteError::Refused(format!(
-                    "AgentCallError: {refusal}"
-                )));
-            }
+            );
             (
                 session.agent_id,
                 session.selected_model_id,
                 session.dispatch_bounds.task_definition_id,
+                unmatched_refusal,
             )
         }
         None => (
             admitted_call_agent(state, topic_id, request.agent.as_deref()).await?,
             None,
             request.task.clone(),
+            None,
         ),
     };
     let topic = state
@@ -1214,6 +1212,19 @@ async fn resolve_agent_call_config(
             crate::service::resolve_task_definition(state.storage.as_ref(), &task_id).await?;
         config = crate::turn::apply_task_definition(config, &definition)
             .map_err(|error| error.to_string())?;
+    }
+    // Nobody can choose another model while every model is switched off,
+    // so that is said before any remedy that asks for one.
+    crate::turn::ensure_any_model_offered(
+        &config.models,
+        "the workflow call",
+        "Switch one on and try again.",
+    )
+    .map_err(AgentCallRouteError::from)?;
+    if let Some(refusal) = unmatched_refusal {
+        return Err(AgentCallRouteError::Refused(format!(
+            "AgentCallError: {refusal}"
+        )));
     }
     Ok((config, selected_model))
 }
