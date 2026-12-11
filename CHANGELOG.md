@@ -254,6 +254,24 @@ All notable changes to Swage are documented in this file.
 
 ### Changed
 
+- Every outbound TLS connection the gateway and the command line make —
+  provider calls, model listings, fetches, channels, deliveries, and the
+  command line's and a device's link to a gateway — offers post-quantum
+  key exchange first (X25519MLKEM768, then the other ML-KEM groups), P-384
+  and P-521 next, then X25519 and P-256. It asks the server to sign with
+  ML-DSA first and ECDSA on P-384 or P-521 next, verifies a certificate
+  chain signed with ML-DSA-44, -65 or -87, and offers cipher suites hashed
+  with SHA-384 before those hashed with SHA-256. A server that offers only
+  post-quantum cryptography now connects, and nothing that connected
+  before is refused; a server with no post-quantum key exchange takes one
+  more round trip to agree one. The command line's and a device's
+  WebSocket links use rustls instead of the system's OpenSSL, against the
+  same system roots, and building Swage no longer needs OpenSSL's headers.
+  Excepted from the contract's lines on cryptography: the desktop shell's
+  own connection to a gateway, which Electron's Chromium secures with key
+  exchange, suites and certificate verification Electron gives no way to
+  set.
+
 - A data root made by release 0.0.2 or 0.0.3, which shipped the same
   schema, opens under this release with its stored data and configuration.
   Its store is rebuilt in this release's form with every row, rows a

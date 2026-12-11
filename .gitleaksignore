@@ -6,3 +6,7 @@
 d138eada019c96d98f5daba671295109501a9d4c:crates/swage-safety/tests/leak_detector.rs:generic-api-key:156
 d138eada019c96d98f5daba671295109501a9d4c:crates/swage-safety/tests/leak_detector.rs:jwt:130
 d138eada019c96d98f5daba671295109501a9d4c:crates/swage-safety/tests/leak_detector.rs:private-key:112
+# Keys of the test peers the outbound TLS tests serve from loopback; they
+# protect nothing.
+crates/swage-gateway/src/outbound_tls/fixtures/ml-dsa-87-leaf.key:private-key:1
+crates/swage-gateway/src/outbound_tls/fixtures/p384-leaf.key:private-key:1
