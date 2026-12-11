@@ -10,6 +10,10 @@ All notable changes to Swage are documented in this file.
   two configured providers could generate, add a model row at that key
   naming its provider and model ID. Startup requires an unambiguous
   choice.
+- A provider-call wrapper that returns a body rewrite carrying a secret
+  value delivered to that invocation is now refused and stops the call,
+  where 0.0.3 masked the value in place. Review any placed wrapper that
+  injects delivered secrets into request bodies rather than headers.
 
 ### Added
 
