@@ -179,6 +179,10 @@ impl LlmProvider for RetryProvider {
         self.inner.model_id()
     }
 
+    fn configured_provider_id(&self) -> Option<&str> {
+        self.inner.configured_provider_id()
+    }
+
     fn provider_request_snapshot(
         &self,
         request: &CompletionRequest,
@@ -341,6 +345,8 @@ impl LlmProvider for RetryProvider {
                         .as_str()
                         .unwrap_or("generic")
                         .to_owned(),
+                    provider_id: inner.configured_provider_id().map(str::to_owned),
+                    contributed_output: false,
                     model_id: snapshot["body"]["model"]
                         .as_str()
                         .or(request.model.as_deref())
@@ -364,10 +370,15 @@ impl LlmProvider for RetryProvider {
                 {
                     return;
                 }
+                if tx.is_closed() {
+                    return;
+                }
                 let mut stream = inner.stream(request.clone());
                 let mut output_started = false;
                 let mut pending_chunks = Vec::new();
                 let mut failure = None;
+                // The reply text this attempt has told the caller it holds.
+                let mut held_text = swage_core::ReportedHeldText::default();
 
                 while let Some(chunk) = tokio::select! {
                     () = tx.closed() => return,
@@ -411,6 +422,12 @@ impl LlmProvider for RetryProvider {
                             destination,
                         } => {
                             if attempt_record.ended_at_ms.is_none() {
+                                if let Some(model) = request["body"]["model"]
+                                    .as_str()
+                                    .or_else(|| request["model_id"].as_str())
+                                {
+                                    attempt_record.model_id = model.to_owned();
+                                }
                                 attempt_record.request = Some(request);
                                 attempt_record.destination =
                                     destination.or(attempt_record.destination);
@@ -447,12 +464,20 @@ impl LlmProvider for RetryProvider {
                             return;
                         }
                         chunk => {
+                            held_text.follow(&chunk);
                             if output_started {
                                 if tx.send(chunk).is_err() {
                                     return;
                                 }
                             } else if contains_user_visible_content(&chunk) {
                                 output_started = true;
+                                attempt_record.contributed_output = true;
+                                if tx
+                                    .send(StreamChunk::ProviderAttempt(attempt_record.clone()))
+                                    .is_err()
+                                {
+                                    return;
+                                }
                                 if let Some(retry_attempt) = active_retry.take()
                                     && tx
                                         .send(StreamChunk::ProviderRetrySettled {
@@ -505,6 +530,14 @@ impl LlmProvider for RetryProvider {
                     }
                     return;
                 };
+
+                // The attempt failed, so what it held is not the reply's:
+                // the caller is told before anything follows the failure.
+                if let Some(let_go) = held_text.let_go()
+                    && tx.send(let_go).is_err()
+                {
+                    return;
+                }
 
                 if matches!(terminal, StreamChunk::Error { .. })
                     && !resent_at_learned_limit
@@ -1081,6 +1114,7 @@ mod tests {
         call_count: Arc<Mutex<u32>>,
         fail_count: u32,
         error: ProviderError,
+        before_retry_snapshot: Option<Box<dyn Fn() + Send + Sync>>,
     }
 
     impl FailN {
@@ -1089,6 +1123,7 @@ mod tests {
                 call_count: Arc::new(Mutex::new(0)),
                 fail_count,
                 error,
+                before_retry_snapshot: None,
             }
         }
     }
@@ -1097,6 +1132,15 @@ mod tests {
     impl LlmProvider for FailN {
         fn model_id(&self) -> &str {
             "mock"
+        }
+
+        fn provider_request_snapshot(&self, _: &CompletionRequest, _: bool) -> serde_json::Value {
+            if *self.call_count.lock().unwrap() > 0
+                && let Some(pause) = &self.before_retry_snapshot
+            {
+                pause();
+            }
+            serde_json::json!({})
         }
 
         async fn complete(
@@ -1624,6 +1668,109 @@ mod tests {
         ));
     }
 
+    /// Held reply text reaches the caller before its attempt commits and
+    /// commits nothing: the attempt that failed holding it is tried again,
+    /// and the caller is told the text went with it before the wait starts.
+    #[tokio::test]
+    async fn stream_takes_back_the_held_text_of_an_attempt_it_retries() {
+        let call_count = Arc::new(Mutex::new(0));
+        let retry = RetryProvider::new(
+            SequencedStreamProvider {
+                call_count: Arc::clone(&call_count),
+                attempts: Mutex::new(vec![
+                    vec![
+                        StreamChunk::HeldReplyText {
+                            content: "<thi".into(),
+                        },
+                        StreamChunk::Error {
+                            message: "connection reset".into(),
+                        },
+                    ],
+                    vec![
+                        StreamChunk::Delta {
+                            content: "recovered".into(),
+                        },
+                        StreamChunk::Done {
+                            finish_reason: None,
+                        },
+                    ],
+                ]),
+            },
+            zero_backoff(),
+        );
+
+        let chunks: Vec<_> = retry.stream(completion_req()).collect().await;
+
+        assert_eq!(*call_count.lock().unwrap(), 2);
+        let reply: Vec<_> = chunks
+            .iter()
+            .filter(|chunk| {
+                matches!(
+                    chunk,
+                    StreamChunk::HeldReplyText { .. }
+                        | StreamChunk::Delta { .. }
+                        | StreamChunk::ProviderRetryStarted { .. }
+                )
+            })
+            .collect();
+        assert!(
+            matches!(
+                reply.as_slice(),
+                [
+                    StreamChunk::HeldReplyText { content: held },
+                    StreamChunk::HeldReplyText { content: let_go },
+                    StreamChunk::ProviderRetryStarted { .. },
+                    StreamChunk::Delta { content: reply },
+                ] if held == "<thi" && let_go.is_empty() && reply == "recovered"
+            ),
+            "{reply:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_keeps_no_whitespace_from_an_attempt_it_retries() {
+        let call_count = Arc::new(Mutex::new(0));
+        let retry = RetryProvider::new(
+            SequencedStreamProvider {
+                call_count: Arc::clone(&call_count),
+                attempts: Mutex::new(vec![
+                    vec![
+                        StreamChunk::Delta {
+                            content: "\n  ".into(),
+                        },
+                        StreamChunk::Error {
+                            message: "connection reset".into(),
+                        },
+                    ],
+                    vec![
+                        StreamChunk::Delta {
+                            content: "  ".into(),
+                        },
+                        StreamChunk::Delta {
+                            content: "recovered".into(),
+                        },
+                        StreamChunk::Done {
+                            finish_reason: None,
+                        },
+                    ],
+                ]),
+            },
+            zero_backoff(),
+        );
+
+        let chunks: Vec<_> = retry.stream(completion_req()).collect().await;
+
+        assert_eq!(*call_count.lock().unwrap(), 2);
+        let reply: String = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                StreamChunk::Delta { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reply, "  recovered");
+    }
+
     #[tokio::test]
     async fn stream_returns_error_chunk_after_retries_exhausted() {
         // All attempts fail — after max_retries, an error chunk is emitted.
@@ -1755,6 +1902,38 @@ mod tests {
             1,
             "abandoning the stream during backoff must cancel the retry"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_the_stream_after_admitting_a_retry_prevents_the_request() {
+        let mut inner = FailN::new(1, ProviderError::StreamError("transient".into()));
+        let calls = inner.call_count.clone();
+        let (reached, waiting) = tokio::sync::oneshot::channel();
+        let reached = Mutex::new(Some(reached));
+        let (resume, released) = std::sync::mpsc::channel();
+        let released = Mutex::new(released);
+        inner.before_retry_snapshot = Some(Box::new(move || {
+            reached.lock().unwrap().take().unwrap().send(()).unwrap();
+            released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }));
+        let retry = RetryProvider::new(inner, zero_backoff());
+        let mut stream = retry.stream(completion_req());
+        assert!(matches!(
+            stream.next().await,
+            Some(StreamChunk::ProviderAttempt(_))
+        ));
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(stream);
+        resume.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(*calls.lock().unwrap(), 1);
     }
 
     #[tokio::test]

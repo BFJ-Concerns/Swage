@@ -94,7 +94,9 @@ pub async fn run_placeholder_turn(
             "turn {turn_id} not found after automated execution"
         ))
     })?;
-    if has_step_dependencies
+    // Ordinary callers keep the no-response error when there is no reply.
+    // A partial reply from a failed turn cannot count as a successful output.
+    if (has_step_dependencies || turn.assistant_response.is_some())
         && !matches!(
             turn.state,
             swage_storage::TurnState::Completed | swage_storage::TurnState::Incomplete
@@ -197,9 +199,9 @@ mod tests {
         assert!(!storage.db.lock().await.turns.contains_key(&turn_id));
         assert!(state.storage.get_snapshot(turn_id).await.unwrap().is_some());
         assert!(
-            error.to_string().contains(&format!(
-                "turn {turn_id} not found after automated execution"
-            )),
+            error
+                .to_string()
+                .contains(&format!("turn {turn_id} has no record at its ending")),
             "{error}"
         );
         assert_eq!(

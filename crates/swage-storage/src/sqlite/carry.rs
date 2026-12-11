@@ -5,22 +5,16 @@
 //! built whole into a new file beside the store, every table takes the rows
 //! of its namesake by column name, and the release's [`Step`] decides what
 //! names alone cannot. A store more than one release behind is rebuilt once
-//! for each step, each rebuild reading the one before, and while they run
-//! the store itself is only read: through its own file where it is whole,
-//! or through a copy of it and its write-ahead log where a killed gateway
-//! left rows in the log. So a carry that fails at any step, or is cut off
-//! while it builds, leaves every byte the release wrote.
+//! for each step, each rebuild reading the one before. The original database
+//! and its journal are copied into a private directory. An interrupted
+//! transaction is recovered on the copy so the rebuild can fail without
+//! writing to the store.
 //!
-//! The finished store then replaces the release's in one SQLite
-//! transaction: it is copied into the store page by page through SQLite's
-//! backup, which commits whole or not at all, through the store's own
-//! write-ahead log or journal. Until that commit the store's own file is
-//! not written and its rows are the release's. A switch that fails or is
-//! cut off leaves the log as it lies, holding every commit made to the
-//! store and, beyond them, only frames this switch never sealed, which
-//! SQLite ignores; the log's index is SQLite's to rebuild. So the release
-//! still reads every row it committed. Once the commit is made the store is
-//! this build's, and its log is folded into its file.
+//! SQLite's backup replaces the original under a write lock. Before copying
+//! pages it checks that the locked store still matches the snapshot the
+//! rebuild used. The backup commits as a whole. If interrupted while writing,
+//! SQLite recovers the prior state using the original store's write-ahead log
+//! or rollback journal. Once it commits, the store has this build's form.
 //!
 //! A step may read what the release kept beside the store ([`DataRoot`]),
 //! and writes nothing there. A question the data root cannot answer stops
@@ -37,15 +31,20 @@
 //! replaced.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::fs::File;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
+use sha2::{Digest, Sha384};
 use swage_core::StorageError;
 
 use super::release_steps::{DataRoot, Release, Step};
+use super::standing::{
+    JOURNAL, ReadingCopy, WAL, file_stamp, store_stamp, with_suffix as suffixed,
+};
 use super::{schema, standing};
 
 /// Carry the store at `path`, made by the release at `from` in `carried`,
@@ -78,7 +77,7 @@ fn forward_to(
         // The files a failed carry built are no use to the next attempt.
         let _ = discard_transient(path);
         StorageError::SchemaFailed(format!(
-            "the store could not be carried forward from release {release}, and is as that release left it: {reason}"
+            "the store could not be carried forward from the schema introduced in release {release}, and its contents are unchanged: {reason}"
         ))
     })?;
     let switched = switch(path, &built);
@@ -87,7 +86,7 @@ fn forward_to(
     let _ = discard_transient(path);
     switched.map_err(|Failure(reason)| {
         StorageError::SchemaFailed(format!(
-            "the store carried forward from release {release} could not replace it, and keeps every row it held: {reason}"
+            "the store rebuilt from the schema introduced in release {release} could not replace the original, and keeps every row it held: {reason}"
         ))
     })?;
     for release in &carried[from..] {
@@ -124,6 +123,98 @@ impl From<StorageError> for Failure {
     }
 }
 
+/// A rebuilt store, with the original file contents from which it was built.
+struct Rebuilt {
+    path: PathBuf,
+    original: StoreContents,
+    main_after_recovery: Option<StoreDigest>,
+}
+
+type StoreDigest = [u8; 48];
+
+#[derive(PartialEq, Eq)]
+struct StoreContents {
+    main: Option<StoreDigest>,
+    wal: Option<StoreDigest>,
+    journal: Option<StoreDigest>,
+}
+
+struct StoreFiles {
+    main: StoreFile,
+    wal: StoreFile,
+    journal: StoreFile,
+}
+
+impl StoreFiles {
+    fn open(path: &Path) -> Result<Self, Failure> {
+        Ok(Self {
+            main: StoreFile::open(path.to_path_buf())?,
+            wal: StoreFile::open(suffixed(path, WAL))?,
+            journal: StoreFile::open(suffixed(path, JOURNAL))?,
+        })
+    }
+
+    fn contents(&mut self) -> Result<StoreContents, Failure> {
+        Ok(StoreContents {
+            main: self.main.digest()?,
+            wal: self.wal.digest()?,
+            journal: self.journal.digest()?,
+        })
+    }
+}
+
+/// Open this store's files before taking SQLite's write lock. Keep the
+/// descriptors open until that lock is released: on Unix, closing any
+/// descriptor for an inode can drop the process's SQLite locks on it.
+struct StoreFile {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl StoreFile {
+    fn open(path: PathBuf) -> Result<Self, Failure> {
+        let file = match File::open(&path) {
+            Ok(file) => Some(file),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Self { path, file })
+    }
+
+    fn digest(&mut self) -> Result<Option<StoreDigest>, Failure> {
+        let stamp = file_stamp(&self.path)?;
+        let Some(stamp) = stamp.filter(|file| file.len > 0) else {
+            return Ok(None);
+        };
+        let file = self.file.as_mut().ok_or_else(changed)?;
+        if standing::FileStamp::from_metadata(&file.metadata()?)? != stamp {
+            return Err(changed());
+        }
+        file.rewind()?;
+        let mut hash = Sha384::new();
+        let mut buffer = [0; 8192];
+        let mut contents = file.take(stamp.len);
+        loop {
+            let read = contents.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hash.update(&buffer[..read]);
+        }
+        if contents.limit() != 0 || file_stamp(&self.path)?.as_ref() != Some(&stamp) {
+            return Err(changed());
+        }
+        Ok(Some(hash.finalize().into()))
+    }
+}
+
+fn changed() -> Failure {
+    Failure(
+        "the store changed while it was being carried; retry with other connections stopped"
+            .to_owned(),
+    )
+}
+
 /// Build each step from `from` on, each into a file of its own, and return
 /// the last. The release's store is read and never written.
 fn build_all(
@@ -132,8 +223,31 @@ fn build_all(
     from: usize,
     current: &str,
     data_root: &dyn DataRoot,
-) -> Result<PathBuf, Failure> {
-    let mut source = readable_source(path)?;
+) -> Result<Rebuilt, Failure> {
+    let before = store_stamp(path)?;
+    let snapshot = ReadingCopy::make(path)?;
+    if store_stamp(path)? != before {
+        return Err(changed());
+    }
+    let mut source = snapshot.store();
+    let original = StoreFiles::open(&source)?.contents()?;
+    let conn = snapshot.open()?;
+    // The source may have changed since the initial classification. Let
+    // SQLite recover the copy and check the schema that the step will read.
+    if schema::fingerprint(&conn)? != schema::fingerprint_of(carried[from].definitions)? {
+        return Err(changed());
+    }
+    if original.wal.is_some() {
+        conn.query_row("PRAGMA journal_mode=DELETE", [], |row| {
+            row.get::<_, String>(0)
+        })?;
+    }
+    conn.close().map_err(|(_, error)| error)?;
+    let main_after_recovery = if original.journal.is_some() && original.wal.is_none() {
+        StoreFile::open(source.clone())?.digest()?
+    } else {
+        original.main
+    };
     for (index, release) in carried.iter().enumerate().skip(from) {
         let next = carried
             .get(index + 1)
@@ -145,32 +259,16 @@ fn build_all(
         );
         let target = transient(path, &index.to_string());
         build(&source, &target, next, release.step, data_root)?;
-        if source != path {
+        if source != snapshot.store() {
             remove_store_files(&source)?;
         }
         source = target;
     }
-    Ok(source)
-}
-
-/// The store to read rows from: the release's own file where it is whole,
-/// or a copy of it with its write-ahead log, opened once so that the log's
-/// rows are in the copy, where a killed gateway left rows in the log.
-fn readable_source(path: &Path) -> Result<PathBuf, Failure> {
-    let log = suffixed(path, "-wal");
-    if !standing::log_waiting(path)? {
-        return Ok(path.to_path_buf());
-    }
-    let copy = transient(path, "source");
-    super::create_private_file(&copy)?;
-    std::fs::copy(path, &copy)?;
-    std::fs::copy(&log, suffixed(&copy, "-wal"))?;
-    let conn = open_uri(&copy, "mode=rw")?;
-    conn.query_row("PRAGMA journal_mode=DELETE", [], |row| {
-        row.get::<_, String>(0)
-    })?;
-    conn.close().map_err(|(_, error)| error)?;
-    Ok(copy)
+    Ok(Rebuilt {
+        path: source,
+        original,
+        main_after_recovery,
+    })
 }
 
 /// Build `definitions` into `target` holding the rows of the store at
@@ -187,8 +285,7 @@ fn build(
     // Tables are filled in no particular order; every reference is checked
     // once all of them hold their rows.
     conn.execute_batch("PRAGMA foreign_keys=OFF;")?;
-    // Read as immutable: nothing writes the store while it is carried, and
-    // no file beside it is created or changed by the reading.
+    // The private source is self-contained and no writer can change it.
     conn.execute(
         "ATTACH DATABASE ?1 AS previous",
         [standing::uri(source, "mode=ro&immutable=1")],
@@ -227,7 +324,7 @@ fn build(
 /// unsealed frames aside, which SQLite ignores. Putting back a copy of the
 /// log taken before the store's write lock was held would lose a commit
 /// another connection made in between.
-fn switch(path: &Path, built: &Path) -> Result<(), Failure> {
+fn switch(path: &Path, built: &Rebuilt) -> Result<(), Failure> {
     switch_watched(path, built, &mut |_| {})
 }
 
@@ -243,9 +340,13 @@ enum Switching {
 /// [`switch`], telling `watch` how far it has gone.
 fn switch_watched(
     path: &Path,
-    built: &Path,
+    built: &Rebuilt,
     watch: &mut dyn FnMut(Switching),
 ) -> Result<(), Failure> {
+    let mut files = StoreFiles::open(path)?;
+    if files.contents()? != built.original {
+        return Err(changed());
+    }
     let mut conn = open_uri(path, "mode=rw")?;
     // No checkpoint writes the store's file before the commit, nor on the
     // close that follows a failure.
@@ -253,15 +354,29 @@ fn switch_watched(
     conn.execute_batch("PRAGMA wal_autocheckpoint=0;")?;
     watch(Switching::Opened);
     let source = Connection::open_with_flags(
-        standing::uri(built, "mode=ro&immutable=1"),
+        standing::uri(&built.path, "mode=ro&immutable=1"),
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     {
         let backup = Backup::new(&source, &mut conn)?;
-        // The write transaction the copy holds lasts until the last page is
-        // written, and commits then.
+        // Take the destination's write lock before copying any pages.
+        // A newer commit made after the rebuild now either prevents the
+        // lock or changes the files we see under it.
+        match backup.step(0)? {
+            StepResult::More => {}
+            other => {
+                return Err(Failure(format!(
+                    "the store was in use while it was being replaced ({other:?})"
+                )));
+            }
+        }
+        if files.main.digest()? != built.main_after_recovery
+            || files.wal.digest()? != built.original.wal
+        {
+            return Err(changed());
+        }
         loop {
             match backup.step(PAGES_A_STEP)? {
                 StepResult::Done => break,
@@ -298,13 +413,6 @@ fn open_uri(path: &Path, access: &str) -> Result<Connection, Failure> {
             | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?)
-}
-
-/// `path` with `suffix` added to its file name.
-fn suffixed(path: &Path, suffix: &str) -> PathBuf {
-    let mut name: OsString = path.as_os_str().to_owned();
-    name.push(suffix);
-    PathBuf::from(name)
 }
 
 /// A file a carry builds while it runs, beside the store so a rename stays
@@ -735,11 +843,11 @@ mod tests {
     const STEP_FROM_DATA_ROOT: Step = Step {
         from_data_root: Some(|conn, data_root| {
             let models = data_root
-                .models(&ScopeLocation::General, "writer")
+                .catalogue_config(&ScopeLocation::General, "writer")
                 .map_err(super::Failure)?;
             conn.execute(
                 "INSERT INTO tags (note_id, label) SELECT id, ?1 FROM notes",
-                [models.default],
+                [models.models.default],
             )?;
             Ok(())
         }),
@@ -750,11 +858,22 @@ mod tests {
     struct Offers(&'static str);
 
     impl DataRoot for Offers {
-        fn models(&self, _: &ScopeLocation, _: &str) -> Result<ModelCatalogConfig, String> {
-            Ok(ModelCatalogConfig {
-                default: self.0.into(),
+        fn catalogue_config(
+            &self,
+            _: &ScopeLocation,
+            _: &str,
+        ) -> Result<swage_config::ResolvedConfig, String> {
+            Ok(swage_config::ResolvedConfig {
+                models: ModelCatalogConfig {
+                    default: self.0.into(),
+                    ..Default::default()
+                },
                 ..Default::default()
             })
+        }
+
+        fn managed_secret_key(&self) -> Result<Option<String>, String> {
+            Ok(None)
         }
     }
 
@@ -976,15 +1095,16 @@ mod tests {
     #[test]
     fn a_table_split_in_two_names_nothing_left_behind() {
         let directory = tempfile::tempdir().unwrap();
+        let previous = "CREATE TABLE people (id TEXT PRIMARY KEY, name TEXT, email TEXT);";
         let path = store_in(
             directory.path(),
-            "CREATE TABLE people (id TEXT PRIMARY KEY, name TEXT, email TEXT);",
+            previous,
             "INSERT INTO people VALUES ('ann', 'Ann', 'ann@example.org');",
             false,
         );
         let split = &[Release {
             version: "0.0.1-test",
-            definitions: "",
+            definitions: previous,
             step: &Step {
                 renamed_tables: &[RenamedTable {
                     table: "contacts",
@@ -1125,7 +1245,7 @@ mod tests {
     // A release whose form is this build's but for one table, as a store a
     // schema change would meet, carried through the store's own opening.
     const RELEASE_FORM: &str = concat!(
-        include_str!("release_steps/0.0.2.sql"),
+        include_str!("schema.sql"),
         "CREATE TABLE retired_notes (id TEXT NOT NULL PRIMARY KEY, topic_id TEXT REFERENCES topics(id));"
     );
     const RELEASE_ROWS: &str = "
@@ -1188,7 +1308,7 @@ mod tests {
             .err()
             .expect("refused");
 
-        assert!(reason(error).contains("as that release left it"));
+        assert!(reason(error).contains("its contents are unchanged"));
         assert!(
             files(directory.path()) == before,
             "every file keeps its bytes, and nothing else is left"
@@ -1244,6 +1364,8 @@ mod tests {
             .unwrap();
         let writer = Connection::open(&path).unwrap();
 
+        let log = directory.path().join("swage.db-wal");
+        let mut committed_log = None;
         let refused = switch_watched(&path, &built, &mut |stage| {
             if stage == Switching::Opened {
                 writer
@@ -1252,17 +1374,130 @@ mod tests {
                          BEGIN IMMEDIATE;",
                     )
                     .unwrap();
+                committed_log = Some(std::fs::read(&log).unwrap());
             }
         });
 
         assert!(refused.is_err(), "the store is locked");
+        assert_eq!(std::fs::read(&log).unwrap(), committed_log.unwrap());
         writer.execute_batch("ROLLBACK;").unwrap();
-        drop(writer);
-        let release = Connection::open(&path).unwrap();
         assert_eq!(
-            column::<String>(&release, "SELECT id FROM retired_notes ORDER BY id"),
+            column::<String>(&writer, "SELECT id FROM retired_notes ORDER BY id"),
             ["during", "old"],
             "the commit made during the attempt is kept"
+        );
+    }
+
+    #[test]
+    fn a_store_whose_schema_changed_after_classification_is_left_as_it_is() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = store_in(directory.path(), RELEASE_FORM, RELEASE_ROWS, false);
+        assert_eq!(
+            super::standing::read(&path, RELEASE).unwrap(),
+            super::standing::Standing::ReleaseSchema(0)
+        );
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch("CREATE INDEX added_after_look ON topics(name);")
+            .unwrap();
+        drop(writer);
+        let before = files(directory.path());
+
+        let error = forward_to(&path, RELEASE, 0, super::schema::SCHEMA, &NoDataRoot).unwrap_err();
+        assert!(reason(error).contains("the store changed"));
+        assert!(
+            files(directory.path()) == before,
+            "the changed store keeps its bytes"
+        );
+    }
+
+    #[test]
+    fn a_commit_after_rebuilding_cannot_be_overwritten() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = store_in(directory.path(), RELEASE_FORM, RELEASE_ROWS, false);
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        writer
+            .execute_batch("INSERT INTO retired_notes (id) VALUES ('before-build');")
+            .unwrap();
+        let built = build_all(&path, RELEASE, 0, super::schema::SCHEMA, &NoDataRoot)
+            .map_err(|super::Failure(reason)| reason)
+            .unwrap();
+
+        let log = directory.path().join("swage.db-wal");
+        let mut committed_log = None;
+        let super::Failure(reason) = switch_watched(&path, &built, &mut |stage| {
+            if stage == Switching::Opened {
+                writer
+                    .execute_batch("INSERT INTO retired_notes (id) VALUES ('after-build');")
+                    .unwrap();
+                committed_log = Some(std::fs::read(&log).unwrap());
+            }
+        })
+        .expect_err("the rebuilt copy is stale");
+
+        assert!(reason.contains("the store changed"), "{reason}");
+        assert_eq!(std::fs::read(&log).unwrap(), committed_log.unwrap());
+        assert_eq!(
+            column::<String>(&writer, "SELECT id FROM retired_notes ORDER BY id"),
+            ["after-build", "before-build", "old"]
+        );
+    }
+
+    #[test]
+    fn a_switch_cut_off_in_rollback_mode_is_read_through_its_journal() {
+        let directory = tempfile::tempdir().unwrap();
+        let cut_off = tempfile::tempdir().unwrap();
+        let path = directory.path().join("swage.db");
+        let original = Connection::open(&path).unwrap();
+        original.execute_batch(RELEASE_FORM).unwrap();
+        original.execute_batch(RELEASE_ROWS).unwrap();
+        original
+            .execute_batch(
+                "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 20000)
+             INSERT INTO topics (id, name, slug, created_at, updated_at)
+             SELECT 'filler-' || x, hex(zeroblob(200)) || x, 'filler-' || x, 'now', 'now'
+             FROM n;",
+            )
+            .unwrap();
+        drop(original);
+        let main_before = std::fs::read(&path).unwrap();
+        let built = build_all(&path, RELEASE, 0, super::schema::SCHEMA, &NoDataRoot)
+            .map_err(|super::Failure(reason)| reason)
+            .unwrap();
+        let journal = directory.path().join("swage.db-journal");
+        let mut taken = false;
+        switch_watched(&path, &built, &mut |stage| {
+            if stage == Switching::Writing && !taken && std::fs::read(&path).unwrap() != main_before
+            {
+                std::fs::copy(&path, cut_off.path().join("swage.db")).unwrap();
+                std::fs::copy(&journal, cut_off.path().join("swage.db-journal")).unwrap();
+                taken = true;
+            }
+        })
+        .map_err(|super::Failure(reason)| reason)
+        .unwrap();
+        assert!(taken, "the switch reached the main file before committing");
+        let before = files(cut_off.path());
+        let cut_off_path = cut_off.path().join("swage.db");
+        assert_eq!(
+            super::standing::read(&cut_off_path, RELEASE).unwrap(),
+            super::standing::Standing::ReleaseSchema(0)
+        );
+        assert_eq!(files(cut_off.path()), before);
+        forward_to(
+            &cut_off_path,
+            RELEASE,
+            0,
+            super::schema::SCHEMA,
+            &NoDataRoot,
+        )
+        .map_err(|error| error.to_string())
+        .unwrap();
+        let recovered = Connection::open(&cut_off_path).unwrap();
+        assert_eq!(
+            column::<i64>(&recovered, "SELECT count(*) FROM topics"),
+            [20001]
         );
     }
 

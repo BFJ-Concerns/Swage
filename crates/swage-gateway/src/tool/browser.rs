@@ -6,15 +6,15 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use swage_core::ToolError;
-use swage_core::secret_masking::REDACTED_SECRET;
+use swage_core::secret_masking::{REDACTED_SECRET, mask_record_text};
 use swage_tool::context::ToolContext;
 use swage_tool::normalisation::without_ignored_arguments;
 use swage_tool::question::QuestionError;
 use swage_tool::session_policy::CallEffect;
 
 use crate::browser::{
-    BrowserActionAudit, BrowserActionKind, BrowserObservation, BrowserTurn, SiteDecisions,
-    TypedText, mask_browser_text, new_secret_values,
+    BrowserActionKind, BrowserObservation, BrowserTurn, CapturedScreenshot, SiteDecisions,
+    TypedText, new_secret_values,
 };
 use crate::tool::Tool;
 use crate::tool::workspace::{
@@ -97,11 +97,15 @@ impl Tool for BrowserNavigateTool {
     async fn execute(&self, params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let url = string_param(&params, "url", self.name())?;
         let browser = bound_browser(&self.browser)?.for_call(ctx.session_id(), ctx.turn_id());
+        let mut record = BrowserAudit::new(self.name(), None, ctx);
         let observation = with_site_decisions(&browser, self.name(), ctx, true, async |sites| {
-            browser.navigate_with_sites(url, sites).await
+            browser
+                .navigate_with_sites(url, sites, &mut record.receipt)
+                .await
         })
-        .await?;
-        finish_read_call(self.name(), ctx, &browser, observation).await
+        .await
+        .map_err(|error| record.fail(error))?;
+        finish_read_call(record, ctx, &browser, observation).await
     }
 }
 
@@ -150,8 +154,8 @@ async fn reach_site(
     let secrets = browser.registered_values();
     let mut reported_host = reported_host.unwrap_or(&host).to_owned();
     let mut reported_url = reported_url.to_owned();
-    mask_browser_text(&mut reported_host, &secrets);
-    mask_browser_text(&mut reported_url, &secrets);
+    mask_record_text(&mut reported_host, &secrets);
+    mask_record_text(&mut reported_url, &secrets);
     match policy.session.site(&host, policy.attendance, |_| answered) {
         Reach::Granted(()) => Ok(SiteReach::Decided),
         Reach::AllowAndRecord((), _) => {
@@ -354,11 +358,15 @@ impl Tool for BrowserSnapshotTool {
 
     async fn execute(&self, _params: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
         let browser = bound_browser(&self.browser)?.for_call(ctx.session_id(), ctx.turn_id());
+        let mut record = BrowserAudit::new(self.name(), None, ctx);
         let observation = with_site_decisions(&browser, self.name(), ctx, false, async |sites| {
-            browser.snapshot_with_sites(sites).await
+            browser
+                .snapshot_with_sites(sites, &mut record.receipt)
+                .await
         })
-        .await?;
-        finish_read_call(self.name(), ctx, &browser, observation).await
+        .await
+        .map_err(|error| record.fail(error))?;
+        finish_read_call(record, ctx, &browser, observation).await
     }
 }
 
@@ -415,11 +423,6 @@ impl Tool for BrowserActTool {
         }
         let browser = bound_browser(&self.browser)?.for_call(ctx.session_id(), ctx.turn_id());
         let mut record = BrowserAudit::new(self.name(), Some(action), ctx);
-        let mut acknowledge = |receipt| {
-            if let Some(record) = &mut record {
-                record.acknowledged = Some(receipt);
-            }
-        };
         let (mut observation, audit) = with_site_decisions(
             &browser,
             self.name(),
@@ -429,7 +432,7 @@ impl Tool for BrowserActTool {
                 "click" => {
                     let reference = string_param(&params, "ref", self.name())?;
                     browser
-                        .click_with_sites(reference, sites, &mut acknowledge)
+                        .click_with_sites(reference, sites, &mut record.receipt)
                         .await
                 }
                 "type" => {
@@ -459,7 +462,7 @@ impl Tool for BrowserActTool {
                             replace,
                             submit,
                             sites,
-                            &mut acknowledge,
+                            &mut record.receipt,
                         )
                         .await
                 }
@@ -467,13 +470,13 @@ impl Tool for BrowserActTool {
                     let reference = string_param(&params, "ref", self.name())?;
                     let option = string_param(&params, "option", self.name())?;
                     browser
-                        .select_with_sites(reference, option, sites, &mut acknowledge)
+                        .select_with_sites(reference, option, sites, &mut record.receipt)
                         .await
                 }
                 "scroll" => {
                     let direction = params.get("direction").and_then(Value::as_str);
                     browser
-                        .scroll_with_sites(direction, reference, sites, &mut acknowledge)
+                        .scroll_with_sites(direction, reference, sites, &mut record.receipt)
                         .await
                 }
                 _ => Err(ToolError::InvalidParameters {
@@ -482,19 +485,15 @@ impl Tool for BrowserActTool {
                 }),
             },
         )
-        .await?;
+        .await
+        .map_err(|error| record.fail(error))?;
         let full_snapshot = write_full_snapshot(ctx, &browser, &observation)
             .await
-            .map_err(ToolError::after_execution)?;
-        // The typed value can appear in pixels that text masking cannot redact.
-        let screenshot = if action == "type" {
-            None
-        } else {
-            write_screenshot(ctx, &browser)
-                .await
-                .map_err(ToolError::after_execution)?
-        };
-        finish_audit(record, audit, full_snapshot, screenshot)
+            .map_err(|error| record.fail(error.after_execution()))?;
+        let screenshot = write_screenshot(ctx, &browser, audit.screenshot)
+            .await
+            .map_err(|error| record.fail(error.after_execution()))?;
+        finish_audit(record, full_snapshot, screenshot)
             .await
             .map(|(full_snapshot, screenshot)| {
                 protect_observation(&browser, &mut observation);
@@ -510,25 +509,15 @@ impl Tool for BrowserActTool {
 }
 
 async fn finish_read_call(
-    tool_name: &str,
+    mut record: BrowserAudit,
     ctx: &dyn ToolContext,
     browser: &BrowserTurn,
     mut observation: BrowserObservation,
 ) -> Result<Value, ToolError> {
-    let full_snapshot = write_full_snapshot(ctx, browser, &observation).await?;
-    let (full_snapshot, _) = finish_audit(
-        BrowserAudit::new(tool_name, None, ctx),
-        BrowserActionAudit {
-            url_before: None,
-            url_after: observation.url.clone(),
-            title_after: observation.title.clone(),
-            target: None,
-            navigated: false,
-        },
-        full_snapshot,
-        None,
-    )
-    .await?;
+    let full_snapshot = write_full_snapshot(ctx, browser, &observation)
+        .await
+        .map_err(|error| record.fail(error))?;
+    let (full_snapshot, _) = finish_audit(record, full_snapshot, None).await?;
     protect_observation(browser, &mut observation);
     Ok(observation_json(
         observation,
@@ -544,8 +533,8 @@ fn protect_observation(browser: &BrowserTurn, observation: &mut BrowserObservati
         // The outline may have trimmed or truncated a value before it was
         // known to be secret. Only a new observation can safely render it.
         observation.output = REDACTED_SECRET.to_owned();
-        mask_browser_text(&mut observation.url, &current);
-        mask_browser_text(&mut observation.title, &current);
+        mask_record_text(&mut observation.url, &current);
+        mask_record_text(&mut observation.title, &current);
     }
 }
 
@@ -574,15 +563,19 @@ async fn write_full_snapshot(
 async fn write_screenshot(
     ctx: &dyn ToolContext,
     browser: &BrowserTurn,
+    capture: Option<CapturedScreenshot>,
 ) -> Result<Option<BrowserArtifact>, ToolError> {
-    let checked = browser.registered_values();
-    let Some(bytes) = browser.screenshot_after_action().await? else {
+    let Some(CapturedScreenshot {
+        bytes,
+        registered_values,
+    }) = capture
+    else {
         return Ok(None);
     };
     write_browser_artifact(
         ctx,
         browser,
-        checked,
+        registered_values,
         BrowserArtifactContents::Screenshot(bytes),
     )
     .await
@@ -618,7 +611,7 @@ async fn write_browser_artifact(
             }
             let bytes = match contents {
                 BrowserArtifactContents::Snapshot(mut text) => {
-                    mask_browser_text(&mut text, current);
+                    mask_record_text(&mut text, current);
                     text.into_bytes()
                 }
                 BrowserArtifactContents::Screenshot(bytes) => bytes,

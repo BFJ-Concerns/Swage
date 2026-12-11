@@ -846,33 +846,18 @@ impl WorkflowStore for SqliteStorage {
                 entries.push(id);
             }
             let intent = finalisation.budget_intent;
-            // A terminal reading from an earlier gateway can survive
-            // interrupted finalisation. Reuse it unless more workers have
-            // settled since it was taken.
             let previous = tx.query_row(
-                "SELECT audit.id, audit.status, audit.args_hash, EXISTS(
-                    SELECT 1 FROM workflow_journal AS worker
-                    WHERE worker.run_id=audit.run_id AND worker.kind='agent_call'
-                        AND worker.completed_order > audit.completed_order
-                 )
-                 FROM workflow_journal AS audit
-                 WHERE audit.run_id=?1 AND audit.kind='terminal_budget'",
+                "SELECT id, args_hash FROM workflow_journal WHERE run_id=?1 AND kind='terminal_budget'",
                 [&run_id],
-                |row| Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, bool>(3)?,
-                )),
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
             ).optional()?;
             let budget_id = match previous {
-                Some((_, _, hash, _)) if hash != intent.args_hash => {
+                Some((_, hash)) if hash != intent.args_hash => {
                     return Ok(Err(StorageError::QueryFailed(
                         "terminal budget intent does not match".into(),
                     )));
                 }
-                Some((_, status, _, false)) if status == "completed" => None,
-                Some((id, _, _, _)) => Some(uuid(id)?),
+                Some((id, _)) => uuid(id)?,
                 None => {
                     let id = Uuid::new_v4();
                     tx.execute(
@@ -880,18 +865,19 @@ impl WorkflowStore for SqliteStorage {
                          VALUES (?1, ?2, ?3, 'terminal_budget', 'started', ?4, ?5, ?6)",
                         params![id.to_string(), run_id, intent.seq as i64, intent.args_hash, intent.request.to_string(), now],
                     )?;
-                    Some(id)
+                    id
                 }
             };
-            if let Some(id) = budget_id {
-                tx.execute(
-                    "UPDATE workflow_journal
-                     SET status='completed', result_json=?2, completed_order=?3, completed_at=?4,
-                         error_message=NULL, termination_json=NULL
-                     WHERE id=?1",
-                    params![id.to_string(), finalisation.budget_reading.to_string(), order + 1, now],
-                )?;
-                entries.push(id);
+            tx.execute(
+                "UPDATE workflow_journal
+                 SET status='completed', result_json=?2, completed_order=?3, completed_at=?4,
+                     error_message=NULL, termination_json=NULL
+                 WHERE id=?1",
+                params![budget_id.to_string(), finalisation.budget_reading.to_string(), order + 1, now],
+            )?;
+            entries.push(budget_id);
+            for event in finalisation.audit_events {
+                super::audit::insert_audit_event(&tx, event)?;
             }
             let entries = entries.into_iter().map(|id| tx.query_row(
                 &format!("SELECT {JOURNAL_COLUMNS} FROM workflow_journal WHERE id=?1"),
@@ -1489,7 +1475,97 @@ impl WorkflowStore for SqliteStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{NewTopic, TopicStore};
+    use crate::{NewAuditEvent, NewTopic, TopicStore};
+
+    fn finalisation(journal_len: usize, run_id: Uuid) -> WorkflowRunFinalisation {
+        WorkflowRunFinalisation {
+            expected_state: "running",
+            state: "cancelled",
+            output: None,
+            handover: None,
+            error: None,
+            account: serde_json::json!({}),
+            cut_short: None,
+            held_worker_closures: Vec::new(),
+            journal_len,
+            journal_last_completion: 0,
+            budget_intent: NewWorkflowJournalIntent {
+                run_id,
+                seq: i64::MAX as u64,
+                kind: "terminal_budget".into(),
+                args_hash: "terminal".into(),
+                request: serde_json::json!({ "budget": "terminal" }),
+                effect_kind: None,
+                idempotency_key: None,
+                target_kind: None,
+            },
+            budget_reading: serde_json::json!({ "spent": 0 }),
+            audit_events: vec![NewAuditEvent {
+                id: Uuid::new_v4().to_string(),
+                session_id: None,
+                entity_kind: "workflow_run".into(),
+                entity_id: run_id.to_string(),
+                event_kind: "cancelled".into(),
+                summary: "Workflow run cancelled".into(),
+                metadata: serde_json::json!({}),
+            }],
+        }
+    }
+
+    async fn ending_events(storage: &SqliteStorage, run_id: Uuid) -> usize {
+        crate::AuditStore::list_audit_events_filtered(
+            storage,
+            crate::AuditEventFilter {
+                entity_kind: Some("workflow_run".into()),
+                entity_id: Some(run_id.to_string()),
+                event_kind: Some("cancelled".into()),
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("audit events")
+        .len()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_s_ending_and_its_audit_events_are_written_together_or_not_at_all() {
+        let storage = SqliteStorage::in_memory().expect("storage");
+        let topic = crate::TopicStore::general_scope(&storage)
+            .await
+            .expect("topic");
+        let run = storage
+            .create_workflow_run(crate::fixtures::new_workflow_run(topic.id))
+            .await
+            .expect("run");
+
+        // The journal changed since the ending was assembled: nothing of it
+        // is written, its audit event included.
+        let refused = storage
+            .try_finalise_workflow_run(run.id, finalisation(1, run.id))
+            .await;
+        assert!(refused.is_err());
+        let unchanged = storage.get_workflow_run(run.id).await.unwrap().unwrap();
+        assert_eq!(unchanged.state, "running");
+        assert_eq!(ending_events(&storage, run.id).await, 0);
+
+        let settled = storage
+            .try_finalise_workflow_run(run.id, finalisation(0, run.id))
+            .await
+            .expect("finalise");
+        assert!(settled.is_some());
+        let ended = storage.get_workflow_run(run.id).await.unwrap().unwrap();
+        assert_eq!(ended.state, "cancelled");
+        assert_eq!(ending_events(&storage, run.id).await, 1);
+
+        // A second ending loses its claim and writes no second event.
+        let lost = storage
+            .try_finalise_workflow_run(run.id, finalisation(0, run.id))
+            .await
+            .expect("finalise again");
+        assert!(lost.is_none());
+        assert_eq!(ending_events(&storage, run.id).await, 1);
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn run_accounts_ending_receipts_are_bounded_durable_and_scoped() {

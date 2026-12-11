@@ -34,6 +34,28 @@ use crate::{
     telegram::TelegramClient, tool::ToolDispatcher, websocket::ServerEvent,
 };
 
+/// Endpoint limits shared by turn-specific adapters until the live provider
+/// is replaced. In-flight adapters retain the old connection's generation.
+#[derive(Default)]
+pub(crate) struct RouteOutputLimits(
+    Mutex<HashMap<(String, String), Arc<swage_provider::anthropic::StatedOutputLimits>>>,
+);
+
+impl RouteOutputLimits {
+    pub(crate) fn for_endpoint(
+        &self,
+        provider: &str,
+        endpoint: &str,
+    ) -> Arc<swage_provider::anthropic::StatedOutputLimits> {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry((provider.to_owned(), endpoint.to_owned()))
+            .or_default()
+            .clone()
+    }
+}
+
 /// A gate's sender and its claim, retained until the gate settles.
 pub struct ApprovalWaiter {
     pub(crate) sender: Option<oneshot::Sender<ApprovalDecision>>,
@@ -91,6 +113,9 @@ pub struct AppState {
     /// Resolved configuration (server, provider, workspace, etc.).
     pub config: ResolvedConfig,
     /// Drained-turn relays keyed by turn, settled before releasing their session.
+    /// Orders queue writes and their announcements against the durable take.
+    pub(crate) queue_arrivals: Arc<AsyncMutex<()>>,
+    pub(crate) turn_followers: Arc<crate::websocket::turn_follow::TurnFollowers>,
     pub(crate) turn_event_deliveries: Arc<AsyncMutex<crate::turn_queue::TurnEventDeliveries>>,
     /// The session claim held from the pending turn's creation through terminal delivery.
     pub(crate) turn_ownership: Arc<crate::turn::ownership::TurnOwnership>,
@@ -98,12 +123,13 @@ pub struct AppState {
     pub(crate) child_turn_ends: Arc<crate::turn::ChildTurnEnds>,
     pub(crate) session_authority: Arc<crate::session_authority::SessionAuthority>,
     /// Detached workflow runs addressable by run id for cancellation.
-    pub active_workflow_runs: Arc<AsyncMutex<HashMap<Uuid, CancellationToken>>>,
+    pub(crate) active_workflow_runs:
+        Arc<AsyncMutex<HashMap<Uuid, crate::workflow::ActiveWorkflowRun>>>,
     /// Fired once when graceful shutdown begins. Every run's engine halt is
     /// a child of it, so the gateway stopping halts each engine at once and
     /// leaves the run, and the journal entries it caught in flight, for the
-    /// next start to resume, as a hard stop does. A person's Stop cancels a
-    /// run through its own token in `active_workflow_runs` instead.
+    /// next start to resume, as a hard stop does. A person's Stop reaches a
+    /// run through its generation in `active_workflow_runs` instead.
     pub(crate) workflow_shutdown: CancellationToken,
     /// In-memory liveness evidence for workflow workers which have not yet
     /// written their terminal journal result.
@@ -142,6 +168,9 @@ pub struct AppState {
     /// Whether graceful shutdown has begun cancelling active turns. Process
     /// signals reach that cleanup without signalling the HTTP shutdown token.
     pub(crate) turn_shutdown_started: Arc<AtomicBool>,
+
+    /// Workspace operations that finish after a dropped HTTP request.
+    pub(crate) workspace_changes: tokio_util::task::TaskTracker,
 
     /// Waiting gates retain their slot while a decision is being recorded.
     /// The sender is claimed under the map lock; an empty slot means another
@@ -201,6 +230,7 @@ pub struct AppState {
     pub runtime_config: Arc<RwLock<ResolvedConfig>>,
     /// Hot-swapped provider catalogue used by new turns.
     pub runtime_provider: Arc<RwLock<Arc<dyn LlmProvider>>>,
+    route_output_limits: Arc<RwLock<Arc<RouteOutputLimits>>>,
     /// Hot-swapped base tool dispatcher used to build new turn dispatchers.
     pub runtime_tool_dispatcher: Arc<RwLock<Arc<ToolDispatcher>>>,
     /// One long-lived Codex App Server, started lazily by sign-in, discovery,
@@ -228,6 +258,12 @@ pub struct PairingCodeRecord {
 }
 
 impl AppState {
+    /// Drain admitted workspace changes after HTTP handlers have exited.
+    pub(crate) async fn drain_workspace_changes(&self) {
+        self.workspace_changes.close();
+        self.workspace_changes.wait().await;
+    }
+
     /// Worktrees that must survive startup recovery for replay or integration.
     pub(crate) async fn worktree_recovery_claims(
         &self,
@@ -377,6 +413,8 @@ impl AppState {
                 "voice is unavailable for the configured runtime",
             )))),
             config: config.clone(),
+            queue_arrivals: Arc::default(),
+            turn_followers: Arc::default(),
             turn_event_deliveries: Arc::new(AsyncMutex::new(HashMap::new())),
             turn_ownership: Arc::default(),
             child_turn_ends: Arc::default(),
@@ -391,6 +429,7 @@ impl AppState {
             broadcast,
             shutdown_signal: CancellationToken::new(),
             turn_shutdown_started: Arc::new(AtomicBool::new(false)),
+            workspace_changes: tokio_util::task::TaskTracker::new(),
             approval_channels: Arc::new(Mutex::new(HashMap::new())),
             hook_registry,
             plugin_invocations: Default::default(),
@@ -415,6 +454,7 @@ impl AppState {
             page_token: Arc::new(crate::page_token::PageToken::generate()),
             runtime_config: Arc::new(RwLock::new(config)),
             runtime_provider: Arc::new(RwLock::new(provider)),
+            route_output_limits: Arc::default(),
             runtime_tool_dispatcher: Arc::new(RwLock::new(tool_dispatcher)),
             browser_runtime,
             codex_supervisor,
@@ -495,6 +535,11 @@ impl AppState {
         let mut listeners = self.session_listeners.lock().await;
         let session = listeners.entry(session_id).or_default();
         match event {
+            ServerEvent::QueueRestored { inputs, .. } => {
+                for input in inputs {
+                    self.turn_followers.requeued(input.id);
+                }
+            }
             ServerEvent::QueueDrained { .. } | ServerEvent::TurnStarted { .. } => {
                 session.turn_started = Some(event.clone());
             }
@@ -618,10 +663,7 @@ impl AppState {
             .runtime_config
             .write()
             .unwrap_or_else(|error| error.into_inner()) = config;
-        *self
-            .runtime_provider
-            .write()
-            .unwrap_or_else(|error| error.into_inner()) = provider;
+        self.replace_provider(provider);
         *self
             .runtime_tool_dispatcher
             .write()
@@ -642,10 +684,21 @@ impl AppState {
         self.provider_keys_unread.load(Ordering::Acquire)
     }
 
+    pub(crate) fn route_output_limits(&self) -> Arc<RouteOutputLimits> {
+        self.route_output_limits
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
     /// Swap the live provider alone — once installed plugins have loaded
     /// and can serve the provider entries they speak for — leaving the
     /// configuration and tool dispatcher as they are.
     pub fn replace_provider(&self, provider: Arc<dyn LlmProvider>) {
+        *self
+            .route_output_limits
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Arc::default();
         *self
             .runtime_provider
             .write()

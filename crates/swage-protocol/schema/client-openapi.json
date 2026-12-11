@@ -116,6 +116,101 @@
         ],
         "type": "object"
       },
+      "ApprovalDecisionValue": {
+        "description": "The human verdict on a pending approval.",
+        "enum": [
+          "approved",
+          "rejected"
+        ],
+        "type": "string"
+      },
+      "ApprovalSummary": {
+        "description": "The execution waiting for the person's decision. Only a turn-owned\nquestion can suspend a model turn.",
+        "oneOf": [
+          {
+            "properties": {
+              "turn_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "turn_id"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "reply_action": {
+                "$ref": "#/components/schemas/ReplyActionRef"
+              }
+            },
+            "required": [
+              "reply_action"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A durable session decision that can be answered without a live waiter.",
+            "properties": {
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "session_id"
+            ],
+            "type": "object"
+          }
+        ],
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "offered": {
+            "description": "The scopes an allowing answer may be given.",
+            "items": {
+              "$ref": "#/components/schemas/AnswerScope"
+            },
+            "type": "array"
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "subject": {
+            "$ref": "#/components/schemas/QuestionSubject",
+            "description": "What the person is asked to allow."
+          },
+          "timeout_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tool_arguments": {
+            "description": "That call's parsed arguments, shown with the question."
+          },
+          "tool_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "agent_id",
+          "subject",
+          "offered",
+          "prompt"
+        ],
+        "type": "object"
+      },
       "ApprovalTimeoutPolicy": {
         "enum": [
           "reject",
@@ -5865,6 +5960,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "contributed_output": {
+            "description": "Model output escaped this attempt into the turn before it ended.",
+            "type": "boolean"
+          },
           "destination": {
             "anyOf": [
               {
@@ -5902,6 +6001,13 @@
           "provider": {
             "description": "Provider adapter that opened this attempt (for example, `anthropic`).",
             "type": "string"
+          },
+          "provider_id": {
+            "description": "Swage's configured provider ID, when recorded.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "request": {
             "description": "Concrete provider-visible request for this attempt, omitted if secret\nredaction could not be completed when the attempt left."
@@ -6383,6 +6489,13 @@
           "responses": {
             "items": {
               "$ref": "#/components/schemas/ProviderResponseCapture"
+            },
+            "type": "array"
+          },
+          "runtime_serving_models": {
+            "description": "Serving identities reported by a runtime that owns its own calls.",
+            "items": {
+              "$ref": "#/components/schemas/TurnServingModel"
             },
             "type": "array"
           },
@@ -8906,6 +9019,31 @@
             "type": "object"
           },
           {
+            "description": "A Stop put inputs back at the front of their conversation's queue\nbefore they passed admission.",
+            "properties": {
+              "inputs": {
+                "items": {
+                  "$ref": "#/components/schemas/QueuedMessageView"
+                },
+                "type": "array"
+              },
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": {
+                "const": "queue_restored",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "session_id",
+              "inputs"
+            ],
+            "type": "object"
+          },
+          {
             "description": "Context assembly completed for a turn.\n\nContains the full assembly report for diagnostics and token budget\ninspection. Only delivered to connections subscribed to the `\"context\"`\nchannel unless the report contains errors, in which case it is always\nsent so the client can surface assembly failures to the user.",
             "properties": {
               "report": {
@@ -10421,8 +10559,8 @@
             "description": "The held message, present only when `status` is `queued`."
           },
           "status": {
-            "description": "`pending` for a turn that opened; `queued` for a message held for the\nnext turn.",
-            "type": "string"
+            "$ref": "#/components/schemas/TurnStateView",
+            "description": "`pending` for a turn that opened; `queued` for a message held for the\nnext turn."
           },
           "turn_id": {
             "description": "The turn for this submission. Poll this ID even while the request\nis queued: it answers with what became of the request.",
@@ -11413,6 +11551,238 @@
         ],
         "type": "object"
       },
+      "TurnFollowEvent": {
+        "description": "A frame the gateway sends on a follow stream. Every frame is about the\none submission the stream was opened with.",
+        "oneOf": [
+          {
+            "description": "The gateway reserved an ID for this connection's submission.",
+            "properties": {
+              "turn_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": {
+                "const": "ready",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "turn_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The gateway holds the submission.",
+            "properties": {
+              "state": {
+                "$ref": "#/components/schemas/TurnStateView",
+                "description": "`pending` where its turn opened at once; `queued` where it is\nheld behind a running turn or earlier messages."
+              },
+              "thread_id": {
+                "description": "The thread that took the submission, as the gateway resolved it.",
+                "format": "uuid",
+                "type": "string"
+              },
+              "turn_id": {
+                "description": "Names the submission for the whole of its life: the ID to poll,\nand the ID of the turn it runs as.",
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": {
+                "const": "accepted",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "turn_id",
+              "thread_id",
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The gateway did not take the submission, for the reason a failed\n`POST /api/turns` would have given. Nothing was queued or run.",
+            "properties": {
+              "error": {
+                "$ref": "#/components/schemas/ApiErrorBody"
+              },
+              "type": {
+                "const": "not_accepted",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "error"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The submission's turn has opened; live output may follow.",
+            "properties": {
+              "type": {
+                "const": "started",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A provisional admission returned the submission to the queue.",
+            "properties": {
+              "type": {
+                "const": "requeued",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The provider stopped the reply early.",
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "type": {
+                "const": "incomplete",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The gateway could not keep a complete audit record for this turn.",
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "type": {
+                "const": "record_lost",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "message"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A piece of the reply's text, in the order the model produced it.",
+            "properties": {
+              "content": {
+                "type": "string"
+              },
+              "type": {
+                "const": "token",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "content"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The turn raised a question and waits for a person's answer. The\nquestion is the one `GET /api/approvals` lists.",
+            "properties": {
+              "approval": {
+                "$ref": "#/components/schemas/ApprovalSummary"
+              },
+              "type": {
+                "const": "approval_required",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "approval"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A question the turn raised no longer waits.",
+            "properties": {
+              "approval_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "decision": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ApprovalDecisionValue"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The person's verdict. Absent where nobody answered: the\nquestion's timer ran out, or its turn was stopped."
+              },
+              "type": {
+                "const": "approval_settled",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "approval_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The submission has ended, and this is what became of it. The last\nframe of the stream.",
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/TurnPollResponse"
+              },
+              "type": {
+                "const": "ended",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "TurnFollowRequest": {
+        "description": "The frame a follower sends, once, as the first on its stream.",
+        "oneOf": [
+          {
+            "description": "Make this submission and follow it. The request is the one\n`POST /api/turns` takes and is judged as that route judges it.",
+            "properties": {
+              "request": {
+                "$ref": "#/components/schemas/SubmitTurnRequest"
+              },
+              "type": {
+                "const": "submit",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "request"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "TurnGraph": {
         "description": "The declaration: the live path in order, the hooks attached, and the\nbranches that shadow it.",
         "properties": {
@@ -11813,9 +12183,19 @@
               "null"
             ]
           },
+          "serving_models": {
+            "description": "Distinct model and provider pairs that supplied a recorded reply or\npart of one, in order of first contribution. Present in the detail\nresponse for settled turns. An empty list means there is no serving\nevidence in the local record.",
+            "items": {
+              "$ref": "#/components/schemas/TurnServingModel"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "state": {
-            "description": "The turn's recorded state; `queued` while the request awaits its\nstart; `discarded` when it was removed before it ran, with\n`failure_message` saying why.",
-            "type": "string"
+            "$ref": "#/components/schemas/TurnStateView",
+            "description": "The turn's recorded state; `queued` while the request awaits its\nstart; `discarded` when it was removed before it ran, with\n`failure_message` saying why. The values are [`TurnStateView`]'s."
           },
           "structured_output": true,
           "turn_id": {
@@ -11826,6 +12206,30 @@
         "required": [
           "turn_id",
           "state"
+        ],
+        "type": "object"
+      },
+      "TurnServingModel": {
+        "description": "A model and provider that contributed to the turn's reply.",
+        "properties": {
+          "model_id": {
+            "type": "string"
+          },
+          "provider": {
+            "description": "The adapter, or the backend name when the runtime reports it.",
+            "type": "string"
+          },
+          "provider_id": {
+            "description": "Swage's configured provider ID, when recorded.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "model_id",
+          "provider"
         ],
         "type": "object"
       },
@@ -11878,6 +12282,76 @@
           "delegating"
         ],
         "type": "string"
+      },
+      "TurnStateView": {
+        "description": "What has become of a submitted request, as the gateway's record holds it:\nwhere it waits, how its turn is running, or how it ended. The wire names\nare the values `TurnPollResponse.state` carries.",
+        "oneOf": [
+          {
+            "const": "queued",
+            "description": "Held behind a running turn or earlier messages; no turn has opened\nfor it yet.",
+            "type": "string"
+          },
+          {
+            "const": "pending",
+            "description": "Its turn has opened and the model has not been called.",
+            "type": "string"
+          },
+          {
+            "const": "processing",
+            "description": "The model call is in progress.",
+            "type": "string"
+          },
+          {
+            "const": "awaiting_approval",
+            "description": "The turn waits for a person's answer to a question it raised.",
+            "type": "string"
+          },
+          {
+            "const": "delegating",
+            "description": "The turn waits for work it delegated to another agent.",
+            "type": "string"
+          },
+          {
+            "const": "completed",
+            "description": "The turn finished and its reply is recorded.",
+            "type": "string"
+          },
+          {
+            "const": "refused",
+            "description": "The provider refused the request.",
+            "type": "string"
+          },
+          {
+            "const": "incomplete",
+            "description": "The provider stopped at its output limit; the partial reply is kept.",
+            "type": "string"
+          },
+          {
+            "const": "failed",
+            "description": "The turn ended on an error, named in `failure_message`.",
+            "type": "string"
+          },
+          {
+            "const": "cancelled",
+            "description": "The turn was stopped.",
+            "type": "string"
+          },
+          {
+            "const": "interrupted",
+            "description": "The turn was cut off without a decision to stop it.",
+            "type": "string"
+          },
+          {
+            "const": "branch_prefix",
+            "description": "A branch's copy of an earlier turn, kept for its messages and\ncarrying no outcome of its own.",
+            "type": "string"
+          },
+          {
+            "const": "discarded",
+            "description": "The request was removed before it ran, with `failure_message`\nsaying why.",
+            "type": "string"
+          }
+        ]
       },
       "TurnStep": {
         "description": "One step of the graph.",

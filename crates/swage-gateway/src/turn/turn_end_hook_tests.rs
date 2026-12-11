@@ -32,6 +32,15 @@ async fn gateway_with_end_hook_under(
     config: swage_config::ResolvedConfig,
 ) -> (Arc<AppState>, Uuid) {
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    gateway_with_end_hook_on(root, provider, config, storage).await
+}
+
+async fn gateway_with_end_hook_on(
+    root: &std::path::Path,
+    provider: Arc<dyn LlmProvider>,
+    config: swage_config::ResolvedConfig,
+    storage: Arc<swage_storage::SqliteStorage>,
+) -> (Arc<AppState>, Uuid) {
     let topic = storage.general_scope().await.unwrap();
     let session = storage.create_session(new_session(topic.id)).await.unwrap();
     ThreadStore::create(
@@ -201,6 +210,73 @@ async fn a_turn_that_ended_before_its_agent_ran_is_told_to_the_end_hook() {
     let expected = format!("ended {} failed", turn.id);
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].contains(&expected), "{told:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn end_hooks_wait_for_deferred_settlement() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let (state, session_id) = gateway_with_end_hook_on(
+        root.path(),
+        Arc::new(crate::test_support::MockProvider::new(Vec::new())),
+        swage_config::ResolvedConfig::default(),
+        storage.clone(),
+    )
+    .await;
+    storage
+        .set_session_metadata_key(session_id, "effort", serde_json::json!("unbounded"))
+        .await
+        .unwrap();
+    storage
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER reject_ending BEFORE UPDATE OF state ON turns
+                 WHEN NEW.state = 'failed'
+                 BEGIN SELECT RAISE(ABORT, 'injected terminal write failure'); END;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let result = process_turn(
+        &state,
+        session_id,
+        None,
+        "Hi".to_string(),
+        mpsc::unbounded_channel().0,
+        Arc::new(Mutex::new(SubscriptionState::new(true))),
+        None,
+    )
+    .await;
+    assert!(result.is_err());
+    let turn = only_turn(&state, session_id).await;
+    assert!(!turn.state.is_terminal());
+    assert!(state.session_is_occupied(session_id).await);
+    assert!(told_end(&state).await.is_empty());
+
+    storage
+        .with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER reject_ending")?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let told = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let told = told_end(&state).await;
+            if !told.is_empty() {
+                break told;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the retained hooks are told after storage recovers");
+    assert_eq!(only_turn(&state, session_id).await.state, TurnState::Failed);
+    assert!(!state.session_is_occupied(session_id).await);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains(&format!("ended {} failed", turn.id)));
 }
 
 #[tokio::test(flavor = "multi_thread")]

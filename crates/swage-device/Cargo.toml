@@ -13,7 +13,8 @@ swage-protocol = { path = "../swage-protocol" }
 swage-tool = { path = "../swage-tool" }
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 tokio-util = "0.7"
-tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
+# rustls, so a secure socket takes the process's TLS provider as HTTP does.
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 futures = { workspace = true }
 serde_json = { workspace = true }
 reqwest = { version = "0.13", features = ["json"] }

@@ -255,6 +255,10 @@ impl LlmProvider for CircuitBreakerProvider {
         self.inner.model_id()
     }
 
+    fn configured_provider_id(&self) -> Option<&str> {
+        self.inner.configured_provider_id()
+    }
+
     fn provider_request_snapshot(
         &self,
         request: &CompletionRequest,
@@ -417,6 +421,7 @@ impl LlmProvider for CircuitBreakerProvider {
                                     drop(unsettled.take());
                                 }
                                 StreamChunk::Delta { .. }
+                                | StreamChunk::HeldReplyText { .. }
                                 | StreamChunk::Reasoning { .. }
                                 | StreamChunk::NativeReasoning(_)
                                 | StreamChunk::Usage(_)
@@ -961,6 +966,42 @@ mod tests {
         let chunks: Vec<StreamChunk> = breaker.stream(req.clone()).collect().await;
         assert!(matches!(chunks.as_slice(), [StreamChunk::Done { .. }]));
         assert_eq!(stream_call_count.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_half_open_stream_releases_its_probe() {
+        let provider = MockStreamProvider::new(vec![
+            vec![StreamChunk::Error {
+                message: "lost".into(),
+            }],
+            vec![StreamChunk::Delta {
+                content: "partial".into(),
+            }],
+            vec![StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            }],
+        ]);
+        let breaker = CircuitBreakerProvider::new(Box::new(provider), tight_config(1));
+        let request = test_request();
+        assert!(matches!(
+            breaker.stream(request.clone()).next().await,
+            Some(StreamChunk::Error { .. })
+        ));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let mut probe = breaker.stream(request.clone());
+        assert!(matches!(
+            probe.next().await,
+            Some(StreamChunk::Delta { .. })
+        ));
+        assert!(matches!(
+            breaker.stream(request.clone()).next().await,
+            Some(StreamChunk::Error { .. })
+        ));
+        drop(probe);
+        assert!(matches!(
+            breaker.stream(request).next().await,
+            Some(StreamChunk::Done { .. })
+        ));
     }
 
     // -----------------------------------------------------------------------

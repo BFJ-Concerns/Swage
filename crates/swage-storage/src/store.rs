@@ -72,8 +72,63 @@ pub trait TopicStore: Send + Sync {
     async fn delete(&self, id: Uuid) -> Result<bool, StorageError>;
 }
 
+/// An operator mutation of a topic's workspace attachment.
+pub enum WorkspaceAttachmentChange {
+    Attach {
+        workspace: NewWorkspaceAttachment,
+        set_as_default: bool,
+        active_session_id: Option<Uuid>,
+    },
+    Edit {
+        topic_id: Uuid,
+        id: Uuid,
+        edit: WorkspaceAttachmentEdit,
+    },
+}
+
+pub enum WorkspaceAttachmentEdit {
+    SetTrust(bool),
+    Relink(String),
+    Detach,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum WorkspaceAttachmentChangeError {
+    #[error("topic {0} not found")]
+    TopicNotFound(Uuid),
+    #[error("session {0} not found")]
+    SessionNotFound(Uuid),
+    #[error("session {session_id} does not belong to topic {topic_id}")]
+    SessionOutsideTopic { session_id: Uuid, topic_id: Uuid },
+    #[error("workspace attachment {0} not found")]
+    AttachmentNotFound(Uuid),
+    #[error("workspace attachment {id} does not belong to topic {topic_id}")]
+    AttachmentOutsideTopic { id: Uuid, topic_id: Uuid },
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+}
+
+pub type WorkspaceAttachmentAudit = Box<
+    dyn FnOnce(
+            &WorkspaceAttachment,
+            Option<&WorkspaceAttachment>,
+            Option<&WorkspaceAttachment>,
+        ) -> Result<NewAuditEvent, StorageError>
+        + Send,
+>;
+
 #[async_trait]
 pub trait WorkspaceAttachmentStore: Send + Sync {
+    /// Apply an operator change and write its audit event in one transaction.
+    /// The event builder receives the affected attachment and its before and
+    /// after snapshots. An absent snapshot means the attachment did not exist.
+    /// On detach the returned attachment is the one that was removed.
+    async fn change_workspace_attachment(
+        &self,
+        change: WorkspaceAttachmentChange,
+        audit: WorkspaceAttachmentAudit,
+    ) -> Result<WorkspaceAttachment, WorkspaceAttachmentChangeError>;
+
     async fn create_workspace_attachment(
         &self,
         workspace: NewWorkspaceAttachment,
@@ -301,6 +356,11 @@ pub trait DeliveryStore: Send + Sync {
 #[async_trait]
 pub trait AuditStore: Send + Sync {
     async fn create_audit_event(&self, event: NewAuditEvent) -> Result<AuditEvent, StorageError>;
+    /// Record `events` together: every one of them is kept, or none is.
+    async fn create_audit_events(
+        &self,
+        events: Vec<NewAuditEvent>,
+    ) -> Result<Vec<AuditEvent>, StorageError>;
     async fn list_audit_events(&self) -> Result<Vec<AuditEvent>, StorageError>;
     async fn list_audit_events_by_session(
         &self,
@@ -371,6 +431,16 @@ pub trait TurnQueueStore: Send + Sync {
         &self,
         input: NewQueuedTurnInput,
     ) -> Result<QueuedTurnInput, StorageError>;
+    /// Queue an input under the ID reserved for its submission.
+    async fn enqueue_reserved_turn_input(
+        &self,
+        _id: Uuid,
+        _input: NewQueuedTurnInput,
+    ) -> Result<QueuedTurnInput, StorageError> {
+        Err(StorageError::QueryFailed(
+            "reserved queue IDs are unsupported".into(),
+        ))
+    }
     /// Atomically interrupt a delegating parent and enqueue its continuation,
     /// transferring only its named presented inbox rows back to pending and
     /// claiming them for the queued input. A failed claim changes nothing.
@@ -403,6 +473,28 @@ pub trait TurnQueueStore: Send + Sync {
         session_id: Uuid,
         agent_id: &str,
     ) -> Result<Option<DrainedTurnQueue>, StorageError>;
+    /// Take a batch only while the gateway can still start work.
+    async fn drain_queued_turn_inputs_before_shutdown(
+        &self,
+        session_id: Uuid,
+        agent_id: &str,
+        shutdown: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Option<DrainedTurnQueue>, StorageError> {
+        if shutdown.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+            return Ok(None);
+        }
+        self.drain_queued_turn_inputs(session_id, agent_id).await
+    }
+    /// Cancel a turn before admission and restore the inputs it took.
+    ///
+    /// A separately submitted request keeps its reserved ID in the queue.
+    /// Its provisional turn is removed so the next drain can use that ID.
+    async fn restore_unadmitted_queue(
+        &self,
+        _turn_id: Uuid,
+    ) -> Result<Option<crate::model::RestoredTurnQueue>, StorageError> {
+        Ok(None)
+    }
     /// Sources and admission decisions in queue order, including vetoed rows.
     async fn turn_input_accounts(
         &self,
@@ -698,6 +790,18 @@ pub trait TurnStore: Send + Sync {
         attribution: TurnAttribution,
     ) -> Result<Turn, StorageError>;
 
+    /// Open a turn under the ID reserved for its submission.
+    async fn create_reserved_turn(
+        &self,
+        _id: Uuid,
+        _turn: NewTurn,
+        _attribution: TurnAttribution,
+    ) -> Result<Turn, StorageError> {
+        Err(StorageError::QueryFailed(
+            "reserved turn IDs are unsupported".into(),
+        ))
+    }
+
     async fn get_turn(&self, id: Uuid) -> Result<Option<Turn>, StorageError>;
     /// Interrupt a live turn while retaining any delegation it was waiting on.
     async fn interrupt_turn_for_shutdown(&self, id: Uuid) -> Result<(), StorageError> {
@@ -705,6 +809,13 @@ pub trait TurnStore: Send + Sync {
     }
     /// List all turns for a thread ordered by created_at ascending.
     async fn list_turns_by_thread(&self, thread_id: Uuid) -> Result<Vec<Turn>, StorageError>;
+    /// The ids of a thread's turns in the order they were written, which
+    /// stands where a clock stepped back between two of them and
+    /// `created_at` does not.
+    async fn list_turn_ids_in_written_order(
+        &self,
+        thread_id: Uuid,
+    ) -> Result<Vec<Uuid>, StorageError>;
     /// The turns a delegating turn started — its children by
     /// `parent_turn_id` — in creation order.
     async fn list_child_turns(&self, parent_turn_id: Uuid) -> Result<Vec<Turn>, StorageError>;
@@ -821,6 +932,17 @@ pub trait MessageStore: Send + Sync {
         turn_id: Uuid,
         admission: QueuedInputAdmission,
     ) -> Result<(), StorageError>;
+
+    /// Commit a veto's ending, transcript notice and removal of awaiting inputs together.
+    async fn fail_inbound_veto(
+        &self,
+        _turn_id: Uuid,
+        _reason: &str,
+    ) -> Result<Vec<Uuid>, StorageError> {
+        Err(StorageError::QueryFailed(
+            "atomic inbound veto is unsupported".into(),
+        ))
+    }
 
     /// Give one queued message that admission refused the failed turn of its
     /// own a refused direct message has, so the turn that drained it goes on
@@ -2527,6 +2649,12 @@ mod tests {
         async fn create_audit_event(&self, _: NewAuditEvent) -> Result<AuditEvent, StorageError> {
             unimplemented!()
         }
+        async fn create_audit_events(
+            &self,
+            _: Vec<NewAuditEvent>,
+        ) -> Result<Vec<AuditEvent>, StorageError> {
+            unimplemented!()
+        }
         async fn list_audit_events(&self) -> Result<Vec<AuditEvent>, StorageError> {
             unimplemented!()
         }
@@ -2849,6 +2977,14 @@ mod tests {
 
     #[async_trait]
     impl WorkspaceAttachmentStore for StubStorage {
+        async fn change_workspace_attachment(
+            &self,
+            _: WorkspaceAttachmentChange,
+            _: WorkspaceAttachmentAudit,
+        ) -> Result<WorkspaceAttachment, WorkspaceAttachmentChangeError> {
+            unimplemented!()
+        }
+
         async fn create_workspace_attachment(
             &self,
             _: NewWorkspaceAttachment,
@@ -3208,6 +3344,12 @@ mod tests {
             unimplemented!()
         }
         async fn get_turn(&self, _: Uuid) -> Result<Option<Turn>, StorageError> {
+            unimplemented!()
+        }
+        async fn list_turn_ids_in_written_order(
+            &self,
+            _thread_id: Uuid,
+        ) -> Result<Vec<Uuid>, StorageError> {
             unimplemented!()
         }
         async fn list_turns_by_thread(&self, _thread_id: Uuid) -> Result<Vec<Turn>, StorageError> {

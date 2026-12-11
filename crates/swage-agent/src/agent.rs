@@ -1808,6 +1808,41 @@ pub struct Agent {
 // Message processing — the core execution loop
 // ---------------------------------------------------------------------------
 
+fn settle_attempt_on_stop(
+    stream: &mut (impl futures::Stream<Item = swage_core::StreamChunk> + Unpin),
+    mut attempt: swage_core::ProviderAttemptRecord,
+) -> swage_core::ProviderAttemptRecord {
+    use futures::{FutureExt, StreamExt};
+
+    // The provider may already have settled the attempt while Stop was
+    // competing with the next stream read. Preserve a settlement already
+    // waiting at the receiver, with bounded work so a chatty stream cannot
+    // delay cancellation.
+    for _ in 0..64 {
+        let Some(Some(chunk)) = stream.next().now_or_never() else {
+            break;
+        };
+        if let swage_core::StreamChunk::ProviderAttempt(record) = chunk
+            && record.id == attempt.id
+        {
+            let round = attempt.round;
+            attempt = record;
+            attempt.round = round;
+            if attempt.ended_at_ms.is_some() {
+                return attempt;
+            }
+        }
+    }
+    attempt.ended_at_ms = Some(
+        chrono::Utc::now()
+            .timestamp_millis()
+            .try_into()
+            .unwrap_or_default(),
+    );
+    attempt.outcome = swage_core::ProviderAttemptOutcome::Interrupted;
+    attempt
+}
+
 impl Agent {
     /// Process a turn through the streaming execution path.
     ///
@@ -2649,6 +2684,10 @@ impl Agent {
                         attempts: attempt,
                         final_reply: safe_attempt,
                     };
+                    let explanation = crate::failure_explanation::describe_schema_failure(
+                        attempt,
+                        &validation_errors,
+                    );
                     self.record_failed_reply(
                         &execution,
                         &prior_attempts,
@@ -2657,7 +2696,7 @@ impl Agent {
                             attempts: attempt,
                             errors: validation_errors,
                         },
-                        &exhausted.to_string(),
+                        &explanation,
                         &mut reply_events,
                     )
                     .await;
@@ -2936,6 +2975,9 @@ impl Agent {
             .as_ref()
             .filter(|steps| steps.serves_after());
         let mut held = steps_after.map(|_| String::new());
+        // The reply text the stream says it is holding back, which a Stop
+        // keeps as the end of the partial reply.
+        let mut held_by_stream = swage_core::ReportedHeldText::default();
         let mut finish_reason = swage_core::FinishReason::Unknown;
         let mut tool_calls = Vec::new();
         let mut native_reasoning = Vec::new();
@@ -2961,17 +3003,20 @@ impl Agent {
                     // A stopped turn sends nothing more: dropping the
                     // stream ends its attempt and any retry it would start,
                     // before the stop's settlement is written.
+                    let settled_attempt = active_attempt.take()
+                        .map(|record| settle_attempt_on_stop(&mut stream, record));
                     drop(stream);
                     record_witness(&mut latest_witness);
-                    if let Some(mut record) = active_attempt.take() {
-                        record.ended_at_ms = Some(chrono::Utc::now().timestamp_millis().try_into().unwrap_or_default());
-                        record.outcome = swage_core::ProviderAttemptOutcome::Interrupted;
+                    if let Some(record) = settled_attempt {
                         let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record });
                     }
+                    // Where steps after the model call hold the round's
+                    // text, none of it is kept, held text included.
+                    let held_text = if held.is_none() { held_by_stream.text() } else { "" };
                     let stopped = self.settle_stopped_turn(
                         execution.thread_id,
                         execution.turn_id,
-                        &format!("{accumulated_prefix}{text}"),
+                        &format!("{accumulated_prefix}{text}{held_text}"),
                         reply_events,
                     ).await;
                     let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
@@ -2982,6 +3027,9 @@ impl Agent {
                     return Err(stopped);
                 }
                 chunk = stream.next() => {
+                    if let Some(chunk) = &chunk {
+                        held_by_stream.follow(chunk);
+                    }
                     match chunk {
                         Some(StreamChunk::Done { finish_reason: Some(swage_core::FinishReason::Refusal) }) => {
                             record_witness(&mut latest_witness);
@@ -3015,6 +3063,10 @@ impl Agent {
                                 reply_events.push(&content);
                             }
                         },
+                        // Held text is never shown: it may yet turn out
+                        // not to be the reply's. `held_by_stream` keeps it
+                        // for a Stop.
+                        Some(StreamChunk::HeldReplyText { .. }) => {}
                         Some(StreamChunk::Reasoning { content, details }) => {
                             let _ = event_tx.send(AgentEvent::ProviderReasoningCaptured {
                                 turn_id: execution.turn_id,
@@ -3290,6 +3342,53 @@ impl ReplyEvents<'_> {
 
 #[cfg(test)]
 mod reply_event_tests {
+    #[test]
+    fn stop_keeps_an_attempts_already_buffered_settlement() {
+        use swage_core::{ProviderAttemptOutcome, ProviderAttemptRecord, StreamChunk};
+        let active = ProviderAttemptRecord {
+            id: "attempt".into(),
+            round: 2,
+            attempt: 1,
+            provider: "mock".into(),
+            provider_id: Some("test-provider".into()),
+            model_id: "mock".into(),
+            contributed_output: false,
+            route_id: "direct".into(),
+            destination: None,
+            request: None,
+            started_at_ms: 1,
+            ended_at_ms: None,
+            outcome: ProviderAttemptOutcome::Outstanding,
+            usage: None,
+            error: None,
+        };
+        let mut pending = futures::stream::pending();
+        assert_eq!(
+            super::settle_attempt_on_stop(&mut pending, active.clone()).outcome,
+            ProviderAttemptOutcome::Interrupted
+        );
+
+        for outcome in [
+            ProviderAttemptOutcome::Succeeded,
+            ProviderAttemptOutcome::Failed,
+        ] {
+            let settled = ProviderAttemptRecord {
+                outcome,
+                round: 0,
+                ended_at_ms: Some(2),
+                contributed_output: true,
+                ..active.clone()
+            };
+            let mut ready = futures::stream::iter([StreamChunk::ProviderAttempt(settled)]);
+            let recorded = super::settle_attempt_on_stop(&mut ready, active.clone());
+            assert_eq!(recorded.outcome, outcome);
+            assert_eq!(recorded.ended_at_ms, Some(2));
+            assert_eq!(recorded.round, active.round);
+            assert_eq!(recorded.provider_id, active.provider_id);
+            assert!(recorded.contributed_output);
+        }
+    }
+
     use super::*;
 
     #[test]

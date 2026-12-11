@@ -10,6 +10,7 @@
 //! (turn/projection.rs); what happens after the runtime finishes stays the
 //! coordinator's.
 
+use swage_storage::TurnState;
 use tokio::task::JoinHandle;
 
 use super::{
@@ -191,29 +192,26 @@ pub(crate) fn requested_effort(
     selected_model_id: Option<&str>,
     config: &swage_config::ResolvedConfig,
 ) -> Result<Option<swage_core::Effort>, GatewayError> {
-    Ok(match effort_override {
-        Some(effort) => Some(effort),
-        None => session_metadata
-            .and_then(|metadata| metadata.get("effort"))
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|error| {
-                GatewayError::ConfigError(format!("session effort is invalid: {error}"))
-            })?
-            .or_else(|| {
-                match selected_model_id.filter(|model_id| !model_id.trim().is_empty()) {
-                    Some(model_id) => resolve_model_catalogue_entry(&config.models, model_id)
-                        .and_then(|(_, model)| config.model_default_effort(model)),
-                    None => config
-                        .models
-                        .entries
-                        .get(&config.models.default)
-                        .and_then(|model| config.model_default_effort(model)),
-                }
-                .map(|default| default.value)
-            }),
-    })
+    if let Some(effort) = effort_override {
+        return Ok(Some(effort));
+    }
+    if let Some(effort) = session_metadata.and_then(|metadata| metadata.get("effort")) {
+        return serde_json::from_value(effort.clone()).map_err(|error| {
+            GatewayError::ConfigError(format!("session effort is invalid: {error}"))
+        });
+    }
+    Ok(
+        match selected_model_id.filter(|model_id| !model_id.trim().is_empty()) {
+            Some(model_id) => resolve_model_catalogue_entry(&config.models, model_id)
+                .and_then(|(_, model)| config.model_default_effort(model)),
+            None => config
+                .models
+                .entries
+                .get(&config.models.default)
+                .and_then(|model| config.model_default_effort(model)),
+        }
+        .map(|default| default.value),
+    )
 }
 
 /// What the coordinator resolved for starting the turn's runtime: borrowed
@@ -326,6 +324,10 @@ pub(super) async fn launch_turn_runtime(
             turn_id: prepared_turn_id,
             agent_id: agent_id.to_owned(),
             model: model_name.to_owned(),
+            provider_id: config
+                .models
+                .default_model()
+                .map(|model| model.provider_id.clone()),
             effort,
             user_message,
             assembled_context: assembled_messages,
@@ -380,16 +382,20 @@ pub(super) async fn launch_turn_runtime(
             Err(error) => {
                 tracing::error!(%error, "failed to build agent for turn");
                 let message = error.to_string();
-                let _ = ws_tx.send(ServerEvent::Error {
-                    code: "agent_construction_error".to_string(),
-                    message: message.clone(),
-                });
+
                 shutdown_sandbox_guard(
                     sandbox_guard,
                     "failed to shut down turn sandbox after agent construction error",
                 )
                 .await;
-                record_failed_state(state, session_id, prepared_turn_id, &message).await?;
+                if record_failed_state(state, session_id, prepared_turn_id, &message).await?
+                    == TurnState::Failed
+                {
+                    let _ = ws_tx.send(ServerEvent::Error {
+                        code: "agent_construction_error".into(),
+                        message: message.clone(),
+                    });
+                }
                 return Err(GatewayError::WebSocketError(format!(
                     "agent construction failed: {error}"
                 )));

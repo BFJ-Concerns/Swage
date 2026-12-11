@@ -13,6 +13,7 @@ pub mod delivered_material;
 pub mod dispatch;
 pub mod effort;
 pub mod error;
+pub mod journal_hash;
 pub mod message;
 pub mod message_rendering;
 pub mod messaging;
@@ -56,6 +57,7 @@ pub use error::{
     PermissionDeniedReason, ProviderError, QuestionTimer, RuntimeError, SafetyError, SandboxError,
     SecretError, StorageError, SwageError, ToolError,
 };
+pub use journal_hash::{canonical_json_bytes, journal_args_hash};
 pub use message::{
     ChatMessage, ContentPart, IncompleteToolRound, NativeReasoning, NativeReasoningFormat, Role,
     ToolReplayPart, ToolResultImage, incomplete_tool_round, step_message, step_message_value,
@@ -71,8 +73,8 @@ pub use model_images::{
 pub use output_limit::{OutputLimitSource, ResolvedOutputLimit, resolve_output_limit};
 pub use request::{
     CompletionRequest, CompletionResponse, FinishReason, LlmRequest, LlmResponse,
-    ProviderContentBlockWitness, ProviderResponseWitness, StreamChunk, TokenUsage,
-    ToolCompletionRequest, ToolCompletionResponse, UnusableSummary,
+    ProviderContentBlockWitness, ProviderResponseWitness, ReportedHeldText, StreamChunk,
+    TokenUsage, ToolCompletionRequest, ToolCompletionResponse, UnusableSummary,
 };
 pub use scope::ScopeLocation;
 pub use secret_masking::{REDACTED_SECRET, RegisteredSecretValues};
@@ -84,7 +86,8 @@ pub use tool::{
     build_tool_round_messages, build_tool_round_messages_with_reasoning,
     compact_delivered_tool_result_for_model, compact_tool_arguments_for_model,
     compact_tool_result_for_model, compact_tool_result_for_model_with_reference,
-    extract_tool_result_metadata, parse_tool_result_reference, tool_result_reference,
+    extract_tool_result_metadata, parse_tool_result_reference, replay_digest,
+    tool_result_reference,
 };
 
 pub use swage_protocol::client::context::{

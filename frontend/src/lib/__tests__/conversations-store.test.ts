@@ -1176,6 +1176,25 @@ describe("live transcript settlement", () => {
 });
 
 describe("queued thread replies", () => {
+  it("returns a restored input ahead of later arrivals", async () => {
+    const first = { id: "first", thread_id: "main", origin: "user" as const,
+      content: "first", queued_at: "2026-12-10T17:00:00Z", attachments: [] };
+    const second = { ...first, id: "second", content: "second" };
+    vi.mocked(api.getConversation).mockResolvedValue({
+      ...makeDetail("conv-queue"), root_thread_id: "main", queued: [first],
+    });
+    const conversations = createConversationStore();
+    await conversations.selectConversation("conv-queue");
+    const stream = createStreamingStore({ conversationStore: conversations });
+
+    stream.handleServerEvent({ type: "queue_drained", session_id: "conv-queue",
+      turn_id: "stopped", thread_id: "main", queued_ids: [first.id] });
+    stream.handleServerEvent({ type: "message_queued", session_id: "conv-queue", queued: second });
+    stream.handleServerEvent({ type: "queue_restored", session_id: "conv-queue", inputs: [first] });
+
+    expect(conversations.activeConversation?.queued?.map(input => input.id)).toEqual(["first", "second"]);
+  });
+
   it("keeps queued branch replies out of Main and resets the destination for the following turn", async () => {
     vi.mocked(api.getConversation).mockResolvedValue({ ...makeDetail("conv-queue"), root_thread_id: "main-thread" });
     const conversations = createConversationStore();

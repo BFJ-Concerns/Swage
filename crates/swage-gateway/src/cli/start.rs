@@ -30,8 +30,8 @@ pub(super) async fn run_with_environment(
 ) -> Result<(), ClientError> {
     // The data root is held from here until the gateway this starts stops,
     // so no other start reads or changes its store meanwhile. Before this
-    // command writes its log or clears stale metadata under it, a store this
-    // build will not open is refused with the root left as it was.
+    // command writes its log or clears stale metadata, classify the store
+    // and refuse an unsupported schema.
     let root = environment.map_or_else(
         swage_config::discovery::effective_root_path,
         |environment| environment.swage_home().to_path_buf(),
@@ -109,11 +109,11 @@ pub(super) async fn run_with_environment(
     // carry is never cut short by it.
     if let Some(release) = carry_owed {
         eprintln!(
-            "Carrying the store forward from release {release} to this build's form; this can take a while on a large store..."
+            "Carrying the store forward from the schema introduced in release {release}. This can take a while on a large store."
         );
         crate::startup::carry_data_root_store(&root)
             .map_err(|reason| ClientError::GatewayStartFailed { reason })?;
-        eprintln!("The store was carried forward from release {release}.");
+        eprintln!("The store was carried forward from the schema introduced in release {release}.");
     }
 
     // Step 3: Foreground mode — run the gateway inline, blocking until shutdown.

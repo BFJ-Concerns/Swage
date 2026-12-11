@@ -85,7 +85,9 @@ pub(super) fn fingerprint_of(definitions: &str) -> Result<Vec<u8>, StorageError>
 /// it, so two stores built from the same text fingerprint alike and any
 /// difference in a definition — a column, a constraint, an index — refuses.
 /// Only SQLite's own `sqlite_` objects are left out, by their exact prefix:
-/// `LIKE` would read the underscore as a wildcard.
+/// `LIKE` would read the underscore as a wildcard. The SHA-256 digest
+/// identifies a store's form, as the release registry names past forms by
+/// it, and stays SHA-256.
 pub(super) fn fingerprint(conn: &Connection) -> Result<Vec<u8>, StorageError> {
     let mut statement = conn
         .prepare(

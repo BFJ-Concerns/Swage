@@ -2,13 +2,16 @@ use std::{path::Path, sync::Arc};
 
 use uuid::Uuid;
 
-use swage_core::GatewayError;
+use swage_core::{GatewayError, StorageError};
 use swage_storage::{
     model::{NewWorkspaceAttachment, WorkspaceAttachment},
-    store::{Storage, TopicStore},
+    store::{
+        Storage, TopicStore, WorkspaceAttachmentChange, WorkspaceAttachmentChangeError,
+        WorkspaceAttachmentEdit,
+    },
 };
 
-use crate::config_change::{ConfigChange, record_config_change};
+use crate::config_change::{ConfigChange, config_change_event};
 use crate::state::AppState;
 
 pub use swage_protocol::client::topic::{
@@ -20,7 +23,7 @@ pub use swage_protocol::client::topic::{
 pub struct WorkspaceAttachmentService {
     pub(crate) storage: Arc<dyn Storage>,
     pub(crate) topic_store: Arc<dyn TopicStore>,
-    audit_state: AppState,
+    state: AppState,
 }
 
 impl WorkspaceAttachmentService {
@@ -30,7 +33,7 @@ impl WorkspaceAttachmentService {
         Self {
             storage: Arc::clone(&state.storage),
             topic_store: Arc::clone(&state.topic_store),
-            audit_state: state,
+            state,
         }
     }
 
@@ -52,76 +55,12 @@ impl WorkspaceAttachmentService {
         })
     }
 
-    /// Attach a folder to a topic and record it. Like every change below,
-    /// it runs with its record on a task of its own, so a request dropped
-    /// part-way leaves neither the change without its record nor half a
-    /// change.
+    /// Attach a folder and record the grant, including any default or active selection.
     pub async fn attach_workspace(
         &self,
         topic_id: Uuid,
         req: CreateWorkspaceAttachmentRequest,
     ) -> Result<WorkspaceAttachmentResponse, GatewayError> {
-        self.run_whole(
-            move |service| async move { service.attach_workspace_now(topic_id, req).await },
-        )
-        .await
-    }
-
-    pub async fn set_trust(
-        &self,
-        topic_id: Uuid,
-        workspace_id: Uuid,
-        req: UpdateWorkspaceTrustRequest,
-    ) -> Result<WorkspaceAttachmentResponse, GatewayError> {
-        self.run_whole(move |service| async move {
-            service.set_trust_now(topic_id, workspace_id, req).await
-        })
-        .await
-    }
-
-    pub async fn relink_workspace(
-        &self,
-        topic_id: Uuid,
-        workspace_id: Uuid,
-        req: RelinkWorkspaceAttachmentRequest,
-    ) -> Result<WorkspaceAttachmentResponse, GatewayError> {
-        self.run_whole(move |service| async move {
-            service
-                .relink_workspace_now(topic_id, workspace_id, req)
-                .await
-        })
-        .await
-    }
-
-    pub async fn detach_workspace(
-        &self,
-        topic_id: Uuid,
-        workspace_id: Uuid,
-    ) -> Result<(), GatewayError> {
-        self.run_whole(move |service| async move {
-            service.detach_workspace_now(topic_id, workspace_id).await
-        })
-        .await
-    }
-
-    /// Run `change` to its end on a task of its own: the caller may stop
-    /// waiting, but the change and its record are written together.
-    async fn run_whole<T, F>(&self, change: impl FnOnce(Self) -> F) -> Result<T, GatewayError>
-    where
-        F: std::future::Future<Output = Result<T, GatewayError>> + Send + 'static,
-        T: Send + 'static,
-    {
-        tokio::spawn(change(self.clone())).await.map_err(|error| {
-            GatewayError::RuntimeError(format!("a workspace change did not finish: {error}"))
-        })?
-    }
-
-    async fn attach_workspace_now(
-        &self,
-        topic_id: Uuid,
-        req: CreateWorkspaceAttachmentRequest,
-    ) -> Result<WorkspaceAttachmentResponse, GatewayError> {
-        self.ensure_topic_exists(topic_id).await?;
         let canonical_path = canonical_workspace_path(&req.path)?;
 
         let label = req
@@ -140,165 +79,127 @@ impl WorkspaceAttachmentService {
             req.permissions
         };
 
-        let workspace = self
-            .storage
-            .create_workspace_attachment(NewWorkspaceAttachment {
+        self.change_workspace(WorkspaceAttachmentChange::Attach {
+            workspace: NewWorkspaceAttachment {
                 topic_id,
                 label,
                 path: canonical_path,
                 permissions,
-                // Attaching a folder is the act of trusting it: its files are
-                // the topic's sessions' to work in, and its instruction files
-                // are read. Revoking trust later withdraws both.
+                // Attaching the folder grants trust. Revoking trust later withdraws it.
                 is_trusted: true,
-            })
-            .await?;
-        if req.set_as_default {
-            self.storage
-                .set_topic_default_workspace(topic_id, Some(workspace.id))
-                .await?;
-        }
-        if let Some(session_id) = req.active_session_id {
-            self.ensure_session_belongs_to_topic(topic_id, session_id)
-                .await?;
-            self.storage
-                .set_session_active_workspace(session_id, Some(workspace.id))
-                .await?;
-        }
-        let workspace = self
-            .storage
-            .get_workspace_attachment(workspace.id)
-            .await?
-            .ok_or_else(|| GatewayError::ValidationError("created workspace disappeared".into()))?;
-        self.record_change(
-            "attach_workspace",
-            workspace.id,
-            format!("attached workspace '{}'", workspace.label),
-            None,
-            Some(workspace_snapshot(&workspace)?),
-        )
-        .await?;
-        Ok(workspace_to_response(workspace))
+            },
+            set_as_default: req.set_as_default,
+            active_session_id: req.active_session_id,
+        })
+        .await
+        .map(workspace_to_response)
     }
 
-    async fn set_trust_now(
+    pub async fn set_trust(
         &self,
         topic_id: Uuid,
         workspace_id: Uuid,
         req: UpdateWorkspaceTrustRequest,
     ) -> Result<WorkspaceAttachmentResponse, GatewayError> {
-        let prior = self.workspace_snapshot(workspace_id).await?;
-        self.ensure_workspace_belongs_to_topic(topic_id, workspace_id)
-            .await?;
-        let workspace = self
-            .storage
-            .set_workspace_trust(workspace_id, req.is_trusted)
-            .await?;
-        self.record_change(
-            "set_workspace_trust",
+        self.edit_workspace(
+            topic_id,
             workspace_id,
-            format!(
-                "{} trust for workspace '{}'",
-                if req.is_trusted { "enabled" } else { "revoked" },
-                workspace.label
-            ),
-            Some(prior),
-            Some(workspace_snapshot(&workspace)?),
+            WorkspaceAttachmentEdit::SetTrust(req.is_trusted),
         )
-        .await?;
-        Ok(workspace_to_response(workspace))
+        .await
+        .map(workspace_to_response)
     }
 
-    async fn relink_workspace_now(
+    pub async fn relink_workspace(
         &self,
         topic_id: Uuid,
         workspace_id: Uuid,
         req: RelinkWorkspaceAttachmentRequest,
     ) -> Result<WorkspaceAttachmentResponse, GatewayError> {
-        let canonical_path = canonical_workspace_path(&req.path)?;
-
-        let prior = self.workspace_snapshot(workspace_id).await?;
-        self.ensure_workspace_belongs_to_topic(topic_id, workspace_id)
-            .await?;
-        let workspace = self
-            .storage
-            .relink_workspace_attachment(workspace_id, canonical_path)
-            .await?;
-        self.record_change(
-            "relink_workspace",
+        let path = canonical_workspace_path(&req.path)?;
+        self.edit_workspace(
+            topic_id,
             workspace_id,
-            format!("relinked workspace '{}'", workspace.label),
-            Some(prior),
-            Some(workspace_snapshot(&workspace)?),
+            WorkspaceAttachmentEdit::Relink(path),
         )
-        .await?;
-        Ok(workspace_to_response(workspace))
+        .await
+        .map(workspace_to_response)
     }
 
-    async fn detach_workspace_now(
+    pub async fn detach_workspace(
         &self,
         topic_id: Uuid,
         workspace_id: Uuid,
     ) -> Result<(), GatewayError> {
-        let prior = self.workspace_snapshot(workspace_id).await?;
-        self.ensure_workspace_belongs_to_topic(topic_id, workspace_id)
-            .await?;
-        self.storage
-            .delete_workspace_attachment(workspace_id)
-            .await?;
-        self.record_change(
-            "detach_workspace",
-            workspace_id,
-            "detached workspace".to_string(),
-            Some(prior),
-            None,
-        )
-        .await?;
-        Ok(())
+        self.edit_workspace(topic_id, workspace_id, WorkspaceAttachmentEdit::Detach)
+            .await
+            .map(|_| ())
     }
 
-    async fn workspace_snapshot(
+    async fn edit_workspace(
         &self,
-        workspace_id: Uuid,
-    ) -> Result<serde_json::Value, GatewayError> {
-        let workspace = self
-            .storage
-            .get_workspace_attachment(workspace_id)
-            .await?
-            .ok_or_else(|| {
-                GatewayError::ValidationError(format!(
-                    "workspace attachment {workspace_id} not found"
-                ))
-            })?;
-        workspace_snapshot(&workspace)
+        topic_id: Uuid,
+        id: Uuid,
+        edit: WorkspaceAttachmentEdit,
+    ) -> Result<WorkspaceAttachment, GatewayError> {
+        self.change_workspace(WorkspaceAttachmentChange::Edit { topic_id, id, edit })
+            .await
     }
 
-    async fn record_change(
+    /// Once admitted, the task finishes even if the caller stops waiting.
+    /// Storage commits the mutation and its record in the same transaction.
+    async fn change_workspace(
         &self,
-        action: &str,
-        workspace_id: Uuid,
-        summary: String,
-        prior_state: Option<serde_json::Value>,
-        new_state: Option<serde_json::Value>,
-    ) -> Result<(), GatewayError> {
-        // An attachment is a grant sandbox policies are derived from, and
-        // the change is already written: the turns that are running take it
-        // at their next command (turn/sandbox_policy.rs).
-        self.audit_state.sandbox_grants.changed();
-        record_config_change(
-            &self.audit_state,
-            ConfigChange {
-                entity_kind: "workspace_attachment",
-                entity_id: &workspace_id.to_string(),
-                action,
-                source: "operator_http",
-                session_id: None,
-                summary: &summary,
-                prior_state,
-                new_state,
+        change: WorkspaceAttachmentChange,
+    ) -> Result<WorkspaceAttachment, GatewayError> {
+        let (action, summary_prefix) = match &change {
+            WorkspaceAttachmentChange::Attach { .. } => ("attach_workspace", "attached workspace"),
+            WorkspaceAttachmentChange::Edit { edit, .. } => match edit {
+                WorkspaceAttachmentEdit::SetTrust(true) => {
+                    ("set_workspace_trust", "enabled trust for workspace")
+                }
+                WorkspaceAttachmentEdit::SetTrust(false) => {
+                    ("set_workspace_trust", "revoked trust for workspace")
+                }
+                WorkspaceAttachmentEdit::Relink(_) => ("relink_workspace", "relinked workspace"),
+                WorkspaceAttachmentEdit::Detach => ("detach_workspace", "detached workspace"),
             },
-        )
-        .await
+        };
+        let storage = Arc::clone(&self.storage);
+        let grants = self.state.sandbox_grants.clone();
+        self.state
+            .workspace_changes
+            .spawn(async move {
+                let workspace = storage
+                    .change_workspace_attachment(
+                        change,
+                        Box::new(move |workspace, prior, new| {
+                            let summary = if new.is_some() {
+                                format!("{summary_prefix} '{}'", workspace.label)
+                            } else {
+                                summary_prefix.to_owned()
+                            };
+                            Ok(config_change_event(ConfigChange {
+                                entity_kind: "workspace_attachment",
+                                entity_id: &workspace.id.to_string(),
+                                action,
+                                source: "operator_http",
+                                session_id: None,
+                                summary: &summary,
+                                prior_state: prior.map(workspace_snapshot).transpose()?,
+                                new_state: new.map(workspace_snapshot).transpose()?,
+                            }))
+                        }),
+                    )
+                    .await
+                    .map_err(workspace_change_error)?;
+                grants.changed();
+                Ok(workspace)
+            })
+            .await
+            .map_err(|error| {
+                GatewayError::RuntimeError(format!("a workspace change did not finish: {error}"))
+            })?
     }
 
     async fn ensure_topic_exists(&self, topic_id: Uuid) -> Result<(), GatewayError> {
@@ -307,46 +208,6 @@ impl WorkspaceAttachmentService {
             .await?
             .map(|_| ())
             .ok_or(GatewayError::TopicNotFound { id: topic_id })
-    }
-
-    async fn ensure_workspace_belongs_to_topic(
-        &self,
-        topic_id: Uuid,
-        workspace_id: Uuid,
-    ) -> Result<(), GatewayError> {
-        let workspace = self
-            .storage
-            .get_workspace_attachment(workspace_id)
-            .await?
-            .ok_or_else(|| {
-                GatewayError::ValidationError(format!(
-                    "workspace attachment {workspace_id} not found"
-                ))
-            })?;
-        if workspace.topic_id != topic_id {
-            return Err(GatewayError::ValidationError(format!(
-                "workspace attachment {workspace_id} does not belong to topic {topic_id}"
-            )));
-        }
-        Ok(())
-    }
-
-    async fn ensure_session_belongs_to_topic(
-        &self,
-        topic_id: Uuid,
-        session_id: Uuid,
-    ) -> Result<(), GatewayError> {
-        let session = self
-            .storage
-            .get_session(session_id)
-            .await?
-            .ok_or(GatewayError::ConversationNotFound { id: session_id })?;
-        if session.topic_id != topic_id {
-            return Err(GatewayError::ValidationError(format!(
-                "session {session_id} does not belong to topic {topic_id}"
-            )));
-        }
-        Ok(())
     }
 
     async fn refresh_workspace_missing_state(
@@ -369,8 +230,21 @@ impl WorkspaceAttachmentService {
     }
 }
 
-fn workspace_snapshot(workspace: &WorkspaceAttachment) -> Result<serde_json::Value, GatewayError> {
-    serde_json::to_value(workspace).map_err(|error| GatewayError::ConfigError(error.to_string()))
+fn workspace_snapshot(workspace: &WorkspaceAttachment) -> Result<serde_json::Value, StorageError> {
+    serde_json::to_value(workspace).map_err(|error| StorageError::Serialisation {
+        message: error.to_string(),
+    })
+}
+
+fn workspace_change_error(error: WorkspaceAttachmentChangeError) -> GatewayError {
+    use WorkspaceAttachmentChangeError::{SessionNotFound, Storage, TopicNotFound};
+
+    match error {
+        TopicNotFound(id) => GatewayError::TopicNotFound { id },
+        SessionNotFound(id) => GatewayError::ConversationNotFound { id },
+        Storage(error) => error.into(),
+        refusal => GatewayError::ValidationError(refusal.to_string()),
+    }
 }
 
 fn canonical_workspace_path(requested: &str) -> Result<String, GatewayError> {
