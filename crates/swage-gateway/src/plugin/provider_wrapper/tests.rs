@@ -271,13 +271,25 @@ async fn a_request_passes_the_placed_wrappers_in_order_and_its_reply_in_reverse(
 
     let mut stream = state.active_provider().stream(request("hi"));
     let mut streamed = String::new();
+    let mut ending = None;
     while let Some(chunk) = stream.next().await {
         match chunk {
             StreamChunk::Delta { content } => streamed.push_str(&content),
-            StreamChunk::Error { message } => panic!("{message}"),
+            // Whatever ends the reply other than its finish — a failure, a
+            // stop, a reply cut off — is named, so an empty reply says why.
+            chunk @ (StreamChunk::Done { .. }
+            | StreamChunk::Error { .. }
+            | StreamChunk::ProviderCallStopped { .. }
+            | StreamChunk::ProviderAnomaly { .. }
+            | StreamChunk::ProviderClientUnavailable { .. }
+            | StreamChunk::ProviderRedirected { .. }) => ending = Some(chunk),
             _ => {}
         }
     }
+    assert!(
+        matches!(ending, Some(StreamChunk::Done { .. })),
+        "the stream ended on {ending:?} after {streamed:?}"
+    );
     assert_eq!(streamed, "hello, attested");
 
     // Attested first, then sealed: the endpoint saw the attested body
