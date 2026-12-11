@@ -2536,16 +2536,16 @@ mod output_scratch_regressions {
         .await
         .unwrap();
         let output_session = if delegated {
-            let children = storage
+            let mut children = storage
                 .list_sessions_by_agent_id("artifact-worker")
                 .await
                 .unwrap();
             assert_eq!(children.len(), 1, "expected a delegated shell turn");
-            children[0].id
+            children.pop().unwrap()
         } else {
-            session_id
+            storage.get_session(session_id).await.unwrap().unwrap()
         };
-        let thread = storage.list_by_session(output_session).await.unwrap()[0].id;
+        let thread = storage.list_by_session(output_session.id).await.unwrap()[0].id;
         let turn = storage
             .list_turns_by_thread(thread)
             .await
@@ -2562,13 +2562,20 @@ mod output_scratch_regressions {
                 .as_str()
                 .unwrap_or_else(|| panic!("shell call did not retain output: {result}")),
         );
-        // Delegation uses the dispatching turn as its workspace context.
-        let workspace_owner = if delegated {
-            turn.parent_turn_id.expect("dispatching turn")
-        } else {
-            session_id
-        };
-        let output = managed_scratch_workspace(root.path(), &topic.location(), workspace_owner);
+        let output = configuration::session_tool_output_directory(
+            root.path(),
+            &topic.location(),
+            output_session.id,
+            output_session.metadata.as_ref(),
+        );
+        if delegated {
+            let parent_output = managed_scratch_workspace(
+                root.path(),
+                &topic.location(),
+                turn.parent_turn_id.expect("dispatching turn"),
+            );
+            assert_ne!(output, parent_output, "the child owns its output directory");
+        }
         assert_eq!(
             path,
             output
