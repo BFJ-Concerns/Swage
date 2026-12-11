@@ -166,8 +166,8 @@ fn copy_round_reasoning_for_branch(
         params![source_turn_id, child_turn_id, through],
     )?;
     conn.execute(
-        "INSERT INTO provider_round_text (turn_id, round, text, recorded_at)
-         SELECT ?2, round, text, recorded_at FROM provider_round_text
+        "INSERT INTO provider_round_text (turn_id, round, text, recorded_at, emitted_text)
+         SELECT ?2, round, text, recorded_at, emitted_text FROM provider_round_text
          WHERE turn_id = ?1 AND (?3 IS NULL OR recorded_at <= ?3)",
         params![source_turn_id, child_turn_id, through],
     )?;
@@ -2147,7 +2147,13 @@ mod tests {
             .await
             .unwrap();
         storage
-            .record_provider_round_reply(turn.id, 0, "early round".into(), vec![reasoning.clone()])
+            .record_provider_round_reply(
+                turn.id,
+                0,
+                "early round".into(),
+                Some("early round".into()),
+                vec![reasoning.clone()],
+            )
             .await
             .unwrap();
         storage
@@ -2185,7 +2191,13 @@ mod tests {
             .await
             .unwrap();
         storage
-            .record_provider_round_reply(turn.id, 2, "late round".into(), vec![reasoning])
+            .record_provider_round_reply(
+                turn.id,
+                2,
+                "late round".into(),
+                Some("late round".into()),
+                vec![reasoning],
+            )
             .await
             .unwrap();
         storage
@@ -2378,6 +2390,7 @@ mod tests {
             parent_turn.id,
             2,
             "Looking.".into(),
+            Some("".into()),
             vec![reasoning.clone()],
         )
         .await
@@ -2424,10 +2437,10 @@ mod tests {
         assert_eq!(
             child_text
                 .iter()
-                .map(|kept| (kept.round, kept.text.as_str()))
+                .map(|kept| (kept.round, kept.text.as_str(), kept.emitted_text.as_deref()))
                 .collect::<Vec<_>>(),
-            [(2, "Looking.")],
-            "the branch keeps the text that round's reasoning came with"
+            [(2, "Looking.", Some(""))],
+            "the branch keeps the text and emitted_text that round's reasoning came with"
         );
 
         let child_messages = storage

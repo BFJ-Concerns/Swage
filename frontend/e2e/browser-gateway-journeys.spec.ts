@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { expect, test, type Page, type WebSocketRoute } from "@playwright/test";
+import { expect, test, type Locator, type Page, type WebSocketRoute } from "@playwright/test";
 import { startIsolatedStack } from "./isolated-stack";
 import type { ConversationThreadDetail } from "../src/lib/protocol/ConversationThreadDetail";
 import type { TurnGraphResponse } from "../src/lib/protocol/TurnGraphResponse";
@@ -280,6 +280,180 @@ test("keeps the opening message as a switcher label for a session begun on Surfa
   await switcher.selectOption(previousId);
   await expect(page.getByLabel("Your message").getByText("Session before working on Surfaces")).toBeVisible();
   await expect(switcher.locator(`option[value="${newId}"]`)).toHaveText(first);
+});
+
+test("follows a long reply to its end as it streams and leaves a reader who scrolled up where they are", async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 660 });
+  await send(page, "write 40 sections");
+  const messages = page.getByRole("region", { name: "Conversation messages" });
+  const fromEnd = () => messages.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight);
+  await expect(page.getByText("const section = 40;").first()).toBeVisible();
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+  await expect.poll(fromEnd).toBeLessThan(50);
+
+  // Part-way through a second reply the reader scrolls up, and stays there.
+  await page.getByRole("textbox", { name: "Message" }).fill("write 80 sections 3ms apart");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("const section = 45;").first()).toBeAttached();
+  await messages.hover();
+  await page.mouse.wheel(0, -1600);
+  await expect(page.getByText("const section = 80;").first()).toBeAttached();
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+  expect(await fromEnd()).toBeGreaterThan(1000);
+});
+
+/** What a reply shows, top to bottom: a passage's text, or a run of calls' tool names. */
+type DrawnReply = (string | string[])[];
+
+/** The reply the conversation ends on, as it is drawn now; empty before it has drawn anything. */
+async function drawnReply(page: Page): Promise<DrawnReply> {
+  const reply: Locator = page.getByLabel("Assistant message").last();
+  if (await reply.count() === 0) return [];
+  return reply.evaluate((bubble) => {
+    const shown: (string | string[])[] = [];
+    for (const child of bubble.children) {
+      if (child.matches(".tool-calls-live, .tool-calls-history")) {
+        shown.push([...child.querySelectorAll(":scope > .tool-call .tool-name")].map((name) => name.textContent ?? ""));
+      } else if (child.matches(".message-content")) {
+        const passage = child.cloneNode(true) as Element;
+        passage.querySelector(".cursor")?.remove();
+        const text = passage.textContent?.replace(/\s+/g, " ").trim() ?? "";
+        if (text) shown.push(text);
+      }
+    }
+    return shown;
+  });
+}
+
+// The scripted provider's "narrate" turn: three passages with a call after
+// each of the first two.
+const narrated: DrawnReply = [
+  "First passage, before any call.",
+  ["file_list"],
+  "Second passage, between the calls.",
+  ["file_list"],
+  "Third passage, after both calls.",
+];
+
+/** Whether `drawn` is `whole` so far: its start, the last passage or run still filling. */
+function isStartOf(drawn: DrawnReply, whole: DrawnReply): boolean {
+  return drawn.length <= whole.length && drawn.every((part, index) => {
+    const full = whole[index];
+    if (typeof part === "string") {
+      return typeof full === "string" && (index < drawn.length - 1 ? part === full : full.startsWith(part));
+    }
+    return Array.isArray(full) && part.length <= full.length && part.every((tool, call) => tool === full[call]);
+  });
+}
+
+/** Watches the reply until the turn ends, returning each distinct drawing of it seen on the way. */
+async function watchReply(page: Page): Promise<DrawnReply[]> {
+  const seen: DrawnReply[] = [];
+  const sendButton = page.getByRole("button", { name: "Send", exact: true });
+  for (;;) {
+    const ended = await sendButton.isVisible();
+    const drawn = await drawnReply(page);
+    if (JSON.stringify(seen.at(-1)) !== JSON.stringify(drawn)) seen.push(drawn);
+    if (ended) return seen;
+    await page.waitForTimeout(40);
+  }
+}
+
+test("draws a reply's text and tool calls where each arrived, and the same once settled and reloaded", async ({ page }) => {
+  await send(page, "narrate 300ms between calls");
+
+  const seen = await watchReply(page);
+  // Every drawing on the way was the finished reply so far, in its order.
+  for (const drawn of seen) expect(isStartOf(drawn, narrated), JSON.stringify(drawn)).toBe(true);
+  // It was drawn as it came: after the first call and before the second,
+  // and with the second call before the last passage.
+  expect(seen.some((drawn) => drawn.length === 2 || drawn.length === 3)).toBe(true);
+  expect(seen.some((drawn) => drawn.length === 4)).toBe(true);
+  expect(seen.at(-1)).toEqual(narrated);
+
+  await page.reload();
+  await expect.poll(() => drawnReply(page)).toEqual(narrated);
+});
+
+test("draws a running turn so far on a page refreshed part-way through it, which goes on receiving it", async ({ page }) => {
+  await send(page, "narrate 1200ms between calls");
+  await expect(page.getByText("between the calls.")).toBeVisible();
+
+  await page.reload();
+  // The turn still runs, and what it had drawn is drawn again.
+  await expect.poll(async () => (await drawnReply(page)).slice(0, 2)).toEqual(narrated.slice(0, 2));
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
+
+  const seen = await watchReply(page);
+  for (const drawn of seen) expect(isStartOf(drawn, narrated), JSON.stringify(drawn)).toBe(true);
+  expect(seen.at(-1)).toEqual(narrated);
+  await page.reload();
+  await expect.poll(() => drawnReply(page)).toEqual(narrated);
+});
+
+test("catches up a turn whose connection dropped part-way through it", async ({ page }) => {
+  const gateId = `drop-${Date.now()}`;
+  const readyFile = join(process.env.SWAGE_E2E_INVOCATION_DIR!, `narrate-${gateId}-ready`);
+  const gateFile = join(process.env.SWAGE_E2E_INVOCATION_DIR!, `narrate-${gateId}`);
+  let openingSocket: WebSocketRoute | undefined;
+  const reconnect = await holdReconnect(page, (socket, gateway) => {
+    openingSocket = socket;
+    socket.onMessage((message) => gateway.send(message));
+  });
+  await send(page, `narrate 150ms between calls gate ${gateId}`);
+  await expect(page.getByText("First passage, before any call.")).toBeVisible();
+
+  // Drop the socket and wait until the gateway has completed the second round
+  // while no socket is open, holding the third round behind `gateFile`.
+  await openingSocket!.close({ code: 4000, reason: "E2E connection interruption" });
+  await expect.poll(async () => {
+    try { await access(readyFile); return true; } catch { return false; }
+  }, { timeout: 15_000 }).toBe(true);
+
+  await reconnect();
+  await expect(page.getByText("Reconnecting")).not.toBeVisible();
+
+  // The replayed parts must appear in the live running reply (Stop still
+  // visible) before the closing passage is released.
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
+  await expect.poll(async () => drawnReply(page)).toEqual(narrated.slice(0, 4));
+  await expect(page.locator(".message.assistant.streaming")).toBeVisible();
+
+  await writeFile(gateFile, "release");
+  const seen = await watchReply(page);
+  for (const drawn of seen) expect(isStartOf(drawn, narrated), JSON.stringify(drawn)).toBe(true);
+  expect(seen.every((drawn) => drawn.length > 0)).toBe(true);
+  expect(seen.at(-1)).toEqual(narrated);
+});
+
+test("opens a running conversation in a second tab once the tab holding it closes", async ({ page, context }) => {
+  const gateId = `second-${Date.now()}`;
+  const readyFile = join(process.env.SWAGE_E2E_INVOCATION_DIR!, `narrate-${gateId}-ready`);
+  const gateFile = join(process.env.SWAGE_E2E_INVOCATION_DIR!, `narrate-${gateId}`);
+  await send(page, `narrate 150ms between calls gate ${gateId}`);
+  await expect(page.getByText("First passage,")).toBeVisible();
+
+  const second = await context.newPage();
+  await second.goto(new URL(page.url()).pathname);
+  await expect(second.getByText("This conversation is open in another tab. It opens here once that tab closes.")).toBeVisible();
+
+  // Hold the closing passage so the second tab must catch up via live replay
+  // rather than reading a completed record.
+  await expect.poll(async () => {
+    try { await access(readyFile); return true; } catch { return false; }
+  }, { timeout: 15_000 }).toBe(true);
+
+  await page.close();
+  // The second tab is admitted without being asked, and is sent the turn
+  // from its start while it still runs.
+  await expect.poll(async () => drawnReply(second), { timeout: 15_000 }).toEqual(narrated.slice(0, 4));
+  await expect(second.locator(".message.assistant.streaming")).toBeVisible();
+  await expect(second.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
+
+  await writeFile(gateFile, "release");
+  const seen = await watchReply(second);
+  for (const drawn of seen) expect(isStartOf(drawn, narrated), JSON.stringify(drawn)).toBe(true);
+  expect(seen.at(-1)).toEqual(narrated);
 });
 
 test("keeps the first question as the label and follows a send from earlier in the transcript", async ({ page }) => {

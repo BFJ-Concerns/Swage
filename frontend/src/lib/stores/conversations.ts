@@ -10,11 +10,13 @@ import type {
   ConversationSummary,
   ConversationDetail,
   MessageView,
+  ToolCallView,
 } from "../types";
 import type { MessageView as WireMessageView } from "../protocol/MessageView";
 import type { QueuedMessageView as WireQueuedMessageView } from "../protocol/QueuedMessageView";
 import * as api from "../api/conversations";
 import { isPersonsMessage } from "../message-authorship";
+import { textThenCalls } from "../message-parts";
 
 type RecordRefresh = {
   /** A newer event can retire the read while it is in flight. */
@@ -80,7 +82,8 @@ export interface ConversationStore {
     /** The thread the reply belongs to; absent means the thread in view. */
     thread_id?: string;
     turn_id?: string;
-    tool_calls?: MessageView["tool_calls"];
+    /** The reply as it was drawn while it ran; absent, its text alone. */
+    parts?: MessageView["parts"];
     failure_message?: string;
   }, conversationId?: string | null): void;
   /**
@@ -102,7 +105,7 @@ export interface ConversationStore {
   settleUnansweredRequest?(
     settlement: {
       turn_state: Extract<MessageView["turn_state"], "completed" | "refused" | "incomplete" | "failed" | "interrupted" | "cancelled">;
-      tool_calls: MessageView["tool_calls"];
+      tool_calls: ToolCallView[];
       turn_id?: string;
       thread_id?: string | null;
       /** The client id the request was sent with, while no row names its turn. */
@@ -326,7 +329,7 @@ export function createConversationStore(
       return {
         ...incoming,
         turn_state: current.turn_state,
-        tool_calls: current.tool_calls ?? incoming.tool_calls,
+        parts: current.parts ?? incoming.parts,
         failure_message: current.failure_message ?? incoming.failure_message,
         step_failure_notices: current.step_failure_notices ?? incoming.step_failure_notices,
       };
@@ -437,7 +440,7 @@ export function createConversationStore(
       turn_state: MessageView["turn_state"];
       thread_id?: string;
       turn_id?: string;
-      tool_calls?: MessageView["tool_calls"];
+      parts?: MessageView["parts"];
       failure_message?: string;
       step_failure_notices?: MessageView["step_failure_notices"];
     },
@@ -476,7 +479,7 @@ export function createConversationStore(
       ...(message.origin === undefined ? {} : { origin: message.origin }),
       ...(threadId === undefined ? {} : { thread_id: threadId }),
       ...(message.turn_id === undefined ? {} : { turn_id: message.turn_id }),
-      ...(message.tool_calls === undefined ? {} : { tool_calls: message.tool_calls }),
+      ...(message.parts === undefined ? {} : { parts: message.parts }),
       ...(message.failure_message === undefined ? {} : { failure_message: message.failure_message }),
       ...(message.step_failure_notices?.length ? { step_failure_notices: message.step_failure_notices } : {}),
     };
@@ -540,11 +543,9 @@ export function createConversationStore(
         : { turn_id: message.turn_id }),
       ...(message.failure_message == null ? {} : { failure_message: message.failure_message }),
       step_failure_notices: message.step_failure_notices,
-      // The wire tool-call view narrows to the display view the same way
-      // the conversation API's fetch does.
-      ...(message.tool_calls.length === 0
-        ? {}
-        : { tool_calls: message.tool_calls as unknown as MessageView["tool_calls"] }),
+      // The wire parts narrow to the display view the same way the
+      // conversation API's fetch does.
+      parts: message.parts as unknown as MessageView["parts"],
     }, conversationId, queuedId);
   }
 
@@ -723,7 +724,7 @@ export function createConversationStore(
         turn_state: message.turn_state,
         ...(message.thread_id === undefined ? {} : { thread_id: message.thread_id }),
         ...(message.turn_id === undefined ? {} : { turn_id: message.turn_id }),
-        ...(message.tool_calls === undefined ? {} : { tool_calls: message.tool_calls }),
+        ...(message.parts === undefined ? {} : { parts: message.parts }),
         ...(message.failure_message === undefined ? {} : { failure_message: message.failure_message }),
       }, conversationId);
     },
@@ -761,8 +762,9 @@ export function createConversationStore(
         ...messages[index],
         turn_state: settlement.turn_state,
         ...(settlement.failure_message ? { failure_message: settlement.failure_message } : {}),
+        // The request was written before any call its turn made.
         ...(settlement.tool_calls && settlement.tool_calls.length > 0
-          ? { tool_calls: settlement.tool_calls }
+          ? { parts: textThenCalls(messages[index].content, settlement.tool_calls) }
           : {}),
       };
       messages[index] = settledMessage;
@@ -819,10 +821,10 @@ export function createConversationStore(
         ...(message.turn_id == null ? {} : { turn_id: message.turn_id }),
         ...(message.failure_message == null ? {} : { failure_message: message.failure_message }),
         step_failure_notices: message.step_failure_notices,
-        // The wire tool-call view narrows to the display view the same way
-        // the conversation API's fetch does.
+        // The wire parts narrow to the display view the same way the
+        // conversation API's fetch does.
         ...(ended
-          ? { turn_state: message.turn_state, tool_calls: message.tool_calls as unknown as MessageView["tool_calls"] }
+          ? { turn_state: message.turn_state, parts: message.parts as unknown as MessageView["parts"] }
           : {}),
       };
       activeConversationStore.set({ ...activeConversation, messages });

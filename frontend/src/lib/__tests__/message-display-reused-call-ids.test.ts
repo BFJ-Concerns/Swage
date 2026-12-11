@@ -36,7 +36,10 @@ it("shows every call of a reply whose calls share an id, each nested call once",
       id: "reply-1", position: 0, thread_id: "thread-1", turn_id: "turn-1",
       role: "assistant", origin: "assistant", content: "Done",
       timestamp: "2026-12-10T05:00:01Z", turn_state: "completed",
-      tool_calls: [call("call-1"), call("call-2"), call("nested", "reused", "inner")],
+      parts: [
+        ...[call("call-1"), call("call-2"), call("nested", "reused", "inner")].map((made) => ({ type: "tool_call", call: made })),
+        { type: "text", text: "Done" },
+      ],
       step_failure_notices: [],
     }],
   } as never);
