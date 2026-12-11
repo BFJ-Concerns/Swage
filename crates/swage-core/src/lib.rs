@@ -73,8 +73,8 @@ pub use model_images::{
 pub use output_limit::{OutputLimitSource, ResolvedOutputLimit, resolve_output_limit};
 pub use request::{
     CompletionRequest, CompletionResponse, FinishReason, LlmRequest, LlmResponse,
-    ProviderContentBlockWitness, ProviderResponseWitness, StreamChunk, TokenUsage,
-    ToolCompletionRequest, ToolCompletionResponse, UnusableSummary,
+    ProviderContentBlockWitness, ProviderResponseWitness, ReportedHeldText, StreamChunk,
+    TokenUsage, ToolCompletionRequest, ToolCompletionResponse, UnusableSummary,
 };
 pub use scope::ScopeLocation;
 pub use secret_masking::{REDACTED_SECRET, RegisteredSecretValues};

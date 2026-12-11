@@ -607,6 +607,7 @@ pub async fn run_gateway_holding(
     .await
     .expect("server error");
     state.plugin_invocations.drained().await;
+    state.drain_workspace_changes().await;
 
     {
         state.stop_agent_message_expiry();
@@ -1886,6 +1887,7 @@ async fn recorded_completion_adapter(
             Arc::clone(storage),
             secret_manager.clone(),
         )
+        .with_provider_id(provider_id)
         .refusing_supplied_reasoning(serving.refused_reasoning),
     )
 }

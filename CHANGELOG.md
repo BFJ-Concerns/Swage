@@ -4,6 +4,11 @@ All notable changes to Swage are documented in this file.
 
 ## Unreleased
 
+- `swage run` follows its submission without holding the conversation's
+  browser view. An approval link opens the conversation while the turn waits.
+- Stopping a turn during inbound admission returns the untouched inputs to
+  the front of the queue. The open conversation shows them waiting again.
+
 ### Added
 
 - A model takes its capabilities from what its provider's model listing
@@ -417,8 +422,10 @@ All notable changes to Swage are documented in this file.
   differs. The time to the second no longer opens the request each turn:
   each message a turn was sent carries the time the turn began, so the
   date survives compaction and trimming, and a workflow call retried on
-  its fallback model sends its own time. A platform notice, such as the
-  one a vetoed message leaves, carries none.
+  its fallback model sends its own time, as do the rounds it ran when it
+  was stopped before answering. A brief the platform sends as a turn's
+  input, such as the memory curator's, keeps its turn's time; a platform
+  notice, such as the one a vetoed message leaves, carries none.
 - A conversation carried on by another model sends a transcript that
   model's provider accepts. A tool call's id another provider would refuse
   is sent in a form it takes; a tool result reaches Anthropic and Gemini as
@@ -433,14 +440,22 @@ All notable changes to Swage are documented in this file.
   provider's turn reaches Gemini as a note that it was attached.
 - A local model's `<think>…</think>` block at the start of a reply is shown
   and kept as its reasoning, and no longer sent on as what it said, unless
-  the server gave the reply's reasoning in a field of its own. The block
-  goes back to the model that wrote it at the head of its reply, as the
-  server sent it, and a reply's first line keeps its indent.
+  the server gave the reply's reasoning in a field of its own before any of
+  the block had gone out as reasoning. Where a turn sends its model's
+  reasoning back on every request, the block goes back at the head of its
+  reply, as the server sent it, to the same model on the same provider, and
+  to no other; a reply's first line keeps its indent. A reply stopped
+  while the opening of its text was still being read keeps that text,
+  where it was left out.
 - A summary of earlier tool rounds is written by a model that has read the
   person's request those rounds answer. The summariser is told which of the
   messages it reads stays after the summary, and is no longer told that a
-  message it replaces stays; that message is kept by any later cut, and
-  a message that spells the summary request's tags marks nothing. A
+  message it replaces stays; a later cut keeps that message where it has
+  room for it beside the turn's own request, and the turn's own request
+  where it has not. A message that spells the summary request's tags marks
+  nothing. A cut never leaves the system messages alone, and a
+  conversation whose every user message is delivered material still opens
+  on one. A
   delegated agent's result, a platform notice, background handed to a
   delegated agent and the platform's own requests within a turn are never
   kept or marked in place of the person's request.

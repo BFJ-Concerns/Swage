@@ -9,7 +9,7 @@
 //! data root's configuration and not in the store, so the step reads it
 //! there.
 //!
-//! Both releases also took with SHA-256 two stored digests that protect
+//! Both releases also took with SHA-256 stored digests that protect
 //! something, which the next form takes with SHA-384; the step takes them
 //! again ([`protecting_digests`]).
 
@@ -20,12 +20,17 @@ use swage_config::ModelCatalogConfig;
 use swage_core::ScopeLocation;
 
 use super::super::carry::Failure;
-use super::{DataRoot, Step};
+use super::{DataRoot, RenamedColumn, Step};
 
 mod protecting_digests;
 
 pub(super) const STEP: Step = Step {
     from_data_root: Some(from_data_root),
+    renamed_columns: &[RenamedColumn {
+        table: "turn_queue",
+        column: "own_turn",
+        was: "unattended_only",
+    }],
     ..Step::BY_NAME
 };
 
@@ -204,6 +209,8 @@ mod tests {
         VALUES ('thread-1', 'session-1', 'agent-1', '2026-12-01T09:01:00Z', '2026-12-01T09:01:00Z');
         INSERT INTO turns (id, thread_id, agent_id, state, created_at)
         VALUES ('turn-1', 'thread-1', 'agent-1', 'pending', '2026-12-01T09:02:00Z');
+        INSERT INTO turn_queue (id, session_id, thread_id, seq, origin, content, created_at, attended, unattended_only)
+        VALUES ('queued-1', 'session-1', 'thread-1', 0, 'user', 'waiting', '2026-12-01T09:03:00Z', 0, 1);
     ";
 
     /// The data root 0.0.2 left: the installation offers two models that
@@ -249,39 +256,50 @@ mod tests {
         let storage = SqliteStorage::open_in_data_root(&path, &AsReleaseLeftIt)
             .expect("a 0.0.2 store carries forward and opens");
 
-        let (topics, turn_thread, choices, recorded): (i64, String, Vec<String>, Vec<String>) =
-            storage
-                .with_conn(|conn| {
-                    let column = |query: &str| {
-                        conn.prepare(query)?
-                            .query_map([], |row| row.get(0))?
-                            .collect::<Result<Vec<String>, _>>()
-                    };
-                    Ok((
-                        conn.query_row("SELECT COUNT(*) FROM topics", [], |row| row.get(0))?,
-                        conn.query_row(
-                            "SELECT thread_id FROM turns WHERE id = 'turn-1'",
-                            [],
-                            |row| row.get(0),
-                        )?,
-                        column(
-                            "SELECT id || ': ' || coalesce(selected_model_id, '-')
+        let (topics, turn_thread, own_turn, choices, recorded): (
+            i64,
+            String,
+            bool,
+            Vec<String>,
+            Vec<String>,
+        ) = storage
+            .with_conn(|conn| {
+                let column = |query: &str| {
+                    conn.prepare(query)?
+                        .query_map([], |row| row.get(0))?
+                        .collect::<Result<Vec<String>, _>>()
+                };
+                Ok((
+                    conn.query_row("SELECT COUNT(*) FROM topics", [], |row| row.get(0))?,
+                    conn.query_row(
+                        "SELECT thread_id FROM turns WHERE id = 'turn-1'",
+                        [],
+                        |row| row.get(0),
+                    )?,
+                    conn.query_row(
+                        "SELECT own_turn FROM turn_queue WHERE id = 'queued-1'",
+                        [],
+                        |row| row.get(0),
+                    )?,
+                    column(
+                        "SELECT id || ': ' || coalesce(selected_model_id, '-')
                                  || ' / ' || coalesce(unmatched_model_choice, '-')
                              FROM sessions ORDER BY id",
-                        )?,
-                        column(
-                            "SELECT session_id || ': ' || summary FROM audit_events
+                    )?,
+                    column(
+                        "SELECT session_id || ': ' || summary FROM audit_events
                              WHERE event_kind = 'model_choice_carried' ORDER BY session_id",
-                        )?,
-                    ))
-                })
-                .await
-                .unwrap();
+                    )?,
+                ))
+            })
+            .await
+            .unwrap();
         assert_eq!(
             topics, 2,
             "the general topic is carried and not seeded again"
         );
         assert_eq!(turn_thread, "thread-1");
+        assert!(own_turn);
         assert_eq!(
             choices,
             [

@@ -340,6 +340,13 @@ mod tests {
             self.inner.list_turns_by_thread(thread_id).await
         }
 
+        async fn list_turn_ids_in_written_order(
+            &self,
+            thread_id: Uuid,
+        ) -> Result<Vec<Uuid>, StorageError> {
+            self.inner.list_turn_ids_in_written_order(thread_id).await
+        }
+
         async fn list_child_turns(
             &self,
             parent_turn_id: Uuid,

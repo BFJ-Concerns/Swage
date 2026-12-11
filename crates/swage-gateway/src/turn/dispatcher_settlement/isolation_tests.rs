@@ -113,18 +113,42 @@ async fn read_only_sandbox_setup_failure_ends_the_turn_without_asking() {
     state.fail_next_dispatcher_builds(1);
 
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let error = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        process_turn(
-            &state,
-            session_id,
-            None,
-            "Read the workspace".to_owned(),
-            tx,
-            Arc::new(Mutex::new(SubscriptionState::new(true))),
-            None,
-        ),
-    )
+    let first = async {
+        let event = rx
+            .recv()
+            .await
+            .expect("the sandbox's failure is emitted live");
+        let thread = state
+            .storage
+            .list_by_session(session_id)
+            .await
+            .unwrap()
+            .remove(0);
+        let turn = state
+            .storage
+            .list_turns_by_thread(thread.id)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(turn.state, TurnState::Failed);
+        assert!(matches!(event, ServerEvent::Error { code, message }
+            if code == "sandbox_unavailable" && turn.failure_message.as_deref() == Some(message.as_str())));
+    };
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (result, ()) = tokio::join!(
+            process_turn(
+                &state,
+                session_id,
+                None,
+                "Read the workspace".to_owned(),
+                tx,
+                Arc::new(Mutex::new(SubscriptionState::new(true))),
+                None,
+            ),
+            first
+        );
+        result
+    })
     .await
     .expect("the read-only turn must settle without waiting for an answer")
     .expect_err("the failed sandbox must block execution");
@@ -135,13 +159,6 @@ async fn read_only_sandbox_setup_failure_ends_the_turn_without_asking() {
     );
 
     let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
-    assert!(
-        events.iter().any(|event| matches!(
-            event,
-            ServerEvent::Error { code, .. } if code == "sandbox_unavailable"
-        )),
-        "{events:?}"
-    );
     assert!(
         !events
             .iter()

@@ -308,6 +308,8 @@ async fn a_settlement_that_cannot_be_redacted_keeps_the_request_recorded_when_it
         id: "attempt-1".into(),
         round: 2,
         attempt: 1,
+        provider_id: None,
+        contributed_output: false,
         provider: "anthropic".into(),
         model_id: "m".into(),
         route_id: "direct".into(),
