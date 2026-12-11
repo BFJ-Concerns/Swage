@@ -4,7 +4,25 @@ use uuid::Uuid;
 
 use swage_storage::store::{MessageStore, SessionStore, TopicStore};
 
-use crate::handlers::test_support::{body_json, make_router};
+use crate::handlers::test_support::{body_json, make_router, make_router_with_provider_and_config};
+
+fn router_with_test_model() -> (
+    axum::Router,
+    std::sync::Arc<crate::test_support::MockStorage>,
+) {
+    use crate::test_support::{MockProvider, MockStorage, sandboxed_turn_config};
+    use std::sync::Arc;
+    let mut config = sandboxed_turn_config();
+    config
+        .models
+        .entries
+        .insert("test-model".into(), Default::default());
+    make_router_with_provider_and_config(
+        Arc::new(MockProvider::new(vec![])),
+        Arc::new(MockStorage::new()),
+        config,
+    )
+}
 
 #[tokio::test]
 async fn post_conversations_returns_201_with_json() {
@@ -62,7 +80,7 @@ async fn post_conversations_rejects_unknown_request_fields() {
 
 #[tokio::test]
 async fn post_conversations_accepts_documented_request_fields() {
-    let (router, _storage) = make_router();
+    let (router, _storage) = router_with_test_model();
 
     let resp = router
         .oneshot(
@@ -431,7 +449,7 @@ async fn post_topic_sessions_rejects_unknown_request_fields() {
 
 #[tokio::test]
 async fn post_topic_sessions_accepts_documented_request_fields() {
-    let (router, storage) = make_router();
+    let (router, storage) = router_with_test_model();
     let topic = storage
         .create(swage_storage::model::NewTopic {
             name: "documented-fields-topic".into(),

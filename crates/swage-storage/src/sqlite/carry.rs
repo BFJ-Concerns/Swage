@@ -22,6 +22,11 @@
 //! still reads every row it committed. Once the commit is made the store is
 //! this build's, and its log is folded into its file.
 //!
+//! A step may read what the release kept beside the store ([`DataRoot`]),
+//! and writes nothing there. A question the data root cannot answer stops
+//! the carry like any other failure, before the switch, so the store is
+//! carried again at the next open from the same rows and the same data root.
+//!
 //! Nothing here holds the data root: whoever opens the store holds it, so
 //! that no two carries run on one store and no gateway is writing to a store
 //! being carried.
@@ -40,15 +45,20 @@ use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 use swage_core::StorageError;
 
-use super::release_steps::{Release, Step};
+use super::release_steps::{DataRoot, Release, Step};
 use super::{schema, standing};
 
 /// Carry the store at `path`, made by the release at `from` in `carried`,
 /// through each later release's form to this build's: both halves of
 /// [`Built`] in one call, as the test of a release's step takes them.
 #[cfg(test)]
-pub(super) fn forward(path: &Path, carried: &[Release], from: usize) -> Result<(), StorageError> {
-    forward_to(path, carried, from, schema::SCHEMA)
+pub(super) fn forward(
+    path: &Path,
+    carried: &[Release],
+    from: usize,
+    data_root: &dyn DataRoot,
+) -> Result<(), StorageError> {
+    forward_to(path, carried, from, schema::SCHEMA, data_root)
 }
 
 /// [`forward`] to the form `current` defines.
@@ -58,8 +68,9 @@ fn forward_to(
     carried: &[Release],
     from: usize,
     current: &str,
+    data_root: &dyn DataRoot,
 ) -> Result<(), StorageError> {
-    Built::of(path, carried, from, current)?.switch()
+    Built::of(path, carried, from, current, data_root)?.switch()
 }
 
 /// The store at a path rebuilt in this build's form, in files beside it,
@@ -81,8 +92,9 @@ impl<'a> Built<'a> {
         path: &Path,
         carried: &'a [Release],
         from: usize,
+        data_root: &dyn DataRoot,
     ) -> Result<Self, StorageError> {
-        Self::of(path, carried, from, schema::SCHEMA)
+        Self::of(path, carried, from, schema::SCHEMA, data_root)
     }
 
     /// [`Built::forward`] to the form `current` defines.
@@ -91,6 +103,7 @@ impl<'a> Built<'a> {
         carried: &'a [Release],
         from: usize,
         current: &str,
+        data_root: &dyn DataRoot,
     ) -> Result<Self, StorageError> {
         let release = carried[from].version;
         discard_transient(path).map_err(|Failure(reason)| {
@@ -98,7 +111,7 @@ impl<'a> Built<'a> {
                 "an earlier carry's files beside the store could not be removed: {reason}"
             ))
         })?;
-        let built = build_all(path, carried, from, current).map_err(|Failure(reason)| {
+        let built = build_all(path, carried, from, current, data_root).map_err(|Failure(reason)| {
             // The files a failed carry built are no use to the next attempt.
             let _ = discard_transient(path);
             StorageError::SchemaFailed(format!(
@@ -177,6 +190,7 @@ fn build_all(
     carried: &[Release],
     from: usize,
     current: &str,
+    data_root: &dyn DataRoot,
 ) -> Result<PathBuf, Failure> {
     let mut source = readable_source(path)?;
     for (index, release) in carried.iter().enumerate().skip(from) {
@@ -189,7 +203,7 @@ fn build_all(
             "carrying the store forward from the schema this release shipped"
         );
         let target = transient(path, &index.to_string());
-        build(&source, &target, next, release.step)?;
+        build(&source, &target, next, release.step, data_root)?;
         if source != path {
             remove_store_files(&source)?;
         }
@@ -220,7 +234,13 @@ fn readable_source(path: &Path) -> Result<PathBuf, Failure> {
 
 /// Build `definitions` into `target` holding the rows of the store at
 /// `source`, which is attached read-only.
-fn build(source: &Path, target: &Path, definitions: &str, step: &Step) -> Result<(), Failure> {
+fn build(
+    source: &Path,
+    target: &Path,
+    definitions: &str,
+    step: &Step,
+    data_root: &dyn DataRoot,
+) -> Result<(), Failure> {
     super::create_private_file(target)?;
     let conn = open_uri(target, "mode=rw")?;
     // Tables are filled in no particular order; every reference is checked
@@ -244,6 +264,9 @@ fn build(source: &Path, target: &Path, definitions: &str, step: &Step) -> Result
         transaction.execute_batch(copy)?;
     }
     transaction.execute_batch(step.afterwards)?;
+    if let Some(from_data_root) = step.from_data_root {
+        from_data_root(&transaction, data_root)?;
+    }
     rebuild_text_indexes(&transaction)?;
     for trigger in &triggers {
         transaction.execute_batch(trigger)?;
@@ -685,11 +708,12 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use rusqlite::Connection;
-    use swage_core::StorageError;
+    use swage_config::ModelCatalogConfig;
+    use swage_core::{ScopeLocation, StorageError};
 
     use super::super::SqliteStorage;
     use super::super::release_steps::{
-        ColumnValue, LeftBehind, Release, RenamedColumn, RenamedTable, Step,
+        ColumnValue, DataRoot, LeftBehind, NoDataRoot, Release, RenamedColumn, RenamedTable, Step,
     };
     use super::{Switching, build_all, forward_to, switch, switch_watched};
 
@@ -762,7 +786,36 @@ mod tests {
         ],
         afterwards: "INSERT INTO tags (note_id, label)
                      SELECT id, 'draft' FROM previous.notes WHERE draft = 1;",
+        from_data_root: None,
     };
+
+    /// [`STEP`], which then tags every note with the model the data root
+    /// offers by default.
+    const STEP_FROM_DATA_ROOT: Step = Step {
+        from_data_root: Some(|conn, data_root| {
+            let models = data_root
+                .models(&ScopeLocation::General, "writer")
+                .map_err(super::Failure)?;
+            conn.execute(
+                "INSERT INTO tags (note_id, label) SELECT id, ?1 FROM notes",
+                [models.default],
+            )?;
+            Ok(())
+        }),
+        ..STEP
+    };
+
+    /// A data root whose configuration offers one default model.
+    struct Offers(&'static str);
+
+    impl DataRoot for Offers {
+        fn models(&self, _: &ScopeLocation, _: &str) -> Result<ModelCatalogConfig, String> {
+            Ok(ModelCatalogConfig {
+                default: self.0.into(),
+                ..Default::default()
+            })
+        }
+    }
 
     const MADE_BY: &[Release] = &[Release {
         version: "0.0.1-test",
@@ -842,7 +895,8 @@ mod tests {
     fn a_carried_store_holds_the_rows_in_the_next_form() {
         let (directory, path) = previous_store();
 
-        forward_to(&path, MADE_BY, 0, NEXT).expect("the step decides every difference");
+        forward_to(&path, MADE_BY, 0, NEXT, &NoDataRoot)
+            .expect("the step decides every difference");
 
         assert_eq!(file_names(directory.path()), ["swage.db"]);
         let conn = Connection::open(&path).unwrap();
@@ -895,8 +949,10 @@ mod tests {
             ..MADE_BY[0]
         }];
 
-        let reason =
-            reason(forward_to(&path, by_name, 0, NEXT).expect_err("names alone do not decide it"));
+        let reason = reason(
+            forward_to(&path, by_name, 0, NEXT, &NoDataRoot)
+                .expect_err("names alone do not decide it"),
+        );
 
         for undecided in [
             "notes.text is NOT NULL with no default",
@@ -914,6 +970,43 @@ mod tests {
         );
     }
 
+    /// A step that reads the data root is stopped by a question the data
+    /// root cannot answer, with the release's store as it was, and carries
+    /// the same rows once it can.
+    #[test]
+    fn a_step_the_data_root_cannot_answer_leaves_the_store_to_be_carried_again() {
+        let (directory, path) = previous_store();
+        let before = files(directory.path());
+        let asks = &[Release {
+            step: &STEP_FROM_DATA_ROOT,
+            ..MADE_BY[0]
+        }];
+
+        let reason = reason(
+            forward_to(&path, asks, 0, NEXT, &NoDataRoot).expect_err("nothing answers the step"),
+        );
+
+        assert!(reason.contains("no data root to read"), "{reason}");
+        assert!(
+            files(directory.path()) == before,
+            "every file keeps its bytes, and nothing else is left"
+        );
+
+        forward_to(&path, asks, 0, NEXT, &Offers("house-model")).expect("the data root answers");
+
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(
+            column::<String>(&conn, "SELECT note_id || ' ' || label FROM tags ORDER BY 1"),
+            [
+                "first house-model",
+                "first shopping",
+                "third draft",
+                "third house-model",
+            ],
+            "the rows `afterwards` left, and the rows built from the data root's answer"
+        );
+    }
+
     #[test]
     fn a_step_entry_that_names_nothing_is_reported() {
         let (_directory, path) = previous_store();
@@ -928,7 +1021,8 @@ mod tests {
             ..MADE_BY[0]
         }];
 
-        let reason = reason(forward_to(&path, wrong, 0, NEXT).expect_err("an entry is wrong"));
+        let reason =
+            reason(forward_to(&path, wrong, 0, NEXT, &NoDataRoot).expect_err("an entry is wrong"));
 
         assert!(
             reason.contains("`left_behind` names notes.colour"),
@@ -965,6 +1059,7 @@ mod tests {
             0,
             "CREATE TABLE people (id TEXT PRIMARY KEY, name TEXT);
              CREATE TABLE contacts (id TEXT PRIMARY KEY, email TEXT);",
+            &NoDataRoot,
         )
         .expect("each column is read by one half");
 
@@ -1036,7 +1131,8 @@ mod tests {
         ];
 
         let reason = reason(
-            forward_to(&path, two_steps, 0, NEXT).expect_err("the second step breaks a reference"),
+            forward_to(&path, two_steps, 0, NEXT, &NoDataRoot)
+                .expect_err("the second step breaks a reference"),
         );
 
         assert!(reason.contains("release 0.0.1-test"), "{reason}");
@@ -1057,7 +1153,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = store_in(directory.path(), PREVIOUS, PREVIOUS_ROWS, true);
 
-        forward_to(&path, MADE_BY, 0, NEXT).expect("carried");
+        forward_to(&path, MADE_BY, 0, NEXT, &NoDataRoot).expect("carried");
 
         assert_eq!(file_names(directory.path()), ["swage.db"]);
         let conn = Connection::open(&path).unwrap();
@@ -1079,7 +1175,7 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let path = store_in(&root, PREVIOUS, PREVIOUS_ROWS, true);
 
-        forward_to(&path, MADE_BY, 0, NEXT).expect("carried");
+        forward_to(&path, MADE_BY, 0, NEXT, &NoDataRoot).expect("carried");
 
         let conn = Connection::open(&path).unwrap();
         assert_eq!(column::<i64>(&conn, "SELECT COUNT(*) FROM notes"), [2]);
@@ -1088,7 +1184,7 @@ mod tests {
     // A release whose form is this build's but for one table, as a store a
     // schema change would meet, carried through the store's own opening.
     const RELEASE_FORM: &str = concat!(
-        include_str!("release_steps/0.0.2.sql"),
+        include_str!("schema.sql"),
         "CREATE TABLE retired_notes (id TEXT NOT NULL PRIMARY KEY, topic_id TEXT REFERENCES topics(id));"
     );
     const RELEASE_ROWS: &str = "
@@ -1126,7 +1222,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = store_in(directory.path(), RELEASE_FORM, RELEASE_ROWS, true);
 
-        let storage = SqliteStorage::open_among(&path, RELEASE).expect("carried on opening");
+        let storage =
+            SqliteStorage::open_among(&path, RELEASE, &NoDataRoot).expect("carried on opening");
 
         assert_eq!(sessions(&storage).await, ["session-1"]);
     }
@@ -1147,7 +1244,7 @@ mod tests {
             },
         }];
 
-        let error = SqliteStorage::open_among(&path, FAILING)
+        let error = SqliteStorage::open_among(&path, FAILING, &NoDataRoot)
             .err()
             .expect("refused");
 
@@ -1165,7 +1262,7 @@ mod tests {
     async fn a_switch_that_fails_leaves_the_store_and_its_log_as_they_lie() {
         let directory = tempfile::tempdir().unwrap();
         let path = store_in(directory.path(), RELEASE_FORM, RELEASE_ROWS, true);
-        let built = build_all(&path, RELEASE, 0, super::schema::SCHEMA)
+        let built = build_all(&path, RELEASE, 0, super::schema::SCHEMA, &NoDataRoot)
             .map_err(|super::Failure(reason)| reason)
             .unwrap();
         let writer = Connection::open(&path).unwrap();
@@ -1202,7 +1299,7 @@ mod tests {
     async fn a_refused_switch_keeps_a_commit_made_while_it_ran() {
         let directory = tempfile::tempdir().unwrap();
         let path = store_in(directory.path(), RELEASE_FORM, RELEASE_ROWS, true);
-        let built = build_all(&path, RELEASE, 0, super::schema::SCHEMA)
+        let built = build_all(&path, RELEASE, 0, super::schema::SCHEMA, &NoDataRoot)
             .map_err(|super::Failure(reason)| reason)
             .unwrap();
         let writer = Connection::open(&path).unwrap();
@@ -1247,7 +1344,7 @@ mod tests {
              FROM n;"
         );
         let path = store_in(directory.path(), RELEASE_FORM, &rows, true);
-        let built = build_all(&path, RELEASE, 0, super::schema::SCHEMA)
+        let built = build_all(&path, RELEASE, 0, super::schema::SCHEMA, &NoDataRoot)
             .map_err(|super::Failure(reason)| reason)
             .unwrap();
         let log = directory.path().join("swage.db-wal");

@@ -519,8 +519,7 @@
   let globalModelOptions = $state<string[]>([]);
   // The name each offered model's listing gives it, by catalogue key.
   let modelNames = $state<Record<string, string>>({});
-  // The catalogue key each offered model's alias names, where only one does.
-  let modelAliases = $state<Record<string, string>>({});
+  let switchedOffModels = $state<string[]>([]);
   let modelCatalogueReady = $state(false);
   let globalDefaultModelId = $state<string | null>(null);
   const topicConfigurationError = $derived(topicStore.currentTopic?.configuration_error ?? null);
@@ -546,11 +545,7 @@
     if (request !== catalogueRequest) return;
     // A model switched off in Settings is offered nowhere a model is chosen.
     globalModelOptions = Object.keys(settings.models).filter((id) => settings.models[id].offered !== false);
-    const aliasKeys = new Map<string, string[]>();
-    for (const id of globalModelOptions) {
-      for (const alias of settings.models[id].aliases ?? []) aliasKeys.set(alias, [...(aliasKeys.get(alias) ?? []), id]);
-    }
-    modelAliases = Object.fromEntries([...aliasKeys].flatMap(([alias, ids]) => ids.length === 1 ? [[alias, ids[0]]] : []));
+    switchedOffModels = Object.keys(settings.models).filter((id) => settings.models[id].offered === false);
     modelNames = Object.fromEntries(globalModelOptions.flatMap((id) => {
       const name = settings.models[id].listed?.name;
       return name ? [[id, name]] : [];
@@ -565,6 +560,7 @@
     try {
       await refreshModelCatalogue();
       await topicStore.loadTopics();
+      if (scopeLoadedFor !== undefined) await loadScopeAgentDefinitions(scopeLoadedFor);
     } catch (error) {
       console.error("Failed to refresh model settings after saving:", error);
     }
@@ -879,7 +875,7 @@
     onSelectTheme={setThemeMode}
     {modelOptions}
     {modelNames}
-    {modelAliases}
+    {switchedOffModels}
     {modelCatalogueReady}
     {topicConfigurationError}
     {defaultModelId}

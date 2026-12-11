@@ -771,15 +771,17 @@ describe("AppLayout shell navigation", () => {
   });
 
   it.each([
-    ["an alias of an offered model", "writer", false, "local/e"],
-    ["a catalogue key another model has as an alias", "local/f", false, "local/f"],
+    ["a switched-off model", "writer", true, ""],
+    ["an offered catalogue key", "local/f", false, "local/f"],
     ["a model no longer offered", "gone", true, ""],
+    ["an unmatched legacy choice that is now offered", "local/e", true, ""],
   ])("judges a conversation whose model is %s by the catalogue key it names", (_case, selected, asksForModel, shown) => {
     const startTurn = vi.fn();
     const conversation = {
       id: "open-conversation",
       topic_id: "default",
-      selected_model_id: selected,
+      selected_model_id: asksForModel && selected === "local/e" ? null : selected,
+      unmatched_model_choice: asksForModel && selected === "local/e" ? selected : null,
       agent_id: "gateway",
       agent_display_name: "Swage default",
       created_at: "",
@@ -803,7 +805,7 @@ describe("AppLayout shell navigation", () => {
         activeSurface: "conversation",
         onSelectSurface: () => {},
         modelOptions: ["local/e", "local/f"],
-        modelAliases: { writer: "local/e", "local/f": "local/e" },
+        switchedOffModels: ["writer"],
         modelCatalogueReady: true,
         defaultModelId: "local/f",
         agentDefinitions: [],
@@ -818,8 +820,21 @@ describe("AppLayout shell navigation", () => {
     const send = document.querySelector("button.send") as HTMLButtonElement;
     if (asksForModel) {
       expect(picker.value).toBe("");
-      expect(document.querySelector(".model-guidance")?.textContent).toContain("gone");
+      expect(document.querySelector(".model-guidance")?.textContent).toContain(
+        conversation.unmatched_model_choice ? "could not be matched during upgrade" :
+          selected === "writer" ? "switched off in Settings" : "no longer offered",
+      );
+      expect(document.querySelector(".model-guidance")?.textContent).toContain(selected);
       expect(send.disabled).toBe(true);
+      if (conversation.unmatched_model_choice) {
+        flushSync(() => {
+          picker.value = selected;
+          picker.dispatchEvent(new Event("change", { bubbles: true }));
+        });
+        expect(send.disabled).toBe(false);
+        send.click();
+        expect(startTurn).toHaveBeenCalledWith("Carry on", selected, null, null);
+      }
     } else {
       expect(picker.value).toBe(shown);
       expect(document.querySelector(".model-guidance")).toBeNull();
@@ -920,7 +935,7 @@ describe("AppLayout shell navigation", () => {
 
     expect(startTurn).toHaveBeenCalledWith(
       "Use the new conversation default",
-      "e2e-model",
+      null,
       null,
       null,
     );

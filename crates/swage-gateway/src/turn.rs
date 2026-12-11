@@ -244,35 +244,29 @@ pub(super) async fn process_turn_with_composition_and_focus(
         )
         .await;
     }
-    // A turn that ended on its own handed its session on as it finished;
-    // one that returned early, or was stopped before its agent ran, is
-    // handed on here.
-    let drain = match held {
-        Some(owner) => turn_release::hand_off(state, owner, result.as_ref().err()).await,
-        None => None,
-    };
-    // A turn that returned early tells its `turn_end` hooks here, with the
-    // state it was settled in above: the hooks it resolved, or, where it
-    // ended before resolving them, the hooks resolved for it now. A turn
-    // whose end its pass holds is told by the pass; one refused because
-    // another turn holds the session is that turn's to end.
-    if let Some(turn_id) = prepared_turn_id
-        && !turn_end_held
-        && !matches!(result, Err(GatewayError::TurnInProgress { .. }))
-    {
-        match turn_end_hooks {
-            TurnEnd::Pending(hooks) => {
-                let final_state = recorded_ending(state, turn_id).await;
-                observe_turn_end(&hooks, session_id, turn_id, final_state).await;
+    // A pass that holds its turn's end tells its own hooks. If another
+    // turn holds the session, that turn remains responsible for its ending.
+    let end = prepared_turn_id
+        .filter(|_| !turn_end_held && !matches!(result, Err(GatewayError::TurnInProgress { .. })))
+        .map(|turn_id| EarlyTurnEnd {
+            turn_id,
+            hooks: turn_end_hooks,
+            workflow_run_id,
+        });
+    // The hand-off owns the hooks if settlement must wait for storage.
+    match held {
+        Some(owner) => {
+            if let Some(permission) =
+                turn_release::hand_off_with_hooks(state, owner, result.as_ref().err(), end).await
+            {
+                crate::turn_queue::spawn_drain_after(state.clone(), permission);
             }
-            TurnEnd::Unresolved => {
-                tell_turn_end(state, session_id, turn_id, None, workflow_run_id).await;
-            }
-            TurnEnd::Told => {}
         }
-    }
-    if let Some(permission) = drain {
-        crate::turn_queue::spawn_drain_after(state.clone(), permission);
+        None => {
+            if let Some(end) = end {
+                end.tell(state, session_id, None).await;
+            }
+        }
     }
     result
 }
@@ -317,8 +311,9 @@ impl HeldTurnEnd {
             .take();
         match kept {
             Some(hooks) => {
-                let final_state = recorded_ending(state, turn_id).await;
-                observe_turn_end(&hooks, session_id, turn_id, final_state).await;
+                if let Some(final_state) = recorded_ending(state, turn_id).await {
+                    observe_turn_end(&hooks, session_id, turn_id, final_state).await;
+                }
             }
             None => tell_turn_end(state, session_id, turn_id, Some(graph), None).await,
         }
@@ -350,14 +345,48 @@ enum TurnEnd {
     Told,
 }
 
-/// The state `turn_id` ended in, as its row records it; a row that cannot
-/// be read is told as failed.
-async fn recorded_ending(state: &AppState, turn_id: Uuid) -> TurnState {
+/// The hooks a turn that returned before its runtime finished still owes.
+struct EarlyTurnEnd {
+    turn_id: Uuid,
+    hooks: TurnEnd,
+    workflow_run_id: Option<Uuid>,
+}
+
+impl EarlyTurnEnd {
+    async fn tell(self, state: &AppState, session_id: Uuid, recorded: Option<TurnState>) {
+        match self.hooks {
+            TurnEnd::Pending(hooks) => {
+                let final_state = match recorded {
+                    Some(ending) => Some(ending),
+                    None => recorded_ending(state, self.turn_id).await,
+                };
+                if let Some(final_state) = final_state {
+                    observe_turn_end(&hooks, session_id, self.turn_id, final_state).await;
+                }
+            }
+            TurnEnd::Unresolved => {
+                tell_turn_end(state, session_id, self.turn_id, None, self.workflow_run_id).await;
+            }
+            TurnEnd::Told => {}
+        }
+    }
+}
+
+/// The terminal state the turn can tell its end hooks.
+async fn recorded_ending(state: &AppState, turn_id: Uuid) -> Option<TurnState> {
     match state.storage.get_turn(turn_id).await {
-        Ok(Some(turn)) => turn.state,
+        Ok(Some(turn)) if turn.state.is_terminal() => Some(turn.state),
+        Ok(None)
+            if matches!(
+                state.storage.queued_api_request(turn_id).await,
+                Ok(Some(swage_storage::QueuedApiRequest::Waiting))
+            ) =>
+        {
+            Some(TurnState::Cancelled)
+        }
         unreadable => {
             tracing::warn!(?unreadable, %turn_id, "the ended turn's state could not be read for its turn_end hooks");
-            TurnState::Failed
+            None
         }
     }
 }
@@ -415,7 +444,7 @@ async fn resolve_turn_end(
                 id: session.topic_id,
             })?;
     let scope = topic.location();
-    let config = effective_session_config(
+    let mut config = effective_session_config(
         load_agent_config(state, &scope, &session.agent_id, topic.id, None).await?,
         session.selected_model_id.as_deref(),
     );
@@ -446,7 +475,22 @@ async fn resolve_turn_end(
         .await?,
         ..crate::plugin::slot::slot_context(Some(session_id), &session.agent_id, &tool_root.path)
     };
-    let provider = crate::startup::conversation_completion_provider(state, &config).await;
+    let provider: Arc<dyn swage_provider::LlmProvider> =
+        if let Some(refusal) = unmatched_model_refusal(&session) {
+            config.models.default.clear();
+            Arc::new(swage_provider::UnsupportedLlmProvider::new(refusal))
+        } else if !config.models.default.is_empty() && config.models.default_model().is_none() {
+            Arc::new(swage_provider::UnsupportedLlmProvider::for_model(
+                format!(
+                    "The conversation's model '{}' is {}.",
+                    config.models.default,
+                    model_unavailable_reason(&config.models, &config.models.default)
+                ),
+                &config.models.default,
+            ))
+        } else {
+            crate::startup::conversation_completion_provider(state, &config).await
+        };
     let hooks = crate::plugin::slot::hooks_for_turn(
         state,
         &graph,
@@ -647,51 +691,62 @@ async fn coordinate_turn(
     // and replace the cached write bit before assembly or sandbox creation.
     reauthorise_worker_placement_for_turn(state, &mut session).await?;
 
-    let (mut config, task_defines_output_retries, browser) = {
+    let pin_default_model = session.unmatched_model_choice.is_none()
+        && requested_model.is_none()
+        && session
+            .selected_model_id
+            .as_deref()
+            .is_none_or(|key| key.trim().is_empty());
+    let (config, effective_model_source, selected_model_id, task_defines_output_retries, browser) = {
         let _settings = state.config_updates.lock().await;
-        let (config, output_retries) =
+        let (mut config, output_retries) =
             resolve_turn_admission_config(state, &scope, &session, instructions.as_deref()).await?;
+
+        // Workflow admission supplies the exact key and catalogue whose route
+        // was admitted. It is never reinterpreted as an alias.
+        let mut source = None;
+        let mut admitted_key = None;
+        if let Some(admitted) = admitted_workflow_model {
+            if let Some(error) = admitted.refusal {
+                return Err(error);
+            }
+            admitted.catalogue.apply(&mut config);
+            source = Some(admitted.source);
+            admitted_key = admitted.key;
+        }
+        let (config, model_source, selected_model_id) = if let Some(key) = admitted_key {
+            ensure_model_offered(
+                &config.models,
+                &key,
+                "The workflow call's model",
+                "Choose another model for the workflow call.",
+            )?;
+            config.models.default.clone_from(&key);
+            admit_attachments(state, &config, session_id, &attachments).await?;
+            (config, source.unwrap_or("request"), Some(key))
+        } else {
+            resolve_turn_model_and_attachments(
+                state,
+                config,
+                requested_model.as_deref(),
+                &session,
+                &attachments,
+            )
+            .await?
+        };
         let browser = state
             .browser_runtime
             .for_turn(session_id.to_string(), &config)
             .await
             .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;
-        (config, output_retries, Arc::new(browser))
+        (
+            config,
+            model_source,
+            selected_model_id,
+            output_retries,
+            Arc::new(browser),
+        )
     };
-
-    // Worker grants still resolve in the execution scope. Admission supplies
-    // only the catalogue snapshot and choice that its allowance covered.
-    let (model_key, model_source) = match admitted_workflow_model {
-        Some(admitted) => {
-            admitted.catalogue.apply(&mut config);
-            (admitted.key.or(requested_model), Some(admitted.source))
-        }
-        None => (requested_model, None),
-    };
-    let (config, effective_model_source, selected_model_id) = resolve_turn_model_and_attachments(
-        state,
-        config,
-        model_key.as_deref(),
-        &session,
-        &attachments,
-    )
-    .await?;
-    let effective_model_source = model_source.unwrap_or(effective_model_source);
-    // A conversation that has no model of its own keeps the one its first
-    // turn runs on, so that a later change of the default, or a listing
-    // dropping that model, does not move it to another model unasked.
-    if model_key.is_none()
-        && session
-            .selected_model_id
-            .as_deref()
-            .is_none_or(|model| model.trim().is_empty())
-        && config.models.entries.contains_key(&config.models.default)
-    {
-        state
-            .storage
-            .set_session_selected_model(session_id, Some(config.models.default.clone()))
-            .await?;
-    }
 
     // Skill discovery, topic memory loading, and assembly search paths all use
     // the root retained when this application state was constructed.
@@ -1036,7 +1091,15 @@ async fn coordinate_turn(
     let mut modified_by_hooks = Vec::new();
     let mut submitted_inputs = Vec::new();
     for message in &awaiting_admission {
-        match admit_queued_message(state, &config, session_id, &inbound_plugin_hooks, message).await
+        match admit_queued_message(
+            state,
+            &config,
+            session_id,
+            &inbound_plugin_hooks,
+            message,
+            &cancel_token,
+        )
+        .await
         {
             Ok(result) => {
                 if message.origin == swage_storage::MessageOrigin::User {
@@ -1056,42 +1119,13 @@ async fn coordinate_turn(
     } else {
         None
     };
-    for (message, refusal) in &refused {
-        let refused_turn = record_failed_turn_on_error(
-            state,
-            session_id,
-            prepared_turn_id,
-            turn_release::refuse_queued_message(
-                state,
-                session_id,
-                thread_id,
-                &session.agent_id,
-                message.id,
-                refusal,
-            )
-            .await,
-        )
-        .await?;
-        // A refused message's own turn has ended. Its end hooks are resolved
-        // for that turn, under the graph this one serves, so what they record
-        // names the turn they were told of.
-        if let Some(refused_turn) = refused_turn {
-            tell_turn_end(
-                state,
-                session_id,
-                refused_turn,
-                Some(Arc::clone(&active_graph)),
-                workflow_run_id,
-            )
-            .await;
-        }
-    }
     let inbound = match turn_refusal {
         Some((message, refusal)) => Err((Some(message.id), refusal)),
         None if awaiting_admission.is_empty() => pass_inbound_hooks(
             state.hook_registry.as_ref(),
             &inbound_plugin_hooks,
             &content,
+            &cancel_token,
         )
         .await
         .map(|result| (result, Vec::new()))
@@ -1108,6 +1142,29 @@ async fn coordinate_turn(
             admitted,
         )),
     };
+    if cancel_token.is_cancelled() {
+        return Err(inbound_hooks::admission_cancelled());
+    }
+    for (message, refusal) in &refused {
+        if let Some(refused_turn) = turn_release::refuse_queued_message(
+            state,
+            session_id,
+            message.id,
+            refusal,
+            &cancel_token,
+        )
+        .await?
+        {
+            tell_turn_end(
+                state,
+                session_id,
+                refused_turn,
+                Some(Arc::clone(&active_graph)),
+                workflow_run_id,
+            )
+            .await;
+        }
+    }
     let (before_inbound, admitted) = match inbound {
         Ok(inbound) => inbound,
         Err((_, InboundRefusal::Refused(error))) => {
@@ -1117,92 +1174,40 @@ async fn coordinate_turn(
         // A veto fails the turn and leaves an account in place of the
         // message, which is not kept: a queued message recorded for the turn
         // is removed, as a vetoed direct message is never recorded.
-        Err((queued, InboundRefusal::Vetoed(refusal))) => {
+        Err((_, InboundRefusal::Vetoed(refusal))) => {
             *unrecorded_input = None;
-            if let Some(message_id) = queued {
-                record_failed_turn_on_error(
-                    state,
-                    session_id,
-                    prepared_turn_id,
-                    state
-                        .storage
-                        .settle_queued_input(
-                            prepared_turn_id,
-                            swage_storage::QueuedInputAdmission::Discarded,
-                        )
-                        .await
-                        .map_err(GatewayError::from),
-                )
+            record_inbound_refusal(state, session_id, prepared_turn_id, &refusal.to_string())
                 .await?;
-                // The views show the queued row as sent; it is not kept.
-                state
-                    .send_to_session(
-                        session_id,
-                        &swage_protocol::client::websocket::ServerEvent::MessagesRemoved {
-                            session_id,
-                            message_ids: vec![message_id],
-                        },
-                    )
-                    .await;
-            }
-            record_inbound_refusal(
-                state,
-                session_id,
-                thread_id,
-                prepared_turn_id,
-                &session.agent_id,
-                &refusal.to_string(),
-            )
-            .await?;
             return Err(refusal);
         }
     };
-    Box::pin(crate::plugin::slot::observe(
-        &turn_start_hooks,
-        "turn_start",
-        serde_json::json!({ "sessionId": session_id, "turnId": prepared_turn_id }),
-    ))
-    .await;
-
     if !before_inbound.modified_by_hooks.is_empty() {
         if awaiting_admission.is_empty() && origin == swage_storage::MessageOrigin::User {
             submitted_inputs
                 .push((content != before_inbound.canonical_content).then(|| content.clone()));
         }
-        record_failed_turn_on_error(
-            state,
-            session_id,
-            prepared_turn_id,
-            state
-                .storage
-                .update_inbound_audit(
-                    prepared_turn_id,
-                    &InboundAudit {
-                        canonical_input: before_inbound.canonical_content.clone(),
-                        modified_by_hooks: before_inbound.modified_by_hooks.clone(),
-                        submitted_inputs,
-                    },
-                )
-                .await
-                .map_err(GatewayError::from),
+        inbound_hooks::admission_write(
+            &cancel_token,
+            state.storage.update_inbound_audit(
+                prepared_turn_id,
+                &InboundAudit {
+                    canonical_input: before_inbound.canonical_content.clone(),
+                    modified_by_hooks: before_inbound.modified_by_hooks.clone(),
+                    submitted_inputs,
+                },
+            ),
         )
         .await?;
     }
 
     if !admitted.is_empty() {
         let admitted_ids: Vec<Uuid> = admitted.iter().map(|(id, _)| *id).collect();
-        record_failed_turn_on_error(
-            state,
-            session_id,
-            prepared_turn_id,
-            state
-                .storage
-                .settle_queued_input(
-                    prepared_turn_id,
-                    swage_storage::QueuedInputAdmission::Admitted(admitted),
-                )
-                .await
-                .map_err(GatewayError::from),
+        inbound_hooks::admission_write(
+            &cancel_token,
+            state.storage.settle_queued_input(
+                prepared_turn_id,
+                swage_storage::QueuedInputAdmission::Admitted(admitted),
+            ),
         )
         .await?;
         // The views show each queued row as it was sent; one the conversation
@@ -1231,17 +1236,10 @@ async fn coordinate_turn(
     // A drained batch runs as the inputs admission let through: attended
     // when one of them is, whatever a neighbour refused at admission was.
     if reuse_persisted_input
-        && let Some(sources) = record_failed_turn_on_error(
-            state,
-            session_id,
-            prepared_turn_id,
-            state
-                .storage
-                .admitted_queued_sources(prepared_turn_id)
-                .await
-                .map_err(GatewayError::from),
-        )
-        .await?
+        && let Some(sources) = state
+            .storage
+            .admitted_queued_sources(prepared_turn_id)
+            .await?
     {
         attendance = if sources.iter().any(|source| source.attended) {
             TurnAttendance::Attended
@@ -1251,25 +1249,19 @@ async fn coordinate_turn(
         validate_attendance_root(attendance)?;
     }
     if !reuse_persisted_input {
-        let recorded = record_failed_turn_on_error(
-            state,
-            session_id,
-            prepared_turn_id,
-            state
-                .storage
-                .append_message(AppendMessage {
-                    client_id,
-                    thread_id,
-                    attachments: attachment_records(&attachments),
-                    turn_id: Some(prepared_turn_id),
-                    role: Role::User,
-                    origin,
-                    delivered: false,
-                    content: before_inbound.canonical_content.clone(),
-                    agent_id: session.agent_id.clone(),
-                })
-                .await
-                .map_err(GatewayError::from),
+        let recorded = inbound_hooks::admission_write(
+            &cancel_token,
+            state.storage.append_message(AppendMessage {
+                client_id,
+                thread_id,
+                attachments: attachment_records(&attachments),
+                turn_id: Some(prepared_turn_id),
+                role: Role::User,
+                origin,
+                delivered: false,
+                content: before_inbound.canonical_content.clone(),
+                agent_id: session.agent_id.clone(),
+            }),
         )
         .await?;
         // A request with a client ID already has an optimistic row. Send
@@ -1283,17 +1275,11 @@ async fn coordinate_turn(
                 .await
                 .contains_key(&prepared_turn_id);
         if origin != swage_storage::MessageOrigin::User || publish_session_request {
-            let view = record_failed_turn_on_error(
-                state,
-                session_id,
-                prepared_turn_id,
-                crate::service::message_view(
-                    recorded,
-                    crate::service::pending_turn_state(),
-                    Vec::new(),
-                ),
-            )
-            .await?;
+            let view = crate::service::message_view(
+                recorded,
+                crate::service::pending_turn_state(),
+                Vec::new(),
+            )?;
             if publish_session_request {
                 let _ = ws_tx.send(ServerEvent::RequestRecorded {
                     session_id,
@@ -1307,6 +1293,13 @@ async fn coordinate_turn(
             crate::service::announce_session_updated(&state.broadcast, session_id);
         }
     }
+
+    Box::pin(crate::plugin::slot::observe(
+        &turn_start_hooks,
+        "turn_start",
+        serde_json::json!({ "sessionId": session_id, "turnId": prepared_turn_id }),
+    ))
+    .await;
 
     // Step 7: Deliver completed detached delegations (turn/detached_delivery.rs).
     // A storage failure here fails the turn — with the same explicit cleanup
@@ -1759,6 +1752,8 @@ async fn coordinate_turn(
             subscription: &subscription,
             activity_tracker: &activity_tracker,
             pricing_config: &pricing_config,
+            initial_model: (pin_default_model && config.models.default_model().is_some())
+                .then_some(config.models.default.as_str()),
             model_name: &model_name,
             failure_wording: &failure_wording,
             workflow_observer: workflow_observer.as_ref(),
@@ -1771,6 +1766,7 @@ async fn coordinate_turn(
     let mut terminal_account = None;
     let agent_result = agent_handle.await;
     let cancelled = matches!(&agent_result, Ok(Err(AgentError::Cancelled)));
+    let mut escaped_error = None;
     match agent_result {
         Ok(Ok(_outbound)) => {}
         Ok(Err(AgentError::ProviderRefused)) => {
@@ -1845,6 +1841,13 @@ async fn coordinate_turn(
                     .unwrap_or_else(|error| error.into_inner())
                     .schema_exhaustion = Some(final_reply);
             }
+            if !matches!(state.storage.get_turn(turn_id.unwrap_or(prepared_turn_id)).await,
+                Ok(Some(turn)) if turn.state.is_terminal())
+            {
+                escaped_error = Some(GatewayError::RuntimeError(
+                    "output schema validation failed".into(),
+                ));
+            }
             // The agent already emitted AgentEvent::OutputSchemaFailed through
             // the event channel (forwarded above). Log for server visibility but
             // do not send an additional error to the client.
@@ -1859,13 +1862,11 @@ async fn coordinate_turn(
             // An error that escaped the agent before it ended the turn — a
             // storage write that failed, say — is the turn's cause when the
             // hand-off fails it.
-            turn_release::explain_open_turn(
-                state,
-                session_id,
-                turn_id.unwrap_or(prepared_turn_id),
-                &agent_err.to_string(),
-            )
-            .await;
+            let id = turn_id.unwrap_or(prepared_turn_id);
+            if !matches!(state.storage.get_turn(id).await, Ok(Some(turn)) if turn.state.is_terminal())
+            {
+                escaped_error = Some(GatewayError::RuntimeError(agent_err.to_string()));
+            }
         }
         Err(join_err) => {
             tracing::error!(error = %join_err, "agent task panicked");
@@ -1873,15 +1874,19 @@ async fn coordinate_turn(
             let failed_turn_id = turn_id.unwrap_or(prepared_turn_id);
             // The agent never reached its own ending, so the turn is ended
             // here; a turn the agent had already ended keeps that ending.
-            if let Err(error) = state.storage.fail_turn(failed_turn_id, &message).await {
-                tracing::error!(%error, turn_id = %failed_turn_id, "failed to mark a turn whose agent task panicked as failed");
-                record_integrity_lost
-                    .get_or_insert(format!("the turn's failure could not be recorded: {error}"));
+            match record_failed_state(state, session_id, failed_turn_id, &message).await {
+                Ok(TurnState::Failed) => {
+                    let _ = ws_tx.send(ServerEvent::Error {
+                        code: "internal_error".into(),
+                        message,
+                    });
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::error!(%error, %failed_turn_id, "failed to record the turn's panic");
+                    escaped_error = Some(GatewayError::RuntimeError(message));
+                }
             }
-            let _ = ws_tx.send(ServerEvent::Error {
-                code: "internal_error".to_string(),
-                message,
-            });
         }
     }
 
@@ -1952,6 +1957,9 @@ async fn coordinate_turn(
         tracing::warn!(error = %error, "failed to shut down turn sandbox");
     }
 
+    if let Some(error) = escaped_error {
+        return Err(error);
+    }
     // The state is read back from the turn's row — a reconstructive read
     // (record durability contract): a row that cannot be read is a
     // recorded gap.
@@ -1960,7 +1968,7 @@ async fn coordinate_turn(
         Ok(Some(turn)) => turn.state,
         unreadable => {
             let reason = match unreadable {
-                Ok(_) => "the turn's row is gone at the end of the turn".to_owned(),
+                Ok(_) => format!("turn {final_turn_id} has no record at its ending"),
                 Err(error) => error.to_string(),
             };
             if let Err(gap_error) = crate::record_durability::record_reconstruction_gap(
@@ -1972,29 +1980,9 @@ async fn coordinate_turn(
             )
             .await
             {
-                // The gap itself cannot be recorded: past the point of no
-                // return, the contract's escalation — the turn marked
-                // failed through the sanctioned override and the client
-                // told — not an error out of a turn that already answered.
-                tracing::error!(turn_id = %final_turn_id, %reason, error = %gap_error, "turn record integrity lost at the final-state read");
-                let message = format!(
-                    "The turn's audit record is incomplete: the final state could not be read ({reason}) and the gap could not be recorded ({gap_error})"
-                );
-                // Kept on the turn as the other integrity failures are, so a
-                // reload and the turn's poll say what the live view was told.
-                if let Err(error) = state
-                    .storage
-                    .force_turn_failure(final_turn_id, &message)
-                    .await
-                {
-                    tracing::error!(error = %error, "failed to mark record-degraded turn as failed");
-                }
-                let _ = ws_tx.send(ServerEvent::Error {
-                    code: "turn_record_lost".to_string(),
-                    message,
-                });
+                tracing::error!(turn_id = %final_turn_id, %reason, error = %gap_error, "the final-state read and its gap record both failed");
             }
-            TurnState::Completed
+            return Err(GatewayError::RuntimeError(reason));
         }
     };
     finish_ended_turn(
@@ -2068,13 +2056,14 @@ async fn finish_ended_turn(
         None => None,
     };
 
+    if let Some(permission) = drain {
+        crate::turn_queue::spawn_drain_after(state.clone(), permission);
+    }
+
     // The turn's end, as recorded: the hooks at `turn_end` see the state
     // the turn settled in, after every terminal write.
     if let TurnEnd::Pending(hooks) = std::mem::replace(turn_end_hooks, TurnEnd::Told) {
         observe_turn_end(&hooks, session_id, turn_id, final_state).await;
-    }
-    if let Some(permission) = drain {
-        crate::turn_queue::spawn_drain_after(state.clone(), permission);
     }
 }
 
@@ -2082,13 +2071,17 @@ async fn finish_ended_turn(
 ///
 /// Returns an error if there is no active turn to cancel.
 pub async fn cancel_turn(state: &AppState, session_id: Uuid) -> Result<(), GatewayError> {
-    if state
-        .turn_ownership
-        .session(session_id)
-        .stop(async |turn_id| record_questions_stopped(state, turn_id).await)
-        .await
-        .is_some()
-    {
+    let state = state.clone();
+    let stopped = tokio::spawn(async move {
+        state
+            .turn_ownership
+            .session(session_id)
+            .stop(async |turn_id| record_questions_stopped(&state, turn_id).await)
+            .await
+    })
+    .await
+    .map_err(|error| GatewayError::RuntimeError(error.to_string()))?;
+    if stopped.is_some() {
         Ok(())
     } else {
         Err(GatewayError::WebSocketError(format!(

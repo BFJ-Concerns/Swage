@@ -10,6 +10,7 @@
 //! (turn/projection.rs); what happens after the runtime finishes stays the
 //! coordinator's.
 
+use swage_storage::TurnState;
 use tokio::task::JoinHandle;
 
 use super::{
@@ -326,6 +327,10 @@ pub(super) async fn launch_turn_runtime(
             turn_id: prepared_turn_id,
             agent_id: agent_id.to_owned(),
             model: model_name.to_owned(),
+            provider_id: config
+                .models
+                .default_model()
+                .map(|model| model.provider_id.clone()),
             effort,
             user_message,
             assembled_context: assembled_messages,
@@ -380,16 +385,20 @@ pub(super) async fn launch_turn_runtime(
             Err(error) => {
                 tracing::error!(%error, "failed to build agent for turn");
                 let message = error.to_string();
-                let _ = ws_tx.send(ServerEvent::Error {
-                    code: "agent_construction_error".to_string(),
-                    message: message.clone(),
-                });
+
                 shutdown_sandbox_guard(
                     sandbox_guard,
                     "failed to shut down turn sandbox after agent construction error",
                 )
                 .await;
-                record_failed_state(state, session_id, prepared_turn_id, &message).await?;
+                if record_failed_state(state, session_id, prepared_turn_id, &message).await?
+                    == TurnState::Failed
+                {
+                    let _ = ws_tx.send(ServerEvent::Error {
+                        code: "agent_construction_error".into(),
+                        message: message.clone(),
+                    });
+                }
                 return Err(GatewayError::WebSocketError(format!(
                     "agent construction failed: {error}"
                 )));

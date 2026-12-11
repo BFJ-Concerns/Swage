@@ -410,7 +410,11 @@ impl DelegationExecutor {
             .map(|continuation| continuation.history)
             .unwrap_or_default();
         let new_delegated_history = build_delegated_history(&transferred_context, task_description);
-        delegated_history.extend(new_delegated_history.iter().cloned());
+        delegated_history.extend(
+            new_delegated_history
+                .iter()
+                .map(|message| as_first_sent(message, &target_config.delivered_material_frame)),
+        );
         let turn = self
             .storage
             .create_turn(NewTurn {
@@ -488,7 +492,7 @@ impl DelegationExecutor {
                         turn_id: Some(turn_id),
                         role: message.role(),
                         origin: swage_storage::MessageOrigin::Delegation,
-                        delivered: false,
+                        delivered: message.is_delivered(),
                         content: message.text_content(),
                         agent_id: target_agent_id.clone(),
                     })
@@ -769,6 +773,17 @@ impl DelegationExecutor {
     }
 }
 
+/// `message`, one of a delegated turn's own messages, as the child is first
+/// sent it: delivered material inside `frame`, the frame the history rebuild
+/// puts it in when the child is returned to, so that both requests carry it
+/// alike.
+fn as_first_sent(message: &ChatMessage, frame: &swage_core::DeliveredMaterialFrame) -> ChatMessage {
+    if !message.is_delivered() {
+        return message.clone();
+    }
+    ChatMessage::new(message.role(), frame.wrap(&message.text_content())).with_delivered(true)
+}
+
 fn build_delegated_history(
     transferred_context: &[ChatMessage],
     task_description: &str,
@@ -779,8 +794,8 @@ fn build_delegated_history(
         let inherited = transcript_for_model_context(transferred_context);
         // Material from the delegating agent, not a request to the child:
         // a cut keeps the task, not this, as what was asked. It is recorded
-        // as one of the child's own messages, so a later return to the child
-        // sends it again unframed, unmarked.
+        // as delivered, so a later return to the child sends it again marked
+        // and framed as it was first sent ([`as_first_sent`]).
         context.push(
             ChatMessage::new(
                 Role::User,
@@ -953,29 +968,6 @@ mod tests {
 
     struct NeverCalledProvider;
 
-    struct PassthroughAssembler;
-
-    #[async_trait::async_trait]
-    impl DelegationContextAssembler for PassthroughAssembler {
-        async fn assemble(
-            &self,
-            _session: &swage_storage::Session,
-            _turn_id: Uuid,
-            delegated_history: Vec<ChatMessage>,
-            _cancel_token: &CancellationToken,
-            _admission: Option<DelegationAdmission>,
-        ) -> Result<DelegatedAssembly, DelegatedAssemblyError> {
-            Ok(DelegatedAssembly {
-                tool_dispatcher: None,
-                messages: delegated_history,
-                report: serde_json::json!({}),
-                observe_end: None,
-                compaction_summariser: None,
-                model_call_steps: None,
-            })
-        }
-    }
-
     #[async_trait::async_trait]
     impl LlmProvider for NeverCalledProvider {
         fn model_id(&self) -> &str {
@@ -1004,8 +996,86 @@ mod tests {
         }
     }
 
+    struct InvalidSchemaReplyProvider;
+
+    struct PassthroughAssembler;
+
+    #[async_trait::async_trait]
+    impl DelegationContextAssembler for PassthroughAssembler {
+        async fn assemble(
+            &self,
+            _session: &swage_storage::Session,
+            _turn_id: Uuid,
+            delegated_history: Vec<ChatMessage>,
+            _cancel_token: &CancellationToken,
+            _admission: Option<DelegationAdmission>,
+        ) -> Result<DelegatedAssembly, DelegatedAssemblyError> {
+            Ok(DelegatedAssembly {
+                tool_dispatcher: None,
+                messages: delegated_history,
+                report: serde_json::json!({}),
+                observe_end: None,
+                compaction_summariser: None,
+                model_call_steps: None,
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for InvalidSchemaReplyProvider {
+        fn model_id(&self) -> &str {
+            "never-called"
+        }
+
+        async fn complete(
+            &self,
+            _request: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            unreachable!("invalid delegated config must fail before provider execution")
+        }
+
+        async fn complete_with_tools(
+            &self,
+            _request: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, ProviderError> {
+            unreachable!("invalid delegated config must fail before provider execution")
+        }
+
+        fn stream(
+            &self,
+            _request: CompletionRequest,
+        ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+            Box::pin(stream::iter([
+                StreamChunk::Delta {
+                    content: r#"{"result":17}"#.into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ]))
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_child_whose_agent_cannot_be_built_settles_as_a_failed_run() {
+        assert_failed_child(serde_json::json!({"type":42}), "output schema", false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_delegated_child_keeps_its_last_validation_path() {
+        assert_failed_child(
+            serde_json::json!({"type":"object","properties":{"result":{"type":"string"}}}),
+            "/result",
+            true,
+        )
+        .await;
+    }
+
+    async fn assert_failed_child(
+        schema: serde_json::Value,
+        expected_reason: &str,
+        schema_retry: bool,
+    ) {
         let storage = Arc::new(SqliteStorage::in_memory().expect("in-memory storage"));
         let topic = storage.general_scope().await.expect("default topic");
         let storage_trait: Arc<dyn Storage> = storage.clone();
@@ -1020,7 +1090,8 @@ mod tests {
                 correlation_id: None,
                 payload: serde_json::json!({
                     "task": "Return structured output",
-                    "output_schema": { "type": 42 }
+                    "output_schema": schema,
+                    "max_retries": 1
                 }),
             })
             .await
@@ -1029,7 +1100,11 @@ mod tests {
             admission: None,
             execution_isolation: None,
             storage: storage_trait,
-            provider: Arc::new(NeverCalledProvider),
+            provider: if schema_retry {
+                Arc::new(InvalidSchemaReplyProvider)
+            } else {
+                Arc::new(NeverCalledProvider)
+            },
             hook_registry: None,
             leak_detector: None,
             approval_registrar: None,
@@ -1069,7 +1144,9 @@ mod tests {
             .as_str()
             .expect("the Result carries the construction failure")
             .to_owned();
-        assert!(error.contains("output schema"), "{error}");
+        if !schema_retry {
+            assert!(error.contains(expected_reason), "{error}");
+        }
         let started = started_rx
             .await
             .expect("the caller learns the failed child's address");
@@ -1101,7 +1178,16 @@ mod tests {
         assert_eq!(turns.len(), 1, "expected one child turn");
         assert_eq!(turns[0].id, started.child_turn_id);
         assert_eq!(turns[0].state, TurnState::Failed);
-        assert_eq!(turns[0].failure_message.as_deref(), Some(error.as_str()));
+        let reason = turns[0]
+            .failure_message
+            .as_deref()
+            .expect("the child recorded its reason");
+        assert!(reason.contains(expected_reason), "{reason}");
+        if schema_retry {
+            assert!(reason.contains("2 attempts"), "{reason}");
+        } else {
+            assert_eq!(reason, error);
+        }
     }
 
     struct FailingStreamProvider;

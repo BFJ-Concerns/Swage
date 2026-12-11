@@ -77,8 +77,20 @@ async fn rebuild_thread_history(
     // current turn's included, as it did on the turn's own requests: every
     // one of them, so that whichever a compaction or a cut keeps still says
     // it. A platform notice carries none, since no turn opened with it: one
-    // left in place of a vetoed message stands for a turn that never ran.
-    let turns = storage.list_turns_by_thread(thread_id).await?;
+    // left in place of a vetoed message stands for a turn that never ran. A
+    // brief the platform composed as a turn's input, as the memory curator's
+    // is, was sent like any other input and carries its turn's time.
+    // Where a turn stands among the others is the order they were written
+    // in, which a clock that stepped back between two of them leaves true.
+    let written: HashMap<Uuid, usize> = storage
+        .list_turn_ids_in_written_order(thread_id)
+        .await?
+        .into_iter()
+        .enumerate()
+        .map(|(order, turn_id)| (turn_id, order))
+        .collect();
+    let mut turns = storage.list_turns_by_thread(thread_id).await?;
+    turns.sort_by_key(|turn| written.get(&turn.id).copied().unwrap_or(usize::MAX));
     let turn_began: HashMap<Uuid, chrono::DateTime<chrono::Utc>> = turns
         .iter()
         .map(|turn| (turn.id, turn.created_at))
@@ -88,20 +100,36 @@ async fn rebuild_thread_history(
         .enumerate()
         .map(|(position, turn)| (turn.id, position))
         .collect();
-    // A turn sent no user-role message of its own where it retries an
-    // earlier attempt's input, as a workflow call's fallback model does, but
-    // also where it was refused or failed before its input was recorded.
-    // One that retried is still running, as the turn now being sent is, or
-    // was answered.
+    // A turn sent no input of its own where it retries an earlier attempt's
+    // input, as a workflow call's fallback model does, but also where it was
+    // refused or failed before its input was recorded. Material delivered
+    // to a turn is not its input, so a result delivered as a retry began
+    // leaves it a retry.
     let turns_sent_input: HashSet<Uuid> = stored_history
         .iter()
-        .filter(|message| message.role == Role::User)
+        .filter(|message| message.role == Role::User && !message.delivered)
         .filter_map(|message| message.turn_id)
         .collect();
-    // Each message from the person, by where it sits in the rebuild and
-    // the position of the latest turn at or before it.
-    let mut person_messages: Vec<(usize, Option<usize>)> = Vec::new();
-    let mut latest_position = None;
+    // A turn that left no row at all, as a retry stopped before it answered
+    // does, still replays the rounds it ran, where it stands among the
+    // turns: before the rows of the first turn written after it. One still
+    // running is the turn being sent, which stands after every row.
+    let turns_with_rows: HashSet<Uuid> = stored_history
+        .iter()
+        .filter_map(|message| message.turn_id)
+        .collect();
+    let (rowless_ended, rowless_running): (Vec<_>, Vec<_>) = turns
+        .iter()
+        .enumerate()
+        .filter(|(_, turn)| !turns_with_rows.contains(&turn.id))
+        .map(|(position, turn): (usize, &swage_storage::model::Turn)| (position, turn.id))
+        .partition(|&(position, _)| turns[position].state.is_terminal());
+    let mut rowless_turns = rowless_ended.into_iter().peekable();
+    // Where each message from the person sits in the rebuild, and where
+    // each turn's own part of it begins.
+    let mut person_messages: Vec<usize> = Vec::new();
+    let mut turn_starts: HashMap<Uuid, usize> = HashMap::new();
+    let mut turns_with_rounds: HashSet<Uuid> = HashSet::new();
     let mut rebuilt = Vec::new();
     let mut replay_inserted_for_turn = HashSet::new();
 
@@ -134,6 +162,26 @@ async fn rebuild_thread_history(
     // tool rounds take theirs, and the reply takes its final round's.
     let mut turn_reasoning: HashMap<Uuid, TurnReasoning> = HashMap::new();
     for (index, message) in stored_history.into_iter().enumerate() {
+        if let Some(position) = message.turn_id.and_then(|id| turn_position.get(&id)) {
+            while let Some((_, turn_id)) = rowless_turns.next_if(|(before, _)| before < position) {
+                turn_starts.insert(turn_id, rebuilt.len());
+                rebuilt.extend(
+                    rowless_turn_rounds(
+                        storage,
+                        turn_id,
+                        &mut turn_reasoning,
+                        &mut turns_with_rounds,
+                        retrieval,
+                        secret_values,
+                        frame,
+                    )
+                    .await?,
+                );
+            }
+        }
+        if let Some(turn_id) = message.turn_id {
+            turn_starts.entry(turn_id).or_insert(rebuilt.len());
+        }
         let replay_turn = message.turn_id.filter(|turn_id| {
             !replay_inserted_for_turn.contains(turn_id)
                 && (message.role == Role::Assistant
@@ -147,6 +195,9 @@ async fn rebuild_thread_history(
         if let Some(turn_id) = replay_before {
             replay_inserted_for_turn.insert(turn_id);
             let tool_calls = storage.list_tool_calls_by_turn(turn_id).await?;
+            if !tool_calls.is_empty() {
+                turns_with_rounds.insert(turn_id);
+            }
             let reasoning = turn_reasoning_for(storage, &mut turn_reasoning, turn_id).await?;
             rebuilt.extend(compact_tool_replay_messages_with_retrieval(
                 &tool_calls,
@@ -194,17 +245,15 @@ async fn rebuild_thread_history(
                         .with_reasoning(reasoning)
                         .with_delivered(message.delivered);
                 if role == Role::User
-                    && message.origin != swage_storage::MessageOrigin::Platform
+                    && !(message.delivered
+                        && message.origin == swage_storage::MessageOrigin::Platform)
                     && let Some(turn_id) = message.turn_id
                     && let Some(&began) = turn_began.get(&turn_id)
                 {
                     rebuilt_message = swage_context::turn_time::stamped(rebuilt_message, began);
                 }
-                if let Some(position) = message.turn_id.and_then(|id| turn_position.get(&id)) {
-                    latest_position = latest_position.max(Some(*position));
-                }
                 if rebuilt_message.is_from_person() {
-                    person_messages.push((rebuilt.len(), latest_position));
+                    person_messages.push(rebuilt.len());
                 }
                 rebuilt.push(rebuilt_message);
             }
@@ -213,6 +262,9 @@ async fn rebuild_thread_history(
         if let Some(turn_id) = replay_after {
             replay_inserted_for_turn.insert(turn_id);
             let tool_calls = storage.list_tool_calls_by_turn(turn_id).await?;
+            if !tool_calls.is_empty() {
+                turns_with_rounds.insert(turn_id);
+            }
             let reasoning = turn_reasoning_for(storage, &mut turn_reasoning, turn_id).await?;
             rebuilt.extend(compact_tool_replay_messages_with_retrieval(
                 &tool_calls,
@@ -228,28 +280,87 @@ async fn rebuild_thread_history(
         }
     }
 
-    // A retry's request opens with the person's latest message before it,
-    // so that message carries the retry's time in place of the attempt's,
-    // and keeps it once later turns follow: the history sent after the
-    // retry says what the retry was sent. A later retry of the same
+    for turn_id in rowless_turns
+        .map(|(_, turn_id)| turn_id)
+        .chain(rowless_running.into_iter().map(|(_, turn_id)| turn_id))
+    {
+        turn_starts.insert(turn_id, rebuilt.len());
+        rebuilt.extend(
+            rowless_turn_rounds(
+                storage,
+                turn_id,
+                &mut turn_reasoning,
+                &mut turns_with_rounds,
+                retrieval,
+                secret_values,
+                frame,
+            )
+            .await?,
+        );
+    }
+
+    // A retry's request opens with the person's latest message before the
+    // retry's own part of the conversation, so that message carries the
+    // retry's time in place of the attempt's, and keeps it once later turns
+    // follow: the history sent after the retry says what the retry was
+    // sent. A retry is one that sent no input of its own and is still
+    // running, as the turn now being sent is, or ran: it answered or ran a
+    // tool round. Where the retry stands is read from the order its rows
+    // were written in, not from its clock, and a later retry of the same
     // message dates it last.
-    for (position, turn) in turns.iter().enumerate() {
-        let retried = !turns_sent_input.contains(&turn.id)
-            && (!turn.state.is_terminal() || turns_with_assistant_message.contains(&turn.id));
-        if !retried {
-            continue;
-        }
-        if let Some(&(index, _)) = person_messages
-            .iter()
-            .rev()
-            .find(|(_, before)| before.is_none_or(|before| before < position))
-        {
-            rebuilt[index] =
-                swage_context::turn_time::restamped(rebuilt[index].clone(), turn.created_at);
+    let mut retries: Vec<(usize, chrono::DateTime<chrono::Utc>)> = turns
+        .iter()
+        .filter(|turn| {
+            !turns_sent_input.contains(&turn.id)
+                && (!turn.state.is_terminal()
+                    || turns_with_assistant_message.contains(&turn.id)
+                    || turns_with_rounds.contains(&turn.id))
+        })
+        .map(|turn| {
+            let start = turn_starts.get(&turn.id).copied().unwrap_or(rebuilt.len());
+            (start, turn.created_at)
+        })
+        .collect();
+    retries.sort_by_key(|(start, _)| *start);
+    for (start, began) in retries {
+        if let Some(&index) = person_messages.iter().rev().find(|&&index| index < start) {
+            rebuilt[index] = swage_context::turn_time::restamped(rebuilt[index].clone(), began);
         }
     }
 
     Ok(rebuilt)
+}
+
+/// The rounds a turn that left no row ran, rebuilt as a turn interrupted
+/// before its reply replays them; `turns_with_rounds` learns whether it ran
+/// any.
+#[allow(clippy::too_many_arguments)]
+async fn rowless_turn_rounds(
+    storage: &dyn swage_storage::store::Storage,
+    turn_id: Uuid,
+    turn_reasoning: &mut HashMap<Uuid, TurnReasoning>,
+    turns_with_rounds: &mut HashSet<Uuid>,
+    retrieval: Option<swage_core::ReplayRetrieval>,
+    secret_values: Option<&[String]>,
+    frame: &swage_core::DeliveredMaterialFrame,
+) -> Result<Vec<ChatMessage>, GatewayError> {
+    let tool_calls = storage.list_tool_calls_by_turn(turn_id).await?;
+    if tool_calls.is_empty() {
+        return Ok(Vec::new());
+    }
+    turns_with_rounds.insert(turn_id);
+    let reasoning = turn_reasoning_for(storage, turn_reasoning, turn_id).await?;
+    Ok(compact_tool_replay_messages_with_retrieval(
+        &tool_calls,
+        retrieval,
+        secret_values,
+        frame,
+        RoundReplies {
+            reasoning: &reasoning.rounds,
+            text: &reasoning.round_text,
+            reply: None,
+        },
+    )?)
 }
 
 #[cfg(test)]

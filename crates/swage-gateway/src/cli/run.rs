@@ -8,7 +8,11 @@ use std::path::Path;
 
 use swage_client::error::ClientError;
 use swage_client::http::GatewayClient;
-use swage_client::websocket::{ClientEvent, GatewayWebSocket, ServerEvent};
+use swage_client::websocket::GatewayTurnFollower;
+use swage_protocol::client::{
+    turn::{SubmitTurnRequest, TurnStateView},
+    turn_follow::TurnFollowEvent,
+};
 
 use super::RunArgs;
 
@@ -126,82 +130,113 @@ async fn run_with_pairings(args: &RunArgs, pairings: &Path) -> Result<(), Client
     let conversation = client
         .create_conversation_with_model(args.model.as_deref())
         .await?;
-    let mut ws =
-        GatewayWebSocket::connect_with_token(&url, conversation.id, client.token()).await?;
-
-    ws.send(ClientEvent::SendMessage {
-        client_id: None,
-        content: message,
-        attachments: Vec::new(),
-        thread_id: None,
-        selected_model_id: args.model.clone(),
-    })
+    let mut follower = GatewayTurnFollower::submit(
+        &url,
+        client.token(),
+        SubmitTurnRequest {
+            conversation_id: conversation.id,
+            thread_id: None,
+            message,
+            attachments: Vec::new(),
+            output_schema: None,
+            compaction_focus: None,
+            model: args.model.clone(),
+        },
+    )
     .await?;
 
     let mut stdout = io::stdout();
-    let mut saw_output = false;
     let mut full_output = String::new();
+    let mut accepted = None;
 
-    loop {
-        match ws.next_event().await? {
-            Some(ServerEvent::Token { content }) => {
-                saw_output = true;
+    let outcome = loop {
+        match follower.next_event().await {
+            Ok(Some(TurnFollowEvent::Accepted { turn_id, .. })) => accepted = Some(turn_id),
+            Ok(Some(TurnFollowEvent::Token { content })) => {
                 full_output.push_str(&content);
                 print!("{content}");
                 stdout
                     .flush()
                     .map_err(|source| ClientError::MetadataIo { source })?;
             }
-            Some(ServerEvent::TurnComplete { .. }) => {
-                if saw_output {
-                    println!();
-                }
-                write_audio_output(args, &client, &full_output).await?;
-                stdout
-                    .flush()
-                    .map_err(|source| ClientError::MetadataIo { source })?;
-                return Ok(());
+            Ok(Some(TurnFollowEvent::Ended { outcome })) => break outcome,
+            Ok(Some(TurnFollowEvent::NotAccepted { error })) => {
+                return Err(ClientError::RunFailed {
+                    reason: error.message,
+                });
             }
-            Some(
-                ServerEvent::Error { message, .. }
-                | ServerEvent::TurnFailed { message, .. }
-                | ServerEvent::TurnInterrupted { message, .. },
-            ) => {
-                return Err(ClientError::RunFailed { reason: message });
-            }
-            Some(ServerEvent::ApprovalRequired {
-                prompt,
-                tool_name,
-                tool_arguments,
-                ..
-            }) => {
+            Ok(Some(TurnFollowEvent::ApprovalRequired { approval })) => {
                 return Err(ClientError::RunFailed {
                     reason: format!(
                         "{}\nOpen {}/conversations/{} in Swage to review and answer.",
-                        approval_question(&prompt, tool_name.as_deref(), tool_arguments.as_ref()),
+                        approval_question(
+                            &approval.prompt,
+                            approval.tool_name.as_deref(),
+                            approval.tool_arguments.as_ref()
+                        ),
                         url.trim_end_matches('/'),
                         conversation.id
                     ),
                 });
             }
-            Some(ServerEvent::Cancelled { .. }) => {
-                return Err(ClientError::RunFailed {
-                    reason: "turn was cancelled before completion".to_string(),
-                });
-            }
-            Some(ServerEvent::Shutdown { reason }) => {
-                return Err(ClientError::GatewayNotRunning {
-                    reason: format!("gateway shut down before the run completed: {reason}"),
-                });
-            }
-            Some(_) => {}
-            None => {
-                return Err(ClientError::WebSocketFailed {
-                    address: url,
-                    message: "gateway closed the stream before the run completed".to_string(),
-                });
+            Ok(Some(TurnFollowEvent::Started | TurnFollowEvent::ApprovalSettled { .. })) => {}
+            interrupted => {
+                let Some(turn_id) = accepted else {
+                    return Err(interrupted.err().unwrap_or_else(|| {
+                        ClientError::WebSocketFailed {
+                            address: url,
+                            message:
+                                "gateway closed the stream before acknowledging the submission"
+                                    .into(),
+                        }
+                    }));
+                };
+                break loop {
+                    let outcome = client.poll_turn(turn_id).await?;
+                    if outcome.state.has_ended() {
+                        break outcome;
+                    }
+                    if outcome.state == TurnStateView::AwaitingApproval {
+                        return Err(ClientError::RunFailed {
+                            reason: format!(
+                                "Approval required. Open {}/conversations/{} in Swage to review and answer.",
+                                url.trim_end_matches('/'),
+                                conversation.id,
+                            ),
+                        });
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                };
             }
         }
+    };
+
+    if let Some(reply) = outcome.assistant_response
+        && let Some(suffix) = reply.strip_prefix(&full_output)
+    {
+        print!("{suffix}");
+        full_output = reply;
+    }
+    if !full_output.is_empty() {
+        println!();
+    }
+    stdout
+        .flush()
+        .map_err(|source| ClientError::MetadataIo { source })?;
+    match outcome.state {
+        TurnStateView::Completed | TurnStateView::Incomplete => {
+            write_audio_output(args, &client, &full_output).await
+        }
+        TurnStateView::Cancelled => Err(ClientError::RunFailed {
+            reason: outcome
+                .failure_message
+                .unwrap_or_else(|| "turn was cancelled before completion".into()),
+        }),
+        state => Err(ClientError::RunFailed {
+            reason: outcome
+                .failure_message
+                .unwrap_or_else(|| format!("turn ended as {state}")),
+        }),
     }
 }
 
@@ -262,6 +297,7 @@ async fn write_audio_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use swage_client::websocket::{ClientEvent, GatewayWebSocket, ServerEvent};
 
     #[test]
     fn explicit_url_takes_precedence() {
@@ -382,26 +418,18 @@ mod tests {
             .unwrap();
 
         tokio::time::timeout(Duration::from_secs(10), async {
-            // The CLI's connection is released once the gateway hears it
-            // close, which can follow `run`'s return; reopen until it has.
-            let (mut socket, approval_id, first_turn) = 'open: loop {
-                let mut socket = GatewayWebSocket::connect_with_token(&url, id, None)
-                    .await
-                    .unwrap();
-                loop {
-                    match socket.next_event().await.unwrap() {
-                        Some(ServerEvent::ApprovalRequired {
-                            approval_id,
-                            owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
-                            ..
-                        }) => break 'open (socket, approval_id, turn_id),
-                        Some(ServerEvent::Error { code, .. }) if code == "already_connected" => {
-                            tokio::time::sleep(Duration::from_millis(20)).await;
-                            continue 'open;
-                        }
-                        Some(_) => {}
-                        None => continue 'open,
-                    }
+            let mut socket = GatewayWebSocket::connect_with_token(&url, id, None)
+                .await
+                .unwrap();
+            let (approval_id, first_turn) = loop {
+                match socket.next_event().await.unwrap().unwrap() {
+                    ServerEvent::ApprovalRequired {
+                        approval_id,
+                        owner: swage_protocol::client::question::QuestionOwner::Turn(turn_id),
+                        ..
+                    } => break (approval_id, turn_id),
+                    ServerEvent::Error { code, message } => panic!("{code}: {message}"),
+                    _ => {}
                 }
             };
             let sibling = ThreadStore::create(

@@ -4,6 +4,11 @@ All notable changes to Swage are documented in this file.
 
 ## Unreleased
 
+- `swage run` follows its submission without holding the conversation's
+  browser view. An approval link opens the conversation while the turn waits.
+- Stopping a turn during inbound admission returns the untouched inputs to
+  the front of the queue. The open conversation shows them waiting again.
+
 ### Added
 
 - A model takes its capabilities from what its provider's model listing
@@ -249,32 +254,26 @@ All notable changes to Swage are documented in this file.
 
 ### Changed
 
-- A data root made by release 0.0.2 opens under this release with its
-  stored data and configuration. While this release's schema is 0.0.2's,
-  the store is opened as it is; once it differs, the store is rebuilt in
-  this release's form with every row, rows a killed gateway left only in
-  its write-ahead log included. The new store is built beside the 0.0.2 one,
-  which is only read, and then replaces its rows in one transaction, so a
-  rebuild that fails leaves every byte of the 0.0.2 store, and a
-  replacement that fails or is cut off leaves every row 0.0.2 committed,
-  its log included. A release that ships 0.0.2's schema unchanged has its
-  stores carried the same way. A store whose schema is 0.0.1's, or one
-  no release shipped, as a build of main between releases or a later build
-  may write, is still refused, now before anything under the data root is
-  written: `swage gateway start` and `swage gateway restart` write no log
-  there, clear no runtime metadata and leave a running gateway running, and
-  the store and its files keep their bytes. The refusal names the release
-  whose schema the store has where it is a past release's, and says what to
-  do.
-- One start holds a data root at a time: `swage gateway start` holds it from
-  its first read of the store until the gateway it starts stops, and a
-  second start on the same root is refused as another gateway's. A store
-  owed a rebuild is rebuilt by the start command before the gateway starts,
-  which says so, and a detached gateway that does not become ready within
-  the start's wait is stopped rather than left running behind a reported
-  failure. A restart through a systemd service waits for a gateway still
-  rebuilding its store, however long that takes, rather than report a
-  failure while it goes on.
+- A data root made by release 0.0.2 or 0.0.3, which shipped the same
+  schema, opens under this release with its stored data and configuration.
+  Its store is rebuilt in this release's form with every row, rows a
+  killed gateway left only in its write-ahead log included. The new store
+  is built beside the release's, which is only read, and then replaces its
+  rows in one transaction, so a rebuild that fails leaves every byte of
+  the release's store, and a replacement that fails or is cut off leaves
+  every row the release committed, its log included. A store whose schema
+  is 0.0.1's, or one no release shipped, as a build of main between
+  releases or a later build may write, is still refused, now before
+  anything under the data root is written: `swage gateway start` and
+  `swage gateway restart` write no log there, clear no runtime metadata
+  and leave a running gateway running, and the store and its files keep
+  their bytes. The refusal names the release whose schema the store has
+  where it is a past release's, and says what to do.
+- On upgrade from 0.0.2 or 0.0.3, a conversation's saved model alias is
+  kept as the catalogue key it names in its own scope, read from the
+  configuration the release left. If the alias cannot be matched to one
+  model, the conversation asks for an explicit choice before sending
+  another turn.
 - A conversation whose model has left the catalogue, because its
   provider's listing dropped it or it was switched off, is no longer sent
   on to the default model. The composer says the model is no longer
@@ -295,6 +294,15 @@ All notable changes to Swage are documented in this file.
   provider unless the owner picked the default.
 - The composer's model menu shows each model by the name its listing
   gives it, as Settings does, and still chooses it by its catalogue key.
+- One start holds a data root at a time: `swage gateway start` holds it from
+  its first read of the store until the gateway it starts stops, and a
+  second start on the same root is refused as another gateway's. A store
+  owed a rebuild is rebuilt by the start command before the gateway starts,
+  which says so, and a detached gateway that does not become ready within
+  the start's wait is stopped rather than left running behind a reported
+  failure. A restart through a systemd service waits for a gateway still
+  rebuilding its store, however long that takes, rather than report a
+  failure while it goes on.
 - The built-in browser offers three tools. `browser_act` handles clicks,
   typing, selections and scrolling alongside `browser_navigate` and
   `browser_snapshot`. Explicit grants and approval settings use
@@ -417,8 +425,10 @@ All notable changes to Swage are documented in this file.
   differs. The time to the second no longer opens the request each turn:
   each message a turn was sent carries the time the turn began, so the
   date survives compaction and trimming, and a workflow call retried on
-  its fallback model sends its own time. A platform notice, such as the
-  one a vetoed message leaves, carries none.
+  its fallback model sends its own time, as do the rounds it ran when it
+  was stopped before answering. A brief the platform sends as a turn's
+  input, such as the memory curator's, keeps its turn's time; a platform
+  notice, such as the one a vetoed message leaves, carries none.
 - A conversation carried on by another model sends a transcript that
   model's provider accepts. A tool call's id another provider would refuse
   is sent in a form it takes; a tool result reaches Anthropic and Gemini as
@@ -433,14 +443,22 @@ All notable changes to Swage are documented in this file.
   provider's turn reaches Gemini as a note that it was attached.
 - A local model's `<think>…</think>` block at the start of a reply is shown
   and kept as its reasoning, and no longer sent on as what it said, unless
-  the server gave the reply's reasoning in a field of its own. The block
-  goes back to the model that wrote it at the head of its reply, as the
-  server sent it, and a reply's first line keeps its indent.
+  the server gave the reply's reasoning in a field of its own before any of
+  the block had gone out as reasoning. Where a turn sends its model's
+  reasoning back on every request, the block goes back at the head of its
+  reply, as the server sent it, to the same model on the same provider, and
+  to no other; a reply's first line keeps its indent. A reply stopped
+  while the opening of its text was still being read keeps that text,
+  where it was left out.
 - A summary of earlier tool rounds is written by a model that has read the
   person's request those rounds answer. The summariser is told which of the
   messages it reads stays after the summary, and is no longer told that a
-  message it replaces stays; that message is kept by any later cut, and
-  a message that spells the summary request's tags marks nothing. A
+  message it replaces stays; a later cut keeps that message where it has
+  room for it beside the turn's own request, and the turn's own request
+  where it has not. A message that spells the summary request's tags marks
+  nothing. A cut never leaves the system messages alone, and a
+  conversation whose every user message is delivered material still opens
+  on one. A
   delegated agent's result, a platform notice, background handed to a
   delegated agent and the platform's own requests within a turn are never
   kept or marked in place of the person's request.

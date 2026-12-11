@@ -48,6 +48,7 @@ use swage_core::StorageError;
 use tokio::sync::Mutex;
 
 pub use prepared::{CommittedStore, PreparedStore};
+pub use release_steps::DataRoot;
 use schema::ensure_schema;
 use standing::Standing;
 
@@ -82,38 +83,44 @@ fn create_private_file(_path: &Path) -> std::io::Result<()> {
 }
 
 impl SqliteStorage {
-    /// Open a file-backed database: build the schema into a new one, carry
-    /// forward one with the schema of a release this build carries from, and
-    /// refuse any other whose schema is not this build's, before a byte of it
-    /// is written.
+    /// Open a file-backed database that stands on its own, with no data
+    /// root about it: build the schema into a new one, carry forward one
+    /// with the schema of a release this build carries from, and refuse any
+    /// other whose schema is not this build's, before a byte of it is
+    /// written. A store whose carrying asks something of its data root is
+    /// refused, and left as it was, with the question it could not answer.
     /// A database this creates is readable by the account alone; SQLite
     /// gives its journal files the database's permissions.
     ///
     /// The caller holds the store's data root: no other process opens or
     /// carries the store while this runs.
     pub fn open(path: &Path) -> Result<Self, StorageError> {
-        Self::open_among(path, release_steps::CARRIED)
+        Self::open_in_data_root(path, &release_steps::NoDataRoot)
     }
 
-    /// [`Self::open`], carrying forward from the releases `carried`: the
-    /// steps of `prepared`, taken in one call.
+    /// Open a store using the data root as its previous release left it.
+    pub fn open_in_data_root(path: &Path, data_root: &dyn DataRoot) -> Result<Self, StorageError> {
+        Self::open_among(path, release_steps::CARRIED, data_root)
+    }
+
     fn open_among(
         path: &Path,
         carried: &'static [release_steps::Release],
+        data_root: &dyn DataRoot,
     ) -> Result<Self, StorageError> {
-        PreparedStore::among(path, carried, |_| {})?
+        PreparedStore::among(path, carried, data_root, |_| {})?
             .commit()?
             .open()
     }
 
-    /// Bring the store at `path` to this build's form without opening it for
-    /// use: carry it forward where its schema is a carried release's, and
-    /// return that release. A new store is created empty, and a store whose
-    /// schema is neither this build's nor a carried release's is refused
-    /// with no byte written, as [`Self::open`] refuses it. The caller holds
-    /// the store's data root, as for [`Self::open`].
-    pub fn carry_forward(path: &Path) -> Result<Option<&'static str>, StorageError> {
-        Ok(Self::prepare(path, |_| {})?.commit()?.carried_from())
+    /// Prepare and commit a carry without opening the resulting store.
+    pub fn carry_forward(
+        path: &Path,
+        data_root: &dyn DataRoot,
+    ) -> Result<Option<&'static str>, StorageError> {
+        Ok(Self::prepare_in_data_root(path, data_root, |_| {})?
+            .commit()?
+            .carried_from())
     }
 
     /// Whether [`Self::open`] would take the store at `path`, read without

@@ -81,16 +81,6 @@ pub async fn run_gateway(
     }
     let db_path = root.join(STORE_FILE);
     let checked = async {
-        launch.reading_store();
-        let prepared = swage_storage::SqliteStorage::prepare(&db_path, |release| {
-            eprintln!("Carrying the store forward from release {release}...");
-            launch.carrying(release);
-        })
-        .map_err(|error| storage_open_error(&db_path, &error))?;
-        launch.checking();
-        if stop.is_cancelled() {
-            return Err("Gateway startup was stopped before the store committed.".into());
-        }
         let (port, host) = crate::cli::install::with_saved_defaults(&root, port, host)
             .map_err(|error| error.to_string())?;
         let mut config = swage_config::load_running_config_from(&root).map_err(|error| {
@@ -101,6 +91,23 @@ pub async fn run_gateway(
                 .collect::<Vec<_>>()
                 .join("\n")
         })?;
+        launch.reading_store();
+        let prepared = swage_storage::SqliteStorage::prepare_in_data_root(
+            &db_path,
+            &DataRootAtStart {
+                root: &root,
+                config: &config,
+            },
+            |release| {
+                eprintln!("Carrying the store forward from release {release}...");
+                launch.carrying(release);
+            },
+        )
+        .map_err(|error| storage_open_error(&db_path, &error))?;
+        launch.checking();
+        if stop.is_cancelled() {
+            return Err("Gateway startup was stopped before the store committed.".into());
+        }
         if let Some(port) = port {
             config.server.port = port;
         }
@@ -615,6 +622,7 @@ async fn run_admitted(
     })
     .await;
     state.plugin_invocations.drained().await;
+    state.drain_workspace_changes().await;
 
     {
         state.drain_agent_message_expiry().await;
@@ -998,6 +1006,41 @@ fn init_logging(config: &swage_config::ResolvedConfig) {
 // Construction helpers (private)
 // ---------------------------------------------------------------------------
 
+/// The data root as this start found it: the configuration read from it
+/// before this build wrote anything there, which is the configuration of
+/// the release that last ran on it. Carrying that release's store forward
+/// reads it here.
+struct DataRootAtStart<'a> {
+    root: &'a std::path::Path,
+    /// The installation's configuration as loaded at start.
+    config: &'a swage_config::ResolvedConfig,
+}
+
+impl swage_storage::sqlite::DataRoot for DataRootAtStart<'_> {
+    fn models(
+        &self,
+        scope: &swage_core::ScopeLocation,
+        agent: &str,
+    ) -> Result<swage_config::ModelCatalogConfig, String> {
+        // A scope whose files do not load serves no turn until they are
+        // mended, and is read as offering no model: failing instead would
+        // keep the whole data root from starting over one topic's file.
+        Ok(
+            swage_config::overlay_scope_layers(self.config.clone(), self.root, scope, agent)
+                .map(|config| config.models)
+                .unwrap_or_else(|error| {
+                    warn!(
+                        %scope,
+                        agent,
+                        %error,
+                        "this scope's configuration does not load, so it is read as offering no model while the store is carried forward"
+                    );
+                    swage_config::ModelCatalogConfig::default()
+                }),
+        )
+    }
+}
+
 fn storage_open_error(path: &std::path::Path, error: &swage_core::StorageError) -> String {
     match error {
         swage_core::StorageError::UnknownSchema { release_schema } => {
@@ -1039,7 +1082,7 @@ fn unknown_store_refusal(store: &std::path::Path, release_schema: Option<&str>) 
     let carries = match carried.as_slice() {
         [] => String::new(),
         releases => format!(
-            " This build ({this}) carries forward a store whose schema is release {}'s.",
+            " This build ({this}) carries forward a store whose schema is that of release {}.",
             releases.join(" or ")
         ),
     };
@@ -1785,6 +1828,7 @@ async fn recorded_completion_adapter(
             Arc::clone(storage),
             secret_manager.clone(),
         )
+        .with_provider_id(provider_id)
         .refusing_supplied_reasoning(serving.refused_reasoning),
     )
 }
@@ -2191,6 +2235,170 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_carried_store_keys_model_choices_using_real_scope_files() {
+        use swage_storage::store::SessionStore;
+        use uuid::Uuid;
+
+        // Carried by `swage gateway start` before the gateway opens the
+        // store, and by the gateway's own opening where nothing carried it.
+        for carried_by_start in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            std::fs::write(
+                root.join("config.toml"),
+                r#"
+    [providers]
+    default = "local"
+    [providers.entries.local]
+    protocol = "openai"
+    [models]
+    default = "general-model"
+    [models.entries.general-model]
+    provider_id = "local"
+    model_id = "general"
+    aliases = ["general-alias"]
+    [models.entries.disabled-model]
+    provider_id = "local"
+    model_id = "disabled"
+    offered = false
+    "#,
+            )
+            .unwrap();
+            let scope = swage_core::ScopeLocation::topic("research");
+            let topic_dir = scope.data_dir(root);
+            let agent_dir = scope.agent_dir(root, "reviewer");
+            std::fs::create_dir_all(&agent_dir).unwrap();
+            std::fs::write(
+                topic_dir.join("config.toml"),
+                r#"
+    [models.entries.topic-model]
+    provider_id = "local"
+    model_id = "topic"
+    aliases = ["topic-alias"]
+    "#,
+            )
+            .unwrap();
+            std::fs::write(
+                agent_dir.join("config.toml"),
+                r#"
+    [models.entries.agent-model]
+    provider_id = "local"
+    model_id = "agent"
+    aliases = ["agent-alias"]
+    "#,
+            )
+            .unwrap();
+            let broken = swage_core::ScopeLocation::topic("broken").data_dir(root);
+            std::fs::create_dir_all(&broken).unwrap();
+            std::fs::write(broken.join("config.toml"), "[broken").unwrap();
+
+            let path = root.join(STORE_FILE);
+            let cases = [
+                (
+                    Uuid::new_v4(),
+                    "general",
+                    "gateway",
+                    "general-alias",
+                    Some("general-model"),
+                ),
+                (
+                    Uuid::new_v4(),
+                    "research",
+                    "gateway",
+                    "topic-alias",
+                    Some("topic-model"),
+                ),
+                (
+                    Uuid::new_v4(),
+                    "research",
+                    "reviewer",
+                    "agent-alias",
+                    Some("agent-model"),
+                ),
+                (Uuid::new_v4(), "research", "gateway", "agent-alias", None),
+                (
+                    Uuid::new_v4(),
+                    "general",
+                    "gateway",
+                    "disabled-model",
+                    Some("disabled-model"),
+                ),
+                (Uuid::new_v4(), "broken", "gateway", "general-alias", None),
+            ];
+            {
+                let connection = rusqlite::Connection::open(&path).unwrap();
+                connection
+                    .execute_batch(include_str!(
+                        "../../swage-storage/src/sqlite/release_steps/0.0.2.sql"
+                    ))
+                    .unwrap();
+                let scopes: std::collections::HashMap<_, _> = ["general", "research", "broken"]
+                    .into_iter()
+                    .map(|slug| (slug, Uuid::new_v4().to_string()))
+                    .collect();
+                for (slug, id) in &scopes {
+                    connection
+                        .execute(
+                            "INSERT INTO topics (id, name, slug, is_general, created_at, updated_at)
+                         VALUES (?1, ?2, ?2, ?3, '2026-12-01T09:00:00Z', '2026-12-01T09:00:00Z')",
+                            rusqlite::params![id, slug, *slug == "general"],
+                        )
+                        .unwrap();
+                }
+                for (id, slug, agent, choice, _) in cases {
+                    connection.execute(
+                        "INSERT INTO sessions (id, topic_id, agent_id, selected_model_id, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, '2026-12-01T09:00:00Z', '2026-12-01T09:00:00Z')",
+                        rusqlite::params![id.to_string(), scopes[slug], agent, choice],
+                    ).unwrap();
+                }
+            }
+            assert_eq!(check_data_root_store(root).unwrap(), Some("0.0.2"));
+            let config = swage_config::load_running_config_from(root).unwrap();
+            let data_root = DataRootAtStart {
+                root,
+                config: &config,
+            };
+            let storage = if carried_by_start {
+                let prepared = SqliteStorage::prepare_in_data_root(&path, &data_root, |release| {
+                    assert_eq!(release, "0.0.2");
+                })
+                .unwrap();
+                assert_eq!(check_data_root_store(root).unwrap(), Some("0.0.2"));
+                prepared.commit().unwrap().open().unwrap()
+            } else {
+                SqliteStorage::open_in_data_root(&path, &data_root).unwrap()
+            };
+            for (id, _, _, choice, key) in cases {
+                let session = storage.get_session(id).await.unwrap().unwrap();
+                assert_eq!(session.selected_model_id.as_deref(), key);
+                assert_eq!(
+                    session.unmatched_model_choice.as_deref(),
+                    key.is_none().then_some(choice)
+                );
+                if key.is_none() {
+                    assert!(
+                        !storage
+                            .initialise_session_selected_model(id, "general-model".into())
+                            .await
+                            .unwrap()
+                    );
+                    let updated = storage
+                        .set_session_selected_model(id, Some("general-model".into()))
+                        .await
+                        .unwrap();
+                    assert!(updated.unmatched_model_choice.is_none());
+                }
+            }
+            drop(storage);
+            assert!(
+                SqliteStorage::open(&path).is_ok(),
+                "the converted store needs no second carry"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_store_in_no_known_form_is_refused_as_another_builds() {
         let directory = tempfile::tempdir().expect("data root");
         let path = directory.path().join("swage.db");
@@ -2211,8 +2419,12 @@ mod tests {
             "{refusal}"
         );
         assert!(refusal.contains("left as it was"), "{refusal}");
+        let carried: Vec<&str> = swage_storage::SqliteStorage::carried_releases().collect();
         assert!(
-            refusal.contains("carries forward a store whose schema is release 0.0.2's"),
+            refusal.contains(&format!(
+                "carries forward a store whose schema is that of release {}.",
+                carried.join(" or ")
+            )),
             "{refusal}"
         );
         assert!(

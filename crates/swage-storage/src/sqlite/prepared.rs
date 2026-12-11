@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use swage_core::StorageError;
 
-use super::release_steps::{self, Release};
+use super::release_steps::{self, DataRoot, NoDataRoot, Release};
 use super::standing::{self, Standing};
 use super::{SqliteStorage, carry, create_private_file};
 
@@ -71,7 +71,16 @@ impl SqliteStorage {
         path: &Path,
         before_rebuilding: impl FnOnce(&'static str),
     ) -> Result<PreparedStore, StorageError> {
-        PreparedStore::among(path, release_steps::CARRIED, before_rebuilding)
+        Self::prepare_in_data_root(path, &NoDataRoot, before_rebuilding)
+    }
+
+    /// Prepare using the configuration and other files left by the previous release.
+    pub fn prepare_in_data_root(
+        path: &Path,
+        data_root: &dyn DataRoot,
+        before_rebuilding: impl FnOnce(&'static str),
+    ) -> Result<PreparedStore, StorageError> {
+        PreparedStore::among(path, release_steps::CARRIED, data_root, before_rebuilding)
     }
 }
 
@@ -81,6 +90,7 @@ impl PreparedStore {
     pub(super) fn among(
         path: &Path,
         carried: &'static [Release],
+        data_root: &dyn DataRoot,
         before_rebuilding: impl FnOnce(&'static str),
     ) -> Result<Self, StorageError> {
         let owed = match standing::read(path, carried)? {
@@ -88,7 +98,7 @@ impl PreparedStore {
             Standing::Current => Owed::Nothing,
             Standing::ReleaseSchema(release) => {
                 before_rebuilding(carried[release].version);
-                Owed::Switch(carry::Built::forward(path, carried, release)?)
+                Owed::Switch(carry::Built::forward(path, carried, release, data_root)?)
             }
         };
         Ok(Self {
@@ -207,8 +217,9 @@ mod tests {
         let before = files(root.path());
 
         let mut told = None;
-        let prepared = PreparedStore::among(&path, RELEASE, |release| told = Some(release))
-            .expect("the store is prepared");
+        let prepared =
+            PreparedStore::among(&path, RELEASE, &NoDataRoot, |release| told = Some(release))
+                .expect("the store is prepared");
         assert_eq!(told, Some("0.0.9-test"), "told before the rebuilding");
         assert_eq!(prepared.carrying_from(), Some("0.0.9-test"));
         assert_eq!(
@@ -232,7 +243,7 @@ mod tests {
     async fn a_committed_store_is_this_builds_and_opens() {
         let (root, path) = release_root();
 
-        let committed = PreparedStore::among(&path, RELEASE, |_| {})
+        let committed = PreparedStore::among(&path, RELEASE, &NoDataRoot, |_| {})
             .expect("the store is prepared")
             .commit()
             .expect("the store is committed");
@@ -260,8 +271,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("swage.db");
 
-        let prepared = PreparedStore::among(&path, RELEASE, |_| panic!("nothing to rebuild"))
-            .expect("an absent store is prepared");
+        let prepared = PreparedStore::among(&path, RELEASE, &NoDataRoot, |_| {
+            panic!("nothing to rebuild")
+        })
+        .expect("an absent store is prepared");
         assert_eq!(prepared.carrying_from(), None);
         assert!(files(root.path()).is_empty(), "preparing creates nothing");
 
