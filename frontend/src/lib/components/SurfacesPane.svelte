@@ -694,7 +694,7 @@
   .surface-list ul {
     display: flex;
     list-style: none;
-    padding: 0 var(--space-2);
+    padding: 0 var(--space-3);
   }
 
   .surface-list:has(li) ul {

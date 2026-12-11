@@ -513,14 +513,15 @@
   <div class="detached">{@render errorNotice()}</div>
 {:else}
 <div class="settings-pane" aria-label="Settings">
-  <header class="settings-head">
+  {#if editsGatewaySettings && settings}
+    <!-- Held at the top of the page as it scrolls, so a change made far down a long page still shows whether it was saved. -->
+    <div class="save-dock">{@render saveStatus()}</div>
+  {/if}
+  <header class="settings-head" class:beside-save={editsGatewaySettings && Boolean(settings)}>
     <div class="head-text">
       <h1>{heading.title}</h1>
       <p class="summary">{heading.summary}</p>
     </div>
-    {#if editsGatewaySettings && settings}
-      {@render saveStatus()}
-    {/if}
   </header>
 
   {@render errorNotice()}
@@ -656,12 +657,30 @@
   }
 
   /* Whether the page's changes have reached the gateway: said in words, with a mark that changes shape as well as colour. */
+  .save-dock {
+    position: sticky;
+    top: var(--space-3);
+    z-index: 2;
+    display: flex;
+    justify-content: flex-end;
+    /* Takes no room of its own: the heading leaves it a place on its right. */
+    height: 0;
+  }
+
+  .settings-head.beside-save .head-text {
+    padding-right: 13rem;
+  }
+
   .save-state {
     flex: none;
     display: inline-flex;
     align-items: center;
     gap: var(--space-2);
-    margin-top: 0.6rem;
+    align-self: flex-start;
+    margin-top: 0.3rem;
+    padding: 0.3rem 0.65rem;
+    border: var(--border);
+    background: var(--ground);
     color: var(--ink-mute);
     font-size: var(--font-label-md);
     white-space: nowrap;
@@ -700,9 +719,15 @@
       padding: var(--space-4) var(--space-3) var(--space-6);
     }
 
-    .settings-head {
-      flex-direction: column;
-      gap: var(--space-1);
+    /* Too narrow for the heading to leave it a place: the state takes a line of its own above the heading. */
+    .save-dock {
+      justify-content: flex-start;
+      height: auto;
+      margin-bottom: var(--space-2);
+    }
+
+    .settings-head.beside-save .head-text {
+      padding-right: 0;
     }
 
     .save-state {

@@ -349,7 +349,7 @@
     {#if place === "sessions" || place === "settings"}
       <div class="narrow-bar">
         <button type="button" class="btn quiet small" aria-expanded={indexOpen} onclick={() => (indexOpen = !indexOpen)}>
-          <Icon name="menu" /><span>{place === "sessions" ? "Sessions" : "Settings pages"}</span>
+          <Icon name="menu" /><span>{place === "sessions" ? "Session list" : "Settings pages"}</span>
         </button>
       </div>
     {/if}

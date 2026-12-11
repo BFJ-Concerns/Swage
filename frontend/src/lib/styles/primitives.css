@@ -133,16 +133,24 @@
   opacity: 0.4;
 }
 
+/* Reads as a link in a line of text, and is still a target a pointer can hit. */
 .text-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.5rem;
+  min-height: 1.5rem;
   color: var(--ink-soft);
   font-size: var(--font-label-md);
-  border-bottom: 1px solid var(--rule-soft);
-  transition: color 0.15s, border-color 0.15s;
+  text-decoration: underline;
+  text-decoration-color: var(--rule-soft);
+  text-underline-offset: 0.25em;
+  transition: color 0.15s, text-decoration-color 0.15s;
 }
 
 .text-btn:hover:not(:disabled) {
   color: var(--accent-text);
-  border-color: var(--accent-text);
+  text-decoration-color: var(--accent-text);
 }
 
 .text-btn:disabled {

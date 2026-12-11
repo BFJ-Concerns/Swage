@@ -162,9 +162,9 @@ function offerSwitch(key: string): HTMLButtonElement | null {
   return document.querySelector<HTMLButtonElement>(`button[role="switch"][aria-label="Offer ${key}"]`);
 }
 
-// What the page's heading says of whether its changes are saved.
+// What the page says of whether its changes are saved.
 function saveState(): string | undefined {
-  return document.querySelector('header [role="status"]')?.textContent?.trim();
+  return document.querySelector('.save-dock [role="status"]')?.textContent?.trim();
 }
 
 // The refusal a control names among its descriptions, said beside it.

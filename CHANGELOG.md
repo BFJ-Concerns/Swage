@@ -23,9 +23,9 @@ All notable changes to Swage are documented in this file.
   movement off the page draws no animation frames.
 - A reply's tool calls fold into one line that says what was done ("Ran 4
   shell commands, read 2 files") and opens to the calls themselves. A call
-  that failed or needs an answer opens its group by itself, and a surface
-  or workflow run a call produced is drawn as a card beside the group,
-  never inside the fold.
+  that went wrong is named on the folded line and stands open inside the
+  group, and a surface or workflow run a call produced is drawn as a card
+  beside the group, never inside the fold.
 - A schedule can be changed and deleted from the **Schedules** page, which
   also shows each schedule's runs. Until now a schedule could only be made,
   paused and run from the interface.
@@ -319,6 +319,8 @@ All notable changes to Swage are documented in this file.
   Folders, Surfaces, Sessions and Security. The surface library is reached
   from a session's surfaces pane and at `/library`. `/settings/automation`
   and `/settings/display` open the pages now called Tools and Appearance.
+  A settings page says whether its changes are saved in a mark that stays in
+  view while the page scrolls.
 - The interface has a dark and a light theme drawn from one set of colour
   tokens (`frontend/src/lib/styles/tokens.css`), set in Geist and Geist
   Mono, with a hatched background that responds to the pointer and thins
