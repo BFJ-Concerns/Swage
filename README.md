@@ -71,14 +71,14 @@ with [rustup](https://rustup.rs/) (the version is pinned by
 `rust-toolchain.toml`) and **Node 24 with npm**. The frontend dependencies
 support Node 22 from **22.13.0**, or **24 and later**; Node 24 is recommended.
 
-Building needs a C toolchain, `pkg-config`, and OpenSSL development headers.
+Building needs a C toolchain and `pkg-config`.
 The per-turn sandbox needs
 [bubblewrap](https://github.com/containers/bubblewrap). On Debian/Ubuntu,
 install these packages, plus Git for cloning the repository and curl for fetching V8:
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y build-essential pkg-config libssl-dev bubblewrap git curl ca-certificates
+sudo apt-get install -y build-essential pkg-config bubblewrap git curl ca-certificates
 ```
 
 Clone the repository, build the binary, and add its directory to this
