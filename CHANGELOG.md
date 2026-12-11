@@ -445,6 +445,8 @@ All notable changes to Swage are documented in this file.
 
 - A tool call cut short by a Stop says in the conversation what it had
   already done, live and after reload, and later turns are told the same.
+  This holds for a call a plugin or a Python program makes, whose card and
+  its caller's both say what it had done.
   A browser action that a Stop cuts short names what it acted on and where
   the page then stood, such as a click that had already reached a new
   page. A finished browser action's result names the element it acted on,

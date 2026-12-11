@@ -146,6 +146,16 @@ impl GatewayToolContext {
         self.resolved_secrets.iter().any(|secret| secret == value)
     }
 
+    /// Report what this context's call does into `progress`, for a call
+    /// whose caller registered it there.
+    pub(crate) fn with_call_progress(
+        mut self,
+        progress: swage_tool::context::CallProgress,
+    ) -> Self {
+        self.call_progress = Some(progress);
+        self
+    }
+
     /// Mark this context as serving a call made on the session's behalf.
     pub(crate) fn on_session_behalf(mut self) -> Self {
         self.on_session_behalf = true;

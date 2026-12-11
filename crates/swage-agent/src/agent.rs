@@ -3680,6 +3680,10 @@ fn compact_tool_error_detail(message: &str) -> String {
     shortened
 }
 
+/// How long a stopped call's nested calls are given to settle their own
+/// records before the turn's ending settles what is left.
+const NESTED_CALLS_SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl Agent {
     #[allow(clippy::too_many_arguments)]
     async fn race_tool_dispatch(
@@ -3737,6 +3741,20 @@ impl Agent {
             // The dispatch is dropped here, before the call is settled, so
             // whatever the tool reports as it unwinds is in the account below.
         }
+        // Calls it ran on the session's behalf settle their own records,
+        // each with what it had done, possibly on another task: they are
+        // given a moment to, so the turn is not told ended before them.
+        if !ctx
+            .progress
+            .nested_calls_settled(NESTED_CALLS_SETTLE_LIMIT)
+            .await
+        {
+            tracing::warn!(
+                turn_id = %execution.turn_id,
+                call_id = %call.call_id,
+                "calls nested in a stopped call had not settled in time; the turn's ending settles them"
+            );
+        }
         // The turn's ending is recorded by whoever holds its partial reply,
         // once that reply is saved (`process_turn_streaming`'s stop arm).
         let execution_outcome = swage_protocol::client::conversation::ToolExecution::cancelled(
@@ -3750,8 +3768,10 @@ impl Agent {
             &execution_outcome,
         ));
         let (settlement, status) = self.stopped_call_settlement(execution.turn_id).await;
-        let result =
-            &swage_storage::store::cut_short_result(settlement, ctx.progress.account().as_deref());
+        let result = &swage_storage::store::cut_short_result(
+            settlement,
+            ctx.progress.cut_short_account().as_deref(),
+        );
         if let Some(record_id) = ctx.tool_call_record_id {
             let model_result = swage_core::compact_tool_result_for_model_with_reference(
                 result,
@@ -3798,21 +3818,10 @@ impl Agent {
         Err(AgentError::Cancelled)
     }
 
-    /// How a call the cancel token cut off settles. The gateway's shutdown
-    /// records the turn interrupted before it wakes the token Stop uses, so
-    /// a call it cut off is interrupted with its turn; any other wake is a
-    /// stop, which cancels the call.
+    /// How a call the cancel token cut off settles
+    /// ([`swage_storage::store::cut_short_settlement`]).
     async fn stopped_call_settlement(&self, turn_id: Uuid) -> (&'static str, &'static str) {
-        let interrupted = self
-            .storage
-            .get_turn(turn_id)
-            .await
-            .is_ok_and(|turn| turn.is_some_and(|turn| turn.state == TurnState::Interrupted));
-        swage_storage::store::started_call_settlement(if interrupted {
-            &TurnState::Interrupted
-        } else {
-            &TurnState::Cancelled
-        })
+        swage_storage::store::cut_short_settlement(self.storage.as_ref(), turn_id).await
     }
 
     fn mask_admitted_invocation(

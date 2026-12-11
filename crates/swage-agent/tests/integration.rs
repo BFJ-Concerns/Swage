@@ -2262,6 +2262,111 @@ async fn a_stopped_call_is_settled_with_what_it_had_done() {
     assert_eq!(live_end, Some(json!(expected)));
 }
 
+/// Runs a nested call that, cut short, settles on another task a moment
+/// after its caller is dropped, as a plugin's host call does.
+struct NestingTool {
+    started: Arc<tokio::sync::Notify>,
+}
+
+/// Settles the nested call late, on its own task, once dropped.
+struct LateNestedSettle(Option<swage_tool::context::NestedCallProgress>);
+
+impl Drop for LateNestedSettle {
+    fn drop(&mut self) {
+        let nested = self.0.take();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if let Some(nested) = nested {
+                nested.progress().report("clicked link \"Scotland\"");
+            }
+        });
+    }
+}
+
+#[async_trait]
+impl Tool for NestingTool {
+    fn name(&self) -> &str {
+        "nesting"
+    }
+
+    fn description(&self) -> &str {
+        "Runs a nested call until cancelled."
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        json!({ "type": "object", "properties": {}, "additionalProperties": false })
+    }
+
+    async fn execute(
+        &self,
+        _params: serde_json::Value,
+        ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<serde_json::Value, ToolError> {
+        let progress = ctx.call_progress().expect("a turn's call reports progress");
+        let _nested = LateNestedSettle(Some(progress.nested_call("browser_act")));
+        self.started.notify_one();
+        std::future::pending().await
+    }
+}
+
+/// A stopped call whose nested call settles on another task waits for it,
+/// and its own account names what the nested call had done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_call_waits_for_its_nested_calls_to_settle() {
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let provider = Arc::new(StreamingProvider::new(vec![vec![
+        StreamChunk::ToolUse {
+            call_id: "call-nesting".into(),
+            name: "nesting".into(),
+            arguments: json!({}),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse),
+        },
+    ]]));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dispatcher = ToolDispatcher::allow_all([Arc::new(NestingTool {
+        started: started.clone(),
+    }) as Arc<dyn Tool>]);
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(provider)
+        .storage(storage.clone())
+        .tool_dispatcher(dispatcher)
+        .build()
+        .expect("agent");
+
+    let request = test_request(topic.id, session.id, thread.id, "Run it", None);
+    let cancel = request.cancellation_token.clone();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let turn = tokio::spawn(async move { agent.process_turn_streaming(request, event_tx).await });
+
+    started.notified().await;
+    cancel.cancel();
+    let outcome = turn.await.expect("turn task");
+    assert!(matches!(outcome, Err(AgentError::Cancelled)), "{outcome:?}");
+
+    let turn_id = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .expect("turns")[0]
+        .id;
+    let settled = storage
+        .list_tool_calls_by_turn(turn_id)
+        .await
+        .expect("calls");
+    assert_eq!(
+        settled[0].result.as_deref(),
+        Some(
+            format!(
+                "{}. What it had done by then: browser_act clicked link \"Scotland\"",
+                swage_storage::store::CANCELLED_TOOL_RESULT
+            )
+            .as_str()
+        )
+    );
+}
+
 /// A turn stopped while a tool runs saves its partial reply before it is
 /// recorded as ended, so a reader that finds the turn cancelled — or a task
 /// that goes no further than that write — finds the reply with it.

@@ -12,7 +12,7 @@ use swage_protocol::client::question::QuestionSubject;
 use swage_python::worker_protocol::WorkerToolError;
 use swage_storage::model::NewToolCall;
 use swage_storage::store::Storage;
-use swage_tool::context::{SerializableToolContext, ToolContext};
+use swage_tool::context::{CallProgress, NestedCallProgress, SerializableToolContext, ToolContext};
 use swage_tool::dispatch::ToolDispatcher;
 use swage_tool::question::{AskQuestion, ToolQuestion};
 
@@ -34,6 +34,10 @@ pub struct NestedToolRuntime {
     /// a nested call that needs an answer asks through it, as the model's
     /// own call would. Absent where nobody can be asked.
     questions: Option<Arc<dyn AskQuestion>>,
+    /// Where the call running the nested calls reports what it has done:
+    /// each nested call registers under it, so the caller's settler waits
+    /// for a cut-short nested call to settle with what it had done.
+    progress: Option<CallProgress>,
     position_counter: AtomicI32,
 }
 
@@ -55,6 +59,7 @@ impl NestedToolRuntime {
             base_context,
             app_state: None,
             questions: None,
+            progress: None,
             position_counter: AtomicI32::new(0),
         }
     }
@@ -62,6 +67,12 @@ impl NestedToolRuntime {
     /// Ask the nested calls' questions through the running call's gate.
     pub fn with_questions(mut self, questions: Option<Arc<dyn AskQuestion>>) -> Self {
         self.questions = questions;
+        self
+    }
+
+    /// Register each nested call under `progress`, the running call's.
+    pub fn with_call_progress(mut self, progress: Option<CallProgress>) -> Self {
+        self.progress = progress;
         self
     }
 
@@ -143,6 +154,22 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
             ..self.base_context.clone()
         };
         let agent_id = ctx.agent_id().to_owned();
+        // Settles the record if the call is cut short before it returns.
+        let cut_short = CutShortNestedCall {
+            progress: self
+                .progress
+                .clone()
+                .unwrap_or_default()
+                .nested_call(tool_name),
+            storage: Arc::clone(&self.storage),
+            ws_tx: self.ws_tx.clone(),
+            record_id: record.id,
+            turn_id: self.turn_id,
+            call_id: call_id.clone(),
+            tool_name: tool_name.to_owned(),
+            parent_call_id: self.parent_call_id.clone(),
+        }
+        .arm();
 
         // The nested call is raised under its own ID, so it has an admission
         // of its own (`swage_tool::admission`), written onto its record at
@@ -158,8 +185,17 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
             &arguments,
         );
         let dispatched = self
-            .dispatch_reviewed(&ctx, tool_name, arguments.clone(), &agent_id, &admission)
+            .dispatch_reviewed(
+                &ctx,
+                tool_name,
+                arguments.clone(),
+                &agent_id,
+                &admission,
+                cut_short.progress(),
+            )
             .await;
+        // The call returned: it settles with its own outcome below.
+        let _settled = cut_short.disarm();
         let duration_ms = start.elapsed().as_millis() as u64;
         let admitted_as = |execution: &swage_protocol::client::conversation::ToolExecution| {
             admission
@@ -380,6 +416,7 @@ impl NestedToolRuntime {
         arguments: Value,
         agent_id: &str,
         admission: &swage_tool::admission::Admission,
+        progress: &CallProgress,
     ) -> Result<swage_tool::output::ToolOutput, swage_core::ToolError> {
         let mut reached = ctx.clone();
         let mut opened: Vec<std::path::PathBuf> = Vec::new();
@@ -388,7 +425,8 @@ impl NestedToolRuntime {
         loop {
             let gateway_ctx = self
                 .gateway_context(&reached)
-                .with_call_admission(admission.clone());
+                .with_call_admission(admission.clone())
+                .with_call_progress(progress.clone());
             let (tool_name, arguments) = (action.0.as_str(), &action.1);
             let result = if reviewed {
                 self.dispatcher
@@ -656,6 +694,107 @@ impl NestedToolRuntime {
             parent_call_id: Some(self.parent_call_id.clone()),
         });
         settled
+    }
+}
+
+/// A nested call in flight. Dropped while armed — its caller cut short by
+/// a Stop or a shutdown — it settles the call's record, if nothing else
+/// has, with what the call had reported doing, tells the conversation, and
+/// only then lets the caller's settler go on.
+struct CutShortNestedCall {
+    progress: NestedCallProgress,
+    storage: Arc<dyn Storage>,
+    ws_tx: mpsc::UnboundedSender<ServerEvent>,
+    record_id: Uuid,
+    turn_id: Uuid,
+    call_id: String,
+    tool_name: String,
+    parent_call_id: String,
+}
+
+/// Holds a nested call's settlement until the call has returned.
+struct ArmedNestedCall(Option<CutShortNestedCall>);
+
+impl CutShortNestedCall {
+    fn arm(self) -> ArmedNestedCall {
+        ArmedNestedCall(Some(self))
+    }
+}
+
+impl ArmedNestedCall {
+    fn progress(&self) -> &CallProgress {
+        self.0
+            .as_ref()
+            .expect("armed until disarmed")
+            .progress
+            .progress()
+    }
+
+    /// The call returned and settles itself; hand back its registration,
+    /// to hold until it has.
+    fn disarm(mut self) -> NestedCallProgress {
+        self.0.take().expect("armed until disarmed").progress
+    }
+}
+
+impl Drop for ArmedNestedCall {
+    fn drop(&mut self) {
+        let Some(call) = self.0.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        // The registration moves into the write and is dropped after it,
+        // so the caller's settler waits for the record and the event.
+        runtime.spawn(call.settle());
+    }
+}
+
+impl CutShortNestedCall {
+    async fn settle(self) {
+        let record = match self.storage.get_tool_call(self.record_id).await {
+            Ok(Some(record)) => record,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, call_id = %self.call_id,
+                    "a cut-short nested call's record could not be read; the turn's ending settles it");
+                return;
+            }
+        };
+        let (settlement, status) =
+            swage_storage::store::cut_short_settlement(self.storage.as_ref(), self.turn_id).await;
+        let result = swage_storage::store::cut_short_result(
+            settlement,
+            self.progress.progress().cut_short_account().as_deref(),
+        );
+        let settled = match self
+            .storage
+            .settle_started_tool_call(record, &result, status)
+            .await
+        {
+            Ok(Some(settled)) => settled,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, call_id = %self.call_id,
+                    "a cut-short nested call could not be settled; the turn's ending settles it");
+                return;
+            }
+        };
+        let _ = self.ws_tx.send(ServerEvent::ToolEnd {
+            admitted_as: settled.admitted_as,
+            execution: settled.execution,
+            call_id: self.call_id,
+            tool: self.tool_name,
+            result: Value::String(result),
+            status: status.to_owned(),
+            // As the record keeps it: a call settled by whoever never
+            // heard back from it has no measured duration.
+            duration_ms: 0,
+            truncated: false,
+            total_bytes: None,
+            parent_call_id: Some(self.parent_call_id),
+        });
     }
 }
 
@@ -1430,6 +1569,120 @@ mod tests {
                 arguments: json!({ "command": "sleep" }),
             }),
             "the stopped call says what it ran as"
+        );
+    }
+
+    /// A nested call cut short with the call that ran it — a plugin's or a
+    /// program's — settles its own record with what it had reported doing,
+    /// tells the conversation under its parent, and only then lets the
+    /// parent's settler go on, whose own account names it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_nested_call_cut_short_settles_with_what_it_had_done() {
+        struct Reports(Arc<tokio::sync::Notify>);
+
+        #[async_trait]
+        impl Tool for Reports {
+            fn name(&self) -> &str {
+                "browser_act"
+            }
+            fn description(&self) -> &str {
+                "reports what it did, then runs until stopped (test double)"
+            }
+            fn parameters(&self) -> Value {
+                json!({ "type": "object" })
+            }
+            async fn execute(&self, _: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+                ctx.call_progress()
+                    .expect("a nested call reports its progress")
+                    .report("clicked link \"Review destination\"");
+                self.0.notify_one();
+                std::future::pending().await
+            }
+        }
+
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let turn_id = create_turn(storage.as_ref()).await;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let dispatcher =
+            crate::tool::ToolDispatcher::allow_all(vec![
+                Arc::new(Reports(Arc::clone(&started))) as Arc<dyn Tool>
+            ])
+            .with_execution_strategy(Arc::new(
+                crate::tool_executor::GatewayExecutionStrategy::new(
+                    None,
+                    ws_tx.clone(),
+                    None,
+                    Arc::new(crate::secret::SecretManager::new(
+                        Arc::clone(&storage) as Arc<dyn Storage>
+                    )),
+                    Arc::clone(&storage) as Arc<dyn Storage>,
+                    None,
+                ),
+            ));
+        let parent = swage_tool::context::CallProgress::default();
+        let runtime = NestedToolRuntime::new(
+            Arc::new(dispatcher),
+            ws_tx,
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            turn_id,
+            "plugin_parent".into(),
+            serialise_tool_context(&parent_context(turn_id)),
+        )
+        .with_call_progress(Some(parent.clone()));
+
+        let call = tokio::spawn(async move {
+            runtime
+                .dispatch_tool("browser_act", json!({ "action": "click" }))
+                .await
+        });
+        started.notified().await;
+        // A Stop aborts the host task running the nested call.
+        call.abort();
+        let _ = call.await;
+        assert!(
+            parent
+                .nested_calls_settled(std::time::Duration::from_secs(5))
+                .await,
+            "the cut-short nested call settles"
+        );
+
+        let expected = swage_storage::store::cut_short_result(
+            swage_storage::store::CANCELLED_TOOL_RESULT,
+            Some("clicked link \"Review destination\""),
+        );
+        let calls = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
+        let [record] = calls.as_slice() else {
+            panic!("one nested call: {calls:?}");
+        };
+        assert_eq!(record.status.as_deref(), Some("cancelled"));
+        assert_eq!(record.result.as_deref(), Some(expected.as_str()));
+
+        let mut ended = None;
+        while let Ok(event) = ws_rx.try_recv() {
+            if let ServerEvent::ToolEnd {
+                result,
+                status,
+                parent_call_id,
+                ..
+            } = event
+            {
+                ended = Some((result, status, parent_call_id));
+            }
+        }
+        assert_eq!(
+            ended,
+            Some((
+                json!(expected),
+                "cancelled".to_owned(),
+                Some("plugin_parent".to_owned())
+            )),
+            "the conversation hears the nested call's account under its parent"
+        );
+        assert_eq!(
+            parent.cut_short_account().as_deref(),
+            Some("browser_act clicked link \"Review destination\""),
+            "the parent's own account names what its nested call had done"
         );
     }
 
