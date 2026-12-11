@@ -2989,24 +2989,108 @@ async fn a_round_s_text_is_recorded_with_whether_views_had_been_sent_the_reply()
             .expect("recorded text");
         let kept: Vec<_> = kept
             .iter()
-            .map(|kept| (kept.text.as_str(), kept.withheld))
+            .map(|kept| (kept.text.as_str(), kept.emitted_text.as_deref()))
             .collect();
 
         match kept_from_views {
             Kept::Never => {
                 assert_eq!(sent, ["call-1", "Counting. ", "call-2", "Counted."]);
-                assert_eq!(kept, [("", false), ("Counting. ", false)]);
+                assert_eq!(kept, [("", Some("")), ("Counting. ", Some("Counting. "))]);
             }
             Kept::ForHooks => {
                 assert_eq!(sent, ["call-1", "call-2", "Counting. Counted."]);
-                assert_eq!(kept, [("", true), ("Counting. ", true)]);
+                assert_eq!(kept, [("", Some("")), ("Counting. ", Some(""))]);
             }
             Kept::ForARegisteredSecret => {
                 assert_eq!(sent, ["call-1", "Counting. ", "call-2", "Counted."]);
-                assert_eq!(kept, [("", true), ("Counting. ", false)]);
+                assert_eq!(kept, [("", Some("")), ("Counting. ", Some("Counting. "))]);
             }
         }
     }
+}
+
+/// When the stream masker holds a trailing prefix of a registered secret across
+/// a tool call, `emitted_text` records only what views actually received before
+/// the call — and a secret in a round's text is stored masked.
+#[tokio::test(flavor = "multi_thread")]
+async fn stream_masker_held_suffix_and_redacted_round_record_exact_emitted_text() {
+    use swage_storage::{ProviderRoundStore, SecretStore};
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    storage
+        .registered_secret_values()
+        .replace(vec!["hidden-value".into()]);
+
+    let provider = Arc::new(StreamingProvider::new(vec![
+        vec![
+            StreamChunk::Delta {
+                content: "Key hidden-value. Look h".into(),
+            },
+            StreamChunk::ToolUse {
+                call_id: "call-1".into(),
+                name: "counting".into(),
+                arguments: json!({}),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse),
+            },
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "ere.".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ],
+    ]));
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(provider)
+        .storage(storage.clone())
+        .tool_dispatcher(ToolDispatcher::allow_all([
+            Arc::new(CountingTool::new()) as Arc<dyn Tool>
+        ]))
+        .build()
+        .expect("agent");
+
+    let request = test_request(topic.id, session.id, thread.id, "Count", None);
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let outbound = agent
+        .process_turn_streaming(request, event_tx)
+        .await
+        .expect("the turn completes");
+
+    let mut sent: Vec<String> = Vec::new();
+    let mut in_text = false;
+    while let Ok(event) = event_rx.try_recv() {
+        match event {
+            swage_agent::AgentEvent::Token { content } if content.is_empty() => {}
+            swage_agent::AgentEvent::Token { content } => {
+                match sent.last_mut().filter(|_| in_text) {
+                    Some(text) => text.push_str(&content),
+                    None => sent.push(content),
+                }
+                in_text = true;
+            }
+            swage_agent::AgentEvent::ToolStart { call_id, .. } => {
+                sent.push(call_id);
+                in_text = false;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(sent, ["Key [REDACTED_SECRET]. Look ", "call-1", "here."]);
+
+    let kept = storage
+        .list_provider_round_text(outbound.turn_id)
+        .await
+        .expect("recorded text");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].text, "Key [REDACTED_SECRET]. Look h");
+    assert_eq!(
+        kept[0].emitted_text.as_deref(),
+        Some("Key [REDACTED_SECRET]. Look ")
+    );
 }
 
 /// Saves a screenshot each call among the tool output and names it in its

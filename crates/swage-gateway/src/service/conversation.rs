@@ -104,51 +104,56 @@ struct PlacedCall {
 }
 
 /// The parts of a reply in the order they happened, where the record holds
-/// it. A reply's text is each of its tool rounds' text in turn and then what
-/// the model wrote after the last, so where the text each round settled on
-/// is recorded and the reply opens with those texts in order, each round's
-/// text comes before that round's calls and the rest of the reply after the
-/// last. Text kept from views when its round ended comes where they were
-/// sent it: with the text of the next round that was sent, or after the last
-/// call. `None` where the record does not say: a round whose text was not
-/// kept, or a reply rewritten after its rounds, leaves no way to tell where
-/// the calls fell.
+/// it. Each recorded round carries `emitted_text`: the reply text views were
+/// sent since the previous recorded round, in the form views received it
+/// (empty when held back until a later round or the turn's end; `None` when
+/// carried from a release that did not record delivery order). Where every
+/// call's round has a recorded `emitted_text` and the reply opens with those
+/// emitted passages in order, each round's emitted text comes before that
+/// round's calls and the rest of the reply after the last. `None` where the
+/// record does not say: a round with `emitted_text: None`, a missing round, or
+/// a reply rewritten after its rounds leaves no way to tell where the calls
+/// fell.
 fn parts_in_recorded_order(
     content: &str,
     calls: &[PlacedCall],
     round_text: &BTreeMap<i32, ProviderRoundText>,
 ) -> Option<Vec<MessagePart>> {
     let mut parts = Vec::new();
-    // The reply up to `sent` is placed, and from there to `read` is the text
-    // of rounds read so far that views had yet to be sent.
-    let mut sent = 0;
     let mut read = 0;
-    let mut round = None;
+    let mut next_round = i32::MIN;
+    let mut current_round = None;
     for call in calls {
-        if round != Some(call.round) {
-            if round.is_some_and(|earlier| earlier > call.round) {
+        if current_round != Some(call.round) {
+            if current_round.is_some_and(|earlier| earlier > call.round) {
                 return None;
             }
-            round = Some(call.round);
-            let kept = round_text.get(&call.round)?;
-            if !content[read..].starts_with(kept.text.as_str()) {
+            current_round = Some(call.round);
+            if !round_text.contains_key(&call.round) {
                 return None;
             }
-            read += kept.text.len();
-            if !kept.withheld && sent < read {
+            let passage_start = read;
+            for (&round, kept) in round_text.range(next_round..=call.round) {
+                let emitted = kept.emitted_text.as_deref()?;
+                if !content[read..].starts_with(emitted) {
+                    return None;
+                }
+                read += emitted.len();
+                next_round = round.saturating_add(1);
+            }
+            if read > passage_start {
                 parts.push(MessagePart::Text {
-                    text: content[sent..read].to_owned(),
+                    text: content[passage_start..read].to_owned(),
                 });
-                sent = read;
             }
         }
         parts.push(MessagePart::ToolCall {
             call: Box::new(call.view.clone()),
         });
     }
-    if sent < content.len() {
+    if read < content.len() {
         parts.push(MessagePart::Text {
-            text: content[sent..].to_owned(),
+            text: content[read..].to_owned(),
         });
     }
     Some(parts)
@@ -1251,15 +1256,24 @@ mod message_part_tests {
         first_sent: i32,
         texts: &[(i32, &str)],
     ) -> BTreeMap<i32, ProviderRoundText> {
+        let mut withheld = String::new();
         texts
             .iter()
             .map(|(round, text)| {
+                let emitted = if *round < first_sent {
+                    withheld.push_str(text);
+                    String::new()
+                } else {
+                    let mut out = std::mem::take(&mut withheld);
+                    out.push_str(text);
+                    out
+                };
                 (
                     *round,
                     ProviderRoundText {
                         round: i64::from(*round),
                         text: (*text).to_owned(),
-                        withheld: *round < first_sent,
+                        emitted_text: Some(emitted),
                     },
                 )
             })
@@ -1400,6 +1414,77 @@ mod message_part_tests {
         let parts = parts_in_no_recorded_order(Role::Assistant, "", vec![call("call-1")]);
 
         assert_eq!(drawn(&parts), ["call-1"]);
+    }
+
+    #[test]
+    fn a_stream_masker_held_suffix_stays_after_its_tool_call() {
+        let mut map = BTreeMap::new();
+        map.insert(
+            0,
+            ProviderRoundText {
+                round: 0,
+                text: "Look h".into(),
+                emitted_text: Some("Look ".into()),
+            },
+        );
+        let parts = parts_in_recorded_order("Look here.", &[placed(0, "call-1")], &map)
+            .expect("the record holds the order");
+
+        assert_eq!(drawn(&parts), ["Look ", "call-1", "here."]);
+    }
+
+    #[test]
+    fn a_carried_round_with_unknown_delivery_order_falls_back() {
+        let mut map = BTreeMap::new();
+        map.insert(
+            0,
+            ProviderRoundText {
+                round: 0,
+                text: "First passage. ".into(),
+                emitted_text: None,
+            },
+        );
+        let order = parts_in_recorded_order(
+            "First passage. Second passage.",
+            &[placed(0, "call-1")],
+            &map,
+        );
+
+        assert!(order.is_none());
+    }
+
+    #[test]
+    fn a_whitespace_only_intermediate_round_preserves_order() {
+        let mut map = BTreeMap::new();
+        map.insert(
+            0,
+            ProviderRoundText {
+                round: 0,
+                text: "Checking.".into(),
+                emitted_text: Some("Checking.".into()),
+            },
+        );
+        // Round 1 wrote only "\n" with no tool calls (e.g., before closing_account_due),
+        // so round 2's emitted_text includes that "\n".
+        map.insert(
+            2,
+            ProviderRoundText {
+                round: 2,
+                text: "Verifying.".into(),
+                emitted_text: Some("\nVerifying.".into()),
+            },
+        );
+        let parts = parts_in_recorded_order(
+            "Checking.\nVerifying.Done.",
+            &[placed(0, "call-1"), placed(2, "call-2")],
+            &map,
+        )
+        .expect("the record holds the order");
+
+        assert_eq!(
+            drawn(&parts),
+            ["Checking.", "call-1", "\nVerifying.", "call-2", "Done."]
+        );
     }
 }
 
@@ -1844,8 +1929,15 @@ mod branch_tests {
             .await
             .unwrap();
         for (round, text) in [(0, "First passage. "), (1, "Second passage. ")] {
+            let emitted = if text_withheld { "" } else { text };
             storage
-                .record_provider_round_reply(turn.id, round, text.into(), text_withheld, Vec::new())
+                .record_provider_round_reply(
+                    turn.id,
+                    round,
+                    text.into(),
+                    Some(emitted.into()),
+                    Vec::new(),
+                )
                 .await
                 .unwrap();
         }

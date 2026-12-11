@@ -2055,14 +2055,15 @@ pub trait ProviderRoundStore: Send + Sync {
     /// Keep what a round returned that later requests send back: its
     /// reasoning, in the order the provider returned it, which may be none,
     /// and the text its reply settled on, in place of whatever an earlier
-    /// run of the same round kept. `text_withheld` says views had been sent
-    /// none of the reply's text when the round ended.
+    /// run of the same round kept. `emitted_text` is the reply text sent to
+    /// views since the previous recorded round (`Some("")` when held back;
+    /// `None` when delivery order is unknown).
     async fn record_provider_round_reply(
         &self,
         turn_id: Uuid,
         round: i64,
         text: String,
-        text_withheld: bool,
+        emitted_text: Option<String>,
         reasoning: Vec<swage_core::NativeReasoning>,
     ) -> Result<(), StorageError>;
     /// The reasoning the turn's rounds returned, by round and then in the
@@ -4231,7 +4232,7 @@ mod tests {
             _: Uuid,
             _: i64,
             _: String,
-            _: bool,
+            _: Option<String>,
             _: Vec<swage_core::NativeReasoning>,
         ) -> Result<(), StorageError> {
             unimplemented!()

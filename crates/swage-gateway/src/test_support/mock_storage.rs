@@ -173,7 +173,7 @@ impl swage_storage::ProviderRoundStore for MockStorage {
         turn_id: Uuid,
         round: i64,
         text: String,
-        text_withheld: bool,
+        emitted_text: Option<String>,
         reasoning: Vec<swage_core::NativeReasoning>,
     ) -> Result<(), swage_core::StorageError> {
         let mut db = self.db.lock().await;
@@ -184,7 +184,7 @@ impl swage_storage::ProviderRoundStore for MockStorage {
             swage_storage::ProviderRoundText {
                 round,
                 text,
-                withheld: text_withheld,
+                emitted_text,
             },
         ));
         db.provider_round_text_recorded_at

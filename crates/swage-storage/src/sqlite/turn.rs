@@ -836,11 +836,23 @@ mod tests {
         let turn = storage.create_turn(new_turn(thread_id)).await.unwrap();
 
         storage
-            .record_provider_round_reply(turn.id, 1, "Then.".into(), false, vec![kept("b")])
+            .record_provider_round_reply(
+                turn.id,
+                1,
+                "Then.".into(),
+                Some("Then.".into()),
+                vec![kept("b")],
+            )
             .await
             .unwrap();
         storage
-            .record_provider_round_reply(turn.id, 0, "Stale.".into(), false, vec![kept("stale")])
+            .record_provider_round_reply(
+                turn.id,
+                0,
+                "Stale.".into(),
+                Some("".into()),
+                vec![kept("stale")],
+            )
             .await
             .unwrap();
         storage
@@ -848,7 +860,7 @@ mod tests {
                 turn.id,
                 0,
                 "First.".into(),
-                false,
+                Some("First.".into()),
                 vec![kept("a1"), kept("a2")],
             )
             .await
@@ -869,14 +881,20 @@ mod tests {
             .collect();
         assert_eq!(read, [(0, "a1"), (0, "a2"), (1, "b")]);
         assert_eq!(listed[0].reasoning, kept("a1"));
-        let texts: Vec<(i64, String)> = storage
+        let texts: Vec<(i64, String, Option<String>)> = storage
             .list_provider_round_text(turn.id)
             .await
             .unwrap()
             .into_iter()
-            .map(|kept| (kept.round, kept.text))
+            .map(|kept| (kept.round, kept.text, kept.emitted_text))
             .collect();
-        assert_eq!(texts, [(0, "First.".into()), (1, "Then.".into())]);
+        assert_eq!(
+            texts,
+            [
+                (0, "First.".into(), Some("First.".into())),
+                (1, "Then.".into(), Some("Then.".into())),
+            ]
+        );
 
         let turn_id = turn.id;
         storage
@@ -901,6 +919,35 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn provider_round_text_masks_registered_secrets_on_write() {
+        use crate::store::{ProviderRoundStore, SecretStore};
+        let (storage, thread_id) = make_thread().await;
+        storage
+            .registered_secret_values()
+            .replace(vec!["top-secret-token-42".into()]);
+        let turn = storage.create_turn(new_turn(thread_id)).await.unwrap();
+
+        storage
+            .record_provider_round_reply(
+                turn.id,
+                0,
+                "Using top-secret-token-42 now.".into(),
+                Some("Using top-secret-token-42 now.".into()),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+
+        let texts = storage.list_provider_round_text(turn.id).await.unwrap();
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[0].text, "Using [REDACTED_SECRET] now.");
+        assert_eq!(
+            texts[0].emitted_text.as_deref(),
+            Some("Using [REDACTED_SECRET] now.")
         );
     }
 
