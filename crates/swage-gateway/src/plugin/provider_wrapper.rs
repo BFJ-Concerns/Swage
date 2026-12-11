@@ -881,7 +881,10 @@ async fn record_batch(storage: &dyn Storage, events: Vec<NewAuditEvent>) -> bool
     if events.is_empty() {
         return true;
     }
-    let kinds: Vec<String> = events.iter().map(|event| event.event_kind.clone()).collect();
+    let kinds: Vec<String> = events
+        .iter()
+        .map(|event| event.event_kind.clone())
+        .collect();
     match storage.create_audit_events(events).await {
         Ok(_) => true,
         Err(error) => {

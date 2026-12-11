@@ -1915,8 +1915,7 @@ async fn leaving_capture_preserves_json_whitespace_in_body_bytes() {
             let endpoint_seen = Arc::clone(&endpoint_seen);
             async move {
                 endpoint_seen.lock().unwrap().push(body);
-                let delta =
-                    json!({ "choices": [{ "index": 0, "delta": { "content": "hello" } }] });
+                let delta = json!({ "choices": [{ "index": 0, "delta": { "content": "hello" } }] });
                 let done = json!({
                     "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
                     "usage": { "prompt_tokens": 3, "completion_tokens": 1 }
