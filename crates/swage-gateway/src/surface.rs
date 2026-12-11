@@ -1835,6 +1835,7 @@ mod tests {
         .await
         .unwrap();
 
+        let mut signals = state.broadcast.subscribe();
         update_surface_annotation(
             &state,
             created.id,
@@ -1846,6 +1847,14 @@ mod tests {
         )
         .await
         .unwrap();
+
+        assert!(matches!(
+            signals.try_recv().expect("the annotation change broadcasts"),
+            ServerEvent::SurfaceUpdated {
+                surface_id: signalled_page,
+                module_id: Some(signalled_module),
+            } if signalled_page == surface_id && signalled_module == module_id
+        ));
 
         let stored = storage
             .get_surface_annotation(created.id)
@@ -1893,9 +1902,18 @@ mod tests {
             .unwrap()
             .updated_at;
 
+        let mut signals = state.broadcast.subscribe();
         delete_surface_annotation(&state, created.id, "user")
             .await
             .unwrap();
+
+        assert!(matches!(
+            signals.try_recv().expect("the annotation change broadcasts"),
+            ServerEvent::SurfaceUpdated {
+                surface_id: signalled_page,
+                module_id: Some(signalled_module),
+            } if signalled_page == surface_id && signalled_module == module_id
+        ));
 
         assert!(
             storage

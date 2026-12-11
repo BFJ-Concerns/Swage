@@ -120,7 +120,7 @@ impl SqliteStorage {
 
     /// Bring the store at `path` to this build's form without opening it for
     /// use: carry it forward where its schema is a carried release's, and
-    /// return that release. A new store is created empty, and a store whose
+    /// return the release that introduced that schema. A new store is created empty, and a store whose
     /// schema is neither this build's nor a carried release's is refused
     /// with no byte written, as [`Self::open`] refuses it. The caller holds
     /// the store's data root, as for [`Self::open`], and `data_root` answers
@@ -159,12 +159,11 @@ impl SqliteStorage {
         }
     }
 
-    /// Whether [`Self::open`] would take the store at `path`, read without
-    /// writing to it: the refusal `open` would give for a store whose schema
-    /// is neither this build's nor that of a release it carries from, and
-    /// otherwise the release whose schema the store has where opening it
-    /// carries it forward. A caller that writes beside the store before
-    /// opening it asks this first, so a refused data root is left as it was.
+    /// Classify the store at `path` by schema without writing to the database.
+    /// A carryable schema returns the release that introduced it. An empty
+    /// or current store returns `None`. Reading recovery state can use a
+    /// temporary copy beside the database. Carrying can still fail if the
+    /// store or its configuration cannot supply what a step needs.
     pub fn check_known(path: &Path) -> Result<Option<&'static str>, StorageError> {
         Ok(match standing::read(path, release_steps::CARRIED)? {
             Standing::ReleaseSchema(release) => Some(release_steps::CARRIED[release].version),

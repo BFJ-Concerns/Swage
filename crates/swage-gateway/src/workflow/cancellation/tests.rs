@@ -18,7 +18,6 @@ use crate::error::{Json, Path};
 use crate::state::AppState;
 use crate::websocket::ServerEvent;
 use crate::workflow::command_loop::PARK_TIMER_THRESHOLD_MS;
-use crate::workflow::ending::{record_terminal_account, terminal_account_from_journal};
 use crate::workflow::engine_supervision::launch_existing_run;
 use crate::workflow::run_event::post_operator_run_event;
 use crate::workflow::run_projection::get_run;
@@ -620,6 +619,13 @@ async fn a_cancellation_that_loses_to_an_answer_leaves_the_resumed_run_alone() {
         refused.to_string().contains("no longer parked"),
         "the loser is told the winner's state: {refused}"
     );
+    assert!(
+        recorded_cancellation(storage.as_ref(), started.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "a cancellation that lost its claim records no request"
+    );
 
     let settled = storage
         .get_workflow_run(started.id)
@@ -696,60 +702,129 @@ async fn run_accounts_api_cancellation_retains_source_and_time() {
     assert!(requested >= before && requested <= chrono::Utc::now());
 }
 
+async fn workflow_audit_kinds(storage: &SqliteStorage, run_id: uuid::Uuid) -> Vec<String> {
+    use swage_storage::AuditStore;
+    storage
+        .list_audit_events_filtered(swage_storage::AuditEventFilter {
+            entity_kind: Some("workflow_run".into()),
+            entity_id: Some(run_id.to_string()),
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .expect("audit events")
+        .into_iter()
+        .map(|event| event.event_kind)
+        .collect()
+}
+
+/// An interrupted run is owed a resume, and a Stop before it comes ends the
+/// run in its record: its script never runs again.
 #[tokio::test(flavor = "multi_thread")]
-async fn review_fix_interrupted_cancellation_is_refused_without_an_audit_claim() {
+async fn stopping_an_interrupted_run_ends_it_without_a_replay() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.unwrap();
     let (state, _) = scripted_state(&storage, vec![]);
+    let source = "log('replayed'); return 'replayed';";
     let run = storage
-        .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic.id))
+        .create_workflow_run(NewWorkflowRun {
+            source: Some(source.into()),
+            source_hash: source_hash(source),
+            ..swage_storage::fixtures::new_workflow_run(topic.id)
+        })
         .await
         .unwrap();
     storage
         .update_workflow_run_state(run.id, "interrupted", None, None, None)
         .await
         .unwrap();
-    let result = cancel_run(State(state), Path(run.id)).await;
-    assert!(
-        result.is_err(),
-        "an interrupted run without an engine must refuse cancellation plainly"
+    let Json(stopped) = cancel_run(State(state.clone()), Path(run.id))
+        .await
+        .expect("an interrupted run accepts Stop");
+    assert!(matches!(stopped.state, WorkflowRunState::Cancelled));
+    let account = terminal_account_of(&storage, run.id).await;
+    assert_eq!(account.ending, WorkflowRunEnding::Cancelled);
+    assert_eq!(
+        account.cancellation.map(|cancellation| cancellation.source),
+        Some("API request".into())
+    );
+    let kinds = workflow_audit_kinds(&storage, run.id).await;
+    assert!(kinds.contains(&"cancellation_requested".to_string()));
+    assert!(kinds.contains(&"cancelled".to_string()));
+    assert_eq!(
+        crate::workflow::resumption::resume_owed_workflow_runs(&state).await,
+        0
     );
     assert!(
-        recorded_cancellation(storage.as_ref(), run.id)
+        !storage
+            .list_workflow_journal(run.id)
             .await
             .unwrap()
-            .is_none(),
-        "a refused cancellation must not claim an audit event"
+            .iter()
+            .any(|entry| entry.kind == "log"),
+        "the stopped run's script never ran again"
     );
 }
 
+/// A run a Stop was accepted for whose ending was never written — the write
+/// failed, or the gateway stopped first — is ended as cancelled by the next
+/// wake pass and never replayed.
 #[tokio::test(flavor = "multi_thread")]
-async fn review_fix_parent_cancellation_does_not_reuse_an_unclaimed_api_request() {
+async fn the_wake_pass_ends_a_stopped_run_whose_ending_was_not_written() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.unwrap();
     let (state, _) = scripted_state(&storage, vec![]);
+    let source = "log('replayed'); return 'replayed';";
     let run = storage
-        .create_workflow_run(swage_storage::fixtures::new_workflow_run(topic.id))
+        .create_workflow_run(NewWorkflowRun {
+            source: Some(source.into()),
+            source_hash: source_hash(source),
+            ..swage_storage::fixtures::new_workflow_run(topic.id)
+        })
+        .await
+        .unwrap();
+    let cancellation = swage_protocol::client::workflow::WorkflowRunCancellation {
+        source: "API request".into(),
+        session_id: None,
+        actor: None,
+        requested_at: chrono::Utc::now(),
+    };
+    super::record_cancellation_request(storage.as_ref(), run.id, &cancellation)
         .await
         .unwrap();
     storage
-        .update_workflow_run_state(run.id, "interrupted", None, None, None)
+        .update_workflow_run_state(run.id, "interrupted", None, None, Some("write failed"))
         .await
         .unwrap();
-    let _ = cancel_run(State(state.clone()), Path(run.id)).await;
-    storage
-        .update_workflow_run_state(run.id, "running", None, None, None)
-        .await
-        .unwrap();
-    // Parent cancellation signals the engine directly. Exercise its terminal-account writer.
-    let account = terminal_account_from_journal(&[], WorkflowRunEnding::Cancelled, None).unwrap();
-    record_terminal_account(storage.as_ref(), &state.worktree_host, run.id, account)
-        .await
-        .unwrap();
+
+    crate::workflow::resumption::resume_owed_workflow_runs(&state).await;
+
+    let ended = storage.get_workflow_run(run.id).await.unwrap().unwrap();
+    assert_eq!(ended.state, "cancelled");
+    assert_eq!(ended.final_output, None);
     let account = terminal_account_of(&storage, run.id).await;
+    assert_eq!(account.ending, WorkflowRunEnding::Cancelled);
+    assert_eq!(
+        account.cancellation.map(|cancellation| cancellation.source),
+        Some("API request".into())
+    );
     assert!(
-        account.cancellation.is_none(),
-        "a later parent cancellation must not inherit the unclaimed API request"
+        !storage
+            .list_workflow_journal(run.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.kind == "log"),
+        "the stopped run's script never ran again"
+    );
+    assert!(
+        storage
+            .list_workflow_journal(run.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.kind == "terminal_budget" && entry.status == "completed"),
+        "the ending carries its last budget reading"
     );
 }
 
@@ -785,6 +860,13 @@ async fn parked_cancellation_keeps_its_terminal_reading_when_the_caller_drops() 
         .forget();
     cancellation.abort();
     assert!(cancellation.await.unwrap_err().is_cancelled());
+
+    // The ending, its account, its reading and the audit events of who
+    // stopped the run and how it ended were committed together.
+    let kinds = workflow_audit_kinds(&storage, run.id).await;
+    assert!(kinds.contains(&"cancellation_requested".to_string()));
+    assert!(kinds.contains(&"cancelled".to_string()));
+    pause.release.add_permits(1);
 
     let cancelled = storage.get_workflow_run(run.id).await.unwrap().unwrap();
     assert_eq!(cancelled.state, "cancelled");

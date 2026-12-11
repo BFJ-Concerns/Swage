@@ -300,7 +300,8 @@ fn key_material(signing_key: &str) -> Result<KeyMaterial, String> {
 impl KeyMaterial {
     /// The key's SSH fingerprint — `SHA256:` and the unpadded base64 of the
     /// key blob's digest, as `ssh-keygen -lf` prints it — the identity the
-    /// record names, the same for a file and for a literal of one key.
+    /// record names, the same for a file and for a literal of one key. The
+    /// form is OpenSSH's, so its algorithm is OpenSSH's choice.
     pub fn fingerprint(&self) -> String {
         use sha2::Digest;
         let blob = self

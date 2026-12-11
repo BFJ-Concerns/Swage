@@ -239,8 +239,10 @@ checked against the floor.
 run's `composition` capability is enabled. Child runs have composition
 disabled, so nesting stops after one level. Each child receives a copy of
 the parent's budget settings and spends against its own ledger.
-If the parent sees the child parked on a timer, hold or event wait, its
-call rejects with `WorkflowCompositionError`.
+The call waits while the child runs, is parked on a timer, hold or event
+wait, or is interrupted and waiting to resume, and returns the child's
+output once it completes; a child that fails or is cancelled rejects the
+call with `WorkflowCompositionError`.
 
 ### Utilities
 
@@ -473,11 +475,16 @@ If further timers drain from the queue while parking is in progress, they join:
 
 ### The wake loop
 
-A background loop ticks every five seconds. Each pass lists interrupted runs
-and parked runs whose `wake_at` has arrived, and relaunches each by replaying
-its journal. The first pass runs immediately at gateway startup — the boot
-resume — picking up both stale interrupted runs and any parked runs that
-became due while the gateway was down.
+A background loop ticks every five seconds. Each pass first ends every
+parked run owed an ending — one its engine reached, or a cancellation —
+whether or not it is due (see Cancellation). It then lists interrupted runs
+and parked runs whose `wake_at` has arrived, ends those owed an ending and
+relaunches the rest by replaying their journals. A relaunch that fails
+before the script starts returns the run to interrupted for the next pass,
+trying that write again until it succeeds. The first pass runs
+immediately at gateway startup — the boot resume — picking up both stale
+interrupted runs and any parked runs that became due while the gateway was
+down.
 
 ### Timer replay
 
@@ -558,10 +565,35 @@ hash would change and replay would fail with a non-deterministic-call error.
 ## Cancellation
 
 Cancelling a running workflow stops the script while it runs or waits for a
-host call. Finalisation records the ending and settles open journal entries
-as cut short. If the run is still parked, the gateway writes the account,
-settles open entries and changes the state to `cancelled` in one transaction.
-An interrupted run needs to resume before it can be cancelled.
+host call, and halts the work it has in flight. A cancellation is accepted
+for as long as anything of the run is still working: one that arrives after
+the script has returned or thrown, while its workers are still finishing,
+halts them and leaves the run's ending the script's own; the audit trail
+records it as a Stop during the drain, not as a cancellation. Finalisation records
+the ending and settles open journal entries as cut short.
+
+A parked run, or one a gateway stop interrupted and that has not resumed yet,
+has no engine to signal. The gateway ends it in its record: it writes the
+account, settles open entries, records who cancelled it and changes the state
+to `cancelled` in one transaction, so the run never wakes.
+
+A cancelled parent stops its composed child too. A parked or interrupted
+child is ended in its record, and the parent's own ending waits until that
+is written. A running child is stopped through its engine and ends on its
+own, possibly after the parent: the parent's ending does not wait for it,
+and where the child's record of the Stop cannot be written, the child
+carries the parent's Stop until its ending can be written with it.
+
+A run whose ending fails to write keeps the outcome its script reached and
+writes it again until it succeeds; meanwhile the run stays `running`, with
+nothing of its ending visible, and open views are told it changed. The
+gateway also records that outcome on its own, so a gateway that stops
+before the ending is written writes that same ending the next time the run
+is taken up, and the script never runs again. Only if neither could be
+written is the run treated as after a crash: a cancelled run is still ended
+as cancelled, and any other is replayed from its journal. A composed child
+whose parent has been stopped, has ended, or has reached an ending not yet
+written is ended rather than woken or resumed.
 
 To cancel a run, use **Cancel** on its row under *Fleet* in the **Operator**
 view, or send `POST /api/workflow-runs/{id}/cancel` with no body. The request
@@ -709,8 +741,11 @@ record.
 
 When a run ends, the gateway assembles a terminal account — a single record
 of what ended it, where every worker stood at that moment, and what completed
-work survived. The gateway writes the account before updating the run state,
-so it can appear before the terminal state does.
+work survived. The gateway writes the account, the run's terminal state, its
+last budget reading and the audit event naming the ending in one transaction,
+so a reader finds all of them or none. The one exception is a run the gateway
+could not resume after an interruption: its account says so while the run
+keeps the state it was found in.
 
 ### How a run ended
 

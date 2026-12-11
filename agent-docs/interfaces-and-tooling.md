@@ -1700,8 +1700,10 @@ successfully:
 - A call that ran but whose result could not be recorded: `"tool call ran,
   but its result could not be recorded"` with status `"result_unavailable"`.
 
-Long completed results replay as a preview with `bytes`, `sha256` and an
-optional `full_result_ref`. When the reference is present and the current
+Long completed results replay as a preview with `bytes`, `sha384` and an
+optional `full_result_ref`. The SHA-384 digest is of the whole model-facing
+result, and a stored result replaces the preview only where its digest is
+that one. When the reference is present and the current
 turn offers `tool_result_read`, the replay note gives the retrieval call.
 Pass the exact `full_result_ref` as its `reference` argument. Otherwise the
 note says the preview is the extent available in the turn. The replay note
