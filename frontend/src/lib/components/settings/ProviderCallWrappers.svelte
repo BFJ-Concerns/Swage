@@ -8,13 +8,15 @@
   let { placement }: Props = $props();
 </script>
 
-{#if placement.wrappers.length > 0}
-  <div class="field" aria-label="Around every provider call">
-    <div class="key">
-      Around every provider call
-      <small>Every request to every provider passes these plugins in this order, and its reply passes them in reverse; conversations that run in the Codex app server pass none. Set in <code>{placement.file}</code>; edit that file and restart Swage to change it.</small>
-    </div>
-    <div class="val">
+<div class="field" aria-label="Around every provider call">
+  <div class="key">
+    Around every provider call
+    <small>Provider calls use the placement in <code>{placement.file}</code>. Edit the file and restart Swage to change it. Conversations that run in the Codex app server pass none.</small>
+  </div>
+  <div class="val">
+    {#if placement.wrappers.length === 0}
+      <span>No provider call wrappers placed</span>
+    {:else}
       <ol class="wrappers">
         {#each placement.wrappers as placed (`${placed.plugin}/${placed.wrapper}`)}
           <li>
@@ -25,9 +27,9 @@
           </li>
         {/each}
       </ol>
-    </div>
+    {/if}
   </div>
-{/if}
+</div>
 
 <style>
   .wrappers { margin: 0; padding-left: 1.2em; display: flex; flex-direction: column; gap: 6px; }

@@ -819,6 +819,11 @@ async fn coordinate_turn(
         }
     };
     *prepared_turn_slot = Some(prepared_turn_id);
+    // A Stop withdraws the turn's provider calls before it cancels the turn.
+    let provider_withdrawal = held.as_ref().map_or_else(
+        || cancel_token.clone(),
+        |owned| owned.provider_withdrawal().clone(),
+    );
 
     if session.dispatch_bounds.task_definition_id.is_some()
         && let Err(error) = crate::experimentation::select_session_variant(
@@ -1741,6 +1746,7 @@ async fn coordinate_turn(
             compaction_focus,
             event_tx,
             cancel_token,
+            provider_withdrawal,
             admission: Arc::clone(&admission),
         },
     )
@@ -2121,32 +2127,17 @@ pub async fn cancel_turn(state: &AppState, session_id: Uuid) -> Result<(), Gatew
 pub(crate) const STOPPED_BY_PERSON: &str = "stopped by the person";
 
 /// Settle the questions `turn_id` is waiting on as stopped by the person,
-/// ahead of the turn's own settlement, which keeps a reason already written.
-/// A question that cannot be settled here is still settled by the turn.
+/// before the turn is cancelled, so the turn's own settlement finds them
+/// decided and keeps the person's reason. A question the write misses is
+/// settled by the turn's cancellation as stopped before it was answered;
+/// the Stop goes ahead either way.
 async fn record_questions_stopped(state: &AppState, turn_id: Uuid) {
-    use swage_protocol::client::question::QuestionOwner;
-    let pending = match state.storage.list_all_pending().await {
-        Ok(pending) => pending,
-        Err(error) => {
-            tracing::warn!(%error, %turn_id, "could not list the stopped turn's questions");
-            return;
-        }
-    };
-    for approval in pending
-        .iter()
-        .filter(|approval| approval.owner == QuestionOwner::Turn(turn_id))
+    if let Err(error) = state
+        .storage
+        .record_turn_questions_stopped(turn_id, STOPPED_BY_PERSON)
+        .await
     {
-        if let Err(error) = state
-            .storage
-            .update_approval_state(
-                approval.id,
-                swage_storage::ApprovalState::Expired,
-                Some(STOPPED_BY_PERSON),
-            )
-            .await
-        {
-            tracing::warn!(%error, approval_id = %approval.id, "could not record a stopped question");
-        }
+        tracing::warn!(%error, %turn_id, "could not record the stopped turn's questions");
     }
 }
 

@@ -712,6 +712,11 @@ impl PluginService {
     ) -> Result<PluginSummary, PluginServiceError> {
         let package =
             read_package(source).map_err(|error| PluginServiceError::Refused(error.to_string()))?;
+        let enable = if package.manifest.provides.provider_wrappers.is_empty() {
+            enable
+        } else {
+            PluginInstallEnablement::Unchanged
+        };
         let name = package.manifest.name.clone();
         // Added steps name their handler independently of the kernel slot
         // that reaches them. The graph checks that pairing at activation.
@@ -986,6 +991,10 @@ impl PluginService {
     /// Every installed plugin, by name, with the serving revision's grants.
     pub async fn list(&self) -> Result<PluginListResponse, PluginServiceError> {
         let _installing = self.install_lock.lock().await;
+        self.list_installed().await
+    }
+
+    async fn list_installed(&self) -> Result<PluginListResponse, PluginServiceError> {
         let grants = self.storage.list_plugin_secret_grants().await?;
         let plugins = self
             .read()

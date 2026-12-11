@@ -247,6 +247,8 @@ pub(super) struct RuntimeLaunch<'a> {
     pub(super) compaction_focus: Option<String>,
     pub(super) event_tx: mpsc::UnboundedSender<AgentEvent>,
     pub(super) cancel_token: CancellationToken,
+    /// Withdraws the turn's provider calls ahead of `cancel_token`.
+    pub(super) provider_withdrawal: CancellationToken,
     pub(super) admission: Arc<crate::session_authority::Admission>,
 }
 
@@ -283,6 +285,7 @@ pub(super) async fn launch_turn_runtime(
         compaction_focus,
         event_tx,
         cancel_token,
+        provider_withdrawal,
         admission,
     } = launch;
     let dispatcher = tools_offered(config, dispatcher, report_json);
@@ -454,6 +457,7 @@ pub(super) async fn launch_turn_runtime(
             existing_turn_id: Some(prepared_turn_id),
             effort,
             cancellation_token: cancel_token,
+            provider_withdrawal: Some(provider_withdrawal),
         };
         tokio::spawn(async move {
             let _admission = admission;

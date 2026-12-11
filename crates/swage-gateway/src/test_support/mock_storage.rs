@@ -4306,6 +4306,25 @@ impl ApprovalStore for MockStorage {
         }
     }
 
+    async fn record_turn_questions_stopped(
+        &self,
+        turn_id: Uuid,
+        reason: &str,
+    ) -> Result<u64, StorageError> {
+        let mut db = self.db.lock().await;
+        let mut recorded = 0;
+        for approval in db.approvals.values_mut().filter(|approval| {
+            approval.owner == swage_protocol::client::question::QuestionOwner::Turn(turn_id)
+                && approval.state == ApprovalState::Pending
+        }) {
+            approval.decided_at = Some(chrono::Utc::now());
+            approval.state = ApprovalState::Expired;
+            approval.decision_reason = Some(reason.to_owned());
+            recorded += 1;
+        }
+        Ok(recorded)
+    }
+
     async fn cleanup_orphaned_approvals(&self) -> Result<u64, StorageError> {
         let mut db = self.db.lock().await;
         let expired_ids: Vec<_> = db

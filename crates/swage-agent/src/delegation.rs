@@ -594,6 +594,7 @@ impl DelegationExecutor {
                     parent_turn_id: sender_turn_id,
                     existing_turn_id: Some(turn_id),
                     cancellation_token: cancel_token.clone(),
+                    provider_withdrawal: swage_provider::withdrawal::current(),
                 };
 
                 // Execute using the child turn created before context assembly.
@@ -1411,5 +1412,143 @@ mod tests {
             .next()
             .expect("pre-created child turn");
         assert_eq!(turn.state, TurnState::Failed);
+    }
+
+    /// A delegated child turn inherits the active provider-withdrawal scope, so
+    /// cancelling the parent's withdrawal withdraws the child's provider call
+    /// while the parent's cancellation token has not yet fired.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delegated_child_inherits_provider_withdrawal_before_turn_cancellation() {
+        struct WithdrawalObservingProvider {
+            started: Arc<tokio::sync::Notify>,
+            observed: Arc<std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for WithdrawalObservingProvider {
+            fn model_id(&self) -> &str {
+                "test-model"
+            }
+
+            async fn complete(
+                &self,
+                _request: CompletionRequest,
+            ) -> Result<CompletionResponse, ProviderError> {
+                unreachable!("delegated turns stream")
+            }
+
+            async fn complete_with_tools(
+                &self,
+                _request: swage_core::ToolCompletionRequest,
+            ) -> Result<swage_core::ToolCompletionResponse, ProviderError> {
+                unreachable!("delegated turns stream")
+            }
+
+            fn stream(
+                &self,
+                _request: CompletionRequest,
+            ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+                let token = swage_provider::withdrawal::current()
+                    .expect("delegated child stream runs inside a withdrawal scope");
+                *self.observed.lock().expect("observed lock") = Some(token);
+                self.started.notify_one();
+                Box::pin(futures::stream::pending())
+            }
+        }
+
+        let storage = Arc::new(SqliteStorage::in_memory().expect("in-memory sqlite"));
+        let topic = storage.general_scope().await.expect("default topic");
+        let storage_trait: Arc<dyn Storage> = storage.clone();
+        let router = Arc::new(MessageRouter::new(storage_trait.clone(), None));
+        let delegate_message = router
+            .send_message(NewAgentMessage {
+                topic_id: None,
+                lifetime_secs: 86_400,
+                sender_agent_id: "agent-a".into(),
+                recipient_agent_id: "agent-b".into(),
+                kind: MessageKind::Delegate,
+                correlation_id: None,
+                payload: serde_json::json!({ "task": "wait for withdrawal" }),
+            })
+            .await
+            .expect("delegate message");
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let observed = Arc::new(std::sync::Mutex::new(None));
+        let provider: Arc<dyn LlmProvider> = Arc::new(WithdrawalObservingProvider {
+            started: Arc::clone(&started),
+            observed: Arc::clone(&observed),
+        });
+        let executor = DelegationExecutor {
+            admission: None,
+            execution_isolation: None,
+            provider,
+            storage: storage_trait,
+            hook_registry: None,
+            leak_detector: None,
+            approval_registrar: None,
+            request_judge: None,
+            delegation_handler: None,
+            router,
+            active_delegations: ActiveDelegations::new(),
+            context_assembler: Arc::new(PassthroughAssembler),
+            snapshot_recorder: None,
+        };
+
+        let parent_cancel = tokio_util::sync::CancellationToken::new();
+        let parent_withdrawal = parent_cancel.child_token();
+        let child_cancel = parent_cancel.child_token();
+        let child_withdrawal = parent_withdrawal.child_token();
+
+        let task = tokio::spawn(swage_provider::withdrawal::within(
+            child_withdrawal,
+            async move {
+                executor
+                    .execute_delegation(
+                        &delegate_message,
+                        None,
+                        None,
+                        topic.id,
+                        AgentConfig::new("agent-b").with_workspace(std::env::temp_dir(), vec![]),
+                        swage_config::ContextTransferConfig::default(),
+                        None,
+                        serde_json::json!({}),
+                        swage_storage::SessionRuntime {
+                            dispatch_bounds: swage_storage::SessionDispatchBounds::default()
+                                .for_child("agent-a"),
+                            ..Default::default()
+                        },
+                        child_cancel,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+            },
+        ));
+
+        started.notified().await;
+        let stream_withdrawal = observed
+            .lock()
+            .expect("observed lock")
+            .clone()
+            .expect("stream captured withdrawal token");
+        assert!(!stream_withdrawal.is_cancelled());
+
+        // Parent Stop cancels provider withdrawal first, before cancel_token.
+        parent_withdrawal.cancel();
+        assert!(
+            stream_withdrawal.is_cancelled(),
+            "child provider call must withdraw before parent cancel_token fires"
+        );
+        assert!(!parent_cancel.is_cancelled());
+
+        parent_cancel.cancel();
+        let outcome = task
+            .await
+            .expect("task joined")
+            .expect("delegation returns a Result message");
+        assert_eq!(outcome.payload["error"], "turn cancelled");
     }
 }

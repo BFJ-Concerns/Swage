@@ -1233,6 +1233,7 @@ mod approval_tests {
                     parent_turn_id: None,
                     existing_turn_id: Some(turn.id),
                     cancellation_token: tokio_util::sync::CancellationToken::new(),
+                    provider_withdrawal: None,
                     compaction_focus: None,
                     effort: None,
                 },
@@ -1537,6 +1538,7 @@ mod compaction_caller_tests {
                     existing_turn_id: None,
                     effort: None,
                     cancellation_token: tokio_util::sync::CancellationToken::new(),
+                    provider_withdrawal: None,
                 },
                 event_tx,
             )
@@ -1817,9 +1819,15 @@ pub struct Agent {
 // Message processing — the core execution loop
 // ---------------------------------------------------------------------------
 
+/// The record a Stop leaves of `attempt`: a settlement the provider already
+/// queued where one waits, otherwise ended now — as not sent where the
+/// adapter said its request was held (`departure`, or a
+/// `ProviderRequestHeld` waiting) and the transport had not been handed it,
+/// and as interrupted otherwise.
 fn settle_attempt_on_stop(
     stream: &mut (impl futures::Stream<Item = swage_core::StreamChunk> + Unpin),
     mut attempt: swage_core::ProviderAttemptRecord,
+    mut departure: Option<swage_core::RequestDeparture>,
 ) -> swage_core::ProviderAttemptRecord {
     use futures::{FutureExt, StreamExt};
 
@@ -1831,6 +1839,9 @@ fn settle_attempt_on_stop(
         let Some(Some(chunk)) = stream.next().now_or_never() else {
             break;
         };
+        if let swage_core::StreamChunk::ProviderRequestHeld(held) = &chunk {
+            departure = Some(held.clone());
+        }
         if let swage_core::StreamChunk::ProviderAttempt(record) = chunk
             && record.id == attempt.id
         {
@@ -1848,7 +1859,13 @@ fn settle_attempt_on_stop(
             .try_into()
             .unwrap_or_default(),
     );
-    attempt.outcome = swage_core::ProviderAttemptOutcome::Interrupted;
+    // A request the transport was never handed never left.
+    if departure.is_some_and(|departure| !departure.may_have_left()) {
+        attempt.outcome = swage_core::ProviderAttemptOutcome::NotSent;
+        attempt.error = Some("the turn was stopped before its request was sent".to_owned());
+    } else {
+        attempt.outcome = swage_core::ProviderAttemptOutcome::Interrupted;
+    }
     attempt
 }
 
@@ -1875,9 +1892,18 @@ impl Agent {
             session_id: request.execution.session_id,
             turn_id: request.existing_turn_id,
         };
-        swage_provider::attribution::COMPLETION_ATTRIBUTION
-            .scope(attribution, self.run_turn_streaming(request, event_tx))
-            .await
+        let withdrawal = request
+            .provider_withdrawal
+            .clone()
+            .unwrap_or_else(|| request.cancellation_token.clone());
+        Box::pin(swage_provider::attribution::COMPLETION_ATTRIBUTION.scope(
+            attribution,
+            swage_provider::withdrawal::within(
+                withdrawal,
+                self.run_turn_streaming(request, event_tx),
+            ),
+        ))
+        .await
     }
 
     async fn run_turn_streaming(
@@ -1891,6 +1917,9 @@ impl Agent {
         let parent_turn_id = request.parent_turn_id;
         let existing_turn_id = request.existing_turn_id;
         let cancel_token = request.cancellation_token;
+        let provider_withdrawal = request
+            .provider_withdrawal
+            .unwrap_or_else(|| cancel_token.clone());
         let compaction_focus = request.compaction_focus;
 
         // 1. Create a Pending turn (or reuse a pre-created placeholder) before
@@ -2123,6 +2152,7 @@ impl Agent {
                     &execution,
                     &mut reply_events,
                     &cancel_token,
+                    &provider_withdrawal,
                     &accumulated,
                     &mut total_input_tokens,
                     &mut total_output_tokens,
@@ -2758,6 +2788,7 @@ impl Agent {
                         &execution,
                         &mut reply_events,
                         &cancel_token,
+                        &provider_withdrawal,
                         &prior_attempts,
                         &mut total_input_tokens,
                         &mut total_output_tokens,
@@ -2928,6 +2959,7 @@ impl Agent {
         execution: &TurnExecutionContext,
         reply_events: &mut ReplyEvents<'_>,
         cancel_token: &tokio_util::sync::CancellationToken,
+        withdrawal: &tokio_util::sync::CancellationToken,
         accumulated_prefix: &str,
         total_input_tokens: &mut u32,
         total_output_tokens: &mut u32,
@@ -2971,7 +3003,14 @@ impl Agent {
             request: request_snapshot,
         });
 
-        let mut stream = self.provider.stream(request.clone());
+        // A Stop withdraws the round's calls before it cancels the turn, so
+        // no request a wrapper is still deciding on leaves after it.
+        let mut stream = swage_provider::withdrawal::withdrawn_with(withdrawal, || {
+            self.provider.stream(request.clone())
+        });
+        // Once the round's calls are withdrawn, nothing more is read from
+        // them: the turn's cancellation follows, and settles the round.
+        let mut withdrawn = false;
         let mut text = String::new();
         // Where steps follow the model call, the round's text waits here
         // for them: none of it is shown, and none is kept, until the reply
@@ -3001,6 +3040,9 @@ impl Agent {
             }
         };
         let mut active_attempt: Option<swage_core::ProviderAttemptRecord> = None;
+        // Whether the open attempt's request has left, where its adapter
+        // says: `Some(false)` from when it is ready until it leaves.
+        let mut attempt_departure: Option<swage_core::RequestDeparture> = None;
 
         loop {
             tokio::select! {
@@ -3010,7 +3052,7 @@ impl Agent {
                     // stream ends its attempt and any retry it would start,
                     // before the stop's settlement is written.
                     let settled_attempt = active_attempt.take()
-                        .map(|record| settle_attempt_on_stop(&mut stream, record));
+                        .map(|record| settle_attempt_on_stop(&mut stream, record, attempt_departure.take()));
                     drop(stream);
                     record_witness(&mut latest_witness);
                     if let Some(record) = settled_attempt {
@@ -3032,7 +3074,8 @@ impl Agent {
                     });
                     return Err(stopped);
                 }
-                chunk = stream.next() => {
+                () = withdrawal.cancelled(), if !withdrawn => withdrawn = true,
+                chunk = stream.next(), if !withdrawn => {
                     if let Some(chunk) = &chunk {
                         held_by_stream.follow(chunk);
                     }
@@ -3110,6 +3153,7 @@ impl Agent {
                                 if active_attempt.as_ref().is_none_or(|previous| previous.id != record.id) {
                                     record_witness(&mut latest_witness);
                                     provider_stop_reason = None;
+                                    attempt_departure = None;
                                 }
                                 Some(record.clone())
                             } else {
@@ -3125,6 +3169,10 @@ impl Agent {
                                 let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record: record.clone() });
                             }
                         }
+                        // The retry layer settles its attempt by this; the
+                        // attempt records reaching here are already settled.
+                        Some(StreamChunk::ProviderRequestNotSent) => {}
+                        Some(StreamChunk::ProviderRequestHeld(departure)) => attempt_departure = Some(departure),
                         Some(StreamChunk::ProviderRetryStarted { attempt, max_retries, provider, wait_ms }) => {
                             let _ = event_tx.send(AgentEvent::ProviderRetryStarted {
                                 turn_id: execution.turn_id,
@@ -3376,7 +3424,7 @@ mod reply_event_tests {
         };
         let mut pending = futures::stream::pending();
         assert_eq!(
-            super::settle_attempt_on_stop(&mut pending, active.clone()).outcome,
+            super::settle_attempt_on_stop(&mut pending, active.clone(), None).outcome,
             ProviderAttemptOutcome::Interrupted
         );
 
@@ -3392,7 +3440,7 @@ mod reply_event_tests {
                 ..active.clone()
             };
             let mut ready = futures::stream::iter([StreamChunk::ProviderAttempt(settled)]);
-            let recorded = super::settle_attempt_on_stop(&mut ready, active.clone());
+            let recorded = super::settle_attempt_on_stop(&mut ready, active.clone(), None);
             assert_eq!(recorded.outcome, outcome);
             assert_eq!(recorded.ended_at_ms, Some(2));
             assert_eq!(recorded.round, active.round);

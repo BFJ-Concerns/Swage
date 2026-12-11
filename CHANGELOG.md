@@ -10,6 +10,10 @@ All notable changes to Swage are documented in this file.
   directory on 0.0.2, 0.0.3 or a 0.0.4 release that uses shared output
   are replayed as text references. The files stay on disk. Swage cannot
   tell which session owns each file in the shared directory.
+- A provider-call wrapper that returns a body rewrite carrying a secret
+  value delivered to that invocation is now refused and stops the call,
+  where 0.0.3 masked the value in place. Review any placed wrapper that
+  injects delivered secrets into request bodies rather than headers.
 
 ### Added
 
@@ -367,6 +371,16 @@ All notable changes to Swage are documented in this file.
   failure. A restart through a systemd service waits for a gateway still
   rebuilding its store, however long that takes, rather than report a
   failure while it goes on.
+- The data root a gateway holds is the directory a start opened, not
+  whatever its path later names. `swage gateway start` resolves the links
+  in the path once and holds that directory; `swage gateway restart` of a
+  standalone gateway starts the next gateway on the directory the running
+  one holds, and is refused, with the gateway left running, where no
+  gateway holds the directory the path names. A gateway from 0.0.2 or
+  earlier holds nothing: stop it and start it again rather than restart it.
+- A plugin's provider adapter is given the settings saved for the model a
+  round is for in both `request` and `reply`, where a settings section
+  varies by model; `models` is still given the section defaults.
 - The built-in browser offers three tools. `browser_act` handles clicks,
   typing, selections and scrolling alongside `browser_navigate` and
   `browser_snapshot`. Explicit grants and approval settings use

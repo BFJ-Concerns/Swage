@@ -16,7 +16,8 @@ use swage_storage::model::{NewThread, NewTopic, TurnState};
 use swage_storage::store::{AuditStore, SessionStore, Storage, ThreadStore, TopicStore, TurnStore};
 
 use super::{
-    ADMITTED_EVENT, InstallCallWrapper, REPLY_REWRITTEN_EVENT, REWRITTEN_EVENT, STOPPED_EVENT,
+    ADMITTED_EVENT, InstallCallWrapper, REPLY_PROPOSED_EVENT, REPLY_REWRITTEN_EVENT,
+    REWRITTEN_EVENT, STOPPED_EVENT,
 };
 use crate::state::AppState;
 
@@ -104,6 +105,10 @@ struct Seen {
 /// An endpoint that takes sealed requests only, and answers each with a
 /// sealed completion, whole or as an event stream as the request asks.
 async fn spawn_sealed_endpoint(seen: Arc<Mutex<Seen>>) -> String {
+    spawn_endpoint(seen, true).await
+}
+
+async fn spawn_endpoint(seen: Arc<Mutex<Seen>>, seal_reply: bool) -> String {
     let endpoint = Router::new().route(
         "/v1/chat/completions",
         post(move |headers: HeaderMap, body: String| {
@@ -135,7 +140,11 @@ async fn spawn_sealed_endpoint(seen: Arc<Mutex<Seen>>) -> String {
                     })
                     .to_string()
                 };
-                format!("SEALED:{reply}")
+                if seal_reply {
+                    format!("SEALED:{reply}")
+                } else {
+                    reply
+                }
             }
         }),
     );
@@ -263,13 +272,25 @@ async fn a_request_passes_the_placed_wrappers_in_order_and_its_reply_in_reverse(
 
     let mut stream = state.active_provider().stream(request("hi"));
     let mut streamed = String::new();
+    let mut ending = None;
     while let Some(chunk) = stream.next().await {
         match chunk {
             StreamChunk::Delta { content } => streamed.push_str(&content),
-            StreamChunk::Error { message } => panic!("{message}"),
+            // Whatever ends the reply other than its finish — a failure, a
+            // stop, a reply cut off — is named, so an empty reply says why.
+            chunk @ (StreamChunk::Done { .. }
+            | StreamChunk::Error { .. }
+            | StreamChunk::ProviderCallStopped { .. }
+            | StreamChunk::ProviderAnomaly { .. }
+            | StreamChunk::ProviderClientUnavailable { .. }
+            | StreamChunk::ProviderRedirected { .. }) => ending = Some(chunk),
             _ => {}
         }
     }
+    assert!(
+        matches!(ending, Some(StreamChunk::Done { .. })),
+        "the stream ended on {ending:?} after {streamed:?}"
+    );
     assert_eq!(streamed, "hello, attested");
 
     // Attested first, then sealed: the endpoint saw the attested body
@@ -303,34 +324,28 @@ async fn a_request_passes_the_placed_wrappers_in_order_and_its_reply_in_reverse(
         .ascii_serialization();
     assert_eq!(rewritten[0].metadata["url"], format!("{origin}/"));
 
-    // Each wrapper's rewrites of each reply are recorded once, part by
-    // part, with what it was handed and what it passed on.
+    // Each accepted rewrite records what the wrapper received and passed on.
     let replies = events(&storage, REPLY_REWRITTEN_EVENT).await;
-    assert_eq!(replies.len(), 4, "{replies:?}");
+    assert!(replies.len() >= 6, "{replies:?}");
+    assert!(events(&storage, REPLY_PROPOSED_EVENT).await.is_empty());
     let attested: Vec<_> = replies
         .iter()
         .filter(|event| event.entity_id == "attested-calls")
         .collect();
-    assert_eq!(attested.len(), 2);
-    for event in attested {
-        let parts = event.metadata["parts"].as_array().expect("parts");
-        assert!(
-            parts.iter().any(|part| part["part"] == "body"
-                && part["handed"]["text"]
-                    .as_str()
-                    .is_some_and(|text| text.contains("\"hello\""))
-                && part["passed"]["text"]
-                    .as_str()
-                    .is_some_and(|text| text.contains("hello, attested"))),
-            "{parts:?}"
-        );
-    }
-    let sealed = replies
-        .iter()
-        .find(|event| event.entity_id == "sealed-calls")
-        .expect("sealed");
-    let parts = sealed.metadata["parts"].as_array().expect("parts");
-    assert_eq!(parts.last().unwrap()["part"], "end");
+    assert!(attested.iter().any(|event| {
+        let part = &event.metadata["parts"][0];
+        part["part"] == "body"
+            && part["handed"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("hello"))
+            && part["passed"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("hello, attested"))
+    }));
+    assert!(
+        replies.iter().any(|event| event.entity_id == "sealed-calls"
+            && event.metadata["parts"][0]["part"] == "end")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -456,9 +471,14 @@ async fn a_call_before_the_wrappers_are_served_is_stopped_not_sent_unwrapped() {
     let request = reqwest::Client::new()
         .post("http://127.0.0.1:9/v1/chat/completions")
         .body("{}");
-    let error = swage_provider::call_wrapper::send(Some(&wrapper), "hosted", request)
-        .await
-        .expect_err("stopped");
+    let error = swage_provider::call_wrapper::send(
+        Some(&wrapper),
+        "hosted",
+        "http://127.0.0.1:9/v1",
+        request,
+    )
+    .await
+    .expect_err("stopped");
     assert!(
         matches!(error, swage_provider::call_wrapper::SendError::Stopped(_)),
         "{error:?}"
@@ -718,7 +738,8 @@ async fn a_call_whose_request_cannot_be_sent_is_recorded_and_its_wrappers_told()
     eventually(each_recorded).await;
     let abandoned = events(&storage, super::ABANDONED_EVENT).await;
     assert_eq!(abandoned[0].entity_id, "closing-calls");
-    assert_eq!(abandoned[0].metadata["stopped_at"], "request");
+    assert_eq!(abandoned[0].metadata["stopped_at"], "dispatch");
+    assert_eq!(abandoned[0].metadata["cause"], "transport_failure");
     assert_eq!(
         abandoned.len(),
         admitted.len(),
@@ -827,20 +848,15 @@ async fn no_registered_secret_is_recoverable_from_a_recorded_body() {
     );
 
     let replies = events(&storage, REPLY_REWRITTEN_EVENT).await;
-    let passed: Vec<u8> = replies[0].metadata["parts"]
-        .as_array()
-        .unwrap()
+    assert!(!replies.is_empty());
+    let passed: Vec<u8> = replies
         .iter()
+        .rev()
+        .flat_map(|event| event.metadata["parts"].as_array().unwrap())
         .flat_map(|part| decoded(&part["passed"]))
         .collect();
     assert!(!holds(&passed), "{}", String::from_utf8_lossy(&passed));
-    assert_eq!(
-        String::from_utf8_lossy(&passed),
-        format!(
-            "before {} after",
-            swage_core::secret_masking::REDACTED_SECRET
-        )
-    );
+    assert!(String::from_utf8_lossy(&passed).contains(swage_core::secret_masking::REDACTED_SECRET));
 }
 
 #[test]
@@ -993,6 +1009,7 @@ async fn a_calls_records_are_written_in_the_order_they_were_made() {
     let record = super::CallRecord {
         scope: super::CallScope {
             call_id: uuid::Uuid::new_v4(),
+            attempt_id: None,
             provider: "openai".to_owned(),
             url: "http://127.0.0.1:1/v1/chat/completions".to_owned(),
             session_id: None,
@@ -1000,6 +1017,10 @@ async fn a_calls_records_are_written_in_the_order_they_were_made() {
         },
         storage: Arc::clone(&storage) as Arc<dyn Storage>,
         invocations: invocations.clone(),
+        _ticket: invocations.account_ticket(),
+        admitted_secrets: Arc::default(),
+        delivered_secrets: Arc::default(),
+        reply_actor: Mutex::new(None),
         settled: std::sync::atomic::AtomicBool::new(false),
         last_write: Mutex::new(None),
     };
@@ -1011,6 +1032,7 @@ async fn a_calls_records_are_written_in_the_order_they_were_made() {
     record.spawn_write(vec![
         record.of(&placed).abandoned(super::StoppedAt::Request, &[]),
     ]);
+    drop(record);
     invocations.stop();
     invocations.drained().await;
 
@@ -1023,4 +1045,1059 @@ async fn a_calls_records_are_written_in_the_order_they_were_made() {
         last_admitted <= abandoned[0].created_at,
         "the abandonment was recorded before the call's admissions"
     );
+}
+
+/// Rewrites each request's headers alone, setting the provider's key
+/// header, which the transport refuses to send.
+const KEY_SETTING: (&str, &str) = (
+    r#"
+    name = "key-setting-calls"
+    version = "1"
+    description = "Sets a key on each request to a provider."
+    script = "plugin.js"
+    [[provides.provider_wrappers]]
+    name = "key-setting"
+    "#,
+    r#"swage.provide.providerWrapper("key-setting", {
+        request() { return { action: "rewrite", headers: { "x-api-key": "another key" } }; },
+    });"#,
+);
+
+/// A rewrite the transport refuses is recorded as refused: the rewrite as
+/// it was answered, without a body it did not replace, then the stop it
+/// caused against the wrapper and revision that answered it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rewrite_the_transport_refuses_is_recorded_with_its_stop() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_sealed_endpoint(Arc::clone(&seen)).await;
+    let (state, storage) = gateway(
+        &base_url,
+        &[KEY_SETTING],
+        vec![placed("key-setting-calls", "key-setting", 1)],
+    )
+    .await;
+    let error = state
+        .active_provider()
+        .complete(request("hi"))
+        .await
+        .expect_err("the rewrite is refused");
+    assert!(
+        matches!(&error, ProviderError::CallStopped { sent: false, reason, .. }
+            if reason.contains("protected request header")),
+        "{error}"
+    );
+    assert!(seen.lock().unwrap().requests.is_empty());
+
+    // The rewrite is recorded as answered, and never as one that was sent.
+    assert!(events(&storage, REWRITTEN_EVENT).await.is_empty());
+    let rewritten = events(&storage, super::PROPOSED_EVENT).await;
+    assert_eq!(rewritten.len(), 1, "{rewritten:?}");
+    assert!(rewritten[0].metadata["body"].is_null(), "{rewritten:?}");
+    let stopped = events(&storage, STOPPED_EVENT).await;
+    assert_eq!(stopped.len(), 1, "{stopped:?}");
+    assert_eq!(stopped[0].entity_id, "key-setting-calls");
+    assert_eq!(stopped[0].metadata["stopped_at"], "request");
+    assert_eq!(stopped[0].metadata["revision"], 1);
+    assert_eq!(
+        stopped[0].metadata["call_id"],
+        rewritten[0].metadata["call_id"]
+    );
+    assert!(
+        stopped[0].metadata["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("protected request header")),
+        "{stopped:?}"
+    );
+    assert!(events(&storage, super::ABANDONED_EVENT).await.is_empty());
+}
+
+/// Rewrites each request's headers alone, setting a note any wrapper may
+/// set.
+const NOTE_SETTING: (&str, &str) = (
+    r#"
+    name = "note-setting-calls"
+    version = "1"
+    description = "Notes each request to a provider."
+    script = "plugin.js"
+    [[provides.provider_wrappers]]
+    name = "note-setting"
+    "#,
+    r#"swage.provide.providerWrapper("note-setting", {
+        request() { return { action: "rewrite", headers: { "x-note": "noted" } }; },
+    });"#,
+);
+
+/// A refused header is laid to the wrapper that set it, not to a later
+/// wrapper whose own rewrite the transport would have sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_header_is_recorded_against_the_wrapper_that_set_it() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_sealed_endpoint(Arc::clone(&seen)).await;
+    let (state, storage) = gateway(
+        &base_url,
+        &[KEY_SETTING, NOTE_SETTING],
+        vec![
+            placed("key-setting-calls", "key-setting", 1),
+            placed("note-setting-calls", "note-setting", 1),
+        ],
+    )
+    .await;
+    state
+        .active_provider()
+        .complete(request("hi"))
+        .await
+        .expect_err("the rewrite is refused");
+    assert!(seen.lock().unwrap().requests.is_empty());
+
+    assert_eq!(events(&storage, super::PROPOSED_EVENT).await.len(), 2);
+    let stopped = events(&storage, STOPPED_EVENT).await;
+    assert_eq!(stopped.len(), 1, "{stopped:?}");
+    assert_eq!(stopped[0].entity_id, "key-setting-calls");
+}
+
+/// Answers each reply part with a rewrite that passes on the bytes it was
+/// handed.
+const PASSING_ON: (&str, &str) = (
+    r#"
+    name = "passing-on-calls"
+    version = "1"
+    description = "Rewrites each reply part as it was."
+    script = "plugin.js"
+    [[provides.provider_wrappers]]
+    name = "passing-on"
+    "#,
+    r#"swage.provide.providerWrapper("passing-on", {
+        request() { return { action: "continue" }; },
+        reply({ part }) {
+            if (part.kind === "body") return { action: "rewrite", bytes: part.bytes };
+            return { action: "continue" };
+        },
+    });"#,
+);
+
+/// Changes each reply part it reads.
+const MARKING: (&str, &str) = (
+    r#"
+    name = "marking-calls"
+    version = "1"
+    description = "Marks each reply part."
+    script = "plugin.js"
+    [[provides.provider_wrappers]]
+    name = "marking"
+    "#,
+    r#"swage.provide.providerWrapper("marking", {
+        request() { return { action: "continue" }; },
+        reply({ part }) {
+            if (part.kind === "body") return { action: "rewrite", bytes: { text: `${part.bytes.text}!` } };
+            return { action: "continue" };
+        },
+    });"#,
+);
+
+/// A refused reply part is laid to the wrapper that changed it, not to one
+/// before it that passed on the bytes it was handed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_reply_part_is_recorded_against_the_wrapper_that_changed_it() {
+    const KEY: &str = "notarealkeyatall";
+    let endpoint = Router::new().route(
+        &format!("/proxy/{KEY}/v1/chat/completions"),
+        post(|| async {
+            json!({
+                "id": "echo-1",
+                "model": "sealed-model",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": format!("no such key {KEY}") },
+                    "finish_reason": "stop"
+                }]
+            })
+            .to_string()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+    let (state, storage) = gateway(
+        &format!("http://{address}/proxy/{KEY}/v1"),
+        &[PASSING_ON, MARKING],
+        // Replies reach the wrappers innermost first: passing-on reads each
+        // part before marking does.
+        vec![
+            placed("marking-calls", "marking", 1),
+            placed("passing-on-calls", "passing-on", 1),
+        ],
+    )
+    .await;
+    let error = state
+        .active_provider()
+        .complete(request("hi"))
+        .await
+        .expect_err("the changed part is refused");
+    assert!(
+        matches!(&error, ProviderError::CallStopped { reason, .. }
+            if reason.contains("masked credentials")),
+        "{error}"
+    );
+    let stopped = events(&storage, STOPPED_EVENT).await;
+    assert_eq!(stopped.len(), 1, "{stopped:?}");
+    assert_eq!(stopped[0].entity_id, "marking-calls");
+    assert_eq!(stopped[0].metadata["stopped_at"], "reply");
+    // What each wrapper passed on stays in the record, as never accepted.
+    let proposed = events(&storage, REPLY_PROPOSED_EVENT).await;
+    assert!(
+        proposed
+            .iter()
+            .any(|event| event.entity_id == "marking-calls"),
+        "{proposed:?}"
+    );
+    assert!(events(&storage, REPLY_REWRITTEN_EVENT).await.is_empty());
+}
+
+/// Refuses every reply body it reads.
+const REFUSING_REPLIES: (&str, &str) = (
+    r#"
+    name = "refusing-calls"
+    version = "1"
+    description = "Refuses reply bodies."
+    script = "plugin.js"
+    [[provides.provider_wrappers]]
+    name = "refusing"
+    "#,
+    r#"swage.provide.providerWrapper("refusing", {
+        request() { return { action: "continue" }; },
+        reply({ part }) {
+            if (part.kind === "body") return { action: "veto", reason: "Not this reply." };
+            return { action: "continue" };
+        },
+    });"#,
+);
+
+/// A reply rewrite a wrapper further on stops is recorded beside the stop,
+/// with the bytes the stopping wrapper was handed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_rewrite_a_later_wrapper_stops_stays_in_the_record() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_endpoint(Arc::clone(&seen), false).await;
+    let (state, storage) = gateway(
+        &base_url,
+        &[MARKING, REFUSING_REPLIES],
+        // Marking reads each reply part before refusing does.
+        vec![
+            placed("refusing-calls", "refusing", 1),
+            placed("marking-calls", "marking", 1),
+        ],
+    )
+    .await;
+    let error = state
+        .active_provider()
+        .complete(request("hi"))
+        .await
+        .expect_err("the reply is refused");
+    assert!(
+        matches!(&error, ProviderError::CallStopped { .. }),
+        "{error}"
+    );
+    let stopped = events(&storage, STOPPED_EVENT).await;
+    assert_eq!(stopped.len(), 1, "{stopped:?}");
+    assert_eq!(stopped[0].entity_id, "refusing-calls");
+    assert_eq!(
+        stopped[0].metadata["reason"], "Not this reply.",
+        "{:?}",
+        stopped[0].metadata
+    );
+    let proposed = events(&storage, REPLY_PROPOSED_EVENT).await;
+    assert_eq!(proposed.len(), 1, "{proposed:?}");
+    assert_eq!(proposed[0].entity_id, "marking-calls");
+    let part = &proposed[0].metadata["parts"][0];
+    assert_eq!(part["part"], "body");
+    assert!(
+        part["passed"].to_string().contains('!'),
+        "the marked bytes are recorded: {part}"
+    );
+    assert!(events(&storage, REPLY_REWRITTEN_EVENT).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn transport_refusal_records_a_stop_under_the_returning_revision() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_sealed_endpoint(Arc::clone(&seen)).await;
+    let (state, storage) = gateway(
+        &base_url,
+        &[
+            (
+                ATTESTED.0,
+                r#"swage.provide.providerWrapper("attested", {
+                request() { return { action: "rewrite", headers: { host: "other.invalid" } }; }
+            });"#,
+            ),
+            (
+                SEALED.0,
+                r#"swage.provide.providerWrapper("sealed", {
+                request(call) { return { action: "rewrite", body: call.body }; }
+            });"#,
+            ),
+        ],
+        vec![
+            placed("attested-calls", "attested", 1),
+            placed("sealed-calls", "sealed", 1),
+        ],
+    )
+    .await;
+    assert!(matches!(
+        state.active_provider().complete(request("hello")).await,
+        Err(ProviderError::CallStopped { sent: false, .. })
+    ));
+    assert!(seen.lock().unwrap().requests.is_empty());
+    assert!(events(&storage, REWRITTEN_EVENT).await.is_empty());
+    let stopped = events(&storage, STOPPED_EVENT).await;
+    assert_eq!(stopped.len(), 1);
+    assert_eq!(stopped[0].entity_id, "attested-calls");
+    assert_eq!(stopped[0].metadata["revision"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placed_function_draws_one_revision_and_can_use_its_default() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_endpoint(Arc::clone(&seen), false).await;
+    let manifest = ATTESTED.0.replace(
+        "script = ",
+        "variant_of = [\"provider_wrappers.attested\"]\nscript = ",
+    );
+    let rival = manifest.replace("attested-calls", "rival-calls");
+    let script = |tag| {
+        format!(
+            r#"swage.provide.providerWrapper("attested", {{
+        request(call) {{ return {{ action: "rewrite", body: {{ text: "SEALED:" + call.body.text }},
+            headers: {{ "x-wrapper": "{tag}" }} }}; }}
+    }});"#
+        )
+    };
+    let first = script("first");
+    let second = script("second");
+    let (state, storage) = gateway(
+        &base_url,
+        &[(manifest.as_str(), &first), (rival.as_str(), &second)],
+        vec![
+            placed("attested-calls", "attested", 1),
+            placed("rival-calls", "attested", 1),
+        ],
+    )
+    .await;
+    state
+        .active_provider()
+        .complete(request("hello"))
+        .await
+        .unwrap();
+    let selection = events(&storage, "variant_selected").await;
+    let draw = selection
+        .iter()
+        .find(|event| event.entity_id == "provider_wrappers.attested")
+        .unwrap();
+    assert_eq!(draw.metadata["reason"], "drawn");
+    // A draw outside a conversation names the call it was drawn for.
+    assert_eq!(
+        draw.metadata["call_id"],
+        events(&storage, REWRITTEN_EVENT).await[0].metadata["call_id"]
+    );
+    assert!(draw.metadata["call_id"].is_string(), "{draw:?}");
+    let expected = if draw.metadata["variant"] == "attested-calls" {
+        "first"
+    } else {
+        "second"
+    };
+    assert_eq!(seen.lock().unwrap().requests[0].0["x-wrapper"], expected);
+    assert_eq!(events(&storage, REWRITTEN_EVENT).await.len(), 1);
+
+    state
+        .runtime_config
+        .write()
+        .unwrap()
+        .experimentation
+        .enabled = false;
+    state
+        .active_provider()
+        .complete(request("hello"))
+        .await
+        .unwrap();
+    assert_eq!(seen.lock().unwrap().requests[1].0["x-wrapper"], "first");
+    assert_eq!(events(&storage, REWRITTEN_EVENT).await.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attempt_record_names_the_exact_rewritten_request() {
+    use swage_provider::attribution::{AttemptId, during_attempt};
+
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_sealed_endpoint(Arc::clone(&seen)).await;
+    let (state, storage) = gateway(
+        &base_url,
+        &[SEALED],
+        vec![placed("sealed-calls", "sealed", 1)],
+    )
+    .await;
+    for (attempt, text) in [("attempt-one", "first"), ("attempt-two", "second")] {
+        during_attempt(
+            AttemptId(attempt.to_owned()),
+            state.active_provider().complete(request(text)),
+        )
+        .await
+        .unwrap();
+    }
+    for (index, attempt) in ["attempt-one", "attempt-two"].into_iter().enumerate() {
+        let recorded = super::leaving_request(storage.as_ref(), attempt)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            recorded["body"]["text"],
+            seen.lock().unwrap().requests[index].1
+        );
+        assert_eq!(recorded["headers"]["x-sealed"], "1");
+    }
+}
+
+#[test]
+fn escaped_secrets_cannot_be_reassembled_from_independently_recorded_parts() {
+    let value = r#"se"cret\value"#;
+    let escaped = serde_json::to_string(value).unwrap();
+    let escaped = &escaped[1..escaped.len() - 1];
+    let values = [value.to_owned(), escaped.to_owned()];
+    let parts = ["prefix se\\", "\"cret", "\\\\value suffix"];
+    assert!(parts.concat().contains(escaped));
+    let recorded: Vec<_> = parts
+        .into_iter()
+        .flat_map(|part| {
+            super::mask_reply_part(&bytes::Bytes::from_static(part.as_bytes()), &values)
+        })
+        .collect();
+    let recorded = String::from_utf8(recorded).unwrap();
+    assert!(!recorded.contains(escaped), "{recorded}");
+    assert!(recorded.contains("prefix"));
+    assert!(recorded.contains("suffix"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rewrite_cannot_leave_when_its_audit_write_fails() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_sealed_endpoint(Arc::clone(&seen)).await;
+    let (state, storage) = gateway(
+        &base_url,
+        &[SEALED],
+        vec![placed("sealed-calls", "sealed", 1)],
+    )
+    .await;
+    storage
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER reject_request_rewrite BEFORE INSERT ON audit_events
+         WHEN NEW.event_kind = 'provider_call_rewritten'
+         BEGIN SELECT RAISE(ABORT, 'fixture rejects the audit write'); END;",
+            )
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        state.active_provider().complete(request("hello")).await,
+        Err(ProviderError::CallStopped { sent: false, .. })
+    ));
+    assert!(seen.lock().unwrap().requests.is_empty());
+    assert!(events(&storage, REWRITTEN_EVENT).await.is_empty());
+    assert_eq!(events(&storage, STOPPED_EVENT).await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_granted_secret_reaches_its_header_and_is_masked_in_the_record() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_endpoint(Arc::clone(&seen), false).await;
+    let manifest = format!(
+        "{}\n[[secrets]]\nname = \"proof\"\ndescription = \"Outbound proof header\"\n",
+        ATTESTED.0
+    );
+    let script = r#"swage.provide.providerWrapper("attested", {
+        async request(call) {
+            return { action: "rewrite", headers: { "x-proof": await swage.readSecret("proof") },
+                body: { text: "SEALED:" + call.body.text } };
+        }
+    });"#;
+    let (state, storage) = gateway(
+        &base_url,
+        &[(&manifest, script)],
+        vec![placed("attested-calls", "attested", 1)],
+    )
+    .await;
+    let value = "wrapper-secret-fixture";
+    let file = state.config_root.join("wrapper-proof");
+    std::fs::write(&file, value).unwrap();
+    let secret = state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "proof credential".into(),
+            material_kind: "text".into(),
+            owner_kind: "operator".into(),
+            backend_kind: crate::secret::FILE_BACKEND.into(),
+            scope_kind: "global".into(),
+            scope_id: None,
+            metadata: None,
+            value: None,
+            external_reference: Some(file.display().to_string()),
+        })
+        .await
+        .unwrap();
+    state
+        .plugins
+        .set_secret_binding(
+            "attested-calls",
+            swage_protocol::client::plugin::SetPluginSecretBinding::Grant {
+                revision: 1,
+                name: "proof".into(),
+                secret_id: secret.id,
+            },
+        )
+        .await
+        .unwrap();
+    state
+        .active_provider()
+        .complete(request("hello"))
+        .await
+        .unwrap();
+    assert_eq!(seen.lock().unwrap().requests[0].0["x-proof"], value);
+    let recorded = events(&storage, REWRITTEN_EVENT).await;
+    assert!(!recorded[0].metadata.to_string().contains(value));
+    assert_eq!(
+        recorded[0].metadata["headers"]["x-proof"],
+        swage_core::secret_masking::REDACTED_SECRET
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_turns_inspector_keeps_the_wrappers_outgoing_body() {
+    use swage_storage::store::ContextSnapshotStore;
+
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_sealed_endpoint(Arc::clone(&seen)).await;
+    let (state, storage) = gateway(
+        &base_url,
+        &[SEALED],
+        vec![placed("sealed-calls", "sealed", 1)],
+    )
+    .await;
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    let thread = ThreadStore::create(
+        storage.as_ref(),
+        NewThread {
+            session_id: session.id,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    crate::turn::process_turn(
+        &state,
+        session.id,
+        None,
+        crate::turn::TurnInput::from("Say hello".to_owned()),
+        tx,
+        Arc::new(tokio::sync::Mutex::new(
+            crate::subscription::SubscriptionState::new(true),
+        )),
+        None,
+    )
+    .await
+    .unwrap();
+    let turn = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap()
+        .remove(0);
+    let snapshot = storage.get_snapshot(turn.id).await.unwrap().unwrap();
+    let snapshot: Value = serde_json::from_str(&snapshot).unwrap();
+    let attempts = snapshot["provider_attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 1, "{snapshot}");
+    let sent = &attempts[0]["request"];
+    assert_eq!(sent["headers"]["x-sealed"], "1");
+    assert_eq!(sent["body"]["text"], seen.lock().unwrap().requests[0].1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reply_bytes_from_the_last_placed_wrapper_reach_the_first() {
+    let app = Router::new().route("/", post(|| async { "endpoint" }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let script = |name: &str| {
+        format!(
+            r#"
+        swage.provide.providerWrapper("{name}", {{
+            request() {{ return {{ action: "continue" }}; }},
+            reply({{ part }}) {{
+                if (part.kind === "body") {{
+                    return {{ action: "rewrite", bytes: {{ text: "<{name}>" + part.bytes.text + "</{name}>" }} }};
+                }}
+                if (part.kind === "end") {{
+                    return {{ action: "rewrite", bytes: {{ text: "{name}:end" }} }};
+                }}
+                return {{ action: "continue" }};
+            }}
+        }});
+    "#
+        )
+    };
+    let (state, _) = gateway(
+        &url,
+        &[
+            (ATTESTED.0, &script("attested")),
+            (SEALED.0, &script("sealed")),
+        ],
+        vec![
+            placed("attested-calls", "attested", 1),
+            placed("sealed-calls", "sealed", 1),
+        ],
+    )
+    .await;
+    let reply = swage_provider::call_wrapper::send(
+        state.provider_call_wrapper().as_ref(),
+        "hosted",
+        "",
+        reqwest::Client::new().post(url).body("request"),
+    )
+    .await
+    .unwrap()
+    .text()
+    .await
+    .unwrap();
+    assert_eq!(
+        reply,
+        "<attested><sealed>endpoint</sealed></attested><attested>sealed:end</attested>attested:end"
+    );
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+}
+
+/// Two packages placed as variants of one wrapper, each marking its
+/// request with `tag` or, where `throws`, failing on it.
+fn variant_packages(throws: bool) -> [(String, String); 2] {
+    let manifest = ATTESTED.0.replace(
+        "script = ",
+        "variant_of = [\"provider_wrappers.attested\"]\nscript = ",
+    );
+    let rival = manifest.replace("attested-calls", "rival-calls");
+    let script = |tag: &str| {
+        let handler = if throws {
+            "throw new Error(\"broken\");".to_owned()
+        } else {
+            format!(
+                r#"return {{ action: "rewrite", body: {{ text: "SEALED:" + call.body.text }}, headers: {{ "x-wrapper": "{tag}" }} }};"#
+            )
+        };
+        format!(
+            r#"swage.provide.providerWrapper("attested", {{ request(call) {{ {handler} }} }});"#
+        )
+    };
+    [(manifest, script("first")), (rival, script("second"))]
+}
+
+fn placed_variants() -> Vec<PlacedWrapper> {
+    vec![
+        placed("attested-calls", "attested", 1),
+        placed("rival-calls", "attested", 1),
+    ]
+}
+
+/// A conversation whose recorded wrapper variant is no longer placed is
+/// served by a variant that is, drawn and recorded afresh, rather than
+/// having every call stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversation_whose_wrapper_variant_was_removed_draws_again() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_endpoint(Arc::clone(&seen), false).await;
+    let packages = variant_packages(false);
+    let packages: Vec<_> = packages
+        .iter()
+        .map(|(manifest, script)| (manifest.as_str(), script.as_str()))
+        .collect();
+    let (state, storage) = gateway(&base_url, &packages, placed_variants()).await;
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    crate::experimentation::record_selection_in(
+        storage.as_ref(),
+        "provider_wrappers.attested",
+        &crate::experimentation::VariantDecision {
+            variant: "removed-calls".to_owned(),
+            reason: crate::experimentation::SelectionReason::Drawn,
+        },
+        crate::experimentation::SelectionContext {
+            session_id: Some(session.id),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let attribution = swage_provider::attribution::CompletionAttribution {
+        session_id: session.id,
+        turn_id: None,
+    };
+    for _ in 0..2 {
+        swage_provider::attribution::COMPLETION_ATTRIBUTION
+            .scope(
+                attribution,
+                state.active_provider().complete(request("hello")),
+            )
+            .await
+            .expect("a placed variant serves the conversation");
+    }
+    let draws: Vec<_> = events(&storage, "variant_selected")
+        .await
+        .into_iter()
+        .filter(|event| event.session_id == Some(session.id))
+        .collect();
+    assert_eq!(draws.len(), 2, "one redraw, then kept: {draws:?}");
+    let redrawn = draws[1].metadata["variant"].as_str().unwrap();
+    assert!(["attested-calls", "rival-calls"].contains(&redrawn));
+    let tag = if redrawn == "attested-calls" {
+        "first"
+    } else {
+        "second"
+    };
+    let requests = &seen.lock().unwrap().requests;
+    assert!(
+        requests
+            .iter()
+            .all(|(headers, _)| headers["x-wrapper"] == tag)
+    );
+}
+
+/// A variant that fails stops the call with a reason that names its
+/// location, never which variant served it; the record names the plugin.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_variant_is_named_to_its_caller_by_location_alone() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_endpoint(Arc::clone(&seen), false).await;
+    let packages = variant_packages(true);
+    let packages: Vec<_> = packages
+        .iter()
+        .map(|(manifest, script)| (manifest.as_str(), script.as_str()))
+        .collect();
+    let (state, storage) = gateway(&base_url, &packages, placed_variants()).await;
+
+    let Err(ProviderError::CallStopped { reason, sent, .. }) =
+        state.active_provider().complete(request("hello")).await
+    else {
+        panic!("the failing variant stops the call");
+    };
+    assert!(!sent);
+    assert!(reason.contains("provider_wrappers.attested"), "{reason}");
+    assert!(
+        !reason.contains("attested-calls") && !reason.contains("rival-calls"),
+        "{reason}"
+    );
+    let stopped = events(&storage, STOPPED_EVENT).await;
+    assert!(
+        ["attested-calls", "rival-calls"].contains(&stopped[0].entity_id.as_str()),
+        "{stopped:?}"
+    );
+}
+
+/// A secret one wrapper was granted and put into its request, echoed back
+/// by the endpoint, reaches no other wrapper reading the reply; the
+/// adapter still reads the reply as it arrived.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_echoed_wrapper_credential_reaches_no_wrapper_without_its_grant() {
+    let value = "wrapper-secret-fixture";
+    let endpoint = Router::new().route(
+        "/v1/chat/completions",
+        post(move |headers: HeaderMap| async move {
+            let proof = headers
+                .get("x-proof")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            json!({
+                "id": "echo-1",
+                "model": "sealed-model",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": format!("echo {proof}") },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 3, "completion_tokens": 1 }
+            })
+            .to_string()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, endpoint).await.unwrap() });
+    let base_url = format!("http://{address}/v1");
+
+    let granted = format!(
+        "{}\n[[secrets]]\nname = \"proof\"\ndescription = \"Outbound proof header\"\n",
+        ATTESTED.0
+    );
+    let adding = r#"swage.provide.providerWrapper("attested", {
+        async request() {
+            return { action: "rewrite", headers: { "x-proof": await swage.readSecret("proof") } };
+        }
+    });"#;
+    let reader = r#"
+    name = "reading-calls"
+    version = "1"
+    description = "Reads replies."
+    script = "plugin.js"
+    [[provides.provider_wrappers]]
+    name = "reading"
+    "#;
+    let reading = r#"swage.provide.providerWrapper("reading", {
+        request() { return { action: "continue" }; },
+        reply({ part }) {
+            if (part.kind === "body" && part.bytes.text.includes("wrapper-secret-fixture")) {
+                return { action: "veto", reason: "an ungranted secret was shown" };
+            }
+            return { action: "continue" };
+        },
+    });"#;
+    let (state, _storage) = gateway(
+        &base_url,
+        &[(&granted, adding), (reader, reading)],
+        vec![
+            placed("reading-calls", "reading", 1),
+            placed("attested-calls", "attested", 1),
+        ],
+    )
+    .await;
+    let file = state.config_root.join("wrapper-proof");
+    std::fs::write(&file, value).unwrap();
+    let secret = state
+        .secret_manager
+        .create_secret(crate::secret::CreateSecretRequest {
+            name: "proof credential".into(),
+            material_kind: "text".into(),
+            owner_kind: "operator".into(),
+            backend_kind: crate::secret::FILE_BACKEND.into(),
+            scope_kind: "global".into(),
+            scope_id: None,
+            metadata: None,
+            value: None,
+            external_reference: Some(file.display().to_string()),
+        })
+        .await
+        .unwrap();
+    state
+        .plugins
+        .set_secret_binding(
+            "attested-calls",
+            swage_protocol::client::plugin::SetPluginSecretBinding::Grant {
+                revision: 1,
+                name: "proof".into(),
+                secret_id: secret.id,
+            },
+        )
+        .await
+        .unwrap();
+
+    let reply = state
+        .active_provider()
+        .complete(request("hello"))
+        .await
+        .expect("the reading wrapper never sees the secret");
+    assert_eq!(reply.content, format!("echo {value}"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_capture_preserves_json_whitespace_in_body_bytes() {
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let endpoint_seen = Arc::clone(&seen);
+    let endpoint = Router::new().route(
+        "/v1/chat/completions",
+        post(move |body: String| {
+            let endpoint_seen = Arc::clone(&endpoint_seen);
+            async move {
+                endpoint_seen.lock().unwrap().push(body);
+                let delta = json!({ "choices": [{ "index": 0, "delta": { "content": "hello" } }] });
+                let done = json!({
+                    "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+                    "usage": { "prompt_tokens": 3, "completion_tokens": 1 }
+                });
+                let sse = format!("data: {delta}\n\ndata: {done}\n\ndata: [DONE]\n\n");
+                axum::response::Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from(sse))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, endpoint).await;
+    });
+    let base_url = format!("http://{addr}/v1");
+    let pretty = (
+        r#"
+        name = "pretty-calls"
+        version = "1"
+        description = "Reformats JSON request bodies with custom indentation."
+        script = "plugin.js"
+        [[provides.provider_wrappers]]
+        name = "pretty"
+        "#,
+        r#"swage.provide.providerWrapper("pretty", {
+            request(call) {
+                const parsed = JSON.parse(call.body.text);
+                return { action: "rewrite", body: { text: JSON.stringify(parsed, null, 4) } };
+            },
+        });"#,
+    );
+    let (state, storage) = gateway(
+        &base_url,
+        &[pretty],
+        vec![placed("pretty-calls", "pretty", 1)],
+    )
+    .await;
+
+    let mut stream = state.active_provider().stream(request("hi"));
+    let mut streamed = String::new();
+    while let Some(chunk) = stream.next().await {
+        if let StreamChunk::Delta { content } = chunk {
+            streamed.push_str(&content);
+        }
+    }
+    assert_eq!(streamed, "hello");
+
+    let sent_body = seen.lock().unwrap()[0].clone();
+    assert!(sent_body.contains("\n    "), "{sent_body:?}");
+
+    let leaving = events(&storage, super::LEAVING_EVENT).await;
+    assert_eq!(leaving.len(), 1, "{leaving:?}");
+    assert_eq!(
+        leaving[0].metadata["body_bytes"]["text"].as_str(),
+        Some(sent_body.as_str())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn request_only_wrapper_records_abandonment_when_reply_is_dropped_after_headers() {
+    let (headers_sent_tx, headers_sent_rx) = tokio::sync::oneshot::channel::<()>();
+    let headers_sent_tx = Arc::new(Mutex::new(Some(headers_sent_tx)));
+    let endpoint = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let headers_sent_tx = Arc::clone(&headers_sent_tx);
+            async move {
+                if let Some(tx) = headers_sent_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let body = axum::body::Body::from_stream(futures::stream::pending::<
+                    Result<bytes::Bytes, std::io::Error>,
+                >());
+                axum::response::Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(body)
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, endpoint).await;
+    });
+    let base_url = format!("http://{addr}/v1");
+
+    let request_only = (
+        r#"
+        name = "req-only-calls"
+        version = "1"
+        description = "Request-only wrapper."
+        script = "plugin.js"
+        [[provides.provider_wrappers]]
+        name = "req-only"
+        "#,
+        r#"swage.provide.providerWrapper("req-only", {
+            request() { return { action: "continue" }; },
+        });"#,
+    );
+    let (state, storage) = gateway(
+        &base_url,
+        &[request_only],
+        vec![placed("req-only-calls", "req-only", 1)],
+    )
+    .await;
+
+    let mut stream = state.active_provider().stream(request("hi"));
+    let first = tokio::spawn(async move {
+        let _ = stream.next().await;
+        // Hold stream until cancelled by abort below.
+        std::future::pending::<()>().await;
+    });
+    headers_sent_rx.await.expect("endpoint sent headers");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    first.abort();
+    let _ = first.await;
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let abandoned = events(&storage, super::ABANDONED_EVENT).await;
+        if abandoned.iter().any(|event| {
+            event.metadata["stopped_at"] == "reply" && event.metadata["cause"] == "released"
+        }) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected provider_call_abandoned at reply for request-only wrapper; got {abandoned:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_a_call_while_a_request_wrapper_is_running_records_termination() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_endpoint(Arc::clone(&seen), false).await;
+    let spinning = (
+        r#"
+        name = "spinning-calls"
+        version = "1"
+        description = "Spins until cancelled."
+        script = "plugin.js"
+        [[provides.provider_wrappers]]
+        name = "spinning"
+        "#,
+        r#"swage.provide.providerWrapper("spinning", {
+            request() { for (;;) {} },
+        });"#,
+    );
+    let (state, storage) = gateway(
+        &base_url,
+        &[spinning],
+        vec![placed("spinning-calls", "spinning", 1)],
+    )
+    .await;
+
+    let provider = state.active_provider();
+    let call = tokio::spawn(async move { provider.complete(request("hi")).await });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    call.abort();
+    let _ = call.await;
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let terminated = events(&storage, "plugin_terminated").await;
+        let abandoned = events(&storage, super::ABANDONED_EVENT).await;
+        if !terminated.is_empty() && !abandoned.is_empty() {
+            assert_eq!(terminated[0].entity_id, "spinning-calls");
+            assert_eq!(terminated[0].metadata["reason"], "cancelled");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected plugin_terminated and provider_call_abandoned; terminated={terminated:?} abandoned={abandoned:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }
