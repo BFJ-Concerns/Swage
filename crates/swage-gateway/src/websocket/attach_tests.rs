@@ -464,6 +464,52 @@ async fn a_silent_view_loses_its_conversation_before_it_would_dial_again() {
     server.abort();
 }
 
+/// The gateway's limit runs from the frame it last heard, not to the
+/// heartbeat after it: a view that answers one heartbeat and is then cut
+/// off counts its own limit from that heartbeat, and the conversation is
+/// free before that limit ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_cut_off_after_an_answer_is_released_within_the_gateway_s_limit() {
+    let (mut state, session_id, _root) = state_with_session().await;
+    state.view_liveness = ViewLiveness {
+        heartbeat_interval: Duration::from_millis(400),
+        silence_limit: Duration::from_millis(1_200),
+    };
+    let (address, server) = serve(state.clone()).await;
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{address}/ws/{session_id}"))
+            .await
+            .unwrap();
+    assert!(matches!(
+        next_event(&mut socket).await,
+        ServerEvent::Attached { .. }
+    ));
+    assert!(matches!(
+        next_event(&mut socket).await,
+        ServerEvent::Heartbeat
+    ));
+    socket
+        .send(Message::Text(r#"{"type":"heartbeat"}"#.into()))
+        .await
+        .unwrap();
+    let answered_at = tokio::time::Instant::now();
+
+    // The view's own limit ends 1200 ms after the heartbeat it answered;
+    // the gateway's 800 ms after the answer.
+    timeout(Duration::from_millis(1_000), async {
+        while state.active_connections.lock().await.contains(&session_id) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the conversation is free before the view's own limit ends");
+    assert!(
+        answered_at.elapsed() >= Duration::from_millis(700),
+        "not released while the view may still be heard from"
+    );
+    server.abort();
+}
+
 /// A heartbeat answered is the view being heard from and nothing more: it
 /// is no act of the person's, so the gateway's idle clock, which counts
 /// whole seconds, runs on while the view answers.

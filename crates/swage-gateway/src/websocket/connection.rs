@@ -211,13 +211,18 @@ async fn handle_connection(
 
     // The gateway says the socket still carries frames at every interval,
     // and takes a view it has not heard from for its silence limit as gone.
+    // The limit runs from the frame last heard and not to the next
+    // heartbeat after it: a view counts its own, longer limit from a frame
+    // it answered at once, and must find the conversation free at its end.
     let liveness = state.view_liveness;
     let mut heartbeat = tokio::time::interval_at(
         tokio::time::Instant::now() + liveness.heartbeat_interval,
         liveness.heartbeat_interval,
     );
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut last_heard = tokio::time::Instant::now();
+    let fallen_silent =
+        tokio::time::sleep_until(tokio::time::Instant::now() + liveness.gateway_silence_limit());
+    tokio::pin!(fallen_silent);
 
     // Main receive loop: read client messages and dispatch.
     let peer_closed = loop {
@@ -225,18 +230,21 @@ async fn handle_connection(
             // If the forwarding task exits early (client disconnected), stop reading.
             _ = &mut forward_task => break false,
 
+            _ = &mut fallen_silent => {
+                tracing::info!(%session_id, "view fell silent; releasing its conversation");
+                break false;
+            }
+
             _ = heartbeat.tick() => {
-                if last_heard.elapsed() >= liveness.gateway_silence_limit() {
-                    tracing::info!(%session_id, "view fell silent; releasing its conversation");
-                    break false;
-                }
                 let _ = tx.send(ServerEvent::Heartbeat);
             }
 
             msg = ws_stream.next() => {
                 // Any frame is the view being heard from.
                 if matches!(msg, Some(Ok(_))) {
-                    last_heard = tokio::time::Instant::now();
+                    fallen_silent
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + liveness.gateway_silence_limit());
                 }
                 match msg {
                     None => break false,
