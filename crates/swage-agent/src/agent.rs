@@ -2684,6 +2684,10 @@ impl Agent {
                         attempts: attempt,
                         final_reply: safe_attempt,
                     };
+                    let explanation = crate::failure_explanation::describe_schema_failure(
+                        attempt,
+                        &validation_errors,
+                    );
                     self.record_failed_reply(
                         &execution,
                         &prior_attempts,
@@ -2692,7 +2696,7 @@ impl Agent {
                             attempts: attempt,
                             errors: validation_errors,
                         },
-                        &exhausted.to_string(),
+                        &explanation,
                         &mut reply_events,
                     )
                     .await;
@@ -2971,6 +2975,9 @@ impl Agent {
             .as_ref()
             .filter(|steps| steps.serves_after());
         let mut held = steps_after.map(|_| String::new());
+        // The reply text the stream says it is holding back, which a Stop
+        // keeps as the end of the partial reply.
+        let mut held_by_stream = swage_core::ReportedHeldText::default();
         let mut finish_reason = swage_core::FinishReason::Unknown;
         let mut tool_calls = Vec::new();
         let mut native_reasoning = Vec::new();
@@ -3003,10 +3010,13 @@ impl Agent {
                     if let Some(record) = settled_attempt {
                         let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record });
                     }
+                    // Where steps after the model call hold the round's
+                    // text, none of it is kept, held text included.
+                    let held_text = if held.is_none() { held_by_stream.text() } else { "" };
                     let stopped = self.settle_stopped_turn(
                         execution.thread_id,
                         execution.turn_id,
-                        &format!("{accumulated_prefix}{text}"),
+                        &format!("{accumulated_prefix}{text}{held_text}"),
                         reply_events,
                     ).await;
                     let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
@@ -3017,6 +3027,9 @@ impl Agent {
                     return Err(stopped);
                 }
                 chunk = stream.next() => {
+                    if let Some(chunk) = &chunk {
+                        held_by_stream.follow(chunk);
+                    }
                     match chunk {
                         Some(StreamChunk::Done { finish_reason: Some(swage_core::FinishReason::Refusal) }) => {
                             record_witness(&mut latest_witness);
@@ -3050,6 +3063,10 @@ impl Agent {
                                 reply_events.push(&content);
                             }
                         },
+                        // Held text is never shown: it may yet turn out
+                        // not to be the reply's. `held_by_stream` keeps it
+                        // for a Stop.
+                        Some(StreamChunk::HeldReplyText { .. }) => {}
                         Some(StreamChunk::Reasoning { content, details }) => {
                             let _ = event_tx.send(AgentEvent::ProviderReasoningCaptured {
                                 turn_id: execution.turn_id,
@@ -3333,7 +3350,9 @@ mod reply_event_tests {
             round: 2,
             attempt: 1,
             provider: "mock".into(),
+            provider_id: Some("test-provider".into()),
             model_id: "mock".into(),
+            contributed_output: false,
             route_id: "direct".into(),
             destination: None,
             request: None,
@@ -3357,6 +3376,7 @@ mod reply_event_tests {
                 outcome,
                 round: 0,
                 ended_at_ms: Some(2),
+                contributed_output: true,
                 ..active.clone()
             };
             let mut ready = futures::stream::iter([StreamChunk::ProviderAttempt(settled)]);
@@ -3364,6 +3384,8 @@ mod reply_event_tests {
             assert_eq!(recorded.outcome, outcome);
             assert_eq!(recorded.ended_at_ms, Some(2));
             assert_eq!(recorded.round, active.round);
+            assert_eq!(recorded.provider_id, active.provider_id);
+            assert!(recorded.contributed_output);
         }
     }
 

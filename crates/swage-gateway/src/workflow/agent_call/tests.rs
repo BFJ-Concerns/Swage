@@ -659,10 +659,11 @@ async fn workflow_journal_preserves_and_recomposes_call_scoped_context() {
         .expect("read initial journal");
     assert_eq!(initial_journal.len(), 1);
     let expected = serde_json::to_value(&request).expect("serialise expected request");
-    assert_eq!(initial_journal[0].request, expected);
     let replayed_request: AgentCallRequest =
         serde_json::from_value(initial_journal[0].request.clone())
             .expect("reconstruct agent request from journal");
+
+    assert_eq!(serde_json::to_value(&replayed_request).unwrap(), expected);
 
     let (reply, receive) = oneshot::channel();
     tx.send(HostCommand::Agent {
@@ -684,7 +685,10 @@ async fn workflow_journal_preserves_and_recomposes_call_scoped_context() {
         .await
         .expect("read journal");
     assert_eq!(journal.len(), 2);
-    assert!(journal.iter().all(|entry| entry.request == expected));
+    for entry in &journal {
+        let journalled: AgentCallRequest = serde_json::from_value(entry.request.clone()).unwrap();
+        assert_eq!(serde_json::to_value(journalled).unwrap(), expected);
+    }
 
     let mut reports = Vec::new();
     let mut tool_roots = Vec::new();
@@ -2532,11 +2536,15 @@ async fn declared_fallback_reports_spend_from_both_attempts() {
         .find(|entry| entry.kind == "terminal_budget")
         .and_then(|entry| entry.result.as_ref())
         .expect("terminal budget result");
-    assert_eq!(terminal["per_route"]["primary-route"]["spent"], 0);
-    assert_eq!(terminal["per_route"]["fallback-route"]["spent"], 5);
+    assert_eq!(terminal["per_route"]["primary-route"]["spent"], 3);
+    assert_eq!(terminal["per_route"]["fallback-route"]["spent"], 2);
     assert_eq!(
         terminal["per_route"]["fallback-route"]["usage_unavailable_calls"],
-        1
+        0
+    );
+    assert_eq!(
+        terminal["per_route"]["primary-route"]["usage_unavailable_calls"],
+        0
     );
     let Json(detail) = get_run(State(state), Path(started.id))
         .await
@@ -2550,7 +2558,7 @@ async fn declared_fallback_reports_spend_from_both_attempts() {
             .usage,
         WorkflowCallUsage::RecordedSpend {
             tokens: 5,
-            incomplete: true
+            incomplete: false
         },
     );
 }
@@ -2600,7 +2608,7 @@ async fn declared_fallback_refuses_an_exhausted_provider_route_before_dispatch()
         .expect("present");
     assert_eq!(
         run.final_output,
-        Some(Value::String("BudgetExceededError".into()))
+        Some(Value::String("AgentCallError".into()))
     );
     assert_eq!(
         provider.requests.lock().expect("requests").len(),
@@ -2654,7 +2662,7 @@ async fn declared_fallback_on_an_unconfigured_route_uses_the_fallback_ledger() {
         .expect("present");
     assert_eq!(
         run.final_output,
-        Some(Value::String("BudgetExceededError".into()))
+        Some(Value::String("AgentCallError".into()))
     );
     assert_eq!(
         provider.requests.lock().expect("requests").len(),
@@ -2829,7 +2837,7 @@ async fn unbounded_workflow_allows_fallback_after_a_failed_dispatch() {
         }
         const snapshot = await budgetSnapshot();
         const answer = await agent("answer", {model: "pinned", fallbackModel: "fallback"});
-        return {snapshot, answer};
+        return {snapshot, answer, afterFallback: await budgetSnapshot()};
     "#;
     let Json(started) = start_inline_run(
         State(state.clone()),
@@ -2853,6 +2861,7 @@ async fn unbounded_workflow_allows_fallback_after_a_failed_dispatch() {
     let output = run.final_output.expect("workflow output");
     assert_eq!(output["snapshot"]["usage_unavailable_calls"], 1);
     assert_eq!(output["answer"], "fallback answer");
+    assert_eq!(output["afterFallback"]["usage_unavailable_calls"], 2);
     let requests = provider.requests.lock().expect("requests");
     assert_eq!(requests.len(), 3);
     assert_eq!(requests[2].model.as_deref(), Some("fallback-wire"));
@@ -3968,3 +3977,133 @@ async fn assert_named_call_replays_after_definition_deletion(source: &str) {
 }
 
 mod refusals;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fallback_uses_its_own_closing_allowance_and_preserves_a_refused_calls_failure() {
+    let failed = |tokens, message: &str| {
+        vec![
+            swage_core::StreamChunk::Usage(swage_core::TokenUsage {
+                input_tokens: tokens,
+                output_tokens: 0,
+            }),
+            swage_core::StreamChunk::Error {
+                message: message.into(),
+            },
+        ]
+    };
+    let (state, storage, provider, topic_id) = fallback_test_state(vec![
+        scripted_text_output_with_usage("prime fallback route", 7, 0),
+        failed(3, "first primary failure"),
+        scripted_text_output_with_usage("closing answer", 3, 0),
+        failed(1, "second primary failure"),
+    ])
+    .await;
+    let budget = serde_json::from_value(serde_json::json!({
+        "per_route": {
+            "primary-route": {"max_total_tokens": 10},
+            "fallback-route": {"max_total_tokens": 10, "reserved_closing_tokens": 3}
+        }
+    }))
+    .unwrap();
+    let Json(started) = start_inline_run(
+        State(state.clone()),
+        Path(topic_id),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"
+                const fallback = {agent: "gateway", model: "fallback", maxAttempts: 1};
+                const primary = {...fallback, model: "pinned", fallbackModel: "fallback"};
+                await agent("prime fallback route", fallback);
+                try { await agent("wind down fallback route", fallback); }
+                catch (error) { if (error.name !== "BudgetWindDownError") throw error; }
+                const answer = await agent("use the closing reserve", primary);
+                let refusal;
+                try { await agent("reserve now exhausted", primary); }
+                catch (error) { refusal = {name: error.name, message: error.message}; }
+                return {answer, refusal, budget: await budgetSnapshot()};
+            "#
+            .into(),
+            args: Value::Null,
+            budget: Some(budget),
+        }),
+    )
+    .await
+    .expect("start workflow");
+    wait_for_terminal(&state, started.id).await;
+    let run = storage.get_workflow_run(started.id).await.unwrap().unwrap();
+    assert_eq!(run.state, "completed", "{:?}", run.error_message);
+    let output = run.final_output.unwrap();
+    assert_eq!(output["answer"], "closing answer");
+    assert_eq!(output["refusal"]["name"], "AgentCallError");
+    let refusal = output["refusal"]["message"].as_str().unwrap();
+    assert!(
+        refusal.find("second primary failure").unwrap()
+            < refusal.find("BudgetExceededError").unwrap()
+    );
+    let routes = &output["budget"]["per_route"];
+    assert_eq!(routes["primary-route"]["spent"], 4);
+    assert_eq!(routes["primary-route"]["usage_unavailable_calls"], 0);
+    assert_eq!(routes["fallback-route"]["spent"], 10);
+    assert_eq!(routes["fallback-route"]["closing_remaining"], 0);
+    let journal = storage.list_workflow_journal(started.id).await.unwrap();
+    let terminal = journal
+        .iter()
+        .find(|entry| entry.kind == "terminal_budget")
+        .unwrap();
+    assert_eq!(terminal.result.as_ref().unwrap()["per_route"], *routes);
+    assert_eq!(provider.requests.lock().unwrap().len(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_completion_write_keeps_the_charge_in_live_and_replayed_budgets() {
+    let (state, storage, provider, topic_id) =
+        fallback_test_state(vec![scripted_text_output_with_usage("answer", 4, 0)]).await;
+    storage
+        .with_conn(|connection| {
+            connection.execute_batch(
+                "CREATE TEMP TRIGGER reject_agent_completion
+             BEFORE UPDATE OF status ON workflow_journal
+             WHEN OLD.kind = 'agent_call' AND NEW.status = 'completed'
+             BEGIN SELECT RAISE(FAIL, 'injected completion failure'); END;",
+            )
+        })
+        .await
+        .unwrap();
+    let Json(started) = start_inline_run(
+        State(state.clone()),
+        Path(topic_id),
+        Json(StartInlineWorkflowRunRequest {
+            source: r#"
+                const route = {agent: "gateway", model: "pinned"};
+                try { await agent("write fails", route); }
+                catch (error) { if (!error.message.includes("injected completion failure")) throw error; }
+                let refusal;
+                try { await agent("no allowance left", route); }
+                catch (error) { refusal = error.name; }
+                return {refusal, budget: await budgetSnapshot()};
+            "#.into(),
+            args: Value::Null,
+            budget: Some(serde_json::from_value(serde_json::json!({
+                "per_route": {"primary-route": {"max_total_tokens": 4}}
+            })).unwrap()),
+        }),
+    ).await.expect("start workflow");
+    wait_for_terminal(&state, started.id).await;
+    let run = storage.get_workflow_run(started.id).await.unwrap().unwrap();
+    assert_eq!(run.state, "completed", "{:?}", run.error_message);
+    let output = run.final_output.unwrap();
+    assert_eq!(output["refusal"], "BudgetExceededError");
+    let routes = &output["budget"]["per_route"];
+    assert_eq!(routes["primary-route"]["spent"], 4);
+    assert_eq!(routes["primary-route"]["usage_unavailable_calls"], 0);
+    let journal = storage.list_workflow_journal(started.id).await.unwrap();
+    let terminal = journal
+        .iter()
+        .find(|entry| entry.kind == "terminal_budget")
+        .unwrap();
+    assert_eq!(terminal.result.as_ref().unwrap()["per_route"], *routes);
+    let budget = serde_json::from_value(run.budget).unwrap();
+    let recovered =
+        super::super::budget::terminal_budget_accounting_from_journal(&journal, &budget);
+    assert_eq!(recovered.ledgers["primary-route"].spent, 4);
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+}

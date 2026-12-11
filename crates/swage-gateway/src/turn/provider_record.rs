@@ -81,10 +81,18 @@ pub(crate) async fn apply_provider_snapshot_event(
         AgentEvent::ProviderRequestPrepared { turn_id, .. }
         | AgentEvent::ProviderResponseCaptured { turn_id, .. }
         | AgentEvent::ProviderReasoningCaptured { turn_id, .. }
+        | AgentEvent::RuntimeModelServed { turn_id, .. }
         | AgentEvent::ProviderAttempt { turn_id, .. } => *turn_id,
         _ => return,
     };
     match event {
+        AgentEvent::RuntimeModelServed { model, .. } => {
+            let models = captures(report_json, "runtime_serving_models");
+            let model = capture_value(model);
+            if !models.contains(&model) {
+                models.push(model);
+            }
+        }
         AgentEvent::ProviderAttempt { mut record, .. } => {
             let secrets = if record.request.is_some()
                 || record.destination.is_some()

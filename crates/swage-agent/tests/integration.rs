@@ -1665,6 +1665,74 @@ async fn a_stopped_turn_keeps_the_usage_already_reported() {
     );
 }
 
+/// Text the provider's stream was still holding back when the turn was
+/// stopped, such as a fragment that might open a reasoning tag, ends the
+/// partial reply the stop saves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_turn_keeps_the_reply_text_its_stream_held_back() {
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(Arc::new(HeldOpenProvider {
+            chunks: vec![
+                StreamChunk::Delta {
+                    content: "Answer: ".into(),
+                },
+                StreamChunk::HeldReplyText {
+                    content: "<thi".into(),
+                },
+                StreamChunk::Usage(TokenUsage {
+                    input_tokens: 10,
+                    output_tokens: 3,
+                }),
+            ],
+        }))
+        .storage(storage.clone())
+        .build()
+        .expect("agent");
+    let request = test_request(topic.id, session.id, thread.id, "Hello", None);
+    let cancel = request.cancellation_token.clone();
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let running =
+        tokio::spawn(async move { agent.process_turn_streaming(request, event_tx).await });
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let turn_id = loop {
+            if let AgentEvent::TurnStarted { turn_id } =
+                event_rx.recv().await.expect("the turn reports progress")
+            {
+                break turn_id;
+            }
+        };
+        // The usage follows the held text, so once it is saved the turn has
+        // taken the held text too.
+        loop {
+            let turn = storage.get_turn(turn_id).await.unwrap().unwrap();
+            if turn.output_tokens == Some(3) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the running turn takes the held text");
+    cancel.cancel();
+
+    tokio::time::timeout(std::time::Duration::from_secs(30), running)
+        .await
+        .expect("the stopped turn settles")
+        .unwrap()
+        .expect_err("Stop ends the turn");
+    let reply: Vec<String> = storage
+        .list_messages_by_thread(thread.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|message| message.role == Role::Assistant)
+        .map(|message| message.content)
+        .collect();
+    assert_eq!(reply, ["Answer: <thi"]);
+}
+
 /// The turn's events, read as they arrive, noting the two a stop test waits
 /// on.
 struct EventWatch {

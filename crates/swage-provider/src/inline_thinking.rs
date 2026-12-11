@@ -38,6 +38,8 @@ pub(crate) struct InlineThinking {
     /// Whether any of the block has gone out as reasoning, after which the
     /// reading stands.
     gave_reasoning: bool,
+    /// The reply text the stream last said this splitter holds back.
+    stated_held: String,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -49,7 +51,9 @@ enum State {
     Thinking,
     /// The block has closed and only whitespace has followed it.
     Closed,
-    /// The block has closed, or the reply never opened with one.
+    /// The server supplies reasoning separately and reply text has yet to arrive.
+    LiteralOpening,
+    /// Reply text has begun.
     Reply,
 }
 
@@ -98,6 +102,12 @@ impl InlineThinking {
                     self.separate_lines_after_block();
                     self.state = State::Reply;
                 }
+                State::LiteralOpening => {
+                    if self.pending.trim_start().is_empty() {
+                        return pieces;
+                    }
+                    self.state = State::Reply;
+                }
                 State::Reply => {
                     let text = std::mem::take(&mut self.pending);
                     push_piece(&mut pieces, ReplyPiece::Text(text));
@@ -111,39 +121,78 @@ impl InlineThinking {
     /// is the reply's, and so is everything after it, unless some of the
     /// block has already gone out as reasoning, which stands.
     pub(crate) fn reasoning_given_apart(&mut self) -> Vec<ReplyPiece> {
-        let unread = self.state != State::Reply && !self.gave_reasoning;
-        if !unread {
+        if matches!(self.state, State::LiteralOpening | State::Reply) || self.gave_reasoning {
             return Vec::new();
         }
-        self.state = State::Reply;
-        let mut held = std::mem::take(&mut self.opening);
-        held.push_str(&std::mem::take(&mut self.pending));
-        let mut pieces = Vec::new();
-        push_piece(&mut pieces, ReplyPiece::Text(held));
-        pieces
+        self.state = State::LiteralOpening;
+        self.pending
+            .insert_str(0, &std::mem::take(&mut self.opening));
+        self.push("")
     }
 
     /// What is still held back when the reply's text ends: text that only
-    /// looked like the start of a tag is the reply's, whitespace after a
-    /// closed block is the block's, and an unclosed block is reasoning the
-    /// model never finished.
+    /// looked like the start of a tag is the reply's, an unclosed block is
+    /// unfinished reasoning, and whitespace before any reply stays out of
+    /// the reply.
     pub(crate) fn finish(&mut self) -> Vec<ReplyPiece> {
         let rest = std::mem::take(&mut self.pending);
-        let piece = match self.state {
+        let mut pieces = Vec::new();
+        match self.state {
             State::Thinking => {
                 self.opening.push_str(&rest);
-                ReplyPiece::Reasoning(rest)
+                self.give_reasoning(&mut pieces, rest);
             }
-            State::Closed => {
-                self.opening.push_str(&rest);
-                ReplyPiece::Text(String::new())
+            State::Closed => self.opening.push_str(&rest),
+            _ if !rest.trim().is_empty() => {
+                pieces.push(ReplyPiece::Text(rest));
             }
-            State::Opening | State::Reply => ReplyPiece::Text(rest),
-        };
+            _ => {}
+        }
         self.state = State::Reply;
-        let mut pieces = Vec::new();
-        push_piece(&mut pieces, piece);
         pieces
+    }
+
+    /// The reply text held back now: what [`finish`](Self::finish) would
+    /// give as the reply's were the text to end here. Whitespace alone is
+    /// none, as `finish` leaves it out, and text held inside or after a
+    /// block is the block's.
+    fn held_reply(&self) -> &str {
+        match self.state {
+            State::Opening | State::LiteralOpening | State::Reply
+                if !self.pending.trim().is_empty() =>
+            {
+                &self.pending
+            }
+            _ => "",
+        }
+    }
+
+    /// The statement that nothing is held back any more, where the stream
+    /// last said something was: sent ahead of the reasoning a recognised
+    /// tag opens, so that a reader stopping between the two keeps no part
+    /// of the tag as reply text.
+    pub(crate) fn let_go_held(&mut self) -> Option<String> {
+        if self.stated_held.is_empty() {
+            return None;
+        }
+        self.stated_held.clear();
+        Some(String::new())
+    }
+
+    /// The statement of what reply text is held back, where it differs
+    /// from the one the stream last made; `gave_text` says the pieces just
+    /// sent gave reply text, which ends what was held before them.
+    pub(crate) fn held_change(&mut self, gave_text: bool) -> Option<String> {
+        if gave_text {
+            self.stated_held.clear();
+        }
+        let held = self.held_reply();
+        if held == self.stated_held {
+            return None;
+        }
+        let held = held.to_owned();
+        self.stated_held.clone_from(&held);
+        Some(held)
     }
 
     /// The text read out ahead of the reply, where an opening block was:
@@ -159,6 +208,19 @@ impl InlineThinking {
         let leading = self.pending.len() - self.pending.trim_start().len();
         let breaks = self.pending[..leading].rfind('\n').map_or(0, |at| at + 1);
         self.opening.extend(self.pending.drain(..breaks));
+    }
+}
+
+/// Add a kept opening to the same leading block, in transcript order.
+pub(crate) fn join_openings(earlier: &mut String, later: &str) {
+    if earlier.is_empty() {
+        earlier.push_str(later);
+    } else if let Some(body) = later.trim_start().strip_prefix(OPEN) {
+        if let Some(close) = earlier.find(CLOSE) {
+            earlier.truncate(close);
+        }
+        earlier.push_str("\n\n");
+        earlier.push_str(body);
     }
 }
 

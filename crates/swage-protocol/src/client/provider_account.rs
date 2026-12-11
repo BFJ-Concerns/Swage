@@ -13,6 +13,10 @@ use crate::provider::{ProviderResponseWitness, ResolvedEffort, ResolvedOutputLim
 pub struct ProviderVisibleSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_model: Option<EffectiveModel>,
+    /// Serving identities reported by a runtime that owns its own calls.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<_>")]
+    pub runtime_serving_models: Vec<super::turn::TurnServingModel>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<ResolvedEffort>,
     #[serde(skip_serializing_if = "Option::is_none")]

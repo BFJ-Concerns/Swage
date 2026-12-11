@@ -53,7 +53,6 @@ pub(crate) async fn check_upgrade_preconditions(
         }
     }
 
-    // Reject duplicate connections to the same conversation.
     if state.active_connections.lock().await.contains(&session_id) {
         return Some(ApiError::new(
             ErrorCode::AlreadyConnected,
@@ -76,30 +75,31 @@ pub async fn ws_handler(
 ) -> Response {
     if let Some(rejection) = check_upgrade_preconditions(&state, session_id).await {
         if rejection.code() == ErrorCode::AlreadyConnected {
-            // Browsers hide HTTP upgrade refusals. Use the existing error
-            // event to explain ownership without admitting a second client.
-            return ws.on_upgrade(move |mut socket| async move {
-                let event = ServerEvent::Error {
-                    code: "already_connected".to_string(),
-                    message: rejection.message().to_string(),
-                };
-                match serde_json::to_string(&event) {
-                    Ok(frame) => {
-                        let _ = socket.send(Message::Text(frame.into())).await;
-                    }
-                    Err(error) => tracing::error!(%error, "failed to serialise connection refusal"),
-                }
-                let _ = socket.send(Message::Close(None)).await;
-            });
+            return ws.on_upgrade(move |socket| refuse_duplicate(socket, session_id));
         }
         return rejection.into_response();
     }
 
-    // Mark connection as active now that preconditions passed.
-    state.active_connections.lock().await.insert(session_id);
-    crate::presence::record_client_connected(&state, session_id).await;
+    ws.on_upgrade(move |socket| async move {
+        if !state.active_connections.lock().await.insert(session_id) {
+            refuse_duplicate(socket, session_id).await;
+            return;
+        }
+        crate::presence::record_client_connected(&state, session_id).await;
+        handle_connection(socket, state, session_id).await;
+    })
+}
 
-    ws.on_upgrade(move |socket| handle_connection(socket, state, session_id))
+async fn refuse_duplicate(mut socket: WebSocket, session_id: Uuid) {
+    // Browsers hide HTTP upgrade refusals. Send the reason after upgrade.
+    let event = ServerEvent::Error {
+        code: "already_connected".into(),
+        message: format!("conversation {session_id} already has an active connection"),
+    };
+    if let Ok(frame) = serde_json::to_string(&event) {
+        let _ = socket.send(Message::Text(frame.into())).await;
+    }
+    let _ = socket.send(Message::Close(None)).await;
 }
 
 /// Handle an established WebSocket connection for a conversation.
@@ -389,6 +389,9 @@ pub(super) fn broadcast_event_matches_session(session_id: Uuid, event: &ServerEv
             session_id: target, ..
         }
         | ServerEvent::QueueDrained {
+            session_id: target, ..
+        }
+        | ServerEvent::QueueRestored {
             session_id: target, ..
         } => *target == session_id,
         ServerEvent::Shutdown { .. }

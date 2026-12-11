@@ -278,7 +278,15 @@ impl DelegationContextAssembler for GatewayDelegatedContextAssembler {
                     Box::new(move |_: swage_storage::TurnState| {
                         Box::pin(async move {
                             if state.child_turn_ends.claim(turn_id) {
-                                super::tell_turn_end(&state, session_id, turn_id, None, None).await;
+                                // The parent can drop this future after the claim.
+                                // The task owns the telling through its last hook.
+                                let telling = tokio::spawn(async move {
+                                    super::tell_turn_end(&state, session_id, turn_id, None, None)
+                                        .await;
+                                });
+                                if let Err(error) = telling.await {
+                                    tracing::warn!(%turn_id, %error, "child end-hook task failed");
+                                }
                             }
                         }) as futures::future::BoxFuture<'static, ()>
                     })
@@ -426,12 +434,16 @@ impl GatewayDelegatedContextAssembler {
                 if !ends.claim(turn_id) {
                     return;
                 }
-                crate::plugin::slot::observe(
-                    &end_hooks,
-                    "turn_end",
-                    serde_json::json!({ "sessionId": session_id, "turnId": turn_id, "state": state }),
-                )
-                .await;
+                let telling = tokio::spawn(async move {
+                    crate::plugin::slot::observe(
+                        &end_hooks,
+                        "turn_end",
+                        serde_json::json!({ "sessionId": session_id, "turnId": turn_id, "state": state }),
+                    ).await;
+                });
+                if let Err(error) = telling.await {
+                    tracing::warn!(%turn_id, %error, "child end-hook task failed");
+                }
             }) as futures::future::BoxFuture<'static, ()>
         }));
         // What the steps after the child's model calls change of the calls,

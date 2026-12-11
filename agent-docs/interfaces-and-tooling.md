@@ -41,8 +41,10 @@ for the install only, `access_gate` (a topic request carrying it is
 refused). In `SaveSecuritySettingsRequest` an absent field keeps the stored
 override, `null` clears it so the scope beneath decides, and a supplied
 `require_approval` list replaces the stored one. A response
-(`SecuritySettingsResponse`) carries `available_tools` (the names an
-approval list accepts), `scope`, `effective` (`EffectiveSecurityChecks`:
+(`SecuritySettingsResponse`) carries `available_tools` (the registered and
+serving plugin tool names the approval picker offers; a save checks only
+that no entry is blank, and an entry may also name a bundle, which applies
+to its member tools), `scope`, `effective` (`EffectiveSecurityChecks`:
 the five settings in force plus the read-only `questions_skipped`, true when
 `dangerously_skip_permissions` is set for the scope or the gateway), the
 scope's own `overrides`, and `relaxed`: each check below the shipped default
@@ -130,7 +132,11 @@ tab renders each citation in a page body as a link: to
 for a branch. The conversation view opens the thread `?branch=` names, gives
 each message of the active thread the id `message-<position>` on the root
 thread and `branch-<thread-uuid>-message-<position>` on a branch, scrolls a
-fragment's message into view on load and outlines it.
+fragment's message into view on load and outlines it. An instruction pass
+(`instruction_brief`) tells the curator to cite a fact the instruction
+states as `(settings instruction, YYYY-MM-DD)`, the UTC date the pass was
+given; `MemoryPanel.svelte` matches conversation citations only, so that
+one stays text.
 
 ## Operator history
 
@@ -167,6 +173,17 @@ whole prior and new objects collapsed beneath each entry.
 
 The pane also shows variant selections (location, variant, reason, session,
 turn) and assembly decisions.
+
+`GET /api/operator/runs` lists runs as `RunSummary` (`kind` beside the
+flattened `RunRecord`: `id`, `status`, `title`, `session_id`, `topic_id`,
+`started_at`, `updated_at`, `completed_at`). `GET
+/api/operator/runs/{kind}/{id}`, `kind` one of `user_turn`,
+`delegated_turn` and `schedule_run`, answers `RunDetailResponse`, tagged by
+`kind` at the top level: `{ kind, run, detail }`, where `detail` is a
+`TurnRunDetail` for either turn kind and a `ScheduleRunDetail` for a
+schedule run, and holds that kind's fields only (`swage-protocol/src/hosting.rs`). A turn is
+`delegated_turn` exactly when it has a parent turn; asking for it under the
+other turn kind answers `404`.
 
 Two event families record what the gateway paid for and ran. A `tool_call`
 event is written by storage triggers (`trg_tool_calls_*_audit` in
@@ -273,7 +290,10 @@ message and submit the new text with `POST /api/turns`, `thread_id` set to
 the branch's thread. A person-authored
 `MessageView` whose recorded `content` was rewritten on admission carries
 the text as sent in `submitted_content`; resubmit that, not `content`, so an
-inbound hook rewrites it once.
+inbound hook rewrites it once. Send the request's `MessageView.attachments`
+as the submission's `attachments` too: a `SubmitTurnRequest` without
+`attachments` is text alone, and nothing is recovered from the request
+being repeated. The web client's repeat sends them.
 
 ### Branch listing
 
@@ -427,7 +447,10 @@ Settings discovery and a plugin adapter's `models()` both return.
   decided, `offered` (default true, written only as `offered = false`)
   included; `listed`, `missing_from_listing` and `from_listing` on
   `ModelEndpointConfig` are `#[serde(skip)]` and filled when the catalogue
-  is served. All are mirrored on `ModelSettings`, where a save ignores the
+  is served. `ModelEndpointConfig`, `ModelCapabilitiesConfig` and
+  `EffortParameters` are `deny_unknown_fields`: an unknown key in a model
+  row, its `capabilities` or its `effort_parameters` fails the
+  configuration load as a `ConfigProblem`. All are mirrored on `ModelSettings`, where a save ignores the
   three served fields. `ModelSettings` ↔ `ModelEndpointConfig` convert with
   `From`.
 - Catalogue: `ModelCatalogConfig::serve` (run by `merge::resolve`, so by
@@ -455,7 +478,9 @@ Settings discovery and a plugin adapter's `models()` both return.
 - Writing: `settings::change_catalogue` (behind `change_settings`) edits the
   Settings document and the listings together. It writes `config.toml`
   before replacing `model-listings.json`, then applies and records the
-  change. Publication finishes under the configuration lock if the caller
+  change. A listing-only change or a save that leaves the owner’s settings
+  unchanged preserves the configuration file and its comments. Publication
+  finishes under the configuration lock if the caller
   disconnects. The gateway matches listing rows by catalogue key, provider
   ID and upstream model ID. It omits a matched row from the file while it
   sets nothing of its own and the save names it as neither the owner's
@@ -563,9 +588,13 @@ Settings discovery and a plugin adapter's `models()` both return.
   `reasoning_effort`; `off` without a switch field is sent as the level
   `EffortParameters::off_level()`: `off_level` where set, else `none`).
   Only llama-swap's `meta.llamaswap` reader (`read_llama_swap_meta`,
-  `settings/model_listing.rs`) sets `off_level`: to the listing's spelling of
-  `off` in `reasoning_levels`, where the block gives `reasoning_key` and no
-  `reasoning_toggle`. `read_openrouter` sets no `effort_parameters`.
+  `settings/model_listing.rs`) sets `off_level`: to the listing's trimmed
+  spelling of the level in `reasoning_levels` that matches `off` or `none`
+  case-insensitively (the last such, where several do), where the block
+  gives `reasoning_key` and no `reasoning_toggle` and `reasoning` is not
+  `false`. `reasoning: false` sets `effort` to `Some(EffortCapability::None)`
+  and no `effort_parameters`, whatever `reasoning_key`, `reasoning_toggle`
+  or `reasoning_levels` say. `read_openrouter` sets no `effort_parameters`.
 - Output limit: `OutputLimitSource::Listing` for a limit from `listed`.
 
 ### Storage
@@ -694,7 +723,9 @@ reasoning** on rows for providers that support replay.
   provider id, upstream `model_id` and protocol form. Another model's
   reasoning is dropped from history (`keep_reasoning_sent_back` in
   `turn/history.rs`). A branch copies the reasoning of each turn it copies
-  (`provider_round_reasoning` rows), so its next request carries it.
+  (`provider_round_reasoning` rows, those recorded by the branch's cut),
+  so the branch has it; whether its next request sends it is decided by
+  `keep_reasoning_sent_back` as above.
 - Reasoning kept for sending back counts in the compaction estimate and the
   context tokeniser, at a quarter of its stored length in tokens.
 - `openai-responses`: a value of `tool_rounds` or `every_request` adds
@@ -710,6 +741,30 @@ reasoning** on rows for providers that support replay.
   `null` included; on the other protocols `null` clears the model's own
   value (see
   [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation)).
+
+### Reasoning inline in the reply
+
+The Chat Completions adapter (`openai` and `openrouter` protocols;
+`swage-provider/src/inline_thinking.rs`, used from `openai.rs`) reads an
+opening `<think>…</think>` block out of the reply text as reasoning
+(`StreamChunk::Reasoning`), fresh for each response:
+
+- The text must open, after optional whitespace, with exactly `<think>`
+  (case-sensitive); the first `</think>` closes the block. Tags split
+  across stream fragments are matched. Text after the block is the reply,
+  with the line breaks after the block removed; a later `<think>` stays
+  literal. A block never closed is reasoning to the end of the stream.
+- Reasoning the server supplies in a field of its own (non-empty
+  `reasoning` or `reasoning_content`, or `reasoning_details` other than
+  null, `[]` or `{}`) turns the reading off: for a whole response, at
+  once; in a stream, only until some inline reasoning has gone out, after
+  which the reading stands and the field's reasoning is recorded too.
+- The text read out ahead of the reply (whitespace, block and the line
+  breaks after it) is kept with the reply's native reasoning as
+  `reply_opening`. Where `keep_reasoning_sent_back` keeps that reasoning,
+  `OpenAiProvider` prepends it to the assistant message's content
+  (`OpenAiContent::opened_by`), so the request carries the block as the
+  server sent it; where it is dropped, the content goes without it.
 
 ### Supplied reasoning
 
@@ -779,7 +834,10 @@ sets none (see agents-and-permissions.md).
 `ProviderConfig::with_short_replies` (set in `startup.rs` from
 `EntryServing`) carries it, and the Responses adapter sends
 `text: {"verbosity": "low"}` where it is true; no other adapter sends a
-reply-length preference.
+reply-length preference. Config validation refuses `short_replies = true`
+(`false` and unset are accepted) on a row whose provider protocol is not
+`openai-responses` (`Protocol::carries_short_replies`), at
+`models.entries.<id>.capabilities.short_replies`.
 
 ## Provider credentials
 
@@ -938,6 +996,18 @@ API key inline in `value`:
 Replace the placeholder. The response's `reference` is used verbatim for
 `api_key_secret_ref`. Create echoes the submitted value in `revealed_value`;
 keep that response out of logs and reports.
+
+`POST /api/secrets/generate` (`GenerateSecretRequest`: `name`,
+`material_kind`, `owner_kind`, `scope_kind`, `scope_id?`, `length?`,
+`metadata?`) generates a managed secret and answers `201` with a
+`SecretResponse`. `length` is the total length, default 32; above 1024
+(`MAX_GENERATED_SECRET_LENGTH`) it is refused with `validation_error`
+("generated secret length must be at most 1024 characters"), and below the
+kind's minimum it is raised to it. By `material_kind`: `token`,
+`provider_key`, `channel_token`, `device_credential` and `plugin_secret` are
+`swg-` and lower-case hex (minimum 20); `password` is `Pw!` and hex
+(minimum 19); `totp_secret` is base32 with no prefix (minimum 20). Any
+other kind is refused.
 
 ### Codex auth store registration
 
@@ -1428,10 +1498,16 @@ supplied in the request. The `queue_drained` event names that turn, and
 message ID. A request that turn refuses ends it `failed`, with
 `failure_message` saying why:
 
-- Refused at admission, or by an inbound hook that refuses: the message is
-  kept on the failed turn, and `request_recorded` carries it; read it in
-  `GET /api/conversations/<id>` (`ConversationDetail.messages`).
-- Vetoed by a plugin's `message_inbound` hook: the message is deleted
+- Refused at admission, or blocked by an inbound hook from the gateway's
+  hook registry (`InboundRefusal::Refused`, which also covers attachments the
+  turn's provider does not accept): the message is
+  kept on the failed turn, and `request_recorded` carries it; read it from
+  the thread `queue_drained.thread_id` names: `GET /api/threads/{id}`
+  (`ConversationThreadDetail`). `GET /api/conversations/<id>`
+  (`ConversationDetail.messages`) reads the root thread alone, so it holds
+  a request refused on a branch only when that branch is the root.
+- Vetoed by a plugin hook the turn's revision attaches at `message_inbound`
+  (`InboundRefusal::Vetoed`): the message is deleted
   (`messages_removed` names its `id`), and a platform-origin message saying
   the request was refused and not kept stands for it on the failed turn.
 
@@ -1447,6 +1523,21 @@ or validated `structured_output` when available. Handle failure and
 cancellation events as well. For recorded state and results, poll
 `GET /api/turns/<turn_id>`. The socket delivers live events and may miss
 events sent while it is disconnected.
+
+### `swage run` and approvals
+
+`swage run` streams one turn's reply to stdout. When the gateway sends
+`ApprovalRequired`, it stops and exits `1` with this on stderr
+(`cli/run.rs`); reply text already printed stays on stdout:
+
+```text
+Error: Approval required: <prompt>
+  Call: <tool_name> <arguments as compact JSON>
+Open <gateway URL>/conversations/<conversation id> in Swage to review and answer.
+```
+
+The `Call:` line is absent without a tool name, and carries the name alone
+without arguments. The turn waits in that conversation for the answer.
 
 ## Build and test commands
 
@@ -1650,7 +1741,9 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     definition (its tools and model fixed; `instructions` replace the
     definition's for that turn, and only without them is the
     `prompts.memory_curator` draw recorded) and answers `PluginTurnReply`
-    `{session_id, turn_id, reply, tool_calls[{name, arguments, succeeded}]}`.
+    `{session_id, turn_id, reply, tool_calls[{name, arguments, succeeded}]}`
+    (from `list_tool_calls_by_turn`: the stored arguments, masked against
+    registered secret values at `create_tool_call`).
     The answer's session, turn and pages must match the turn's record. A
     second call, or a turn whose path runs a hook or step of the same
     plugin, is refused; the turn is marked awaited by the plugin
@@ -1706,7 +1799,9 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   `tool_call`, `turn_start` and `turn_end`. Use an installed, serving
   plugin's declared hook at that point, at most once per plugin and point.
   Modes are `observe`, `rewrite` and `veto` in ascending order. The requested
-  mode must be at or below the declared mode. `function` (`[a-z][a-z0-9_]*`,
+  mode must be at or below the declared mode. At `turn_start` and
+  `turn_end` only `observe` is accepted, whatever the manifest declares
+  (`turn_graph.rs` refuses the graph otherwise). `function` (`[a-z][a-z0-9_]*`,
   unique at the point) makes the position a shared function: candidates
   are the serving packages whose `variant_of` lists
   `hooks.<point>.<function>` and whose declared mode the attachment's
@@ -1741,12 +1836,22 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   `PluginSlot::hook` records each hook's outcome: `plugin_hook_failed`
   (entity the plugin; `point`, `location`, `revision`, `turn_id`,
   `reason`) when the handler cannot be reached, throws, is terminated or
-  is stopped mid-run, and `plugin_hook_answer_unused` (`problem`) for an
-  unusable answer; at a `function` position, `plugin_hook_admitted` only
-  once the handler has run, otherwise `plugin_hook_skipped` with `reason`
-  (no serving package, plugin switched off, host not begun, a failed
-  reload, or the turn stopped before the isolate took the call; on Stop
-  the invocation is interrupted and still awaited). Every outcome but a
+  is stopped, and `plugin_hook_answer_unused` (`problem`) for an
+  unusable answer. The Stop reasons of `plugin_hook_failed`: "the turn
+  was stopped before the handler started" (a directly attached hook, the
+  stop token already cancelled or `PluginError::CancelledBeforeStart`);
+  "the turn was stopped while the handler ran: {error}"; and "the turn
+  was stopped as the handler answered, so its answer was not applied"
+  (an `Ok` answer discarded, its rewrite or veto unused). A hook future
+  dropped before its outcome (`UnsettledHook`, as when a `tool_call`
+  hook's dispatch is dropped on cancellation) records `plugin_hook_failed`
+  with "the call it served was stopped before the hook came to an
+  outcome". At a `function` position, `plugin_hook_admitted` only once
+  the handler has run, otherwise `plugin_hook_skipped` with `reason` (no
+  serving package, "the session's variant could not be chosen: {error}"
+  when `select_hook` fails, plugin switched off, host not begun, a failed
+  reload, or "the turn was stopped" before the isolate took the call; on
+  Stop the invocation is interrupted and still awaited). Every outcome but a
   used answer continues the event. `turn_end` hooks are resolved without
   the turn's stop token; `coordinate_turn` holds them in `TurnEnd` for its
   caller (`process_turn_with_composition_and_focus`), which tells them of
@@ -1764,7 +1869,13 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   where they were not yet resolved), and `execute_delegation` calls it
   once it has settled the child, as it does after the agent runs. A child
   dropped with its parent is told by `RegisteredChild`'s cleanup when that
-  cleanup records it cancelled.
+  cleanup records it cancelled. Not told: a child whose
+  `append_message` of its delegated history fails before `assemble`
+  (`execute_delegation` returns with `observe_end` still `None` after
+  `fail_turn`); and, at shutdown (`shutdown_active_turns`: turns
+  interrupted, then `plugin_invocations.stop()`), an end hook admitted
+  after the stop is refused by `begin_with_stop` with "the gateway is
+  shutting down" and recorded `plugin_hook_failed`, its handler not run.
 - A branch is `{id, from, steps}`. `from` is the live succession step's ID.
   A branch has exactly one step, also in `succession`. Branch IDs must be
   unique, and step IDs must be unique across live and branch steps.
@@ -1917,6 +2028,13 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
   `browser.snapshot_priority` in
   [Experimentation controls](agents-and-permissions.md#experimentation-controls)).
 - Output still over the limit is cut at the tail.
+- A page with no accessibility content (`PreparedSnapshot::has_page_content`
+  false) is read with `read_dom_snapshot` and rendered flat
+  (`render_dom_snapshot`): one `- role "name" state ref=` line per node,
+  cut at the tail by `tail_truncate` with
+  `... (snapshot truncated - full snapshot saved)`; no subtree is elided,
+  nothing is protected, and `browser.snapshot_priority` is neither drawn
+  nor checked.
 
 ### Knowledge base
 
@@ -2057,8 +2175,9 @@ defined once as `swage_protocol::plugin::ReturnedImage` and published in
   the escaped quotes of an envelope's preview). A result
   replayed as `REDACTED_SECRET` carries no images, and an image whose path
   now holds a registered secret is left out.
-- In the main agent loop only (a turn-graph tool step returns its result
-  as text; a slot or hook handler's `swage.callTool` is refused by
+- In the main agent loop only (the turn graph has no tool step of its own:
+  a step after tool dispatch adds images through `settle_hooked_result`, as
+  above; a slot or hook handler's `swage.callTool` is refused by
   `SlotHost`), `Agent::carry_recent_result_images` runs on the assembled context
   before the compaction threshold check (where `AgentConfig.reads_images` is
   false — `turn_reads_images`, the routed model answering no — the context
@@ -2112,7 +2231,7 @@ a non-truncated stream is reported inline and the artefact file is removed.
 With screenshots enabled, `browser_act` can capture the page after a click,
 selection or scroll. It skips capture after typing. The executor identifies
 registered secrets it resolved (`GatewayToolContext::is_resolved_secret`).
-A secret the tool typed is kept for the page's lifetime (`PageSession::typed_secrets`), and a
+A secret the tool typed is kept for the page's lifetime (`SiteGate::typed_secrets`, held through `PageSession.sites`), and a
 capture is discarded when the browser's own DOM snapshot
 (`DOMSnapshot.captureSnapshot`, which page scripts cannot change) holds it
 in any string, before or after the capture. The snapshot covers in-process
@@ -2122,8 +2241,10 @@ process (a cross-site `iframe`, `frame`, `object`, `embed` or
 the capture (`snapshot_may_hold`), as does a snapshot that cannot be
 taken. Every browser tool writes the full accessibility snapshot
 as `snapshot.txt`, named by the result's `full_snapshot`, only when the
-returned snapshot was elided or cut; otherwise the result is inline with no
-artefact. `url_fetch` keeps every successfully fetched body
+returned snapshot was elided or cut; otherwise the snapshot is inline with
+no full-snapshot artefact. `browser_act` still calls `write_screenshot`
+after `click`, `select` and `scroll` (not `type`), so an inline snapshot can
+come with a screenshot artefact. `url_fetch` keeps every successfully fetched body
 whole, whatever its size — `raw-body.html` for HTML, `raw-body.txt` for
 other text — and reports the artefact even when the body fits inline.
 
@@ -2240,14 +2361,15 @@ registers as built in) is refused at install, the refusal naming the tool.
 and `[graph]` (the steps and hooks it places in the turn graph; see the
 turn graph's placement rules). `[limits]`: `heap_mib` (default 64, at least 4) and
 `continuous_execution_secs` (default 5); an isolate crossing one is
-terminated, recorded as `plugin_terminated`, and restarts on its next call.
+terminated, recorded as `plugin_terminated` (metadata `serving`, `reason`; a reply control's also `control` and `invocation_id`, with `serving` = `reply control {control}`), and restarts on its next call.
 `[process]`: `command` (relative to the package), `args`, `idle_secs`
 (default 300); a process plugin provides tools only. The gateway tells a
 process why it stops (`PluginProcessStopReason`): `session_closed`,
 `idle`, `gateway_stopping`, `superseded` (a newer revision installed),
-`removed` (the plugin removed) or `boundary_changed` (the session's turns
-now run under another sandbox boundary; the process starts again under
-it).
+`removed` (the plugin removed) or `boundary_changed` (checked in
+`ProcessPlugin::invoke_tool`: at the next tool call, a serving process
+whose boundary differs from the call's is stopped and one is started under
+the call's boundary).
 
 Host grants (`HostGrant`) and the functions they add to `swage`; a function
 whose grant is absent is not defined:
@@ -2257,6 +2379,7 @@ whose grant is absent is not defined:
 | `tools` | `swage.callTool(name, arguments)`; a name any plugin provides is refused with `HostCapabilityError` (`GatewayPluginHost::call_tool`), from a tool handler and a reply control alike |
 | `model` | `swage.complete({ messages, model?, max_tokens?, temperature? })`, recorded as `plugin_completion` |
 | `context` | `swage.context(request)` |
+| `run_turn` | `swage.runTurn({ message, instructions? })`: one agent turn in the session the plugin's slot was invoked for, as that session's agent, recorded as the session's own. A manifest with this grant and no slot is refused; only the memory curator's host serves it, any other answering `HostCapabilityError` "this host runs no turns" |
 
 Slot and hook hosts refuse `swage.callTool` with `HostCapabilityError` even
 when the plugin has the `tools` grant.
@@ -2489,7 +2612,7 @@ A host without a single catalogue model uses the section defaults.
 Provider adapter calls also use those defaults.
 
 `plugin::reply_control::invoke` runs the handler on a spawned task, so a
-dropped request does not end it. The handler receives `{ content, text }`
+dropped request does not end it. The handler receives `{ message_id, content, text }` (the stored reply's id and content, and the submitted text)
 and the context. `swage.callTool` runs on the reply's session with its
 registry, grants, deny list, sandbox and location checks; a call needing
 approval or reaching an ungranted location asks in the conversation as the

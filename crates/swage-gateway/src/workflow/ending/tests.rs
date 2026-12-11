@@ -744,7 +744,7 @@ async fn a_failed_run_closes_started_entries_and_provider_rounds() {
     assert_eq!(
         terminal["per_route"]["routed"],
         serde_json::json!({
-            "spent": 7, "remaining": null, "closing_remaining": null, "usage_unavailable_calls": 1
+            "spent": 7, "remaining": 13, "closing_remaining": 4, "usage_unavailable_calls": 0
         })
     );
     let settled = journal
@@ -758,7 +758,7 @@ async fn a_failed_run_closes_started_entries_and_provider_rounds() {
         projected.agent_call.unwrap().usage,
         WorkflowCallUsage::RecordedSpend {
             tokens: 7,
-            incomplete: true,
+            incomplete: false,
         }
     );
     let round = storage
