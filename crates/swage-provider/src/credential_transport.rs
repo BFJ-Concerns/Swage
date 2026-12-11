@@ -202,7 +202,7 @@ mod tests {
     fn a_key_in_the_address_over_http_is_exposed_without_a_configured_key() {
         for base_url in [
             "http://models.example.com/v1?key=not-a-real-key-at-all",
-            "http://models.example.com/proxy/not-a-real-key-at-all/v1",
+            "http://models.example.com/proxy/not-a-real-key-0123/v1",
             "http://models.example.com/v1?api_key=not-real1",
             "http://models.example.com/proxy/Not-Real1/v1",
             "http://models.example.com/proxy/abcdefghijklmnop/v1",

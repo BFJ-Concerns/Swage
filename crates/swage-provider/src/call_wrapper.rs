@@ -709,26 +709,28 @@ fn protected_header(name: &HeaderName) -> bool {
 /// whole of a credential header.
 const SHORTEST_MASKED: usize = 8;
 
-/// The path segments of [`SHORTEST_MASKED`] bytes or more that providers'
-/// own APIs route by, and so are never a key. Nothing else in a path can be
-/// told from a key — a key may be any word — so every other segment of that
-/// length is treated as one.
-const ROUTE_WORDS: &[&str] = &[
-    "completions",
-    "deployments",
-    "embeddings",
-    "endpoints",
-    "inference",
-    "locations",
-    "messages",
-    "projects",
-    "publishers",
-    "responses",
-];
+/// The longest word a path segment that [`reads_as_words`] may hold. A
+/// generated key is a run of characters with no separators, so a run this
+/// long or longer is taken for one even when it is all letters.
+const LONGEST_PATH_WORD: usize = 15;
+
+/// Whether a path `segment` reads as words — letters only, joined by `-`,
+/// `_` or `.`, none longer than [`LONGEST_PATH_WORD`] — as the routes
+/// providers' APIs and their deployments are named by (`responses`,
+/// `generate`, `my-deployment`). A generated key carries a digit or a
+/// symbol, or runs longer than a word, so such a segment is not taken for
+/// one.
+fn reads_as_words(segment: &str) -> bool {
+    segment.split(['-', '_', '.']).all(|word| {
+        !word.is_empty()
+            && word.len() <= LONGEST_PATH_WORD
+            && word.bytes().all(|byte| byte.is_ascii_alphabetic())
+    })
+}
 
 /// What in a provider's configured `address` may be a key: its user and
-/// password, each query value, and each path segment that is not one of
-/// [`ROUTE_WORDS`], as written and decoded — each of at least
+/// password, each query value, and each path segment that does not read as
+/// words ([`reads_as_words`]), as written and decoded — each of at least
 /// [`SHORTEST_MASKED`] bytes, as every credential masked is. Whoever
 /// records the address masks these as a wrapper's view does.
 pub fn address_credentials(address: &str) -> Vec<String> {
@@ -750,7 +752,7 @@ pub fn address_credentials(address: &str) -> Vec<String> {
         .path_segments()
         .into_iter()
         .flatten()
-        .filter(|segment| !ROUTE_WORDS.contains(&segment.to_ascii_lowercase().as_str()));
+        .filter(|segment| !reads_as_words(segment));
     let values = url
         .query()
         .into_iter()
@@ -1684,6 +1686,41 @@ mod tests {
             assert!(
                 !echoed.contains(path_key) && !echoed.contains(query_key),
                 "{echoed}"
+            );
+        }
+    }
+
+    /// A path segment that reads as words names a route or a deployment,
+    /// not a key: it is masked nowhere, and a keyless endpoint reached by
+    /// it over plain HTTP carries no credential. A segment with a digit, a
+    /// symbol or a word longer than a word runs is still taken for a key.
+    #[test]
+    fn a_path_of_words_holds_no_key() {
+        for address in [
+            "http://models.example.net:11434/api/generate",
+            "http://models.example.net/v1/response",
+            "https://example.openai.azure.com/openai/deployments/my-deployment-name",
+            "https://models.example.net/serving-endpoints/anthropic",
+        ] {
+            assert_eq!(address_credentials(address), Vec::<String>::new(), "{address}");
+            assert!(
+                crate::credential_transport::PlaintextExposure::of_request(address, false)
+                    .is_none(),
+                "{address}"
+            );
+            assert_eq!(
+                mask_address_credentials("generate a response", address),
+                "generate a response"
+            );
+        }
+        for (address, key) in [
+            ("http://models.example.net/proxy/abcdefghijklmnop/v1", "abcdefghijklmnop"),
+            ("http://models.example.net/proxy/sk-key-12345678/v1", "sk-key-12345678"),
+            ("http://models.example.net/proxy/key+value~here/v1", "key+value~here"),
+        ] {
+            assert!(
+                address_credentials(address).contains(&key.to_owned()),
+                "{address}"
             );
         }
     }

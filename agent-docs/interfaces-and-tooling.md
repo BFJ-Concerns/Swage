@@ -2652,8 +2652,9 @@ masked, as written or with JSON escapes standing for their characters
 (`call_wrapper::credential_values`, `redact`): credential headers, the
 address's user and password as written and decoded, and
 `address_credentials` of the configured address `send` is given — each
-query value, and each path segment that is not one of the providers' route
-words (`ROUTE_WORDS`: `deployments`, `completions` and the like), of at
+query value, and each path segment that does not read as words
+(`reads_as_words`: letters joined by `-`, `_` or `.`, none longer than
+`LONGEST_PATH_WORD` (15) bytes, as `deployments` or `my-deployment`), of at
 least `SHORTEST_MASKED` (8) bytes —
 which `request_destination`, `failure_text`, a successful reply's JSON
 (`http::reply_json`), each streamed event's name and data

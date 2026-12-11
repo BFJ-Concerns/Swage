@@ -2325,8 +2325,9 @@ Known transport credential values are masked in the wrapper's view,
 including matches split across network chunks and ones a JSON string
 writes with escapes: the provider's key, the
 user and password in its address, and in the address you configured each
-query value and each path segment other than the words providers' APIs
-route by (`deployments`, `completions` and the like), which are also masked wherever the address is
+query value and each path segment that holds a digit or a symbol, or a
+run of letters longer than a word (a segment that reads as words, such as
+`deployments` or `my-deployment`, is a route, not a key), which are also masked wherever the address is
 recorded or a reply or error repeats them. A value shorter than eight bytes — a
 placeholder key such as `EMPTY` or `ollama` — is too short to mask safely,
 since ordinary text matches it: it is withheld as the credential header it
