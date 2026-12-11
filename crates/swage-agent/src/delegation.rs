@@ -236,6 +236,8 @@ pub struct DelegatedAssembly {
     pub compaction_summariser: Option<Arc<dyn crate::compaction::CompactionSummariser>>,
     /// The steps the embedder serves after each of the child's model calls.
     pub model_call_steps: Option<Arc<dyn crate::model_call::ModelCallSteps>>,
+    /// A reason to fail the turn when a required step record cannot be kept.
+    pub required_step_failure: Option<Arc<std::sync::OnceLock<String>>>,
 }
 
 impl DelegationExecutor {
@@ -549,6 +551,9 @@ impl DelegationExecutor {
             }
             if let Some(steps) = assembled.model_call_steps {
                 builder = builder.model_call_steps(steps);
+            }
+            if let Some(failure) = assembled.required_step_failure {
+                builder = builder.required_step_failure(failure);
             }
             if let Some(ref registry) = self.hook_registry {
                 builder = builder.hook_registry(registry.clone());
@@ -1017,6 +1022,7 @@ mod tests {
                 observe_end: None,
                 compaction_summariser: None,
                 model_call_steps: None,
+                required_step_failure: None,
             })
         }
     }

@@ -299,18 +299,26 @@ async fn settle_result_images(
                     recorded_part["images"][index] = entry.clone();
                 }
             }
-            let paths = outgoing
-                .iter()
-                .zip(inline)
-                .filter(|(entry, inline)| *inline && entry.get("not_attached").is_none())
-                .filter_map(|(entry, _)| entry["path"].as_str())
-                .collect::<Vec<_>>();
+            let mut notes = Vec::new();
+            let mut paths = Vec::new();
+            for (index, (entry, inline)) in outgoing.iter().zip(inline).enumerate() {
+                if !inline {
+                    continue;
+                }
+                if let Some(reason) = entry["not_attached"].as_str() {
+                    notes.push(format!("Image {} was not attached: {reason}.", index + 1));
+                } else if let Some(path) = entry["path"].as_str() {
+                    paths.push(path);
+                }
+            }
             if !paths.is_empty() {
-                let paths = paths.join(", ");
+                notes.push(format!("Images saved by this step: {}", paths.join(", ")));
+            }
+            if !notes.is_empty() {
+                let notes = notes.join("\n");
                 for result in [&mut *part, recorded_part] {
                     let content = result["content"].as_str().unwrap_or_default();
-                    result["content"] =
-                        Value::String(format!("{content}\nImages saved by this step: {paths}"));
+                    result["content"] = Value::String(format!("{content}\n{notes}"));
                 }
             }
             outgoing.retain(|entry| entry.get("not_attached").is_none());
@@ -319,29 +327,6 @@ async fn settle_result_images(
         }
     }
     saved_any
-}
-
-/// The step can inspect the image it received, but its audit record only
-/// needs the saved reference. Keep other message fields intact.
-pub(super) fn strip_recorded_result_image_data(value: &mut Value) {
-    let Some(messages) = value.get_mut("messages").and_then(Value::as_array_mut) else {
-        return;
-    };
-    for message in messages {
-        let Some(parts) = message.get_mut("tool_replay").and_then(Value::as_array_mut) else {
-            continue;
-        };
-        for part in parts
-            .iter_mut()
-            .filter(|part| part["type"] == "tool_result")
-        {
-            if let Some(images) = part.get_mut("images").and_then(Value::as_array_mut) {
-                for image in images.iter_mut().filter_map(Value::as_object_mut) {
-                    image.remove("data");
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -368,12 +353,7 @@ mod image_tests {
             "content": "picture",
             "images": [{ "data": data, "path": "", "media_type": "image/png" }],
         }] }] });
-        let mut input_record = value.clone();
-        strip_recorded_result_image_data(&mut input_record);
-        assert!(!input_record.to_string().contains(data));
-        assert!(value.to_string().contains(data));
-
-        let mut recorded = input_record;
+        let mut recorded = value.clone();
         assert!(settle_result_images(&context, &[], &mut value, &mut recorded).await);
         let part = &recorded["messages"][0]["tool_replay"][0];
         let path = part["images"][0]["path"].as_str().unwrap();
@@ -381,5 +361,82 @@ mod image_tests {
         assert!(part["content"].as_str().unwrap().contains(path));
         assert!(!recorded.to_string().contains(data));
         assert_eq!(value, recorded);
+    }
+    #[tokio::test]
+    async fn a_model_step_accounts_for_an_image_that_could_not_be_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let unavailable = dir.path().join("unavailable");
+        std::fs::write(&unavailable, "a file, so no output can be written here").unwrap();
+        let context = SerializableToolContext {
+            agent_id: "agent".into(),
+            session_id: Uuid::new_v4().to_string(),
+            working_directory: unavailable,
+            tool_output_directory: None,
+            allowed_paths: vec![],
+            user_info: None,
+            call_id: None,
+            turn_id: Some(Uuid::new_v4()),
+        };
+        let data = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADAAAAAAAAAAA=";
+        let mut value = json!({ "messages": [{ "tool_replay": [{
+            "type": "tool_result",
+            "content": "picture",
+            "images": [{ "data": data, "path": "", "media_type": "image/png" }],
+        }] }] });
+        let mut recorded = value.clone();
+
+        assert!(settle_result_images(&context, &[], &mut value, &mut recorded).await);
+
+        let result = &value["messages"][0]["tool_replay"][0];
+        assert_eq!(result["images"], json!([]));
+        assert!(
+            result["content"]
+                .as_str()
+                .unwrap()
+                .contains("Image 1 was not attached: it could not be saved")
+        );
+        let audit = &recorded["messages"][0]["tool_replay"][0];
+        assert_eq!(audit["content"], result["content"]);
+        assert!(audit["images"][0]["not_attached"].is_string());
+        assert!(!recorded.to_string().contains(data));
+    }
+
+    #[tokio::test]
+    async fn the_step_keeps_an_inherited_inline_image_in_its_audit_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = SerializableToolContext {
+            agent_id: "agent".into(),
+            session_id: Uuid::new_v4().to_string(),
+            working_directory: dir.path().to_owned(),
+            tool_output_directory: None,
+            allowed_paths: vec![],
+            user_info: None,
+            call_id: None,
+            turn_id: Some(Uuid::new_v4()),
+        };
+        let data = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADAAAAAAAAAAA=";
+        let messages = [ChatMessage::with_tool_replay(
+            swage_core::Role::User,
+            vec![swage_core::ToolReplayPart::ToolResult {
+                call_id: "call".into(),
+                content: "picture".into(),
+                is_error: false,
+                images: vec![swage_core::ToolResultImage {
+                    path: String::new(),
+                    media_type: "image/png".into(),
+                    width: Some(2),
+                    height: Some(3),
+                    data: Some(data.into()),
+                }],
+            }],
+        )];
+        let mut value = serde_json::to_value(model_request(&messages)).unwrap();
+        let mut recorded = value.clone();
+
+        assert!(!settle_result_images(&context, &messages, &mut value, &mut recorded).await);
+        assert_eq!(
+            recorded["messages"][0]["tool_replay"][0]["images"][0]["data"],
+            data
+        );
     }
 }

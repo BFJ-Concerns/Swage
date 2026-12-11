@@ -451,6 +451,7 @@ impl GatewayDelegatedContextAssembler {
         }));
         // What the steps after the child's model calls change of the calls,
         // read where the calls are dispatched.
+        let step_failures = Arc::new(crate::turn_graph::steps::StepFailurePolicy::default());
         let model_choices = crate::turn_graph::model_call::ModelChoices::default();
         let dispatcher = match &self.delegated_tools {
             Some(tools) => {
@@ -469,7 +470,7 @@ impl GatewayDelegatedContextAssembler {
                         graph_revision: active_graph.revision,
                         provider: &provider,
                         stop: Some(cancel_token),
-                        failures: None,
+                        failures: Some(&step_failures),
                     }),
                     &model_choices,
                 );
@@ -629,7 +630,7 @@ impl GatewayDelegatedContextAssembler {
                 graph_revision: active_graph.revision,
                 provider: &provider,
                 stop: Some(cancel_token),
-                failures: None,
+                failures: Some(&step_failures),
             },
         );
         let output = context_program
@@ -654,7 +655,7 @@ impl GatewayDelegatedContextAssembler {
                 variables: &session_variables,
                 tokeniser: &tokeniser,
                 stop: Some(cancel_token),
-                failures: None,
+                failures: Some(&step_failures),
             },
             elements,
             output,
@@ -707,7 +708,7 @@ impl GatewayDelegatedContextAssembler {
                 graph_revision: active_graph.revision,
                 provider: &provider,
                 stop: Some(cancel_token),
-                failures: None,
+                failures: Some(&step_failures),
             },
             &model_choices,
             &super::configuration::session_tool_output_directory(
@@ -723,6 +724,7 @@ impl GatewayDelegatedContextAssembler {
             report,
             compaction_summariser,
             model_call_steps,
+            required_step_failure: Some(step_failures.stop_reason()),
             observe_end: observe_end.take(),
         })
     }
@@ -1623,12 +1625,9 @@ impl DelegationHandler for GatewayDelegationHandler {
             &mut target_agent_config,
         );
         if existing_named_child.is_none() {
-            let directory = format!(
-                "{}{output_owner}",
-                super::configuration::DELEGATED_TOOL_OUTPUT_PREFIX
+            session_metadata[TOOL_OUTPUT_DIRECTORY_METADATA_KEY] = serde_json::Value::String(
+                super::configuration::delegated_tool_output_name(output_owner),
             );
-            session_metadata[TOOL_OUTPUT_DIRECTORY_METADATA_KEY] =
-                serde_json::Value::String(directory);
         }
         target_agent_config.tool_output_directory =
             Some(super::configuration::session_tool_output_directory(

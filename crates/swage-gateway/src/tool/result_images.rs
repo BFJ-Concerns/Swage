@@ -119,11 +119,7 @@ async fn read_named_image(ctx: &dyn ToolContext, path: &str) -> Result<Vec<u8>, 
 }
 
 fn read_regular_file(path: PathBuf) -> Result<Vec<u8>, String> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
-    let file = options.open(&path).map_err(|error| match error.kind() {
+    let file = open_resolved_image(&path).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => "no file is there to read".to_owned(),
         _ => format!("it could not be opened: {error}"),
     })?;
@@ -139,6 +135,18 @@ fn read_regular_file(path: PathBuf) -> Result<Vec<u8>, String> {
         .read_to_end(&mut bytes)
         .map_err(|error| format!("it could not be read: {error}"))?;
     Ok(bytes)
+}
+
+#[cfg(unix)]
+fn open_resolved_image(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let root = std::path::Path::new("/");
+    let relative = path.strip_prefix(root).map_err(std::io::Error::other)?;
+    swage_tool::result_images::open_image_beneath(root, relative)
+}
+
+#[cfg(not(unix))]
+fn open_resolved_image(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
 }
 
 /// Save `image` among the call's tool output, answering the absolute path
@@ -256,6 +264,43 @@ mod tests {
                 .as_str()
                 .is_some_and(|path| path.ends_with("image-1.png"))
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_checked_image_cannot_be_redirected_by_a_replaced_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let screenshots = workspace.join("screenshots");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&screenshots).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(screenshots.join("shot.png"), png()).unwrap();
+        std::fs::write(outside.join("shot.png"), png()).unwrap();
+        let ctx = context(&workspace);
+        let resolved = resolve_context_path(&ctx, "screenshots/shot.png").unwrap();
+
+        std::fs::rename(&screenshots, workspace.join("previous")).unwrap();
+        std::os::unix::fs::symlink(outside, screenshots).unwrap();
+
+        assert!(read_regular_file(resolved.path).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_traversable_directory_need_not_be_listable_to_read_an_image() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let screenshots = dir.path().join("screenshots");
+        std::fs::create_dir(&screenshots).unwrap();
+        std::fs::write(screenshots.join("shot.png"), png()).unwrap();
+        std::fs::set_permissions(&screenshots, std::fs::Permissions::from_mode(0o100)).unwrap();
+
+        let result = read_named_image(&context(dir.path()), "screenshots/shot.png").await;
+        // Restore directory listing so the test directory can be cleaned up.
+        std::fs::set_permissions(&screenshots, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(result.unwrap(), png());
     }
 
     /// A named pipe in place of a named image is refused without waiting

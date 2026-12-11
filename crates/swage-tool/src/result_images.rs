@@ -178,10 +178,10 @@ pub fn recorded_result_images(result: &Value) -> Vec<ToolResultImage> {
 }
 
 /// Give `image` its bytes from the copy the host saved among the tool output
-/// under `tool_output_root`, where its path, every link in it resolved,
-/// still lies there and holds an image a result may carry. A path naming
-/// anything else is not a saved copy and is not read. Answers whether it
-/// could.
+/// under `tool_output_root`. On Unix the session directory, tool-output
+/// tree and image are opened through held directory descriptors without
+/// following links at those entries. Returns whether the copy holds an
+/// image that can be carried.
 pub fn load_saved_result_image(image: &mut ToolResultImage, tool_output_root: &Path) -> bool {
     let Ok(file) = open_saved_copy(Path::new(&image.path), tool_output_root) else {
         return false;
@@ -211,37 +211,11 @@ pub fn load_saved_result_image(image: &mut ToolResultImage, tool_output_root: &P
 /// replaced by a link between validation and the read.
 #[cfg(unix)]
 fn open_saved_copy(path: &Path, root: &Path) -> std::io::Result<std::fs::File> {
-    use std::ffi::CString;
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
-    use std::path::Component;
-
     fn outside() -> std::io::Error {
         std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "image is outside the tool output",
         )
-    }
-
-    fn open_at(
-        parent: &std::fs::File,
-        name: &std::ffi::OsStr,
-        flags: i32,
-    ) -> std::io::Result<std::fs::File> {
-        let name = CString::new(name.as_bytes())?;
-        // SAFETY: the name is NUL-terminated and parent is held open.
-        let fd = unsafe {
-            libc::openat(
-                parent.as_raw_fd(),
-                name.as_ptr(),
-                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: this successful open returned an owned descriptor.
-        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
     }
 
     let absolute = std::path::absolute(root)?;
@@ -270,20 +244,63 @@ fn open_saved_copy(path: &Path, root: &Path) -> std::io::Result<std::fs::File> {
             Path::new(absolute.file_name().ok_or_else(outside)?),
         )
     };
-    let mut components = output_path
-        .components()
-        .chain(relative.components())
-        .peekable();
+    open_image_beneath(base_path, &output_path.join(relative))
+}
+
+/// Open an image relative to a directory, rejecting links in the relative
+/// path. Workspace callers pass the canonical path relative to the filesystem
+/// root so a replacement after the permission check cannot redirect the read.
+#[cfg(unix)]
+pub fn open_image_beneath(base: &Path, relative: &Path) -> std::io::Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+    use std::path::Component;
+
+    fn open_at(
+        parent: &std::fs::File,
+        name: &std::ffi::OsStr,
+        flags: i32,
+    ) -> std::io::Result<std::fs::File> {
+        let name = CString::new(name.as_bytes())?;
+        // SAFETY: the name is NUL-terminated and parent is held open.
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: this successful open returned an owned descriptor.
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    // Traversal requires search permission. A directory need not be
+    // listable for its files to be readable.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let directory = libc::O_DIRECTORY | libc::O_PATH;
+    #[cfg(target_vendor = "apple")]
+    let directory = libc::O_DIRECTORY | libc::O_SEARCH;
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    let directory = libc::O_DIRECTORY;
+
+    let mut components = relative.components().peekable();
     let mut current = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(base_path)?;
+        .custom_flags(directory | libc::O_NOFOLLOW)
+        .open(base)?;
     while let Some(component) = components.next() {
         let Component::Normal(name) = component else {
-            return Err(outside());
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "image path must be relative to its root",
+            ));
         };
         let flags = if components.peek().is_some() {
-            libc::O_DIRECTORY
+            directory
         } else {
             libc::O_NONBLOCK
         };

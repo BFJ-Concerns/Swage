@@ -990,7 +990,10 @@ async fn coordinate_turn(
     // reported beside the ones that ran.
     let (active_graph, step_failures) = match step_failure_plan {
         Some(plan) => (Arc::clone(&plan.graph), Some(plan.into_policy())),
-        None => (served_graph(state, topic_id, workflow_run_id).await?, None),
+        None => (
+            served_graph(state, topic_id, workflow_run_id).await?,
+            Some(Arc::default()),
+        ),
     };
     let conversation_position = crate::plugin::conversation_position::for_turn(
         state.storage.as_ref(),

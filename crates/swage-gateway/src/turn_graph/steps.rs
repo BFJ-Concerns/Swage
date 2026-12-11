@@ -97,6 +97,7 @@ impl StepFailurePlan {
 
 /// The choices made by the caller of one reply, shared by every site it visits.
 /// A required failure settles once, and wakes runtimes that make their own rounds.
+#[derive(Default)]
 pub(crate) struct StepFailurePolicy {
     actions: BTreeMap<String, StepFailureAction>,
     stopped: Arc<OnceLock<String>>,
@@ -135,7 +136,7 @@ pub(crate) async fn record_step(
     call: StepInvocation<'_>,
     record: StepRecord<'_>,
     result: Result<Value, StepFailure>,
-) -> Option<String> {
+) -> Result<Option<String>, StepFailure> {
     let outcome = if result.is_ok() {
         "completed"
     } else {
@@ -219,10 +220,6 @@ pub(crate) async fn record_step(
         "notice": notice,
         "result": result,
     });
-    if record.site == swage_protocol::client::turn_graph::TurnSlot::ModelCall.as_str() {
-        super::model_call::strip_recorded_result_image_data(&mut metadata["input"]);
-        super::model_call::strip_recorded_result_image_data(&mut metadata["result"]);
-    }
     match secrets {
         Ok(values) => {
             swage_core::secret_masking::mask_json_strings(&mut metadata, &values);
@@ -249,10 +246,13 @@ pub(crate) async fn record_step(
     {
         // Reconstructive: the visit explains the turn, whose effects are
         // recorded separately. Write an explicit gap if the visit is lost.
-        let detail = format!(
+        let mut detail = format!(
             "{} / {} / revision {}: {error}",
             record.site, call.step.id, call.graph_revision
         );
+        if let Some(message) = notice.as_deref().filter(|_| reported) {
+            detail.push_str(&format!("\nThe step's failure was reported: {message}"));
+        }
         if let Err(gap_error) = crate::record_durability::record_reconstruction_gap(
             state.storage.as_ref(),
             Some(record.session_id),
@@ -263,24 +263,21 @@ pub(crate) async fn record_step(
         .await
         {
             tracing::error!(%gap_error, turn_id = %record.turn_id, "could not record the loss of a turn graph step");
-            let message = "The turn's step record could not be saved.".to_owned();
-            if let Some(policy) = record.failures {
-                policy.stop(message.clone());
-            }
-            if let Err(error) = state
-                .storage
-                .record_turn_failure_message(record.turn_id, &message)
-                .await
+            let message = "The turn's step record could not be saved.";
+            if let Some(policy) = record.failures
+                && !record
+                    .cancellation
+                    .is_some_and(CancellationToken::is_cancelled)
             {
-                tracing::error!(%error, turn_id = %record.turn_id, "could not record the turn's step persistence failure");
+                policy.stop(message.to_owned());
             }
-            return Some(message);
+            return Err(StepFailure::told(detail, message).for_step(&call.step.id));
         }
     }
     if let (Some(policy), Some(message)) = (policy, stopped) {
         policy.stop(message);
     }
-    notice
+    Ok(notice)
 }
 
 /// Why a step failed: the whole account its record keeps, and, where the
@@ -692,9 +689,9 @@ impl StepRunner {
             session_id: self.session_id,
             turn_id: self.serving.turn_id,
             site: self.site,
-            implementation: implementation.clone(),
-            fallback: fallback.clone(),
-            input: given.clone(),
+            implementation,
+            fallback,
+            input: given,
             failures: self.failures.clone(),
             cancellation: self.serving.stop.clone(),
             result: Err(StepFailure::host(
@@ -715,26 +712,13 @@ impl StepRunner {
                 (Err(failure.clone()), Err(failure))
             }
         };
-        if let Some(owned) = &mut pending.0 {
-            owned.result = recorded.clone();
-        }
-        let notice = record_step(
-            &self.state,
-            call,
-            StepRecord {
-                session_id: self.session_id,
-                turn_id: self.serving.turn_id,
-                site: self.site,
-                implementation: implementation.as_deref(),
-                fallback: fallback.as_deref(),
-                input: Some(&given),
-                failures: self.failures.as_deref(),
-                cancellation: self.serving.stop.as_ref(),
-            },
-            recorded,
-        )
-        .await;
-        pending.0 = None;
+        let mut owned = pending.0.take().expect("the step record is pending");
+        owned.result = recorded;
+        // Once the write starts it owns settlement, even if Stop drops
+        // this wait. The pending guard handles only the earlier decode.
+        let notice = tokio::spawn(owned.write()).await.map_err(|error| {
+            StepFailure::host(format!("could not join the step record write: {error}"))
+        })??;
         if let Err(failure) = &mut result {
             failure.notice = notice;
         }
@@ -745,8 +729,7 @@ impl StepRunner {
 /// A step that ran and whose record is still to be written. Dropped while
 /// armed — its turn stopped, and the future taking the step's value dropped
 /// with it, as a Stop drops a tool's dispatch — it writes the record on its
-/// own, with what was taken of the value by then. The record's write may
-/// itself have been under way, so a record written then can stand twice.
+/// own. Once the write starts, its task owns the record through completion.
 struct PendingStepRecord(Option<OwnedStepRecord>);
 
 struct OwnedStepRecord {
@@ -773,27 +756,31 @@ impl Drop for PendingStepRecord {
             tracing::warn!(turn_id = %owned.turn_id, step = %owned.step.id, "a stopped step's record could not be written: no runtime");
             return;
         };
-        std::mem::drop(runtime.spawn(async move {
-            record_step(
-                &owned.state,
-                StepInvocation {
-                    graph_revision: owned.graph_revision,
-                    step: &owned.step,
-                },
-                StepRecord {
-                    session_id: owned.session_id,
-                    turn_id: owned.turn_id,
-                    site: owned.site,
-                    implementation: owned.implementation.as_deref(),
-                    fallback: owned.fallback.as_deref(),
-                    input: Some(&owned.input),
-                    failures: owned.failures.as_deref(),
-                    cancellation: owned.cancellation.as_ref(),
-                },
-                owned.result,
-            )
-            .await;
-        }));
+        std::mem::drop(runtime.spawn(owned.write()));
+    }
+}
+
+impl OwnedStepRecord {
+    async fn write(self) -> Result<Option<String>, StepFailure> {
+        record_step(
+            &self.state,
+            StepInvocation {
+                graph_revision: self.graph_revision,
+                step: &self.step,
+            },
+            StepRecord {
+                session_id: self.session_id,
+                turn_id: self.turn_id,
+                site: self.site,
+                implementation: self.implementation.as_deref(),
+                fallback: self.fallback.as_deref(),
+                input: Some(&self.input),
+                failures: self.failures.as_deref(),
+                cancellation: self.cancellation.as_ref(),
+            },
+            self.result,
+        )
+        .await
     }
 }
 
@@ -843,7 +830,8 @@ mod tests {
             },
             Ok(json!({"result": "done"})),
         )
-        .await;
+        .await
+        .unwrap();
         let events = storage.list_audit_events().await.unwrap();
         let gap = events
             .iter()
@@ -852,6 +840,62 @@ mod tests {
         assert_eq!(gap.entity_id, turn_id.to_string());
         assert_eq!(gap.metadata["record"], "turn graph step");
         assert!(gap.metadata["error"].as_str().unwrap().contains("example"));
+    }
+
+    #[tokio::test]
+    async fn losing_the_audit_and_its_gap_fails_a_running_turn_but_preserves_stop() {
+        use swage_protocol::client::turn_graph::{TurnSlot, TurnStep};
+
+        let root = tempfile::tempdir().unwrap();
+        let storage = Arc::new(crate::test_support::MockStorage::new());
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage.clone(),
+            Arc::new(crate::test_support::MockProvider::new(Vec::new())),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            root.path().to_owned(),
+        );
+        storage.fail_audit_writes();
+        let step = TurnStep {
+            id: "example".into(),
+            slot: TurnSlot::ModelCall,
+            position: StepPosition::Before,
+            filler: StepFiller::Builtin,
+            placed_by: None,
+        };
+
+        for stopped in [false, true] {
+            let policy = StepFailurePolicy::default();
+            let cancellation = CancellationToken::new();
+            if stopped {
+                cancellation.cancel();
+            }
+            let error = record_step(
+                &state,
+                StepInvocation {
+                    graph_revision: 1,
+                    step: &step,
+                },
+                StepRecord {
+                    session_id: Uuid::new_v4(),
+                    turn_id: Uuid::new_v4(),
+                    site: "model_call",
+                    implementation: None,
+                    fallback: None,
+                    input: None,
+                    failures: Some(&policy),
+                    cancellation: Some(&cancellation),
+                },
+                Ok(json!({"result": "done"})),
+            )
+            .await
+            .unwrap_err();
+            let message = Some("The turn's step record could not be saved.");
+            assert_eq!(error.reason(), message);
+            assert_eq!(policy.stopped(), if stopped { None } else { message });
+        }
     }
 
     /// A turn stopped while a step's value is being taken — its future

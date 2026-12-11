@@ -338,12 +338,16 @@ pub(super) fn managed_scratch_workspace(
         .join(session_id.to_string())
 }
 
-pub(super) const DELEGATED_TOOL_OUTPUT_PREFIX: &str = "delegation-";
+const DELEGATED_TOOL_OUTPUT_PREFIX: &str = "delegation-";
+
+pub(crate) fn delegated_tool_output_name(owner: Uuid) -> String {
+    format!("{DELEGATED_TOOL_OUTPUT_PREFIX}{owner}")
+}
 
 /// A delegated child receives its own output directory before its session
 /// opens. The stored directory name is relative to the managed root so
 /// reaching the same data root by another path keeps the child's output.
-pub(super) fn session_tool_output_directory(
+pub(crate) fn session_tool_output_directory(
     config_root: &Path,
     scope: &ScopeLocation,
     session_id: Uuid,
