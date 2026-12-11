@@ -71,6 +71,7 @@ impl Agent {
         );
         let outcome = self
             .handle_approval_gate(
+                AgentError::ToolQuestionTimedOut,
                 execution,
                 question.subject,
                 Some(question.tool_name),

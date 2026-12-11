@@ -443,6 +443,14 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
+- A detached delegation's result reaches its parent's conversation as soon
+  as the parent can be told, instead of waiting for the conversation's next
+  turn. One that ends while the parent is working, a delegated child
+  included, is attached to the parent's reply as a delegation notice when
+  that turn ends; one whose result arrives later, after further replies,
+  is delivered at once and attached to the first reply that went out after
+  the child ended. A reply could give only the child's state at launch,
+  so a finished child stood as pending with nothing to correct it.
 - A tool call cut short by a Stop says in the conversation what it had
   already done, live and after reload, and later turns are told the same.
   This holds for a call a plugin or a Python program makes, whose card and

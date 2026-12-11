@@ -447,6 +447,7 @@ pub trait TurnQueueStore: Send + Sync {
     async fn enqueue_delegation_continuation(
         &self,
         parent_turn_id: Uuid,
+        reason: &str,
         input: NewQueuedTurnInput,
     ) -> Result<QueuedTurnInput, StorageError>;
     /// What became of the API request queued under this reserved turn ID,
@@ -804,8 +805,13 @@ pub trait TurnStore: Send + Sync {
 
     async fn get_turn(&self, id: Uuid) -> Result<Option<Turn>, StorageError>;
     /// Interrupt a live turn while retaining any delegation it was waiting on.
-    async fn interrupt_turn_for_shutdown(&self, id: Uuid) -> Result<(), StorageError> {
-        self.update_turn_state(id, TurnState::Interrupted).await
+    async fn interrupt_turn_for_shutdown(
+        &self,
+        id: Uuid,
+        reason: &str,
+    ) -> Result<(), StorageError> {
+        self.end_turn_with_reason(id, TurnState::Interrupted, reason)
+            .await
     }
     /// List all turns for a thread ordered by created_at ascending.
     async fn list_turns_by_thread(&self, thread_id: Uuid) -> Result<Vec<Turn>, StorageError>;
@@ -821,6 +827,23 @@ pub trait TurnStore: Send + Sync {
     async fn list_child_turns(&self, parent_turn_id: Uuid) -> Result<Vec<Turn>, StorageError>;
     /// Update a turn's state, preserving a terminal state once recorded.
     async fn update_turn_state(&self, id: Uuid, state: TurnState) -> Result<(), StorageError>;
+    /// Keep the cause with the terminal state of a turn that is still open.
+    async fn end_turn_with_reason(
+        &self,
+        id: Uuid,
+        state: TurnState,
+        reason: &str,
+    ) -> Result<(), StorageError> {
+        if matches!(state, TurnState::Failed | TurnState::Interrupted)
+            && self
+                .get_turn(id)
+                .await?
+                .is_some_and(|turn| !turn.state.is_terminal())
+        {
+            self.record_turn_failure_message(id, reason).await?;
+        }
+        self.update_turn_state(id, state).await
+    }
     /// Fail a turn still open, with `reason` as its failure message unless an
     /// earlier one stands, in one write: the turn never reads failed without
     /// why, and a write that cannot keep the reason leaves the turn open.
@@ -2800,6 +2823,7 @@ mod tests {
         async fn enqueue_delegation_continuation(
             &self,
             _: Uuid,
+            _: &str,
             _: NewQueuedTurnInput,
         ) -> Result<QueuedTurnInput, StorageError> {
             unimplemented!()
