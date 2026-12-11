@@ -1887,15 +1887,14 @@ impl Agent {
             .provider_withdrawal
             .clone()
             .unwrap_or_else(|| request.cancellation_token.clone());
-        swage_provider::attribution::COMPLETION_ATTRIBUTION
-            .scope(
-                attribution,
-                swage_provider::withdrawal::within(
-                    withdrawal,
-                    self.run_turn_streaming(request, event_tx),
-                ),
-            )
-            .await
+        Box::pin(swage_provider::attribution::COMPLETION_ATTRIBUTION.scope(
+            attribution,
+            swage_provider::withdrawal::within(
+                withdrawal,
+                self.run_turn_streaming(request, event_tx),
+            ),
+        ))
+        .await
     }
 
     async fn run_turn_streaming(
