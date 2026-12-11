@@ -79,30 +79,107 @@ impl ApprovalWaiter {
     }
 }
 
+/// An item on a conversation view's ordered outbound queue. Carrying
+/// subscription changes in the same FIFO as replayed and live frames ensures a
+/// `subscribe` or `unsubscribe` takes effect at its acknowledgement and never
+/// re-filters frames already queued ahead of it.
+#[derive(Debug, Clone)]
+pub(crate) enum ViewFrame {
+    Event(Box<ServerEvent>),
+    Subscribe(Vec<String>),
+    Unsubscribe(Vec<String>),
+}
+
+impl ViewFrame {
+    pub(crate) fn event(event: ServerEvent) -> Self {
+        Self::Event(Box::new(event))
+    }
+}
+
+enum SessionSender {
+    Events(mpsc::UnboundedSender<ServerEvent>),
+    View(mpsc::UnboundedSender<ViewFrame>),
+}
+
+impl SessionSender {
+    fn send(&self, event: ServerEvent) -> bool {
+        match self {
+            Self::Events(tx) => tx.send(event).is_ok(),
+            Self::View(tx) => tx.send(ViewFrame::event(event)).is_ok(),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Events(tx) => tx.is_closed(),
+            Self::View(tx) => tx.is_closed(),
+        }
+    }
+}
+
 /// A session's attached views and the turn it is running, as they were told
 /// of it.
 #[derive(Default)]
 pub(crate) struct SessionListeners {
-    senders: Vec<mpsc::UnboundedSender<ServerEvent>>,
+    senders: Vec<SessionSender>,
     running_turn: Option<RunningTurn>,
 }
+
+const DEFAULT_MAX_REPLAY_BYTES: usize = 16 * 1024 * 1024;
+const REPLAY_TRUNCATED_NOTICE: &str =
+    "[Output omitted from live replay due to size; reload after turn completes for full result]";
 
 /// What a session's views have been sent since its running turn opened, in
 /// the order sent: what a view attached now is sent first, so that it holds
 /// the turn from its start. Consecutive pieces of text are kept as one.
+/// Retained bytes are bounded so large tool loops cannot exhaust gateway memory.
 struct RunningTurn {
     turn_id: Uuid,
     frames: Vec<ServerEvent>,
+    retained_bytes: usize,
+    max_bytes: usize,
 }
 
 impl RunningTurn {
-    fn keep(&mut self, event: &ServerEvent) {
+    fn new(turn_id: Uuid) -> Self {
+        Self::with_limit(turn_id, DEFAULT_MAX_REPLAY_BYTES)
+    }
+
+    fn with_limit(turn_id: Uuid, max_bytes: usize) -> Self {
+        Self {
+            turn_id,
+            frames: Vec::new(),
+            retained_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn keep(&mut self, event: &ServerEvent, secrets: &[String]) {
         if let (Some(ServerEvent::Token { content: kept }), ServerEvent::Token { content }) =
             (self.frames.last_mut(), event)
         {
-            kept.push_str(content);
-        } else {
-            self.frames.push(event.clone());
+            if self.retained_bytes.saturating_add(content.len()) <= self.max_bytes {
+                let before = kept.len();
+                kept.push_str(content);
+                if !secrets.is_empty() {
+                    swage_core::secret_masking::mask_record_text(kept, secrets);
+                }
+                self.retained_bytes = self
+                    .retained_bytes
+                    .saturating_sub(before)
+                    .saturating_add(kept.len());
+            }
+            return;
+        }
+        let mut kept_event = event.clone();
+        let mut est = estimate_event_bytes(&kept_event);
+        if self.retained_bytes.saturating_add(est) > self.max_bytes {
+            compact_event_for_replay(&mut kept_event);
+            est = estimate_event_bytes(&kept_event);
+        }
+        if self.retained_bytes.saturating_add(est) <= self.max_bytes {
+            self.retained_bytes += est;
+            self.frames.push(kept_event);
         }
     }
 
@@ -119,6 +196,53 @@ impl RunningTurn {
             | ServerEvent::Cancelled { turn_id } => *turn_id == self.turn_id,
             _ => false,
         }
+    }
+}
+
+fn estimate_json_bytes(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Null => 4,
+        serde_json::Value::Bool(_) => 5,
+        serde_json::Value::Number(n) => n.to_string().len(),
+        serde_json::Value::String(s) => s.len() + 2,
+        serde_json::Value::Array(items) => 2 + items.iter().map(estimate_json_bytes).sum::<usize>(),
+        serde_json::Value::Object(map) => {
+            2 + map
+                .iter()
+                .map(|(k, v)| k.len() + 4 + estimate_json_bytes(v))
+                .sum::<usize>()
+        }
+    }
+}
+
+fn estimate_event_bytes(event: &ServerEvent) -> usize {
+    match event {
+        ServerEvent::Token { content } => content.len(),
+        ServerEvent::ToolStart {
+            tool,
+            arguments,
+            summary,
+            ..
+        } => {
+            tool.len()
+                + estimate_json_bytes(arguments)
+                + summary.as_ref().map_or(0, String::len)
+                + 64
+        }
+        ServerEvent::ToolEnd { tool, result, .. } => tool.len() + estimate_json_bytes(result) + 64,
+        _ => 128,
+    }
+}
+
+fn compact_event_for_replay(event: &mut ServerEvent) {
+    match event {
+        ServerEvent::ToolEnd { result, .. } => {
+            *result = serde_json::Value::String(REPLAY_TRUNCATED_NOTICE.to_owned());
+        }
+        ServerEvent::ToolStart { arguments, .. } => {
+            *arguments = serde_json::Value::String(REPLAY_TRUNCATED_NOTICE.to_owned());
+        }
+        _ => {}
     }
 }
 
@@ -600,7 +724,7 @@ impl AppState {
             .entry(session_id)
             .or_default()
             .senders
-            .push(sender);
+            .push(SessionSender::Events(sender));
     }
 
     /// Attach a view to a session: tell it that it holds the conversation
@@ -612,6 +736,28 @@ impl AppState {
         &self,
         session_id: Uuid,
         sender: mpsc::UnboundedSender<ServerEvent>,
+        channels: Vec<String>,
+    ) {
+        self.attach_session_sender(session_id, SessionSender::Events(sender), channels)
+            .await;
+    }
+
+    /// Same as [`Self::attach_view`] for a WebSocket connection whose outbound
+    /// FIFO also carries subscription changes behind already-queued frames.
+    pub(crate) async fn attach_view_channel(
+        &self,
+        session_id: Uuid,
+        sender: mpsc::UnboundedSender<ViewFrame>,
+        channels: Vec<String>,
+    ) {
+        self.attach_session_sender(session_id, SessionSender::View(sender), channels)
+            .await;
+    }
+
+    async fn attach_session_sender(
+        &self,
+        session_id: Uuid,
+        sender: SessionSender,
         channels: Vec<String>,
     ) {
         let mut listeners = self.session_listeners.lock().await;
@@ -635,35 +781,35 @@ impl AppState {
     }
 
     /// Deliver an event to every view attached to the session, and keep it
-    /// with the running turn's frames while a turn runs. The same lock
-    /// covers a view's attachment, so a view attached while the turn runs is
-    /// sent each of its frames once.
+    /// with the running turn's frames while a turn runs. Events are masked
+    /// against the registered secret values before being retained so that
+    /// rotating or revoking a secret mid-turn cannot expose a value that the
+    /// original socket masked. The same lock covers a view's attachment, so a
+    /// view attached while the turn runs is sent each of its frames once.
     pub async fn send_to_session(&self, session_id: Uuid, event: &ServerEvent) {
+        let event =
+            crate::answer_masking::mask_server_event(self.storage.as_ref(), event.clone()).await;
+        let secrets = self.storage.registered_secret_values().current();
         let mut listeners = self.session_listeners.lock().await;
         let session = listeners.entry(session_id).or_default();
-        if let ServerEvent::QueueRestored { inputs, .. } = event {
+        if let ServerEvent::QueueRestored { inputs, .. } = &event {
             for input in inputs {
                 self.turn_followers.requeued(input.id);
             }
         }
         if let ServerEvent::QueueDrained { turn_id, .. }
-        | ServerEvent::TurnStarted { turn_id, .. } = event
+        | ServerEvent::TurnStarted { turn_id, .. } = &event
         {
-            session.running_turn = Some(RunningTurn {
-                turn_id: *turn_id,
-                frames: Vec::new(),
-            });
+            session.running_turn = Some(RunningTurn::new(*turn_id));
         }
         if let Some(turn) = &mut session.running_turn {
-            if turn.closed_by(event) {
+            if turn.closed_by(&event) {
                 session.running_turn = None;
             } else {
-                turn.keep(event);
+                turn.keep(&event, &secrets);
             }
         }
-        session
-            .senders
-            .retain(|sender| sender.send(event.clone()).is_ok());
+        session.senders.retain(|sender| sender.send(event.clone()));
         if session.senders.is_empty() && session.running_turn.is_none() {
             listeners.remove(&session_id);
         }
@@ -1062,6 +1208,34 @@ mod tests {
             None,
         );
         assert!(state.approval_channels.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn running_turn_bounds_retained_replay_bytes_for_large_tool_results() {
+        let mut turn = RunningTurn::with_limit(Uuid::new_v4(), 512);
+        let huge = "x".repeat(4_096);
+        turn.keep(
+            &ServerEvent::ToolEnd {
+                admitted_as: None,
+                execution: None,
+                call_id: "call-big".into(),
+                tool: "shell".into(),
+                result: serde_json::json!({ "output": huge }),
+                status: "success".into(),
+                duration_ms: 1,
+                truncated: false,
+                total_bytes: None,
+                parent_call_id: None,
+            },
+            &[],
+        );
+
+        assert!(turn.retained_bytes <= 512);
+        assert_eq!(turn.frames.len(), 1);
+        assert!(matches!(
+            &turn.frames[0],
+            ServerEvent::ToolEnd { result, .. } if result == REPLAY_TRUNCATED_NOTICE
+        ));
     }
 }
 

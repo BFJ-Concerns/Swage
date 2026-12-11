@@ -544,3 +544,69 @@ async fn a_view_s_heartbeat_is_not_activity() {
     assert!(state.active_connections.lock().await.contains(&session_id));
     server.abort();
 }
+
+/// Rotating or revoking a secret while a turn is running cannot expose a
+/// credential that was masked when the original socket received the frame.
+#[tokio::test(flavor = "multi_thread")]
+async fn reconnecting_after_secret_rotation_never_reveals_a_masked_credential() {
+    let (state, session_id, _root) = state_with_session().await;
+    let old_secret = "old-live-credential-999";
+    state
+        .storage
+        .registered_secret_values()
+        .replace(vec![old_secret.into()]);
+
+    let turn_id = Uuid::new_v4();
+    state
+        .send_to_session(
+            session_id,
+            &ServerEvent::TurnStarted {
+                turn_id,
+                thread_id: Uuid::new_v4(),
+                client_id: None,
+            },
+        )
+        .await;
+    state
+        .send_to_session(session_id, &token(&format!("Token {old_secret} here.")))
+        .await;
+    state
+        .send_to_session(
+            session_id,
+            &ServerEvent::ToolEnd {
+                admitted_as: None,
+                execution: None,
+                call_id: "call-1".into(),
+                tool: "shell".into(),
+                result: serde_json::json!({ "output": format!("Bearer {old_secret}") }),
+                status: "success".into(),
+                duration_ms: 1,
+                truncated: false,
+                total_bytes: None,
+                parent_call_id: None,
+            },
+        )
+        .await;
+
+    // Rotate the secret so the registry no longer holds the old value.
+    state
+        .storage
+        .registered_secret_values()
+        .replace(vec!["new-rotated-credential-000".into()]);
+
+    let (view, mut events) = mpsc::unbounded_channel();
+    state
+        .attach_view(session_id, view, vec!["tools".into()])
+        .await;
+
+    let frames = drain(&mut events);
+    let serialised = serde_json::to_string(&frames).unwrap();
+    assert!(
+        !serialised.contains(old_secret),
+        "replayed frames must not expose the rotated credential: {serialised}"
+    );
+    assert!(
+        serialised.contains("[REDACTED_SECRET]"),
+        "replayed frames keep the redaction marker: {serialised}"
+    );
+}

@@ -15,7 +15,9 @@ use crate::state::AppState;
 #[cfg(test)]
 use axum::http::StatusCode;
 pub(crate) use dispatch::discover_available_for_session;
+#[cfg(test)]
 pub(crate) use dispatch::dispatch_client_message;
+pub(crate) use dispatch::dispatch_client_message_on_view;
 pub(crate) use dispatch::{activate_message_skill, classify_gateway_error};
 #[cfg(test)]
 use tokio::sync::{Mutex, mpsc};
