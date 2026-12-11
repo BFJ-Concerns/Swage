@@ -839,7 +839,7 @@
             "type": "object"
           },
           {
-            "description": "Subscribe to one or more observability channels by name.\n\nRecognised names are `\"context\"`, `\"tools\"` and `\"retry\"`. The gateway\nignores unknown names and acknowledges each request with `Subscribed`.",
+            "description": "Subscribe to one or more observability channels by name.\n\nRecognised names are `\"context\"`, `\"tools\"` and `\"retry\"`. The gateway\nignores unknown names and acknowledges each request with `Subscribed`.\nThe channels carry what is sent after that acknowledgement; a view\nthat wants them from its first frame names them at the upgrade\n([`ConversationSocketQuery`]).",
             "properties": {
               "channels": {
                 "items": {
@@ -909,6 +909,19 @@
             "required": [
               "type",
               "name"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The view's answer to the gateway's `heartbeat`, sent as soon as that\nframe is read. It asks for nothing: being heard is its whole effect.",
+            "properties": {
+              "type": {
+                "const": "heartbeat",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
             ],
             "type": "object"
           }
@@ -1495,6 +1508,19 @@
           "created_at",
           "last_activity"
         ],
+        "type": "object"
+      },
+      "ConversationSocketQuery": {
+        "description": "The query a view's socket address carries, beside whatever admits the\nsocket: `…/ws?channels=tools,retry`.",
+        "properties": {
+          "channels": {
+            "description": "The channels in force from the socket's first frame: their names,\njoined by commas. Absent means none. A name the gateway does not\nrecognise is ignored, as `subscribe` ignores it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "ConversationSummary": {
@@ -8601,6 +8627,98 @@
         "description": "Events sent by the server to the client over the WebSocket connection.",
         "oneOf": [
           {
+            "description": "The view holds the conversation. The first frame of every admitted\nsocket.",
+            "properties": {
+              "channels": {
+                "description": "The channels in force from this frame on: the names the\nupgrade's query gave that the gateway recognises, in the order\ngiven.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "heartbeat_interval_ms": {
+                "description": "How often the gateway sends `heartbeat` on this socket.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "running_turn_id": {
+                "description": "The turn running as the view was attached, whose replay follows\nat once. Absent where none runs.",
+                "format": "uuid",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "silence_limit_ms": {
+                "description": "How long the view hears nothing before it takes the socket for\ndead and dials again. At least three times the interval, so that\nthe gateway's own wait, one interval shorter, still outlasts a\nmissed answer.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": {
+                "const": "attached",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "channels",
+              "heartbeat_interval_ms",
+              "silence_limit_ms"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The frames that follow, up to `turn_replay_ended`, are the running\nturn from its start. The view discards what it holds of a running\nturn's output and builds it again from them.",
+            "properties": {
+              "turn_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": {
+                "const": "turn_replay_started",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "turn_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The view has the whole of the running turn so far. The turn's later\nframes are sent as they happen.",
+            "properties": {
+              "turn_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "type": {
+                "const": "turn_replay_ended",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "turn_id"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The gateway's sign that the socket still carries frames, sent every\n`heartbeat_interval_ms`. The view answers with its own `heartbeat`.",
+            "properties": {
+              "type": {
+                "const": "heartbeat",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
             "description": "A subscription request took effect on this connection.",
             "properties": {
               "channels": {
@@ -8622,7 +8740,7 @@
             "type": "object"
           },
           {
-            "description": "A token streamed from the provider.",
+            "description": "A piece of the running turn's reply text, in the order the model\nproduced it. A replay may carry several pieces as one.",
             "properties": {
               "content": {
                 "type": "string"
@@ -8639,7 +8757,7 @@
             "type": "object"
           },
           {
-            "description": "A tool call has begun execution. Correlates with a later ToolEnd via call_id.",
+            "description": "A tool call of the running turn has begun execution. The next\n`ToolEnd` carrying this `call_id` settles it.",
             "properties": {
               "arguments": true,
               "call_id": {
@@ -8993,7 +9111,7 @@
             "type": "object"
           },
           {
-            "description": "The gateway assigned a turn to this submitted request.",
+            "description": "The gateway assigned a turn to this submitted request. The turn's\nfirst frame, live and in a replay.",
             "properties": {
               "client_id": {
                 "description": "Correlates a WebSocket submission with its local request.",
@@ -9024,7 +9142,7 @@
             "type": "object"
           },
           {
-            "description": "A batch of queued messages became a turn. A view joining while\nthat turn is active receives this event before its live output.",
+            "description": "A batch of queued messages became a turn. The turn's first frame,\nlive and in a replay.",
             "properties": {
               "queued_ids": {
                 "items": {

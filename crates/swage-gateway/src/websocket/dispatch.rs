@@ -475,6 +475,10 @@ pub(crate) async fn dispatch_client_message(
                 reason,
             });
         }
+
+        // The view's answer to the gateway's heartbeat asks for nothing:
+        // being heard is its whole effect.
+        ClientEvent::Heartbeat => {}
     }
 }
 

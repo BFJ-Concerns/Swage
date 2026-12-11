@@ -15,7 +15,29 @@ import type { WorkflowRunStartedEvent } from "./WorkflowRunStartedEvent";
 /**
  * Events sent by the server to the client over the WebSocket connection.
  */
-export type ServerEvent = { "type": "subscribed",
+export type ServerEvent = { "type": "attached",
+/**
+ * The channels in force from this frame on: the names the
+ * upgrade's query gave that the gateway recognises, in the order
+ * given.
+ */
+channels: Array<string>,
+/**
+ * How often the gateway sends `heartbeat` on this socket.
+ */
+heartbeat_interval_ms: number,
+/**
+ * How long the view hears nothing before it takes the socket for
+ * dead and dials again. At least three times the interval, so that
+ * the gateway's own wait, one interval shorter, still outlasts a
+ * missed answer.
+ */
+silence_limit_ms: number,
+/**
+ * The turn running as the view was attached, whose replay follows
+ * at once. Absent where none runs.
+ */
+running_turn_id?: string | null, } | { "type": "turn_replay_started", turn_id: string, } | { "type": "turn_replay_ended", turn_id: string, } | { "type": "heartbeat" } | { "type": "subscribed",
 /**
  * Recognised channels from this request, in the order requested.
  */
