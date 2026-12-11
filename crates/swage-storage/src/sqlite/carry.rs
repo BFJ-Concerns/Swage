@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha384};
 use swage_core::StorageError;
 
 use super::release_steps::{DataRoot, Release, Step};
@@ -130,7 +130,7 @@ struct Rebuilt {
     main_after_recovery: Option<StoreDigest>,
 }
 
-type StoreDigest = [u8; 32];
+type StoreDigest = [u8; 48];
 
 #[derive(PartialEq, Eq)]
 struct StoreContents {
@@ -191,7 +191,7 @@ impl StoreFile {
             return Err(changed());
         }
         file.rewind()?;
-        let mut hash = Sha256::new();
+        let mut hash = Sha384::new();
         let mut buffer = [0; 8192];
         let mut contents = file.take(stamp.len);
         loop {

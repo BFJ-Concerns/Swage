@@ -1200,3 +1200,63 @@ fn serving_evidence_keeps_partial_output_and_distinguishes_same_model_on_two_pro
         .is_empty()
     );
 }
+
+#[tokio::test]
+async fn polling_does_not_expose_a_success_while_its_audit_is_pending() {
+    use swage_storage::model::{NewTurn, TurnState};
+
+    let (state, session_id) = crate::test_support::make_state_with_session(vec![]).await;
+    let thread = state
+        .storage
+        .list_by_session(session_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let turn = state
+        .storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: thread.agent_id,
+            state: TurnState::Processing,
+            user_input: None,
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let events = crate::turn_queue::deliver_turn_to_session(&state, session_id, turn.id).await;
+    state
+        .storage
+        .update_turn_state(turn.id, TurnState::Completed)
+        .await
+        .unwrap();
+
+    let poll = || async {
+        let response = super::get_turn(
+            axum::extract::State(state.clone()),
+            crate::error::Path(turn.id),
+        )
+        .await
+        .unwrap();
+        serde_json::from_value::<super::TurnPollResponse>(body_json(response).await).unwrap()
+    };
+
+    assert_eq!(poll().await.state, TurnStateView::Processing);
+    state
+        .storage
+        .force_turn_failure(turn.id, "audit failed")
+        .await
+        .unwrap();
+    let relay = state
+        .turn_event_deliveries
+        .lock()
+        .await
+        .remove(&turn.id)
+        .unwrap();
+    drop(events);
+    let delivery = relay.lock().await.take().unwrap();
+    delivery.finish().await.unwrap();
+
+    let outcome = poll().await;
+    assert_eq!(outcome.state, TurnStateView::Failed);
+    assert_eq!(outcome.failure_message.as_deref(), Some("audit failed"));
+}

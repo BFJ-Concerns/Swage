@@ -3112,62 +3112,30 @@ the snapshot could not be read.
 
 ### Follow one submission
 
-A client that is not a view of the conversation submits and follows one
-request on its own WebSocket (`swage_protocol::client::turn_follow`;
-schema `TurnFollowRequest`, `TurnFollowEvent` in the client contract;
-served by `websocket/turn_follow.rs`). Any number may be open on one
-conversation, and none refuses or is refused by the conversation socket.
+Each client can follow its own submission on a WebSocket while a browser
+views the same conversation. The client contract defines
+`TurnFollowRequest` and `TurnFollowEvent`.
 
-1. Open `ws://<gateway>/api/turns/follow` (`wss://` over TLS), admitted as
-   any socket to the gateway is.
-2. Send one text frame, `{"type":"submit","request":{…}}`, where
-   `request` is the `SubmitTurnRequest` body `POST /api/turns` takes and is
-   judged as that route judges it. The gateway reads no other frame.
-3. Read `TurnFollowEvent` frames, in this order, all about this
-   submission: `accepted` (`turn_id`, `thread_id`, `state` `pending` or
-   `queued`) or `not_accepted` (`error`, an `ApiErrorBody`; nothing
-   follows); `started` when its turn opens (none for a submission removed
-   from the queue before it ran); `token` (`content`),
-   `approval_required` (`approval`, an `ApprovalSummary`) and
-   `approval_settled` (`approval_id`, `decision` or `null` where nobody
-   answered) as it runs; last `ended` (`outcome`, the `TurnPollResponse`
-   that `GET /api/turns/{turn_id}` answers from then on). The gateway then
-   closes the stream.
+1. Open `ws://<gateway>/api/turns/follow` (`wss://` over TLS), using the
+   gateway's usual WebSocket admission.
+2. Read `ready` and keep its `turn_id`. Send one JSON text frame with
+   `type: "submit"` and a `request` in the shape of `SubmitTurnRequest`.
+   The submission uses the same unattended policy as `POST /api/turns`.
+3. Read `accepted` with the thread and submission state, or `not_accepted`
+   with the API error. After acceptance, `started` marks execution and
+   `requeued` reports a return to the queue during admission. A submission
+   discarded before execution receives no `started` frame.
+4. Read masked `token` frames and any `incomplete` reason. The stream ends
+   with `ended` and its settled `TurnPollResponse`, or `record_lost` and
+   an audit error.
 
-The follower is registered before the submission is opened or queued, so
-nothing precedes `accepted` and no output is lost. A gateway that cannot
-deliver every frame in order closes the stream; a stream closed before
-`ended` says nothing of the outcome, and the client polls
-`GET /api/turns/{turn_id}`. Closing the stream leaves the submission
-queued or running. A followed submission is attended: its questions wait
-for an answer, given in the conversation's view or with
-`POST /api/approvals/{id}`, never on the stream; a `POST /api/turns`
-submission runs unattended.
+If the stream drops before its terminal frame, poll
+`GET /api/turns/{turn_id}` using the ID from `ready`. Closing the stream
+leaves any accepted submission queued or running.
 
-### `swage run` and approvals
-
-`swage run` creates a conversation, submits on a follow stream
-(`GatewayTurnFollower::submit`, `swage-client/src/websocket.rs`) and
-streams the reply's `token` frames to stdout, so it holds no conversation
-socket. On `approval_required` it exits `1` with this on stderr
-(`cli/run.rs`); reply text already printed stays on stdout:
-
-```text
-Error: Approval required: <prompt>
-  Call: <tool_name> <arguments as compact JSON>
-Open <gateway URL>/conversations/<conversation id> in Swage to review and answer.
-```
-
-The `Call:` line is absent without a tool name, and carries the name alone
-without arguments. The turn waits in that conversation for the answer.
-Where the stream closes after `accepted` and before `ended`, the command
-polls `GET /api/turns/{turn_id}` every 250 ms until the turn has ended,
-and exits `1` with `Error: Approval required. Open <gateway
-URL>/conversations/<conversation id> in Swage to review and answer.` if a
-poll finds it `awaiting_approval`. At the ending it prints whatever of
-the recorded reply the stream had not carried. A turn that ends `completed` or
-`incomplete` exits `0`; `cancelled` and any other ending exit `1` with
-the turn's `failure_message`.
+`swage run` uses this stream. A known slash command at the start of the
+prompt activates its skill. On an incomplete reply, the command keeps the
+partial reply on stdout and reports the failure on stderr.
 
 ## Build and test commands
 

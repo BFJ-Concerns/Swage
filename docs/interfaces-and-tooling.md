@@ -108,9 +108,15 @@ in `gateway-pairings.json` in its profile directory, and the browser as its
 cookie. Nothing is asked again.
 
 `swage run` streams its own reply while a browser can view the conversation.
-If the turn needs approval, the command exits and prints the question and a
-link to the conversation. For a tool approval, it also shows the tool and its
-arguments. Open the link in Swage to answer and continue the turn.
+A prompt beginning with a known skill's slash command activates that skill.
+The run is unattended, so a tool call that needs a new approval fails without
+waiting for someone to answer. If the provider cuts a reply short, the command
+keeps the partial reply on stdout and reports the incomplete turn on stderr.
+
+Programmatic clients can open the same WebSocket at `/api/turns/follow`.
+Read the submission ID in `ready` before sending a `submit` frame. If the
+connection drops, poll `GET /api/turns/{turn_id}` with that ID to recover the
+outcome. Closing the connection leaves the accepted turn running or queued.
 
 The gate is one setting for the whole install, `[server] access`, set under
 **Settings → Security**:
