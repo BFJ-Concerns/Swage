@@ -12,7 +12,7 @@ use axum::body::{Body, to_bytes};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect};
-use axum::routing::get;
+use axum::routing::{get, post};
 use chromiumoxide::Browser;
 use chromiumoxide::cdp::browser_protocol::accessibility::{EnableParams, GetFullAxTreeParams};
 use chromiumoxide::cdp::browser_protocol::dom::BackendNodeId;
@@ -277,6 +277,7 @@ async fn browser_records_the_snapshot_policy_once_per_session() {
 struct CrossSiteFixture {
     port: u16,
     landed: Arc<std::sync::atomic::AtomicUsize>,
+    release_input: Arc<tokio::sync::Notify>,
     shutdown: CancellationToken,
 }
 
@@ -292,6 +293,7 @@ impl CrossSiteFixture {
             .expect("cross-site fixture address")
             .port();
         let counter = Arc::clone(&landed);
+        let release_input = Arc::new(tokio::sync::Notify::new());
         let land = move |body: String| {
             let counter = Arc::clone(&counter);
             async move {
@@ -343,6 +345,24 @@ impl CrossSiteFixture {
                 }),
             )
             .route(
+                "/pending-input",
+                get(|| async {
+                    Html(r#"<title>Pending input</title><main><button onclick="const req = new XMLHttpRequest(); req.open('POST', '/hold-input', false); req.send('started');">Send</button></main>"#)
+                }),
+            )
+            .route(
+                "/hold-input",
+                post({
+                    let landed = Arc::clone(&landed);
+                    let release_input = Arc::clone(&release_input);
+                    move || async move {
+                        landed.fetch_add(1, Ordering::SeqCst);
+                        release_input.notified().await;
+                        "input released"
+                    }
+                }),
+            )
+            .route(
                 "/landing",
                 get({
                     let land = land.clone();
@@ -361,6 +381,7 @@ impl CrossSiteFixture {
         Self {
             port,
             landed,
+            release_input,
             shutdown,
         }
     }
@@ -570,9 +591,9 @@ async fn a_cancelled_browser_call_keeps_the_action_that_landed_on_the_page() {
             while fixture.landed() == 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
-            // Keep polling through delivery of Chromium's input reply,
-            // during the page-settling pause that follows it.
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            // Give Chromium time to commit the fixture's response while
+            // the tool is still in its page-settling pause.
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         };
         tokio::select! {
             biased;
@@ -602,9 +623,53 @@ async fn a_cancelled_browser_call_keeps_the_action_that_landed_on_the_page() {
     assert_eq!(event.metadata["call_id"], "submit-form");
     assert_eq!(event.metadata["turn_id"], base.turn_id.unwrap().to_string());
     assert_eq!(event.metadata["target_name"], "Send");
-    assert!(event.metadata["url_after"].is_null());
+    assert_eq!(event.metadata["outcome"], "stopped");
+    assert_eq!(event.metadata["navigated"], true);
+    assert_eq!(event.metadata["url_before"], fixture.url("/form"));
+    assert!(
+        event.metadata["url_after"]
+            .as_str()
+            .unwrap()
+            .contains("localhost")
+    );
+    assert!(
+        event.summary.ends_with("127.0.0.1 (stopped)"),
+        "{}",
+        event.summary
+    );
     assert!(event.metadata["artifacts"]["full_snapshot"].is_null());
     assert_eq!(fixture.landed(), 1);
+
+    let navigate = tools
+        .iter()
+        .find(|tool| tool.name() == "browser_navigate")
+        .unwrap();
+    let snapshot = tools
+        .iter()
+        .find(|tool| tool.name() == "browser_snapshot")
+        .unwrap();
+    navigate
+        .execute(json!({"url": fixture.url("/form")}), &ctx)
+        .await
+        .unwrap();
+    snapshot.execute(json!({}), &ctx).await.unwrap();
+    let events = storage
+        .list_audit_events_by_session(session.id)
+        .await
+        .unwrap();
+    let opened = events
+        .iter()
+        .find(|event| event.event_kind == "browser_navigate")
+        .unwrap();
+    let observed = events
+        .iter()
+        .find(|event| event.event_kind == "browser_snapshot")
+        .unwrap();
+    assert!(opened.summary.starts_with("opened "));
+    assert_eq!(opened.metadata["navigated"], true);
+    assert_eq!(opened.metadata["outcome"], "completed");
+    assert!(observed.summary.starts_with("observed "));
+    assert_eq!(observed.metadata["navigated"], false);
 
     act.execute(json!({"action": "scroll", "direction": "down"}), &ctx)
         .await
@@ -621,6 +686,104 @@ async fn a_cancelled_browser_call_keeps_the_action_that_landed_on_the_page() {
         scroll.summary.starts_with("scrolled "),
         "{}",
         scroll.summary
+    );
+    let pending = navigate
+        .execute(json!({"url": fixture.url("/pending-input")}), &ctx)
+        .await
+        .unwrap();
+    let send = extract_ref_for_name(pending["output"].as_str().unwrap(), "Send").unwrap();
+    {
+        let call = act.execute(json!({"action": "click", "ref": send}), &ctx);
+        tokio::pin!(call);
+        let request_landed = async {
+            while fixture.landed() == 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            result = &mut call => panic!("the command replied while its request was held: {result:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(10), request_landed) => {
+                result.expect("Chromium delivered the input before replying to the tool");
+            }
+        }
+    }
+    let unacknowledged = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let events = storage
+                .list_audit_events_by_session(session.id)
+                .await
+                .unwrap();
+            if let Some(event) = events.into_iter().find(|event| {
+                event.event_kind == "browser_click"
+                    && event.metadata["url_before"] == fixture.url("/pending-input")
+            }) {
+                break event;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    fixture.release_input.notify_one();
+    let unacknowledged =
+        unacknowledged.expect("input is recorded even though its reply was dropped");
+    assert_eq!(unacknowledged.metadata["acknowledged"], false);
+    assert_eq!(unacknowledged.metadata["outcome"], "stopped");
+    assert!(unacknowledged.summary.starts_with("attempted to click"));
+    assert!(unacknowledged.metadata["navigated"].is_null());
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_browser_screenshot_belongs_to_the_action_before_a_queued_navigation() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().expect("temporary browser root");
+    let mut config = browser_config_with_screenshots(
+        &binary,
+        temp.path(),
+        "127.0.0.1".into(),
+        BrowserScreenshotPolicy::default(),
+    );
+    config.allow_hosts.push("localhost".into());
+    let host = FixtureBrowser::new(config);
+    let turn = Arc::new(host.turn("screenshot-session"));
+    let form_url = fixture.url("/form");
+    let form = turn.navigate(&form_url).await.unwrap();
+    let send = extract_ref_for_name(&form.output, "Send").unwrap();
+    let tools = swage_gateway::tool::browser::browser_tools(Some(Arc::clone(&turn)));
+    let act = tools
+        .iter()
+        .find(|tool| tool.name() == "browser_act")
+        .unwrap();
+    let mut ctx = swage_tool::context::MockToolContext::new("agent", "screenshot-session");
+    ctx.working_directory = temp.path().to_owned();
+    let submit = act.execute(json!({"action": "click", "ref": send}), &ctx);
+    let next = async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while fixture.landed() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the form submission reached its server");
+        turn.navigate(&form_url).await.unwrap()
+    };
+    let (submit, next) = tokio::join!(submit, next);
+    let submit = submit.unwrap();
+    assert_eq!(submit["title"], "Landing");
+    assert_eq!(next.title, "Form");
+    let path = submit["images"][0]["path"]
+        .as_str()
+        .expect("a screenshot was saved");
+    let screenshot = std::fs::read(temp.path().join(path)).unwrap();
+    let form_screenshot = turn.screenshot_after_action().await.unwrap().unwrap();
+    assert_ne!(
+        screenshot, form_screenshot,
+        "the submit screenshot shows the later form"
     );
     host.shutdown().await;
 }
@@ -2331,6 +2494,19 @@ async fn ax_typed_field_stays_masked_when_snapshot_falls_back_to_dom() {
         "DOM fallback did not keep the AX-applied mask:\n{}",
         fallback.output
     );
+    let below_fold = fallback
+        .refs
+        .values()
+        .find(|entry| entry.name == "Below fold")
+        .expect("the DOM fallback issued a ref for the off-screen button");
+    assert!(below_fold.selector.is_some());
+    let (scrolled, audit) = host
+        .turn("mask-session")
+        .scroll(None, Some(&below_fold.reference))
+        .await
+        .expect("scroll to the DOM ref");
+    assert_eq!(scrolled.title, "Reached below fold");
+    assert_eq!(audit.target.unwrap().name, "Below fold");
     host.shutdown().await;
 }
 
@@ -3084,6 +3260,14 @@ async fn fallback_mask_page() -> Html<&'static str> {
         document.querySelector('input[name="token"]').addEventListener('input', () => {
             document.querySelector('#ax-region').setAttribute('aria-hidden', 'true');
             document.querySelector('#ax-region').style.display = 'none';
+            const button = document.createElement('button');
+            button.textContent = 'Below fold';
+            button.style.marginTop = '2500px';
+            button.setAttribute('aria-hidden', 'true');
+            document.body.append(button);
+            new IntersectionObserver(([entry]) => {
+                if (entry.isIntersecting) document.title = 'Reached below fold';
+            }).observe(button);
         });
         </script>"#,
     )

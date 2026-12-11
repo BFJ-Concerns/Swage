@@ -22,18 +22,23 @@ use chromiumoxide::cdp::browser_protocol::dom::{
     BackendNodeId, DescribeNodeParams, GetDocumentParams, QuerySelectorParams, ResolveNodeParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
-    CaptureScreenshotFormat, CaptureScreenshotParams, EventNavigatedWithinDocument, FrameId,
-    GetFrameTreeParams, NavigateParams, SetLifecycleEventsEnabledParams,
+    CaptureScreenshotFormat, CaptureScreenshotParams, EventFrameNavigated,
+    EventNavigatedWithinDocument, FrameId, GetFrameTreeParams, NavigateParams,
+    SetLifecycleEventsEnabledParams,
 };
 use chromiumoxide::cdp::js_protocol::runtime::{CallArgument, CallFunctionOnParams};
 use chromiumoxide::error::CdpError;
+use chromiumoxide::listeners::EventStream;
 use chromiumoxide::{Browser, Page};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::json;
 use swage_core::ToolError;
-use swage_core::secret_masking::{REDACTED_SECRET, RegisteredSecretValues, mask_record_text};
+use swage_core::secret_masking::{
+    REDACTED_SECRET, RecordMask, RegisteredSecretValues, mask_record_text,
+    mask_record_text_with_reason,
+};
 use swage_plugin::{Held, ProcessKeeper};
 use swage_protocol::plugin::PluginProcessStopReason;
 use swage_sandbox::{ChildProcessManager, cleanup_failed_startup_process};
@@ -367,21 +372,26 @@ impl StoppedNavigation {
     /// How a refusal no call was failed with is told beside what the
     /// browser returns next.
     fn note(mut self, secrets: &[String]) -> String {
-        let url_masked = mask_browser_text(&mut self.url, secrets);
-        let host_masked = mask_browser_text(&mut self.host, secrets);
+        let url_mask = mask_record_text_with_reason(&mut self.url, secrets);
+        let withheld = if url_mask == RecordMask::Secret {
+            "The address contains a secret, so it is withheld."
+        } else {
+            "The address is withheld."
+        };
+        let host_masked = mask_record_text(&mut self.host, secrets);
         // A note offers the model only an address it can open as written:
         // masked text names no destination, and opening it would send the
         // page somewhere the note never meant.
         let nameable = if host_masked {
             Nameable::Nothing
-        } else if url_masked {
+        } else if url_mask != RecordMask::Unchanged {
             Nameable::Site
         } else {
             Nameable::Address
         };
         match self.refusal {
             SiteRefusal::Rejected(mut reason) => {
-                mask_browser_text(&mut reason, secrets);
+                mask_record_text(&mut reason, secrets);
                 format!(
                     "The page tried to go on to {} and stayed here: {reason}\n\n",
                     self.host
@@ -396,10 +406,12 @@ impl StoppedNavigation {
                     self.host, self.url
                 ),
                 Nameable::Site => format!(
-                    "The page tried to go on to {host}, nobody answered whether it might, and it stayed here. The address it tried contains a secret, so it is not shown; to ask again whether the browser may open {host}, open a page on it with browser_navigate.\n\n",
+                    "The page tried to go on to {host}, nobody answered whether it might, and it stayed here. {withheld} To ask again whether the browser may open {host}, open a page on it with browser_navigate.\n\n",
                     host = self.host
                 ),
-                Nameable::Nothing => "The page tried to go on to a site, nobody answered whether it might, and it stayed here. The site's address contains a secret, so it is not shown.\n\n".to_string(),
+                Nameable::Nothing => format!(
+                    "The page tried to go on to a site, nobody answered whether it might, and it stayed here. {withheld}\n\n"
+                ),
             },
             SiteRefusal::NoDecision => match nameable {
                 Nameable::Address => format!(
@@ -407,10 +419,12 @@ impl StoppedNavigation {
                     self.host, self.url
                 ),
                 Nameable::Site => format!(
-                    "The page tried to go on to {host} after the last action had finished, and stayed here. The address it tried contains a secret, so it is not shown; to ask whether the browser may open {host}, open a page on it with browser_navigate.\n\n",
+                    "The page tried to go on to {host} after the last action had finished, and stayed here. {withheld} To ask whether the browser may open {host}, open a page on it with browser_navigate.\n\n",
                     host = self.host
                 ),
-                Nameable::Nothing => "After the last action had finished, the page tried to go on to a site this session has not allowed, and stayed here. The site's address contains a secret, so it is not shown.\n\n".to_string(),
+                Nameable::Nothing => format!(
+                    "After the last action had finished, the page tried to go on to a site this session has not allowed, and stayed here. {withheld}\n\n"
+                ),
             },
         }
     }
@@ -494,16 +508,107 @@ pub struct BrowserActionAudit {
     pub title_after: String,
     pub target: Option<RefEntry>,
     pub navigated: bool,
+    pub(crate) screenshot: Option<CapturedScreenshot>,
 }
 
-/// Chromium has acknowledged the input command. Loading another document
-/// and reading the result are separate from the input that already ran.
+#[derive(Clone)]
+pub(crate) struct CapturedScreenshot {
+    pub bytes: Vec<u8>,
+    pub registered_values: Arc<Vec<String>>,
+}
+
+impl std::fmt::Debug for CapturedScreenshot {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("CapturedScreenshot")
+            .field("size", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the call established while it held the page. A dropped reply can
+/// leave Chromium's execution unknown even after dispatch began.
+#[derive(Default)]
 pub(crate) struct BrowserActionReceipt {
+    pub started: bool,
+    pub acknowledged: bool,
     pub url_before: Option<String>,
     pub target: Option<RefEntry>,
+    pub url_after: Option<String>,
+    pub title_after: Option<String>,
+    pub navigated: Option<bool>,
 }
 
-type ActionAcknowledged<'a> = &'a mut (dyn FnMut(BrowserActionReceipt) + Send);
+impl BrowserActionReceipt {
+    fn start(&mut self, before: Option<&str>, target: Option<&RefEntry>, secrets: &[String]) {
+        self.started = true;
+        self.url_before = before.map(str::to_owned);
+        if let Some(url) = &mut self.url_before {
+            mask_record_text(url, secrets);
+        }
+        self.target = target.cloned();
+        if let Some(target) = &mut self.target {
+            mask_ref(target, secrets);
+        }
+    }
+
+    fn observe_url(&mut self, mut url: String, navigated: Option<bool>, secrets: &[String]) {
+        mask_record_text(&mut url, secrets);
+        self.url_after = Some(url);
+        self.note_navigation(navigated);
+    }
+
+    fn note_navigation(&mut self, navigated: Option<bool>) {
+        self.navigated = self.navigated.filter(|observed| *observed).or(navigated);
+    }
+
+    fn observe(&mut self, observation: &BrowserObservation) {
+        self.url_after = Some(observation.url.clone());
+        self.title_after = Some(observation.title.clone());
+    }
+}
+
+/// A document committed while an input was in flight is evidence even
+/// when Chromium's command reply or the later snapshot is never read.
+struct ActionNavigation<'a> {
+    events: Option<EventStream<EventFrameNavigated>>,
+    receipt: &'a mut BrowserActionReceipt,
+    sites: Arc<std::sync::Mutex<SiteGate>>,
+    registered: &'a RegisteredSecretValues,
+}
+
+impl ActionNavigation<'_> {
+    fn observe_commits(&mut self) {
+        let Some(events) = self.events.as_mut() else {
+            return;
+        };
+        let mut committed = None;
+        while let Some(Some(event)) = events.next().now_or_never() {
+            if event.frame.parent_id.is_none() {
+                committed = Some(event);
+            }
+        }
+        if let Some(event) = committed {
+            // A finished snapshot owns its observed URL and title. A
+            // pending snapshot can still keep the latest committed URL.
+            self.receipt.navigated = Some(true);
+            if self.receipt.title_after.is_none() {
+                let url =
+                    event.frame.url.clone() + event.frame.url_fragment.as_deref().unwrap_or("");
+                self.receipt.observe_url(
+                    url,
+                    Some(true),
+                    &combined_secrets(&self.sites, &self.registered.current()),
+                );
+            }
+        }
+    }
+}
+
+impl Drop for ActionNavigation<'_> {
+    fn drop(&mut self) {
+        self.observe_commits();
+    }
+}
 
 pub struct BrowserHost {
     config: BrowserConfig,
@@ -838,13 +943,19 @@ impl BrowserTurn {
     /// (`hold_sites`, `open_sites`) and the address checks before they are
     /// sent.
     pub async fn navigate(&self, url: &str) -> Result<BrowserObservation, ToolError> {
-        self.navigate_with_sites(url, SiteDecisions::Keep).await
+        self.navigate_with_sites(
+            url,
+            SiteDecisions::Keep,
+            &mut BrowserActionReceipt::default(),
+        )
+        .await
     }
 
     pub(crate) async fn navigate_with_sites(
         &self,
         url: &str,
         sites: SiteDecisions,
+        receipt: &mut BrowserActionReceipt,
     ) -> Result<BrowserObservation, ToolError> {
         let parsed = parse_browser_url(url)?;
         self.ensure_navigation_is_allowed(&parsed).await?;
@@ -890,6 +1001,7 @@ impl BrowserTurn {
                     return Err(stopped.into_error("browser_navigate", &self.page_secrets(page)).before_execution());
                 }
                 let fragment_frame = previous_frame.as_ref().filter(|_| is_fragment_move);
+                receipt.start(url_before.as_deref(), None, &self.page_secrets(page));
                 let call = CallOnPage::begin(&page.sites, false);
                 let released = {
                     let mut gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
@@ -940,9 +1052,13 @@ impl BrowserTurn {
                     went.map_err(browser_error("browser_navigate", "failed to navigate"))
                         .map_err(|error| mask_browser_error(error, &self.page_secrets(page)))?;
                 }
+                receipt.acknowledged = true;
+                let landed = current_url(&page.page).await.ok();
                 if let Some(hold) = hold.as_mut() {
-                    let landed = current_url(&page.page).await.ok();
                     hold.left_kept(landed.as_deref().and_then(host_of).as_deref());
+                }
+                if let Some(landed) = landed {
+                    receipt.observe_url(landed, Some(true), &self.page_secrets(page));
                 }
                 page.refs.clear();
                 let same_document = match fragment_frame {
@@ -957,28 +1073,35 @@ impl BrowserTurn {
                     page.masked_backend_nodes.clear();
                     page.masked_selectors.clear();
                 }
-                self.observe_locked(page, BrowserActionKind::Read).await.map(|(observation, _)| observation)
-                    .map_err(|error| mask_browser_error(error, &self.page_secrets(page)))
+                let (observation, _) = self.observe_locked(page, BrowserActionKind::Read).await
+                    .map_err(|error| mask_browser_error(error, &self.page_secrets(page)))?;
+                receipt.navigated = Some(true);
+                receipt.observe(&observation);
+                Ok(observation)
             })
             .await
     }
 
     pub async fn snapshot(&self) -> Result<BrowserObservation, ToolError> {
-        self.snapshot_with_sites(SiteDecisions::Keep).await
+        self.snapshot_with_sites(SiteDecisions::Keep, &mut BrowserActionReceipt::default())
+            .await
     }
 
     pub(crate) async fn snapshot_with_sites(
         &self,
         sites: SiteDecisions,
+        receipt: &mut BrowserActionReceipt,
     ) -> Result<BrowserObservation, ToolError> {
         self.with_existing_page(
             sites,
             "browser_snapshot",
             BrowserActionKind::Read,
             async |page| {
-                self.observe_locked(page, BrowserActionKind::Read)
-                    .await
-                    .map(|(observation, _)| observation)
+                receipt.start(None, None, &[]);
+                let (observation, _) = self.observe_locked(page, BrowserActionKind::Read).await?;
+                receipt.navigated = Some(false);
+                receipt.observe(&observation);
+                Ok(observation)
             },
         )
         .await?
@@ -992,18 +1115,34 @@ impl BrowserTurn {
         &self,
         reference: &str,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        self.click_with_sites(reference, SiteDecisions::Keep, &mut |_| {})
-            .await
+        self.click_with_sites(
+            reference,
+            SiteDecisions::Keep,
+            &mut BrowserActionReceipt::default(),
+        )
+        .await
     }
 
     pub(crate) async fn click_with_sites(
         &self,
         reference: &str,
         sites: SiteDecisions,
-        acknowledge: ActionAcknowledged<'_>,
+        receipt: &mut BrowserActionReceipt,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
         self.with_existing_page(sites, "browser_act", BrowserActionKind::Action, async |page| {
-            self.act_on_ref(page, reference, acknowledge, false, |object_id| {
+            if let Some(result) = self
+                .act_on_selector_ref(
+                    page,
+                    reference,
+                    receipt,
+                    false,
+                    "(el) => { el.scrollIntoView({block:'center',inline:'center'}); if (el.form && (el.type === 'submit' || el.tagName.toLowerCase() === 'button')) el.form.submit(); else el.click(); }",
+                )
+                .await?
+            {
+                return Ok(result);
+            }
+            self.act_on_ref(page, reference, receipt, false, |object_id| {
                 CallFunctionOnParams::builder()
                     .function_declaration(
                         "function () { this.scrollIntoView({block: 'center', inline: 'center'}); this.click(); }",
@@ -1036,7 +1175,7 @@ impl BrowserTurn {
             replace,
             submit,
             SiteDecisions::Keep,
-            &mut |_| {},
+            &mut BrowserActionReceipt::default(),
         )
         .await
     }
@@ -1057,7 +1196,7 @@ impl BrowserTurn {
             replace,
             submit,
             SiteDecisions::Keep,
-            &mut |_| {},
+            &mut BrowserActionReceipt::default(),
         )
         .await
     }
@@ -1069,7 +1208,7 @@ impl BrowserTurn {
         replace: bool,
         submit: bool,
         sites: SiteDecisions,
-        acknowledge: ActionAcknowledged<'_>,
+        receipt: &mut BrowserActionReceipt,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
         let text = typed.text();
         self.with_existing_page(sites, "browser_act", BrowserActionKind::Action, async |page| {
@@ -1086,9 +1225,9 @@ impl BrowserTurn {
                 .act_on_selector_ref(
                     page,
                     reference,
-                    acknowledge,
+                    receipt,
                     true,
-                    format!(
+                    &format!(
                         "(el) => {{ el.scrollIntoView({{block:'center',inline:'center'}}); el.focus(); el.value = ({replace} ? '' : el.value) + {quoted_text}; el.dispatchEvent(new InputEvent('input', {{bubbles:true}})); el.dispatchEvent(new Event('change', {{bubbles:true}})); if ({submit} && el.form) el.form.requestSubmit(); }}"
                     ),
                 )
@@ -1097,7 +1236,7 @@ impl BrowserTurn {
                 return Ok(result);
             }
             let text_value = json!(text);
-            self.act_on_ref(page, reference, acknowledge, true, move |object_id| {
+            self.act_on_ref(page, reference, receipt, true, move |object_id| {
                 CallFunctionOnParams::builder()
                     .function_declaration(
                         "function (text, replace, submit) {
@@ -1140,8 +1279,13 @@ impl BrowserTurn {
         reference: &str,
         value: &str,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        self.select_with_sites(reference, value, SiteDecisions::Keep, &mut |_| {})
-            .await
+        self.select_with_sites(
+            reference,
+            value,
+            SiteDecisions::Keep,
+            &mut BrowserActionReceipt::default(),
+        )
+        .await
     }
 
     pub(crate) async fn select_with_sites(
@@ -1149,7 +1293,7 @@ impl BrowserTurn {
         reference: &str,
         value: &str,
         sites: SiteDecisions,
-        acknowledge: ActionAcknowledged<'_>,
+        receipt: &mut BrowserActionReceipt,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
         self.with_existing_page(sites, "browser_act", BrowserActionKind::Action, async |page| {
             let quoted_value = serde_json::to_string(value).expect("value serialises");
@@ -1157,9 +1301,9 @@ impl BrowserTurn {
                 .act_on_selector_ref(
                     page,
                     reference,
-                    acknowledge,
+                    receipt,
                     false,
-                    format!(
+                    &format!(
                         "(el) => {{ const wanted = {quoted_value}; const option = Array.from(el.options || []).find(o => o.value === wanted || o.label === wanted || o.textContent.trim() === wanted); if (!option) throw new Error('option not found: ' + wanted); el.value = option.value; el.dispatchEvent(new Event('input', {{bubbles:true}})); el.dispatchEvent(new Event('change', {{bubbles:true}})); }}"
                     ),
                 )
@@ -1168,7 +1312,7 @@ impl BrowserTurn {
                 return Ok(result);
             }
             let option_value = json!(value);
-            self.act_on_ref(page, reference, acknowledge, false, move |object_id| {
+            self.act_on_ref(page, reference, receipt, false, move |object_id| {
                 CallFunctionOnParams::builder()
                     .function_declaration(
                         "function (wanted) {
@@ -1204,8 +1348,13 @@ impl BrowserTurn {
         direction: Option<&str>,
         reference: Option<&str>,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        self.scroll_with_sites(direction, reference, SiteDecisions::Keep, &mut |_| {})
-            .await
+        self.scroll_with_sites(
+            direction,
+            reference,
+            SiteDecisions::Keep,
+            &mut BrowserActionReceipt::default(),
+        )
+        .await
     }
 
     pub(crate) async fn scroll_with_sites(
@@ -1213,55 +1362,47 @@ impl BrowserTurn {
         direction: Option<&str>,
         reference: Option<&str>,
         sites: SiteDecisions,
-        acknowledge: ActionAcknowledged<'_>,
+        receipt: &mut BrowserActionReceipt,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
         self.with_existing_page(sites, "browser_act", BrowserActionKind::Action, async |page| {
-            let url_before = current_url(&page.page).await.ok();
-            let target = if let Some(reference) = reference {
-                let entry =
-                    page.refs.get(reference).cloned().ok_or_else(|| {
-                        stale_ref_error("browser_act", reference, page.snapshot_seq)
-                    })?;
-                let object_id =
-                    resolve_object(&page.page, entry.backend_node_id, "browser_act").await?;
-                let called = page.page
-                    .execute(
-                        CallFunctionOnParams::builder()
-                            .function_declaration(
-                                "function () { this.scrollIntoView({block: 'center', inline: 'center'}); }",
-                            )
-                            .object_id(object_id)
-                            .user_gesture(true)
-                            .await_promise(true)
-                            .build()
-                            .expect("valid scroll-to-ref function"),
-                    )
-                    .await
-                    .map_err(browser_error("browser_act", "that element is no longer on the page — call browser_snapshot for the current state"))?;
-                check_action_exception(called.result.exception_details)?;
-                Some(entry)
-            } else {
-                let dir = direction.unwrap_or("down");
-                let delta = match dir {
-                    "down" => 1,
-                    "up" => -1,
-                    _ => {
-                        return Err(ToolError::InvalidParameters {
-                            name: "browser_act".to_string(),
-                            message: "direction must be \"up\" or \"down\"".to_string(),
-                        });
-                    }
-                };
-                page.page
-                    .evaluate_function(format!(
-                        "() => window.scrollBy({{top: {} * window.innerHeight * 0.9, behavior: 'instant'}})",
-                        delta
-                    ))
-                    .await
-                    .map_err(browser_error("browser_act", "failed to scroll page"))?;
-                None
+            if let Some(reference) = reference {
+                if let Some(result) = self.act_on_selector_ref(
+                    page,
+                    reference,
+                    receipt,
+                    false,
+                    "(el) => el.scrollIntoView({block:'center',inline:'center'})",
+                ).await? {
+                    return Ok(result);
+                }
+                return self.act_on_ref(page, reference, receipt, false, |object_id| {
+                    CallFunctionOnParams::builder()
+                        .function_declaration(
+                            "function () { this.scrollIntoView({block:'center',inline:'center'}); }",
+                        )
+                        .object_id(object_id)
+                        .user_gesture(true)
+                        .build()
+                        .expect("valid scroll-to-ref function")
+                }).await;
+            }
+            let delta = match direction.unwrap_or("down") {
+                "down" => 1,
+                "up" => -1,
+                _ => return Err(ToolError::InvalidParameters {
+                    name: "browser_act".to_string(),
+                    message: "direction must be \"up\" or \"down\"".to_string(),
+                }),
             };
-            self.finish_action(page, url_before, target, false, acknowledge).await
+            self.dispatch_action(page, None, receipt, false, async |page| {
+                page.evaluate_function(format!(
+                    "() => window.scrollBy({{top: {} * window.innerHeight * 0.9, behavior: 'instant'}})",
+                    delta
+                ))
+                .await
+                .map(drop)
+                .map_err(browser_error("browser_act", "failed to scroll page"))
+            }).await
         })
         .await?
         .ok_or_else(|| ToolError::ExecutionFailed {
@@ -1276,43 +1417,51 @@ impl BrowserTurn {
                 SiteDecisions::Keep,
                 "browser_act",
                 BrowserActionKind::Read,
-                async |page| {
-                    let checked = self.registered_values();
-                    if page.may_show_secret(&self.page_secrets(page)).await {
-                        return Ok(None);
-                    }
-                    let captured = page
-                        .page
-                        .screenshot(
-                            CaptureScreenshotParams::builder()
-                                .format(CaptureScreenshotFormat::Jpeg)
-                                .quality(60)
-                                .build(),
-                        )
-                        .await
-                        .map_err(browser_error(
-                            "browser",
-                            "failed to capture browser screenshot",
-                        ))?;
-                    // Checked again after the capture, so a value the page
-                    // put back meanwhile is not kept either.
-                    if page.may_show_secret(&self.page_secrets(page)).await
-                        || new_secret_values(&checked, &self.registered_values())
-                    {
-                        return Ok(None);
-                    }
-                    Ok(Some(captured))
-                },
+                async |page| self.capture_locked(page).await,
             )
             .await?
-            .flatten())
+            .flatten()
+            .map(|capture| capture.bytes))
+    }
+
+    async fn capture_locked(
+        &self,
+        page: &PageSession,
+    ) -> Result<Option<CapturedScreenshot>, ToolError> {
+        let checked = self.registered_values();
+        if page.may_show_secret(&self.page_secrets(page)).await {
+            return Ok(None);
+        }
+        let bytes = page
+            .page
+            .screenshot(
+                CaptureScreenshotParams::builder()
+                    .format(CaptureScreenshotFormat::Jpeg)
+                    .quality(60)
+                    .build(),
+            )
+            .await
+            .map_err(browser_error(
+                "browser",
+                "failed to capture browser screenshot",
+            ))?;
+        // Check again for a value that appeared while capture was in progress.
+        if page.may_show_secret(&self.page_secrets(page)).await
+            || new_secret_values(&checked, &self.registered_values())
+        {
+            return Ok(None);
+        }
+        Ok(Some(CapturedScreenshot {
+            bytes,
+            registered_values: checked,
+        }))
     }
 
     async fn act_on_ref<F>(
         &self,
         page: &mut PageSession,
         reference: &str,
-        acknowledge: ActionAcknowledged<'_>,
+        receipt: &mut BrowserActionReceipt,
         mask_target_after_action: bool,
         build_call: F,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError>
@@ -1325,55 +1474,26 @@ impl BrowserTurn {
             .get(reference)
             .cloned()
             .ok_or_else(|| stale_ref_error(tool_name, reference, page.snapshot_seq))?;
-        let url_before = current_url(&page.page).await.ok();
-        if let Some(selector) = target.selector.clone() {
-            page.page
-                .evaluate_function(format!(
-                    "() => {{ const el = document.querySelector({}); if (!el) throw new Error('element no longer exists'); el.scrollIntoView({{block:'center',inline:'center'}}); if (el.form && (el.type === 'submit' || el.tagName.toLowerCase() === 'button')) el.form.submit(); else el.click(); }}",
-                    serde_json::to_string(&selector).expect("selector serialises")
-                ))
+        let object_id = resolve_object(&page.page, target.backend_node_id, tool_name).await?;
+        self.dispatch_action(page, Some(target), receipt, mask_target_after_action, async |page| {
+            let called = page
+                .execute(build_call(object_id))
                 .await
                 .map_err(browser_error(
                     tool_name,
                     "that element is no longer on the page — call browser_snapshot for the current state",
                 ))?;
-            return self
-                .finish_action(
-                    page,
-                    url_before,
-                    Some(target),
-                    mask_target_after_action,
-                    acknowledge,
-                )
-                .await;
-        }
-        let object_id = resolve_object(&page.page, target.backend_node_id, tool_name).await?;
-        let called = page
-            .page
-            .execute(build_call(object_id))
-            .await
-            .map_err(browser_error(
-                tool_name,
-                "that element is no longer on the page — call browser_snapshot for the current state",
-            ))?;
-        check_action_exception(called.result.exception_details)?;
-        self.finish_action(
-            page,
-            url_before,
-            Some(target),
-            mask_target_after_action,
-            acknowledge,
-        )
-        .await
+            check_action_exception(called.result.exception_details)
+        }).await
     }
 
     async fn act_on_selector_ref(
         &self,
         page: &mut PageSession,
         reference: &str,
-        acknowledge: ActionAcknowledged<'_>,
+        receipt: &mut BrowserActionReceipt,
         mask_target_after_action: bool,
-        function: String,
+        function: &str,
     ) -> Result<Option<(BrowserObservation, BrowserActionAudit)>, ToolError> {
         let tool_name = "browser_act";
         let Some(target) = page.refs.get(reference).cloned() else {
@@ -1382,55 +1502,61 @@ impl BrowserTurn {
         let Some(selector) = target.selector.clone() else {
             return Ok(None);
         };
-        let url_before = current_url(&page.page).await.ok();
-        page.page
-            .evaluate_function(format!(
-                "() => {{ const el = document.querySelector({}); if (!el) throw new Error('element no longer exists'); ({})(el); }}",
+        self.dispatch_action(page, Some(target), receipt, mask_target_after_action, async |page| {
+            page.evaluate_function(format!(
+                "() => {{ const el = document.querySelector({}); if (!el) throw new Error('element no longer exists'); ({function})(el); }}",
                 serde_json::to_string(&selector).expect("selector serialises"),
-                function
             ))
             .await
+            .map(drop)
             .map_err(browser_error(
                 tool_name,
                 "that element is no longer on the page — call browser_snapshot for the current state",
-            ))?;
-        self.finish_action(
-            page,
-            url_before,
-            Some(target),
-            mask_target_after_action,
-            acknowledge,
-        )
+            ))
+        })
         .await
         .map(Some)
     }
 
-    async fn finish_action(
+    async fn dispatch_action(
         &self,
         page: &mut PageSession,
-        url_before: Option<String>,
         target: Option<RefEntry>,
+        receipt: &mut BrowserActionReceipt,
         mask_target_after_action: bool,
-        acknowledge: ActionAcknowledged<'_>,
+        command: impl AsyncFnOnce(&Page) -> Result<(), ToolError>,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
-        let secrets = self.page_secrets(page);
-        let mut receipt = BrowserActionReceipt {
-            url_before: url_before.clone(),
-            target: target.clone(),
+        let events = page.page.event_listener().await.ok();
+        let url_before = current_url(&page.page).await.ok();
+        receipt.start(
+            url_before.as_deref(),
+            target.as_ref(),
+            &self.page_secrets(page),
+        );
+        let mut navigation = ActionNavigation {
+            events,
+            receipt,
+            sites: Arc::clone(&page.sites),
+            registered: self.registered_secrets(),
         };
-        if let Some(url) = &mut receipt.url_before {
-            mask_browser_text(url, &secrets);
-        }
-        if let Some(target) = &mut receipt.target {
-            mask_ref(target, &secrets);
-        }
-        acknowledge(receipt);
+        command(&page.page).await?;
+        navigation.receipt.acknowledged = true;
         if mask_target_after_action && let Some(target) = &target {
             page.mask_ref_target(target).await;
         }
         page.settle().await;
-        self.observe_action(page, "browser_act", url_before, target)
-            .await
+        navigation.observe_commits();
+        let (observation, mut audit) = self
+            .observe_action(
+                page,
+                url_before,
+                navigation.receipt,
+                !mask_target_after_action,
+            )
+            .await?;
+        navigation.observe_commits();
+        audit.navigated = navigation.receipt.navigated.unwrap_or(false);
+        Ok((observation, audit))
     }
 
     /// The page after an action, or the refusal of a document request the
@@ -1438,10 +1564,14 @@ impl BrowserTurn {
     async fn observe_action(
         &self,
         page: &mut PageSession,
-        tool: &str,
-        mut url_before: Option<String>,
-        mut target: Option<RefEntry>,
+        url_before: Option<String>,
+        receipt: &mut BrowserActionReceipt,
+        screenshot: bool,
     ) -> Result<(BrowserObservation, BrowserActionAudit), ToolError> {
+        if let Ok(url) = current_url(&page.page).await {
+            let navigated = url_before.as_ref().map(|before| before != &url);
+            receipt.observe_url(url, navigated, &self.page_secrets(page));
+        }
         let refused = {
             let mut gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
             let running = gate.running;
@@ -1450,25 +1580,28 @@ impl BrowserTurn {
         if let Some(stopped) = refused {
             page.refs.clear();
             return Err(stopped
-                .into_error(tool, &self.page_secrets(page))
+                .into_error("browser_act", &self.page_secrets(page))
                 .after_execution());
         }
         let (observation, actual_url) =
             self.observe_locked(page, BrowserActionKind::Action).await?;
-        let navigated = url_before.as_deref() != Some(actual_url.as_str());
-        let secrets = self.page_secrets(page);
-        if let Some(url) = &mut url_before {
-            mask_browser_text(url, &secrets);
-        }
-        if let Some(target) = &mut target {
-            mask_ref(target, &secrets);
-        }
+        let navigated = url_before.as_ref().map(|before| before != &actual_url);
+        receipt.note_navigation(navigated);
+        receipt.observe(&observation);
+        let screenshot = if screenshot && self.screenshots_enabled() {
+            self.capture_locked(page)
+                .await
+                .map_err(ToolError::after_execution)?
+        } else {
+            None
+        };
         let audit = BrowserActionAudit {
-            url_before,
+            url_before: receipt.url_before.clone(),
             url_after: observation.url.clone(),
             title_after: observation.title.clone(),
-            target,
-            navigated,
+            target: receipt.target.clone(),
+            navigated: navigated.unwrap_or(false),
+            screenshot,
         };
         Ok((observation, audit))
     }
@@ -1520,8 +1653,8 @@ impl BrowserTurn {
         let mut title = current_title(&page.page).await?;
         let registered_values = self.registered_values();
         let secrets = combined_secrets(&page.sites, &registered_values);
-        mask_browser_text(&mut url, &secrets);
-        mask_browser_text(&mut title, &secrets);
+        mask_record_text(&mut url, &secrets);
+        mask_record_text(&mut title, &secrets);
         let snapshot = prepare_snapshot(
             &nodes,
             &url,
@@ -1534,8 +1667,8 @@ impl BrowserTurn {
             let nodes = read_dom_snapshot(&page.page, &page.masked_selectors).await?;
             let registered_values = self.registered_values();
             let secrets = combined_secrets(&page.sites, &registered_values);
-            mask_browser_text(&mut url, &secrets);
-            mask_browser_text(&mut title, &secrets);
+            mask_record_text(&mut url, &secrets);
+            mask_record_text(&mut title, &secrets);
             let rendered = render_dom_snapshot(
                 nodes,
                 &url,
@@ -1762,56 +1895,13 @@ fn combined_secrets(gate: &std::sync::Mutex<SiteGate>, registered: &[String]) ->
     values
 }
 
-pub(crate) fn mask_browser_text(text: &mut String, secrets: &[String]) -> bool {
-    if secrets.is_empty() {
-        return false;
-    }
-    if browser_encoding_holds_secret(text, secrets) {
-        *text = REDACTED_SECRET.to_owned();
-        return true;
-    }
-    mask_record_text(text, secrets)
-}
-
-/// Keep the original spelling unless a decode exposes a secret. The
-/// encoded substring can have different boundaries from the decoded value.
-fn browser_encoding_holds_secret(text: &str, secrets: &[String]) -> bool {
-    if !text.contains(['%', '+']) {
-        return false;
-    }
-    let mut layer = std::borrow::Cow::Borrowed(text);
-    for _ in 0..8 {
-        if layer.contains('+') {
-            let form = layer.replace('+', " ");
-            let mut decoded = percent_encoding::percent_decode_str(&form)
-                .decode_utf8_lossy()
-                .into_owned();
-            if mask_record_text(&mut decoded, secrets) {
-                return true;
-            }
-        }
-        let decoded = percent_encoding::percent_decode_str(&layer).decode_utf8_lossy();
-        if decoded == layer {
-            return false;
-        }
-        let decoded = decoded.into_owned();
-        if mask_record_text(&mut decoded.clone(), secrets) {
-            return true;
-        }
-        layer = std::borrow::Cow::Owned(decoded);
-    }
-    // Avoid unbounded decoding of page-controlled text. A still encoded
-    // field at this depth cannot be reliably shown.
-    percent_encoding::percent_decode_str(&layer).decode_utf8_lossy() != layer
-}
-
 pub(crate) fn new_secret_values(checked: &[String], current: &[String]) -> bool {
     current != checked && current.iter().any(|value| !checked.contains(value))
 }
 
 fn mask_ref(entry: &mut RefEntry, secrets: &[String]) {
-    mask_browser_text(&mut entry.name, secrets);
-    mask_browser_text(&mut entry.role, secrets);
+    mask_record_text(&mut entry.name, secrets);
+    mask_record_text(&mut entry.role, secrets);
 }
 
 fn mask_browser_error(mut error: ToolError, secrets: &[String]) -> ToolError {
@@ -1820,7 +1910,7 @@ fn mask_browser_error(mut error: ToolError, secrets: &[String]) -> ToolError {
         match inner {
             ToolError::ExecutionFailed { message, .. }
             | ToolError::InvalidParameters { message, .. } => {
-                mask_browser_text(message, secrets);
+                mask_record_text(message, secrets);
                 break;
             }
             ToolError::BeforeExecution { source }
@@ -1845,7 +1935,7 @@ fn snapshot_may_hold(
     let strings = &snapshot.strings;
     if strings
         .iter()
-        .any(|text| mask_browser_text(&mut text.clone(), secrets))
+        .any(|text| mask_record_text(&mut text.clone(), secrets))
     {
         return true;
     }
@@ -1984,9 +2074,9 @@ impl Hop {
             HopAuthority::Ask { asker, generation } => {
                 let secrets = combined_secrets(&self.gate, &self.registered_secrets.current());
                 let mut reported_host = host.clone();
-                mask_browser_text(&mut reported_host, &secrets);
+                mask_record_text(&mut reported_host, &secrets);
                 let mut reported_url = url.to_owned();
-                mask_browser_text(&mut reported_url, &secrets);
+                mask_record_text(&mut reported_url, &secrets);
                 let (reply, answer) = tokio::sync::oneshot::channel();
                 let _held = HeldSiteQuestion::begin(&self.gate);
                 let outcome = match asker.send(SiteRequest {
@@ -2791,15 +2881,16 @@ fn render_dom_snapshot(
         String::new(),
     ];
     for (index, mut node) in nodes.into_iter().enumerate() {
-        if !mask_browser_text(&mut node.name, secrets)
-            && mask_browser_text(&mut node.raw_name, secrets)
-        {
+        if node.raw_name != node.name && mask_record_text(&mut node.raw_name, secrets) {
+            // Rendering may have normalised a portion of a registered value.
             node.name = REDACTED_SECRET.to_owned();
+        } else {
+            mask_record_text(&mut node.name, secrets);
         }
         node.name = node.name.trim().to_owned();
-        mask_browser_text(&mut node.role, secrets);
+        mask_record_text(&mut node.role, secrets);
         for state in &mut node.state {
-            mask_browser_text(state, secrets);
+            mask_record_text(state, secrets);
         }
         let reference = element_reference(snapshot_seq, index + 1);
         let state = if node.state.is_empty() {
@@ -3382,11 +3473,11 @@ pub(crate) mod tests {
             "https://example.test/?token=fixture+pass%2Fword",
         ] {
             let mut address = raw.to_owned();
-            super::mask_browser_text(&mut address, &secrets);
+            super::mask_record_text(&mut address, &secrets);
             assert_eq!(address, swage_core::REDACTED_SECRET);
         }
         let mut address = "https://example.test/?token=fixture".to_owned();
-        super::mask_browser_text(&mut address, &secrets);
+        super::mask_record_text(&mut address, &secrets);
         assert_eq!(address, "https://example.test/?token=[REDACTED_SECRET]");
     }
 
@@ -3404,7 +3495,7 @@ pub(crate) mod tests {
             "%7B%20%22user%22%3A%22fixture%22%2C%20%22pass%22%3A%22password%22%7D",
         ] {
             let mut visible = text.to_owned();
-            assert!(super::mask_browser_text(&mut visible, &secrets), "{text}");
+            assert!(super::mask_record_text(&mut visible, &secrets), "{text}");
             assert!(visible.contains(swage_core::REDACTED_SECRET), "{visible}");
         }
     }
