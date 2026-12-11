@@ -396,10 +396,6 @@ mod tests {
                 .insert(choice.into(), ModelEndpointConfig::default());
             assert!(matches!(named(&config, choice), Ok(Named::Key(key)) if key == choice));
         }
-
-        fn managed_secret_key(&self) -> Result<Option<String>, String> {
-            Ok(None)
-        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
