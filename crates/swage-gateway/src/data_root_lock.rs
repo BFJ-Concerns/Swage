@@ -420,7 +420,7 @@ mod tests {
         let gateway = DataRootLock::acquire(&root).unwrap();
         let running = DataRootLock::running(&root).expect("a gateway holds it");
         drop(gateway);
-        let held = running.hold().expect("held once the gateway has stopped");
+        let held = hold_once_released(running, "held once the gateway has stopped");
         assert!(
             DataRootLock::acquire(&root).is_err(),
             "the restart holds it"
@@ -472,7 +472,7 @@ mod tests {
         );
 
         drop(held);
-        DataRootLock::acquire(&root).expect("a released root is held again");
+        acquire_once_released(&root, "a released root is held again");
     }
 
     /// A process passed the hold keeps the root held once the passing
@@ -496,18 +496,37 @@ mod tests {
 
         child.kill().unwrap();
         child.wait().unwrap();
-        // Any process this test binary forks while the hold is open shares
-        // the lock until that process execs, which closes it. Under a full
-        // threaded run another test's fork can still be on its way to exec
-        // here, so the root is released once those copies close too.
+        acquire_once_released(&root, "released when the child exits");
+    }
+
+    /// Re-acquire a root that was just released. Any process this test binary
+    /// forks while a hold is open shares the open file description's flock
+    /// until it execs, so under a full threaded run another test's fork can
+    /// keep the root held briefly after the holder drops or exits.
+    fn acquire_once_released(root: &std::path::Path, context: &str) -> DataRootLock {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            match DataRootLock::acquire(&root) {
-                Ok(_) => break,
-                Err(refused) if std::time::Instant::now() >= deadline => {
-                    panic!("released when the child exits: {refused:?}")
+            match DataRootLock::acquire(root) {
+                Ok(held) => return held,
+                Err(HoldRefused::Taken(_)) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
                 }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Err(refused) => panic!("{context}: {refused:?}"),
+            }
+        }
+    }
+
+    /// Wait out sibling forks before calling [`RunningRoot::hold`], for the
+    /// same reason as [`acquire_once_released`].
+    fn hold_once_released(running: super::RunningRoot, context: &str) -> DataRootLock {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match running.directory.try_lock() {
+                Ok(()) => return running.hold().expect(context),
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => panic!("{context}: {error:?}"),
             }
         }
     }
