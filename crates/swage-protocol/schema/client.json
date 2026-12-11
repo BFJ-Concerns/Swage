@@ -6905,6 +6905,13 @@
             "null"
           ]
         },
+        "opening_message": {
+          "description": "The first non-empty message the person sent, for naming the session.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "origin": {
           "$ref": "#/$defs/SessionOrigin"
         },

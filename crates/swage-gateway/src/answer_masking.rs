@@ -212,8 +212,12 @@ pub(crate) fn mask_recent_sessions(response: &mut RecentSessionsResponse, secret
         };
         for session in source_session.into_iter().chain(&mut entry.automated) {
             mask_record_text(&mut session.topic_name, secrets);
-            if let Some(preview) = &mut session.message_preview {
-                mask_record_text(preview, secrets);
+            for text in session
+                .message_preview
+                .iter_mut()
+                .chain(&mut session.opening_message)
+            {
+                mask_record_text(text, secrets);
             }
         }
     }

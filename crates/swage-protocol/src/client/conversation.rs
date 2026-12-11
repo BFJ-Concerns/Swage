@@ -516,6 +516,9 @@ pub struct RecentSession {
     /// When the latest user or assistant message landed — the list's order.
     pub last_activity: DateTime<Utc>,
     pub message_preview: Option<String>,
+    /// The first non-empty message the person sent, for naming the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_message: Option<String>,
     pub has_interrupted_turn: bool,
     pub latest_turn_state: Option<TurnState>,
     /// A turn is executing on the session right now.
