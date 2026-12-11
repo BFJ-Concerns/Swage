@@ -125,32 +125,34 @@ pub(crate) struct SessionListeners {
     running_turn: Option<RunningTurn>,
 }
 
-const DEFAULT_MAX_REPLAY_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_MAX_REPLAY_TOOL_BYTES: usize = 16 * 1024 * 1024;
 const REPLAY_TRUNCATED_NOTICE: &str =
     "[Output omitted from live replay due to size; reload after turn completes for full result]";
 
 /// What a session's views have been sent since its running turn opened, in
 /// the order sent: what a view attached now is sent first, so that it holds
 /// the turn from its start. Consecutive pieces of text are kept as one.
-/// Retained bytes are bounded so large tool loops cannot exhaust gateway memory.
+/// Every frame is retained so no text, call or question is ever dropped; only
+/// oversized tool arguments and results are compacted to a short notice once
+/// retained tool payloads reach `max_tool_bytes`.
 struct RunningTurn {
     turn_id: Uuid,
     frames: Vec<ServerEvent>,
-    retained_bytes: usize,
-    max_bytes: usize,
+    retained_tool_bytes: usize,
+    max_tool_bytes: usize,
 }
 
 impl RunningTurn {
     fn new(turn_id: Uuid) -> Self {
-        Self::with_limit(turn_id, DEFAULT_MAX_REPLAY_BYTES)
+        Self::with_tool_payload_limit(turn_id, DEFAULT_MAX_REPLAY_TOOL_BYTES)
     }
 
-    fn with_limit(turn_id: Uuid, max_bytes: usize) -> Self {
+    fn with_tool_payload_limit(turn_id: Uuid, max_tool_bytes: usize) -> Self {
         Self {
             turn_id,
             frames: Vec::new(),
-            retained_bytes: 0,
-            max_bytes,
+            retained_tool_bytes: 0,
+            max_tool_bytes,
         }
     }
 
@@ -158,29 +160,48 @@ impl RunningTurn {
         if let (Some(ServerEvent::Token { content: kept }), ServerEvent::Token { content }) =
             (self.frames.last_mut(), event)
         {
-            if self.retained_bytes.saturating_add(content.len()) <= self.max_bytes {
-                let before = kept.len();
-                kept.push_str(content);
-                if !secrets.is_empty() {
-                    swage_core::secret_masking::mask_record_text(kept, secrets);
-                }
-                self.retained_bytes = self
-                    .retained_bytes
-                    .saturating_sub(before)
-                    .saturating_add(kept.len());
+            kept.push_str(content);
+            if !secrets.is_empty() {
+                swage_core::secret_masking::mask_record_text(kept, secrets);
             }
             return;
         }
         let mut kept_event = event.clone();
-        let mut est = estimate_event_bytes(&kept_event);
-        if self.retained_bytes.saturating_add(est) > self.max_bytes {
-            compact_event_for_replay(&mut kept_event);
-            est = estimate_event_bytes(&kept_event);
+        if let Some(mut incoming_bytes) = uncompacted_tool_payload_bytes(&kept_event) {
+            let notice_bytes = REPLAY_TRUNCATED_NOTICE.len() + 2;
+            // If the incoming payload alone exceeds the whole budget, compact it
+            // first so it does not needlessly evict earlier smaller payloads.
+            if incoming_bytes > self.max_tool_bytes && incoming_bytes > notice_bytes {
+                compact_event_for_replay(&mut kept_event);
+                incoming_bytes = notice_bytes;
+            }
+            if self.retained_tool_bytes.saturating_add(incoming_bytes) > self.max_tool_bytes {
+                for earlier in &mut self.frames {
+                    if self.retained_tool_bytes.saturating_add(incoming_bytes)
+                        <= self.max_tool_bytes
+                    {
+                        break;
+                    }
+                    if let Some(old_bytes) = uncompacted_tool_payload_bytes(earlier)
+                        && old_bytes > notice_bytes
+                    {
+                        compact_event_for_replay(earlier);
+                        self.retained_tool_bytes = self
+                            .retained_tool_bytes
+                            .saturating_sub(old_bytes)
+                            .saturating_add(notice_bytes);
+                    }
+                }
+            }
+            if self.retained_tool_bytes.saturating_add(incoming_bytes) > self.max_tool_bytes
+                && incoming_bytes > notice_bytes
+            {
+                compact_event_for_replay(&mut kept_event);
+                incoming_bytes = notice_bytes;
+            }
+            self.retained_tool_bytes = self.retained_tool_bytes.saturating_add(incoming_bytes);
         }
-        if self.retained_bytes.saturating_add(est) <= self.max_bytes {
-            self.retained_bytes += est;
-            self.frames.push(kept_event);
-        }
+        self.frames.push(kept_event);
     }
 
     /// Whether `event` is this turn's closing frame. A turn that failed in
@@ -215,22 +236,17 @@ fn estimate_json_bytes(value: &serde_json::Value) -> usize {
     }
 }
 
-fn estimate_event_bytes(event: &ServerEvent) -> usize {
+fn uncompacted_tool_payload_bytes(event: &ServerEvent) -> Option<usize> {
     match event {
-        ServerEvent::Token { content } => content.len(),
-        ServerEvent::ToolStart {
-            tool,
-            arguments,
-            summary,
-            ..
-        } => {
-            tool.len()
-                + estimate_json_bytes(arguments)
-                + summary.as_ref().map_or(0, String::len)
-                + 64
+        ServerEvent::ToolEnd { result, .. } if result.as_str() != Some(REPLAY_TRUNCATED_NOTICE) => {
+            Some(estimate_json_bytes(result))
         }
-        ServerEvent::ToolEnd { tool, result, .. } => tool.len() + estimate_json_bytes(result) + 64,
-        _ => 128,
+        ServerEvent::ToolStart { arguments, .. }
+            if arguments.as_str() != Some(REPLAY_TRUNCATED_NOTICE) =>
+        {
+            Some(estimate_json_bytes(arguments))
+        }
+        _ => None,
     }
 }
 
@@ -1211,16 +1227,16 @@ mod tests {
     }
 
     #[test]
-    fn running_turn_bounds_retained_replay_bytes_for_large_tool_results() {
-        let mut turn = RunningTurn::with_limit(Uuid::new_v4(), 512);
-        let huge = "x".repeat(4_096);
+    fn running_turn_bounds_tool_payloads_without_dropping_frames() {
+        let mut turn = RunningTurn::with_tool_payload_limit(Uuid::new_v4(), 512);
+        let first_payload = "a".repeat(380);
         turn.keep(
             &ServerEvent::ToolEnd {
                 admitted_as: None,
                 execution: None,
-                call_id: "call-big".into(),
+                call_id: "call-1".into(),
                 tool: "shell".into(),
-                result: serde_json::json!({ "output": huge }),
+                result: serde_json::json!({ "output": first_payload }),
                 status: "success".into(),
                 duration_ms: 1,
                 truncated: false,
@@ -1229,12 +1245,76 @@ mod tests {
             },
             &[],
         );
+        // Tokens and later frames are never dropped even after a large tool result.
+        turn.keep(
+            &ServerEvent::Token {
+                content: "First ".into(),
+            },
+            &[],
+        );
+        turn.keep(
+            &ServerEvent::Token {
+                content: "passage.".into(),
+            },
+            &[],
+        );
+        turn.keep(
+            &ServerEvent::ToolStart {
+                call_id: "call-2".into(),
+                tool: "shell".into(),
+                arguments: serde_json::json!({ "cmd": "b".repeat(250) }),
+                parent_call_id: None,
+                summary: None,
+            },
+            &[],
+        );
+        // Oversized single tool result is compacted immediately while preserving the frame.
+        turn.keep(
+            &ServerEvent::ToolEnd {
+                admitted_as: None,
+                execution: None,
+                call_id: "call-2".into(),
+                tool: "shell".into(),
+                result: serde_json::json!({ "output": "c".repeat(4_096) }),
+                status: "success".into(),
+                duration_ms: 2,
+                truncated: false,
+                total_bytes: None,
+                parent_call_id: None,
+            },
+            &[],
+        );
+        turn.keep(
+            &ServerEvent::Token {
+                content: "After.".into(),
+            },
+            &[],
+        );
 
-        assert!(turn.retained_bytes <= 512);
-        assert_eq!(turn.frames.len(), 1);
+        assert!(turn.retained_tool_bytes <= 512);
+        assert_eq!(turn.frames.len(), 5);
         assert!(matches!(
             &turn.frames[0],
-            ServerEvent::ToolEnd { result, .. } if result == REPLAY_TRUNCATED_NOTICE
+            ServerEvent::ToolEnd { call_id, result, .. }
+                if call_id == "call-1" && result == REPLAY_TRUNCATED_NOTICE
+        ));
+        assert!(matches!(
+            &turn.frames[1],
+            ServerEvent::Token { content } if content == "First passage."
+        ));
+        assert!(matches!(
+            &turn.frames[2],
+            ServerEvent::ToolStart { call_id, arguments, .. }
+                if call_id == "call-2" && arguments["cmd"].as_str().is_some()
+        ));
+        assert!(matches!(
+            &turn.frames[3],
+            ServerEvent::ToolEnd { call_id, result, .. }
+                if call_id == "call-2" && result == REPLAY_TRUNCATED_NOTICE
+        ));
+        assert!(matches!(
+            &turn.frames[4],
+            ServerEvent::Token { content } if content == "After."
         ));
     }
 }

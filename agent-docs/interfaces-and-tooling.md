@@ -1562,8 +1562,11 @@ as activity in the conversation.
 
 Where a turn is running when the socket attaches, the gateway then sends
 that turn from its start: `turn_replay_started`, the turn's frames in the
-order they were sent, with a run of `token` frames coalesced into fewer and
-longer ones, then `turn_replay_ended`. Drop any output held for a running
+order they were sent — with runs of `token` frames coalesced into fewer and
+longer ones, and oversized tool arguments or results replaced by a short
+notice if the turn's retained tool payloads exceed the replay budget (the
+full values remain in the record) — then `turn_replay_ended`. Drop any
+output held for a running
 turn at the first, and read what follows the second as live. A turn's
 frames open with `turn_started` or `queue_drained` and close with
 `turn_complete`, `turn_failed`, `turn_interrupted`, `cancelled`,

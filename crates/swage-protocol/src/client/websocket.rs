@@ -57,7 +57,11 @@
 //! attached, with the channels it named, since the turn opened: in the
 //! order they were sent and each as it was sent, except that text is
 //! coalesced, so a run of `token` frames may arrive as fewer and longer
-//! ones. `turn_replay_started` and `turn_replay_ended` enclose it.
+//! ones, and if a turn's retained tool arguments and results exceed the
+//! replay payload budget, the oldest oversized payloads are replaced in
+//! the replay by a short notice while the full values remain in the
+//! record once the turn settles. `turn_replay_started` and
+//! `turn_replay_ended` enclose it.
 //!
 //! - **Nothing is lost or doubled.** The gateway attaches the view and
 //!   reads the turn so far in one step. Every frame of the turn is either
