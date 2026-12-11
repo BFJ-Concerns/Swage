@@ -1,6 +1,6 @@
 //! The private stream of events for a single submitted turn.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use axum::{
@@ -21,6 +21,7 @@ use swage_protocol::{
     hosting::ApprovalSummary,
 };
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
@@ -31,9 +32,16 @@ use crate::{
 };
 
 #[derive(Default)]
-pub(crate) struct TurnFollowers(Mutex<HashMap<Uuid, mpsc::Sender<FollowNotice>>>);
+pub(crate) struct TurnFollowers(Mutex<HashMap<Uuid, Follower>>);
+
+struct Follower {
+    notices: mpsc::Sender<FollowNotice>,
+    overflow: CancellationToken,
+}
 
 enum FollowNotice {
+    Started,
+    Requeued,
     Event(Box<ServerEvent>),
     Finished,
 }
@@ -46,21 +54,31 @@ impl TurnFollowers {
             {
                 return;
             }
-            ServerEvent::TurnStarted { .. }
-            | ServerEvent::QueueDrained { .. }
-            | ServerEvent::Token { .. }
+            ServerEvent::Error { code, .. } if code == "turn_record_lost" => {}
+            ServerEvent::Token { .. }
+            | ServerEvent::TurnComplete { .. }
             | ServerEvent::ApprovalRequired { .. }
             | ServerEvent::ApprovalConfirmed { .. }
             | ServerEvent::ApprovalExpired { .. } => {}
             _ => return,
         }
+        self.notify(turn_id, FollowNotice::Event(Box::new(event.clone())));
+    }
+
+    pub(crate) fn started(&self, turn_id: Uuid) {
+        self.notify(turn_id, FollowNotice::Started);
+    }
+
+    pub(crate) fn requeued(&self, turn_id: Uuid) {
+        self.notify(turn_id, FollowNotice::Requeued);
+    }
+
+    fn notify(&self, turn_id: Uuid, notice: FollowNotice) {
         let mut followers = self.0.lock().expect("turn followers poisoned");
         if let Some(follower) = followers.get(&turn_id)
-            && follower
-                .try_send(FollowNotice::Event(Box::new(event.clone())))
-                .is_err()
+            && follower.notices.try_send(notice).is_err()
         {
-            // An overflowing socket must close so the client knows to poll.
+            follower.overflow.cancel();
             followers.remove(&turn_id);
         }
     }
@@ -71,8 +89,9 @@ impl TurnFollowers {
             .lock()
             .expect("turn followers poisoned")
             .remove(&turn_id)
+            && follower.notices.try_send(FollowNotice::Finished).is_err()
         {
-            let _ = follower.try_send(FollowNotice::Finished);
+            follower.overflow.cancel();
         }
     }
 }
@@ -86,13 +105,16 @@ impl Registration<'_> {
     fn open(
         followers: &TurnFollowers,
         id: Uuid,
+        overflow: CancellationToken,
     ) -> (Registration<'_>, mpsc::Receiver<FollowNotice>) {
         let (tx, rx) = mpsc::channel(256);
-        followers
-            .0
-            .lock()
-            .expect("turn followers poisoned")
-            .insert(id, tx);
+        followers.0.lock().expect("turn followers poisoned").insert(
+            id,
+            Follower {
+                notices: tx,
+                overflow,
+            },
+        );
         (Registration { followers, id }, rx)
     }
 }
@@ -109,17 +131,32 @@ impl Drop for Registration<'_> {
 
 pub(crate) async fn follow_turn(State(state): State<AppState>, ws: WebSocketUpgrade) -> Response {
     ws.on_upgrade(move |mut socket| async move {
-        serve(&state, &mut socket).await;
-        let _ = socket.send(Message::Close(None)).await;
+        let id = Uuid::new_v4();
+        let overflow = CancellationToken::new();
+        let (_registration, notices) =
+            Registration::open(&state.turn_followers, id, overflow.clone());
+        tokio::select! {
+            () = state.shutdown_signal.cancelled() => {}
+            () = overflow.cancelled() => {}
+            () = async {
+                serve(&state, &mut socket, id, notices).await;
+                let _ = socket.send(Message::Close(None)).await;
+            } => {}
+        }
     })
 }
 
-async fn serve(state: &AppState, socket: &mut WebSocket) {
+async fn serve(
+    state: &AppState,
+    socket: &mut WebSocket,
+    id: Uuid,
+    mut notices: mpsc::Receiver<FollowNotice>,
+) {
+    if !send(socket, TurnFollowEvent::Ready { turn_id: id }).await {
+        return;
+    }
     let request = loop {
-        let frame = tokio::select! {
-            frame = socket.recv() => frame,
-            () = state.shutdown_signal.cancelled() => return,
-        };
+        let frame = socket.recv().await;
         match frame {
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
             Some(Ok(Message::Text(text))) => {
@@ -149,20 +186,18 @@ async fn serve(state: &AppState, socket: &mut WebSocket) {
         }
     };
     state.activity_tracker.record_activity();
-    let id = Uuid::new_v4();
-    let (_registration, mut notices) = Registration::open(&state.turn_followers, id);
-    let (accepted, thread_id) =
-        match tokio::spawn(accept_submission(state.clone(), request, id, true)).await {
-            Ok(Ok(accepted)) => accepted,
-            Ok(Err(error)) => {
-                refuse(state, socket, error).await;
-                return;
-            }
-            Err(error) => {
-                refuse(state, socket, ApiError::internal(error.to_string())).await;
-                return;
-            }
-        };
+    let acceptance = tokio::spawn(accept_submission(state.clone(), request, id, true));
+    let (accepted, thread_id) = match acceptance.await {
+        Ok(Ok(accepted)) => accepted,
+        Ok(Err(error)) => {
+            refuse(state, socket, error).await;
+            return;
+        }
+        Err(error) => {
+            refuse(state, socket, ApiError::internal(error.to_string())).await;
+            return;
+        }
+    };
     if !send(
         socket,
         TurnFollowEvent::Accepted {
@@ -178,11 +213,12 @@ async fn serve(state: &AppState, socket: &mut WebSocket) {
 
     let mut streamed = StreamMasking::default();
     let secrets = state.storage.registered_secret_values();
+    let mut approvals = HashSet::new();
     let mut started = false;
     let mut queue_poll = tokio::time::interval(std::time::Duration::from_millis(500));
     loop {
         let event = tokio::select! {
-            () = state.shutdown_signal.cancelled() => return,
+            biased;
             // Read control frames and detect peers that go away while queued.
             frame = socket.recv() => {
                 if matches!(frame, Some(Ok(Message::Ping(_) | Message::Pong(_)))) {
@@ -190,14 +226,9 @@ async fn serve(state: &AppState, socket: &mut WebSocket) {
                 }
                 return;
             }
-            _ = queue_poll.tick(), if accepted.status == TurnStateView::Queued => {
-                match poll_submission(state, id).await {
-                    Ok(outcome) if outcome.state == TurnStateView::Discarded => TurnFollowEvent::Ended { outcome },
-                    Ok(_) => continue,
-                    Err(_) => return,
-                }
-            }
             notice = notices.recv() => match notice {
+                Some(FollowNotice::Started) => TurnFollowEvent::Started,
+                Some(FollowNotice::Requeued) => TurnFollowEvent::Requeued,
                 Some(FollowNotice::Event(event)) => {
                     match *event {
                         ServerEvent::Token { content } => {
@@ -205,46 +236,108 @@ async fn serve(state: &AppState, socket: &mut WebSocket) {
                             if content.is_empty() {
                                 continue;
                             }
-                            TurnFollowEvent::Token { content }
+                            masked_token(state.storage.as_ref(), content).await
                         }
                         event => match project(mask_server_event(state.storage.as_ref(), event).await) {
-                            Some(TurnFollowEvent::Started) if started => continue,
                             Some(event) => event,
                             None => continue,
                         },
                     }
                 }
-                Some(FollowNotice::Finished) => match poll_submission(state, id).await {
-                    Ok(outcome) if outcome.state.has_ended() => TurnFollowEvent::Ended { outcome },
-                    _ => return,
+                Some(FollowNotice::Finished) => {
+                    // The hand-off sends this notice as it releases the relay.
+                    // Wait for that release so a poll after Ended sees the same result.
+                    while state.turn_event_deliveries.lock().await.contains_key(&id) {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    match poll_submission(state, id).await {
+                        Ok(outcome) if outcome.state.has_ended() => TurnFollowEvent::Ended { outcome },
+                        _ => return,
+                    }
                 },
                 None => return,
             },
+            _ = queue_poll.tick(), if !started => {
+                match poll_submission(state, id).await {
+                    Ok(outcome) if outcome.state == TurnStateView::Discarded => {
+                        // A restore publishes its notice under the queue-arrival lock.
+                        // Give that notice priority even if it arrived during this read.
+                        let _arrivals = state.queue_arrivals.lock().await;
+                        if !notices.is_empty() {
+                            continue;
+                        }
+                        TurnFollowEvent::Ended { outcome }
+                    }
+                    _ => continue,
+                }
+            }
         };
-        started |= matches!(event, TurnFollowEvent::Started);
-        if matches!(event, TurnFollowEvent::Ended { .. }) {
+        let terminal = matches!(
+            event,
+            TurnFollowEvent::Ended { .. } | TurnFollowEvent::RecordLost { .. }
+        );
+        match &event {
+            TurnFollowEvent::Started => started = true,
+            TurnFollowEvent::ApprovalRequired { approval } => {
+                approvals.insert(approval.id);
+            }
+            TurnFollowEvent::ApprovalSettled { approval_id, .. }
+                if !approvals.remove(approval_id) =>
+            {
+                continue;
+            }
+            _ => {}
+        }
+        if !matches!(event, TurnFollowEvent::Token { .. }) {
             let content = streamed.finish(&secrets.current());
-            if !content.is_empty() && !send(socket, TurnFollowEvent::Token { content }).await {
+            if !content.is_empty()
+                && !send(socket, masked_token(state.storage.as_ref(), content).await).await
+            {
                 return;
             }
         }
+        if terminal {
+            for approval_id in approvals.drain() {
+                if !send(
+                    socket,
+                    TurnFollowEvent::ApprovalSettled {
+                        approval_id,
+                        decision: None,
+                    },
+                )
+                .await
+                {
+                    return;
+                }
+            }
+        }
         let mut event = event;
-        let ended = if let TurnFollowEvent::Ended { outcome } = &mut event {
+        if let TurnFollowEvent::Ended { outcome } = &mut event {
             mask_turn_poll(outcome, &secrets.current());
-            true
-        } else {
-            false
-        };
-        if !send(socket, event).await || ended {
+        }
+        if !send(socket, event).await || terminal {
             return;
         }
     }
 }
 
+async fn masked_token(store: &dyn swage_storage::SecretStore, content: String) -> TurnFollowEvent {
+    let ServerEvent::Token { content } =
+        mask_server_event(store, ServerEvent::Token { content }).await
+    else {
+        unreachable!("masking preserves the event kind");
+    };
+    TurnFollowEvent::Token { content }
+}
+
 fn project(event: ServerEvent) -> Option<TurnFollowEvent> {
     Some(match event {
-        ServerEvent::TurnStarted { .. } | ServerEvent::QueueDrained { .. } => {
-            TurnFollowEvent::Started
+        ServerEvent::TurnComplete {
+            incomplete_reason: Some(reason),
+            ..
+        } => TurnFollowEvent::Incomplete { reason },
+        ServerEvent::Error { code, message } if code == "turn_record_lost" => {
+            TurnFollowEvent::RecordLost { message }
         }
         ServerEvent::ApprovalRequired {
             approval_id,
@@ -302,5 +395,41 @@ async fn send(socket: &mut WebSocket, event: TurnFollowEvent) -> bool {
             tracing::error!(%error, "could not serialise turn follower frame");
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn streamed_tokens_mask_json_values_with_different_spacing() {
+        use swage_storage::{SecretStore, SqliteStorage};
+
+        let storage = SqliteStorage::in_memory().unwrap();
+        let values = storage.registered_secret_values();
+        values.replace(vec![r#"{"key":"value"}"#.into()]);
+        let content = StreamMasking::default().push(r#"{ "key": "value" }"#, &values.current());
+        let TurnFollowEvent::Token { content } = masked_token(&storage, content).await else {
+            panic!("expected masked token");
+        };
+        assert_eq!(
+            serde_json::from_str::<String>(&content).unwrap(),
+            swage_core::secret_masking::REDACTED_SECRET
+        );
+    }
+
+    #[test]
+    fn overflow_interrupts_the_connection_even_when_it_has_not_read_its_notices() {
+        let followers = TurnFollowers::default();
+        let id = Uuid::new_v4();
+        let overflow = CancellationToken::new();
+        let (_registration, _notices) = Registration::open(&followers, id, overflow.clone());
+        for _ in 0..256 {
+            followers.started(id);
+        }
+        assert!(!overflow.is_cancelled());
+        followers.finish(id);
+        assert!(overflow.is_cancelled());
     }
 }

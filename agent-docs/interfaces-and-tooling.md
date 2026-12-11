@@ -1518,20 +1518,21 @@ cancellation events as well. For recorded state and results, poll
 `GET /api/turns/<turn_id>`. The socket delivers live events and may miss
 events sent while it is disconnected.
 
-### `swage run` and approvals
+### Follow one submission
 
-`swage run` streams one turn's reply to stdout. When the gateway sends
-`ApprovalRequired`, it stops and exits `1` with this on stderr
-(`cli/run.rs`); reply text already printed stays on stdout:
+`swage run` uses `GET /api/turns/follow` with a WebSocket upgrade. Read
+`ready` first and keep its `turn_id`, then send one JSON text frame with
+`type: "submit"` and `request` in the shape of `POST /api/turns`. The
+submission follows the API's unattended approval policy. A known leading
+skill command activates its skill.
 
-```text
-Error: Approval required: <prompt>
-  Call: <tool_name> <arguments as compact JSON>
-Open <gateway URL>/conversations/<conversation id> in Swage to review and answer.
-```
-
-The `Call:` line is absent without a tool name, and carries the name alone
-without arguments. The turn waits in that conversation for the answer.
+After `accepted`, `started` marks execution. `requeued` reports a return
+to the queue during admission. A submission discarded before execution
+receives no `started` frame. The stream carries masked tokens and ends
+with `ended` and its settled result, or `record_lost` and an audit error.
+If the stream drops first, poll `GET /api/turns/{turn_id}` using the ID
+from `ready`. An `incomplete` event explains an early provider ending.
+The command writes the partial reply to stdout and the failure to stderr.
 
 ## Build and test commands
 
