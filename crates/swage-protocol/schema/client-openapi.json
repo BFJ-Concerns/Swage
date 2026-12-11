@@ -4194,6 +4194,45 @@
           }
         ]
       },
+      "MessagePart": {
+        "description": "One piece of a message as it is drawn: a passage of its text, or a tool\ncall it carries.\n\nA message's parts are in the order they happened, which is the order a\nview saw them arrive while the turn ran ([`super::websocket`]): a\npassage the model wrote, the calls it then made, the passage that\nfollowed them. Between them the parts hold the message's whole text and\nevery call it carries, each once:\n\n- The text parts, joined in order, are the message's `content`. No text\n  part is empty, so a message without text has none.\n- A call made by another call (`parent_call_id`) follows the call that\n  made it.\n\nThe record does not always hold where a reply's text fell among its\ncalls. Such a reply carries its calls first and then its whole text as\none part. A message that is not a reply was written before any call it\ncarries, so its text comes first.\n\nA new kind of thing a message shows in its place is a new variant.",
+        "oneOf": [
+          {
+            "description": "A passage of the message's text.",
+            "properties": {
+              "text": {
+                "type": "string"
+              },
+              "type": {
+                "const": "text",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A tool call the message carries.",
+            "properties": {
+              "call": {
+                "$ref": "#/components/schemas/ToolCallView"
+              },
+              "type": {
+                "const": "tool_call",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "call"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "MessageResponse": {
         "properties": {
           "id": {
@@ -4228,6 +4267,7 @@
             ]
           },
           "content": {
+            "description": "The message's whole text.",
             "type": "string"
           },
           "failure_message": {
@@ -4245,6 +4285,13 @@
           "origin": {
             "$ref": "#/components/schemas/MessageOrigin",
             "description": "Who authored it — what the author label is keyed on."
+          },
+          "parts": {
+            "description": "The message as it is drawn: its text and the tool calls it carries,\nin the order they happened.",
+            "items": {
+              "$ref": "#/components/schemas/MessagePart"
+            },
+            "type": "array"
           },
           "position": {
             "description": "The recorded message number within its thread.",
@@ -4276,12 +4323,6 @@
             "format": "date-time",
             "type": "string"
           },
-          "tool_calls": {
-            "items": {
-              "$ref": "#/components/schemas/ToolCallView"
-            },
-            "type": "array"
-          },
           "turn_id": {
             "format": "uuid",
             "type": [
@@ -4308,7 +4349,7 @@
           "origin",
           "content",
           "timestamp",
-          "tool_calls"
+          "parts"
         ],
         "type": "object"
       },

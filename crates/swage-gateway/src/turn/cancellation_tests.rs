@@ -779,7 +779,7 @@ async fn cancelled_during_tool_dispatch_persists_partial_without_waiting() {
         readback
             .messages
             .iter()
-            .flat_map(|m| &m.tool_calls)
+            .flat_map(|m| m.tool_calls())
             .any(|c| c.status.as_deref() == Some("cancelled")),
         "conversation must retain cancelled status: {readback:?}"
     );

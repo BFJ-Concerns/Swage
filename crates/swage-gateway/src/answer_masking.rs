@@ -18,8 +18,8 @@ use swage_core::secret_masking::{answer_key_candidates, mask_answer, mask_record
 use swage_protocol::client::{
     conversation::{
         ConversationBranchListResponse, ConversationBranchResponse, ConversationDetail,
-        ConversationListResponse, ConversationResponse, ConversationThreadDetail, MessageView,
-        QueuedMessageView, RecentSessionsResponse, RecentSessionsSource,
+        ConversationListResponse, ConversationResponse, ConversationThreadDetail, MessagePart,
+        MessageView, QueuedMessageView, RecentSessionsResponse, RecentSessionsSource,
     },
     turn::{SubmitTurnResponse, TurnIsolationView, TurnListResponse, TurnPollResponse},
 };
@@ -97,11 +97,18 @@ fn mask_message(message: &mut MessageView, secrets: &[String]) {
     mask_optional_text(&mut message.submitted_content, secrets);
     mask_optional_text(&mut message.failure_message, secrets);
     swage_storage::mask_message_attachments(&mut message.attachments, secrets);
-    for call in &mut message.tool_calls {
-        mask_record_text(&mut call.tool, secrets);
-        mask_optional_text(&mut call.summary, secrets);
-        mask_payload(&mut call.arguments, secrets);
-        mask_optional_payload(&mut call.result, secrets);
+    for part in &mut message.parts {
+        match part {
+            MessagePart::Text { text } => {
+                mask_record_text(text, secrets);
+            }
+            MessagePart::ToolCall { call } => {
+                mask_record_text(&mut call.tool, secrets);
+                mask_optional_text(&mut call.summary, secrets);
+                mask_payload(&mut call.arguments, secrets);
+                mask_optional_payload(&mut call.result, secrets);
+            }
+        }
     }
 }
 

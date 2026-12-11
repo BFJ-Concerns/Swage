@@ -317,6 +317,36 @@ pub struct ToolCallView {
     pub summary: Option<String>,
 }
 
+/// One piece of a message as it is drawn: a passage of its text, or a tool
+/// call it carries.
+///
+/// A message's parts are in the order they happened, which is the order a
+/// view saw them arrive while the turn ran ([`super::websocket`]): a
+/// passage the model wrote, the calls it then made, the passage that
+/// followed them. Between them the parts hold the message's whole text and
+/// every call it carries, each once:
+///
+/// - The text parts, joined in order, are the message's `content`. No text
+///   part is empty, so a message without text has none.
+/// - A call made by another call (`parent_call_id`) follows the call that
+///   made it.
+///
+/// The record does not always hold where a reply's text fell among its
+/// calls. Such a reply carries its calls first and then its whole text as
+/// one part. A message that is not a reply was written before any call it
+/// carries, so its text comes first.
+///
+/// A new kind of thing a message shows in its place is a new variant.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[ts(optional_fields = nullable)]
+pub enum MessagePart {
+    /// A passage of the message's text.
+    Text { text: String },
+    /// A tool call the message carries.
+    ToolCall { call: Box<ToolCallView> },
+}
+
 /// Who put a message into the conversation. `role` is what the model is
 /// shown; the origin is the authorship fact a person reads — only a `User`
 /// message was typed by them, whatever role carries it to the provider.
@@ -400,6 +430,7 @@ pub struct MessageView {
     pub role: String,
     /// Who authored it — what the author label is keyed on.
     pub origin: MessageOrigin,
+    /// The message's whole text.
     pub content: String,
     /// Text to resubmit when repeating a person-authored input whose
     /// recorded content was rewritten on admission.
@@ -412,7 +443,9 @@ pub struct MessageView {
     pub attachments: Vec<super::turn::MessageAttachment>,
     pub timestamp: DateTime<Utc>,
     pub turn_state: Option<TurnState>,
-    pub tool_calls: Vec<ToolCallView>,
+    /// The message as it is drawn: its text and the tool calls it carries,
+    /// in the order they happened.
+    pub parts: Vec<MessagePart>,
     /// Why the message's turn ended without a reply, as the person was told
     /// live; carried on the message that holds the turn's account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -424,6 +457,16 @@ pub struct MessageView {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub step_failure_notices: Vec<String>,
+}
+
+impl MessageView {
+    /// The tool calls the message carries, in the order of its parts.
+    pub fn tool_calls(&self) -> impl Iterator<Item = &ToolCallView> {
+        self.parts.iter().filter_map(|part| match part {
+            MessagePart::ToolCall { call } => Some(call.as_ref()),
+            MessagePart::Text { .. } => None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
@@ -531,4 +574,64 @@ pub struct RecentSessionsQuery {
     #[serde(default)]
     #[ts(optional, as = "Option<_>")]
     pub archived: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// The reply a turn records when it wrote a passage, made a call, and
+    /// wrote another: the same passages and call, in the same order, that a
+    /// view drew from the turn's frames as it ran.
+    #[test]
+    fn a_recorded_reply_carries_its_text_and_calls_in_the_order_they_happened() {
+        let recorded = json!({
+            "id": "5b1f0a57-0f6f-4a4e-9a54-2f0f1f0c3d11",
+            "position": 2,
+            "thread_id": "a3c1d5e7-9b2f-4c68-8e0a-7d4f6b1c2e95",
+            "turn_id": "0d6f2c1e-58a3-4e0b-9d57-6a1c2b7e9f40",
+            "role": "assistant",
+            "origin": "assistant",
+            "content": "First passage, before any call. Second passage, after it.",
+            "timestamp": "2026-12-11T09:30:00Z",
+            "turn_state": "completed",
+            "parts": [
+                {"type": "text", "text": "First passage, before any call. "},
+                {
+                    "type": "tool_call",
+                    "call": {
+                        "call_id": "call-1",
+                        "tool": "file_list",
+                        "arguments": {"path": "."},
+                        "result": {"entries": ["README.md"]},
+                        "status": "success",
+                        "duration_ms": 12,
+                        "truncated": false,
+                        "total_bytes": null
+                    }
+                },
+                {"type": "text", "text": "Second passage, after it."}
+            ]
+        });
+        let message: MessageView =
+            serde_json::from_value(recorded.clone()).expect("the recorded reply parses");
+
+        assert_eq!(serde_json::to_value(&message).unwrap(), recorded);
+        let text: String = message
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                MessagePart::Text { text } => Some(text.as_str()),
+                MessagePart::ToolCall { .. } => None,
+            })
+            .collect();
+        assert_eq!(text, message.content, "the text parts are the content");
+        let calls: Vec<&str> = message
+            .tool_calls()
+            .map(|call| call.call_id.as_str())
+            .collect();
+        assert_eq!(calls, ["call-1"]);
+    }
 }
