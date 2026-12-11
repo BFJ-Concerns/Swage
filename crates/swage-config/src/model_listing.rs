@@ -561,6 +561,9 @@ mod tests {
             models: catalogue(&[], ModelListings::default()),
             ..Default::default()
         };
+        let mut unrelated = row("unrelated");
+        unrelated.aliases = vec!["local/sub/alpha".into()];
+        config.models.entries.insert("unrelated".into(), unrelated);
         config.models.default = "local/sub/alpha".into();
         config.models.serve(&both);
         assert!(!config.models.entries.contains_key("local/sub/alpha"));

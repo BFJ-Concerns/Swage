@@ -1094,6 +1094,36 @@ model_id = "extra"
     }
 
     #[test]
+    fn catalogue_refusal_names_the_topic_that_selects_an_agents_broken_row() {
+        let root = TempDir::new().unwrap();
+        let scope = ScopeLocation::topic("orchard");
+        let topic = scope.data_dir(root.path()).join("config.toml");
+        let agent = scope.agent_dir(root.path(), "scribe").join("config.toml");
+        fs::create_dir_all(agent.parent().unwrap()).unwrap();
+        fs::write(&topic, "[models]\ndefault = 'worker'\n").unwrap();
+        fs::write(
+            &agent,
+            "[models.entries.worker]\nprovider_id = 'absent'\nmodel_id = 'wire'\n",
+        )
+        .unwrap();
+        let base = validation::parse_and_validate(
+            "[providers.entries.local]\nprotocol = 'openai'\n[models]\ndefault = 'safe'\n[models.entries.safe]\nprovider_id = 'local'\nmodel_id = 'safe'\n",
+            &root.path().join("config.toml"),
+        ).unwrap();
+        let error =
+            overlay_scope_layers(merge::resolve(base), root.path(), &scope, "scribe").unwrap_err();
+        let files: Vec<_> = error
+            .problems
+            .iter()
+            .filter(|problem| {
+                problem.field_path.as_deref() == Some("models.entries.worker.provider_id")
+            })
+            .map(|problem| &problem.file_path)
+            .collect();
+        assert_eq!(files, [&topic, &agent], "{error}");
+    }
+
+    #[test]
     fn a_scope_file_cannot_set_an_install_only_setting() {
         let passthrough = "[sandbox]\nenvironment_passthrough = [\"EXAMPLE_TOKEN\"]\n";
         let access = "[server]\naccess = \"off\"\n";
