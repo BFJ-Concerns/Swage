@@ -10,7 +10,15 @@ export type ProviderAttemptRecord = { id: string, round: number, attempt: number
 /**
  * Provider adapter that opened this attempt (for example, `anthropic`).
  */
-provider: string, model_id: string,
+provider: string,
+/**
+ * Swage's configured provider ID, when recorded.
+ */
+provider_id?: string | null, model_id: string,
+/**
+ * Model output escaped this attempt into the turn before it ended.
+ */
+contributed_output?: boolean,
 /**
  * Stable position in the provider chain, independent of retry number and
  * cooldown order. A standalone provider uses `direct`.

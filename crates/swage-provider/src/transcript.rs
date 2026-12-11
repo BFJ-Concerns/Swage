@@ -68,7 +68,8 @@ const PORTABLE_CALL_ID_LENGTH: usize = 40;
 /// `-`, no more than 40 of them, which Anthropic and Chat Completions both
 /// accept. An id already in that form is kept; any other is replaced by one
 /// derived from it, the same each time, so a call and its result still
-/// match and a later request repeats the earlier one's bytes.
+/// match and a later request repeats the earlier one's bytes. The SHA-256
+/// digest is an identifier and guards nothing, so it stays SHA-256.
 pub(crate) fn portable_call_id(id: &str) -> Cow<'_, str> {
     let portable = !id.is_empty()
         && id.len() <= PORTABLE_CALL_ID_LENGTH

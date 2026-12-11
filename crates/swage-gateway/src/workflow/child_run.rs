@@ -16,6 +16,9 @@ use super::start::{check_workflow_arguments, source_hash};
 
 use crate::state::AppState;
 
+/// Who a child run's cancellation names when its parent was cancelled.
+pub(super) const PARENT_CANCELLATION_SOURCE: &str = "parent run cancelled";
+
 /// Runs a parent's `workflow()` call as a real child run and journals its
 /// final output. Recovery is by parentage, not re-execution: a child the
 /// parent already started is found via (parent_run_id, parent_seq) and its
@@ -43,6 +46,18 @@ pub(super) async fn complete_workflow_call_entry(
     let child = match existing_child {
         Some(child) => match child.state.as_str() {
             "completed" => child,
+            // A child owed an ending — one it reached, or a Stop's — is
+            // ended with it, never replayed; the wait below then reads it.
+            "interrupted" | "parked"
+                if let Some(owed) = super::resumption::owed_ending(state, &child)
+                    .await
+                    .map_err(|error| error.message().to_owned())? =>
+            {
+                if let Err(error) = super::resumption::end_owed_ending(state, &child, owed).await {
+                    tracing::warn!(child_run_id = %child.id, error = error.message(), "could not end a stopped child run");
+                }
+                child
+            }
             "interrupted" => {
                 // Resume with the child's own recorded version, not the
                 // script's current head: the record's script_version_id and
@@ -84,9 +99,14 @@ pub(super) async fn complete_workflow_call_entry(
                     .await
                     .map_err(|error| error.to_string())?
                     .ok_or_else(|| "child workflow run disappeared".to_string())?;
-                launch_existing_run(state.clone(), running, source, grant)
-                    .await
-                    .map_err(|error| error.message().to_owned())?;
+                super::engine_supervision::relaunch_existing_run(
+                    state.clone(),
+                    running,
+                    source,
+                    grant,
+                )
+                .await
+                .map_err(|error| error.message().to_owned())?;
                 child
             }
             _ => child,
@@ -194,7 +214,9 @@ pub(super) async fn complete_workflow_call_entry(
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "child workflow run disappeared".to_string())?;
-        if record.state != "running" {
+        // A parked child, or one interrupted and owed a resume, has not
+        // ended: the parent waits for it as for a running one.
+        if !matches!(record.state.as_str(), "running" | "parked" | "interrupted") {
             break record;
         }
         tokio::select! {
@@ -206,9 +228,7 @@ pub(super) async fn complete_workflow_call_entry(
                 if state.workflow_shutdown.is_cancelled() {
                     return Err("WorkflowCancelledError: the gateway is stopping".into());
                 }
-                if let Some(token) = state.active_workflow_runs.lock().await.get(&child.id) {
-                    token.cancel();
-                }
+                stop_child_of_stopped_parent(state, child.id).await;
                 return Err("WorkflowCancelledError: parent run cancelled".into());
             }
         }
@@ -300,3 +320,46 @@ pub(super) fn missing_composed_workflow(name: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+
+/// The first pause before a parent's Stop of its child is tried again, and
+/// the longest.
+const CHILD_STOP_RETRY_FIRST: std::time::Duration = std::time::Duration::from_millis(100);
+const CHILD_STOP_RETRY_LONGEST: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Stop a cancelled parent's child as a person's Stop would, so a parked or
+/// interrupted child is ended in its record and never wakes after its
+/// parent has stopped. A running child whose Stop cannot be recorded is
+/// halted all the same, its ending recording who stopped it. Any other
+/// failure is tried again until it holds or the gateway stops; the parent's
+/// own ending waits for it, being joined with the work it left behind, and
+/// a later start ends the child through the wake pass, which never resumes
+/// a child whose parent has ended or been stopped.
+async fn stop_child_of_stopped_parent(state: &AppState, child_id: Uuid) {
+    let request = swage_protocol::client::workflow::WorkflowRunCancellation {
+        source: PARENT_CANCELLATION_SOURCE.into(),
+        session_id: None,
+        actor: None,
+        requested_at: chrono::Utc::now(),
+    };
+    let mut pause = CHILD_STOP_RETRY_FIRST;
+    loop {
+        let error = match super::cancellation::cancel_workflow_run(state, child_id, request.clone())
+            .await
+        {
+            Ok(_) => return,
+            Err(error) => error,
+        };
+        tracing::warn!(%child_id, error = error.message(), "could not stop a cancelled parent's child run; trying again");
+        if let Some(generation) = state.active_workflow_runs.lock().await.get(&child_id) {
+            if !generation.is_stopped() {
+                generation.request_stop(request.clone(), false);
+            }
+            return;
+        }
+        tokio::select! {
+            () = state.workflow_shutdown.cancelled() => return,
+            () = tokio::time::sleep(pause) => {}
+        }
+        pause = (pause * 2).min(CHILD_STOP_RETRY_LONGEST);
+    }
+}

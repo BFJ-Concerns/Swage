@@ -104,6 +104,7 @@ pub fn mask_context_report(report: &mut AssemblyReport, secrets: &[String]) {
     for attempt in &mut report.provider_attempts {
         text(&mut attempt.id);
         text(&mut attempt.provider);
+        optional(&mut attempt.provider_id);
         text(&mut attempt.model_id);
         text(&mut attempt.route_id);
         if let Some(destination) = &mut attempt.destination {
@@ -113,6 +114,11 @@ pub fn mask_context_report(report: &mut AssemblyReport, secrets: &[String]) {
         optional(&mut attempt.error);
     }
     if let Some(visible) = &mut report.provider_visible {
+        for model in &mut visible.runtime_serving_models {
+            text(&mut model.model_id);
+            text(&mut model.provider);
+            optional(&mut model.provider_id);
+        }
         if let Some(model) = &mut visible.effective_model {
             text(&mut model.catalogue_entry);
             text(&mut model.model_id);

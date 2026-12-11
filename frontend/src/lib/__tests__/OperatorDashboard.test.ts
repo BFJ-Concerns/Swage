@@ -608,6 +608,20 @@ describe("OperatorDashboard", () => {
     expect(document.body.textContent).not.toContain("No devices are attached.");
   });
 
+  it("labels a device without a last-seen timestamp as local", async () => {
+    const overview = makeOverview();
+    overview.devices[0].last_seen_at = null;
+    vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue(overview);
+
+    component = mount(OperatorDashboard, { target: document.body });
+    await settleUi();
+
+    const row = Array.from(document.querySelectorAll(".ledger-row")).find(
+      (device) => device.textContent?.includes("Build device"),
+    );
+    expect(row?.querySelector(".timestamp")?.textContent?.trim()).toBe("local device");
+  });
+
   it("shows empty successful schedule runs as a visible non-outcome", async () => {
     vi.mocked(operatorApi.fetchOperatorOverview)
       .mockResolvedValueOnce(makeOverview())

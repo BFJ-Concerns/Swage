@@ -228,7 +228,7 @@ describe("composer attachments", () => {
     paste(new File(["second"], "second.png", { type: "image/png" }));
     const [, second] = await previews(2);
     await finish();
-    await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledWith("session-created", "the first", "vision-model", [{ kind: "image_url", url: first }], null, expect.any(String)));
+    await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledWith("session-created", "the first", null, [{ kind: "image_url", url: first }], null, expect.any(String)));
     await vi.waitFor(() => expect(document.querySelectorAll(".attached-image img")).toHaveLength(1));
     expect(document.querySelector<HTMLImageElement>(".attached-image img")!.src).toBe(second);
     expect(createConversation).toHaveBeenCalledTimes(1);

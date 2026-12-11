@@ -1015,8 +1015,9 @@ pub(crate) mod tests {
             "each file-backed resolution must be recorded: {audits:?}"
         );
         assert!(
-            access_events.iter().all(|event| {
-                let rendered = event.metadata.to_string();
+            audits.iter().all(|event| {
+                let rendered =
+                    serde_json::to_string(event).expect("serialise the complete audit event");
                 !rendered.contains("first-token") && !rendered.contains("refreshed-token")
             }),
             "audit trail must not leak file-backed values: {audits:?}"
