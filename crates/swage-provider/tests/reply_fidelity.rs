@@ -488,6 +488,20 @@ async fn anthropic_sends_configured_sampling_and_stop_sequences() {
     );
 }
 
+/// What a stream says of the reply, without the chunks that say whether
+/// its request has left yet.
+async fn reply_chunks(stream: impl futures::Stream<Item = StreamChunk>) -> Vec<StreamChunk> {
+    stream
+        .filter(|chunk| {
+            std::future::ready(!matches!(
+                chunk,
+                StreamChunk::ProviderRequestHeld | StreamChunk::ProviderRequestLeft
+            ))
+        })
+        .collect()
+        .await
+}
+
 #[tokio::test]
 async fn gemini_delivers_text_both_calls_and_usage_from_one_event() {
     let body = events(
@@ -502,10 +516,7 @@ async fn gemini_delivers_text_both_calls_and_usage_from_one_event() {
         false,
     );
     let (config, server) = server("text/event-stream", body);
-    let chunks: Vec<_> = GoogleProvider::from_config(config)
-        .stream(request())
-        .collect()
-        .await;
+    let chunks = reply_chunks(GoogleProvider::from_config(config).stream(request())).await;
     server.join().unwrap();
     assert_eq!(
         chunks.first(),
@@ -696,10 +707,7 @@ async fn chat_completions_preserves_the_filter_that_cuts_off_tool_arguments() {
         false,
     ) + "data: [DONE]\n\n";
     let (config, server) = server("text/event-stream", body);
-    let chunks: Vec<_> = OpenAiProvider::from_config(config)
-        .stream(request())
-        .collect()
-        .await;
+    let chunks = reply_chunks(OpenAiProvider::from_config(config).stream(request())).await;
     server.join().unwrap();
     assert_eq!(
         chunks,
