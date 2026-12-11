@@ -419,9 +419,15 @@ impl Watch {
     fn watch(&self, limits: IsolateLimits, cancellation: Option<&CancellationToken>) {
         while !self.stopped.load(Ordering::Acquire) {
             self.cancel_if_stopped(cancellation);
-            let busy_since = *self.busy_since.lock().expect("busy lock");
-            if busy_since.is_some_and(|since| since.elapsed() > limits.continuous_execution) {
-                self.terminate(Termination::TimeLimit);
+            {
+                // Hold the busy lock until termination so a call that went
+                // idle while the watchdog slept cannot be terminated as
+                // over-time, and so a real time-limit termination is visible
+                // to `outcome` once `idle` returns.
+                let busy_since = self.busy_since.lock().expect("busy lock");
+                if busy_since.is_some_and(|since| since.elapsed() > limits.continuous_execution) {
+                    self.terminate(Termination::TimeLimit);
+                }
             }
             std::thread::sleep(WATCH_TICK);
         }
@@ -1496,5 +1502,40 @@ mod tests {
             error.to_string().starts_with("TypeError: after the door"),
             "{error}"
         );
+    }
+
+    /// A call that returns `Ok` is never left with a time-limit termination
+    /// racing behind `idle`: either the watchdog saw it still busy and
+    /// `outcome` returned `Terminated(TimeLimit)`, or `idle` cleared the
+    /// busy timestamp first and the watchdog left the isolate alone.
+    #[test]
+    fn a_returned_call_is_never_left_with_a_time_limit_termination() {
+        let mut program = Program::new(
+            IsolateLimits {
+                continuous_execution: Duration::from_millis(20),
+                ..limits()
+            },
+            None,
+            None,
+        )
+        .expect("isolate");
+        for call in 0..100 {
+            match program.execute("test", format!("'{call}'")) {
+                Ok(_) => {
+                    assert_eq!(program.termination(), None, "call {call}");
+                }
+                Err(IsolateError::Terminated(Termination::TimeLimit)) => break,
+                Err(other) => panic!("unexpected error on call {call}: {other:?}"),
+            }
+        }
+        std::thread::sleep(WATCH_TICK * 2);
+        if program.termination().is_none() {
+            assert_eq!(
+                program
+                    .execute_for_string("test", "'still-alive'".to_owned())
+                    .expect("idle isolate survives"),
+                "still-alive"
+            );
+        }
     }
 }
