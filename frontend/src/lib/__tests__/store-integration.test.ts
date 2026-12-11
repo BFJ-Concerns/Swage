@@ -18,6 +18,7 @@
  * finalise turn, persist to conversation history.
  */
 import { describe, it, expect, vi } from "vitest";
+import { callsOf } from "../message-parts";
 
 import { createStreamingStore } from "../stores/streaming";
 import { createConversationStore } from "../stores/conversations";
@@ -174,7 +175,9 @@ describe("streaming store → conversation store: turn lifecycle", () => {
       expect.objectContaining({
         role: "assistant",
         content: "Done.",
-        tool_calls: [expect.objectContaining({ call_id: "call-1" })],
+        parts: expect.arrayContaining([
+          { type: "tool_call", call: expect.objectContaining({ call_id: "call-1" }) },
+        ]),
       }),
     );
   });
@@ -213,7 +216,7 @@ describe("streaming store → conversation store: turn lifecycle", () => {
     expect(request).toEqual(
       expect.objectContaining({ role: "user", content: "Run sleep 30", turn_state: "cancelled" }),
     );
-    expect(request?.tool_calls?.map((call) => [call.call_id, call.status])).toEqual([
+    expect(callsOf(request?.parts ?? []).map((call) => [call.call_id, call.status])).toEqual([
       ["call-done", "success"],
       ["call-sleep", "cancelled"],
     ]);

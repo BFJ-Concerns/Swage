@@ -183,6 +183,9 @@ function mockStreamingStore(): StreamingStore {
     get activeTurnGeneration() {
       return 0;
     },
+    get parts() {
+      return [];
+    },
     get streamedContent() {
       return "";
     },

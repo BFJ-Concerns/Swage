@@ -112,49 +112,18 @@
   import type { ConversationStore } from "../stores/conversations";
   import type { StreamingStore } from "../stores/streaming";
   import { authorLabel, isPersonsMessage } from "../message-authorship";
-  import { createStreamedMarkdown } from "../streamed-markdown";
   import {
     DEFAULT_DISPLAY_PREFERENCES,
     type DisplayPreferences,
   } from "../display-preferences";
-  import type { MessageView, ToolCallView } from "../types";
+  import type { MessageView } from "../types";
+  import { callsOf, drawingOf, endingOnPassage, nestCalls, type DrawnPart } from "../message-parts";
+  import StreamedPassage from "./StreamedPassage.svelte";
   import ToolCallDisplay from "./ToolCallDisplay.svelte";
   import ReplyControls from "./ReplyControls.svelte";
   import { listReplyControls, type AvailableReplyControl } from "../api/plugins";
   import type { StartedReply } from "../protocol/StartedReply";
   import TurnContextInspectorTrigger from "./TurnContextInspectorTrigger.svelte";
-
-  /**
-   * Build a display tree from a flat tool_calls list returned by the API.
-   *
-   * The API returns all tool calls in insertion order with parent_call_id set on
-   * sub-tool calls. This function groups sub-calls under their parent so
-   * ToolCallDisplay can render them recursively.
-   */
-  // A call id can recur within a turn, so a sub-call joins the latest call
-  // of its parent's id listed before it, else the first listed after it.
-  function buildToolCallTree(calls: ToolCallView[]): ToolCallView[] {
-    const enclosing = (index: number): number => {
-      const parent = calls[index].parent_call_id;
-      let before = -1;
-      for (let other = index - 1; other >= 0; other--) {
-        if (!calls[other].parent_call_id && calls[other].call_id === parent) { before = other; break; }
-      }
-      return before >= 0 ? before : calls.findIndex((call, other) =>
-        other > index && !call.parent_call_id && call.call_id === parent);
-    };
-    const subs = new Map<number, ToolCallView[]>();
-    calls.forEach((call, index) => {
-      if (!call.parent_call_id) return;
-      const owner = enclosing(index);
-      if (owner >= 0) subs.set(owner, [...(subs.get(owner) ?? []), call]);
-    });
-    return calls.flatMap((call, index) => {
-      if (call.parent_call_id) return [];
-      const nested = subs.get(index);
-      return [nested ? { ...call, sub_calls: nested } : call];
-    });
-  }
 
   function renderMarkdown(content: string): string {
     // marked.parse is synchronous when no async extensions are loaded.
@@ -250,7 +219,7 @@
     previousInput = lastInput ?? undefined;
     previousQueuedInput = lastQueuedInput ?? undefined;
     void messages.length;
-    void streamedContent.length;
+    void liveParts;
     void awaitingApproval;
 
     if (!element) return;
@@ -319,7 +288,8 @@
       (threadInView ?? null),
   );
   const isStreaming = $derived(streamInView && (stream?.isStreaming ?? streamingStore?.isStreaming ?? false));
-  const streamedContent = $derived(streamInView ? (stream?.streamedContent ?? streamingStore?.streamedContent ?? "") : "");
+  // The running turn's output so far, in the order it arrived.
+  const liveParts = $derived(streamInView ? (stream?.parts ?? streamingStore?.parts ?? []) : []);
   const turnError = $derived(streamInView ? (stream?.turnError ?? streamingStore?.turnError ?? null) : null);
   const stopping = $derived(streamInView && (stream?.stopRequested ?? false));
   const providerRetry = $derived(
@@ -374,10 +344,6 @@
     providerRetry ? Math.max(1, Math.ceil(providerRetry.wait_ms / 1000)) : 0,
   );
   const shouldRenderMarkdown = $derived(displayPreferences.conversation_rendering === "markdown");
-  // The running reply's text as Markdown blocks, each rendered once it is
-  // complete and not again as the text grows.
-  const streamedMarkdown = createStreamedMarkdown(renderMarkdown);
-  const streamedBlocks = $derived(shouldRenderMarkdown ? streamedMarkdown.blocks(streamedContent) : []);
   // A turn blocked on the user's decision is not generating: its approval
   // card speaks for it, so no empty generating bubble stands in. A reply
   // action's question does not hold the turn, which keeps generating.
@@ -385,8 +351,33 @@
     streamInView && (stream?.turnAwaitingAnswer ?? streamingStore?.turnAwaitingAnswer ?? false),
   );
   const isGenerating = $derived(isStreaming && !awaitingApproval && !stopping);
-  // Live tool calls for the current in-progress turn.
-  const activeToolCalls = $derived(streamInView ? (stream?.activeToolCalls ?? streamingStore?.activeToolCalls ?? []) : []);
+  // The running reply as it is drawn. While it generates it ends on a
+  // passage, where the cursor stands.
+  const liveDrawing = $derived.by(() => {
+    const drawn = drawingOf(liveParts);
+    return isGenerating ? endingOnPassage(drawn) : drawn;
+  });
+
+  // How a reply's turn ended, where that is said on the reply.
+  const TURN_ENDINGS: Record<string, string> = {
+    cancelled: "Response cancelled",
+    interrupted: "↩ Response interrupted",
+    incomplete: "⚠ Response incomplete",
+    failed: "⚠ Response failed",
+  };
+
+  function turnEnding(message: (typeof messages)[number]): string | undefined {
+    return message.role === "assistant" ? TURN_ENDINGS[message.turn_state ?? ""] : undefined;
+  }
+
+  // A recorded message as it is drawn: its passages and calls in the order
+  // they happened. It holds at least one passage, and ends on one where how
+  // its turn ended is said after everything else.
+  function recordedDrawing(message: (typeof messages)[number]): DrawnPart[] {
+    const drawn = drawingOf(message.parts ?? [{ type: "text", text: message.content }]);
+    const closes = turnEnding(message) !== undefined || !drawn.some((part) => part.type === "text");
+    return closes ? endingOnPassage(drawn) : drawn;
+  }
 
   // A turn that ended without a reply carries its account — state, tool
   // calls, failure explanation — on its request, since no assistant message
@@ -576,7 +567,7 @@
             ? `Retrying provider: attempt ${providerRetry.attempt} of ${providerRetry.max_retries}`
             : isStreaming
               ? "Generating response"
-              : streamedContent
+              : liveParts.some((part) => part.type === "text")
                 ? "Response complete"
                 : "",
   );
@@ -645,15 +636,6 @@
         <span class="role-label" class:user-label={isPersonsMessage(message)}>
           {authorLabel(message)}
         </span>
-        <!-- The assistant invokes tools before producing its response. Keep
-             persisted calls inside that turn and ahead of its content. -->
-        {#if message.role === "assistant" && message.tool_calls && message.tool_calls.length > 0}
-          <div class="tool-calls-history">
-            {#each buildToolCallTree(message.tool_calls) as toolCall, index (`${index}:${toolCall.call_id}`)}
-              <ToolCallDisplay {toolCall} isLive={false} />
-            {/each}
-          </div>
-        {/if}
         {#if isPersonsMessage(message)}
           {#if edit && edit.id === message.id}
             <form class="edit-message" onsubmit={(event) => {
@@ -677,36 +659,39 @@
             </div>
           {/if}
         {:else}
-          <!-- Assistant messages render as markdown. -->
-          <div
-            class="message-content assistant-content markdown-body riso-tables"
-            class:interrupted={isReply &&
-              (message.turn_state === "interrupted" || message.turn_state === "cancelled" ||
-                message.turn_state === "failed" || message.turn_state === "incomplete")}
-          >
-            {#if shouldRenderMarkdown}
-              <!-- marked output is trusted (server-generated content only). -->
-              <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-              {@html renderMarkdown(message.content)}
+          <!-- A reply is drawn as it happened: each passage, and the calls
+               made between passages where they were made. Passages render
+               as markdown. -->
+          {@const drawn = recordedDrawing(message)}
+          {#each drawn as part, index (index)}
+            {#if part.type === "tool_calls"}
+              <div class="tool-calls-history">
+                {#each part.calls as toolCall, call (`${call}:${toolCall.call_id}`)}
+                  <ToolCallDisplay {toolCall} isLive={false} />
+                {/each}
+              </div>
             {:else}
-              <div class="plain-body">{message.content}</div>
-            {/if}
+              <div
+                class="message-content assistant-content markdown-body riso-tables"
+                class:interrupted={turnEnding(message) !== undefined}
+              >
+                {#if shouldRenderMarkdown}
+                  <!-- marked output is trusted (server-generated content only). -->
+                  <!-- eslint-disable-next-line svelte/no-at-html-tags -->
+                  {@html renderMarkdown(part.text)}
+                {:else}
+                  <div class="plain-body">{part.text}</div>
+                {/if}
 
-            <!-- How the turn ended is said on its reply. A platform account
-                 of the same turn says it in its own words. -->
-            {#if isReply}
-              {#if message.turn_state === "cancelled"}
-                <p class="interrupted-notice">Response cancelled</p>
-              {:else if message.turn_state === "interrupted"}
-                <!-- Subtle notice below the partial response. -->
-                <p class="interrupted-notice">↩ Response interrupted</p>
-              {:else if message.turn_state === "incomplete"}
-                <p class="interrupted-notice">⚠ Response incomplete</p>
-              {:else if message.turn_state === "failed"}
-                <p class="interrupted-notice">⚠ Response failed</p>
-              {/if}
+                <!-- How the turn ended is said on its reply, after all of it.
+                     A platform account of the same turn says it in its own
+                     words. -->
+                {#if index === drawn.length - 1 && turnEnding(message)}
+                  <p class="interrupted-notice">{turnEnding(message)}</p>
+                {/if}
+              </div>
             {/if}
-          </div>
+          {/each}
         {/if}
         {#if message.origin === "platform" && message.turn_state === "refused" && streamingStore && !threadAbandoned}
           {@const input = turnRequest(message)}
@@ -715,9 +700,10 @@
           {/if}
         {/if}
         {#if endedWithoutReply(message)}
-          {#if message.tool_calls && message.tool_calls.length > 0}
+          {@const calls = nestCalls(callsOf(message.parts ?? []))}
+          {#if calls.length > 0}
             <div class="tool-calls-history">
-              {#each buildToolCallTree(message.tool_calls) as toolCall, index (`${index}:${toolCall.call_id}`)}
+              {#each calls as toolCall, index (`${index}:${toolCall.call_id}`)}
                 <ToolCallDisplay {toolCall} isLive={false} />
               {/each}
             </div>
@@ -791,38 +777,36 @@
       </div>
     {/each}
 
-    <!-- ---- Live tool calls: updated in real-time as the agent works ---- -->
-    <!-- isLive is true for calls still running (no result yet), false once done. -->
-    {#if activeToolCalls.length > 0}
-      <div class="tool-calls-live">
-        {#each activeToolCalls as toolCall, index (`${index}:${toolCall.call_id}`)}
-          <ToolCallDisplay {toolCall} isLive={toolCall.status === null} />
-        {/each}
-      </div>
-    {/if}
-
-    <!-- ---- Live streaming content: grows as tokens arrive ---- -->
-    {#if isGenerating || streamedContent}
+    <!-- ---- The running reply: drawn as its frames arrive, each passage
+         and each call where it happened, as its record will be drawn ---- -->
+    {#if liveDrawing.length > 0}
       <div class="message assistant streaming" aria-label="Assistant message">
         <span class="role-label">Assistant</span>
-        <div class="message-content assistant-content markdown-body riso-tables">
-          {#if shouldRenderMarkdown}
-            <!-- A block's elements stay in place while later text arrives. -->
-            {#each streamedBlocks as block, index (index)}
-              <!-- eslint-disable-next-line svelte/no-at-html-tags -->
-              {@html block}
-            {/each}
+        {#each liveDrawing as part, index (index)}
+          {#if part.type === "tool_calls"}
+            <!-- isLive is true for calls still running (no result yet), false once done. -->
+            <div class="tool-calls-live">
+              {#each part.calls as toolCall, call (`${call}:${toolCall.call_id}`)}
+                <ToolCallDisplay {toolCall} isLive={toolCall.status === null} />
+              {/each}
+            </div>
           {:else}
-            <div class="plain-body">{streamedContent}</div>
-          {/if}
+            <div class="message-content assistant-content markdown-body riso-tables">
+              {#if shouldRenderMarkdown}
+                <StreamedPassage text={part.text} render={renderMarkdown} />
+              {:else}
+                <div class="plain-body">{part.text}</div>
+              {/if}
 
-          {#if isGenerating}
-            <!-- Blinking cursor to signal active generation. Decoration only —
-                 muted ink so it stops competing with status/error colour
-                 (UI audit f-17). -->
-            <span class="cursor" aria-hidden="true">▌</span>
+              {#if isGenerating && index === liveDrawing.length - 1}
+                <!-- Blinking cursor to signal active generation. Decoration only —
+                     muted ink so it stops competing with status/error colour
+                     (UI audit f-17). -->
+                <span class="cursor" aria-hidden="true">▌</span>
+              {/if}
+            </div>
           {/if}
-        </div>
+        {/each}
       </div>
     {/if}
 

@@ -170,6 +170,16 @@
         void conversationStore.refreshConversationRecord(conversationId, threadId, { reportFailure: true });
       }
     },
+    // A turn followed here goes on where this tab cannot hold its
+    // conversation. The record then says what becomes of it, read now and at
+    // each session signal, as for a conversation another tab holds.
+    onUnavailable: (conversationId) => {
+      if (!connectionStore.hasLocalStream(conversationId)) return;
+      const stream = streamingStore.streamFor(conversationId);
+      const recovery = { generation: stream.activeTurnGeneration, threadId: stream.threadId, reportMissingRequest: true };
+      recoveringTurns.set(conversationId, recovery);
+      void refreshRecoveringTurn(conversationId, recovery);
+    },
   });
 
   streamingStore = createStreamingStore({

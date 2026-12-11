@@ -39,6 +39,8 @@ import {
   type StreamingStore,
 } from "../stores/streaming";
 import type { ConversationDetail, MessageView, ToolCallView } from "../types";
+import type { MessagePart } from "../message-parts";
+import { callsThenText } from "./fixtures/message-parts";
 
 type MountedComponent = ReturnType<typeof mount>;
 
@@ -77,7 +79,7 @@ function makeAssistantMessage(
     content,
     timestamp: `2026-03-20T10:00:${String(_msgSeq).padStart(2, "0")}Z`,
     turn_state: turnState,
-    ...(tool_calls ? { tool_calls } : {}),
+    ...(tool_calls ? { parts: callsThenText(tool_calls, content) } : {}),
     ...(model !== undefined ? { model } : {}),
     ...(turnId !== undefined ? { turn_id: turnId } : {}),
   };
@@ -123,12 +125,19 @@ function makeConversationStore(
   };
 }
 
+// The running turn's output is `parts` where a test gives them, else the
+// calls it gives and then the text.
 function makeStreamingStore(
   activeToolCalls: ToolCallView[] = [],
   isStreaming = false,
   providerRetry: ProviderRetryState | null = null,
+  streamedContent = "",
+  parts: MessagePart[] = callsThenText(activeToolCalls, streamedContent),
 ): StreamingStore {
   return {
+    get parts() {
+      return parts;
+    },
     get isStreaming() {
       return isStreaming;
     },
@@ -136,7 +145,7 @@ function makeStreamingStore(
       return 0;
     },
     get streamedContent() {
-      return "";
+      return streamedContent;
     },
     get turnError() {
       return null;
@@ -563,10 +572,7 @@ describe("assistant Markdown time blanks", () => {
       target: document.body,
       props: {
         store: makeConversationStore([]),
-        streamingStore: {
-          ...makeStreamingStore([], true),
-          streamedContent: content,
-        },
+        streamingStore: makeStreamingStore([], true, null, content),
       },
     });
 
@@ -848,7 +854,7 @@ describe("turns that ended without a reply, as loaded", () => {
   it("shows an interrupted turn's tool calls and state on its request", () => {
     const store = makeConversationStore([
       makeRequest({
-        tool_calls: [
+        parts: callsThenText([
           makeToolCall({
             call_id: "write",
             tool: "file_write",
@@ -860,7 +866,7 @@ describe("turns that ended without a reply, as loaded", () => {
             status: "interrupted",
             result: null,
           }),
-        ],
+        ]),
       }),
     ]);
 
@@ -941,14 +947,14 @@ describe("turns that ended without a reply, as loaded", () => {
         content: "Run sleep 30",
         timestamp: "2026-03-20T10:00:59Z",
         turn_state: "interrupted",
-        tool_calls: [
+        parts: callsThenText([
           makeToolCall({
             call_id: "sleep",
             tool: "shell",
             status: "interrupted",
             result: null,
           }),
-        ],
+        ]),
       },
     ]);
 
@@ -1241,6 +1247,134 @@ describe("historical tool calls from committed messages", () => {
 });
 
 // ---------------------------------------------------------------------------
+// A reply drawn in the order it happened
+// ---------------------------------------------------------------------------
+
+describe("a reply drawn in the order it happened", () => {
+  const passage = (text: string): MessagePart => ({ type: "text", text });
+  const call = (call_id: string, overrides: Partial<ToolCallView> = {}): MessagePart =>
+    ({ type: "tool_call", call: makeToolCall({ call_id, ...overrides }) });
+  const happened = (): MessagePart[] => [
+    passage("Looking at the first file."),
+    call("first"),
+    call("second"),
+    passage("Now the third."),
+    call("third"),
+    passage("All three read."),
+  ];
+
+  // What a reply's bubble shows, top to bottom: each passage's text and
+  // each run of calls' ids.
+  function drawn(bubble: Element | null): (string | string[])[] {
+    expect(bubble).not.toBeNull();
+    const shown: (string | string[])[] = [];
+    for (const child of bubble!.children) {
+      if (child.matches(".tool-calls-live, .tool-calls-history")) {
+        shown.push([...child.querySelectorAll(":scope > .tool-call .tool-name")].map((name) => name.textContent ?? ""));
+      } else if (child.matches(".message-content")) {
+        const passage = child.cloneNode(true) as Element;
+        passage.querySelector(".cursor")?.remove();
+        shown.push(passage.textContent?.trim() ?? "");
+      }
+    }
+    return shown;
+  }
+
+  function mountWith(messages: MessageView[], streaming: StreamingStore): void {
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store: makeConversationStore(messages), streamingStore: streaming },
+    });
+    flushSync();
+  }
+
+  it("draws a running reply's passages and calls where each arrived", () => {
+    const parts = [
+      passage("Looking at the first file."),
+      call("first", { tool: "file_read" }),
+      call("second", { tool: "file_list", status: null, result: null }),
+    ];
+    mountWith([], makeStreamingStore([], true, null, "", parts));
+
+    const bubble = document.querySelector(".message.streaming");
+    expect(drawn(bubble)).toEqual(["Looking at the first file.", ["file_read", "file_list"], ""]);
+    // The cursor stands after everything the reply has drawn.
+    expect(bubble!.lastElementChild!.querySelector(".cursor")).not.toBeNull();
+    expect(bubble!.querySelectorAll(".cursor")).toHaveLength(1);
+    // Nothing of the running reply is drawn outside its bubble.
+    expect(document.querySelectorAll(".tool-calls-live")).toHaveLength(1);
+    expect(bubble!.querySelector(".tool-calls-live")).not.toBeNull();
+  });
+
+  it("draws a recorded reply as it drew the same reply while it ran", () => {
+    mountWith([], makeStreamingStore([], true, null, "", happened()));
+    const running = drawn(document.querySelector(".message.streaming"));
+    unmount(component!);
+
+    mountWith(
+      [{ ...makeAssistantMessage("Looking at the first file.Now the third.All three read."), parts: happened() }],
+      makeStreamingStore(),
+    );
+    const recorded = drawn(document.querySelector(".message.assistant:not(.streaming)"));
+
+    expect(recorded).toEqual([
+      "Looking at the first file.",
+      ["read_file", "read_file"],
+      "Now the third.",
+      ["read_file"],
+      "All three read.",
+    ]);
+    expect(running).toEqual(recorded);
+  });
+
+  it("says how a reply's turn ended after its last call", () => {
+    mountWith(
+      [{
+        ...makeAssistantMessage("Reading.", undefined, undefined, "interrupted"),
+        parts: [passage("Reading."), call("cut-short", { status: "interrupted" })],
+      }],
+      makeStreamingStore(),
+    );
+
+    const bubble = document.querySelector(".message.assistant");
+    expect(drawn(bubble)).toEqual(["Reading.", ["read_file"], "↩ Response interrupted"]);
+    expect(bubble!.querySelectorAll(".interrupted-notice")).toHaveLength(1);
+  });
+
+  it("draws no empty passage for a reply that ended on a call", () => {
+    mountWith(
+      [{ ...makeAssistantMessage("Reading."), parts: [passage("Reading."), call("last")] }],
+      makeStreamingStore(),
+    );
+
+    expect(drawn(document.querySelector(".message.assistant"))).toEqual(["Reading.", ["read_file"]]);
+  });
+
+  it("draws the calls either side of a passage of white space as one run", () => {
+    mountWith(
+      [{ ...makeAssistantMessage("\n\nDone."), parts: [call("one"), passage("\n\n"), call("two"), passage("Done.")] }],
+      makeStreamingStore(),
+    );
+
+    expect(drawn(document.querySelector(".message.assistant"))).toEqual([["read_file", "read_file"], "Done."]);
+  });
+
+  it("draws the calls a failed turn left with no passage beside them", () => {
+    mountWith([makeAssistantMessage("An earlier reply.")], makeStreamingStore([makeToolCall({ call_id: "kept" })], false));
+
+    const bubble = document.querySelector(".message.streaming");
+    expect(drawn(bubble)).toEqual([["read_file"]]);
+    expect(bubble!.querySelector(".cursor")).toBeNull();
+  });
+
+  it("draws a recorded message that carries no parts as its text", () => {
+    mountWith([makeAssistantMessage("Only text.")], makeStreamingStore());
+
+    expect(drawn(document.querySelector(".message.assistant"))).toEqual(["Only text."]);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Live tool calls (activeToolCalls from streaming store)
 // ---------------------------------------------------------------------------
 
@@ -1274,30 +1408,6 @@ describe("live tool calls from streaming store", () => {
     expect(calls[0].classList.contains("error")).toBe(false);
     expect(calls[1].classList.contains("error")).toBe(true);
     expect(calls[1].querySelector(".error-icon")?.textContent).toBe("✗");
-  });
-
-  it("renders live tool calls before the streamed response", () => {
-    const store = makeConversationStore([]);
-    const streaming = {
-      ...makeStreamingStore([makeToolCall({ call_id: "live-1" })], true),
-      get streamedContent() {
-        return "Answer after the tool";
-      },
-    };
-
-    component = mount(MessageDisplay, {
-      target: document.body,
-      props: { store, streamingStore: streaming },
-    });
-
-    const toolCalls = document.querySelector(".tool-calls-live");
-    const response = document.querySelector(".message.streaming");
-    expect(toolCalls).not.toBeNull();
-    expect(response).not.toBeNull();
-    expect(
-      toolCalls!.compareDocumentPosition(response!) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).not.toBe(0);
   });
 
   it("renders a .tool-call element for each active tool call", () => {
@@ -1615,7 +1725,7 @@ describe("assistant message width", { timeout: 15_000 }, () => {
       target: document.body,
       props: {
         store: makeConversationStore(live ? [] : [makeAssistantMessage(text)]),
-        streamingStore: { ...makeStreamingStore([], live), streamedContent: live ? text : "" },
+        streamingStore: makeStreamingStore([], live, null, live ? text : ""),
         displayPreferences: {
           theme: "system", density: "compact", message_model_display: "off",
           conversation_rendering: "plain", print_marks: "full",

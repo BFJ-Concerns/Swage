@@ -2339,7 +2339,7 @@ describe("App", () => {
     const drained = {
       id: "drained-request", position: 0, thread_id: rootThread, turn_id: "vetoed-turn",
       role: "user" as const, origin: "user", content: "Vetoed request", timestamp: "2026-04-07T12:00:05Z",
-      turn_state: "pending", tool_calls: [],
+      turn_state: "pending", parts: [{ type: "text", text: "Vetoed request" }],
     } satisfies import("../lib/protocol/MessageView").MessageView;
     websocketHarness.fireEvent({
       type: "queued_message_sent", session_id: reconnectId, queued_id: "Vetoed request", message: drained,
@@ -2349,6 +2349,7 @@ describe("App", () => {
     const refusal = {
       ...drained, id: "veto-notice", origin: "platform" as const, turn_state: "failed" as const,
       content: "Your message was refused before it reached the agent.",
+      parts: [{ type: "text" as const, text: "Your message was refused before it reached the agent." }],
     };
     const read = Promise.withResolvers<ConversationDetail>();
     vi.mocked(conversationsApi.getConversation).mockReturnValueOnce(read.promise);
@@ -2357,6 +2358,7 @@ describe("App", () => {
     const later = {
       ...refusal, id: "later-notice", position: 1, turn_id: "later-turn", timestamp: "2026-04-07T12:00:06Z",
       content: "A new notice arrived during the read.",
+      parts: [{ type: "text" as const, text: "A new notice arrived during the read." }],
     };
     websocketHarness.fireEvent({ type: "message_appended", session_id: reconnectId, message: later });
     read.resolve(reconnectDetail({ messages: [refusal] }));
@@ -2389,7 +2391,11 @@ describe("App", () => {
         {
           id: "reply-1", thread_id: rootThread, role: "assistant", origin: "assistant",
           turn_id: "turn-1", timestamp: "2026-04-07T12:00:02Z", turn_state: state,
-          content: "Visible before disconnect and the missed text", tool_calls: [recoveredTool],
+          content: "Visible before disconnect and the missed text",
+          parts: [
+            { type: "tool_call", call: recoveredTool },
+            { type: "text", text: "Visible before disconnect and the missed text" },
+          ],
         },
         {
           id: "notice-1", thread_id: rootThread, role: "user", origin: "platform",
@@ -2568,6 +2574,50 @@ describe("App", () => {
       expect(transcript.textContent).not.toContain("Could not recover the complete conversation");
       expect(requestText("A send after the read failed")).toBeDefined();
       expect(document.querySelector(".action.stop")).not.toBeNull();
+    } finally {
+      signals.mockRestore();
+    }
+  });
+
+  it("settles a followed turn from the record once another tab holds its conversation", async () => {
+    const listeners: Array<(event: ServerEvent) => void> = [];
+    const signals = vi.spyOn(workSurface, "openSharedWorkSurfaceChannel").mockReturnValue({
+      onSignal: (listener) => { listeners.push(listener); },
+      onReconnect: () => {},
+      close: () => {},
+    });
+    try {
+      await openForReconnect();
+      const clientId = submitReconnectMessage(recoveredRequest.content);
+      websocketHarness.acknowledgeTurn("turn-1");
+      websocketHarness.fireEvent({ type: "token", content: "Seen before the drop" });
+      vi.mocked(conversationsApi.getConversation).mockResolvedValue(reconnectDetail({
+        messages: [{ ...recoveredRequest, client_id: clientId, turn_id: "turn-1", turn_state: "processing" }],
+      }));
+
+      // The socket drops, and the redial finds another tab holding the
+      // conversation. The turn is still running there.
+      websocketHarness.fireStatus("reconnecting");
+      websocketHarness.fireStatus("error");
+      await settleUi();
+      expect(document.querySelector(".action.stop")).not.toBeNull();
+
+      vi.mocked(conversationsApi.getConversation).mockResolvedValue(reconnectDetail({
+        messages: [
+          { ...recoveredRequest, client_id: clientId, turn_id: "turn-1", turn_state: "completed" },
+          {
+            id: "reply-1", thread_id: rootThread, role: "assistant", turn_id: "turn-1",
+            timestamp: "2026-04-07T12:00:02Z", turn_state: "completed", content: "The reply finished elsewhere",
+          },
+        ],
+      }));
+      for (const listener of listeners) listener({ type: "session_updated", session_id: reconnectId });
+
+      const transcript = document.querySelector(".message-display")!;
+      await vi.waitFor(() => expect(transcript.textContent).toContain("The reply finished elsewhere"));
+      expect(transcript.textContent).not.toContain("Seen before the drop");
+      expect(document.querySelector(".action.stop")).toBeNull();
+      expect(document.querySelector(".action.send")).not.toBeNull();
     } finally {
       signals.mockRestore();
     }
