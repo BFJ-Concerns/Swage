@@ -77,7 +77,9 @@ pub enum IpcMessage {
     /// The host discards errors for abandoned calls and rejects replies
     /// with an unrelated ID. An error without an ID reports a fault in
     /// the exchange. A tool that ran and failed returns `ToolCallResult` with
-    /// an error. If the host sends an error frame, the child reports a
+    /// an error. When its result exceeds the IPC frame limit, the child
+    /// sends an error with the call's request ID instead. If the host
+    /// sends an error frame, the child reports a
     /// protocol error and keeps any running call.
     ErrorMessage {
         #[serde(skip_serializing_if = "Option::is_none")]

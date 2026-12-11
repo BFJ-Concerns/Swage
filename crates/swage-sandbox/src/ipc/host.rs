@@ -37,6 +37,9 @@ pub(crate) async fn execute_tool(
         }
     }
 
+    // Recovery of the preceding exchange has its own bounded wait. Give
+    // the new request its full exchange budget once the socket is ready.
+    let deadline = Instant::now() + timeout;
     let request_id = Uuid::new_v4().to_string();
     if !socket.queue(&IpcMessage::ToolCallRequest {
         request_id: request_id.clone(),
@@ -48,14 +51,16 @@ pub(crate) async fn execute_tool(
     let mut call = InFlightToolCall::new(guard, request_id.clone());
     let mut attended = stop.map(CallStop::attend);
     let exchange = async {
-        by_deadline(deadline, call.transport().flush_frame()).await??;
+        by_deadline(deadline, call.send()).await??;
         receive_response(call.transport(), deadline).await
     };
     let reply = if let Some(attended) = &mut attended {
         tokio::select! {
             biased;
-            reply = exchange => reply,
             answer_by = attended.raised() => {
+                if !call.request_sent() {
+                    return Err(ipc_error(attended.cut_off(CutOff::NotStarted, tool_name).to_string()));
+                }
                 let cancelled = async {
                     call.cancel().await?;
                     receive_response(call.transport(), answer_by).await
@@ -68,9 +73,14 @@ pub(crate) async fn execute_tool(
                         return Err(ipc_error(attended.cut_off(CutOff::Started, tool_name).to_string()));
                     }
                     Ok(reply) => Ok(reply),
-                    Err(_) => return Err(ipc_error(attended.cut_off(CutOff::Started, tool_name).to_string())),
+                    Err(error) => {
+                        tracing::warn!(%error, %request_id, "sandbox call did not answer Stop");
+                        attended.cut_off(CutOff::Started, tool_name);
+                        return Err(error);
+                    }
                 }
             }
+            reply = exchange => reply,
         }
     } else {
         exchange.await
@@ -299,52 +309,154 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_a_partial_send_keeps_the_frame_and_drains_the_large_late_result() {
+    async fn a_socket_fault_during_stop_keeps_the_ipc_error() {
         let (host, agent) = UnixStream::pair().unwrap();
         let host = Arc::new(Mutex::new(Some(IpcTransport::new(host))));
         let mut agent = IpcTransport::new(agent);
-        let large = json!({"text": "x".repeat(900_000)});
-        let dispatch = execute_tool(&host, Duration::from_secs(5), "echo", large.clone(), None);
-        // This frame exceeds the socket's send buffer. Leave the peer idle
-        // until the first dispatch has written part of it and is dropped.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), dispatch)
-                .await
-                .is_err()
-        );
-        let id = request_id(&mut agent).await;
-        assert!(
-            matches!(agent.receive().await.unwrap(), IpcMessage::ToolCallCancel { request_id } if request_id == id)
-        );
-        let (next, ()) = tokio::join!(
-            execute_tool(&host, Duration::from_secs(5), "echo", large.clone(), None),
+        let stop = CallStop::default();
+        let (reply, ()) = tokio::join!(
+            execute_tool(
+                &host,
+                Duration::from_secs(2),
+                "echo",
+                json!({}),
+                Some(&stop)
+            ),
             async {
-                agent
-                    .send(&IpcMessage::ToolCallResult {
-                        request_id: id,
-                        output: large,
-                        duration_ms: 1,
-                        error: None,
-                    })
-                    .await
-                    .unwrap();
                 let id = request_id(&mut agent).await;
-                agent
-                    .send(&IpcMessage::ToolCallResult {
-                        request_id: id,
-                        output: json!("fresh"),
-                        duration_ms: 1,
-                        error: None,
-                    })
-                    .await
-                    .unwrap();
-            }
+                assert!(stop.raise().is_some());
+                assert!(matches!(
+                    agent.receive().await.unwrap(),
+                    IpcMessage::ToolCallCancel { request_id } if request_id == id
+                ));
+                drop(agent);
+            },
         );
-        assert_eq!(next.unwrap().output, "fresh");
+        let error = reply.unwrap_err().to_string();
+        assert!(error.contains("connection closed"), "{error}");
+        assert_eq!(stop.reported_cut_off(), Some(CutOff::Started));
     }
 
     #[tokio::test]
-    async fn the_transport_lock_is_released_if_cancel_cannot_finish_writing() {
+    async fn stopping_a_partial_send_never_finishes_the_request_frame() {
+        let (host, agent) = UnixStream::pair().unwrap();
+        let host = Arc::new(Mutex::new(Some(IpcTransport::new(host))));
+        let mut agent = IpcTransport::new(agent);
+        let stop = CallStop::default();
+        let dispatch = execute_tool(
+            &host,
+            Duration::from_secs(5),
+            "echo",
+            json!({"text": "x".repeat(900_000)}),
+            Some(&stop),
+        );
+        tokio::pin!(dispatch);
+        // A large request cannot finish writing while the peer is idle.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut dispatch)
+                .await
+                .is_err()
+        );
+        assert!(stop.raise().is_some());
+        assert!(dispatch.await.is_err());
+
+        assert_eq!(stop.reported_cut_off(), Some(CutOff::NotStarted));
+        assert!(host.lock().await.is_none());
+        let error = agent.receive().await.unwrap_err().to_string();
+        assert!(error.contains("before the IPC frame delimiter"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_stop_can_keep_a_reply_after_the_ordinary_exchange_deadline() {
+        let (host, agent) = UnixStream::pair().unwrap();
+        let host = Arc::new(Mutex::new(Some(IpcTransport::new(host))));
+        let mut agent = IpcTransport::new(agent);
+        let stop = CallStop::default();
+        let dispatch = execute_tool(
+            &host,
+            Duration::from_millis(100),
+            "echo",
+            json!({}),
+            Some(&stop),
+        );
+        tokio::pin!(dispatch);
+        let id = tokio::select! {
+            result = &mut dispatch => panic!("dispatch ended before Stop: {result:?}"),
+            id = request_id(&mut agent) => id,
+        };
+        // Both the ordinary deadline and the Stop are ready when the host
+        // next runs. The Stop's deadline governs the reply.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert!(stop.raise().is_some());
+        tokio::time::resume();
+        let (reply, ()) = tokio::join!(dispatch, async {
+            assert!(
+                matches!(agent.receive().await.unwrap(), IpcMessage::ToolCallCancel { request_id } if request_id == id)
+            );
+            agent
+                .send(&IpcMessage::ToolCallResult {
+                    request_id: id,
+                    output: json!("finished"),
+                    duration_ms: 100,
+                    error: None,
+                })
+                .await
+                .unwrap();
+        });
+        assert_eq!(reply.unwrap().output, "finished");
+        assert_eq!(stop.reported_cut_off(), None);
+    }
+
+    #[tokio::test]
+    async fn draining_an_abandoned_exchange_leaves_the_next_call_its_own_deadline() {
+        let (host, agent) = UnixStream::pair().unwrap();
+        let mut socket = IpcTransport::new(host);
+        socket.abandon_tool_call("previous".into());
+        let host = Arc::new(Mutex::new(Some(socket)));
+        let mut agent = IpcTransport::new(agent);
+        let dispatch = execute_tool(&host, Duration::from_millis(500), "echo", json!({}), None);
+        tokio::pin!(dispatch);
+        tokio::select! {
+            biased;
+            result = &mut dispatch => panic!("dispatch ended before the abandoned reply: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(350)).await;
+        tokio::time::resume();
+        agent
+            .send(&IpcMessage::ToolCallResult {
+                request_id: "previous".into(),
+                output: json!("abandoned"),
+                duration_ms: 0,
+                error: None,
+            })
+            .await
+            .unwrap();
+        let id = tokio::select! {
+            result = &mut dispatch => panic!("dispatch ended before the next reply: {result:?}"),
+            id = request_id(&mut agent) => id,
+        };
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(350)).await;
+        tokio::time::resume();
+        agent
+            .send(&IpcMessage::ToolCallResult {
+                request_id: id,
+                output: json!("current"),
+                duration_ms: 0,
+                error: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(dispatch.await.unwrap().output, "current");
+    }
+
+    #[tokio::test]
+    async fn dropping_a_partial_send_releases_the_transport_lock() {
         let (host, _idle_peer) = UnixStream::pair().unwrap();
         let host = Arc::new(Mutex::new(Some(IpcTransport::new(host))));
         let dispatch = execute_tool(
@@ -362,7 +474,10 @@ mod tests {
         let guard = tokio::time::timeout(Duration::from_secs(1), host.lock())
             .await
             .unwrap();
-        assert!(guard.is_none(), "a stuck writer must release the socket");
+        assert!(
+            guard.is_none(),
+            "an unfinished request must release the socket"
+        );
     }
 
     #[tokio::test]

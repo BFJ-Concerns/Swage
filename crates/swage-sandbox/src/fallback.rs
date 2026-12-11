@@ -243,14 +243,7 @@ impl Sandbox for FallbackSandbox {
         }
 
         crate::sandbox::finish_shutdown(
-            async {
-                if let Some(mut process) = self.process.lock().await.take() {
-                    process
-                        .graceful_shutdown(self.config.shutdown_grace_period)
-                        .await?;
-                }
-                Ok(())
-            },
+            crate::sandbox::shutdown_process(&self.process, self.config.shutdown_grace_period),
             &self.socket_manager,
             &self.egress_proxy,
         )

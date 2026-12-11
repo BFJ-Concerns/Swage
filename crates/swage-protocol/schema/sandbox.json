@@ -216,7 +216,7 @@
           "type": "object"
         },
         {
-          "description": "Child reports a protocol or dispatch error to the host.\n\nAn error with the current call's request ID settles that call.\nThe host discards errors for abandoned calls and rejects replies\nwith an unrelated ID. An error without an ID reports a fault in\nthe exchange. A tool that ran and failed returns `ToolCallResult` with\nan error. If the host sends an error frame, the child reports a\nprotocol error and keeps any running call.",
+          "description": "Child reports a protocol or dispatch error to the host.\n\nAn error with the current call's request ID settles that call.\nThe host discards errors for abandoned calls and rejects replies\nwith an unrelated ID. An error without an ID reports a fault in\nthe exchange. A tool that ran and failed returns `ToolCallResult` with\nan error. When its result exceeds the IPC frame limit, the child\nsends an error with the call's request ID instead. If the host\nsends an error frame, the child reports a\nprotocol error and keeps any running call.",
           "properties": {
             "category": {
               "$ref": "#/$defs/ErrorCategory"

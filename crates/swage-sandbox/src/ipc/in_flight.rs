@@ -2,8 +2,8 @@
 //!
 //! An attended Stop asks the child to cancel and waits for its reply.
 //! When its wait drops first, an in-flight call keeps the socket long
-//! enough to finish any partial frame and send the cancel. A peer that
-//! will not take the bytes loses the connection after a bounded wait.
+//! enough to send the cancel. An incomplete request frame is never
+//! finished after cancellation: closing the socket prevents dispatch.
 
 use std::time::Duration;
 
@@ -17,6 +17,7 @@ pub(crate) struct InFlightToolCall {
     /// `None` once the call has settled; the guard then releases normally.
     transport: Option<OwnedMutexGuard<Option<IpcTransport>>>,
     request_id: String,
+    request_sent: bool,
     cancel_queued: bool,
 }
 
@@ -31,6 +32,7 @@ impl InFlightToolCall {
         Self {
             transport: Some(transport),
             request_id,
+            request_sent: false,
             cancel_queued: false,
         }
     }
@@ -42,11 +44,21 @@ impl InFlightToolCall {
             .expect("an in-flight call holds its connection until it settles")
     }
 
+    pub(crate) async fn send(&mut self) -> Result<(), swage_core::SandboxError> {
+        self.transport().flush_frame().await?;
+        self.request_sent = true;
+        Ok(())
+    }
+
+    pub(crate) fn request_sent(&self) -> bool {
+        self.request_sent
+    }
+
     pub(crate) async fn cancel(&mut self) -> Result<(), swage_core::SandboxError> {
         let cancel = IpcMessage::ToolCallCancel {
             request_id: self.request_id.clone(),
         };
-        self.transport().flush_frame().await?;
+        debug_assert!(self.request_sent);
         self.transport().queue(&cancel)?;
         self.cancel_queued = true;
         self.transport().flush_frame().await
@@ -63,6 +75,10 @@ impl Drop for InFlightToolCall {
         let Some(mut guard) = self.transport.take() else {
             return;
         };
+        if !self.request_sent {
+            *guard = None;
+            return;
+        }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             *guard = None;
             return;

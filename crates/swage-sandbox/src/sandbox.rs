@@ -87,6 +87,19 @@ pub trait Sandbox: Send + Sync {
     async fn shutdown(&self) -> Result<(), SandboxError>;
 }
 
+/// Retain the child handle while waiting so a cancelled shutdown can retry.
+pub(crate) async fn shutdown_process(
+    process: &Mutex<Option<crate::process::ChildProcessManager>>,
+    grace_period: std::time::Duration,
+) -> Result<(), SandboxError> {
+    let mut process = process.lock().await;
+    if let Some(child) = process.as_mut() {
+        child.graceful_shutdown(grace_period).await?;
+        process.take();
+    }
+    Ok(())
+}
+
 /// Release the IPC socket and egress proxy even if the process failed to stop.
 pub(crate) async fn finish_shutdown(
     process: impl Future<Output = Result<(), SandboxError>>,
@@ -158,6 +171,39 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("wait failed"));
         assert!(!socket_path.exists() && !proxy_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dropped_shutdown_keeps_the_child_available_to_stop_again() {
+        use std::process::Stdio;
+        use std::time::Duration;
+
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .args(["-c", "trap '' TERM; echo ready; exec sleep 60"])
+            .stdout(Stdio::piped());
+        let mut child = crate::process::ChildProcessManager::spawn(command).unwrap();
+        let stdout = child.take_stdout().unwrap();
+        let ready = BufReader::new(stdout).lines().next_line().await.unwrap();
+        assert_eq!(ready.as_deref(), Some("ready"));
+        let process = Mutex::new(Some(child));
+
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(10),
+                shutdown_process(&process, Duration::from_secs(10)),
+            )
+            .await
+            .is_err()
+        );
+        assert!(process.lock().await.as_mut().unwrap().is_running());
+        shutdown_process(&process, Duration::from_millis(10))
+            .await
+            .unwrap();
+        assert!(process.lock().await.is_none());
     }
 
     // -- Serde round-trip -----------------------------------------------------

@@ -232,8 +232,9 @@ enum ToolOutcome {
 }
 
 /// Drive `execution` while still reading the host's messages, so a cancel for
-/// `request_id` can stop it. Dropping the execution stops whatever it started —
-/// the shell tool kills its command's process group on drop.
+/// `request_id` can drop it. Dropping the execution ends the wait. The
+/// shell tool kills its command's process group on drop, and work that
+/// already took effect or runs outside that group may survive.
 async fn execute_until_cancelled(
     conn: &mut AgentConnection,
     request_id: &str,
