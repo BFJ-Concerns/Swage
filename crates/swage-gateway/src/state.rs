@@ -121,6 +121,8 @@ pub struct AppState {
     pub(crate) turn_ownership: Arc<crate::turn::ownership::TurnOwnership>,
     /// Which registered delegated children have had their `turn_end` hooks told.
     pub(crate) child_turn_ends: Arc<crate::turn::ChildTurnEnds>,
+    /// Deliveries of detached delegations' results, one at a time per thread.
+    pub(crate) thread_deliveries: Arc<crate::turn::ThreadDeliveries>,
     pub(crate) session_authority: Arc<crate::session_authority::SessionAuthority>,
     /// Detached workflow runs addressable by run id for cancellation.
     pub(crate) active_workflow_runs:
@@ -418,6 +420,7 @@ impl AppState {
             turn_event_deliveries: Arc::new(AsyncMutex::new(HashMap::new())),
             turn_ownership: Arc::default(),
             child_turn_ends: Arc::default(),
+            thread_deliveries: Arc::default(),
             session_authority: Arc::default(),
             active_workflow_runs: Arc::new(AsyncMutex::new(HashMap::new())),
             workflow_shutdown: CancellationToken::new(),

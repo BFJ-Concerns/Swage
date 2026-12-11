@@ -382,6 +382,7 @@ async fn resume_delegating_parent(
                 .map(|thread| thread.session_id)
         );
         payload["child_thread_id"] = serde_json::json!(child.thread_id);
+        payload["child_turn_id"] = serde_json::json!(child.id);
         payload["parent_session_id"] = serde_json::json!(session.id);
         payload["parent_thread_id"] = serde_json::json!(parent.thread_id);
         payload["parent_turn_id"] = serde_json::json!(parent.id);

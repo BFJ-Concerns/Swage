@@ -77,7 +77,8 @@ pub(crate) use configuration::*;
 pub(crate) use context::*;
 use context_selection::{AssemblySettings, ContextProgram, TurnAssembler, select_context_assembly};
 pub(crate) use delegation::*;
-use detached_delivery::deliver_detached_results;
+pub(crate) use detached_delivery::ThreadDeliveries;
+use detached_delivery::{DeliveryPoint, deliver_detached_results};
 pub(crate) use dispatcher::*;
 use dispatcher_settlement::{DispatcherSettlement, SettledDispatcher, settle_turn_dispatcher};
 pub use entry_points::process_turn;
@@ -1303,7 +1304,8 @@ async fn coordinate_turn(
     ))
     .await;
 
-    // Step 7: Deliver completed detached delegations (turn/detached_delivery.rs).
+    // Step 7: Deliver detached delegations' results still waiting for this
+    // thread (turn/detached_delivery.rs).
     // A storage failure here fails the turn — with the same explicit cleanup
     // as the surrounding error paths, so the thread is not left guarded by a
     // stale Pending turn.
@@ -1312,7 +1314,7 @@ async fn coordinate_turn(
         session_id,
         &session.agent_id,
         thread_id,
-        prepared_turn_id,
+        DeliveryPoint::Turn(prepared_turn_id),
     )
     .await;
     if let Err(error) = delivery_result {
@@ -1918,6 +1920,22 @@ async fn coordinate_turn(
         .await;
         record_integrity_lost
             .get_or_insert(format!("terminal account could not be persisted: {error}"));
+    }
+
+    // A detached child that ended while this turn ran is reported with its
+    // reply: the reply could give only the state the child had at launch.
+    // A failed delivery leaves the result pending in the mailbox, where the
+    // thread's next turn delivers it as it begins.
+    if let Err(error) = deliver_detached_results(
+        state,
+        session_id,
+        &session.agent_id,
+        thread_id,
+        DeliveryPoint::Turn(turn_id.unwrap_or(prepared_turn_id)),
+    )
+    .await
+    {
+        tracing::warn!(%error, %session_id, "detached results that ended during the turn could not be delivered with its reply; the next turn delivers them");
     }
 
     // The durability contract's escalation (record_durability.rs): a turn
