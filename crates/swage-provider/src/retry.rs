@@ -412,9 +412,11 @@ impl LlmProvider for RetryProvider {
                         // A request its caller withdrew in flight was
                         // interrupted, as the caller records it, whichever
                         // of the two settles it first.
-                        StreamChunk::ProviderCallStopped { message, sent: true }
-                            if crate::withdrawal::current()
-                                .is_some_and(|withdrawn| withdrawn.is_cancelled()) =>
+                        StreamChunk::ProviderCallStopped {
+                            message,
+                            sent: true,
+                        } if crate::withdrawal::current()
+                            .is_some_and(|withdrawn| withdrawn.is_cancelled()) =>
                         {
                             settle_attempt_as(
                                 &tx,
@@ -2319,8 +2321,7 @@ mod tests {
         ] {
             let provider = RetryProvider::with_defaults(WithdrawnInFlight);
             let token = tokio_util::sync::CancellationToken::new();
-            let stream =
-                crate::withdrawal::withdrawn_with(&token, || provider.stream(count_req()));
+            let stream = crate::withdrawal::withdrawn_with(&token, || provider.stream(count_req()));
             if withdrawn {
                 token.cancel();
             }

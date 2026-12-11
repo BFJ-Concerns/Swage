@@ -893,11 +893,7 @@ pub fn address_carries_key(address: &str) -> bool {
         || url
             .query_pairs()
             .any(|(_, value)| value.len() >= SHORTEST_MASKED)
-        || url
-            .path_segments()
-            .into_iter()
-            .flatten()
-            .any(key_shaped)
+        || url.path_segments().into_iter().flatten().any(key_shaped)
 }
 
 /// `error` naming its URL with every key [`address_credentials`] finds in

@@ -186,14 +186,19 @@ impl TranslatedProvider {
         let body = round.prepare(&model, &request).await?;
         let post = Self::prepare_post(&self.config, label, &url, &body)?;
         let document = request_document(label, &model, body);
-        let Exchange { reply, .. } =
-            Self::exchange(&self.config, label, round.as_ref(), post, |rewritten: Option<bytes::Bytes>| {
+        let Exchange { reply, .. } = Self::exchange(
+            &self.config,
+            label,
+            round.as_ref(),
+            post,
+            |rewritten: Option<bytes::Bytes>| {
                 report(CallObservation::RequestSent {
                     model: model.clone(),
                     request: crate::call_wrapper::as_sent(document, rewritten.as_ref()),
                 });
-            })
-            .await?;
+            },
+        )
+        .await?;
         if let Some(usage) = &reply.usage {
             report(CallObservation::Usage(usage.clone()));
         }

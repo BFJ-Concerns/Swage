@@ -1686,7 +1686,9 @@ fn variant_packages(throws: bool) -> [(String, String); 2] {
                 r#"return {{ action: "rewrite", body: {{ text: "SEALED:" + call.body.text }}, headers: {{ "x-wrapper": "{tag}" }} }};"#
             )
         };
-        format!(r#"swage.provide.providerWrapper("attested", {{ request(call) {{ {handler} }} }});"#)
+        format!(
+            r#"swage.provide.providerWrapper("attested", {{ request(call) {{ {handler} }} }});"#
+        )
     };
     [(manifest, script("first")), (rival, script("second"))]
 }
@@ -1734,7 +1736,10 @@ async fn a_conversation_whose_wrapper_variant_was_removed_draws_again() {
     };
     for _ in 0..2 {
         swage_provider::attribution::COMPLETION_ATTRIBUTION
-            .scope(attribution, state.active_provider().complete(request("hello")))
+            .scope(
+                attribution,
+                state.active_provider().complete(request("hello")),
+            )
             .await
             .expect("a placed variant serves the conversation");
     }
@@ -1746,9 +1751,17 @@ async fn a_conversation_whose_wrapper_variant_was_removed_draws_again() {
     assert_eq!(draws.len(), 2, "one redraw, then kept: {draws:?}");
     let redrawn = draws[1].metadata["variant"].as_str().unwrap();
     assert!(["attested-calls", "rival-calls"].contains(&redrawn));
-    let tag = if redrawn == "attested-calls" { "first" } else { "second" };
+    let tag = if redrawn == "attested-calls" {
+        "first"
+    } else {
+        "second"
+    };
     let requests = &seen.lock().unwrap().requests;
-    assert!(requests.iter().all(|(headers, _)| headers["x-wrapper"] == tag));
+    assert!(
+        requests
+            .iter()
+            .all(|(headers, _)| headers["x-wrapper"] == tag)
+    );
 }
 
 /// A variant that fails stops the call with a reason that names its
@@ -1886,4 +1899,3 @@ async fn an_echoed_wrapper_credential_reaches_no_wrapper_without_its_grant() {
         .expect("the reading wrapper never sees the secret");
     assert_eq!(reply.content, format!("echo {value}"));
 }
-

@@ -1635,7 +1635,12 @@ impl LlmProvider for ReleasedFailureProvider {
         &self,
         _request: CompletionRequest,
     ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
-        let release = self.release.lock().unwrap().take().expect("one round");
+        let release = self
+            .release
+            .lock()
+            .expect("release lock should not be poisoned")
+            .take()
+            .expect("one round");
         Box::pin(
             stream::iter([StreamChunk::Delta {
                 content: "Partial".into(),

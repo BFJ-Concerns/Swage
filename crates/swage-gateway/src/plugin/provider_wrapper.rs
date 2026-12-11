@@ -380,7 +380,9 @@ impl WrapperServing {
         // was choosing between; the log keeps that.
         let unavailable = |error: &dyn std::fmt::Display| {
             tracing::warn!(%error, %location, "provider wrapper selection refused");
-            format!("the selection for the wrapper placed around provider calls at '{location}' is unavailable")
+            format!(
+                "the selection for the wrapper placed around provider calls at '{location}' is unavailable"
+            )
         };
         let decision = if let Some(session_id) = session_id {
             let _selection = self.plugins.function_selection.lock().await;
@@ -410,8 +412,7 @@ impl WrapperServing {
                     turn_id: scope.turn_id,
                     call_id: None,
                 };
-                match record_selection_in(self.storage.as_ref(), &location, &drawn, context).await
-                {
+                match record_selection_in(self.storage.as_ref(), &location, &drawn, context).await {
                     Ok(()) => drawn,
                     Err(error) => {
                         tracing::error!(%error, %location, "provider wrapper redraw could not be recorded; serving the default");

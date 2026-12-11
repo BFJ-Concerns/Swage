@@ -1118,7 +1118,10 @@ mod tests {
             }));
             let mut read_on = ReadOn::default();
             read_on.heard();
-            assert!(read_on.next(&mut deciding).await.is_none(), "the bound passed");
+            assert!(
+                read_on.next(&mut deciding).await.is_none(),
+                "the bound passed"
+            );
             let wrapped = WrappedReply::default();
             read_on.end(&tx, deciding, done(), Some(&wrapped)).await;
             assert!(wrapped.is_closed());
