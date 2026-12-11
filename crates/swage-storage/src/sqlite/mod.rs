@@ -17,6 +17,7 @@ pub mod message;
 pub mod observation;
 pub mod orientation_card;
 pub mod plugin;
+mod prepared;
 pub mod provider_round;
 mod record_masking;
 mod release_steps;
@@ -46,6 +47,7 @@ use rusqlite::{Connection, ErrorCode};
 use swage_core::StorageError;
 use tokio::sync::Mutex;
 
+pub use prepared::{CommittedStore, PreparedStore};
 pub use release_steps::DataRoot;
 use schema::ensure_schema;
 use standing::Standing;
@@ -96,67 +98,29 @@ impl SqliteStorage {
         Self::open_in_data_root(path, &release_steps::NoDataRoot)
     }
 
-    /// [`Self::open`] for the store of a data root, where `data_root`
-    /// answers what carrying a release's store asks of the files that
-    /// release kept beside it. It is asked only while a store is carried,
-    /// and must answer from the data root as that release left it: open the
-    /// store before this build writes any configuration there.
+    /// Open a store using the data root as its previous release left it.
     pub fn open_in_data_root(path: &Path, data_root: &dyn DataRoot) -> Result<Self, StorageError> {
         Self::open_among(path, release_steps::CARRIED, data_root)
     }
 
-    /// [`Self::open_in_data_root`], carrying forward from the releases
-    /// `carried`.
     fn open_among(
         path: &Path,
-        carried: &[release_steps::Release],
+        carried: &'static [release_steps::Release],
         data_root: &dyn DataRoot,
     ) -> Result<Self, StorageError> {
-        Self::carry_among(path, carried, data_root)?;
-        let conn =
-            Connection::open(path).map_err(|e| StorageError::ConnectionFailed(e.to_string()))?;
-        Self::configure_and_open(conn)
+        PreparedStore::among(path, carried, data_root, |_| {})?
+            .commit()?
+            .open()
     }
 
-    /// Bring the store at `path` to this build's form without opening it for
-    /// use: carry it forward where its schema is a carried release's, and
-    /// return that release. A new store is created empty, and a store whose
-    /// schema is neither this build's nor a carried release's is refused
-    /// with no byte written, as [`Self::open`] refuses it. The caller holds
-    /// the store's data root, as for [`Self::open`], and `data_root` answers
-    /// what carrying asks of it, as for [`Self::open_in_data_root`].
+    /// Prepare and commit a carry without opening the resulting store.
     pub fn carry_forward(
         path: &Path,
         data_root: &dyn DataRoot,
     ) -> Result<Option<&'static str>, StorageError> {
-        Self::carry_among(path, release_steps::CARRIED, data_root)
-    }
-
-    fn carry_among<'a>(
-        path: &Path,
-        carried: &'a [release_steps::Release],
-        data_root: &dyn DataRoot,
-    ) -> Result<Option<&'a str>, StorageError> {
-        match standing::read(path, carried)? {
-            standing @ (Standing::Empty | Standing::Current) => {
-                // What a carry cut off left is no use, and would read as a
-                // carry under way.
-                carry::discard_transient(path).map_err(|carry::Failure(reason)| {
-                    StorageError::ConnectionFailed(format!(
-                        "an earlier carry's files beside the store could not be removed: {reason}"
-                    ))
-                })?;
-                if standing == Standing::Empty {
-                    create_private_file(path)
-                        .map_err(|e| StorageError::ConnectionFailed(e.to_string()))?;
-                }
-                Ok(None)
-            }
-            Standing::ReleaseSchema(release) => {
-                carry::forward(path, carried, release, data_root)?;
-                Ok(Some(carried[release].version))
-            }
-        }
+        Ok(Self::prepare_in_data_root(path, data_root, |_| {})?
+            .commit()?
+            .carried_from())
     }
 
     /// Whether [`Self::open`] would take the store at `path`, read without

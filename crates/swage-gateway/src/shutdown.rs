@@ -76,6 +76,23 @@ pub async fn graceful_shutdown() {
     info!("Shutdown signal received, draining connections...");
 }
 
+/// Install the process signal handlers before reading the store.
+pub(crate) fn watch_startup_signals(
+    stop: tokio_util::sync::CancellationToken,
+) -> std::io::Result<tokio::task::JoinHandle<()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(tokio::spawn(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        stop.cancel();
+    }))
+}
+
 /// Cancel all active turn tokens and wait briefly for their tasks to save state.
 ///
 /// Call this after `graceful_shutdown()` returns so that no new turns can be

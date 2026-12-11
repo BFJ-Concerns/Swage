@@ -1,14 +1,23 @@
 //! Preserve systemd ownership when restarting a supervised gateway.
+//!
+//! The unit's next invocation determines its data root. Read the service
+//! manager's environment and check that root before asking for a restart.
+//! The replacement takes its own hold and publishes a launch record under
+//! the runtime directory resolved from that same environment.
 
-use std::{path::Path, time::Duration};
+use std::{collections::BTreeMap, path::Path, time::Duration};
 
-use swage_client::{error::ClientError, http::GatewayClient, runtime::RuntimeMetadata};
+use swage_client::error::ClientError;
 use tokio::process::Command;
 
-use super::RestartArgs;
+use crate::launch::{LaunchRecord, Observed, directory_in};
+
+use super::{RestartArgs, recovery::GatewayLifecycleEnvironment};
 
 const RESTART_HEALTH_TIMEOUT: Duration = Duration::from_secs(30);
+const MANAGER_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[derive(PartialEq, Eq)]
 pub(super) struct GatewayService {
     unit: String,
     user: bool,
@@ -29,24 +38,7 @@ impl ServiceManager for Systemd {
         service: &GatewayService,
         args: &[&str],
     ) -> std::io::Result<std::process::Output> {
-        service.command().args(args).output().await
-    }
-}
-
-trait HealthProbe {
-    async fn healthy(&self, address: &str) -> bool;
-}
-
-struct HttpHealthProbe;
-impl HealthProbe for HttpHealthProbe {
-    async fn healthy(&self, address: &str) -> bool {
-        match GatewayClient::from_local_address(address) {
-            Ok(client) => client.health().await.is_ok(),
-            Err(error) => {
-                eprintln!("Could not probe the local gateway: {error}");
-                false
-            }
-        }
+        tokio::time::timeout(MANAGER_QUERY_TIMEOUT, service.command().args(args).output()).await?
     }
 }
 
@@ -61,64 +53,33 @@ impl GatewayService {
         let mut command = Command::new("systemctl");
         if self.user {
             command.arg("--user");
+            // The gateway may use its own runtime directory for launch
+            // records. Talk to systemd through the account's login session.
+            let account = unsafe { libc::geteuid() };
+            let session = std::path::PathBuf::from(format!("/run/user/{account}"));
+            if session.join("systemd/private").exists() || session.join("bus").exists() {
+                command.env("XDG_RUNTIME_DIR", session);
+                command.env_remove("DBUS_SESSION_BUS_ADDRESS");
+            }
         }
         command.arg("--no-ask-password");
+        command.kill_on_drop(true);
         command
     }
 
-    /// Restart the service, once `admit` has found nothing to refuse: it
-    /// runs before any service command, so a restart it refuses leaves the
-    /// running gateway as it is.
-    ///
-    /// `data_root` is the root the service's gateway runs on, where it is
-    /// known: while the replacement is carrying that root's store forward,
-    /// the restart waits for it rather than report a failure that goes on.
     pub(super) async fn restart(
         &self,
         args: &RestartArgs,
-        previous: &RuntimeMetadata,
-        metadata_path: &Path,
-        admit: impl FnOnce() -> Result<(), ClientError>,
-        data_root: Option<&Path>,
+        previous: u32,
     ) -> Result<(), ClientError> {
-        let store_carrying = || data_root.is_some_and(crate::startup::data_root_carry_in_progress);
-        self.restart_with(
-            args,
-            previous,
-            metadata_path,
-            admit,
-            store_carrying,
-            &Systemd,
-            &HttpHealthProbe,
-        )
-        .await
-    }
-
-    /// The service's main process, where it has one.
-    async fn main_pid(&self, manager: &impl ServiceManager) -> Option<u32> {
-        let output = manager
-            .output(
-                self,
-                &["show", "--property=MainPID", "--value", "--", &self.unit],
-            )
-            .await
-            .ok()?;
-        let pid = String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse()
-            .ok()?;
-        (output.status.success() && pid != 0).then_some(pid)
+        self.restart_with(args, previous, &Systemd).await
     }
 
     async fn restart_with(
         &self,
         args: &RestartArgs,
-        previous: &RuntimeMetadata,
-        metadata_path: &Path,
-        admit: impl FnOnce() -> Result<(), ClientError>,
-        store_carrying: impl Fn() -> bool,
+        previous: u32,
         manager: &impl ServiceManager,
-        probe: &impl HealthProbe,
     ) -> Result<(), ClientError> {
         if args.port.is_some()
             || args.host.is_some()
@@ -127,13 +88,21 @@ impl GatewayService {
             || args.force
         {
             return Err(refused(format!(
-                "{} owns this gateway; change its service configuration before restarting without CLI overrides",
+                "{} owns this gateway. Change its service configuration and restart without CLI overrides.",
                 self.unit
             )));
         }
-        admit()?;
+        let environment = self.next_environment(manager).await.map_err(|reason| {
+            refused(format!(
+                "Cannot establish the data root for the next start of {}: {reason}",
+                self.unit
+            ))
+        })?;
+        let root = environment.swage_home();
+        super::restart::refuse_unknown_store(root)?;
+        let began_after = chrono::Utc::now();
         let output = manager
-            .output(self, &["restart", "--", &self.unit])
+            .output(self, &["restart", "--no-block", "--", &self.unit])
             .await
             .map_err(|error| refused(error.to_string()))?;
         if !output.status.success() {
@@ -145,111 +114,345 @@ impl GatewayService {
                 ),
             });
         }
-        // A replacement process of the service's own, other than the one
-        // restarted, carrying the store.
-        let carrying = async || {
-            store_carrying()
-                && self
-                    .main_pid(manager)
-                    .await
-                    .is_some_and(|pid| pid != previous.pid)
+        let observe = async || {
+            let directory = match directory_in(environment.runtime_dir(), root) {
+                Ok(directory) => directory,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.to_string()),
+            };
+            let entry = LaunchRecord::observe(&directory).map_err(|error| error.to_string())?;
+            let Some(entry) = entry.filter(|entry| {
+                entry.record.process.pid != previous && entry.record.began_at >= began_after
+            }) else {
+                return Ok(None);
+            };
+            let pid = entry.record.process.pid;
+            let in_unit = || {
+                std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+                    .ok()
+                    .and_then(|cgroup| service_from_cgroup(&cgroup))
+                    .as_ref()
+                    == Some(self)
+            };
+            let belongs = self.owns_replacement(manager, &entry, in_unit).await;
+            Ok(belongs.then_some(entry))
         };
-        let address = wait_for_restarted_gateway_with(
-            metadata_path,
-            previous.pid,
-            RESTART_HEALTH_TIMEOUT,
-            probe,
-            carrying,
-        )
-        .await
-        .map_err(|reason| ClientError::GatewayRestartFailed {
-            reason: format!(
-                "{} restarted but {reason}; inspect the service journal",
-                self.unit
-            ),
-        })?;
+        let address =
+            super::start::wait_for_launch(RESTART_HEALTH_TIMEOUT, observe, super::start::healthy)
+                .await
+                .map_err(|reason| ClientError::GatewayRestartFailed {
+                    reason: format!("{}: {reason} Inspect the service journal.", self.unit),
+                })?;
         println!(
             "Gateway restarted through {} and is healthy on {address}",
             self.unit
         );
         Ok(())
     }
-}
 
-/// The address the restarted gateway is serving, once it is healthy there.
-///
-/// The service configuration may bind the new process somewhere other than
-/// the old one, so the address is read from the runtime metadata the new
-/// process writes rather than carried over from before the restart. A record
-/// still naming the previous process is the old gateway's, not evidence of
-/// the new one, and is skipped: the old process may still be draining, or a
-/// stranger may answer on its former address.
-#[cfg(test)]
-async fn wait_for_restarted_gateway(
-    metadata_path: &Path,
-    previous_pid: u32,
-    timeout: Duration,
-) -> Result<String, String> {
-    wait_for_restarted_gateway_with(
-        metadata_path,
-        previous_pid,
-        timeout,
-        &HttpHealthProbe,
-        async || false,
-    )
-    .await
-}
-
-/// [`wait_for_restarted_gateway`], waiting as long as `carrying` says the
-/// replacement is carrying its store forward, and `timeout` again once it
-/// has finished: a carry can outlast any fixed wait, and the replacement
-/// serves only once it is done.
-async fn wait_for_restarted_gateway_with(
-    metadata_path: &Path,
-    previous_pid: u32,
-    timeout: Duration,
-    probe: &impl HealthProbe,
-    carrying: impl AsyncFn() -> bool,
-) -> Result<String, String> {
-    let mut deadline = tokio::time::Instant::now() + timeout;
-    let mut told = false;
-    // Whether a carry seen running has yet to be given its wait afterwards.
-    let mut carry_ended_unwaited = false;
-    loop {
-        if tokio::time::Instant::now() >= deadline {
-            if carrying().await {
-                if !told {
-                    eprintln!(
-                        "The restarted gateway is carrying its store forward; waiting for it to finish..."
-                    );
-                    told = true;
-                }
-                carry_ended_unwaited = true;
-                deadline = tokio::time::Instant::now() + timeout;
-            } else if std::mem::take(&mut carry_ended_unwaited) {
-                deadline = tokio::time::Instant::now() + timeout;
+    async fn owns_replacement(
+        &self,
+        manager: &impl ServiceManager,
+        entry: &Observed,
+        in_unit: impl FnOnce() -> bool,
+    ) -> bool {
+        let identity = self
+            .read(
+                manager,
+                &["show", "--property=MainPID,InvocationID", "--", &self.unit],
+            )
+            .await
+            .unwrap_or_default();
+        let fields: BTreeMap<_, _> = identity
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .collect();
+        if entry.running {
+            match fields
+                .get("MainPID")
+                .and_then(|pid| pid.parse::<u32>().ok())
+            {
+                None | Some(0) => in_unit(),
+                Some(pid) => pid == entry.record.process.pid,
             }
+        } else {
+            let invocation = fields.get("InvocationID").copied();
+            invocation.is_some() && invocation == entry.record.invocation.as_deref()
         }
-        if tokio::time::Instant::now() >= deadline {
+    }
+
+    async fn read(&self, manager: &impl ServiceManager, args: &[&str]) -> Result<String, String> {
+        let output = manager
+            .output(self, args)
+            .await
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
             return Err(format!(
-                "no new gateway process recorded a healthy address within {} seconds",
-                timeout.as_secs()
+                "systemd query failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
             ));
         }
-        if let Ok(metadata) = RuntimeMetadata::load_from(metadata_path)
-            && metadata.pid != previous_pid
-            && matches!(
-                tokio::time::timeout_at(deadline, probe.healthy(&metadata.address)).await,
-                Ok(true)
-            )
-        {
-            return Ok(metadata.address);
-        }
-        tokio::time::sleep_until(
-            (tokio::time::Instant::now() + Duration::from_millis(250)).min(deadline),
-        )
-        .await;
+        String::from_utf8(output.stdout).map_err(|error| error.to_string())
     }
+
+    async fn next_environment(
+        &self,
+        manager: &impl ServiceManager,
+    ) -> Result<GatewayLifecycleEnvironment, String> {
+        let body = self.read(manager, &[
+            "show", "--all", "--property=ExecStart,ExecStartPre,ExecCondition,ExecStop,ExecStopPost,User,WorkingDirectory,RootDirectory,RootImage,PAMName,DynamicUser,SetLoginEnvironment,Environment,EnvironmentFiles,PassEnvironment,UnsetEnvironment,RuntimeDirectory,BindPaths,BindReadOnlyPaths,TemporaryFileSystem,ProtectHome,MountImages,RootEphemeral", "--", &self.unit,
+        ]).await?;
+        let properties: BTreeMap<_, _> = body
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .collect();
+        let get = |name| properties.get(name).copied().unwrap_or_default();
+        if !gateway_exec_start(get("ExecStart")) {
+            return Err("ExecStart does not identify a direct Swage gateway invocation".into());
+        }
+        for property in [
+            "ExecStartPre",
+            "ExecCondition",
+            "ExecStop",
+            "ExecStopPost",
+            "RootDirectory",
+            "RootImage",
+            "PAMName",
+            "RuntimeDirectory",
+            "BindPaths",
+            "BindReadOnlyPaths",
+            "TemporaryFileSystem",
+            "MountImages",
+        ] {
+            if !get(property).is_empty() {
+                return Err(format!(
+                    "{property} can change the replacement's environment or filesystem"
+                ));
+            }
+        }
+        if ["DynamicUser", "RootEphemeral"]
+            .into_iter()
+            .any(|property| get(property) == "yes")
+            || !matches!(get("ProtectHome"), "" | "no")
+        {
+            return Err("The unit changes the replacement's filesystem or account".into());
+        }
+        let manager_environment = self.read(manager, &["show-environment"]).await?;
+        let mut values = assignments(&manager_environment)?;
+        if !self.user {
+            let pass = words(get("PassEnvironment"))?;
+            values.retain(|key, _| pass.contains(key));
+        }
+        // systemd establishes HOME from the service account for user units
+        // and system units with User= unless SetLoginEnvironment=no.
+        let account = account_home(get("User"), self.user).await?;
+        if get("SetLoginEnvironment") != "no" && (self.user || !get("User").is_empty()) {
+            values.insert("HOME".into(), account.clone());
+        }
+        values.extend(assignments(get("Environment"))?);
+        read_environment_files(get("EnvironmentFiles"), &mut values)?;
+        for unset in words(get("UnsetEnvironment"))? {
+            if let Some((name, value)) = unset.split_once('=') {
+                if values.get(name).is_some_and(|current| current == value) {
+                    values.remove(name);
+                }
+            } else {
+                values.remove(&unset);
+            }
+        }
+        let directory = working_directory(get("WorkingDirectory"), &account, self.user)?;
+        lifecycle_environment(values, directory)
+    }
+}
+
+fn gateway_exec_start(property: &str) -> bool {
+    let Some((path, tail)) = property
+        .strip_prefix("{ path=")
+        .and_then(|value| value.split_once(" ; argv[]="))
+    else {
+        return false;
+    };
+    let Some((argv, _)) = tail.split_once(" ; ") else {
+        return false;
+    };
+    if property.matches("{ path=").count() != 1 || argv.contains(['$', '%']) {
+        return false;
+    }
+    let Ok(argv) = words(argv) else {
+        return false;
+    };
+    Path::new(path).is_absolute()
+        && Path::new(path)
+            .file_name()
+            .is_some_and(|name| name == "swage")
+        && argv.first().is_some_and(|arg| arg == path)
+        && (argv.get(1).is_some_and(|arg| arg == "--server-mode")
+            || (argv.get(1).is_some_and(|arg| arg == "gateway")
+                && argv.get(2).is_some_and(|arg| arg == "start")
+                && argv.iter().any(|arg| arg == "--foreground")))
+}
+
+async fn account_home(user: &str, user_service: bool) -> Result<String, String> {
+    // SAFETY: geteuid has no preconditions.
+    let account = unsafe { libc::geteuid() }.to_string();
+    let user = if user.is_empty() {
+        if user_service { &account } else { "0" }
+    } else {
+        user
+    };
+    let output = tokio::time::timeout(
+        MANAGER_QUERY_TIMEOUT,
+        Command::new("getent")
+            .kill_on_drop(true)
+            .args(["passwd", user])
+            .output(),
+    )
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+    let output_text = std::str::from_utf8(&output.stdout).map_err(|error| error.to_string())?;
+    let fields: Vec<_> = output_text.trim_end().split(':').collect();
+    if !output.status.success() || fields.len() != 7 || fields[2] != account {
+        return Err("Cannot inspect a service running under another or an unknown account".into());
+    }
+    Ok(fields[5].into())
+}
+
+fn working_directory<'a>(
+    property: &'a str,
+    account_home: &'a str,
+    user_service: bool,
+) -> Result<&'a str, String> {
+    // systemctl renders an optional working directory with a leading '!'.
+    let optional = property.strip_prefix('!');
+    let directory = match optional.unwrap_or(property) {
+        "" if user_service => account_home,
+        "" => "/",
+        "~" => account_home,
+        path => path,
+    };
+    if optional.is_some() && !Path::new(directory).is_dir() {
+        return Err("The optional service working directory does not exist".into());
+    }
+    Ok(directory)
+}
+
+fn lifecycle_environment(
+    values: BTreeMap<String, String>,
+    cwd: &str,
+) -> Result<GatewayLifecycleEnvironment, String> {
+    let cwd = Path::new(cwd);
+    if !cwd.is_absolute() {
+        return Err("The unit's working directory is not absolute".into());
+    }
+    let mut bytes = Vec::new();
+    for (name, value) in values {
+        bytes.extend(format!("{name}={value}\0").bytes());
+    }
+    let mut environment = super::recovery::lifecycle_environment_from_bytes(&bytes)
+        .ok_or("The service environment provides neither a usable SWAGE_HOME nor HOME")?;
+    environment.resolve_against(cwd);
+    Ok(environment)
+}
+
+fn read_environment_files(
+    value: &str,
+    values: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    let mut remaining = value.trim();
+    while !remaining.is_empty() {
+        let (path, flag) = remaining
+            .split_once(" (ignore_errors=")
+            .ok_or("Cannot interpret the unit's EnvironmentFiles")?;
+        let (ignore, rest) = flag
+            .split_once(')')
+            .ok_or("Cannot interpret the unit's EnvironmentFiles")?;
+        if !Path::new(path).is_absolute()
+            || path.contains(['*', '?', '[', '%', '\\', '"', '\''])
+            || !matches!(ignore, "yes" | "no")
+        {
+            return Err("Cannot establish the path of an EnvironmentFile".into());
+        }
+        remaining = rest.trim_start();
+        match std::fs::read_to_string(path) {
+            Ok(contents) => {
+                for line in contents
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty() && !line.starts_with(['#', ';']))
+                {
+                    let (name, value) = line
+                        .split_once('=')
+                        .ok_or("Cannot interpret an EnvironmentFile assignment")?;
+                    values.insert(
+                        name.trim().into(),
+                        environment_file_value(value.trim())?.into(),
+                    );
+                }
+            }
+            Err(error) if ignore == "yes" && error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Cannot read EnvironmentFile {path}: {error}")),
+        }
+    }
+    Ok(())
+}
+
+fn environment_file_value(value: &str) -> Result<&str, String> {
+    if let Some(quote) = value
+        .chars()
+        .next()
+        .filter(|character| matches!(character, '\'' | '"'))
+    {
+        let remainder = &value[1..];
+        if let Some(contents) = remainder.strip_suffix(quote)
+            && !contents.contains(quote)
+            && (quote == '\'' || !contents.contains('\\'))
+        {
+            return Ok(contents);
+        }
+    } else if !value.contains(['\\', '"', '\'']) {
+        return Ok(value);
+    }
+    Err("Cannot establish the value of an EnvironmentFile assignment".into())
+}
+
+fn assignments(text: &str) -> Result<BTreeMap<String, String>, String> {
+    words(text)?
+        .into_iter()
+        .map(|word| {
+            word.split_once('=')
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .ok_or_else(|| "Cannot interpret a systemd environment assignment".into())
+        })
+        .collect()
+}
+
+fn words(text: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    for character in text.chars() {
+        match (quote, character) {
+            (_, '\\') => {
+                return Err("Cannot establish the value of an escaped systemd setting".into());
+            }
+            (Some(active), character) if active == character => quote = None,
+            (None, '\'' | '"') => quote = Some(character),
+            (None, character) if character.is_whitespace() => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            _ => word.push(character),
+        }
+    }
+    if quote.is_some() {
+        return Err("Cannot interpret a quoted systemd setting".into());
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    Ok(words)
 }
 
 /// A service cgroup alone is insufficient: detached processes can inherit a
@@ -345,36 +548,9 @@ mod tests {
         assert!(service_from_cgroup("0::/user.slice/user@1000.service\n").is_none());
     }
 
-    #[tokio::test]
-    async fn rejects_overrides_before_contacting_service_manager() {
-        let service = GatewayService {
-            unit: "nonexistent-readiness.service".into(),
-            user: true,
-        };
-        let args = RestartArgs {
-            force: false,
-            port: Some(4000),
-            host: None,
-            foreground: false,
-            log_file: None,
-        };
-        let previous = RuntimeMetadata::new(1, "http://127.0.0.1:9".into());
-        let error = service
-            .restart(
-                &args,
-                &previous,
-                Path::new("/nonexistent/metadata.json"),
-                || Ok(()),
-                None,
-            )
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("without CLI overrides"));
-    }
-
     struct FakeManager {
         success: bool,
-        main_pid: u32,
+        stdout: String,
         calls: std::cell::RefCell<Vec<Vec<String>>>,
     }
 
@@ -393,38 +569,17 @@ mod tests {
                 .push(args.iter().map(|arg| (*arg).to_owned()).collect());
             std::future::ready(Ok(std::process::Output {
                 status: std::process::ExitStatus::from_raw(if self.success { 0 } else { 256 }),
-                stdout: self.main_pid.to_string().into_bytes(),
+                stdout: self.stdout.as_bytes().to_vec(),
                 stderr: b"service start refused".to_vec(),
             }))
-        }
-    }
-
-    struct Probe {
-        healthy: bool,
-        delay: Duration,
-    }
-    impl HealthProbe for Probe {
-        async fn healthy(&self, _address: &str) -> bool {
-            tokio::time::sleep(self.delay).await;
-            self.healthy
         }
     }
 
     fn manager(success: bool, main_pid: u32) -> FakeManager {
         FakeManager {
             success,
-            main_pid,
+            stdout: main_pid.to_string(),
             calls: Default::default(),
-        }
-    }
-
-    fn restart_args() -> RestartArgs {
-        RestartArgs {
-            force: false,
-            port: None,
-            host: None,
-            foreground: false,
-            log_file: None,
         }
     }
 
@@ -457,247 +612,105 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_restart_reports_the_service_managers_error() {
+    async fn an_unreadable_service_environment_never_issues_restart() {
         let service = GatewayService {
             unit: "swage.service".into(),
-            user: false,
+            user: true,
         };
-        let manager = manager(false, 42);
-        let error = service
-            .restart_with(
-                &restart_args(),
-                &RuntimeMetadata::new(42, "http://unused".into()),
-                Path::new("/nonexistent/metadata.json"),
-                || Ok(()),
-                || false,
-                &manager,
-                &Probe {
-                    healthy: true,
-                    delay: Duration::ZERO,
+        let manager = manager(false, 0);
+        let args = RestartArgs {
+            force: false,
+            port: None,
+            host: None,
+            foreground: false,
+            log_file: None,
+        };
+        let error = service.restart_with(&args, 22, &manager).await.unwrap_err();
+        assert!(matches!(error, ClientError::GatewayRestartRefused { .. }));
+        let calls = manager.calls.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0][0], "show");
+    }
+
+    #[tokio::test]
+    async fn a_replacement_with_no_usable_main_pid_is_followed_only_in_its_service() {
+        use crate::launch::{Boundary, Phase, ProcessIdentity};
+
+        let service = GatewayService {
+            unit: "swage.service".into(),
+            user: true,
+        };
+        let mut entry = Observed {
+            running: true,
+            record: LaunchRecord {
+                process: ProcessIdentity::current().unwrap(),
+                root: "/unused".into(),
+                began_at: chrono::Utc::now(),
+                invocation: Some("replacement".into()),
+                boundary: Boundary::Before,
+                phase: Phase::Carrying {
+                    from: "0.0.2".into(),
                 },
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(&error, ClientError::GatewayRestartFailed { reason } if reason.contains("service start refused")),
-            "{error}"
+            },
+        };
+        for (success, stdout) in [
+            (false, ""),
+            (true, ""),
+            (true, "MainPID=unreadable"),
+            (true, "MainPID=0"),
+        ] {
+            let mut manager = manager(success, 0);
+            manager.stdout = stdout.into();
+            assert!(service.owns_replacement(&manager, &entry, || true).await);
+            assert!(!service.owns_replacement(&manager, &entry, || false).await);
+        }
+        let mut manager = manager(true, 0);
+        manager.stdout = format!("MainPID={}", entry.record.process.pid + 1);
+        assert!(!service.owns_replacement(&manager, &entry, || true).await);
+        entry.running = false;
+        assert!(!service.owns_replacement(&manager, &entry, || true).await);
+        manager.stdout = "MainPID=0\nInvocationID=replacement".into();
+        assert!(service.owns_replacement(&manager, &entry, || false).await);
+    }
+
+    #[test]
+    fn a_user_units_optional_working_directory_can_resolve_relative_paths() {
+        assert_eq!(working_directory("!/usr", "/unused", true).unwrap(), "/usr");
+        assert!(working_directory("!/dev/null", "/unused", true).is_err());
+        assert_eq!(
+            working_directory("~", "/home/operator", false).unwrap(),
+            "/home/operator"
         );
         assert_eq!(
-            manager.calls.borrow()[0],
-            ["restart", "--", "swage.service"]
+            working_directory("", "/home/operator", true).unwrap(),
+            "/home/operator"
         );
     }
 
-    /// A restart this build would refuse, such as one whose data root holds
-    /// a store it will not open, is refused before any service command.
-    #[tokio::test]
-    async fn a_refused_admission_runs_no_service_command() {
-        let service = GatewayService {
-            unit: "swage.service".into(),
-            user: false,
-        };
-        let manager = manager(true, 42);
-        let error = service
-            .restart_with(
-                &restart_args(),
-                &RuntimeMetadata::new(42, "http://unused".into()),
-                Path::new("/nonexistent/metadata.json"),
-                || {
-                    Err(ClientError::GatewayRestartRefused {
-                        reason: "Swage will not open the store".into(),
-                    })
-                },
-                || false,
-                &manager,
-                &Probe {
-                    healthy: true,
-                    delay: Duration::ZERO,
-                },
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(&error, ClientError::GatewayRestartRefused { reason } if reason.contains("will not open the store")),
-            "{error}"
-        );
-        assert!(manager.calls.borrow().is_empty());
-    }
-
-    #[tokio::test]
-    async fn all_overrides_are_refused_before_any_service_command() {
-        let service = GatewayService {
-            unit: "swage.service".into(),
-            user: false,
-        };
-        for index in 0..5 {
-            let mut args = restart_args();
-            match index {
-                0 => args.port = Some(4321),
-                1 => args.host = Some("127.0.0.1".into()),
-                2 => args.foreground = true,
-                3 => args.log_file = Some("other.log".into()),
-                _ => args.force = true,
-            }
-            let manager = manager(false, 42);
-            let error = service
-                .restart_with(
-                    &args,
-                    &RuntimeMetadata::new(42, "http://unused".into()),
-                    Path::new("/nonexistent/metadata.json"),
-                    || Ok(()),
-                    || false,
-                    &manager,
-                    &Probe {
-                        healthy: false,
-                        delay: Duration::ZERO,
-                    },
-                )
-                .await
-                .unwrap_err();
-            assert!(
-                matches!(error, ClientError::GatewayRestartRefused { .. }),
-                "override {index}: {error}"
-            );
-            assert!(
-                manager.calls.borrow().is_empty(),
-                "override {index} contacted systemd"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn slow_probe_cannot_outlive_the_remaining_readiness_deadline() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("metadata.json");
-        RuntimeMetadata::new(43, "http://unused".into())
-            .save_to(&path)
-            .unwrap();
-        let result = tokio::time::timeout(
-            Duration::from_millis(250),
-            wait_for_restarted_gateway_with(
-                &path,
-                42,
-                Duration::from_millis(30),
-                &Probe {
-                    healthy: true,
-                    delay: Duration::from_secs(2),
-                },
-                async || false,
-            ),
+    #[test]
+    fn a_unit_environment_accepts_quoted_relative_roots() {
+        let values = assignments(
+            r#"HOME=/home/operator "SWAGE_HOME=roots/new one" XDG_RUNTIME_DIR=/run/user/1000"#,
         )
-        .await;
-        assert!(
-            result.is_ok(),
-            "health probe exceeded the readiness deadline"
+        .unwrap();
+        let environment = lifecycle_environment(values, "/srv/swage").unwrap();
+        assert_eq!(
+            environment.swage_home(),
+            Path::new("/srv/swage/roots/new one")
         );
-        assert!(
-            result.unwrap().is_err(),
-            "a late healthy response must not admit the gateway"
-        );
+        assert_eq!(environment.runtime_dir(), Some(Path::new("/run/user/1000")));
     }
 
-    #[tokio::test]
-    async fn unhealthy_replacement_is_not_admitted_by_its_new_pid() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("metadata.json");
-        RuntimeMetadata::new(43, "http://unused".into())
-            .save_to(&path)
-            .unwrap();
-        let result = wait_for_restarted_gateway_with(
-            &path,
-            42,
-            Duration::from_millis(30),
-            &Probe {
-                healthy: false,
-                delay: Duration::ZERO,
-            },
-            async || false,
-        )
-        .await;
-        assert!(result.is_err(), "an unhealthy replacement was admitted");
-    }
-
-    /// A replacement still carrying its store when the wait runs out is
-    /// waited for, and the restart reports it once it serves.
-    #[tokio::test]
-    async fn a_replacement_carrying_its_store_is_waited_for_past_the_timeout() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("metadata.json");
-        let writer = {
-            let path = path.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(400)).await;
-                RuntimeMetadata::new(43, "http://unused".into())
-                    .save_to(&path)
-                    .unwrap();
-            })
-        };
-        let carrying = {
-            let path = path.clone();
-            async move || !path.exists()
-        };
-
-        let found = wait_for_restarted_gateway_with(
-            &path,
-            42,
-            Duration::from_millis(50),
-            &Probe {
-                healthy: true,
-                delay: Duration::ZERO,
-            },
-            carrying,
-        )
-        .await;
-
-        writer.await.unwrap();
-        assert_eq!(found.unwrap(), "http://unused");
-    }
-
-    async fn serve_health() -> String {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = format!("http://{}", listener.local_addr().unwrap());
-        let router = axum::Router::new().route(
-            "/api/health",
-            axum::routing::get(|| async { axum::Json(serde_json::json!({"status": "ok"})) }),
-        );
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        address
-    }
-
-    #[tokio::test]
-    async fn restart_waits_for_the_new_process_at_the_address_it_records() {
-        let dir = tempfile::tempdir().unwrap();
-        let metadata_path = dir.path().join("metadata.json");
-        let old_address = serve_health().await;
-        let new_address = serve_health().await;
-        assert_ne!(old_address, new_address);
-        // The old process's record, still healthy on its address, is not
-        // the restarted gateway.
-        RuntimeMetadata::new(1000, old_address.clone())
-            .save_to(&metadata_path)
-            .unwrap();
-        let timed_out =
-            wait_for_restarted_gateway(&metadata_path, 1000, Duration::from_millis(600))
-                .await
-                .unwrap_err();
-        assert!(timed_out.contains("no new gateway process"), "{timed_out}");
-
-        // The new process records a different pid and address; the wait
-        // reports where it is actually serving.
-        let writer = {
-            let metadata_path = metadata_path.clone();
-            let new_address = new_address.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                RuntimeMetadata::new(1001, new_address)
-                    .save_to(&metadata_path)
-                    .unwrap();
-            })
-        };
-        let found = wait_for_restarted_gateway(&metadata_path, 1000, Duration::from_secs(5))
-            .await
-            .unwrap();
-        writer.await.unwrap();
-        assert_eq!(found, new_address);
+    #[test]
+    fn a_dynamic_exec_start_cannot_establish_the_replacement_root() {
+        assert!(!gateway_exec_start(
+            "{ path=/bin/sh ; argv[]=/bin/sh -c swage --server-mode ; }"
+        ));
+        assert!(gateway_exec_start(
+            "{ path=/usr/bin/swage ; argv[]=/usr/bin/swage --server-mode ; }"
+        ));
+        assert!(!gateway_exec_start(
+            "{ path=/usr/bin/swage ; argv[]=/usr/bin/swage $ARGS ; }"
+        ));
     }
 }

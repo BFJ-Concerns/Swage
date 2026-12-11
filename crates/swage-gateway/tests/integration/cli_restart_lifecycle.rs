@@ -112,12 +112,7 @@ impl GatewayProbe {
         previous_pid: Option<u32>,
         requested_port: u16,
     ) {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success() || stderr.contains("gateway did not become ready within 5s"),
-            "gateway start failed before readiness\nstdout: {}\nstderr: {stderr}",
-            String::from_utf8_lossy(&output.stdout),
-        );
+        self.assert_success(output);
         self.wait_for_ready_process(previous_pid, requested_port)
             .await;
     }
@@ -551,7 +546,10 @@ async fn restart_preserves_running_environment_and_still_starts_when_nothing_is_
                 );
             }
             assert!(live_log.exists());
-            assert!(!invoking_metadata.exists());
+            assert_eq!(
+                RuntimeMetadata::load_from(&invoking_metadata).unwrap().pid,
+                first_pid
+            );
             assert!(!invoking_home.path().join(".swage/gateway.log").exists());
             assert!(!invoking_home.path().join(".swage/swage.db").exists());
 
@@ -616,7 +614,7 @@ async fn foreground_restart_preserves_running_environment() {
                 "foreground replacement gateway did not receive recovered {name}"
             );
         }
-        assert!(!invoking_metadata.exists());
+        assert_eq!(RuntimeMetadata::load_from(&invoking_metadata).unwrap().pid, first_pid);
 
         let stop_output = probe.run(&["gateway", "stop", "--force"]).await;
         probe.assert_success(stop_output);
@@ -628,6 +626,361 @@ async fn foreground_restart_preserves_running_environment() {
         assert!(!probe.metadata_path().exists());
     })
     .await;
+}
+
+/// A configuration FIFO lets the test interrupt the launcher while the
+/// detached gateway is still before commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupting_a_detached_start_stops_its_child_before_commit() {
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        assert_detached_start_forwards_shutdown(signal).await;
+    }
+}
+
+async fn assert_detached_start_forwards_shutdown(signal: libc::c_int) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let probe = GatewayProbe::new();
+    let config = probe.root.path().join("config.toml");
+    let fifo = CString::new(config.as_os_str().as_bytes()).expect("configuration FIFO path");
+    // SAFETY: the path is a valid, NUL-terminated name in the disposable root.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let launcher = probe
+        .command()
+        .args(["gateway", "start", "--port", "0"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn detached launcher");
+    let directory =
+        swage_gateway::launch::directory_in(Some(probe.runtime.path()), probe.root.path())
+            .expect("resolve the fixture launch directory");
+    let (launch, mut writer) = journey(async {
+        loop {
+            if let Some(launch) = swage_gateway::launch::LaunchRecord::observe(&directory)
+                .expect("read the detached launch record")
+            {
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&config)
+                {
+                    Ok(writer) => break (launch, writer),
+                    Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {}
+                    Err(error) => panic!("opening the test FIFO: {error}"),
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    struct GatewayChild(swage_gateway::launch::ProcessIdentity);
+    impl Drop for GatewayChild {
+        fn drop(&mut self) {
+            if self.0.is_running() {
+                // SAFETY: this is still the test gateway's process identity.
+                unsafe { libc::kill(self.0.pid.cast_signed(), libc::SIGKILL) };
+            }
+        }
+    }
+    let _child = GatewayChild(launch.record.process);
+    let pid = launch.record.process.pid.cast_signed();
+    // SAFETY: this PID is the disposable fixture's live gateway.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    journey(async {
+        loop {
+            let status = fs::read_to_string(format!("/proc/{pid}/status"))
+                .expect("read the stopped gateway's status");
+            if status.lines().any(|line| line.starts_with("State:\tT")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    // SAFETY: this PID is the fixture's live launcher.
+    assert_eq!(
+        unsafe {
+            libc::kill(
+                launcher.id().expect("detached launcher PID").cast_signed(),
+                signal,
+            )
+        },
+        0
+    );
+
+    // A stopped process cannot consume the forwarded SIGTERM. Wait for the
+    // kernel to show it was sent before releasing the configuration read.
+    let forwarded = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let status = fs::read_to_string(format!("/proc/{pid}/status"))
+                .expect("read pending signals from the stopped gateway");
+            let pending = status
+                .lines()
+                .find_map(|line| line.strip_prefix("ShdPnd:"))
+                .expect("find the pending signal mask");
+            let signals =
+                u64::from_str_radix(pending.trim(), 16).expect("parse the pending signal mask");
+            if signals & (1 << (libc::SIGTERM - 1)) != 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    // SAFETY: the fixture still owns this stopped child.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+    writer
+        .write_all(b"[server]\nport = 0\n")
+        .expect("release the configuration read");
+    // Give the signal watcher a turn while the configuration read still
+    // waits for EOF.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(writer);
+    let output = journey(launcher.wait_with_output())
+        .await
+        .expect("wait for the interrupted launcher");
+    assert!(
+        forwarded.is_ok(),
+        "signal {signal} did not forward SIGTERM to the child"
+    );
+    assert!(!output.status.success(), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("startup was interrupted"), "{error}");
+    assert!(!launch.record.process.is_running());
+    assert!(!probe.root.path().join("swage.db").exists());
+    assert!(!probe.root.path().join("gateway.log").exists());
+    assert!(
+        !probe
+            .root
+            .path()
+            .join(swage_gateway::data_root_hold::LOCK_FILE)
+            .exists()
+    );
+    assert!(!probe.metadata_path().exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_account_cannot_block_gateway_start_or_restart_with_a_directory_lock() {
+    use std::os::unix::fs::PermissionsExt;
+    use swage_gateway::data_root_hold::{LOCK_FILE, second_account};
+
+    GatewayProbe::new()
+        .journey(async |probe| {
+            let root = probe.root.path();
+            second_account::open_to_other_accounts(root);
+            let Some(_directory_lock) = second_account::lock_directory(root) else {
+                return;
+            };
+
+            probe.start().await;
+            let first_pid = probe.pid();
+            let lock = root.join(LOCK_FILE);
+            assert_eq!(
+                fs::metadata(&lock)
+                    .expect("gateway lock exists")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            let read = second_account::command("cat")
+                .env("LC_ALL", "C")
+                .arg(&lock)
+                .output()
+                .expect("probe lock-file access as the second account");
+            assert!(!read.status.success(), "{read:?}");
+            assert!(
+                String::from_utf8_lossy(&read.stderr).contains("Permission denied"),
+                "{read:?}"
+            );
+
+            let competing = probe.run(&["gateway", "start", "--port", "0"]).await;
+            assert!(!competing.status.success(), "{competing:?}");
+            assert!(
+                String::from_utf8_lossy(&competing.stderr)
+                    .contains("Another gateway is running or starting")
+            );
+            assert_eq!(probe.pid(), first_pid);
+
+            let restarted = probe.run(&["gateway", "restart", "--port", "0"]).await;
+            probe
+                .assert_ready_after_start(restarted, Some(first_pid), 0)
+                .await;
+            assert_ne!(probe.pid(), first_pid);
+            probe.stop().await;
+            assert!(!lock.exists(), "orderly stop removes the account lock file");
+
+            let refused = probe.run(&["gateway", "start", "--host", "invalid"]).await;
+            assert!(!refused.status.success(), "{refused:?}");
+            assert!(String::from_utf8_lossy(&refused.stderr).contains("Invalid gateway host"));
+            assert!(
+                !lock.exists(),
+                "a refused detached start removes the account lock file"
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standalone_restart_refuses_a_root_alias_that_now_names_another_directory() {
+    use std::os::unix::fs::symlink;
+
+    GatewayProbe::new()
+        .journey(async |probe| {
+            let alias = probe.runtime.path().join("root-alias");
+            symlink(probe.root.path(), &alias).expect("create a path to the gateway root");
+            let started = probe
+                .command()
+                .env("SWAGE_HOME", &alias)
+                .args(["gateway", "start", "--port", "0"])
+                .output()
+                .await
+                .expect("start gateway through the root alias");
+            probe.assert_ready_after_start(started, None, 0).await;
+            let running =
+                RuntimeMetadata::load_from(&probe.metadata_path()).expect("ready gateway metadata");
+
+            let other = probe.runtime.path().join("another-root");
+            fs::create_dir(&other).expect("create the unrelated root");
+            fs::remove_file(&alias).expect("clear the gateway alias");
+            symlink(&other, &alias).expect("point the alias at the unrelated root");
+            let refused = probe.run(&["gateway", "restart", "--port", "0"]).await;
+            assert!(!refused.status.success(), "{refused:?}");
+            assert!(
+                String::from_utf8_lossy(&refused.stderr).contains("does not hold the data root")
+            );
+            assert_eq!(probe.pid(), running.pid);
+            GatewayClient::new(&running.address)
+                .health()
+                .await
+                .expect("the original gateway still serves");
+            assert!(
+                fs::read_dir(other)
+                    .expect("read the unrelated root")
+                    .next()
+                    .is_none()
+            );
+            probe.stop().await;
+            assert!(
+                !probe.metadata_path().exists(),
+                "shutdown removes metadata from the held root"
+            );
+        })
+        .await;
+}
+
+/// Exercise the real cgroup check with a disposable user unit. Hosts
+/// without a systemd user bus cannot supply this integration fixture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_discovers_the_service_without_metadata_and_survives_a_failed_pid_query() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Ok(bus) = Command::new("/usr/bin/systemctl")
+        .args(["--user", "show-environment"])
+        .output()
+        .await
+    else {
+        return;
+    };
+    if !bus.status.success() {
+        eprintln!("Skipping supervised restart: no systemd user bus");
+        return;
+    }
+    let probe = GatewayProbe::new();
+    let unit = format!("swage-lifecycle-test-{}.service", uuid::Uuid::new_v4());
+    struct Unit(String);
+    impl Drop for Unit {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("/usr/bin/systemctl")
+                .args(["--user", "stop", "--", &self.0])
+                .output();
+        }
+    }
+    let unit = Unit(unit);
+    let started = Command::new("/usr/bin/systemd-run")
+        .args(["--user", "--unit", &unit.0])
+        .arg(format!("--setenv=HOME={}", probe.home.path().display()))
+        .arg(format!(
+            "--setenv=SWAGE_HOME={}",
+            probe.root.path().display()
+        ))
+        .arg(format!(
+            "--setenv=XDG_RUNTIME_DIR={}",
+            probe.runtime.path().display()
+        ))
+        .arg(&probe.binary)
+        .args(["--server-mode", "gateway", "start", "--port", "0"])
+        .output()
+        .await
+        .expect("create the disposable systemd gateway");
+    probe.assert_success(started);
+    let first = journey(probe.wait_for_ready_process(None, 0)).await;
+    let port = probe.port.get().to_string();
+    probe.assert_success(
+        probe
+            .run(&["gateway", "set-defaults", "--port", &port])
+            .await,
+    );
+    fs::remove_file(probe.metadata_path()).expect("remove the ready gateway's metadata");
+    let directory =
+        swage_gateway::launch::directory_in(Some(probe.runtime.path()), probe.root.path())
+            .expect("resolve the service launch directory");
+    // Simulate a serving gateway whose runtime records were lost.
+    let record = fs::read_dir(directory)
+        .expect("read the service launch directory")
+        .find_map(|entry| {
+            let path = entry.expect("read a service launch directory entry").path();
+            (path
+                .extension()
+                .is_some_and(|extension| extension == "json"))
+            .then_some(path)
+        })
+        .expect("find the service launch record");
+    fs::remove_file(record).expect("remove the ready gateway's launch record");
+
+    let shim = probe.runtime.path().join("systemctl");
+    fs::write(
+        &shim,
+        r#"#!/bin/sh
+case " $* " in
+  *" --property=MainPID --value "*) echo owner >> "$SWAGE_TEST_MANAGER_LOG" ;;
+  *" --property=MainPID,InvocationID "*) echo failed-query >> "$SWAGE_TEST_MANAGER_LOG"; exit 1 ;;
+esac
+exec /usr/bin/systemctl "$@"
+"#,
+    )
+    .expect("write the systemctl fixture");
+    fs::set_permissions(shim, fs::Permissions::from_mode(0o700))
+        .expect("make the systemctl fixture executable");
+    let manager_log = probe.runtime.path().join("manager.log");
+    let path = std::env::join_paths(std::iter::once(probe.runtime.path().to_path_buf()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").expect("read the test process PATH")),
+    ))
+    .expect("prepend the systemctl fixture to PATH");
+    let restart = journey(
+        probe
+            .command()
+            .env("PATH", path)
+            .env("SWAGE_TEST_MANAGER_LOG", &manager_log)
+            .args(["gateway", "restart"])
+            .output(),
+    )
+    .await
+    .expect("run restart through the test service manager");
+    let stdout = String::from_utf8_lossy(&restart.stdout).into_owned();
+    probe.assert_success(restart);
+    assert!(
+        stdout.contains(&format!("Gateway restarted through {}", unit.0)),
+        "{stdout}"
+    );
+    let calls = fs::read_to_string(manager_log).expect("read the service manager's recorded calls");
+    assert!(calls.starts_with("owner\n"), "{calls}");
+    assert!(calls.contains("failed-query"), "{calls}");
+    let second = journey(probe.wait_for_ready_process(Some(first), 0)).await;
+    assert_ne!(first, second);
 }
 
 fn watch_metadata(directory: &Path) -> AsyncFd<fs::File> {

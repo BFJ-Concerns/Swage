@@ -1,169 +1,150 @@
-//! `swage gateway stop` — request a clean shutdown of the running gateway.
-//!
-//! Default path uses the HTTP shutdown endpoint for graceful shutdown with
-//! client notification. The `--force` flag falls back to direct process
-//! termination (SIGTERM) for unresponsive gateways.
+//! Stop the specific gateway that holds the configured data root.
 
+use std::path::Path;
 use std::time::Duration;
-use swage_client::{error::ClientError, http::GatewayClient, runtime::RuntimeMetadata};
+
+use swage_client::{error::ClientError, runtime::RuntimeMetadata};
+
+use crate::data_root_hold::{DataRootHold, HoldRefused};
+use crate::launch::{LaunchRecord, Observed, Phase, ProcessIdentity};
 
 use super::StopArgs;
 
-/// Maximum time to wait for the gateway to exit after a graceful shutdown request.
-const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Maximum time to wait for the gateway to exit after SIGTERM.
-const FORCE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// Polling interval when checking whether the gateway process has exited.
-const POLL_INTERVAL: Duration = Duration::from_millis(250);
-
-/// Stops the running gateway.
-///
-/// Returns `Ok(())` when the gateway exits cleanly. Returns
-/// `Err(GatewayNotRunning)` when there is no gateway to stop.
-/// Other `ClientError` variants surface HTTP or I/O failures.
-pub async fn run(args: &StopArgs) -> Result<(), ClientError> {
-    let installed = super::install::load_install_config()?;
-
-    // Load metadata — a missing or unreadable file means the gateway isn't running.
-    let meta = match RuntimeMetadata::load() {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            match super::recovery::recover_configured_gateway_metadata(
-                installed.as_ref().and_then(|config| config.host.as_deref()),
-                installed.as_ref().and_then(|config| config.port),
+pub async fn run(_args: &StopArgs) -> Result<(), ClientError> {
+    let root = swage_config::discovery::effective_root_path();
+    if let Some(launch) = active_launch(&root) {
+        return stop_launch(&launch).await;
+    }
+    let installed = super::install::load_install_config_for_root(&root)?.unwrap_or_default();
+    let metadata_path = RuntimeMetadata::metadata_path();
+    let metadata = match RuntimeMetadata::load_from(&metadata_path) {
+        Ok(metadata) if !is_pid_dead(metadata.pid) => Some(metadata),
+        Ok(_) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(source) => return Err(ClientError::MetadataIo { source }),
+    };
+    let metadata = match metadata {
+        Some(metadata) => Some(metadata),
+        None => {
+            super::recovery::find_configured_gateway(
+                installed.host.as_deref(),
+                installed.port,
+                &metadata_path,
             )
             .await
-            {
-                Some(metadata) => metadata,
-                None => {
-                    eprintln!("Gateway is not running");
-                    return Err(ClientError::GatewayNotRunning {
-                        reason: "no metadata file found".to_string(),
-                    });
-                }
-            }
         }
-        Err(e) => return Err(ClientError::MetadataIo { source: e }),
     };
+    if let Some(metadata) = metadata {
+        return run_with_metadata(&metadata).await;
+    }
+    refuse_if_root_in_use(&root)?;
+    Err(ClientError::GatewayNotRunning {
+        reason: "No gateway was found and no metadata file found for a live gateway.".into(),
+    })
+}
 
-    // A stale PID means the gateway crashed without cleaning up.
-    if meta.is_stale() {
-        eprintln!("Gateway is not running");
-        // Clean up the orphaned metadata file.
-        let _ = RuntimeMetadata::remove();
+pub(super) fn active_launch(root: &Path) -> Option<Observed> {
+    LaunchRecord::observe(&crate::launch::directory(root).ok()?)
+        .ok()
+        .flatten()
+        .filter(|launch| launch.running)
+}
+
+pub(super) fn refuse_if_root_in_use(root: &Path) -> Result<(), ClientError> {
+    if !root
+        .try_exists()
+        .map_err(|source| ClientError::MetadataIo { source })?
+    {
+        return Ok(());
+    }
+    match DataRootHold::acquire(root) {
+        Ok(_) => Ok(()),
+        Err(HoldRefused::Taken(_)) => Err(ClientError::GatewayAlreadyRunning {
+            reason: format!(
+                "The data root {} is in use. Wait for the gateway to finish starting or stop it through its service.",
+                root.display()
+            ),
+        }),
+        Err(error) => Err(ClientError::GatewayAlreadyRunning {
+            reason: error.to_string(),
+        }),
+    }
+}
+
+pub(super) async fn stop_launch(launch: &Observed) -> Result<(), ClientError> {
+    if matches!(
+        launch.record.phase,
+        Phase::Checking | Phase::ReadingStore | Phase::Carrying { .. }
+    ) {
+        eprintln!("Stopping the gateway before it begins serving...");
+    }
+    stop_process(launch.record.process).await
+}
+
+pub(super) async fn run_with_metadata(meta: &RuntimeMetadata) -> Result<(), ClientError> {
+    let process =
+        ProcessIdentity::of(meta.pid).map_err(|source| ClientError::MetadataIo { source })?;
+    if !super::recovery::is_gateway_process(meta.pid)
+        || !super::recovery::owns_gateway_listener(meta)
+    {
         return Err(ClientError::GatewayNotRunning {
-            reason: format!("PID {} is no longer running", meta.pid),
+            reason: format!(
+                "PID {} in runtime metadata cannot be identified as a Swage gateway.",
+                meta.pid
+            ),
         });
     }
-
-    run_with_metadata(args, &meta, &RuntimeMetadata::metadata_path()).await
+    stop_process(process).await
 }
 
-pub(super) async fn run_with_metadata(
-    args: &StopArgs,
-    meta: &RuntimeMetadata,
-    metadata_path: &std::path::Path,
-) -> Result<(), ClientError> {
-    if args.force {
-        force_stop(meta, metadata_path).await
-    } else {
-        graceful_stop(meta, metadata_path).await
+async fn stop_process(process: ProcessIdentity) -> Result<(), ClientError> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    // The pidfd is bound to the process even if the kernel later reuses its PID.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, process.pid, 0) };
+    if fd < 0 {
+        return Err(ClientError::MetadataIo {
+            source: std::io::Error::last_os_error(),
+        });
     }
-}
-
-/// Requests a graceful shutdown via the HTTP endpoint, then waits for the process to exit.
-async fn graceful_stop(
-    meta: &RuntimeMetadata,
-    metadata_path: &std::path::Path,
-) -> Result<(), ClientError> {
-    let client = GatewayClient::from_local_address(&meta.address)?;
-
-    if let Err(e) = client.shutdown().await {
-        match &e {
-            ClientError::Gateway { message, .. } => eprintln!(
-                "Gateway refused to shut down: {message}. Run stop on the gateway's machine, or use --force to terminate the local process."
-            ),
-            ClientError::UnexpectedResponse { status, body, .. } => eprintln!(
-                "Gateway refused to shut down (HTTP {status}): {body}. Check the response, or use --force to terminate the local process."
-            ),
-            ClientError::ConnectionFailed { .. } | ClientError::RequestFailed { .. } => {
-                eprintln!("Gateway is not responding. Use --force to terminate the process.");
-            }
-            _ => eprintln!(
-                "Gateway shutdown failed: {e}. Use --force to terminate the local process."
-            ),
+    // SAFETY: pidfd_open returned a new descriptor and ownership.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    if !process.is_running() {
+        return Ok(());
+    }
+    // SAFETY: the fd is live and a null siginfo requests a regular signal.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            libc::SIGTERM,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    if result < 0 {
+        let source = std::io::Error::last_os_error();
+        if source.raw_os_error() != Some(libc::ESRCH) {
+            return Err(ClientError::MetadataIo { source });
         }
-        return Err(e);
     }
-
-    if wait_for_exit(meta.pid, GRACEFUL_SHUTDOWN_TIMEOUT).await {
-        // Gateway confirmed dead — remove any leftover metadata file.
-        let _ = RuntimeMetadata::remove_at(metadata_path);
-        println!("Gateway stopped");
-        Ok(())
-    } else {
-        eprintln!(
-            "Gateway did not exit within {} seconds. Use --force to terminate.",
-            GRACEFUL_SHUTDOWN_TIMEOUT.as_secs()
-        );
-        Err(ClientError::GatewayNotRunning {
-            reason: format!("PID {} did not exit after shutdown request", meta.pid),
-        })
-    }
-}
-
-/// Sends SIGTERM to the gateway process and waits for it to exit.
-async fn force_stop(
-    meta: &RuntimeMetadata,
-    metadata_path: &std::path::Path,
-) -> Result<(), ClientError> {
-    // SAFETY: libc::kill is an FFI call with no Rust memory safety implications.
-    // We send SIGTERM (signal 15) to request process termination.
-    let kill_result = unsafe { libc::kill(meta.pid as i32, libc::SIGTERM) };
-
-    if kill_result != 0 {
-        let err = std::io::Error::last_os_error();
-        eprintln!(
-            "Failed to send SIGTERM to gateway (PID {}): {err}",
-            meta.pid
-        );
-        return Err(ClientError::MetadataIo { source: err });
-    }
-
-    if wait_for_exit(meta.pid, FORCE_SHUTDOWN_TIMEOUT).await {
-        let _ = RuntimeMetadata::remove_at(metadata_path);
-        println!("Gateway stopped (forced)");
-        Ok(())
-    } else {
-        eprintln!(
-            "Gateway (PID {}) did not exit within {} seconds after SIGTERM",
-            meta.pid,
-            FORCE_SHUTDOWN_TIMEOUT.as_secs()
-        );
-        Err(ClientError::GatewayNotRunning {
-            reason: format!("PID {} did not exit after SIGTERM", meta.pid),
-        })
-    }
-}
-
-/// Polls PID liveness until the process exits or the timeout elapses.
-///
-/// Returns `true` if the process has exited within `timeout`, `false` if the
-/// process is still alive when the deadline passes.
-async fn wait_for_exit(pid: u32, timeout: Duration) -> bool {
-    let deadline = tokio::time::Instant::now() + timeout;
-
-    while tokio::time::Instant::now() < deadline {
-        if is_pid_dead(pid) {
-            return true;
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_TIMEOUT;
+    while process.is_running() {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ClientError::GatewayAlreadyRunning {
+                reason: format!(
+                    "PID {} is still settling its work. Wait for it to exit before restarting.",
+                    process.pid
+                ),
+            });
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }
-
-    // Final check after the deadline has passed.
-    is_pid_dead(pid)
+    println!("Gateway stopped");
+    Ok(())
 }
 
 /// Returns `true` if `pid` no longer corresponds to a running process.
@@ -245,7 +226,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stop_with_stale_pid_cleans_up_and_returns_not_running() {
+    async fn stop_with_stale_pid_leaves_the_record_and_returns_not_running() {
         let _runtime_dir = XdgRuntimeDirGuard::new();
         let _swage_home = SwageHomeGuard::new();
 
@@ -273,31 +254,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn force_stop_terminates_spawned_process_and_cleans_metadata() {
-        let runtime_dir = XdgRuntimeDirGuard::new();
+    async fn force_stop_refuses_an_unrelated_live_pid() {
+        let _runtime_dir = XdgRuntimeDirGuard::new();
         let _swage_home = SwageHomeGuard::new();
-
-        // Spawn a long-running process to simulate the gateway.
         let mut child = std::process::Command::new("sleep")
-            .arg("100")
+            .arg("60")
             .spawn()
-            .expect("failed to spawn sleep process");
-        let pid = child.id();
+            .unwrap();
+        RuntimeMetadata::new(child.id(), "http://127.0.0.1:3000".into())
+            .save()
+            .unwrap();
 
-        let meta = RuntimeMetadata::new(pid, "http://127.0.0.1:3000".to_string());
-        meta.save().unwrap();
+        let result = run(&StopArgs { force: true }).await;
+        let still_running = child.try_wait().unwrap().is_none();
+        if still_running {
+            child.kill().unwrap();
+        }
+        child.wait().unwrap();
 
-        let args = StopArgs { force: true };
-        let result = run(&args).await;
-        let _ = child.wait();
-
-        assert!(result.is_ok(), "force stop should succeed: {result:?}");
-
-        // Metadata file should be gone after confirmed process exit.
-        let meta_path = runtime_dir.path().join("swage").join("metadata.json");
-        assert!(
-            !meta_path.exists(),
-            "metadata file should be removed after force stop"
-        );
+        assert!(result.is_err());
+        assert!(still_running);
+        assert!(RuntimeMetadata::metadata_path().exists());
     }
 }

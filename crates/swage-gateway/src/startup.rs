@@ -3,7 +3,7 @@
 //! Encapsulates the full gateway lifecycle — configuration, storage, provider,
 //! tools, sandbox, binding, serving, and shutdown — in a callable function.
 //! Consumed by both `--server-mode` (background daemon) and `--foreground`
-//! (inline execution).
+//! (with output attached to the terminal).
 
 use std::{
     collections::BTreeSet,
@@ -40,123 +40,158 @@ pub(crate) fn gateway_bind_address(
     })
 }
 
-/// Run the gateway to completion.
-///
-/// Loads configuration, initialises all subsystems, binds the TCP listener,
-/// writes runtime metadata so the CLI can discover the process, and then
-/// serves until a shutdown signal is received. On shutdown, removes the
-/// runtime metadata file and returns.
-///
-/// Optional overrides take precedence over configured values:
-/// - `port` — TCP port to listen on
-/// - `host` — host address to bind
-///
-/// Errors during startup are printed to stderr and the process exits.
-pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
-    let root = swage_config::discovery::effective_root_path();
-    let hold = crate::data_root_lock::DataRootLock::inherited_or_acquire(&root).unwrap_or_else(
-        |refusal| {
-            eprintln!("{refusal}");
-            std::process::exit(1);
-        },
-    );
-    run_gateway_holding(port, host, hold).await;
-}
-
-/// [`run_gateway`] on the data root `hold` holds, which stays held until the
-/// gateway stops. Nothing under the root is written before its store is
-/// checked, and the store is opened, and carried forward where it is owed,
-/// with no other start able to touch it.
-pub async fn run_gateway_holding(
+/// Run the gateway while the caller retains its hold through runtime shutdown.
+pub async fn run_gateway(
     port: Option<u16>,
     host: Option<String>,
-    hold: crate::data_root_lock::DataRootLock,
-) {
-    if let Err(refusal) = check_data_root_store(&swage_config::discovery::effective_root_path()) {
-        eprintln!("{refusal}");
-        std::process::exit(1);
-    }
+    log: Option<PathBuf>,
+    hold: &mut Option<crate::data_root_hold::DataRootHold>,
+) -> Result<(), String> {
+    use crate::data_root_hold::DataRootHold;
+    use crate::launch::{CommitRefused, Launch};
 
-    // Step 1: Load the running configuration. Errors go to stderr — no
-    // logging yet. This is the global layer, read from disk here and at no
-    // later point: settings saves replace it in place, and each turn overlays
-    // its session's topic and agent layers on it (swage-config's resolver
-    // states the reload policy).
-    let mut config = match swage_config::load_running_config() {
-        Ok(c) => c,
-        Err(e) => {
-            for problem in &e.problems {
-                eprintln!("{problem}");
-            }
-            std::process::exit(1);
+    let stop = CancellationToken::new();
+    let signals = crate::shutdown::watch_startup_signals(stop.clone())
+        .map_err(|error| format!("Cannot watch gateway shutdown signals: {error}"))?;
+    if hold.is_none() {
+        let root = swage_config::discovery::effective_root_path();
+        *hold = Some(DataRootHold::acquire(&root).map_err(|error| error.to_string())?);
+    }
+    let held = hold.as_ref().expect("gateway has its startup hold");
+    let root = held.path().to_path_buf();
+    let check_root = || {
+        if held.names_held_directory() {
+            Ok(())
+        } else {
+            Err(format!(
+                "The data root {} no longer names the held directory. Check the path and start again.",
+                root.display()
+            ))
         }
     };
+    check_root()?;
+    let directory = crate::launch::directory(&root).map_err(|error| error.to_string())?;
+    let mut launch = Launch::begin(&directory, &root, stop.clone())
+        .map_err(|error| format!("Cannot record gateway startup: {error}"))?;
+    if !held.holds_directory_lock() {
+        eprintln!(
+            "The account's hold on {} is active. Another account holds the directory lock used by Swage 0.0.3.",
+            root.display()
+        );
+    }
+    let db_path = root.join(STORE_FILE);
+    let checked = async {
+        let (port, host) = crate::cli::install::with_saved_defaults(&root, port, host)
+            .map_err(|error| error.to_string())?;
+        let mut config = swage_config::load_running_config_from(&root).map_err(|error| {
+            error
+                .problems
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })?;
+        launch.reading_store();
+        let prepared = swage_storage::SqliteStorage::prepare_in_data_root(
+            &db_path,
+            &DataRootAtStart {
+                root: &root,
+                config: &config,
+            },
+            |release| {
+                eprintln!("Carrying the store forward from release {release}...");
+                launch.carrying(release);
+            },
+        )
+        .map_err(|error| storage_open_error(&db_path, &error))?;
+        launch.checking();
+        if stop.is_cancelled() {
+            return Err("Gateway startup was stopped before the store committed.".into());
+        }
+        if let Some(port) = port {
+            config.server.port = port;
+        }
+        if let Some(host) = host {
+            config.server.host = host;
+        }
+        swage_config::ProviderCallPlacement::load(&root).map_err(|error| error.to_string())?;
+        let address = gateway_bind_address(&config.server.host, config.server.port)
+            .map_err(|error| error.to_string())?;
+        let listener = tokio::net::TcpListener::bind(address)
+            .await
+            .map_err(|error| format!("Failed to bind to {address}: {error}"))?;
+        check_root()?;
+        Ok::<_, String>((prepared, config, listener))
+    }
+    .await;
+    let (prepared, config, listener) = match checked {
+        Ok(checked) => checked,
+        Err(reason) => {
+            launch.refuse(&reason);
+            signals.abort();
+            return Err(reason);
+        }
+    };
+    let commit_error = |error: &CommitRefused| match error {
+        CommitRefused::Stopped => "Gateway startup was stopped before the store committed.".into(),
+        CommitRefused::Store(error) => storage_open_error(&db_path, error),
+        CommitRefused::Record(error) => format!("Cannot record the gateway commit: {error}"),
+    };
+    let (mut admitted, committed) = launch
+        .commit(prepared, commit_error)
+        .map_err(|error| commit_error(&error))?;
+    let result = async {
+        if let Some(log) = log {
+            crate::cli::start::publish_detached_output(&directory, &log)?;
+        }
+        ensure_managed_secret_key(&root)?;
+        let storage = committed
+            .open()
+            .map_err(|error| storage_open_error(&db_path, &error))?;
+        run_admitted(
+            config,
+            root,
+            listener,
+            Arc::new(storage),
+            &mut admitted,
+            stop,
+        )
+        .await
+    }
+    .await;
+    signals.abort();
+    match &result {
+        Ok(()) => admitted.stopped(),
+        Err(error) => admitted.fail(error),
+    }
+    result
+}
 
-    // Every command started for an agent takes the install's pass-through
-    // names (`swage_sandbox::constructed_environment`).
+async fn run_admitted(
+    config: swage_config::ResolvedConfig,
+    root: PathBuf,
+    listener: tokio::net::TcpListener,
+    raw_storage: Arc<swage_storage::SqliteStorage>,
+    admitted: &mut crate::launch::Admitted,
+    stop: CancellationToken,
+) -> Result<(), String> {
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok().map(PathBuf::from);
+    let metadata_path = RuntimeMetadata::metadata_path_for(
+        std::env::var("SWAGE_HOME")
+            .is_ok()
+            .then_some(root.as_path()),
+        runtime_dir.as_deref(),
+        &root,
+    );
     swage_sandbox::configure_environment_passthrough(
         config.sandbox.environment_passthrough.clone(),
     );
-
-    // Apply CLI overrides after loading the base config.
-    if let Some(p) = port {
-        config.server.port = p;
-    }
-    if let Some(h) = host {
-        config.server.host = h;
-    }
-
-    let addr =
-        gateway_bind_address(&config.server.host, config.server.port).unwrap_or_else(|error| {
-            eprintln!("{error}");
-            std::process::exit(1);
-        });
-
-    // Step 2: Initialise logging from (possibly overridden) configuration.
     init_logging(&config);
-
-    // Step 3: Resolve the canonical Swage data root before opening its store.
-    let root = {
-        match swage_config::discovery::resolve_root() {
-            Ok(path) => path,
-            Err(problem) => {
-                eprintln!("{problem}");
-                std::process::exit(1);
-            }
-        }
-    };
-    // Name the root before anything opens under it: a gateway launched
-    // without SWAGE_HOME silently resolves to the operator's own root, and
-    // the log line is what makes that visible.
-    tracing::info!(
-        root = %root.display(),
-        from_environment = std::env::var_os("SWAGE_HOME").is_some(),
-        "Swage data root resolved"
-    );
-    // The configuration loaded above took saved listings it could not read
-    // as none; the refresh started below reads each listing again and
-    // writes the file afresh.
+    info!(root = %root.display(), "Swage data root resolved");
     if let Err(problem) = swage_config::ModelListings::load(&root) {
         warn!(%problem, "the saved model listings could not be read");
     }
-    let db_path = root.join(STORE_FILE);
-
-    // Step 4: Open persistent storage. A store a release made is carried
-    // forward here, and may ask what that release's configuration said: it
-    // is answered from the configuration loaded above, before anything of
-    // this build's is written beside it.
-    let raw_storage = open_storage(
-        &db_path,
-        &DataRootAtStart {
-            root: &root,
-            config: &config,
-        },
-    );
     log_default_model(&config.models);
-    if let Err(problem) = ensure_managed_secret_key(&root) {
-        eprintln!("{problem}");
-        std::process::exit(1);
-    }
     if let Err(error) = crate::shipped_skill_projection::regenerate(&root).await {
         warn!(%error, "failed to regenerate shipped skill resources");
     }
@@ -168,13 +203,8 @@ pub async fn run_gateway_holding(
     // accepted the root, and before anything that sends to a provider is
     // built; a placement that cannot be read stops the start, since the
     // gateway could not say what its calls pass.
-    let placement = match swage_config::ProviderCallPlacement::settle(&root) {
-        Ok(placement) => placement,
-        Err(problem) => {
-            eprintln!("{problem}");
-            std::process::exit(1);
-        }
-    };
+    let placement = swage_config::ProviderCallPlacement::settle(&root)
+        .map_err(|problem| problem.to_string())?;
     crate::plugin::provider_wrapper::record_placement_read_at_start(
         raw_storage.as_ref(),
         &placement,
@@ -244,10 +274,7 @@ pub async fn run_gateway_holding(
     // token in the data root, generated now if absent.
     state.access_gate = Arc::new(
         crate::access_gate::AccessGate::for_binding(&state.config_root, &config.server.host)
-            .unwrap_or_else(|error| {
-                eprintln!("Failed to read or create the gateway token: {error}");
-                std::process::exit(1);
-            }),
+            .map_err(|error| format!("Failed to read or create the gateway token: {error}"))?,
     );
     // Whether this machine can run the sandbox, found once, before any turn
     // reads it; the trail gains a record when the finding differs from the
@@ -267,21 +294,22 @@ pub async fn run_gateway_holding(
         }
     }
     if let Err(error) = crate::host_sandbox::record_probe(&state, &host_sandbox).await {
-        eprintln!("Failed to record whether this machine can run the sandbox: {error}");
-        std::process::exit(1);
+        return Err(format!(
+            "Failed to record whether this machine can run the sandbox: {error}"
+        ));
     }
     // The install's security settings take effect now, for requests outside
     // any turn as much as for turns: a relaxation a hand edit made — the
     // access gate off, the sandbox off — is recorded before anything uses it.
     if let Err(error) = crate::security_settings::record_install_settings_in_force(&state).await {
-        eprintln!("Failed to record the install's security settings: {error}");
-        std::process::exit(1);
+        return Err(format!(
+            "Failed to record the install's security settings: {error}"
+        ));
     }
     // Installed plugins come up from their records. Each session selects
     // from their tools when its dispatcher is built.
     if let Err(error) = state.plugins.load().await {
-        eprintln!("Failed to load installed plugins: {error}");
-        std::process::exit(1);
+        return Err(format!("Failed to load installed plugins: {error}"));
     }
     // The parts the gateway ships on the plugin contracts install
     // themselves once per shipped version, through the same path an
@@ -333,8 +361,7 @@ pub async fn run_gateway_holding(
     // The turn graph's revisions come up from their records; an install
     // with none starts on the shipped graph.
     if let Err(error) = state.turn_graph.load().await {
-        eprintln!("Failed to load the turn graph: {error}");
-        std::process::exit(1);
+        return Err(format!("Failed to load the turn graph: {error}"));
     }
 
     // Step 8: Requeue channel messages claimed by a crashed gateway before
@@ -344,8 +371,7 @@ pub async fn run_gateway_holding(
         Ok(0) => {}
         Ok(n) => info!("Requeued {n} channel message(s) from orphaned turn(s)"),
         Err(e) => {
-            eprintln!("Channel queue startup recovery failed: {e}");
-            std::process::exit(1);
+            return Err(format!("Channel queue startup recovery failed: {e}"));
         }
     }
 
@@ -354,8 +380,7 @@ pub async fn run_gateway_holding(
         Ok(0) => {}
         Ok(n) => info!("Recovered {n} orphaned turn(s) from a previous shutdown"),
         Err(e) => {
-            eprintln!("Startup recovery failed: {e}");
-            std::process::exit(1);
+            return Err(format!("Startup recovery failed: {e}"));
         }
     }
 
@@ -375,8 +400,7 @@ pub async fn run_gateway_holding(
             }
         }
         Err(e) => {
-            eprintln!("Background startup recovery failed: {e}");
-            std::process::exit(1);
+            return Err(format!("Background startup recovery failed: {e}"));
         }
     }
 
@@ -394,8 +418,7 @@ pub async fn run_gateway_holding(
         ),
         Ok(_) => {}
         Err(e) => {
-            eprintln!("Workflow startup recovery failed: {e}");
-            std::process::exit(1);
+            return Err(format!("Workflow startup recovery failed: {e}"));
         }
     }
 
@@ -444,25 +467,42 @@ pub async fn run_gateway_holding(
         .register_codex_auth_store(&state.codex_supervisor.state_dir())
         .await
     {
-        eprintln!("Failed to register the Codex auth store as governed secrets: {error}");
-        std::process::exit(1);
+        return Err(format!(
+            "Failed to register the Codex auth store as governed secrets: {error}"
+        ));
     }
     // Every record written from here on is masked against the registered
     // values, so they are read before the gateway takes any work.
     state.secret_manager.refresh_registered_values().await;
     if let Err(error) = recover_worktrees_after_crash(&state).await {
-        eprintln!("Worktree startup recovery failed: {error}");
-        std::process::exit(1);
+        return Err(format!("Worktree startup recovery failed: {error}"));
     }
-    state.start_agent_message_expiry();
     if let Err(error) = crate::device::restore_registered_devices(&state).await {
-        eprintln!("Failed to restore devices: {error}");
-        std::process::exit(1);
+        return Err(format!("Failed to restore devices: {error}"));
     }
     if let Err(error) = crate::question::deadline::restore_timers(&state).await {
-        eprintln!("Failed to restore question timers: {error}");
-        std::process::exit(1);
+        return Err(format!("Failed to restore question timers: {error}"));
     }
+    let bound_addr = listener.local_addr().map_err(|error| error.to_string())?;
+    let mut connect_addr = bound_addr;
+    if bound_addr.ip().is_unspecified() {
+        connect_addr.set_ip(if bound_addr.is_ipv4() {
+            Ipv4Addr::LOCALHOST.into()
+        } else {
+            Ipv6Addr::LOCALHOST.into()
+        });
+    }
+    let metadata = RuntimeMetadata::new(std::process::id(), format!("http://{connect_addr}"));
+
+    if stop.is_cancelled() {
+        state.shutdown_signal.cancel();
+        return Err("The gateway was stopped before it began serving.".into());
+    }
+    metadata.save_to(&metadata_path).map_err(|error| {
+        state.shutdown_signal.cancel();
+        format!("Failed to write runtime metadata: {error}")
+    })?;
+    state.start_agent_message_expiry();
     let router = crate::server::build_router(state.clone());
     let background_shutdown = CancellationToken::new();
     let schedule_handle = crate::schedule::spawn_schedule_loop_until_cancelled(
@@ -558,59 +598,34 @@ pub async fn run_gateway_holding(
         background_shutdown.clone(),
     );
 
-    // Step 10: Bind the TCP listener.
-    let listener = match tokio::net::TcpListener::bind(addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!(
-                "Failed to bind to port {} — is something already using it? ({e})",
-                addr.port()
-            );
-            std::process::exit(1);
-        }
-    };
-
-    // Step 11: Write runtime metadata so the CLI can discover this process.
-    //
-    // Use the bound port, including an OS-assigned port, with an address
-    // clients on this machine can open.
-    let bound_addr = listener.local_addr().unwrap_or(addr);
-    let mut connect_addr = bound_addr;
-    if bound_addr.ip().is_unspecified() {
-        connect_addr.set_ip(if bound_addr.is_ipv4() {
-            Ipv4Addr::LOCALHOST.into()
-        } else {
-            Ipv6Addr::LOCALHOST.into()
-        });
-    }
-    let metadata = RuntimeMetadata::new(std::process::id(), format!("http://{connect_addr}"));
-    if let Err(e) = metadata.save() {
-        warn!("Failed to write runtime metadata: {e} — CLI discovery will not work");
-    }
-
     // Step 12: Serve until shutdown.
     info!("Swage gateway listening on {bound_addr}");
     let state_for_shutdown = state.clone();
-    axum::serve(
+    admitted.ready(&metadata.address);
+    let served = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
         tokio::select! {
-            _ = crate::shutdown::graceful_shutdown() => {}
+            _ = stop.cancelled() => {
+                state_for_shutdown.shutdown_signal.cancel();
+                let _ = state_for_shutdown.broadcast.send(crate::websocket::ServerEvent::Shutdown {
+                    reason: "gateway shutdown signal".into(),
+                });
+            }
             _ = state_for_shutdown.shutdown_signal.cancelled() => {
                 info!("HTTP shutdown endpoint triggered graceful shutdown");
             }
         }
         crate::shutdown::shutdown_active_turns(&state_for_shutdown).await;
     })
-    .await
-    .expect("server error");
+    .await;
     state.plugin_invocations.drained().await;
     state.drain_workspace_changes().await;
 
     {
-        state.stop_agent_message_expiry();
+        state.drain_agent_message_expiry().await;
         background_shutdown.cancel();
         for (name, handle) in [
             ("schedule", schedule_handle),
@@ -645,12 +660,10 @@ pub async fn run_gateway_holding(
     state.worktree_host.shutdown().await;
 
     // Step 12c: Remove runtime metadata now that the gateway has stopped.
-    if let Err(e) = RuntimeMetadata::remove() {
+    if let Err(e) = RuntimeMetadata::remove_at(&metadata_path) {
         warn!("Failed to remove runtime metadata on shutdown: {e}");
     }
-    // The data root is free for the next start only now that nothing of
-    // this gateway writes under it.
-    drop(hold);
+    served.map_err(|error| format!("Gateway server failed: {error}"))
 }
 
 /// Recover crash-stranded worktrees after durable workflow state is available.
@@ -993,23 +1006,6 @@ fn init_logging(config: &swage_config::ResolvedConfig) {
 // Construction helpers (private)
 // ---------------------------------------------------------------------------
 
-/// Open the persistent SQLite storage backend.
-///
-/// Returns `Arc<SqliteStorage>` rather than an erased trait object so the caller
-/// can type-erase it into both `Arc<dyn Storage>` and `Arc<dyn TopicStore>`
-/// from the same underlying connection pool.
-fn open_storage(
-    path: &std::path::Path,
-    data_root: &DataRootAtStart<'_>,
-) -> Arc<swage_storage::SqliteStorage> {
-    Arc::new(
-        swage_storage::SqliteStorage::open_in_data_root(path, data_root).unwrap_or_else(|e| {
-            eprintln!("{}", storage_open_error(path, &e));
-            std::process::exit(1);
-        }),
-    )
-}
-
 /// The data root as this start found it: the configuration read from it
 /// before this build wrote anything there, which is the configuration of
 /// the release that last ran on it. Carrying that release's store forward
@@ -1054,47 +1050,13 @@ fn storage_open_error(path: &std::path::Path, error: &swage_core::StorageError) 
     }
 }
 
-/// Refuse the data root at `root` where its store is one this build will
-/// not open, before anything under the root is written: the store and every
-/// file beside it are left as the build that wrote them expects to find
-/// them. Every start asks this first, holding the root, the CLI's before it
-/// writes its log or clears stale runtime metadata, and a restart before it
-/// stops the running gateway. Otherwise gives the release whose schema the
-/// store has where opening it carries it forward.
+/// Check the prospective store before a restart stops the running gateway.
 pub(crate) fn check_data_root_store(
     root: &std::path::Path,
 ) -> Result<Option<&'static str>, String> {
     let store = root.join(STORE_FILE);
     swage_storage::SqliteStorage::check_known(&store)
         .map_err(|error| storage_open_error(&store, &error))
-}
-
-/// Carry the store under the held data root `root` forward to this build's
-/// form, as opening it would, without opening it for use. What carrying asks
-/// of the data root is answered from the configuration found there, read as
-/// the gateway reads it at start and before this build writes any: a
-/// configuration that does not load refuses the carry with its problems, as
-/// it would refuse the gateway's start.
-pub(crate) fn carry_data_root_store(root: &std::path::Path) -> Result<(), String> {
-    let store = root.join(STORE_FILE);
-    let config = swage_config::load_running_config_from(root).map_err(|error| error.to_string())?;
-    swage_storage::SqliteStorage::carry_forward(
-        &store,
-        &DataRootAtStart {
-            root,
-            config: &config,
-        },
-    )
-    .map(|_| ())
-    .map_err(|error| storage_open_error(&store, &error))
-}
-
-/// Whether the store under the data root `root` may be being carried
-/// forward: a file named as a carry names its files is beside it, which a
-/// carry under way leaves there, and so does one cut off until the store is
-/// next opened.
-pub(crate) fn data_root_carry_in_progress(root: &std::path::Path) -> bool {
-    swage_storage::SqliteStorage::carry_in_progress(&root.join(STORE_FILE))
 }
 
 /// What an operator is told of a store this build will not open: whose
@@ -2392,18 +2354,21 @@ mod tests {
                 }
             }
             assert_eq!(check_data_root_store(root).unwrap(), Some("0.0.2"));
-            if carried_by_start {
-                carry_data_root_store(root).unwrap();
-            }
             let config = swage_config::load_running_config_from(root).unwrap();
-            let storage = SqliteStorage::open_in_data_root(
-                &path,
-                &DataRootAtStart {
-                    root,
-                    config: &config,
-                },
-            )
-            .unwrap();
+            let data_root = DataRootAtStart {
+                root,
+                config: &config,
+            };
+            let storage = if carried_by_start {
+                let prepared = SqliteStorage::prepare_in_data_root(&path, &data_root, |release| {
+                    assert_eq!(release, "0.0.2");
+                })
+                .unwrap();
+                assert_eq!(check_data_root_store(root).unwrap(), Some("0.0.2"));
+                prepared.commit().unwrap().open().unwrap()
+            } else {
+                SqliteStorage::open_in_data_root(&path, &data_root).unwrap()
+            };
             for (id, _, _, choice, key) in cases {
                 let session = storage.get_session(id).await.unwrap().unwrap();
                 assert_eq!(session.selected_model_id.as_deref(), key);

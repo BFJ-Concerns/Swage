@@ -104,18 +104,45 @@ fn build_sandbox_agent_tools(config: Option<&swage_sandbox::SandboxConfig>) -> V
     ]
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // SAFETY: this is process entry, before the Tokio runtime starts threads.
+    let inherited = unsafe {
+        swage_gateway::data_root_hold::DataRootHold::take_inherited(
+            &swage_config::discovery::effective_root_path(),
+        )
+    };
+    let mut root_hold = match inherited.transpose() {
+        Ok(hold) => hold,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("build Tokio runtime");
+    let gateway_exit = runtime.block_on(run(&mut root_hold));
+    // Runtime shutdown joins blocking work and drops remaining async tasks
+    // before the next process is allowed to open this root.
+    drop(runtime);
+    drop(root_hold);
+    if let Some(code) = gateway_exit {
+        std::process::exit(code);
+    }
+}
+
+async fn run(root_hold: &mut Option<swage_gateway::data_root_hold::DataRootHold>) -> Option<i32> {
     let args: Vec<_> = std::env::args_os().collect();
     if args
         .get(1)
         .is_some_and(|arg| arg == swage_sandbox::SANDBOX_EXEC_FLAG)
     {
         match swage_sandbox::run_sandboxed_command(args[2..].to_vec()).await {
-            Ok(code) => std::process::exit(code),
+            Ok(code) => return Some(code),
             Err(error) => {
                 eprintln!("{error}");
-                std::process::exit(1);
+                return Some(1);
             }
         }
     }
@@ -123,10 +150,10 @@ async fn main() {
     // binary recognises that shape by the leading `-Y`.
     if swage_gateway::git_signer::is_signing_invocation(&args) {
         match swage_gateway::git_signer::run_signer(&args[1..]).await {
-            Ok(code) => std::process::exit(code),
+            Ok(code) => return Some(code),
             Err(error) => {
                 eprintln!("swage: commit not signed: {error}");
-                std::process::exit(1);
+                return Some(1);
             }
         }
     }
@@ -137,11 +164,18 @@ async fn main() {
         .await
         {
             eprintln!("{error}");
-            std::process::exit(1);
+            return Some(1);
         }
-        return;
+        return None;
     }
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            let code = error.exit_code();
+            let _ = error.print();
+            return Some(code);
+        }
+    };
 
     if cli.sandbox_mode {
         let result = async {
@@ -151,30 +185,34 @@ async fn main() {
         .await;
         if let Err(error) = result {
             eprintln!("Error: {error}");
-            std::process::exit(1);
+            return Some(1);
         }
-        return;
+        return None;
     }
 
     // --server-mode is set when we re-exec ourselves as a background daemon.
     // Skip all CLI dispatch and run the gateway directly.
     if cli.server_mode {
-        let (port, host) = match &cli.command {
+        let (port, host, log) = match &cli.command {
             Some(Command::Gateway(args)) => match &args.command {
-                GatewayCommand::Start(start_args) => (start_args.port, start_args.host.clone()),
-                _ => (None, None),
+                GatewayCommand::Start(start_args) => (
+                    start_args.port,
+                    start_args.host.clone(),
+                    start_args.log_file.as_deref().map(std::path::PathBuf::from),
+                ),
+                _ => (None, None, None),
             },
-            _ => (None, None),
+            _ => (None, None, None),
         };
-        let (port, host) = match swage_gateway::cli::install::with_saved_defaults(port, host) {
-            Ok(bind) => bind,
-            Err(error) => {
-                eprintln!("Error: {error}");
-                std::process::exit(1);
-            }
-        };
-        swage_gateway::startup::run_gateway(port, host).await;
-        return;
+        return Some(
+            match swage_gateway::startup::run_gateway(port, host, log, root_hold).await {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("{error}");
+                    1
+                }
+            },
+        );
     }
 
     let result = match cli.command {
@@ -207,11 +245,11 @@ async fn main() {
             // No subcommand — print help and exit 0.
             Cli::command().print_help().ok();
             println!();
-            return;
+            return None;
         }
     };
 
-    std::process::exit(to_exit_code(result));
+    Some(to_exit_code(result))
 }
 
 /// Map a handler result to a process exit code.
