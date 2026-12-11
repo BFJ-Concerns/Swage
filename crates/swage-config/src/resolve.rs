@@ -99,6 +99,7 @@ pub fn load_resolved_config_from(
         root,
         None,
         &configuration_hierarchy(root, scope, Some(agent)),
+        None,
     )
 }
 
@@ -120,6 +121,20 @@ pub fn load_running_config_from(root: &Path) -> Result<ResolvedConfig, ConfigErr
         root,
         None,
         &configuration_hierarchy(root, &ScopeLocation::General, None),
+        None,
+    )
+}
+
+/// Load configuration for a store carry. A saved listing that cannot be
+/// read cannot establish what a stored choice meant.
+pub fn load_running_config_for_carry(root: &Path) -> Result<ResolvedConfig, ConfigError> {
+    let listings =
+        crate::ModelListings::load(root).map_err(|problem| ConfigError::new(vec![problem]))?;
+    resolve_layers(
+        root,
+        None,
+        &configuration_hierarchy(root, &ScopeLocation::General, None),
+        Some(listings),
     )
 }
 
@@ -143,7 +158,7 @@ pub fn overlay_scope_layers(
         .into_iter()
         .filter(|(level, _)| *level != HierarchyLevel::Global)
         .collect::<Vec<_>>();
-    resolve_layers(root, Some(running), &scope_layers)
+    resolve_layers(root, Some(running), &scope_layers, None)
 }
 
 /// Read each layer's `config.toml` and merge them, innermost last, over the
@@ -154,6 +169,7 @@ fn resolve_layers(
     root: &Path,
     base: Option<ResolvedConfig>,
     layers: &[(HierarchyLevel, PathBuf)],
+    saved_listings: Option<crate::ModelListings>,
 ) -> Result<ResolvedConfig, ConfigError> {
     let mut problems: Vec<ConfigProblem> = Vec::new();
     let has_base = base.is_some();
@@ -203,7 +219,8 @@ fn resolve_layers(
             0,
             PartialConfig {
                 model_listings: Some(
-                    crate::model_listing::ModelListings::load(root).unwrap_or_default(),
+                    saved_listings
+                        .unwrap_or_else(|| crate::ModelListings::load(root).unwrap_or_default()),
                 ),
                 ..PartialConfig::default()
             },
