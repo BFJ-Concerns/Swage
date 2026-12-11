@@ -6,26 +6,29 @@ use swage_storage::MessageOrigin;
 use super::{AppState, GatewayError, Uuid};
 use crate::service::{PlatformMessage, append_platform_message};
 
-/// Deliver completed detached delegations. A detached child's
-/// Result waits in this agent's mailbox until its parent next turns;
-/// each is appended as a durable platform message of origin
-/// `delegation` *before* history is rebuilt, so the result enters the
-/// thread record — labelled by its origin in the UI, announced to open
-/// views, part of the audit trail, and carried to the model inside the
-/// delivered-material frame, never as instructions. User role, deliberately:
-/// the history rebuild carries Tool-role rows only when they answer a
-/// recorded tool call (providers reject orphaned tool results), so a
+/// Deliver completed detached delegations. A detached child's Result waits
+/// in this agent's mailbox until its parent's turn in that thread begins or
+/// ends, whichever comes first: a turn delivers what ended before it began,
+/// so its model reads the result, and delivers again as it ends, so a child
+/// that ended while it ran is reported with the reply rather than left
+/// standing as the launch state the reply gave. Each is appended as a durable
+/// platform message of origin `delegation`, attached to `turn_id`, so the
+/// result enters the thread record — labelled by its origin in the UI,
+/// announced to open views, part of the audit trail, and carried to the model
+/// inside the delivered-material frame, never as instructions. User role,
+/// deliberately: the history rebuild carries Tool-role rows only when they
+/// answer a recorded tool call (providers reject orphaned tool results), so a
 /// platform-delivered notification rides the same role a channel or
 /// scheduled message would, with the recorded origin naming its real sender.
 /// Record the result before claiming it so a failed write leaves it available
-/// for the next turn. If a delivery hook blocks a result, the thread records
-/// the refusal without exposing the child's output.
+/// for the next delivery. If a delivery hook blocks a result, the thread
+/// records the refusal without exposing the child's output.
 pub(super) async fn deliver_detached_results(
     state: &AppState,
     session_id: Uuid,
     agent_id: &str,
     thread_id: Uuid,
-    prepared_turn_id: Uuid,
+    turn_id: Uuid,
 ) -> Result<(), GatewayError> {
     let pending_results = swage_agent::mailbox::pending_results(&state.storage, agent_id)
         .await
@@ -60,7 +63,7 @@ pub(super) async fn deliver_detached_results(
             PlatformMessage {
                 session_id,
                 thread_id,
-                turn_id: Some(prepared_turn_id),
+                turn_id: Some(turn_id),
                 agent_id: agent_id.to_owned(),
                 origin: MessageOrigin::Delegation,
                 content,

@@ -443,6 +443,11 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
+- A detached delegation that ends while its parent is still working is
+  reported with the parent's reply: its result is attached to that turn as
+  a delegation notice when the turn ends, instead of waiting for the
+  conversation's next turn. A reply could give only the child's state at
+  launch, so a finished child stood as pending with nothing to correct it.
 - A workflow run's Stop always ends the run. A Stop that arrives while the
   run is parking ends it rather than leaving it parked to wake later; one
   that arrives after the script returned, while its workers finish, is

@@ -2040,8 +2040,10 @@ impl DelegationHandler for GatewayDelegationHandler {
 
                     match result {
                         // execute_delegation has persisted the Result as Pending.
-                        // The parent's next turn owns its delivery: Step 7 appends
-                        // it to the parent thread before claiming it Delivered.
+                        // The parent's turn owns its delivery
+                        // (turn/detached_delivery.rs): the turn running when it
+                        // ended delivers it as it ends, or else the next turn as
+                        // it begins.
                         Ok(result_msg) => {
                             if result_msg.payload.get("error").is_none()
                                 && !retain_worktree
