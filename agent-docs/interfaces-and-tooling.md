@@ -2745,7 +2745,9 @@ under a wrapper follows no redirect (`http::under_wrapper`, applied by
 is read within a two-second deadline (`http::failure_text`), wrapped or
 not. Once a stream's provider has given its last word (`[DONE]`,
 `message_stop`, `response.completed`/`incomplete`/`failed`, a Gemini
-finish reason), `http::end_reply` settles it: unwrapped at once; wrapped
+finish reason), `http::end_reply` settles it: unwrapped, as soon as the
+adapter's own read has ended (at once, save for the read on past the
+finish that Chat Completions and Gemini make, below); wrapped
 (a reply a `ReplyReader` reads, `WrappedReply`), after reading the rest of
 the body for up to `WRAPPED_END_LIMIT` (ten seconds) when the reply
 finished, or `FAILURE_DRAIN_LIMIT` (two seconds) when the adapter already
