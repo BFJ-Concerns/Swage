@@ -2680,9 +2680,11 @@ request waits on a new connection, holds one, or was answered with a
 redirect; a request that reached an endpoint stays sent whatever a later
 hop does, and one that takes a connection the client already held counts
 as having left; that policy alone decides whether a 307 or 308 goes on),
-with the body a wrapper replaced it with (`as_sent`). A vetoed or withdrawn request, or one whose
-address never resolved or whose endpoint refused the connection, is never
-recorded as sent: a streaming adapter that fails before its request left
+with the body a wrapper replaced it with (`as_sent`). A vetoed request,
+one withdrawn before it left, or one whose address never resolved or whose
+endpoint refused the connection, is never recorded as sent; one withdrawn
+after it reached an endpoint is stopped as sent (`SendError::Withdrawn`
+with `sent: true`), and no later redirect is followed for it: a streaming adapter that fails before its request left
 says so with `StreamChunk::ProviderRequestNotSent`
 (`call_wrapper::StreamDeparture`), and the retry layer records that attempt
 as not sent. The inspector shows a rewritten request as it left.
