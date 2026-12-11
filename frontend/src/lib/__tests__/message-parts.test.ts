@@ -165,6 +165,33 @@ describe("what a view draws for the parts", () => {
     expect(drawn.sub_calls?.map((sub) => sub.call_id)).toEqual(["held", "listed"]);
   });
 
+  it("hands back the same drawn parts for what a token left as it was", () => {
+    // A view redraws only what changed, so a token costs a long reply no
+    // more than a short one.
+    let parts: MessagePart[] = appendText([], "Before. ");
+    for (const id of ["a", "b"]) parts = endCall(startCall(parts, start(id)), end(id));
+    parts = appendText(parts, "Between. ");
+    parts = endCall(startCall(parts, start("c")), end("c"));
+    parts = appendText(parts, "After");
+    const before = drawingOf(parts);
+
+    const after = drawingOf(appendText(parts, " and more"));
+
+    expect(after.map((part, index) => part === before[index])).toEqual([true, true, true, true, false]);
+    expect(after.at(-1)).toEqual({ type: "text", text: "After and more" });
+  });
+
+  it("draws a run anew once one of its calls has changed", () => {
+    let parts: MessagePart[] = startCall(startCall([], start("a")), start("b"));
+    const running = drawingOf(parts);
+    parts = endCall(parts, end("b"));
+
+    const ended = drawingOf(parts);
+
+    expect(ended[0]).not.toBe(running[0]);
+    expect(ended).toEqual([{ type: "tool_calls", calls: callsOf(parts) }]);
+  });
+
   it("ends a drawing on a passage, adding an empty one only where it ends on calls or holds nothing", () => {
     const onText = drawingOf([made("a"), text("End.")]);
     expect(endingOnPassage(onText)).toBe(onText);

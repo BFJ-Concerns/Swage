@@ -140,18 +140,35 @@ export function drawingOf(parts: readonly MessagePart[]): DrawnPart[] {
   const drawn: DrawnPart[] = [];
   let run: ToolCallView[] = [];
   const endRun = () => {
-    if (run.length > 0) drawn.push({ type: "tool_calls", calls: nestCalls(run) });
+    if (run.length > 0) drawn.push(drawnRun(run));
     run = [];
   };
   for (const part of parts) {
     if (part.type === "tool_call") {
       run.push(part.call);
-    } else if (part.text.trim()) {
+    } else if (/\S/.test(part.text)) {
       endRun();
       drawn.push(part);
     }
   }
   endRun();
+  return drawn;
+}
+
+// The drawing of each run of calls, kept by the run's first call. A running
+// reply is drawn again at every token, and all of it but its last part is
+// then the same calls and passages as before: handing back the same drawn
+// parts lets whatever draws them leave them alone, so a token costs no more
+// however much of the reply came before it.
+const drawnRuns = new WeakMap<ToolCallView, { run: readonly ToolCallView[]; drawn: DrawnPart }>();
+
+function drawnRun(run: readonly ToolCallView[]): DrawnPart {
+  const kept = drawnRuns.get(run[0]);
+  if (kept && kept.run.length === run.length && kept.run.every((call, index) => call === run[index])) {
+    return kept.drawn;
+  }
+  const drawn: DrawnPart = { type: "tool_calls", calls: nestCalls(run) };
+  drawnRuns.set(run[0], { run, drawn });
   return drawn;
 }
 
