@@ -135,8 +135,8 @@ Open `http://localhost:5173`, then **Settings → Providers**:
    secret and writes `api_key_secret_ref`; no key export is needed.
 3. Once the provider is saved, Swage reads its model listing and offers
    every chat model it names, each with an **Offered** switch. Until you
-   choose a default, Swage uses the first offered model by key and Settings
-   says so. Choose **Read listing** to read the listing again.
+   choose a default, Swage chooses one, at first the first offered model by
+   key, and Settings says so. Choose **Read listing** to read the listing again.
    Where the provider serves no listing, enter a model ID it serves beside
    **Add model**. Choose **Use** on a model's row to make it the default,
    or pick the model under **Default model** to keep the one Swage chose,
@@ -321,16 +321,27 @@ before other machines can connect. [Pairing beyond
 loopback](docs/interfaces-and-tooling.md#pairing-beyond-loopback) covers each
 client and how the gate can be relaxed.
 
+The gateway's own outbound connections, to model providers and elsewhere,
+prefer post-quantum TLS and fall back to classical algorithms for servers
+that offer nothing else. [Outbound
+connections](docs/interfaces-and-tooling.md#outbound-connections) says what
+they offer, and which connections keep their own TLS.
+
 ### Running in a container
 
-The per-turn sandbox is what keeps an agent's commands away from the
-gateway's own data root, where its secret key, store and configuration
-live: inside the sandbox the data root reads as empty. A container does not
-take its place. A container shields the host, but an agent's commands run
-as the gateway's user inside it, beside the mounted data root.
+The per-turn sandbox is what keeps an agent's commands away from the files
+in the gateway's own data root, where its secret key, store and
+configuration live: inside the sandbox the data root is hidden, apart from
+what a turn is given there, such as its session's scratch folder and the
+shipped skills' files, which it can read but not change. The sandbox hides
+files; it does not keep a command from the gateway itself, and with the
+sandbox's network open, as it is by default, a command can reach the
+gateway's API over loopback. A container does not take the sandbox's
+place. A container shields the host, but an agent's commands run as the
+gateway's user inside it, beside the mounted data root.
 
-The sandbox starts bubblewrap with every namespace unshared, which a
-container commonly does not permit; the gateway then reports at start that
+At start the gateway tries bubblewrap with every namespace unshared, which
+a container commonly does not permit, and where that fails it reports that
 the machine cannot sandbox. Prefer giving the container what bubblewrap
 needs, chiefly permission to create user namespaces, which a container
 runtime's default security profile commonly withholds; the report at start
@@ -340,17 +351,21 @@ Where it cannot, `enabled = false` under `[sandbox]` switches it off, and
 each turn's record then says so (`sandbox_disabled`). Commands an agent runs
 can then read and change everything in the data root, and under the default
 grants nothing asks before they run, so content an agent reads, such as a
-web page or a repository, could steer those commands. Close that path in
-one of three ways:
+web page or a repository, could steer those commands. Of the settings that
+bear on this, only a denial stops the commands:
 
-- make the install's default preset read-only (`permission_preset =
-  "read_only"` at the top level of `config.toml`), which refuses every
-  command;
-- deny the code tools, `shell` and `python_execute`, under
-  `[tools]`;
-- or put them under review there, as in the example below. A review
-  pauses a call only in a session someone attends, though: a turn nobody
-  attends, or one that skips questions, runs the call without asking.
+- Deny the code tools, `shell` and `python_execute`, under `[tools]`. The
+  install's `deny` list holds for every turn, whatever a topic or agent
+  sets.
+- A read-only default preset (`permission_preset = "read_only"` at the top
+  level of `config.toml`) refuses commands in a session that keeps it, but
+  the person in the conversation, or an agent allowed to change the
+  session's preset, can switch it to **Workspace** without a question, and
+  a topic's own `permission_preset` replaces it.
+- A review (`require_approval`, as in the example below) pauses a call only
+  in a session someone attends. A turn nobody attends, such as a schedule's
+  or a channel's, or one that skips questions, runs the call without
+  asking.
 
 The rest of the setup:
 
@@ -360,19 +375,19 @@ The rest of the setup:
 - **Bound inside, published to loopback.** Bind the gateway to every
   address inside the container and publish its port to the host's loopback
   alone, for example `-p 127.0.0.1:3000:3000`.
-- **The access gate relaxed.** The gate exempts only a request from
-  loopback or from the one address the gateway is bound to, and bound to
-  `0.0.0.0` there is no such address. A request through a published port
-  arrives from the container network, typically its gateway address, so
-  the gate treats it as coming from another machine. With the port
-  published to the host's loopback alone, set `access = "off"` under
-  `[server]`; otherwise pair each client as for any network gateway.
+- **Pairing through the published port.** The access gate exempts only a
+  request from loopback or from the one address the gateway is bound to,
+  and bound to `0.0.0.0` there is no such address. A request through a
+  published port arrives from the container network, typically its gateway
+  address, so the gate treats it as coming from another machine: pair each
+  client as for any network gateway. `access = "off"` under `[server]`
+  skips pairing instead, which admits every program on the host that can
+  reach the published port and anything on the container's network.
 
 ```toml
 [server]
 host = "0.0.0.0"
 port = 3000
-access = "off"
 
 # Only where the container cannot host the sandbox:
 [sandbox]

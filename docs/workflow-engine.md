@@ -676,10 +676,10 @@ carries that termination.
 
 Each call detail carries liveness timestamps: `started_at` is when the
 call's journal entry was created, before the worker started (a call run
-again after a restart keeps its entry's time), and `first_evidence_at` marks when the first provider
-evidence arrived. `first_evidence_at` is absent when the worker settled
-without producing any evidence — refused at admission, or cut short before a
-response. The stamps are persisted at settlement and appear on the live run
+again after a restart keeps its entry's time), and `first_evidence_at` marks when the worker
+first streamed reply text or started a tool. `first_evidence_at` is absent
+when the worker settled having done neither — refused at admission, or cut
+short before a response. The stamps are persisted at settlement and appear on the live run
 surface during execution.
 
 ### Worktree completion

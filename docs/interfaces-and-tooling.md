@@ -132,6 +132,34 @@ The host machine's own firewall must also permit inbound connections on the
 chosen port — a correctly bound gateway is unreachable from the LAN if the
 firewall drops the traffic.
 
+## Outbound connections
+
+Every HTTPS and secure WebSocket connection the gateway opens uses the same
+TLS settings: calls to model providers, model listings, web fetches,
+channels and deliveries. So do `swage run` and a device's link to a
+gateway. These connections trust the certificates your system trusts.
+
+They prefer post-quantum cryptography wherever the server allows it:
+
+- The key exchange tries hybrid post-quantum ML-KEM first, then the other
+  ML-KEM groups, then the larger elliptic curves (P-384 and P-521), and
+  only then X25519 and P-256.
+- A server whose certificate is signed with ML-DSA is accepted, and
+  servers are asked for an ML-DSA signature first.
+- Cipher suites built on SHA-384 come before those built on SHA-256.
+
+Nothing older is dropped, so a server that offers only classical
+algorithms still connects. It takes one extra round trip to agree, because
+Swage's first offer holds only the post-quantum key.
+
+Two kinds of connection keep their own TLS and are not covered:
+
+- The desktop app's connection to its gateway, which its built-in browser
+  engine makes.
+- The programs Swage runs: git, the Codex app server, the browser that
+  browser tools drive, and any other command an agent runs or plugin
+  process Swage starts. Each uses the TLS it was built with.
+
 ## Settings memory view
 
 The **Memory** tab in Settings lists every memory page — general and
@@ -165,9 +193,10 @@ tab still runs, because the operator asked for it. Switching off the plugin
 that fills the curator slot (shipped as `memory-curator`), for the install
 or a topic, stops both there. No pass begins after either switch, on a
 later branch of the same conversation included. A pass already running
-when the curator is switched off finishes. One whose turn has not yet
-started when its plugin is switched off fails, saying the plugin is
-switched off; one whose turn has started finishes. Beside the switch,
+when the curator is switched off finishes. Switching off its plugin also
+reaches a pass whose turn is open but has not yet handed its brief to the
+plugin: that pass fails, saying the plugin is switched off. One that has
+handed it over finishes. Beside the switch,
 **Memory curation** sets how many minutes a conversation must be quiet
 before a pass.
 
@@ -641,7 +670,7 @@ specific first; a value one format gives is not replaced by another:
 |---|---|---|
 | llama-swap model metadata | `meta.llamaswap` on each entry | `name`; `input` (a list naming `image` for a model that reads images; one that names something and not `text` marks a model that answers no chat); `type` (`embedding`, `rerank`, `asr`, `tts` and the like mark a model that answers no chat); `context`; `output`; `tools`; `reasoning` (false for a model that does not reason, which then has no effort control and no effort request fields, whatever the other `reasoning_` fields say); `reasoning_levels` (a list, or one comma-separated string); `reasoning_default`; `reasoning_key`, the chat-template field the level goes in; `reasoning_toggle`, the chat-template field that switches reasoning on or off; `reasoning_replay` (`always`, `tool_rounds` or `never`) |
 | OpenRouter | `architecture`, `top_provider`, `supported_parameters` and `reasoning` on each entry | Images from `architecture.input_modalities`; tools from `supported_parameters` naming `tools`; context window and output limit from `top_provider.context_length` and `top_provider.max_completion_tokens`; levels and the default level from `reasoning.supported_efforts` and `reasoning.default_effort`, switchable off unless `reasoning.mandatory` is true; a model whose `architecture.output_modalities` (or what follows the `->` of `architecture.modality`) or `input_modalities` names something and not `text` answers no chat |
-| A listing that says a model reasons and names no levels | Chutes's `supported_features` or OpenRouter's `supported_parameters` naming `reasoning`, or Phala's `reasoning.default_enabled` | That the model reasons, with a reasoning switch that starts on or off as `default_enabled` says, where it says; a model whose levels Swage documents for its id (an OpenAI reasoning model, say) keeps those levels in place of the switch, and its turns ask for no level unless one is chosen, since the listing named none; where `reasoning.mandatory` is true (said with or without the other signals), no effort control, so no request switches it off. On an `openrouter` provider the switch goes in OpenRouter's own `reasoning.enabled`; on an `openai` one, which documents no such field, it is carried only once a request field for it is named, by the owner or a listing |
+| A listing that says a model reasons and names no levels | Chutes's `supported_features` or OpenRouter's `supported_parameters` naming `reasoning`, or Phala's `reasoning.default_enabled` | That the model reasons, with a reasoning switch that starts on or off as `default_enabled` says, where it says; a model whose levels or thinking budget Swage documents for its id (an OpenAI reasoning model, say) keeps that control in place of the switch, unless its own row sets an effort control or a request field for the switch is named, and its turns ask for no level unless one is chosen, since the listing named none; where `reasoning.mandatory` is true (said with or without the other signals), no effort control, so no request switches it off. On an `openrouter` provider the switch goes in OpenRouter's own `reasoning.enabled`; on an `openai` one, which documents no such field, it is carried only once a request field for it is named, by the owner or a listing |
 | Any OpenAI-compatible server | The entry itself | `name`, the context window from `context_length`, `context_window` or `max_model_len`, and the model's kind from `type` where a server names it (`chat`, `language` or `code` answer chat; `embedding`, `rerank`, `transcribe`, `moderation`, `image` and the like do not) |
 
 Effort levels are read by Swage's names (`minimal`, `low`, `medium`,
@@ -736,10 +765,11 @@ row.
 
 An install whose default you have not chosen takes one Swage chooses: the
 first model offered, by key. That choice is kept in `model-listings.json`,
-not in `config.toml`, and is made again from what is still offered when
-the listing drops the model, when the model is switched off, and when the
-gateway starts with no choice saved, so a root starts with a default
-whichever of the two files is missing or out of date. The gateway's log
+not in `config.toml`. It is checked again when the listing drops the model,
+when the model is switched off, and when the gateway starts: Swage keeps
+its earlier choice while it is still offered, then the same model offered
+under another key, and only then the first model offered, so a root starts
+with a default whichever of the two files is missing or out of date. The gateway's log
 says at start which default it settled, and whether `config.toml` set it.
 A save made while Swage's default is in force does not take Swage's choice
 for yours. A listing read leaves `config.toml` as it is on disk, a default
@@ -762,7 +792,14 @@ or you switch it off, the composer says so and asks for another model, and
 a message sent to the conversation without one is refused rather than
 sent to the default model. An agent whose definition chooses a model the
 catalogue no longer offers is refused the same way, in conversations that
-have no model of their own and when it is delegated to.
+have no model of their own and when it is delegated to. Where a topic's or
+an agent's configuration switches off every model it has, a message is
+refused, saying every model the conversation could run on is switched off.
+
+A conversation carried over from release 0.0.2 or 0.0.3 keeps the model it
+had chosen there, under that model's key. Where the name it had chosen
+fitted no single model, the conversation asks for a model, naming its
+earlier choice, and runs nothing until you choose one.
 
 #### When the listing is read again
 
@@ -1718,8 +1755,9 @@ document holds the secret — in a field, in its text, in a frame or shadow
 root, or on a form the page restores when you go back to it. Each piece of
 text is searched on its own, so a value the page draws itself, as an image
 or on a canvas, or splits across separate elements is not found. A page
-with a frame from another site counts as holding the secret, since that
-frame's contents cannot be searched.
+holding a frame, object or embed whose document the browser's copy does
+not include, as a frame from another site rendered apart often is, counts
+as holding the secret, since its contents cannot be searched.
 Every browser tool writes the full
 accessibility snapshot as `snapshot.txt` only when the snapshot it returns
 was cut down; otherwise the snapshot is inline and no snapshot file is
@@ -1943,7 +1981,11 @@ installed. Every revision commits with its `plugin_installed` event. If
 the request chooses an enablement scope, the decision and its
 `plugin_enabled` event commit in the same transaction. Shipped plugins use
 this transaction to enable themselves for the install when there is no
-saved decision.
+saved decision. A shipped plugin already installed at the version this
+build ships, with no saved decision for the install, as after a start
+that stopped between installing it and enabling it, is enabled for the
+install at the next start: that records a `plugin_enabled` event and no
+new revision or `plugin_installed` event.
 If any write fails, the previous revision and enablement still apply.
 
 `PUT /api/plugins/{name}/enablement` changes one scope's answer afterwards.
@@ -1969,7 +2011,9 @@ and earlier audit events remain available. The gateway records a
 and their prior values. Each cleared switch has a null new decision in
 `enablement_changes`. Saved values use their current settings labels where
 Settings still shows the values, and the labels from the revision that saved
-them otherwise. The record masks registered secret material. Settings →
+them otherwise. The record masks registered secret material. A removal
+recorded by release 0.0.2, in a store carried from it, lists the cleared
+switches in its prior state instead, without `enablement_changes`. Settings →
 Plugins and `GET /api/plugins` hide removed plugins and show plugins with
 only inactive revisions. Reinstalling the same name takes the next revision
 and uses the new package's defaults and the new install request's enablement.
@@ -2243,7 +2287,7 @@ name = "sealed"
 | Handler | Receives | Answers |
 |---|---|---|
 | `request` | `call_id`, `provider` (the provider's configured id, its key under `providers` in `config.toml`), `method`, `url` (endpoint origin only), `headers` (by lower-case name, without the provider's credential; a header that appears more than once comes once, its values joined with `, `), `body`, and the `session_id` and `turn_id` the call serves where it serves one | `{ action: "continue" }`; `{ action: "rewrite", body, headers }` to replace the body or set writable headers; or `{ action: "veto", reason }` to send nothing |
-| `reply` | `{ call_id, part }`, where `part` is the `head` (`status`, `headers`) once, then the `body` in parts, then `end`; a call that ends any other way ends in `unfinished` instead | `continue` to pass the part on as it arrived, `{ action: "rewrite", bytes }` to pass other bytes in its place (empty bytes hold what has arrived until a later part), or `{ action: "veto", reason }` to read no more; the answer to `unfinished` is not read |
+| `reply` | `{ call_id, part }`, where `part` is the `head` (`status`, `headers`) once, then the `body` in parts, then `end`; a call that ends any other way is handed `unfinished` instead, where the wrapper is still reading it | `continue` to pass the part on as it arrived, `{ action: "rewrite", bytes }` to pass other bytes in its place (empty bytes hold what has arrived until a later part), or `{ action: "veto", reason }` to read no more; the answer to `unfinished` is not read |
 
 The endpoint origin gives the scheme, host and port. The gateway keeps
 the path, query and any user information private. The address and method
@@ -2264,10 +2308,12 @@ Bytes cross as `{ text }` where they are UTF-8 and `{ base64 }` where they
 are not; a wrapper may answer in either form. The parts of several calls
 may arrive interleaved, so a wrapper keeps what it needs between a request
 and its reply under `call_id`, and lets it go at the call's `end` or
-`unfinished`: every call whose request a wrapper with a `reply` handler let
-go ends in one of the two, whether the reply was read, the request could
-not be sent, another wrapper stopped it, the reply failed, or whoever made
-the call went away. The exact shapes are the `plugin-provider-call` schema
+`unfinished`. A wrapper with a `reply` handler that let a request go is
+handed `end` when the reply was read to its end, and `unfinished` when the
+call ended any other way: the request could not be sent, another wrapper
+stopped it, the reply failed, or whoever made the call went away. A
+wrapper that stopped the reply itself is handed neither, and nor is one
+whose program has since ended or whose gateway is shutting down. The exact shapes are the `plugin-provider-call` schema
 under `crates/swage-protocol/schema/`.
 
 A reply is read only by the program that let its request go. The isolate
@@ -2318,8 +2364,9 @@ another, even with the data root itself granted. A sandboxed command that
 is granted the data root sees the file read-only, and is not started while
 the file is missing or is anything but a regular file with one name; a
 restart writes a missing one again. To place or remove a wrapper, edit the
-file at the machine and restart Swage. **Settings → Providers** shows what
-is placed, in order, and where the file is.
+file at the machine and restart Swage. Once a wrapper is placed,
+**Settings → Providers** shows what is placed, in order, and where the
+file is.
 
 Each entry names the plugin revision it places. Installing another
 revision, removing the plugin or the plugin failing to load does not take
@@ -2344,13 +2391,18 @@ wrapper wrote it — and `swage.complete` hands the plugin that asked a
 
 Every event of a wrapped call is recorded against the plugin with the
 call's id, the wrapper and revision, the provider, the address and the
-turn. A `provider_call_stopped` event records each stop, with whether it
-came before the request was sent or while its reply was read, and the
-reason. A request a wrapper rewrote leaves a `provider_call_rewritten`
-event with the body that wrapper passed on and the headers it set, so the
-last such event of a call holds the bytes that left the machine and its
-events together hold every header set on it; the turn's provider attempts
-record the body as the gateway built it. A request a wrapper let go
+turn. A `provider_call_stopped` event records each stop a wrapper or its
+placement makes, with whether it came before the request was sent or while
+its reply was read, and the reason. A request a wrapper rewrote leaves a
+`provider_call_rewritten` event with the body that wrapper passed on and
+the headers it set, written before the gateway checks the rewrite and
+sends it: the last such event of a call that was sent holds the bytes that
+left the machine, and its events together hold every header set on it;
+the turn's provider attempts record the body as the gateway built it. A
+rewrite the gateway itself refuses after the wrappers have answered, one
+that sets a protected header or changes masked bytes, stops the call with
+that reason as the turn's failure and is recorded as
+`provider_call_abandoned`, not as a stop. A request a wrapper let go
 unchanged leaves a `provider_call_admitted` event, so every call a placed
 wrapper stood around is recorded against the revision that decided it. A
 reply a wrapper rewrote leaves one `provider_call_reply_rewritten` event
