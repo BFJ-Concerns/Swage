@@ -21,10 +21,11 @@ pub(super) const DESCRIPTION: &str = "Read or change the security checks of this
      It applies when the person asks what sessions may do without asking, or asks for a \
      check to be relaxed, tightened or restored for a topic or for the whole installation. \
      To see every topic's checks in one call, use `topic`, whose `list` gives each topic \
-     this tool's reading of it to an agent granted both tools. To change how much the session you are in asks, use \
-     `session_permission_preset`. \
-     Which tools an agent may call is not a check and is not set here: grants are narrowed \
-     per agent with `agent_definition`.\n\n\
+     this tool's reading of it wherever a `read` here would not wait for the person's \
+     approval; where it would, `list` leaves the checks out and a `read` here asks for \
+     them. To change how much the session you are in asks, use \
+     `session_permission_preset`. Which tools an agent may call is not a check and is not \
+     set here: grants are narrowed per agent with `agent_definition`.\n\n\
      A `save` is made as given, with no confirmation from the person. It applies to turns \
      that start after it in every session of the scope, this one included, and stays until \
      it is saved again. It is recorded once in the audit trail against the calling session, \

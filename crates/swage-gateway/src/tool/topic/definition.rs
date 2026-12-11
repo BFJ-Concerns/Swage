@@ -6,11 +6,11 @@ pub(super) const DESCRIPTION: &str = "List this installation's topics with their
      in: its memory, its attached workspaces and its own configuration. `list` returns every \
      topic with its id, name, description and tags; as `effective_default_model`, the model \
      its sessions use by default; as `workspaces`, the folders attached to it; as \
-     `security`, its security checks, for an agent that is also granted \
-     `security_settings`; and, as `slug`, the name of the directory that holds its memory, \
-     files and configuration. `update` changes the fields it is given on one topic; a field \
-     left out keeps its value. It returns the topic without `workspaces` or `security`, \
-     which only `list` gives.\n\n\
+     `security`, its security checks, where you may read them without the person's \
+     approval; and, as `slug`, the name of the directory that holds its memory, files and \
+     configuration. `update` changes the fields it is given on one topic; a field left out \
+     keeps its value. It returns the topic without `workspaces` or `security`, which only \
+     `list` gives.\n\n\
      It applies when the person asks which topics exist, how one is set up, which folders \
      it works in or what its sessions may do without asking, or asks for a topic to be \
      renamed, described or tagged. `list` only reads the security checks. To change a \
@@ -18,10 +18,13 @@ pub(super) const DESCRIPTION: &str = "List this installation's topics with their
      installation's own settings, which no topic's entry holds, use `security_settings`. \
      The agents a topic can choose from are read and changed with `agent_definition`.\n\n\
      A topic's security checks belong to `security_settings`, so `list` gives them only \
-     to an agent granted that tool as well. Without it, no entry carries `security` or \
-     `security_error`, and the rest of each entry is complete. Their absence then says \
-     nothing about a topic's checks: tell the person the checks are outside what you can \
-     read, not that the topic sets none.\n\n\
+     where this session would let you read them with that tool without waiting for the \
+     person's approval. Where it would not, no entry carries `security` or \
+     `security_error`, and the rest of each entry is complete. Their absence says nothing \
+     about a topic's checks, so do not tell the person that the topic sets none. If \
+     `security_settings` is among your tools, read the topic's checks with it: that call \
+     waits for the person's approval where one is needed, which `list` never asks for. If \
+     it is not, tell the person the checks are outside what you can read.\n\n\
      Each entry of `workspaces` is one attached folder. Its `permissions` are `read` and \
      `write` for a folder sessions may change, and `read` alone for one attached to be \
      read. `is_trusted` is false where the person has revoked trust in the folder, and \
@@ -72,7 +75,7 @@ pub(super) fn parameters() -> Value {
             "action": {
                 "type": "string",
                 "enum": ["list", "update"],
-                "description": "Use list alone to read every topic with its settings, its attached workspaces and, for an agent also granted `security_settings`, its security checks. Use update to change one topic's name, description or tags; it needs `topic_id` and at least one of `name`, `description` and `tags`, and changes nothing else about the topic."
+                "description": "Use list alone to read every topic with its settings, its attached workspaces and, where you may read them without the person's approval, its security checks. Use update to change one topic's name, description or tags; it needs `topic_id` and at least one of `name`, `description` and `tags`, and changes nothing else about the topic."
             },
             "topic_id": {
                 "type": "string",
