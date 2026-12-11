@@ -595,7 +595,7 @@ async fn a_late_result_is_attached_to_the_first_reply_that_ended_after_its_child
     else {
         unreachable!()
     };
-    let result_of = async |child_thread: Uuid, answer: &str| {
+    let result_of = async |(child_thread, child_turn): (Uuid, Uuid), answer: &str| {
         let delegate = storage
             .create_agent_message(NewAgentMessage {
                 topic_id: None,
@@ -619,6 +619,7 @@ async fn a_late_result_is_attached_to_the_first_reply_that_ended_after_its_child
                 payload: serde_json::json!({
                     "response": answer,
                     "child_thread_id": child_thread,
+                    "child_turn_id": child_turn,
                     "parent_session_id": parent_session,
                     "parent_thread_id": parent_thread,
                 }),
@@ -653,13 +654,15 @@ async fn a_late_result_is_attached_to_the_first_reply_that_ended_after_its_child
     };
 
     // The early child ends while the first turn runs; that reply goes out
-    // without its result, and a follow-up starts before the result arrives.
+    // without its result, and follow-ups start on both threads before the
+    // result arrives: the child's own follow-up does not move its ending.
     end(early_turn).await;
     end(first_turn).await;
     let follow_up = new_turn(parent_thread, "lead").await;
+    new_turn(early_thread, "scout").await;
     end(during_turn).await;
-    result_of(early_thread, "Early answer.").await;
-    result_of(during_thread, "During answer.").await;
+    result_of((early_thread, early_turn), "Early answer.").await;
+    result_of((during_thread, during_turn), "During answer.").await;
     deliver_on_arrival(&state, parent_thread).await.unwrap();
     assert_eq!(
         notice_of("Early answer.").await,
@@ -687,7 +690,7 @@ async fn a_late_result_is_attached_to_the_first_reply_that_ended_after_its_child
     // A child that ends after every reply, with nothing running, stands on
     // its own.
     end(after_turn).await;
-    result_of(after_thread, "After answer.").await;
+    result_of((after_thread, after_turn), "After answer.").await;
     deliver_on_arrival(&state, parent_thread).await.unwrap();
     assert_eq!(notice_of("After answer.").await, Some(None));
     deliver_on_arrival(&state, parent_thread).await.unwrap();

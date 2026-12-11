@@ -650,6 +650,7 @@ impl DelegationExecutor {
             payload: {
                 payload["child_session_id"] = serde_json::json!(session.id);
                 payload["child_thread_id"] = serde_json::json!(thread.id);
+                payload["child_turn_id"] = serde_json::json!(turn_id);
                 if let Some(parent_session_id) = sender_session_id {
                     payload["parent_session_id"] = serde_json::json!(parent_session_id);
                     if let Some(thread_id) = delegate_msg.payload.get("parent_thread_id") {

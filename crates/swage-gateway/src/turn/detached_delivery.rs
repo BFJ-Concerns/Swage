@@ -203,24 +203,44 @@ async fn deliver_waiting(
     Ok(())
 }
 
-/// When the child that sent `result` ended, read from the child thread's
-/// last turn; none where that is not recorded.
+/// When the child that sent `result` ended: the ending of the child turn
+/// the Result names, or, for a Result that names none, of the child thread's
+/// last ended turn; none where that is not recorded.
 async fn child_ended_at(
     state: &AppState,
     result: &swage_storage::model::AgentMessage,
 ) -> Option<chrono::DateTime<chrono::Utc>> {
-    let child_thread = result
-        .payload
-        .get("child_thread_id")
-        .and_then(|value| value.as_str())
-        .and_then(|value| Uuid::parse_str(value).ok())?;
-    match state.storage.list_turns_by_thread(child_thread).await {
-        Ok(turns) => turns.last().and_then(|child| child.completed_at),
-        Err(error) => {
-            tracing::warn!(%error, %child_thread, "the child's ending could not be read; its notice is placed by when it is delivered");
-            None
-        }
-    }
+    let named = |key: &str| {
+        result
+            .payload
+            .get(key)
+            .and_then(|value| value.as_str())
+            .and_then(|value| Uuid::parse_str(value).ok())
+    };
+    let ending =
+        match (named("child_turn_id"), named("child_thread_id")) {
+            (Some(child_turn), _) => state
+                .storage
+                .get_turn(child_turn)
+                .await
+                .map(|turn| turn.and_then(|turn| turn.completed_at)),
+            (None, Some(child_thread)) => state
+                .storage
+                .list_turns_by_thread(child_thread)
+                .await
+                .map(|turns| {
+                    turns
+                        .iter()
+                        .rev()
+                        .find(|turn| turn.state.is_terminal())
+                        .and_then(|turn| turn.completed_at)
+                }),
+            (None, None) => return None,
+        };
+    ending.unwrap_or_else(|error| {
+        tracing::warn!(%error, result_id = %result.id, "the child's ending could not be read; its notice is placed by when it is delivered");
+        None
+    })
 }
 
 /// Render a completed delegation's Result message as thread content.
