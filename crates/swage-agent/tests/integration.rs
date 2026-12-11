@@ -418,6 +418,7 @@ fn test_request(
         parent_turn_id: None,
         existing_turn_id,
         cancellation_token: CancellationToken::new(),
+        provider_withdrawal: None,
     }
 }
 
@@ -1603,6 +1604,99 @@ impl LlmProvider for HeldOpenProvider {
     ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
         Box::pin(stream::iter(self.chunks.clone()).chain(stream::pending()))
     }
+}
+
+/// Streams one delta, then, once released, a failure, and stays open.
+struct ReleasedFailureProvider {
+    release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+
+#[async_trait]
+impl LlmProvider for ReleasedFailureProvider {
+    fn model_id(&self) -> &str {
+        "released-failure-mock"
+    }
+
+    async fn complete(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        unreachable!("streaming tests should not call complete()")
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _request: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unreachable!("streaming tests should not call complete_with_tools()")
+    }
+
+    fn stream(
+        &self,
+        _request: CompletionRequest,
+    ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+        let release = self.release.lock().unwrap().take().expect("one round");
+        Box::pin(
+            stream::iter([StreamChunk::Delta {
+                content: "Partial".into(),
+            }])
+            .chain(stream::once(async move {
+                let _ = release.await;
+                StreamChunk::Error {
+                    message: "whoever asked for the call stopped it before it was sent".into(),
+                }
+            }))
+            .chain(stream::pending()),
+        )
+    }
+}
+
+/// A round whose provider calls a Stop withdrew reads nothing more from
+/// them: what the withdrawn stream says after it does not end the turn,
+/// which waits for the turn's own cancellation and ends as stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withdrawn_round_waits_for_the_turns_cancellation() {
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let (release, released) = tokio::sync::oneshot::channel();
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(Arc::new(ReleasedFailureProvider {
+            release: Mutex::new(Some(released)),
+        }))
+        .storage(storage.clone())
+        .build()
+        .expect("agent");
+    let mut request = test_request(topic.id, session.id, thread.id, "Hello", None);
+    let cancel = request.cancellation_token.clone();
+    let withdrawal = cancel.child_token();
+    request.provider_withdrawal = Some(withdrawal.clone());
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let mut running =
+        tokio::spawn(async move { agent.process_turn_streaming(request, event_tx).await });
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !matches!(
+            event_rx.recv().await.expect("the provider streams a reply"),
+            AgentEvent::Token { .. }
+        ) {}
+    })
+    .await
+    .expect("the reply begins");
+
+    withdrawal.cancel();
+    release.send(()).unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), &mut running)
+            .await
+            .is_err(),
+        "the withdrawn round waits for the turn's cancellation"
+    );
+    cancel.cancel();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(30), running)
+        .await
+        .expect("the stopped turn settles")
+        .unwrap()
+        .expect_err("Stop ends the turn");
+    assert!(matches!(error, AgentError::Cancelled), "{error:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

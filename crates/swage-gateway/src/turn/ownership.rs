@@ -104,6 +104,9 @@ enum Slot {
     Running {
         turn_id: Uuid,
         token: CancellationToken,
+        /// Withdraws the turn's provider calls; a child of `token`, which
+        /// a Stop cancels first.
+        withdrawal: CancellationToken,
         stop_requested: bool,
     },
     /// The owner has chosen its terminal state and is delivering it. Stop
@@ -181,21 +184,25 @@ impl SessionTurns {
 
     /// Stop wins until the owner has selected its terminal state. An
     /// acknowledged Stop keeps the queue standing even if admission then fails.
-    /// `record_stop` runs before cancellation is signalled, so each question
-    /// the turn is waiting on is settled with the Stop's reason before the
-    /// turn's own cancellation can settle it with another. The owner waits
-    /// under the slot lock, so it settles the turn after both.
+    /// The turn's provider calls are withdrawn first, so no request leaves
+    /// after the Stop is accepted. `record_stop` runs next, before the turn's
+    /// cancellation is signalled, so each question the turn is waiting on is
+    /// settled with the Stop's reason before the turn's own cancellation can
+    /// settle it with another. The owner waits under the slot lock, so it
+    /// settles the turn after both.
     pub async fn stop(&self, record_stop: impl AsyncFnOnce(Uuid)) -> Option<Uuid> {
         let mut slot = self.slot.lock().await;
         let Slot::Running {
             turn_id,
             token,
+            withdrawal,
             stop_requested,
         } = &mut *slot
         else {
             return None;
         };
         *stop_requested = true;
+        withdrawal.cancel();
         record_stop(*turn_id).await;
         token.cancel();
         Some(*turn_id)
@@ -293,6 +300,7 @@ impl SessionTurns {
                 turn_id: running,
                 token,
                 stop_requested,
+                ..
             } if *running == turn_id => {
                 let cancelled = token.is_cancelled() && proposed != TurnState::Interrupted;
                 let state = if *stop_requested || cancelled {
@@ -334,15 +342,18 @@ impl TurnClaim {
             .lock()
             .expect("stopped sessions poisoned")
             .remove(&self.session.id);
+        let withdrawal = token.child_token();
         *self.slot = Slot::Running {
             turn_id,
             token: token.clone(),
+            withdrawal: withdrawal.clone(),
             stop_requested: false,
         };
         OwnedTurn {
             session: self.session,
             turn_id,
             token,
+            withdrawal,
             released: false,
             settlement: None,
         }
@@ -357,6 +368,7 @@ pub(crate) struct OwnedTurn {
     session: SessionTurns,
     turn_id: Uuid,
     token: CancellationToken,
+    withdrawal: CancellationToken,
     released: bool,
     settlement: Option<tokio::sync::oneshot::Sender<Option<swage_storage::Turn>>>,
 }
@@ -387,6 +399,12 @@ impl OwnedTurn {
 
     pub fn cancellation(&self) -> &CancellationToken {
         &self.token
+    }
+
+    /// Withdraws the turn's provider calls: cancelled with the turn, and by
+    /// a person's Stop before it records what the turn was waiting on.
+    pub fn provider_withdrawal(&self) -> &CancellationToken {
+        &self.withdrawal
     }
 
     /// See `SessionTurns::conclude`.
@@ -531,7 +549,9 @@ mod tests {
     use swage_storage::{MessageOrigin, NewQueuedTurnInput};
 
     /// A Stop records its questions while the turn still runs, so the
-    /// turn's own cancellation finds them decided and leaves their reason.
+    /// turn's own cancellation finds them decided and leaves their reason;
+    /// the turn's provider calls are withdrawn before that record is made,
+    /// so none leaves while it is written.
     #[tokio::test]
     async fn stop_records_questions_before_signalling_execution() {
         let ownership = TurnOwnership::default();
@@ -539,10 +559,13 @@ mod tests {
         let turn_id = Uuid::new_v4();
         let token = CancellationToken::new();
         let owner = session.claim().await.unwrap().start(turn_id, token.clone());
+        let withdrawal = owner.provider_withdrawal().clone();
+        assert!(!withdrawal.is_cancelled());
         assert_eq!(
             session
                 .stop(async |id| {
                     assert_eq!(id, turn_id);
+                    assert!(withdrawal.is_cancelled(), "withdrawn before the record");
                     assert!(!token.is_cancelled());
                 })
                 .await,

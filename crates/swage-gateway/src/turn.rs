@@ -818,6 +818,10 @@ async fn coordinate_turn(
         }
     };
     *prepared_turn_slot = Some(prepared_turn_id);
+    // A Stop withdraws the turn's provider calls before it cancels the turn.
+    let provider_withdrawal = held
+        .as_ref()
+        .map_or_else(|| cancel_token.clone(), |owned| owned.provider_withdrawal().clone());
 
     if session.dispatch_bounds.task_definition_id.is_some()
         && let Err(error) = crate::experimentation::select_session_variant(
@@ -1732,6 +1736,7 @@ async fn coordinate_turn(
             compaction_focus,
             event_tx,
             cancel_token,
+            provider_withdrawal,
             admission: Arc::clone(&admission),
         },
     )

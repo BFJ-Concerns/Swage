@@ -1224,6 +1224,7 @@ mod approval_tests {
                     parent_turn_id: None,
                     existing_turn_id: Some(turn.id),
                     cancellation_token: tokio_util::sync::CancellationToken::new(),
+                    provider_withdrawal: None,
                     compaction_focus: None,
                     effort: None,
                 },
@@ -1528,6 +1529,7 @@ mod compaction_caller_tests {
                     existing_turn_id: None,
                     effort: None,
                     cancellation_token: tokio_util::sync::CancellationToken::new(),
+                    provider_withdrawal: None,
                 },
                 event_tx,
             )
@@ -1897,6 +1899,9 @@ impl Agent {
         let parent_turn_id = request.parent_turn_id;
         let existing_turn_id = request.existing_turn_id;
         let cancel_token = request.cancellation_token;
+        let provider_withdrawal = request
+            .provider_withdrawal
+            .unwrap_or_else(|| cancel_token.clone());
         let compaction_focus = request.compaction_focus;
 
         // 1. Create a Pending turn (or reuse a pre-created placeholder) before
@@ -2129,6 +2134,7 @@ impl Agent {
                     &execution,
                     &mut reply_events,
                     &cancel_token,
+                    &provider_withdrawal,
                     &accumulated,
                     &mut total_input_tokens,
                     &mut total_output_tokens,
@@ -2766,6 +2772,7 @@ impl Agent {
                         &execution,
                         &mut reply_events,
                         &cancel_token,
+                        &provider_withdrawal,
                         &prior_attempts,
                         &mut total_input_tokens,
                         &mut total_output_tokens,
@@ -2937,6 +2944,7 @@ impl Agent {
         execution: &TurnExecutionContext,
         reply_events: &mut ReplyEvents<'_>,
         cancel_token: &tokio_util::sync::CancellationToken,
+        withdrawal: &tokio_util::sync::CancellationToken,
         accumulated_prefix: &str,
         total_input_tokens: &mut u32,
         total_output_tokens: &mut u32,
@@ -2980,11 +2988,14 @@ impl Agent {
             request: request_snapshot,
         });
 
-        // A Stop withdraws the round's calls as it cancels the turn, so no
-        // request a wrapper is still deciding on leaves after it.
-        let mut stream = swage_provider::withdrawal::withdrawn_with(cancel_token, || {
+        // A Stop withdraws the round's calls before it cancels the turn, so
+        // no request a wrapper is still deciding on leaves after it.
+        let mut stream = swage_provider::withdrawal::withdrawn_with(withdrawal, || {
             self.provider.stream(request.clone())
         });
+        // Once the round's calls are withdrawn, nothing more is read from
+        // them: the turn's cancellation follows, and settles the round.
+        let mut withdrawn = false;
         let mut text = String::new();
         // Where steps follow the model call, the round's text waits here
         // for them: none of it is shown, and none is kept, until the reply
@@ -3048,7 +3059,8 @@ impl Agent {
                     });
                     return Err(stopped);
                 }
-                chunk = stream.next() => {
+                () = withdrawal.cancelled(), if !withdrawn => withdrawn = true,
+                chunk = stream.next(), if !withdrawn => {
                     if let Some(chunk) = &chunk {
                         held_by_stream.follow(chunk);
                     }

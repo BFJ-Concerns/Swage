@@ -589,6 +589,7 @@ impl DelegationExecutor {
                     parent_turn_id: sender_turn_id,
                     existing_turn_id: Some(turn_id),
                     cancellation_token: cancel_token.clone(),
+                    provider_withdrawal: None,
                 };
 
                 // Execute using the child turn created before context assembly.
