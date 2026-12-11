@@ -262,6 +262,7 @@ async fn recover_orphaned_turns_with_lifetime(
     for (session, parent) in delegating_parents {
         resume_delegating_parent(storage, topic_store, router, &session, &parent, &lifetime)
             .await?;
+        settle_recovered_calls(storage, parent.id, &TurnState::Interrupted).await?;
     }
 
     Ok(recovered_turns)
@@ -1819,6 +1820,7 @@ mod tests {
             .unwrap()
             .unwrap();
         admit_drained(&*storage, &original).await;
+        let call_id = start_delegate_call(&storage, original.turn.id, "gateway").await;
         storage
             .update_turn_state(original.turn.id, TurnState::Delegating)
             .await
@@ -1883,6 +1885,8 @@ mod tests {
         .expect("SQLite recovery must enqueue the chat continuation");
 
         assert_interruption_audit(&storage, original.turn.id, TURN_RECOVERY_REASON).await;
+        assert_recovered_delegate_call(&storage, original.turn.id, call_id, TURN_RECOVERY_REASON)
+            .await;
 
         let queued = storage.list_queued_turn_inputs(session_id).await.unwrap();
         assert_eq!(queued.len(), 1);
@@ -2229,6 +2233,7 @@ mod tests {
             )
             .await
             .unwrap();
+        let call_id = start_delegate_call(&storage, parent.id, "gateway").await;
         storage
             .interrupt_turn_for_shutdown(parent.id, TURN_SHUTDOWN_REASON)
             .await
@@ -2237,11 +2242,13 @@ mod tests {
         recover_orphaned_turns(&*storage, &*storage, &router)
             .await
             .unwrap();
+        assert_recovered_delegate_call(&storage, parent.id, call_id, TURN_SHUTDOWN_REASON).await;
         recover_orphaned_turns(&*storage, &*storage, &router)
             .await
             .unwrap();
 
         assert_interruption_audit(&storage, parent.id, TURN_SHUTDOWN_REASON).await;
+        assert_recovered_delegate_call(&storage, parent.id, call_id, TURN_SHUTDOWN_REASON).await;
 
         let queued = storage
             .list_queued_turn_inputs(thread.session_id)
@@ -2391,6 +2398,7 @@ mod tests {
             )
             .await
             .unwrap();
+        let call_id = start_delegate_call(&storage, parent.id, "lead").await;
         let child_session = storage
             .create_session(NewSession {
                 agent_id: "worker".into(),
@@ -2465,18 +2473,19 @@ mod tests {
             TurnState::Interrupted
         );
         assert_interruption_audit(&storage, parent.id, TURN_RECOVERY_REASON).await;
+        assert_recovered_delegate_call(&storage, parent.id, call_id, TURN_RECOVERY_REASON).await;
     }
 
     /// A middle tier of a nested delegation — a delegating turn that is
     /// itself a child — is not resumed on its own: its parent is told it
     /// was cut off and returns to it; only the top-level parent resumes.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn recovery_resumes_only_the_top_of_a_nested_delegation() {
         use swage_core::MessageKind;
         use swage_storage::model::NewAgentMessage;
         use swage_storage::store::{AgentMessageStore, TurnQueueStore};
 
-        let storage = Arc::new(MockStorage::new());
+        let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
         let topic = storage.general_scope().await.unwrap();
         let mut tiers: Vec<(&str, Uuid, Uuid)> = Vec::new();
         let mut parent_turn_id = None;
@@ -2532,6 +2541,11 @@ mod tests {
             parent_turn_id = Some(turn.id);
         }
 
+        let (_, lead_session, lead_turn) = tiers[0];
+        let (_, middle_session, middle_turn) = tiers[1];
+        let lead_call = start_delegate_call(&storage, lead_turn, "lead").await;
+        let middle_call = start_delegate_call(&storage, middle_turn, "middle").await;
+
         recover_orphaned_turns(
             &*storage,
             &*storage,
@@ -2540,8 +2554,9 @@ mod tests {
         .await
         .expect("recovery should not fail");
 
-        let (_, lead_session, _) = tiers[0];
-        let (_, middle_session, middle_turn) = tiers[1];
+        assert_recovered_delegate_call(&storage, middle_turn, middle_call, TURN_RECOVERY_REASON)
+            .await;
+        assert_recovered_delegate_call(&storage, lead_turn, lead_call, TURN_RECOVERY_REASON).await;
         assert_eq!(
             storage
                 .list_queued_turn_inputs(lead_session)
@@ -2961,8 +2976,71 @@ mod tests {
     // implement ApprovalStore (it panics on unimplemented!()).
     // -----------------------------------------------------------------------
 
-    /// Helper: create an in-memory SqliteStorage with a single session and
-    /// thread, returning `(storage, thread_id)`.
+    async fn start_delegate_call(
+        storage: &swage_storage::SqliteStorage,
+        turn_id: Uuid,
+        agent_id: &str,
+    ) -> Uuid {
+        use swage_storage::{ToolCallStore, model::NewToolCall};
+
+        storage
+            .create_tool_call(NewToolCall {
+                turn_id,
+                agent_id: agent_id.into(),
+                call_id: "delegate-1".into(),
+                tool: "delegate".into(),
+                arguments: "{}".into(),
+                result: None,
+                model_result: None,
+                status: None,
+                duration_ms: None,
+                truncated: false,
+                total_bytes: None,
+                provider_round: 1,
+                position: 0,
+                parent_call_id: None,
+                display_summary: None,
+                execution: None,
+            })
+            .await
+            .unwrap()
+            .id
+    }
+
+    async fn assert_recovered_delegate_call(
+        storage: &swage_storage::SqliteStorage,
+        turn_id: Uuid,
+        call_id: Uuid,
+        reason: &str,
+    ) {
+        use swage_storage::store::{
+            INTERRUPTED_TOOL_RESULT, INTERRUPTED_TOOL_STATUS, ToolCallStore,
+        };
+
+        let calls = storage.list_tool_calls_by_turn(turn_id).await.unwrap();
+        let [call] = calls.as_slice() else {
+            panic!("expected the started delegate call: {calls:?}");
+        };
+        assert_eq!(call.id, call_id);
+        assert_eq!(call.status.as_deref(), Some(INTERRUPTED_TOOL_STATUS));
+        assert_eq!(call.result.as_deref(), Some(INTERRUPTED_TOOL_RESULT));
+        let events = swage_storage::AuditStore::list_audit_events_filtered(
+            storage,
+            swage_storage::AuditEventFilter {
+                entity_kind: Some("tool_call".into()),
+                entity_id: Some(call_id.to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let [event] = events.as_slice() else {
+            panic!("expected one delegate settlement: {events:?}");
+        };
+        assert_eq!(event.metadata["status"], INTERRUPTED_TOOL_STATUS);
+        assert_eq!(event.metadata["reason"], reason);
+    }
+
     async fn assert_interruption_audit(
         storage: &swage_storage::SqliteStorage,
         turn_id: Uuid,
@@ -2989,6 +3067,8 @@ mod tests {
         assert_eq!(event.metadata["reason"], reason);
     }
 
+    /// Helper: create an in-memory SqliteStorage with a single session and
+    /// thread, returning `(storage, thread_id)`.
     async fn make_sqlite_with_thread() -> (Arc<swage_storage::SqliteStorage>, uuid::Uuid) {
         use swage_storage::model::{NewSession, NewThread};
         use swage_storage::store::{SessionStore, TopicStore};
