@@ -1091,32 +1091,56 @@ pub trait ToolCallStore: Send + Sync {
     ) -> Result<usize, StorageError> {
         let mut settled = 0;
         for record in self.list_tool_calls_by_turn(turn_id).await? {
-            if record.status.is_some() {
-                continue;
+            if self
+                .settle_started_tool_call(record, result, status)
+                .await?
+                .is_some()
+            {
+                settled += 1;
             }
-            let (model_result, execution) = started_call_settled_record(
-                turn_id,
-                &record.call_id,
-                record.id,
-                record.execution,
-                result,
-                status,
-            );
-            self.update_tool_call_result(
-                record.id,
-                result,
-                &model_result,
-                status,
-                0,
-                false,
-                None,
-                execution,
-                record.admitted_as,
-            )
-            .await?;
-            settled += 1;
         }
         Ok(settled)
+    }
+
+    /// Settle `record` as [`settle_started_tool_calls`](Self::settle_started_tool_calls)
+    /// settles each started call, when it has not settled. Returns the call
+    /// as settled, or `None` where it had already settled.
+    async fn settle_started_tool_call(
+        &self,
+        record: ToolCallRecord,
+        result: &str,
+        status: &str,
+    ) -> Result<Option<ToolCallRecord>, StorageError> {
+        if record.status.is_some() {
+            return Ok(None);
+        }
+        let (model_result, execution) = started_call_settled_record(
+            record.turn_id,
+            &record.call_id,
+            record.id,
+            record.execution,
+            result,
+            status,
+        );
+        self.update_tool_call_result(
+            record.id,
+            result,
+            &model_result,
+            status,
+            0,
+            false,
+            None,
+            execution,
+            record.admitted_as.clone(),
+        )
+        .await?;
+        Ok(Some(ToolCallRecord {
+            result: Some(result.to_owned()),
+            model_result: Some(model_result),
+            status: Some(status.to_owned()),
+            execution,
+            ..record
+        }))
     }
 }
 
@@ -1164,6 +1188,38 @@ pub const CANCELLED_TOOL_STATUS: &str = "cancelled";
 /// call's dispatch was dropped. Completion certainty is recorded separately;
 /// dropping a future does not establish that external effects stopped.
 pub const CANCELLED_TOOL_RESULT: &str = "tool call was cancelled when its turn was stopped";
+
+/// The result a call cut short before it returned settles with: `settlement`,
+/// which says why it has no result of its own, then what the call had
+/// reported doing by then, where it reported anything.
+pub fn cut_short_result(settlement: &str, progress: Option<&str>) -> String {
+    match progress
+        .map(str::trim)
+        .filter(|account| !account.is_empty())
+    {
+        Some(account) => format!("{settlement}. What it had done by then: {account}"),
+        None => settlement.to_owned(),
+    }
+}
+
+/// How a started call settles when its turn's dispatch was cut off: a
+/// shutdown records the turn interrupted before it wakes the token a Stop
+/// uses, so a call it cut off is interrupted with its turn, and any other
+/// wake is a stop, which cancels the call.
+pub async fn cut_short_settlement<S: TurnStore + ?Sized>(
+    storage: &S,
+    turn_id: Uuid,
+) -> (&'static str, &'static str) {
+    let interrupted = storage
+        .get_turn(turn_id)
+        .await
+        .is_ok_and(|turn| turn.is_some_and(|turn| turn.state == TurnState::Interrupted));
+    started_call_settlement(if interrupted {
+        &TurnState::Interrupted
+    } else {
+        &TurnState::Cancelled
+    })
+}
 
 /// Status for a call that ran but whose result could not be recorded.
 pub const TOOL_RESULT_UNAVAILABLE_STATUS: &str = "result_unavailable";

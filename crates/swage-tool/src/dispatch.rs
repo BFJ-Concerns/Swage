@@ -322,6 +322,12 @@ impl ToolDispatcher {
         &self.registry
     }
 
+    /// Scan plain text with the dispatcher's leak detector, applying the same
+    /// credential-pattern redaction as a tool call that returned normally.
+    pub fn scan_output_text(&self, text: &str) -> String {
+        self.leak_detector.scan(text)
+    }
+
     /// The one-line display summary for a call, from the tool's own display
     /// hints (`Tool::display_hints`). `None` — an unknown tool, no hint, or
     /// a non-scalar value — means renderers use their generic fallback.

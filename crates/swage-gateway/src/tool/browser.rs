@@ -493,6 +493,11 @@ impl Tool for BrowserActTool {
         let screenshot = write_screenshot(ctx, &browser, audit.screenshot)
             .await
             .map_err(|error| record.fail(error.after_execution()))?;
+        // The arguments name the target by a reference only the snapshot
+        // it came from resolves; the result names it.
+        if let Some(acted_on) = record.acted_on() {
+            observation.output = format!("{acted_on}\n{}", observation.output);
+        }
         finish_audit(record, full_snapshot, screenshot)
             .await
             .map(|(full_snapshot, screenshot)| {

@@ -451,6 +451,16 @@ All notable changes to Swage are documented in this file.
   is delivered at once and attached to the first reply that went out after
   the child ended. A reply could give only the child's state at launch,
   so a finished child stood as pending with nothing to correct it.
+- A tool call cut short by a Stop says in the conversation what it had
+  already done, live and after reload, and later turns are told the same.
+  This holds for a call a plugin or a Python program makes, whose card and
+  its caller's both say what it had done.
+  A browser action that a Stop cuts short names what it acted on and where
+  the page then stood, such as a click that had already reached a new
+  page. A finished browser action's result names the element it acted on,
+  which its arguments give only as a snapshot reference. A cancelled or
+  interrupted call's card no longer says that later turns receive its full
+  result.
 - A workflow run's Stop always ends the run. A Stop that arrives while the
   run is parking ends it rather than leaving it parked to wake later; one
   that arrives after the script returned, while its workers finish, is

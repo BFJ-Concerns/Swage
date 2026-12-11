@@ -106,6 +106,9 @@ pub struct GatewayToolContext {
     /// the dispatcher's hook left it, since a sandbox receives only a wire
     /// context. Not carried into a context built around this one.
     on_session_behalf: bool,
+    /// Where the call reports what it has done, shared with the context
+    /// the agent settles the call from.
+    call_progress: Option<swage_tool::context::CallProgress>,
 }
 
 impl GatewayToolContext {
@@ -135,6 +138,7 @@ impl GatewayToolContext {
             call_admission: None,
             resolved_secrets: Vec::new(),
             on_session_behalf: false,
+            call_progress: ctx.call_progress().cloned(),
         }
     }
 
@@ -142,6 +146,16 @@ impl GatewayToolContext {
     /// parameters named by reference.
     pub(crate) fn is_resolved_secret(&self, value: &str) -> bool {
         self.resolved_secrets.iter().any(|secret| secret == value)
+    }
+
+    /// Report what this context's call does into `progress`, for a call
+    /// whose caller registered it there.
+    pub(crate) fn with_call_progress(
+        mut self,
+        progress: swage_tool::context::CallProgress,
+    ) -> Self {
+        self.call_progress = Some(progress);
+        self
     }
 
     /// Mark this context as serving a call made on the session's behalf.
@@ -312,6 +326,10 @@ impl ToolContext for GatewayToolContext {
 
     fn call_admission(&self) -> Option<&swage_tool::admission::Admission> {
         self.call_admission.as_ref()
+    }
+
+    fn call_progress(&self) -> Option<&swage_tool::context::CallProgress> {
+        self.call_progress.as_ref()
     }
 }
 
