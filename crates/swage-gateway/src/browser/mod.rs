@@ -532,6 +532,7 @@ pub(crate) struct BrowserActionReceipt {
     pub started: bool,
     pub acknowledged: bool,
     pub url_before: Option<String>,
+    pub url_requested: Option<String>,
     pub target: Option<RefEntry>,
     pub url_after: Option<String>,
     pub title_after: Option<String>,
@@ -549,6 +550,12 @@ impl BrowserActionReceipt {
         if let Some(target) = &mut self.target {
             mask_ref(target, secrets);
         }
+    }
+
+    fn request_url(&mut self, url: &str, secrets: &[String]) {
+        let mut url = url.to_owned();
+        mask_record_text(&mut url, secrets);
+        self.url_requested = Some(url);
     }
 
     fn observe_url(&mut self, mut url: String, navigated: Option<bool>, secrets: &[String]) {
@@ -992,6 +999,9 @@ impl BrowserTurn {
                     && url_before.as_deref().is_some_and(|before| {
                         before.split('#').next() == Some(&parsed[..url::Position::AfterQuery])
                     });
+                let secrets = self.page_secrets(page);
+                receipt.start(url_before.as_deref(), None, &secrets);
+                receipt.request_url(parsed.as_str(), &secrets);
                 // A fragment move may cause no intercepted request, so apply
                 // the same site policy as a read of the current document here.
                 if is_fragment_move
@@ -1001,7 +1011,6 @@ impl BrowserTurn {
                     return Err(stopped.into_error("browser_navigate", &self.page_secrets(page)).before_execution());
                 }
                 let fragment_frame = previous_frame.as_ref().filter(|_| is_fragment_move);
-                receipt.start(url_before.as_deref(), None, &self.page_secrets(page));
                 let call = CallOnPage::begin(&page.sites, false);
                 let released = {
                     let mut gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());

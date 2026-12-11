@@ -53,6 +53,7 @@ impl BrowserAudit {
         let target = receipt.target.as_ref();
         let before = receipt.url_before.as_deref();
         let after = receipt.url_after.as_deref();
+        let requested = receipt.url_requested.as_deref();
         let event_kind = match &self.action {
             Some(action) => format!("browser_{action}"),
             None => self.tool_name.clone(),
@@ -70,7 +71,13 @@ impl BrowserAudit {
         } else {
             format!("attempted to {attempt}")
         };
-        let mut summary = match (target, before) {
+        let summary_url = match self.tool_name.as_str() {
+            "browser_navigate" if outcome == "completed" => after.or(requested),
+            "browser_navigate" => requested,
+            "browser_snapshot" => after,
+            _ => before,
+        };
+        let mut summary = match (target, summary_url) {
             (Some(target), Some(url)) => {
                 format!(
                     "{summary_verb} \"{}\" — {}",
@@ -79,9 +86,8 @@ impl BrowserAudit {
                 )
             }
             (Some(target), None) => format!("{summary_verb} \"{}\"", target.name),
-            (None, _) => after
-                .or(before)
-                .map_or(summary_verb.clone(), |url| format!("{summary_verb} {url}")),
+            (None, Some(url)) => format!("{summary_verb} {url}"),
+            (None, None) => summary_verb,
         };
         if outcome != "completed" {
             summary.push_str(&format!(" ({outcome})"));
@@ -97,6 +103,7 @@ impl BrowserAudit {
                 "call_id": self.call_id,
                 "turn_id": self.turn_id,
                 "url_before": before,
+                "url_requested": requested,
                 "url_after": after,
                 "title_after": receipt.title_after,
                 "outcome": outcome,

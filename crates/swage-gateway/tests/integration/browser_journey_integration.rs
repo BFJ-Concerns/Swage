@@ -12,7 +12,7 @@ use axum::body::{Body, to_bytes};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect};
-use axum::routing::{get, post};
+use axum::routing::get;
 use chromiumoxide::Browser;
 use chromiumoxide::cdp::browser_protocol::accessibility::{EnableParams, GetFullAxTreeParams};
 use chromiumoxide::cdp::browser_protocol::dom::BackendNodeId;
@@ -310,6 +310,7 @@ impl CrossSiteFixture {
                     Redirect::temporary(&format!("http://localhost:{port}/landing"))
                 }),
             )
+            .route("/within", get(|| async { Redirect::temporary("/form") }))
             .route(
                 "/form",
                 get(move || async move {
@@ -352,15 +353,20 @@ impl CrossSiteFixture {
             )
             .route(
                 "/hold-input",
-                post({
+                {
                     let landed = Arc::clone(&landed);
                     let release_input = Arc::clone(&release_input);
-                    move || async move {
-                        landed.fetch_add(1, Ordering::SeqCst);
-                        release_input.notified().await;
-                        "input released"
-                    }
-                }),
+                    let hold = move || {
+                        let landed = Arc::clone(&landed);
+                        let release_input = Arc::clone(&release_input);
+                        async move {
+                            landed.fetch_add(1, Ordering::SeqCst);
+                            release_input.notified().await;
+                            "input released"
+                        }
+                    };
+                    get(hold.clone()).post(hold)
+                },
             )
             .route(
                 "/landing",
@@ -732,6 +738,115 @@ async fn a_cancelled_browser_call_keeps_the_action_that_landed_on_the_page() {
     assert!(unacknowledged.summary.starts_with("attempted to click"));
     assert!(unacknowledged.metadata["navigated"].is_null());
     host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_and_stopped_navigations_audit_the_request_separately_from_the_page() {
+    let _browser_guard = BROWSER_TEST_LOCK.lock().await;
+    let Some(binary) = browser_binary_or_skip() else {
+        return;
+    };
+    let fixture = CrossSiteFixture::spawn().await;
+    let temp = TempDir::new().expect("temporary browser root");
+    let host = FixtureBrowser::new(browser_config(&binary, temp.path(), "127.0.0.1".into()));
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let scope = storage.general_scope().await.unwrap();
+    let session = swage_storage::SessionStore::create_session(
+        storage.as_ref(),
+        swage_storage::fixtures::new_session(scope.id),
+    )
+    .await
+    .unwrap();
+    let base = swage_tool::context::MockToolContext::new("agent", session.id.to_string());
+    let turn = Arc::new(host.turn(&base.session_id));
+    let tools = swage_gateway::tool::browser::browser_tools(Some(Arc::clone(&turn)));
+    let navigate = tools
+        .iter()
+        .find(|tool| tool.name() == "browser_navigate")
+        .unwrap();
+    let (ws, _) = tokio::sync::mpsc::unbounded_channel();
+    let mut policy = unrestricted();
+    policy.session.preset = swage_protocol::client::permission::PermissionPreset::ReadOnly;
+    let ctx = swage_gateway::tool_executor::GatewayToolContext::new(&base, ws, storage.clone())
+        .with_call_policy(Some(policy));
+
+    let requested = fixture.url("/away");
+    navigate
+        .execute(json!({"url": &requested}), &ctx)
+        .await
+        .expect_err("the navigation's redirect is refused");
+    let failed = wait_for_navigation_audit(&storage, session.id, "failed").await;
+    assert_eq!(
+        failed.summary,
+        format!("attempted to open {requested} (failed)")
+    );
+    assert_eq!(failed.metadata["url_requested"], requested);
+    assert_eq!(failed.metadata["url_before"], "about:blank");
+    assert!(failed.metadata["url_after"].is_null());
+
+    let form = fixture.url("/form");
+    let within = fixture.url("/within");
+    navigate
+        .execute(json!({"url": &within}), &ctx)
+        .await
+        .unwrap();
+    let completed = wait_for_navigation_audit(&storage, session.id, "completed").await;
+    assert_eq!(completed.summary, format!("opened {form}"));
+    assert_eq!(completed.metadata["url_requested"], within);
+    assert_eq!(completed.metadata["url_after"], form);
+    storage
+        .registered_secret_values()
+        .replace(vec!["fixture-token".into()]);
+    let requested = fixture.url("/hold-input?q=1+2&token=fixture-token");
+    {
+        let call = navigate.execute(json!({"url": &requested}), &ctx);
+        tokio::pin!(call);
+        let request_landed = async {
+            while fixture.landed() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            result = &mut call => panic!("navigation returned while the fixture held it: {result:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(10), request_landed) => {
+                result.expect("the navigation reached the fixture");
+            }
+        }
+    }
+    fixture.release_input.notify_one();
+    let stopped = wait_for_navigation_audit(&storage, session.id, "stopped").await;
+    let redacted = requested.replace("fixture-token", swage_core::REDACTED_SECRET);
+    assert_eq!(
+        stopped.summary,
+        format!("attempted to open {redacted} (stopped)")
+    );
+    assert_eq!(stopped.metadata["url_requested"], redacted);
+    assert_eq!(stopped.metadata["url_before"], form);
+    assert!(stopped.metadata["url_after"].is_null());
+    host.shutdown().await;
+}
+
+async fn wait_for_navigation_audit(
+    storage: &SqliteStorage,
+    session: uuid::Uuid,
+    outcome: &str,
+) -> swage_storage::AuditEvent {
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let events = storage
+                .list_audit_events_by_session(session)
+                .await
+                .expect("read the session audit");
+            if let Some(event) = events.into_iter().find(|event| {
+                event.event_kind == "browser_navigate" && event.metadata["outcome"] == outcome
+            }) {
+                break event;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the navigation is recorded")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

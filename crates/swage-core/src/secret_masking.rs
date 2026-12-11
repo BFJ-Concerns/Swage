@@ -180,48 +180,136 @@ fn mask_plain_text(text: &mut String, values: &[String]) -> bool {
 /// format such as the query in an address. The parser supplies the value's
 /// end and handles whitespace, key order and JSON escapes.
 fn embedded_document(text: &str, secrets: &[serde_json::Value]) -> Option<std::ops::Range<usize>> {
-    if secrets.is_empty() {
+    document_spans(text, secrets).next()
+}
+
+fn document_spans<'a>(
+    text: &'a str,
+    secrets: &'a [serde_json::Value],
+) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
+    (!secrets.is_empty())
+        .then_some(text)
+        .into_iter()
+        .flat_map(|text| text.match_indices(['{', '[']))
+        .filter_map(move |(start, _)| {
+            let mut values = serde_json::Deserializer::from_str(&text[start..]).into_iter();
+            let value = values.next()?.ok()?;
+            secrets
+                .contains(&value)
+                .then(|| start..start + values.byte_offset())
+        })
+}
+
+/// One decoding pass, with the byte offsets that the pass changed. A
+/// match elsewhere in the decoded text has the same spelling as before.
+fn decode_layer(text: &str, form: bool) -> Option<(String, Vec<usize>)> {
+    use percent_encoding::percent_decode;
+
+    let mut bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut changed = Vec::new();
+    while let Some((&byte, rest)) = bytes.split_first() {
+        match byte {
+            b'+' if form => {
+                changed.push(decoded.len());
+                decoded.push(b' ');
+                bytes = rest;
+            }
+            b'%' if rest
+                .get(..2)
+                .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit)) =>
+            {
+                changed.push(decoded.len());
+                decoded.extend(percent_decode(&bytes[..3]));
+                bytes = &rest[2..];
+            }
+            _ => {
+                decoded.push(byte);
+                bytes = rest;
+            }
+        }
+    }
+    if changed.is_empty() {
         return None;
     }
-    text.match_indices(['{', '[']).find_map(|(start, _)| {
-        let mut values = serde_json::Deserializer::from_str(&text[start..]).into_iter();
-        let value = values.next()?.ok()?;
-        secrets
-            .contains(&value)
-            .then(|| start..start + values.byte_offset())
-    })
+    match String::from_utf8(decoded) {
+        Ok(text) => Some((text, changed)),
+        Err(error) => {
+            // A decoded byte can be invalid UTF-8. Keep scanning after it,
+            // and keep match offsets aligned with the replacement character.
+            let mut text = String::new();
+            let mut offsets = Vec::new();
+            let mut consumed = 0;
+            let mut changed = changed.into_iter().peekable();
+            for chunk in error.as_bytes().utf8_chunks() {
+                let valid_end = consumed + chunk.valid().len();
+                while let Some(index) = changed.next_if(|index| *index < valid_end) {
+                    offsets.push(text.len() + index - consumed);
+                }
+                text.push_str(chunk.valid());
+                consumed = valid_end + chunk.invalid().len();
+                if !chunk.invalid().is_empty() {
+                    while changed.next_if(|index| *index < consumed).is_some() {}
+                    offsets.push(text.len());
+                    text.push(char::REPLACEMENT_CHARACTER);
+                }
+            }
+            Some((text, offsets))
+        }
+    }
 }
 
 fn encoded_secret(text: &str, values: &[String], documents: &[serde_json::Value]) -> RecordMask {
-    use percent_encoding::percent_decode_str;
     use std::borrow::Cow;
 
-    let matches =
-        |text: &str| holds_any_form(text, values) || embedded_document(text, documents).is_some();
+    if !text.contains(['%', '+']) {
+        return RecordMask::Unchanged;
+    }
+    let forms = stream_forms(values);
+    let matches = |text: &str, changed: &[usize]| {
+        let changed_in = |span: std::ops::Range<usize>| {
+            changed
+                .get(changed.partition_point(|index| *index < span.start))
+                .is_some_and(|index| *index < span.end)
+        };
+        forms.iter().filter(|form| !form.is_empty()).any(|form| {
+            let mut remaining = text;
+            let mut offset = 0;
+            while let Some(start) = remaining.find(form.as_str()) {
+                let found = offset + start;
+                if changed_in(found..found + form.len()) {
+                    return true;
+                }
+                let advance = start + form.chars().next().expect("nonempty form").len_utf8();
+                offset += advance;
+                remaining = &remaining[advance..];
+            }
+            false
+        }) || document_spans(text, documents).any(changed_in)
+    };
     let mut layer = Cow::Borrowed(text);
     for depth in 0..=8 {
-        // Check form spelling at every layer, including the last decoded
-        // layer. An escaped plus is literal at the layer that exposes it.
-        if layer.contains('+') {
-            let form = layer.replace('+', " ");
-            if matches(&percent_decode_str(&form).decode_utf8_lossy()) || matches(&form) {
-                return RecordMask::Secret;
-            }
+        // A plus uncovered by the last percent pass can still be a form
+        // separator. Check form spelling before advancing the percent layer.
+        if layer.contains('+')
+            && let Some((form, changed)) = decode_layer(&layer, true)
+            && matches(&form, &changed)
+        {
+            return RecordMask::Secret;
         }
         if !layer.contains('%') {
             return RecordMask::Unchanged;
         }
-        let decoded = percent_decode_str(&layer).decode_utf8_lossy();
-        if decoded == layer {
+        let Some((decoded, changed)) = decode_layer(&layer, false) else {
             return RecordMask::Unchanged;
-        }
-        if matches(&decoded) {
+        };
+        if matches(&decoded, &changed) {
             return RecordMask::Secret;
         }
         if depth == 8 {
             return RecordMask::DecodeLimit;
         }
-        layer = Cow::Owned(decoded.into_owned());
+        layer = Cow::Owned(decoded);
     }
     unreachable!("the final decoding pass returns");
 }
@@ -578,6 +666,70 @@ mod tests {
         let mut text = format!("key {value} end");
         assert!(set.mask(&mut text));
         assert_eq!(text, "key [REDACTED_SECRET] end");
+    }
+
+    #[test]
+    fn plain_and_json_escaped_matches_keep_surrounding_text_with_other_encodings() {
+        for (value, input, expected) in [
+            (
+                "fixture-token",
+                "Line 1: x = a + b\nLine 2: token = fixture-token\nLine 3: done",
+                "Line 1: x = a + b\nLine 2: token = [REDACTED_SECRET]\nLine 3: done",
+            ),
+            (
+                "fixture-token",
+                "Progress 100%25 complete; token fixture-token; UTF-8 %FF; done",
+                "Progress 100%25 complete; token [REDACTED_SECRET]; UTF-8 %FF; done",
+            ),
+            (
+                "fixture/é",
+                "Progress %2525 + fixture/é done",
+                "Progress %2525 + [REDACTED_SECRET] done",
+            ),
+            (
+                r#"fixture-"quoted""#,
+                r#"Progress %25 + fixture-\"quoted\" done"#,
+                "Progress %25 + [REDACTED_SECRET] done",
+            ),
+            (
+                r#"{"key":"fixture"}"#,
+                r#"Progress 100%25 + {"key": "fixture"} done"#,
+                "Progress 100%25 + [REDACTED_SECRET] done",
+            ),
+        ] {
+            let values = &[value.to_owned()];
+            let mut text = input.to_owned();
+            assert_eq!(
+                mask_record_text_with_reason(&mut text, values),
+                RecordMask::Secret
+            );
+            assert_eq!(text, expected);
+
+            let mut record = serde_json::json!({"value": input, "other": "kept"});
+            assert!(mask_json_strings(&mut record, values));
+            assert_eq!(
+                record,
+                serde_json::json!({"value": expected, "other": "kept"})
+            );
+        }
+    }
+
+    #[test]
+    fn a_decoded_match_is_detected_alongside_an_already_visible_match() {
+        for (secret, text) in [
+            ("a/b", "a/b + %FF and a%252fb"),
+            ("pass word", "pass word and pass%2Bword"),
+            ("aba", "ab%61ba and aba"),
+            ("é", "é plus %FF and %C3%A9"),
+            (
+                r#"{"key":"fixture"}"#,
+                r#"{"key": "fixture"} and %7B%22key%22%3A%22fixture%22%7D"#,
+            ),
+        ] {
+            let mut text = text.to_owned();
+            assert!(mask_record_text(&mut text, &[secret.to_owned()]));
+            assert_eq!(text, REDACTED_SECRET);
+        }
     }
 
     #[test]
