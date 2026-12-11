@@ -877,8 +877,8 @@ impl DetachFixture {
             .expect("the parent reaches its closing round");
     }
 
-    /// Let the child given `task` answer, and wait until it has ended and
-    /// its result waits in the parent's mailbox.
+    /// Let the child given `task` answer, and wait until its result waits in
+    /// the parent's mailbox or has been delivered.
     async fn end_child(&self, task: &str) {
         self.child_gates[task].notify_one();
         let marker = child_marker(task);
@@ -889,10 +889,16 @@ impl DetachFixture {
                 .list_pending_for_agent("gateway")
                 .await
                 .expect("read the parent's mailbox");
-            pending
+            let delivered = self
+                .delegation_notices()
+                .await
                 .iter()
-                .any(|message| message.payload["response"] == marker.as_str())
-                .then_some(())
+                .any(|(_, content)| content.contains(&marker));
+            (delivered
+                || pending
+                    .iter()
+                    .any(|message| message.payload["response"] == marker.as_str()))
+            .then_some(())
         })
         .await
         .unwrap_or_else(|| panic!("the child given {task:?} never ended"));
@@ -978,7 +984,7 @@ async fn a_detached_child_that_ends_while_its_parent_works_is_reported_with_the_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn two_detached_children_that_end_apart_are_each_reported_once_with_the_reply_that_followed_their_end()
+async fn two_detached_children_that_end_apart_are_each_reported_once_as_soon_as_the_parent_can_be_told()
  {
     let early = "Write the early heading";
     let late = "Write the late heading";
@@ -1001,17 +1007,263 @@ async fn two_detached_children_that_end_apart_are_each_reported_once_with_the_re
     assert_eq!(notices[0].0, Some(first.id));
     assert!(notices[0].1.contains(&child_marker(early)), "{notices:?}");
 
-    // The late child ends after that reply, and is reported with the next.
+    // The late child ends after that reply, while nothing runs on the
+    // parent's thread: it is reported as it ends, standing on its own, and
+    // the next turn reports nothing again.
     fixture.end_child(late).await;
+    let notices = fixture.delegation_notices().await;
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    assert_eq!(notices[1].0, None);
+    assert!(notices[1].1.contains(&child_marker(late)), "{notices:?}");
     let next = fixture.start_turn("What came back?");
     tokio::time::timeout(HANG_BOUND, next)
         .await
         .expect("the next turn ends")
         .expect("the next turn task")
         .expect("the next turn completes");
-    let second = fixture.turn_for("What came back?").await;
-    let notices = fixture.delegation_notices().await;
-    assert_eq!(notices.len(), 2, "each child is reported once: {notices:?}");
-    assert_eq!(notices[1].0, Some(second.id));
-    assert!(notices[1].1.contains(&child_marker(late)), "{notices:?}");
+    assert_eq!(
+        fixture.delegation_notices().await.len(),
+        2,
+        "each child is reported once"
+    );
+}
+
+/// A delegated middle child that launches a detached grandchild, then holds
+/// its closing round until `middle_release`; the grandchild answers once
+/// `grand_release` lets it.
+struct NestedDetachProvider {
+    middle_round: AtomicUsize,
+    middle_closing: Arc<Notify>,
+    middle_release: Arc<Notify>,
+    grand_release: Arc<Notify>,
+}
+
+const MIDDLE_TASK: &str = "Launch a helper and report";
+const GRAND_TASK: &str = "Help the middle child";
+
+#[async_trait]
+impl LlmProvider for NestedDetachProvider {
+    fn model_id(&self) -> &str {
+        "mock-nested-detach"
+    }
+
+    async fn complete(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        unimplemented!("streaming provider only")
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _request: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unimplemented!("streaming provider only")
+    }
+
+    fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        let request_text = request
+            .messages
+            .iter()
+            .map(ChatMessage::text_content)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let answer_after = |gate: Arc<Notify>, content: String| {
+            Box::pin(
+                stream::once(async move {
+                    gate.notified().await;
+                    stream::iter(vec![
+                        StreamChunk::Delta { content },
+                        StreamChunk::Done {
+                            finish_reason: None,
+                        },
+                    ])
+                })
+                .flatten(),
+            ) as Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>>
+        };
+        if request_text.contains(&format!("Delegated Task\n\n{GRAND_TASK}")) {
+            return answer_after(self.grand_release.clone(), child_marker(GRAND_TASK));
+        }
+        assert!(
+            request_text.contains(&format!("Delegated Task\n\n{MIDDLE_TASK}")),
+            "only the middle child and its helper call the model: {request_text}"
+        );
+        if self.middle_round.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Box::pin(stream::iter(vec![
+                StreamChunk::ToolUse {
+                    call_id: "delegate-grandchild".into(),
+                    name: "delegate".into(),
+                    arguments: serde_json::json!({
+                        "target_agent": "agent-c",
+                        "task": GRAND_TASK,
+                        "completion_mode": "detach",
+                    }),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ]));
+        }
+        self.middle_closing.notify_one();
+        answer_after(
+            self.middle_release.clone(),
+            "The helper is under way.".into(),
+        )
+    }
+}
+
+async fn exercise_nested_detached_ending(mode: DelegateCompletionMode) {
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+    let topic = storage.general_scope().await.expect("default topic");
+    register_test_agent(storage.as_ref(), "agent-b").await;
+    register_test_agent(storage.as_ref(), "agent-c").await;
+    let session = storage
+        .create_session(new_session(topic.id))
+        .await
+        .expect("create session");
+    let root_thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: "gateway".to_string(),
+        },
+    )
+    .await
+    .expect("create root thread");
+    let parent_turn = storage
+        .create_turn(NewTurn {
+            thread_id: root_thread.id,
+            agent_id: "gateway".to_string(),
+            state: TurnState::Processing,
+            user_input: Some("delegate to a middle child".to_string()),
+            parent_turn_id: None,
+        })
+        .await
+        .expect("create parent turn");
+    let middle_closing = Arc::new(Notify::new());
+    let middle_release = Arc::new(Notify::new());
+    let grand_release = Arc::new(Notify::new());
+    let provider = NestedDetachProvider {
+        middle_round: AtomicUsize::new(0),
+        middle_closing: middle_closing.clone(),
+        middle_release: middle_release.clone(),
+        grand_release: grand_release.clone(),
+    };
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(swage_tool::delegate::DelegateTool) as Arc<dyn crate::tool::Tool>
+        ]),
+        None,
+    );
+
+    let handler = GatewayDelegationHandler::new(state.clone());
+    let delegation = tokio::spawn(async move {
+        handler
+            .handle_delegation(
+                "agent-b",
+                MIDDLE_TASK,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                DispatchContextComposition::default(),
+                "outer-delegate",
+                "gateway",
+                parent_turn.id,
+                topic.id,
+                CancellationToken::new(),
+                mode,
+            )
+            .await
+            .map(|_| ())
+    });
+
+    // The grandchild ends while the middle child is still working.
+    tokio::time::timeout(HANG_BOUND, middle_closing.notified())
+        .await
+        .expect("the middle child reaches its closing round");
+    grand_release.notify_one();
+    let grand_marker = child_marker(GRAND_TASK);
+    observe_until(async || {
+        state
+            .storage
+            .list_pending_for_agent("agent-b")
+            .await
+            .expect("read the middle child's mailbox")
+            .iter()
+            .any(|message| message.payload["response"] == grand_marker.as_str())
+            .then_some(())
+    })
+    .await
+    .expect("the grandchild's result waits while the middle child works");
+    middle_release.notify_one();
+    tokio::time::timeout(HANG_BOUND, delegation)
+        .await
+        .expect("the delegation returns")
+        .expect("the delegation task")
+        .expect("the middle child is delegated");
+
+    let middle_session = storage
+        .list_sessions_by_agent_id("agent-b")
+        .await
+        .expect("list middle sessions")
+        .into_iter()
+        .next()
+        .expect("the middle child's session");
+    let middle_thread = storage
+        .list_by_session(middle_session.id)
+        .await
+        .expect("list middle threads")
+        .into_iter()
+        .next()
+        .expect("the middle child's thread");
+    let middle_turn = observe_until(async || {
+        storage
+            .list_turns_by_thread(middle_thread.id)
+            .await
+            .expect("list middle turns")
+            .into_iter()
+            .next()
+            .filter(|turn| turn.state.is_terminal())
+    })
+    .await
+    .expect("the middle child's turn ends");
+    let notices = observe_until(async || {
+        let notices: Vec<_> = state
+            .storage
+            .list_messages_by_thread(middle_thread.id)
+            .await
+            .expect("list middle messages")
+            .into_iter()
+            .filter(|message| {
+                message.origin == swage_storage::MessageOrigin::Delegation
+                    && message.content.contains(&grand_marker)
+            })
+            .collect();
+        (!notices.is_empty()).then_some(notices)
+    })
+    .await
+    .expect("the grandchild's ending is reported to the middle child");
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].turn_id, Some(middle_turn.id));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waited_on_childs_detached_child_that_ends_while_it_works_is_reported_with_its_reply() {
+    exercise_nested_detached_ending(DelegateCompletionMode::Wait).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_detached_childs_detached_child_that_ends_while_it_works_is_reported_with_its_reply() {
+    exercise_nested_detached_ending(DelegateCompletionMode::Detach).await;
 }

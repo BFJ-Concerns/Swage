@@ -77,7 +77,8 @@ pub(crate) use configuration::*;
 pub(crate) use context::*;
 use context_selection::{AssemblySettings, ContextProgram, TurnAssembler, select_context_assembly};
 pub(crate) use delegation::*;
-use detached_delivery::deliver_detached_results;
+pub(crate) use detached_delivery::ThreadDeliveries;
+use detached_delivery::{DeliveryPoint, deliver_detached_results};
 pub(crate) use dispatcher::*;
 use dispatcher_settlement::{DispatcherSettlement, SettledDispatcher, settle_turn_dispatcher};
 pub use entry_points::process_turn;
@@ -1303,8 +1304,8 @@ async fn coordinate_turn(
     ))
     .await;
 
-    // Step 7: Deliver detached delegations that ended since the thread's last
-    // turn ended (turn/detached_delivery.rs).
+    // Step 7: Deliver detached delegations' results still waiting for this
+    // thread (turn/detached_delivery.rs).
     // A storage failure here fails the turn — with the same explicit cleanup
     // as the surrounding error paths, so the thread is not left guarded by a
     // stale Pending turn.
@@ -1313,7 +1314,7 @@ async fn coordinate_turn(
         session_id,
         &session.agent_id,
         thread_id,
-        prepared_turn_id,
+        DeliveryPoint::Turn(prepared_turn_id),
     )
     .await;
     if let Err(error) = delivery_result {
@@ -1930,7 +1931,7 @@ async fn coordinate_turn(
         session_id,
         &session.agent_id,
         thread_id,
-        turn_id.unwrap_or(prepared_turn_id),
+        DeliveryPoint::Turn(turn_id.unwrap_or(prepared_turn_id)),
     )
     .await
     {
