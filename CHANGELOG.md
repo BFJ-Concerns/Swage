@@ -457,6 +457,10 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
+- A turn that composes its context with a named JavaScript assembly no
+  longer risks aborting the gateway with `Check failed: IsOnCentralStack()`.
+  The script runs on a thread of its own, so the JavaScript engine has its
+  whole stack however deep in a turn the assembly is reached.
 - A detached delegation's result reaches its parent's conversation as soon
   as the parent can be told, instead of waiting for the conversation's next
   turn. One that ends while the parent is working, a delegated child

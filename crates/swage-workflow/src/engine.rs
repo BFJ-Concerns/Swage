@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
-use swage_isolate::{HostCalls, IsolateError, IsolateLimits, Program, Termination};
+use swage_isolate::{
+    HostCalls, IsolateError, IsolateLimits, Program, Termination, on_engine_thread,
+};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
@@ -312,26 +314,27 @@ pub struct WorkflowEngine {
 /// grammar that execution uses, without evaluating the defaults or body.
 pub fn parse_workflow(source: &str) -> Result<(), String> {
     let (defaults, source) = extract_defaults(source)?;
-    let mut program = Program::new(EngineLimits::default().isolate(), None, None)
-        .map_err(|error| error.to_string())?;
-    if let Some(defaults) = defaults {
-        let assignment = format!("globalThis.__defaults = {defaults};");
-        let assignment = serde_json::to_string(&assignment).expect("workflow defaults serialise");
-        program
-            .execute(
+    on_engine_thread(|| {
+        let mut program = Program::new(EngineLimits::default().isolate(), None, None)?;
+        if let Some(defaults) = defaults {
+            let assignment = format!("globalThis.__defaults = {defaults};");
+            let assignment =
+                serde_json::to_string(&assignment).expect("workflow defaults serialise");
+            program.execute(
                 "swage:workflow-parse-defaults",
                 format!("Function({assignment});"),
+            )?;
+        }
+        let source = serde_json::to_string(source).expect("workflow source serialises");
+        program
+            .execute(
+                "swage:workflow-parse",
+                format!("Object.getPrototypeOf(async function() {{}}).constructor({source});"),
             )
-            .map_err(|error| error.to_string())?;
-    }
-    let source = serde_json::to_string(source).expect("workflow source serialises");
-    program
-        .execute(
-            "swage:workflow-parse",
-            format!("Object.getPrototypeOf(async function() {{}}).constructor({source});"),
-        )
-        .map(drop)
-        .map_err(|error| error.to_string())
+            .map(drop)
+    })
+    .and_then(|parsed| parsed)
+    .map_err(|error| error.to_string())
 }
 
 impl WorkflowEngineError {
