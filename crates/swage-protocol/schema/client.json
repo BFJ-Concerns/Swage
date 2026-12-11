@@ -9949,7 +9949,7 @@
             "minimum": 0,
             "type": "integer"
           },
-          "description": "How many models each provider's saved listing names as last read,\nthose that answer no chat and so are never offered included. A\nprovider whose listing has not been read from its endpoint has none.",
+          "description": "How many models each provider's saved listing names as last read,\nincluding those it says answer no chat, which the listing alone\ndoes not offer: one is offered only as the default or by a row the\nowner keeps for it. A provider whose listing has not been read from\nits endpoint has none.",
           "type": "object"
         },
         "memory": {

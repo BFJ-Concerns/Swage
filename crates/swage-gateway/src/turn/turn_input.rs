@@ -5,9 +5,11 @@
 //! the coordinator: the submitted input's contract — the text and the
 //! attachments beside it — admitted against the effective model's provider
 //! before anything is persisted, recorded verbatim in the wire
-//! representation, and rendered as the model-facing content parts. Every
-//! entry point admits through `resolve_turn_model_and_attachments`, so the
-//! admission decision cannot drift from execution.
+//! representation, and rendered as the model-facing content parts. A turn
+//! on the conversation's own model or a requested one admits through
+//! `resolve_turn_model_and_attachments`; a workflow call's turn, whose model
+//! its admission already settled, admits its attachments through
+//! `admit_attachments` alone.
 
 use swage_protocol::plugin::ReplyControlRequest;
 use swage_storage::MessageOrigin;
@@ -281,8 +283,8 @@ pub(crate) async fn resolve_turn_admission_config(
     // its session record: the worker's grants are the intersection of its own
     // and every inherited bound, re-resolved on every turn so nested dispatch
     // cannot expand authority and suspension cannot freeze it.
-    // Unlike the definition overlay above, resolution failure here fails the
-    // turn: falling open would run the worker wider than its dispatcher.
+    // As with the definition overlay above, resolution failure here fails
+    // the turn: falling open would run the worker wider than its dispatcher.
     let bounds = &session.dispatch_bounds;
     let config = apply_dispatch_bounds(
         state,
