@@ -14,7 +14,8 @@
  *   - disconnect() closes cleanly, no reconnect
  *   - unexpected close after open → "reconnecting" + backoff retry
  *   - opening transport failure retries; a confirmed duplicate owner waits for Retry
- *   - exponential backoff between reconnect attempts
+ *   - exponential backoff between reconnect attempts, from the base again
+ *     after a connection that held steady
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
@@ -367,6 +368,50 @@ describe("reconnection on unexpected close", () => {
     latestWs().simulateUnexpectedClose();
     vi.advanceTimersByTime(1_000);
     expect(MockWebSocket.instances).toHaveLength(5);
+  });
+
+  it("retries from the base delay after a connection that held steady", () => {
+    const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
+
+    // Two quick drops grow the delay to 4 000 ms.
+    client.connect("conv-abc");
+    latestWs().simulateOpen();
+    latestWs().simulateUnexpectedClose();
+    vi.advanceTimersByTime(1_000);
+    latestWs().simulateOpen();
+    latestWs().simulateUnexpectedClose();
+    vi.advanceTimersByTime(2_000);
+    expect(MockWebSocket.instances).toHaveLength(3);
+
+    // The third connection holds for as long as the longest delay, then drops.
+    latestWs().simulateOpen();
+    vi.advanceTimersByTime(30_000);
+    latestWs().simulateUnexpectedClose();
+
+    vi.advanceTimersByTime(1_000);
+    expect(MockWebSocket.instances).toHaveLength(4);
+  });
+
+  it("keeps backing off while each connection drops soon after it opens", () => {
+    const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
+
+    client.connect("conv-abc");
+    latestWs().simulateOpen();
+    latestWs().simulateUnexpectedClose();
+    vi.advanceTimersByTime(1_000);
+    latestWs().simulateOpen();
+    latestWs().simulateUnexpectedClose();
+    vi.advanceTimersByTime(2_000);
+
+    // The third connection holds for less than the longest delay.
+    latestWs().simulateOpen();
+    vi.advanceTimersByTime(29_000);
+    latestWs().simulateUnexpectedClose();
+
+    vi.advanceTimersByTime(3_999);
+    expect(MockWebSocket.instances).toHaveLength(3);
+    vi.advanceTimersByTime(1);
+    expect(MockWebSocket.instances).toHaveLength(4);
   });
 });
 

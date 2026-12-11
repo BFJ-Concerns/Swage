@@ -71,6 +71,10 @@ const BACKOFF_MAX_MS = 30_000;
 // Each failed reconnect multiplies the delay by this factor.
 const BACKOFF_FACTOR = 2;
 
+// A connection that stayed open this long was not one drop of a flapping
+// connection: the next drop is retried from the base delay.
+const STEADY_CONNECTION_MS = BACKOFF_MAX_MS;
+
 // ---------------------------------------------------------------------------
 // Factory
 // ---------------------------------------------------------------------------
@@ -166,15 +170,17 @@ export function createWebSocketClient(
   function openSocket(url: string, openingConversationId: string): void {
     const socket = new WebSocket(url);
     let opened = false;
+    let openedAt = 0;
     ws = socket;
 
     socket.onopen = () => {
       if (ws !== socket) return;
       opened = true;
-      // Backoff delay is NOT reset here — it only resets when the caller
-      // explicitly calls connect() again. Keeping it growing means repeated
-      // open+drop cycles (e.g. a flapping connection) back off progressively
-      // rather than hammering the server at the base rate on every recovery.
+      // The delay is not reset here: a connection that opens and drops again
+      // (a flapping connection) backs off progressively and does not return
+      // to the base rate at every recovery. It resets when this connection
+      // closes after holding steady, or on an explicit connect().
+      openedAt = Date.now();
       // Subscribe to the live observability channels the conversation surface
       // renders inline: tools for call cards, retry for provider retry chips.
       socket.send(JSON.stringify({ type: "subscribe", channels: ["tools", "retry"] }));
@@ -247,6 +253,8 @@ export function createWebSocketClient(
           }
         }
         if (ws !== socket) return;
+      } else if (Date.now() - openedAt >= STEADY_CONNECTION_MS) {
+        reconnectDelay = BACKOFF_BASE_MS;
       }
       scheduleReconnect();
     };
