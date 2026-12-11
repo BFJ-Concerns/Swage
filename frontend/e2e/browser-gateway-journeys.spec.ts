@@ -282,6 +282,26 @@ test("keeps the opening message as a switcher label for a session begun on Surfa
   await expect(switcher.locator(`option[value="${newId}"]`)).toHaveText(first);
 });
 
+test("follows a long reply to its end as it streams and leaves a reader who scrolled up where they are", async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 660 });
+  await send(page, "write 40 sections");
+  const messages = page.getByRole("region", { name: "Conversation messages" });
+  const fromEnd = () => messages.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight);
+  await expect(page.getByText("const section = 40;").first()).toBeVisible();
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+  await expect.poll(fromEnd).toBeLessThan(50);
+
+  // Part-way through a second reply the reader scrolls up, and stays there.
+  await page.getByRole("textbox", { name: "Message" }).fill("write 80 sections 3ms apart");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("const section = 45;").first()).toBeAttached();
+  await messages.hover();
+  await page.mouse.wheel(0, -1600);
+  await expect(page.getByText("const section = 80;").first()).toBeAttached();
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
+  expect(await fromEnd()).toBeGreaterThan(1000);
+});
+
 test("keeps the first question as the label and follows a send from earlier in the transcript", async ({ page }) => {
   const opening = "Where should we start?";
   await page.setViewportSize({ width: 900, height: 660 });

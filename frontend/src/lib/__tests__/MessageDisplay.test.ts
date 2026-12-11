@@ -662,6 +662,65 @@ describe("a reply's text as it streams", () => {
   });
 });
 
+describe("following a reply as it streams", () => {
+  const nextFrame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+
+  /** Mounts a running reply in a view of the given size, which a test may grow. */
+  function streamingView(size: { scrollHeight: number; clientHeight: number }) {
+    const store = makeConversationStore([]);
+    const streamingStore = createStreamingStore({ conversationStore: store });
+    streamingStore.startTurn("Write at length");
+    component = mount(MessageDisplay, { target: document.body, props: { store, streamingStore } });
+    const element = document.querySelector<HTMLElement>(".message-display")!;
+    let top = 0;
+    Object.defineProperty(element, "scrollHeight", { get: () => size.scrollHeight });
+    Object.defineProperty(element, "clientHeight", { get: () => size.clientHeight });
+    Object.defineProperty(element, "scrollTop", {
+      get: () => top,
+      set: (value: number) => { top = Math.min(value, size.scrollHeight - size.clientHeight); },
+    });
+    const token = async () => {
+      streamingStore.handleServerEvent({ type: "token", content: "More of the reply. " });
+      flushSync();
+      await nextFrame();
+    };
+    return { element, token };
+  }
+
+  it("goes on following when the reply has grown by the time a scroll is reported", async () => {
+    const size = { scrollHeight: 1000, clientHeight: 400 };
+    const { element, token } = streamingView(size);
+    await token();
+    expect(element.scrollTop).toBe(600);
+
+    // More arrives between the scroll to the end and the report of it.
+    size.scrollHeight = 1200;
+    element.dispatchEvent(new Event("scroll"));
+    await token();
+
+    expect(element.scrollTop).toBe(800);
+  });
+
+  it("stays where the reader scrolled up to, and follows again from the end", async () => {
+    const size = { scrollHeight: 1000, clientHeight: 400 };
+    const { element, token } = streamingView(size);
+    await token();
+    element.dispatchEvent(new Event("scroll"));
+
+    element.scrollTop = 300;
+    element.dispatchEvent(new Event("scroll"));
+    size.scrollHeight = 1200;
+    await token();
+    expect(element.scrollTop).toBe(300);
+
+    element.scrollTop = 800;
+    element.dispatchEvent(new Event("scroll"));
+    size.scrollHeight = 1400;
+    await token();
+    expect(element.scrollTop).toBe(1000);
+  });
+});
+
 describe("settled partial responses", () => {
   it("renders settled partial content only once after the turn ends", () => {
     const partialContent = "The response reached this point";

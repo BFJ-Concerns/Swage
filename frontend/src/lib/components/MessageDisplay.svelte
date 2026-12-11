@@ -218,13 +218,19 @@
 
   // Paused when the user has scrolled up to read earlier messages.
   // Resumes automatically when they scroll back within the 50 px threshold.
+  // Only a move up pauses it: while a reply streams, the end moves away
+  // between a scroll and its event, so a view far from the end has not
+  // necessarily been scrolled there.
   let userScrolledUp = $state(false);
+  let lastScrollTop = 0;
 
   function handleScroll() {
     if (!scrollEl) return;
     const gap =
       scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
-    userScrolledUp = gap > 50;
+    if (gap <= 50) userScrolledUp = false;
+    else if (scrollEl.scrollTop < lastScrollTop) userScrolledUp = true;
+    lastScrollTop = scrollEl.scrollTop;
   }
 
   let previousView = "";
