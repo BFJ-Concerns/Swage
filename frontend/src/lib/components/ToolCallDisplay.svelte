@@ -15,9 +15,12 @@
     toolCall: ToolCallView;
     // true for live calls in the current turn; false for persisted history.
     isLive: boolean;
+    // The call is drawn from the turn's own frames, ahead of the record,
+    // which alone says what later turns receive of its result.
+    awaitsRecord?: boolean;
   }
 
-  let { toolCall, isLive }: Props = $props();
+  let { toolCall, isLive, awaitsRecord = false }: Props = $props();
 
   // ---- State ----------------------------------------------------------------
 
@@ -266,6 +269,10 @@
 
   {#if typeof toolCall.model_replay_truncated === "boolean"}
     <p class="model-delivery">{toolCall.model_replay_truncated ? "Later turns receive a preview." : "Later turns receive the full result."}</p>
+  {:else if awaitsRecord && (toolCall.status === "success" || toolCall.status === "error")}
+    <!-- The line is held open for what the record will say, so the card
+         keeps its height when the record takes the running reply's place. -->
+    <p class="model-delivery" aria-hidden="true">&nbsp;</p>
   {/if}
 
   {#if childIncomplete}
@@ -335,7 +342,7 @@
     <div class="sub-calls">
       {#each toolCall.sub_calls as subCall, index (`${index}:${subCall.call_id}`)}
         <!-- Each sub-call has its own independent expand/collapse and elapsed timer. -->
-        <ToolCallDisplay toolCall={subCall} {isLive} />
+        <ToolCallDisplay toolCall={subCall} {isLive} {awaitsRecord} />
       {/each}
     </div>
   {/if}

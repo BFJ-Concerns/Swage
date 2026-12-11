@@ -667,7 +667,7 @@
             {#if part.type === "tool_calls"}
               <div class="tool-calls-history">
                 {#each part.calls as toolCall, call (`${call}:${toolCall.call_id}`)}
-                  <ToolCallDisplay {toolCall} isLive={false} />
+                  <ToolCallDisplay {toolCall} isLive={false} awaitsRecord={message.id === undefined} />
                 {/each}
               </div>
             {:else}
@@ -787,7 +787,7 @@
             <!-- isLive is true for calls still running (no result yet), false once done. -->
             <div class="tool-calls-live">
               {#each part.calls as toolCall, call (`${call}:${toolCall.call_id}`)}
-                <ToolCallDisplay {toolCall} isLive={toolCall.status === null} />
+                <ToolCallDisplay {toolCall} isLive={toolCall.status === null} awaitsRecord />
               {/each}
             </div>
           {:else}

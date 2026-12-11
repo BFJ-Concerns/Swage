@@ -1327,6 +1327,34 @@ describe("a reply drawn in the order it happened", () => {
     expect(running).toEqual(recorded);
   });
 
+  it("keeps a finished call's card as tall while it runs as its record makes it", () => {
+    // What later turns receive of a result is the record's to say. Its
+    // line is held open until then, so nothing below the card moves.
+    const lines = (reply: string) => [...document.querySelectorAll(`${reply} .model-delivery`)]
+      .map((line) => line.textContent?.trim() ?? "");
+    const finished = [passage("Reading."), call("read", { status: "success" })];
+
+    mountWith([], makeStreamingStore([], true, null, "", [
+      ...finished, call("running", { status: null, result: null }),
+    ]));
+    expect(lines(".message.streaming")).toEqual([""]);
+    unmount(component!);
+
+    const settled = { ...makeAssistantMessage("Reading."), id: undefined, parts: finished };
+    mountWith([settled], makeStreamingStore());
+    expect(lines(".message.assistant")).toEqual([""]);
+    unmount(component!);
+
+    const recorded = [passage("Reading."), call("read", { status: "success", model_replay_truncated: false })];
+    mountWith([{ ...makeAssistantMessage("Reading."), id: "recorded-reply", parts: recorded }], makeStreamingStore());
+    expect(lines(".message.assistant")).toEqual(["Later turns receive the full result."]);
+    unmount(component!);
+
+    // A recorded call the record gives no such line is drawn without one.
+    mountWith([{ ...makeAssistantMessage("Reading."), id: "recorded-reply", parts: finished }], makeStreamingStore());
+    expect(lines(".message.assistant")).toEqual([]);
+  });
+
   it("says how a reply's turn ended after its last call", () => {
     mountWith(
       [{
