@@ -311,7 +311,7 @@ fn a_recorded_tool_output_directory_is_taken_only_among_the_managed_ones() {
     let scope = swage_core::ScopeLocation::topic("notes");
     let session_id = Uuid::new_v4();
     let own = managed_scratch_workspace(root, &scope, session_id);
-    let sender = managed_scratch_workspace(root, &scope, Uuid::new_v4());
+    let name = format!("{DELEGATED_TOOL_OUTPUT_PREFIX}{}", Uuid::new_v4());
     let read = |recorded: &str| {
         session_tool_output_directory(
             root,
@@ -321,13 +321,16 @@ fn a_recorded_tool_output_directory_is_taken_only_among_the_managed_ones() {
         )
     };
 
-    assert_eq!(read(&sender.to_string_lossy()), sender);
+    assert_eq!(read(&name), own.parent().unwrap().join(&name));
     assert_eq!(
         session_tool_output_directory(root, &scope, session_id, None),
         own
     );
     for elsewhere in [
         "/elsewhere".to_owned(),
+        managed_scratch_workspace(root, &scope, Uuid::new_v4())
+            .to_string_lossy()
+            .into_owned(),
         own.join("nested").to_string_lossy().into_owned(),
         own.parent()
             .unwrap()

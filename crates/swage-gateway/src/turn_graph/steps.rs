@@ -219,6 +219,10 @@ pub(crate) async fn record_step(
         "notice": notice,
         "result": result,
     });
+    if record.site == swage_protocol::client::turn_graph::TurnSlot::ModelCall.as_str() {
+        super::model_call::strip_recorded_result_image_data(&mut metadata["input"]);
+        super::model_call::strip_recorded_result_image_data(&mut metadata["result"]);
+    }
     match secrets {
         Ok(values) => {
             swage_core::secret_masking::mask_json_strings(&mut metadata, &values);
@@ -243,7 +247,35 @@ pub(crate) async fn record_step(
         })
         .await
     {
-        tracing::warn!(%error, "could not record turn graph step");
+        // Reconstructive: the visit explains the turn, whose effects are
+        // recorded separately. Write an explicit gap if the visit is lost.
+        let detail = format!(
+            "{} / {} / revision {}: {error}",
+            record.site, call.step.id, call.graph_revision
+        );
+        if let Err(gap_error) = crate::record_durability::record_reconstruction_gap(
+            state.storage.as_ref(),
+            Some(record.session_id),
+            record.turn_id,
+            "turn graph step",
+            &detail,
+        )
+        .await
+        {
+            tracing::error!(%gap_error, turn_id = %record.turn_id, "could not record the loss of a turn graph step");
+            let message = "The turn's step record could not be saved.".to_owned();
+            if let Some(policy) = record.failures {
+                policy.stop(message.clone());
+            }
+            if let Err(error) = state
+                .storage
+                .record_turn_failure_message(record.turn_id, &message)
+                .await
+            {
+                tracing::error!(%error, turn_id = %record.turn_id, "could not record the turn's step persistence failure");
+            }
+            return Some(message);
+        }
     }
     if let (Some(policy), Some(message)) = (policy, stopped) {
         policy.stop(message);
@@ -768,6 +800,59 @@ impl Drop for PendingStepRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_rejected_step_audit_insert_leaves_an_explicit_gap() {
+        use swage_protocol::client::turn_graph::{TurnSlot, TurnStep};
+        use swage_storage::AuditStore;
+
+        let root = tempfile::tempdir().unwrap();
+        let storage = Arc::new(crate::test_support::MockStorage::new());
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage.clone(),
+            Arc::new(crate::test_support::MockProvider::new(Vec::new())),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            root.path().to_owned(),
+        );
+        storage.fail_audit_writes_of("turn_graph_step");
+        let turn_id = Uuid::new_v4();
+        record_step(
+            &state,
+            StepInvocation {
+                graph_revision: 1,
+                step: &TurnStep {
+                    id: "example".into(),
+                    slot: TurnSlot::ToolDispatch,
+                    position: StepPosition::After,
+                    filler: StepFiller::Builtin,
+                    placed_by: None,
+                },
+            },
+            StepRecord {
+                session_id: Uuid::new_v4(),
+                turn_id,
+                site: "tool_dispatch",
+                implementation: None,
+                fallback: None,
+                input: None,
+                failures: None,
+                cancellation: None,
+            },
+            Ok(json!({"result": "done"})),
+        )
+        .await;
+        let events = storage.list_audit_events().await.unwrap();
+        let gap = events
+            .iter()
+            .find(|event| event.event_kind == "turn_record_degraded")
+            .unwrap();
+        assert_eq!(gap.entity_id, turn_id.to_string());
+        assert_eq!(gap.metadata["record"], "turn graph step");
+        assert!(gap.metadata["error"].as_str().unwrap().contains("example"));
+    }
 
     /// A turn stopped while a step's value is being taken — its future
     /// dropped, as a Stop drops a tool's dispatch after a step has saved an

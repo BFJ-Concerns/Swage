@@ -695,6 +695,12 @@ impl GatewayDelegatedContextAssembler {
                 failures: None,
             },
             &model_choices,
+            &super::configuration::session_tool_output_directory(
+                &self.state.config_root,
+                &self.topic.location(),
+                session.id,
+                session.metadata.as_ref(),
+            ),
         );
         Ok(DelegatedAssembly {
             tool_dispatcher: dispatcher,
@@ -1582,6 +1588,9 @@ impl DelegationHandler for GatewayDelegationHandler {
         if let Some(existing) = existing_named_child.as_ref() {
             session_metadata = existing.metadata.clone();
         }
+        let output_owner = existing_named_child
+            .as_ref()
+            .map_or_else(Uuid::new_v4, |child| child.session.id);
         let (mut target_agent_config, mut tool_root) = build_agent_config_for_topic_workspace(
             &self.state,
             target_agent_id.to_string(),
@@ -1598,16 +1607,21 @@ impl DelegationHandler for GatewayDelegationHandler {
             child_provider.as_ref(),
             &mut target_agent_config,
         );
-        // The child's tool output is saved where its configuration puts it,
-        // made before the child's session exists; recorded with the session,
-        // a later turn in the child's conversation reads the images its tools
-        // saved from there.
-        if existing_named_child.is_none()
-            && let Some(directory) = &target_agent_config.tool_output_directory
-        {
+        if existing_named_child.is_none() {
+            let directory = format!(
+                "{}{output_owner}",
+                super::configuration::DELEGATED_TOOL_OUTPUT_PREFIX
+            );
             session_metadata[TOOL_OUTPUT_DIRECTORY_METADATA_KEY] =
-                serde_json::Value::String(directory.to_string_lossy().into_owned());
+                serde_json::Value::String(directory);
         }
+        target_agent_config.tool_output_directory =
+            Some(super::configuration::session_tool_output_directory(
+                &self.state.config_root,
+                &topic.location(),
+                output_owner,
+                Some(&session_metadata),
+            ));
         let mut worktree_owner_id = None;
         let placement = if existing_named_child.is_some() {
             reauthorise_named_child_placement(

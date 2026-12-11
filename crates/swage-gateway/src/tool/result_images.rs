@@ -38,14 +38,11 @@ pub(crate) enum SavedBy {
     /// Those the tool returned, as the call returns; each is saved as
     /// `image-<n>.<ext>`.
     Call,
-    /// Those a step after the call added to its result, once the step has
-    /// run; each is saved as `step-image-<n>.<ext>`. An entry that already
-    /// names a copy among this call's tool output, or says why it has none,
-    /// is left as it is.
-    StepAfterCall,
-    /// Inline data from one step. Each step gets its own file names so
-    /// the copy named in its audit record survives later edits.
-    InlineStep(uuid::Uuid),
+    /// Images introduced by a call hook. Each step has its own file names so
+    /// later steps can replace an image without disturbing its audit record.
+    Hook(Option<uuid::Uuid>),
+    /// Inline images a model-call step introduces into a tool result.
+    ModelStep,
 }
 
 /// Save each image in `result` among the call's tool output, and name it
@@ -62,26 +59,33 @@ pub(crate) async fn save_result_images(
         .absolute
         .parent()
         .map(|directory| std::path::absolute(directory).unwrap_or(directory.to_owned()));
-    let settled = |entry: &serde_json::Map<String, Value>| {
-        if matches!(by, SavedBy::InlineStep(_)) {
-            return !entry.contains_key("data");
+    let settled = |entry: &serde_json::Map<String, Value>| match by {
+        SavedBy::Call => false,
+        SavedBy::ModelStep => !entry.contains_key("data"),
+        SavedBy::Hook(_) => {
+            !entry.contains_key("data")
+                && (entry.contains_key("not_attached")
+                    || (entry.contains_key("media_type")
+                        && entry
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .zip(call_output.as_deref())
+                            .is_some_and(|(path, output)| {
+                                std::path::Path::new(path).strip_prefix(output).is_ok_and(
+                                    |relative| {
+                                        relative.components().all(|component| {
+                                            matches!(component, std::path::Component::Normal(_))
+                                        })
+                                    },
+                                )
+                            })))
         }
-        by == SavedBy::StepAfterCall
-            && (entry.contains_key("not_attached")
-                || (!entry.contains_key("data")
-                    && entry.contains_key("media_type")
-                    && entry
-                        .get("path")
-                        .and_then(Value::as_str)
-                        .zip(call_output.as_deref())
-                        .is_some_and(|(path, output)| {
-                            std::path::Path::new(path).starts_with(output)
-                        })))
     };
     let stem = match by {
         SavedBy::Call => "image".to_owned(),
-        SavedBy::StepAfterCall => "step-image".to_owned(),
-        SavedBy::InlineStep(id) => format!("step-image-{id}"),
+        SavedBy::Hook(None) => "step-image".to_owned(),
+        SavedBy::Hook(Some(id)) => format!("step-image-{id}"),
+        SavedBy::ModelStep => "model-step-image".to_owned(),
     };
     for (index, source) in result_image_sources_except(result, settled) {
         let bytes = match source {

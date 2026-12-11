@@ -338,11 +338,11 @@ pub(super) fn managed_scratch_workspace(
         .join(session_id.to_string())
 }
 
-/// The directory a session's tool output is saved under: the one recorded
-/// when the session was opened (a delegated child's, made before its session
-/// existed), or the session's own managed scratch directory. A recorded
-/// directory is taken only where it lies among the scope's managed scratch
-/// directories, so a session's record cannot point its output elsewhere.
+pub(super) const DELEGATED_TOOL_OUTPUT_PREFIX: &str = "delegation-";
+
+/// A delegated child receives its own output directory before its session
+/// opens. The stored directory name is relative to the managed root so
+/// reaching the same data root by another path keeps the child's output.
 pub(super) fn session_tool_output_directory(
     config_root: &Path,
     scope: &ScopeLocation,
@@ -353,12 +353,13 @@ pub(super) fn session_tool_output_directory(
     session_metadata
         .and_then(|metadata| metadata.get(TOOL_OUTPUT_DIRECTORY_METADATA_KEY))
         .and_then(serde_json::Value::as_str)
-        .map(PathBuf::from)
         .filter(|recorded| {
-            // The configured root can contain parent components. Only accept
-            // a single normal child of that exact managed directory.
-            recorded.parent() == Some(managed.as_path()) && recorded.file_name().is_some()
+            recorded
+                .strip_prefix(DELEGATED_TOOL_OUTPUT_PREFIX)
+                .is_some_and(|id| Uuid::parse_str(id).is_ok() && id.len() == 36)
         })
+        .map(|name| managed.join(name))
+        // A legacy delegated path may have been shared with siblings.
         .unwrap_or_else(|| managed.join(session_id.to_string()))
 }
 

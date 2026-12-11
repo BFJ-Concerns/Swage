@@ -1735,6 +1735,10 @@ async fn coordinate_turn(
             failures: step_failures.as_ref(),
         },
         &model_choices,
+        agent_config
+            .tool_output_directory
+            .as_deref()
+            .unwrap_or(&agent_config.working_directory),
     );
     let agent_handle = launch_turn_runtime(
         state,

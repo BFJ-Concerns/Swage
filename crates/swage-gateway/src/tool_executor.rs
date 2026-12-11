@@ -565,7 +565,12 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
 
     /// Save an image a step after the call added to its result as one the
     /// tool returned is saved, read with the same file access.
-    async fn settle_hooked_result(&self, result: &mut Value, ctx: &dyn ToolContext) {
+    async fn settle_hooked_result(
+        &self,
+        result: &mut Value,
+        ctx: &dyn ToolContext,
+        step: Option<uuid::Uuid>,
+    ) {
         if result
             .get(swage_tool::result_images::RESULT_IMAGES_FIELD)
             .is_none_or(|images| !images.is_array())
@@ -577,7 +582,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             result,
             &gateway_ctx,
             self.call_place(),
-            crate::tool::result_images::SavedBy::StepAfterCall,
+            crate::tool::result_images::SavedBy::Hook(step),
         )
         .await;
     }
@@ -805,12 +810,12 @@ mod tests {
             &self,
             tool_name: &str,
             params: Value,
+            _stop: Option<&swage_tool::call_stop::CallStop>,
         ) -> Result<ToolCallResult, SandboxError> {
             *self.last_call.lock().await = Some((tool_name.to_owned(), params.clone()));
 
             match &*self.response.lock().await {
                 MockResponse::Success(output) => Ok(ToolCallResult {
-            _stop: Option<&swage_tool::call_stop::CallStop>,
                     output: output.clone(),
                     duration_ms: 0,
                     error: None,
@@ -1331,6 +1336,7 @@ mod tests {
             _tool_name: &str,
             mut output: swage_tool::output::ToolOutput,
             _ctx: &dyn ToolContext,
+            _strategy: Option<&dyn ToolExecutionStrategy>,
         ) -> swage_tool::output::ToolOutput {
             let images = output.result["images"].as_array_mut().unwrap();
             images.extend(self.0.as_array().unwrap().iter().cloned());
