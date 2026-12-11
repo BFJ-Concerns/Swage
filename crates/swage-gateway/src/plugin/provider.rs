@@ -474,12 +474,10 @@ pub async fn discover_models(
             body: swage_provider::http::failure_text(response, base_url).await?,
         });
     }
-    let listing: Value = response.json().await.map_err(|error| {
-        swage_provider::call_wrapper::stopped_in(&error).map_or_else(
-            || ProviderError::InvalidResponse(format!("the model listing was not JSON: {error}")),
-            Into::into,
-        )
-    })?;
+    let listing: Value = swage_provider::http::reply_json(response, base_url, |error| {
+        ProviderError::InvalidResponse(format!("the model listing was not JSON: {error}"))
+    })
+    .await?;
     match serving
         .runtime
         .provider_models(&serving.declaration.name, &listing, serving.host()?)
