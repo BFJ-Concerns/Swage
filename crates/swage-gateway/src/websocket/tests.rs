@@ -1522,8 +1522,8 @@ async fn a_duplicate_socket_receives_the_reason_over_the_websocket() {
     let (a, b) = tokio::join!(observe(&mut first), observe(&mut second));
     assert!(
         matches!((&a, &b),
-            (ServerEvent::Subscribed { .. }, ServerEvent::Error { code, .. })
-            | (ServerEvent::Error { code, .. }, ServerEvent::Subscribed { .. })
+            (ServerEvent::Attached { .. }, ServerEvent::Error { code, .. })
+            | (ServerEvent::Error { code, .. }, ServerEvent::Attached { .. })
             if code == "already_connected"
         ),
         "{a:?}, {b:?}"

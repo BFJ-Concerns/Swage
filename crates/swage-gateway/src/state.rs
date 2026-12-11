@@ -57,10 +57,80 @@ impl ApprovalWaiter {
     }
 }
 
+/// A session's attached views and the turn it is running, as they were told
+/// of it.
 #[derive(Default)]
 pub(crate) struct SessionListeners {
     senders: Vec<mpsc::UnboundedSender<ServerEvent>>,
-    turn_started: Option<ServerEvent>,
+    running_turn: Option<RunningTurn>,
+}
+
+/// What a session's views have been sent since its running turn opened, in
+/// the order sent: what a view attached now is sent first, so that it holds
+/// the turn from its start. Consecutive pieces of text are kept as one.
+struct RunningTurn {
+    turn_id: Uuid,
+    frames: Vec<ServerEvent>,
+}
+
+impl RunningTurn {
+    fn keep(&mut self, event: &ServerEvent) {
+        if let (Some(ServerEvent::Token { content: kept }), ServerEvent::Token { content }) =
+            (self.frames.last_mut(), event)
+        {
+            kept.push_str(content);
+        } else {
+            self.frames.push(event.clone());
+        }
+    }
+
+    /// Whether `event` is this turn's closing frame. A turn that failed in
+    /// its runtime says so in an `error` frame, which names no turn and so
+    /// closes none: that turn's frames are kept until its events have all
+    /// been sent ([`AppState::finish_turn_events`]).
+    fn closed_by(&self, event: &ServerEvent) -> bool {
+        match event {
+            ServerEvent::TurnComplete { turn_id, .. }
+            | ServerEvent::OutputSchemaFailed { turn_id, .. }
+            | ServerEvent::TurnFailed { turn_id, .. }
+            | ServerEvent::TurnInterrupted { turn_id, .. }
+            | ServerEvent::Cancelled { turn_id } => *turn_id == self.turn_id,
+            _ => false,
+        }
+    }
+}
+
+/// The two periods a view's socket is kept alive by
+/// ([`swage_protocol::client::websocket`], *Liveness*).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ViewLiveness {
+    pub(crate) heartbeat_interval: std::time::Duration,
+    pub(crate) silence_limit: std::time::Duration,
+}
+
+impl Default for ViewLiveness {
+    fn default() -> Self {
+        use swage_protocol::client::websocket::{
+            DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_SILENCE_LIMIT_MS,
+        };
+        Self {
+            heartbeat_interval: std::time::Duration::from_millis(DEFAULT_HEARTBEAT_INTERVAL_MS),
+            silence_limit: std::time::Duration::from_millis(DEFAULT_SILENCE_LIMIT_MS),
+        }
+    }
+}
+
+impl ViewLiveness {
+    /// How long the gateway hears nothing from a view before it releases
+    /// the view's hold on its conversation.
+    pub(crate) fn gateway_silence_limit(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(
+            swage_protocol::client::websocket::gateway_silence_limit_ms(
+                self.heartbeat_interval.as_millis() as u64,
+                self.silence_limit.as_millis() as u64,
+            ),
+        )
+    }
 }
 
 /// Shared application state available to all route handlers via axum's `State` extractor.
@@ -115,8 +185,11 @@ pub struct AppState {
     /// Set of session_ids that currently have an active WebSocket connection.
     /// Prevents duplicate connections to the same conversation.
     pub active_connections: Arc<AsyncMutex<HashSet<Uuid>>>,
-    /// Open views and the queue-start event they may need on connection.
+    /// Each session's attached views and the frames of its running turn.
     pub(crate) session_listeners: Arc<AsyncMutex<HashMap<Uuid, SessionListeners>>>,
+    /// How often a view's socket is sent a heartbeat and how long it may
+    /// stay silent.
+    pub(crate) view_liveness: ViewLiveness,
     /// Dispatch pipeline: resolves tool lookups, permission checks, rate limiting,
     /// schema validation, execution, and leak detection for every tool call.
     pub tool_dispatcher: Arc<ToolDispatcher>,
@@ -401,6 +474,7 @@ impl AppState {
             active_workflow_workers: Arc::new(Mutex::new(HashMap::new())),
             active_connections: Arc::new(AsyncMutex::new(HashSet::new())),
             session_listeners: Arc::new(AsyncMutex::new(HashMap::new())),
+            view_liveness: ViewLiveness::default(),
             tool_dispatcher: tool_dispatcher.clone(),
             activity_tracker: Arc::new(ActivityTracker::new()),
             broadcast,
@@ -489,55 +563,93 @@ impl AppState {
         self.restart_required.load(Ordering::SeqCst)
     }
 
-    /// Register a connection's event channel as a listener on a session, so
-    /// turns the connection did not start still reach it.
-    pub async fn listen_to_session(
+    /// Register a test's channel to hear what the session's views are sent
+    /// from now on, without attaching it as a view.
+    #[cfg(test)]
+    pub(crate) async fn listen_to_session(
         &self,
         session_id: Uuid,
         sender: mpsc::UnboundedSender<ServerEvent>,
     ) {
         let mut listeners = self.session_listeners.lock().await;
+        listeners
+            .entry(session_id)
+            .or_default()
+            .senders
+            .push(sender);
+    }
+
+    /// Attach a view to a session: tell it that it holds the conversation
+    /// and on what terms, send it the running turn from its start, and
+    /// register its channel for what follows. One lock covers all three, so
+    /// every frame of the turn reaches the view either inside the replay or
+    /// after it. `channels` are the channels in force on the view's socket.
+    pub async fn attach_view(
+        &self,
+        session_id: Uuid,
+        sender: mpsc::UnboundedSender<ServerEvent>,
+        channels: Vec<String>,
+    ) {
+        let mut listeners = self.session_listeners.lock().await;
         let session = listeners.entry(session_id).or_default();
-        if let Some(event) = &session.turn_started {
-            let _ = sender.send(event.clone());
+        let running = session.running_turn.as_ref();
+        let _ = sender.send(ServerEvent::Attached {
+            channels,
+            heartbeat_interval_ms: self.view_liveness.heartbeat_interval.as_millis() as u64,
+            silence_limit_ms: self.view_liveness.silence_limit.as_millis() as u64,
+            running_turn_id: running.map(|turn| turn.turn_id),
+        });
+        if let Some(turn) = running {
+            let turn_id = turn.turn_id;
+            let _ = sender.send(ServerEvent::TurnReplayStarted { turn_id });
+            for frame in &turn.frames {
+                let _ = sender.send(frame.clone());
+            }
+            let _ = sender.send(ServerEvent::TurnReplayEnded { turn_id });
         }
         session.senders.push(sender);
     }
 
-    /// Deliver an event to every connection open on the session. Keep the
-    /// turn start and listener registration under one lock so a reconnecting
-    /// view can identify its request before it receives live output.
+    /// Deliver an event to every view attached to the session, and keep it
+    /// with the running turn's frames while a turn runs. The same lock
+    /// covers a view's attachment, so a view attached while the turn runs is
+    /// sent each of its frames once.
     pub async fn send_to_session(&self, session_id: Uuid, event: &ServerEvent) {
         let mut listeners = self.session_listeners.lock().await;
         let session = listeners.entry(session_id).or_default();
-        match event {
-            ServerEvent::QueueDrained { .. } | ServerEvent::TurnStarted { .. } => {
-                session.turn_started = Some(event.clone());
+        if let ServerEvent::QueueDrained { turn_id, .. }
+        | ServerEvent::TurnStarted { turn_id, .. } = event
+        {
+            session.running_turn = Some(RunningTurn {
+                turn_id: *turn_id,
+                frames: Vec::new(),
+            });
+        }
+        if let Some(turn) = &mut session.running_turn {
+            if turn.closed_by(event) {
+                session.running_turn = None;
+            } else {
+                turn.keep(event);
             }
-            ServerEvent::TurnComplete { .. }
-            | ServerEvent::OutputSchemaFailed { .. }
-            | ServerEvent::Error { .. }
-            | ServerEvent::TurnFailed { .. }
-            | ServerEvent::TurnInterrupted { .. }
-            | ServerEvent::Cancelled { .. } => session.turn_started = None,
-            _ => {}
         }
         session
             .senders
             .retain(|sender| sender.send(event.clone()).is_ok());
-        if session.senders.is_empty() && session.turn_started.is_none() {
+        if session.senders.is_empty() && session.running_turn.is_none() {
             listeners.remove(&session_id);
         }
     }
 
+    /// The turn has sent its last event: its frames are kept no longer.
     pub(crate) async fn finish_turn_events(&self, session_id: Uuid, turn_id: Uuid) {
         let mut listeners = self.session_listeners.lock().await;
         if let Some(session) = listeners.get_mut(&session_id)
-            && matches!(session.turn_started,
-                Some(ServerEvent::QueueDrained { turn_id: active, .. }
-                    | ServerEvent::TurnStarted { turn_id: active, .. }) if active == turn_id)
+            && session
+                .running_turn
+                .as_ref()
+                .is_some_and(|turn| turn.turn_id == turn_id)
         {
-            session.turn_started = None;
+            session.running_turn = None;
             session.senders.retain(|sender| !sender.is_closed());
             if session.senders.is_empty() {
                 listeners.remove(&session_id);

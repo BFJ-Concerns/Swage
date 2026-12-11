@@ -22,6 +22,8 @@ use tokio::sync::{Mutex, mpsc};
 #[cfg(test)]
 use uuid::Uuid;
 #[cfg(test)]
+mod attach_tests;
+#[cfg(test)]
 mod tests;
 
 pub(crate) mod turn_follow;

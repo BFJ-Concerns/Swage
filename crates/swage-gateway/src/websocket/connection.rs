@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket};
 use axum::{
-    extract::{Path, State, WebSocketUpgrade},
+    extract::{Path, Query, State, WebSocketUpgrade},
     response::{IntoResponse, Response},
 };
 use futures::{SinkExt, StreamExt};
@@ -10,6 +10,7 @@ use tokio::sync::{Mutex, broadcast, mpsc};
 use uuid::Uuid;
 
 use swage_protocol::client::error::ErrorCode;
+use swage_protocol::client::websocket::{ClientEvent, ConversationSocketQuery};
 use swage_storage::store::SecretStore;
 
 use crate::answer_masking::server_event_text;
@@ -67,10 +68,12 @@ pub(crate) async fn check_upgrade_preconditions(
 ///
 /// Missing conversations fail the upgrade. An existing connection refuses
 /// ownership with an error event after the upgrade, then closes the socket
-/// without registering another client.
+/// without registering another client. The query names the channels in force
+/// from the socket's first frame.
 pub async fn ws_handler(
     State(state): State<AppState>,
     Path(session_id): Path<Uuid>,
+    Query(query): Query<ConversationSocketQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
     if let Some(rejection) = check_upgrade_preconditions(&state, session_id).await {
@@ -86,7 +89,7 @@ pub async fn ws_handler(
             return;
         }
         crate::presence::record_client_connected(&state, session_id).await;
-        handle_connection(socket, state, session_id).await;
+        handle_connection(socket, state, session_id, query.channel_names()).await;
     })
 }
 
@@ -109,25 +112,35 @@ async fn refuse_duplicate(mut socket: WebSocket, session_id: Uuid) {
 /// channel to the WebSocket.
 ///
 /// If the client disconnects while a turn is active, the turn continues in the
-/// background and writes its result to storage.
-async fn handle_connection(socket: WebSocket, state: AppState, session_id: Uuid) {
+/// background and writes its result to storage. `channels` are the channel
+/// names the upgrade's query gave.
+async fn handle_connection(
+    socket: WebSocket,
+    state: AppState,
+    session_id: Uuid,
+    channels: Vec<String>,
+) {
     let (mut ws_sink, mut ws_stream) = socket.split();
 
     // Per-connection observability subscription state. Initialised with
     // force_on from config so all events are delivered when the gateway is
     // running in development/debug mode without requiring explicit subscriptions.
-    let subscription = Arc::new(Mutex::new(SubscriptionState::new(
-        state.active_config().runtime.observability.force_on,
-    )));
+    // The channels named at the upgrade are in force before the view is
+    // attached, so they decide what a running turn's replay carries.
+    let mut subscription =
+        SubscriptionState::new(state.active_config().runtime.observability.force_on);
+    let channels = subscription.subscribe(&channels);
+    let subscription = Arc::new(Mutex::new(subscription));
 
     // Subscribe to the server-wide broadcast channel before spawning the
     // forwarding task so no broadcast events (e.g. Shutdown) are missed.
     let bcast_rx = state.broadcast.subscribe();
     // Channel that turn processing uses to send events back to this connection.
     let (tx, rx) = mpsc::unbounded_channel::<ServerEvent>();
-    // A turn no connection owns — one the queue started — reaches this
-    // connection through the same channel: lossless, in order.
-    state.listen_to_session(session_id, tx.clone()).await;
+    // Everything the session's turns send reaches this connection through
+    // the same channel, lossless and in order, after the frame that says the
+    // view holds the conversation and the running turn so far.
+    state.attach_view(session_id, tx.clone(), channels).await;
 
     // Spawn a forwarding task: reads from both the per-turn mpsc channel and
     // the server-wide broadcast channel, writing each event to the WebSocket.
@@ -196,13 +209,35 @@ async fn handle_connection(socket: WebSocket, state: AppState, session_id: Uuid)
         }
     }
 
+    // The gateway says the socket still carries frames at every interval,
+    // and takes a view it has not heard from for its silence limit as gone.
+    let liveness = state.view_liveness;
+    let mut heartbeat = tokio::time::interval_at(
+        tokio::time::Instant::now() + liveness.heartbeat_interval,
+        liveness.heartbeat_interval,
+    );
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_heard = tokio::time::Instant::now();
+
     // Main receive loop: read client messages and dispatch.
     let peer_closed = loop {
         tokio::select! {
             // If the forwarding task exits early (client disconnected), stop reading.
             _ = &mut forward_task => break false,
 
+            _ = heartbeat.tick() => {
+                if last_heard.elapsed() >= liveness.gateway_silence_limit() {
+                    tracing::info!(%session_id, "view fell silent; releasing its conversation");
+                    break false;
+                }
+                let _ = tx.send(ServerEvent::Heartbeat);
+            }
+
             msg = ws_stream.next() => {
+                // Any frame is the view being heard from.
+                if matches!(msg, Some(Ok(_))) {
+                    last_heard = tokio::time::Instant::now();
+                }
                 match msg {
                     None => break false,
                     Some(Err(e)) => {
@@ -210,6 +245,10 @@ async fn handle_connection(socket: WebSocket, state: AppState, session_id: Uuid)
                         break false;
                     }
                     Some(Ok(Message::Close(_))) => break true,
+                    // The view's answer to a heartbeat is no act of the
+                    // person's: it leaves the idle timer and their presence
+                    // as they were.
+                    Some(Ok(Message::Text(text))) if is_heartbeat(text.as_str()) => {}
                     Some(Ok(Message::Text(text))) => {
                         // Only actual messages reset the idle timer —
                         // an open but silent connection does not count.
@@ -244,6 +283,13 @@ async fn handle_connection(socket: WebSocket, state: AppState, session_id: Uuid)
         // to send a second close frame on the already-closing socket.
         let _ = socket.flush().await;
     }
+}
+
+fn is_heartbeat(frame: &str) -> bool {
+    matches!(
+        serde_json::from_str::<ClientEvent>(frame),
+        Ok(ClientEvent::Heartbeat)
+    )
 }
 
 /// Forward the connection's ordered session stream and unrelated broadcasts,
@@ -577,6 +623,69 @@ mod tests {
             .collect();
         assert_eq!(streamed, "the key is [REDACTED_SECRET] and more");
         assert!(frames.iter().any(|event| event["type"] == "subscribed"));
+        assert!(
+            frames
+                .iter()
+                .all(|event| !event.to_string().contains("verifier-canary"))
+        );
+    }
+
+    /// A view attached while a registered value is half written is sent
+    /// its first piece at the end of the replay and the rest live. The
+    /// frame that ends the replay, and a heartbeat after it, release
+    /// nothing: the value reaches the view masked whole.
+    #[tokio::test]
+    async fn the_end_of_a_replay_does_not_split_a_masked_value() {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let (_broadcast_sender, broadcast) = broadcast::channel(4);
+        let (sink, output) = futures::channel::mpsc::unbounded::<Message>();
+        let forwarding = tokio::spawn(forward_events(
+            sink,
+            Uuid::new_v4(),
+            receiver,
+            broadcast,
+            Arc::new(Mutex::new(SubscriptionState::new(false))),
+            store_masking(&["verifier-canary-7F29"]),
+        ));
+        let turn_id = Uuid::new_v4();
+        let token = |content: &str| ServerEvent::Token {
+            content: content.into(),
+        };
+        for event in [
+            ServerEvent::TurnReplayStarted { turn_id },
+            token("the key is verifier-canary-"),
+            ServerEvent::TurnReplayEnded { turn_id },
+            ServerEvent::Heartbeat,
+            token("7F29 and more"),
+            ServerEvent::Shutdown {
+                reason: "test finished".into(),
+            },
+        ] {
+            sender.send(event).unwrap();
+        }
+        forwarding.await.unwrap();
+
+        let frames: Vec<serde_json::Value> = output
+            .filter_map(|message| async move {
+                match message {
+                    Message::Text(text) => Some(serde_json::from_str(&text).unwrap()),
+                    _ => None,
+                }
+            })
+            .collect()
+            .await;
+        let streamed: String = frames
+            .iter()
+            .filter(|event| event["type"] == "token")
+            .map(|event| event["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(streamed, "the key is [REDACTED_SECRET] and more");
+        assert!(
+            frames
+                .iter()
+                .any(|event| event["type"] == "turn_replay_ended")
+        );
+        assert!(frames.iter().any(|event| event["type"] == "heartbeat"));
         assert!(
             frames
                 .iter()

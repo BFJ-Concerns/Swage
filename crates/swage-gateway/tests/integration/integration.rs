@@ -148,13 +148,17 @@ type WsStream = futures::stream::SplitStream<
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
 >;
 
-/// Connect to a conversation's WebSocket endpoint and split into writer/reader.
+/// Attach a view to a conversation and split its socket into writer/reader,
+/// read past the frame that says the view holds the conversation.
 async fn connect_ws(addr: SocketAddr, conversation_id: &str) -> (WsSink, WsStream) {
     let url = format!("ws://{addr}/api/conversations/{conversation_id}/ws");
     let (ws, _) = tokio_tungstenite::connect_async(&url)
         .await
         .expect("WebSocket connection should succeed");
-    ws.split()
+    let (sink, mut stream) = ws.split();
+    let attached = ws_recv(&mut stream).await;
+    assert_eq!(attached["type"], "attached", "{attached}");
+    (sink, stream)
 }
 
 /// Send a JSON payload over the WebSocket.
@@ -1257,7 +1261,13 @@ async fn an_interrupted_turn_keeps_its_tool_calls_after_restart() {
         .find(|m| m["content"] == "write the file")
         .expect("the request stays in the conversation");
     assert_eq!(request["turn_state"], "interrupted", "{body}");
-    let calls = request["tool_calls"].as_array().unwrap();
+    let calls: Vec<&Value> = request["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|part| part["type"] == "tool_call")
+        .map(|part| &part["call"])
+        .collect();
     let status_of = |call_id: &str| {
         calls
             .iter()

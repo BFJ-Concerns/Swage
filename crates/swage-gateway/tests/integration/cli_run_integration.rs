@@ -196,9 +196,21 @@ async fn run_exits_with_the_recorded_admission_refusal() {
         let mut view = GatewayWebSocket::connect(&url, conversation.id)
             .await
             .unwrap();
+        // It is told the turn runs and sent it from its opening.
+        let ServerEvent::Attached {
+            running_turn_id: Some(running),
+            ..
+        } = view.next_event().await.unwrap().unwrap()
+        else {
+            panic!("the view attaches while the CLI's turn runs");
+        };
         assert!(matches!(
             view.next_event().await.unwrap().unwrap(),
-            ServerEvent::TurnStarted { .. }
+            ServerEvent::TurnReplayStarted { turn_id } if turn_id == running
+        ));
+        assert!(matches!(
+            view.next_event().await.unwrap().unwrap(),
+            ServerEvent::TurnStarted { turn_id, .. } if turn_id == running
         ));
         hook.proceed.cancel();
 
