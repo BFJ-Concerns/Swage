@@ -1023,11 +1023,13 @@ answered or the turn is cancelled.
 
 A question its turn was stopped before it was answered is settled
 `Expired` with a reason saying who stopped it. The person's Stop
-(`turn::cancel_turn`) cancels the turn's token and then, still holding the
-session's turn slot, writes "stopped by the person" to each pending
-question owned by that turn (`record_questions_stopped`, owner
-`QuestionOwner::Turn(turn_id)`). A reason already written is kept:
-`update_approval_state` changes only a pending row. Where nothing else
+(`turn::cancel_turn`), holding the session's turn slot, writes "stopped by
+the person" to each pending question owned by that turn
+(`record_questions_stopped`, owner `QuestionOwner::Turn(turn_id)`) and only
+then cancels the turn's token, so each question's one change of state, and
+the audit event it raises, carries the reason that ended it. A reason
+already written is kept: `record_turn_questions_stopped` and
+`update_approval_state` change only a pending row. Where nothing else
 wrote one (a delegation's cancel, shutdown, or a Stop whose listing or
 write of the questions failed, which is logged and not retried), the
 agent's approval gate writes `TURN_STOPPED_REASON` ("its turn was stopped
@@ -4172,8 +4174,9 @@ masked, as written or with JSON escapes standing for their characters
 (`call_wrapper::credential_values`, `redact`): credential headers, the
 address's user and password as written and decoded, and
 `address_credentials` of the configured address `send` is given — each
-query value, and each path segment that is not one of the providers' route
-words (`ROUTE_WORDS`: `deployments`, `completions` and the like), of at
+query value, and each path segment that does not read as words
+(`reads_as_words`: letters joined by `-`, `_` or `.`, none longer than
+`LONGEST_PATH_WORD` (15) bytes, as `deployments` or `my-deployment`), of at
 least `SHORTEST_MASKED` (8) bytes —
 which `request_destination`, `failure_text`, a successful reply's JSON
 (`http::reply_json`), each streamed event's name and data
@@ -4200,9 +4203,11 @@ request waits on a new connection, holds one, or was answered with a
 redirect; a request that reached an endpoint stays sent whatever a later
 hop does, and one that takes a connection the client already held counts
 as having left; that policy alone decides whether a 307 or 308 goes on),
-with the body a wrapper replaced it with (`as_sent`). A vetoed or withdrawn request, or one whose
-address never resolved or whose endpoint refused the connection, is never
-recorded as sent: a streaming adapter that fails before its request left
+with the body a wrapper replaced it with (`as_sent`). A vetoed request,
+one withdrawn before it left, or one whose address never resolved or whose
+endpoint refused the connection, is never recorded as sent; one withdrawn
+after it reached an endpoint is stopped as sent (`SendError::Withdrawn`
+with `sent: true`), and no later redirect is followed for it: a streaming adapter that fails before its request left
 says so with `StreamChunk::ProviderRequestNotSent`
 (`call_wrapper::StreamDeparture`), and the retry layer records that attempt
 as not sent. The inspector shows a rewritten request as it left.
@@ -4262,7 +4267,9 @@ under a wrapper follows no redirect (`http::under_wrapper`, applied by
 is read within a two-second deadline (`http::failure_text`), wrapped or
 not. Once a stream's provider has given its last word (`[DONE]`,
 `message_stop`, `response.completed`/`incomplete`/`failed`, a Gemini
-finish reason), `http::end_reply` settles it: unwrapped at once; wrapped
+finish reason), `http::end_reply` settles it: unwrapped, as soon as the
+adapter's own read has ended (at once, save for the read on past the
+finish that Chat Completions and Gemini make, below); wrapped
 (a reply a `ReplyReader` reads, `WrappedReply`), after reading the rest of
 the body for up to `WRAPPED_END_LIMIT` (ten seconds) when the reply
 finished, or `FAILURE_DRAIN_LIMIT` (two seconds) when the adapter already
