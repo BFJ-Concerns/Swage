@@ -496,6 +496,19 @@ mod tests {
 
         child.kill().unwrap();
         child.wait().unwrap();
-        DataRootLock::acquire(&root).expect("released when the child exits");
+        // Any process this test binary forks while the hold is open shares
+        // the lock until that process execs, which closes it. Under a full
+        // threaded run another test's fork can still be on its way to exec
+        // here, so the root is released once those copies close too.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match DataRootLock::acquire(&root) {
+                Ok(_) => break,
+                Err(refused) if std::time::Instant::now() >= deadline => {
+                    panic!("released when the child exits: {refused:?}")
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+        }
     }
 }
