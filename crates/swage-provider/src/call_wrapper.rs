@@ -141,6 +141,10 @@ pub trait ReplyReader: Send {
     async fn part_accepted(&mut self) -> Result<(), CallStopped> {
         Ok(())
     }
+
+    /// The transport refused the last part: none of what the reader answered
+    /// for it reaches the adapter. Settled before the call's end is.
+    async fn part_refused(&mut self) {}
 }
 
 /// A call a wrapper stopped, with the wrapper's reason.
@@ -1275,13 +1279,18 @@ impl ReplyBody {
     async fn halted(&mut self, halt: Halt) -> Failure {
         let (cause, stop) = match halt {
             Halt::Stopped(stop) => (EndCause::Stopped(stop.reason.clone()), stop),
-            Halt::Refused(stop) => (
-                EndCause::Refused {
-                    reason: stop.reason.clone(),
-                    target: RewriteTarget::ReplyBody,
-                },
-                stop,
-            ),
+            Halt::Refused(stop) => {
+                if let Some(reader) = &mut self.reader {
+                    reader.part_refused().await;
+                }
+                (
+                    EndCause::Refused {
+                        reason: stop.reason.clone(),
+                        target: RewriteTarget::ReplyBody,
+                    },
+                    stop,
+                )
+            }
         };
         self.watched.over(cause).await;
         Failure::from(stop)

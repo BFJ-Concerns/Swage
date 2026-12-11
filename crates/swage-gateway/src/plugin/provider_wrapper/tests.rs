@@ -1300,6 +1300,11 @@ async fn a_reply_rewrite_a_later_wrapper_stops_stays_in_the_record() {
     let stopped = events(&storage, STOPPED_EVENT).await;
     assert_eq!(stopped.len(), 1, "{stopped:?}");
     assert_eq!(stopped[0].entity_id, "refusing-calls");
+    assert_eq!(
+        stopped[0].metadata["reason"], "Not this reply.",
+        "{:?}",
+        stopped[0].metadata
+    );
     let proposed = events(&storage, REPLY_PROPOSED_EVENT).await;
     assert_eq!(proposed.len(), 1, "{proposed:?}");
     assert_eq!(proposed[0].entity_id, "marking-calls");

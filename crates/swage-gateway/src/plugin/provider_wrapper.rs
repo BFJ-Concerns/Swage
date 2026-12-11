@@ -1254,8 +1254,7 @@ impl WrappedCallState {
 impl Drop for WrappedCallState {
     fn drop(&mut self) {
         let mut events = std::mem::take(&mut self.decided);
-        // A rewrite the transport refused, or one a caller went away
-        // before accepting, was never passed on.
+        // A rewrite a caller went away before accepting was never passed on.
         events.extend(self.take_proposed_rewrites());
         let record = Arc::clone(&self.record);
         if !self.watched && !record.settled.swap(true, Ordering::SeqCst) {
@@ -1391,6 +1390,11 @@ impl ReplyReader for WrappedCallState {
                 reason: audit_failure(),
             })
         }
+    }
+
+    async fn part_refused(&mut self) {
+        let proposed = self.take_proposed_rewrites();
+        self.record.write(proposed).await;
     }
 }
 

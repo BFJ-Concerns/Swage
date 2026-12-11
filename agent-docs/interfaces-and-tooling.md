@@ -2723,7 +2723,9 @@ each wrapper's reply rewrites one `provider_call_reply_rewritten`
 A rewrite no acceptance followed — a wrapper further on stopped the part,
 or `read_body_part` refused it — records the same shape as
 `provider_call_reply_rewrite_proposed` (`WrappedCallState::read`'s error
-arm writes it ahead of the stop; its `Drop` writes what a refusal left).
+arm writes it ahead of the stop; `ReplyReader::part_refused`, awaited
+before `AttemptWatch::over`, writes what a refusal left; `Drop` writes
+what a caller that went away left).
 Each stop records `provider_call_stopped` (`stopped_at` `request`,
 `dispatch` or `reply`, `reason`). `AttemptWatch::over` is told once how
 the attempt ended (`EndCause`): a rewrite `send` refused (a protected
