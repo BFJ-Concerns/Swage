@@ -1100,9 +1100,16 @@ impl GeminiStream {
     /// else of it: the reply was settled at its finish. An event that is
     /// not a reply's shape reports none.
     fn read_trailing_usage(&mut self, data: &str) {
-        if let Ok(GenerateContentResponse {
+        /// The usage an event reports, read without the rest of it, so that
+        /// a part of the event this adapter does not take cannot lose it.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct TrailingUsage {
+            #[serde(default)]
+            usage_metadata: Option<UsageMetadata>,
+        }
+        if let Ok(TrailingUsage {
             usage_metadata: Some(usage),
-            ..
         }) = serde_json::from_str(data)
         {
             self.usage = Some((&usage).into());
@@ -1364,32 +1371,27 @@ impl LlmProvider for GoogleProvider {
             };
             let mut forwarded = crate::provider::ReportedUsage::default();
             let mut saw_output = false;
-            // Set at the finish reason, the provider's last word: what
-            // follows it is read until then for the usage it reports, and
-            // nothing in it undoes the reply.
-            let mut settles_by = None;
-            let mut held_open = false;
+            // Heard at the finish reason, the provider's last word: what
+            // follows it is read for a bounded time for the usage it
+            // reports, and nothing in it undoes the reply but a wrapper's
+            // stop, which `stopped` keeps until the provider's own account
+            // of the reply has been given.
+            let mut read_on = crate::http::ReadOn::default();
+            let mut stopped = None;
 
             loop {
-                let next = match settles_by {
-                    None => events.next().await,
-                    Some(deadline) => tokio::time::timeout_at(deadline, events.next())
-                        .await
-                        .unwrap_or_else(|_| {
-                            held_open = true;
-                            None
-                        }),
+                let Some(event) = read_on.next(&mut events).await else {
+                    break;
                 };
-                let Some(event) = next else { break };
                 if matches!(&event, Ok(event) if event.data == crate::http::END_OF_EVENTS) {
                     break;
                 }
-                if settles_by.is_some() {
+                if read_on.has_heard() {
                     match event {
                         Ok(event) => stream.read_trailing_usage(&event.data),
                         Err(error @ ProviderError::CallStopped { .. }) => {
-                            let _ = tx.send(crate::http::failure_chunk(error));
-                            return;
+                            stopped = Some(error);
+                            break;
                         }
                         Err(_) => break,
                     }
@@ -1433,7 +1435,7 @@ impl LlmProvider for GoogleProvider {
                 // A finish reason is the provider's last word: the reply is
                 // settled on it, not on the body's end.
                 if stream.finish_reason.is_some() {
-                    settles_by = Some(tokio::time::Instant::now() + crate::http::WRAPPED_END_LIMIT);
+                    read_on.heard();
                 }
             }
 
@@ -1447,8 +1449,10 @@ impl LlmProvider for GoogleProvider {
                         ..ProviderResponseWitness::default()
                     },
                 ));
-                let _ = tx.send(stream_ended_early("Gemini", saw_output));
-                return;
+                // The rest is read as a known failure's is, for a wrapper's
+                // stop in it.
+                let early = stream_ended_early("Gemini", saw_output);
+                return crate::http::end_reply(&tx, events.as_mut(), early, wrapped).await;
             }
             for kept in stream.take_signed_text() {
                 if tx.send(kept).is_err() {
@@ -1469,15 +1473,14 @@ impl LlmProvider for GoogleProvider {
                     },
                 ));
             }
+            if let Some(stopped) = stopped {
+                let _ = tx.send(crate::http::failure_chunk(stopped));
+                return;
+            }
             let done = StreamChunk::Done {
                 finish_reason: Some(finish_reason),
             };
-            if held_open {
-                // The rest was read for as long as a wrapped reply's end is.
-                let _ = tx.send(done);
-            } else {
-                crate::http::end_reply_by(&tx, events.as_mut(), done, wrapped, settles_by).await;
-            }
+            read_on.end(&tx, events.as_mut(), done, wrapped).await;
         })
     }
 }
@@ -2154,6 +2157,95 @@ mod tests {
             assert!(!call.headers.contains_key("x-goog-api-key"), "{call:?}");
             assert!(!String::from_utf8_lossy(&call.body).contains("test-key"));
         }
+    }
+
+    /// The chunks a wrapped Gemini stream of `frames` gives, under a
+    /// wrapper that stops the reply at its end.
+    async fn stopped_at_the_end(frames: &[&str]) -> Vec<StreamChunk> {
+        let body: String = frames
+            .iter()
+            .map(|frame| format!("data: {}\n\n", frame.replace('\n', "")))
+            .collect();
+        let server = crate::test_support::serve_sse_once(body);
+        let provider = GoogleProvider::from_config(
+            ProviderConfig::new("key", "gemini-test", server.base_url())
+                .with_call_wrapper(Some(std::sync::Arc::new(crate::test_support::StopsAtEnd))),
+        );
+        let chunks = provider
+            .stream(CompletionRequest {
+                effort: None,
+                messages: vec![ChatMessage::new(Role::User, "Go")],
+                model: None,
+                max_tokens: None,
+                temperature: None,
+                stop_sequences: None,
+                metadata: None,
+                tool_definitions: vec![],
+            })
+            .collect()
+            .await;
+        drop(server);
+        chunks
+    }
+
+    /// A wrapper's stop met while the rest of a finished reply is read
+    /// ends the call, and the provider's own reason for the finish is still
+    /// given ahead of it.
+    #[tokio::test]
+    async fn a_stop_after_the_finish_keeps_the_providers_reason() {
+        let chunks = stopped_at_the_end(&[
+            r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"Hi"}]},
+                "finishReason":"STOP","finishMessage":"The reply was complete."}]}"#,
+            r#"{"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1}}"#,
+        ])
+        .await;
+        let reason = chunks.iter().position(|chunk| {
+            matches!(chunk,
+            StreamChunk::ProviderResponseWitness(witness)
+                if witness.stop_reason.as_deref() == Some("The reply was complete."))
+        });
+        let stopped = chunks.iter().position(|chunk| {
+            matches!(chunk,
+            StreamChunk::ProviderCallStopped { message, .. }
+                if message.contains(crate::test_support::StopsAtEnd::REASON))
+        });
+        assert!(
+            matches!((reason, stopped), (Some(reason), Some(stopped)) if reason < stopped),
+            "{chunks:?}"
+        );
+        assert_eq!(stopped, Some(chunks.len() - 1), "{chunks:?}");
+        assert!(
+            !chunks
+                .iter()
+                .any(|chunk| matches!(chunk, StreamChunk::Done { .. }))
+        );
+    }
+
+    /// A wrapped stream that ends before its finish reason is read on as a
+    /// known failure's is, so a wrapper's stop at its end ends the call.
+    #[tokio::test]
+    async fn a_stop_after_an_early_end_ends_the_call() {
+        let chunks = stopped_at_the_end(&[
+            r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"Hi"}]}}]}"#,
+        ])
+        .await;
+        assert!(
+            matches!(chunks.last(), Some(StreamChunk::ProviderCallStopped { message, .. })
+                if message.contains(crate::test_support::StopsAtEnd::REASON)),
+            "{chunks:?}"
+        );
+    }
+
+    /// Usage after the finish reason is kept though a part of its event
+    /// that the adapter does not take cannot be read.
+    #[tokio::test]
+    async fn trailing_usage_survives_a_part_it_does_not_take() {
+        let mut stream = GeminiStream::default();
+        stream.read_trailing_usage(
+            r#"{"candidates":"not a list","usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":2}}"#,
+        );
+        let usage = stream.usage.expect("the usage is kept");
+        assert_eq!((usage.input_tokens, usage.output_tokens), (7, 2));
     }
 
     #[test]

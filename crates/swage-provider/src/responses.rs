@@ -1116,11 +1116,14 @@ async fn forward_responses_stream(
             }
         }
     }
-    let _ = tx.send(if witness.has_content() {
+    // An end before the provider's last word is a known failure, and the
+    // rest is read as one's is, for a wrapper's stop in it.
+    let early = if witness.has_content() {
         stream_ended_early("Responses", true)
     } else {
         output.anomaly("Responses")
-    });
+    };
+    crate::http::end_reply(&tx, sse_stream.as_mut(), early, wrapped).await;
 }
 
 /// The provider's account of a Responses reply, without its content: the
@@ -2423,6 +2426,49 @@ mod tests {
                 Some(StreamChunk::Error { .. } | StreamChunk::ProviderAnomaly { .. })
             ));
         }
+    }
+
+    /// A wrapped stream whose `[DONE]` comes before the provider's last
+    /// word is read on as a known failure's is, so a wrapper's stop in what
+    /// follows ends the call in place of the early end.
+    #[tokio::test]
+    async fn a_wrappers_stop_after_an_early_done_ends_the_call() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        forward_responses_stream(
+            StreamResponseMetadata {
+                wrapped: true,
+                status: 200,
+                request_id: None,
+            },
+            local_provider_config().reasoning_origin(ADAPTER, "gpt-test"),
+            futures::stream::iter(vec![
+                Ok(item_event(
+                    "response.output_item.added",
+                    0,
+                    serde_json::json!({"type": "message", "id": "msg_1", "content": []}),
+                )),
+                Ok(SseEvent {
+                    event_type: None,
+                    data: crate::http::END_OF_EVENTS.to_owned(),
+                }),
+                Err(ProviderError::CallStopped {
+                    provider: "openai".to_owned(),
+                    reason: "stopped at the reply's end".to_owned(),
+                    sent: true,
+                }),
+            ]),
+            tx,
+        )
+        .await;
+        let mut chunks = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            chunks.push(chunk);
+        }
+        assert!(
+            matches!(chunks.last(), Some(StreamChunk::ProviderCallStopped { message, .. })
+                if message.contains("stopped at the reply's end")),
+            "{chunks:?}"
+        );
     }
 
     /// A reply cut off part-way through an item still shows the item and

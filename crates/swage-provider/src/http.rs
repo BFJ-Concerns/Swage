@@ -556,6 +556,62 @@ pub(crate) async fn end_reply_by(
     let _ = tx.send(terminal);
 }
 
+/// The read of a stream that goes on past its provider's last word, for an
+/// adapter whose provider can say more after it — usage, and on Chat
+/// Completions the finished choice's late reasoning. Until the last word is
+/// [`heard`](Self::heard) the stream is read as it comes; from it, no later
+/// than [`WRAPPED_END_LIMIT`] after, so that reading on never holds a reply
+/// open longer than a wrapped reply's end is read.
+#[derive(Default)]
+pub(crate) struct ReadOn {
+    settles_by: Option<tokio::time::Instant>,
+    /// The bound passed while the stream was still open.
+    held_open: bool,
+}
+
+impl ReadOn {
+    /// The stream's next item; `None` at its end, or once the bound set at
+    /// the last word has passed.
+    pub(crate) async fn next<S: Stream + Unpin>(&mut self, events: &mut S) -> Option<S::Item> {
+        match self.settles_by {
+            None => events.next().await,
+            Some(deadline) => tokio::time::timeout_at(deadline, events.next())
+                .await
+                .unwrap_or_else(|_| {
+                    self.held_open = true;
+                    None
+                }),
+        }
+    }
+
+    /// The provider has given its last word; the first time sets the bound.
+    pub(crate) fn heard(&mut self) {
+        self.settles_by
+            .get_or_insert_with(|| tokio::time::Instant::now() + WRAPPED_END_LIMIT);
+    }
+
+    pub(crate) fn has_heard(&self) -> bool {
+        self.settles_by.is_some()
+    }
+
+    /// Settle the reply on `terminal` as [`end_reply_by`] does, reading
+    /// what remains of `events` no later than the bound set at the last
+    /// word, and none of it where that bound has already passed.
+    pub(crate) async fn end(
+        self,
+        tx: &tokio::sync::mpsc::UnboundedSender<StreamChunk>,
+        events: impl Stream<Item = Result<SseEvent, ProviderError>> + Unpin,
+        terminal: StreamChunk,
+        wrapped: bool,
+    ) {
+        if self.held_open {
+            let _ = tx.send(terminal);
+        } else {
+            end_reply_by(tx, events, terminal, wrapped, self.settles_by).await;
+        }
+    }
+}
+
 /// How long a wrapped reply is read on after the provider's final event,
 /// for its wrappers to reach the body's end.
 pub(crate) const WRAPPED_END_LIMIT: Duration = Duration::from_secs(10);

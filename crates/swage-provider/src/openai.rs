@@ -1651,21 +1651,12 @@ impl LlmProvider for OpenAiProvider {
             let mut usage = crate::provider::ReportedUsage::default();
 
             let mut ended = false;
-            // Set at the finish event, the provider's last word: what follows
-            // it — usage, [DONE] — is read until then, and nothing in it
-            // undoes the reply.
-            let mut settles_by = None;
-            let mut held_open = false;
+            // Heard at the finish event, the provider's last word: what
+            // follows it — late reasoning, usage, [DONE] — is read for a
+            // bounded time, and nothing in it undoes the reply.
+            let mut read_on = crate::http::ReadOn::default();
             let terminal = 'events: loop {
-                let next = match settles_by {
-                    None => sse_stream.next().await,
-                    Some(deadline) => tokio::time::timeout_at(deadline, sse_stream.next())
-                        .await
-                        .unwrap_or_else(|_| {
-                            held_open = true;
-                            None
-                        }),
-                };
+                let next = read_on.next(&mut sse_stream).await;
                 let chunks = match next {
                     // The provider's last word: the rest of the body is
                     // read in settling the reply, and a later failure to
@@ -1706,9 +1697,7 @@ impl LlmProvider for OpenAiProvider {
                     match chunk {
                         StreamChunk::Done { .. } => {
                             finish = Some(chunk);
-                            settles_by.get_or_insert_with(|| {
-                                tokio::time::Instant::now() + crate::http::WRAPPED_END_LIMIT
-                            });
+                            read_on.heard();
                         }
                         StreamChunk::Error { .. } if finish.is_some() => {
                             for held in reply_pieces(inline_thinking.finish()) {
@@ -1776,19 +1765,9 @@ impl LlmProvider for OpenAiProvider {
             {
                 return;
             }
-            if held_open {
-                // The rest was read for as long as a wrapped reply's end is.
-                let _ = tx.send(terminal);
-            } else {
-                crate::http::end_reply_by(
-                    &tx,
-                    sse_stream.as_mut(),
-                    terminal,
-                    metadata.wrapped,
-                    settles_by,
-                )
+            read_on
+                .end(&tx, sse_stream.as_mut(), terminal, metadata.wrapped)
                 .await;
-            }
         })
     }
 }
@@ -2079,6 +2058,48 @@ mod tests {
 
         let chunks = streamed(&[content_frame(held), finish.into()]).await;
         assert_eq!(reply_of(&chunks), "");
+    }
+
+    /// After the finish event the finished choice's late reasoning and the
+    /// usage still count; content, tool calls, a further finish and a frame
+    /// that cannot be read do not, and none of them ends the read before
+    /// the usage that follows.
+    #[tokio::test]
+    async fn after_the_finish_only_late_reasoning_and_usage_count() {
+        let chunks = streamed(&[
+            content_frame("Answer"),
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n".into(),
+            content_frame(" and more"),
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"late","function":{"name":"try_it","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#.to_owned() + "\n\n",
+            "data: not a frame\n\n".into(),
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"Plan\"}}]}\n\n".into(),
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\n"
+                .into(),
+            "data: [DONE]\n\n".into(),
+        ])
+        .await;
+        assert_eq!(reply_of(&chunks), "Answer");
+        assert_eq!(reasoning_of(&chunks), "Plan");
+        assert!(
+            !chunks
+                .iter()
+                .any(|chunk| matches!(chunk, StreamChunk::ToolUse { .. })),
+            "{chunks:?}"
+        );
+        assert!(
+            chunks.iter().any(|chunk| matches!(chunk,
+                StreamChunk::Usage(usage) if usage.input_tokens == 4 && usage.output_tokens == 2)),
+            "{chunks:?}"
+        );
+        assert!(
+            matches!(
+                chunks.last(),
+                Some(StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Stop)
+                })
+            ),
+            "{chunks:?}"
+        );
     }
 
     #[tokio::test]
