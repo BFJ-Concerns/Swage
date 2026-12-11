@@ -1021,16 +1021,23 @@ impl BrowserTurn {
                 // document but brings no new one for the navigation to
                 // finish on, so the refusal, taken below, ends the wait.
                 let went = tokio::select! {
-                    went = page.navigate_and_wait(&parsed, fragment_frame.map(|frame| &frame.id)) => went,
+                    went = page.navigate_and_wait(&parsed, fragment_frame.map(|frame| &frame.id)) => Some(went),
                     () = refused_during(&page.sites, call.call) => {
                         page.release_abandoned_navigation().await;
-                        Ok(())
+                        None
                     }
                 };
                 page.sites
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .unfinished_navigation = false;
+                if matches!(went, Some(Ok(()))) {
+                    receipt.acknowledged = true;
+                    receipt.navigated = Some(true);
+                    if let Ok(landed) = current_url(&page.page).await {
+                        receipt.observe_url(landed, Some(true), &self.page_secrets(page));
+                    }
+                }
                 page.settle().await;
                 let approved = {
                     let gate = page.sites.lock().unwrap_or_else(|e| e.into_inner());
@@ -1039,7 +1046,7 @@ impl BrowserTurn {
                 // A navigation held on a person's answer can outlast
                 // Chromium's own deadline. Once approved it goes on, and the
                 // timeout is recovered only when a new document has loaded.
-                let recovered = matches!(went, Err(CdpError::Timeout))
+                let recovered = matches!(went, Some(Err(CdpError::Timeout)))
                     && approved
                     && match &previous_frame {
                         Some(frame) => {
@@ -1057,7 +1064,7 @@ impl BrowserTurn {
                     page.refs.clear();
                     return Err(stopped.into_error("browser_navigate", &self.page_secrets(page)).after_execution());
                 }
-                if !recovered {
+                if !recovered && let Some(went) = went {
                     went.map_err(browser_error("browser_navigate", "failed to navigate"))
                         .map_err(|error| mask_browser_error(error, &self.page_secrets(page)))?;
                 }

@@ -775,7 +775,7 @@ async fn failed_and_stopped_navigations_audit_the_request_separately_from_the_pa
         .execute(json!({"url": &requested}), &ctx)
         .await
         .expect_err("the navigation's redirect is refused");
-    let failed = wait_for_navigation_audit(&storage, session.id, "failed").await;
+    let failed = wait_for_navigation_audit(&storage, session.id, "failed", &requested).await;
     assert_eq!(
         failed.summary,
         format!("attempted to open {requested} (failed)")
@@ -790,7 +790,7 @@ async fn failed_and_stopped_navigations_audit_the_request_separately_from_the_pa
         .execute(json!({"url": &within}), &ctx)
         .await
         .unwrap();
-    let completed = wait_for_navigation_audit(&storage, session.id, "completed").await;
+    let completed = wait_for_navigation_audit(&storage, session.id, "completed", &within).await;
     assert_eq!(completed.summary, format!("opened {form}"));
     assert_eq!(completed.metadata["url_requested"], within);
     assert_eq!(completed.metadata["url_after"], form);
@@ -814,8 +814,8 @@ async fn failed_and_stopped_navigations_audit_the_request_separately_from_the_pa
         }
     }
     fixture.release_input.notify_one();
-    let stopped = wait_for_navigation_audit(&storage, session.id, "stopped").await;
     let redacted = requested.replace("fixture-token", swage_core::REDACTED_SECRET);
+    let stopped = wait_for_navigation_audit(&storage, session.id, "stopped", &redacted).await;
     assert_eq!(
         stopped.summary,
         format!("attempted to open {redacted} (stopped)")
@@ -823,6 +823,32 @@ async fn failed_and_stopped_navigations_audit_the_request_separately_from_the_pa
     assert_eq!(stopped.metadata["url_requested"], redacted);
     assert_eq!(stopped.metadata["url_before"], form);
     assert!(stopped.metadata["url_after"].is_null());
+    assert_eq!(stopped.metadata["acknowledged"], false);
+
+    let landing = fixture.url("/landing");
+    {
+        let call = navigate.execute(json!({"url": &landing}), &ctx);
+        tokio::pin!(call);
+        let committed = async {
+            while fixture.landed() < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            // Let the fixture's document load while the call is still
+            // waiting in its one-second page-settling pause.
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        };
+        tokio::select! {
+            result = &mut call => panic!("navigation returned before the settling pause: {result:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(10), committed) => {
+                result.expect("the navigation reached its landing page");
+            }
+        }
+    }
+    let settled = wait_for_navigation_audit(&storage, session.id, "stopped", &landing).await;
+    assert_eq!(settled.metadata["acknowledged"], true);
+    assert_eq!(settled.metadata["navigated"], true);
+    assert_eq!(settled.metadata["url_after"], landing);
+    assert_eq!(settled.summary, format!("opened {landing} (stopped)"));
     host.shutdown().await;
 }
 
@@ -830,6 +856,7 @@ async fn wait_for_navigation_audit(
     storage: &SqliteStorage,
     session: uuid::Uuid,
     outcome: &str,
+    requested: &str,
 ) -> swage_storage::AuditEvent {
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
@@ -838,7 +865,9 @@ async fn wait_for_navigation_audit(
                 .await
                 .expect("read the session audit");
             if let Some(event) = events.into_iter().find(|event| {
-                event.event_kind == "browser_navigate" && event.metadata["outcome"] == outcome
+                event.event_kind == "browser_navigate"
+                    && event.metadata["outcome"] == outcome
+                    && event.metadata["url_requested"] == requested
             }) {
                 break event;
             }

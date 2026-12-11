@@ -72,7 +72,9 @@ impl BrowserAudit {
             format!("attempted to {attempt}")
         };
         let summary_url = match self.tool_name.as_str() {
-            "browser_navigate" if outcome == "completed" => after.or(requested),
+            "browser_navigate" if outcome == "completed" || receipt.acknowledged => {
+                after.or(requested)
+            }
             "browser_navigate" => requested,
             "browser_snapshot" => after,
             _ => before,
