@@ -81,17 +81,15 @@ impl ProviderConfig {
 
 impl PlaintextExposure {
     /// The exposure of a request to `base_url`: a credential travels with it
-    /// — `carries_key`, a user name or password in the base URL itself,
-    /// which the HTTP client sends as basic authentication, or a key in its
-    /// path or query as `call_wrapper::address_credentials` finds one — and
-    /// the URL is `http://` to a host that is not loopback. A base URL that
-    /// does not parse names no host a request could reach, so it exposes
-    /// nothing.
+    /// — `carries_key`, or a key the base URL itself carries
+    /// (`call_wrapper::address_carries_key`): a user name or password, which
+    /// the HTTP client sends as basic authentication, a query value, or a
+    /// key-shaped path segment — and the URL is `http://` to a host that is
+    /// not loopback. A base URL that does not parse names no host a request
+    /// could reach, so it exposes nothing.
     pub fn of_request(base_url: &str, carries_key: bool) -> Option<Self> {
         let url = Url::parse(base_url).ok()?;
-        let url_credential = !url.username().is_empty()
-            || url.password().is_some()
-            || !crate::call_wrapper::address_credentials(base_url).is_empty();
+        let url_credential = crate::call_wrapper::address_carries_key(base_url);
         if !(carries_key || url_credential) || url.scheme() != "http" {
             return None;
         }
@@ -202,10 +200,9 @@ mod tests {
     fn a_key_in_the_address_over_http_is_exposed_without_a_configured_key() {
         for base_url in [
             "http://models.example.com/v1?key=not-a-real-key-at-all",
-            "http://models.example.com/proxy/not-a-real-key-0123/v1",
+            "http://models.example.com/proxy/not0a0real0key0at0all0123/v1",
             "http://models.example.com/v1?api_key=not-real1",
-            "http://models.example.com/proxy/Not-Real1/v1",
-            "http://models.example.com/proxy/abcdefghijklmnop/v1",
+            "http://models.example.com/proxy/sk-NotReal0123456789abcdef/v1",
         ] {
             assert_eq!(
                 ProviderConfig::keyless("model", base_url).plaintext_exposure(),
@@ -216,14 +213,20 @@ mod tests {
                 "{base_url}"
             );
         }
-        assert_eq!(
-            ProviderConfig::keyless(
-                "model",
-                "http://models.example.com/openai/deployments/v1?api-version=1"
-            )
-            .plaintext_exposure(),
-            None
-        );
+        // A route named for its deployment or model carries no key, though
+        // it is masked where it is recorded in case it is one.
+        for base_url in [
+            "http://models.example.com/openai/deployments/v1?api-version=1",
+            "http://models.example.com/deployments/gpt-4o-mini/v1",
+            "http://models.example.com/deployments/llama-3.1-70b-instruct-v2/v1",
+            "http://models.example.com/models/550e8400-e29b-41d4-a716-446655440000/v1",
+        ] {
+            assert_eq!(
+                ProviderConfig::keyless("model", base_url).plaintext_exposure(),
+                None,
+                "{base_url}"
+            );
+        }
     }
 
     #[test]

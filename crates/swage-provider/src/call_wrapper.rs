@@ -823,6 +823,41 @@ pub fn address_credentials(address: &str) -> Vec<String> {
     parts
 }
 
+/// The shortest run of letters and digits, with no separator in it, that a
+/// path segment holds for [`address_carries_key`] to take it for a key.
+const SHORTEST_PATH_KEY: usize = 20;
+
+/// Whether `address` carries a key with every request sent to it: a user
+/// or password, a query value [`address_credentials`] would mask, or a path
+/// segment holding a run of at least [`SHORTEST_PATH_KEY`] letters and
+/// digits, both, with no separator — as a generated key is written. A
+/// route such as `deployments/gpt-4o-mini` is masked where it is recorded,
+/// in case it is a key, but carries none by this reading.
+pub fn address_carries_key(address: &str) -> bool {
+    let Ok(url) = url::Url::parse(address.trim()) else {
+        return false;
+    };
+    let key_shaped = |segment: &str| {
+        segment
+            .split(|character: char| !character.is_ascii_alphanumeric())
+            .any(|run| {
+                run.len() >= SHORTEST_PATH_KEY
+                    && run.bytes().any(|byte| byte.is_ascii_digit())
+                    && run.bytes().any(|byte| byte.is_ascii_alphabetic())
+            })
+    };
+    !url.username().is_empty()
+        || url.password().is_some()
+        || url
+            .query_pairs()
+            .any(|(_, value)| value.len() >= SHORTEST_MASKED)
+        || url
+            .path_segments()
+            .into_iter()
+            .flatten()
+            .any(key_shaped)
+}
+
 /// `error` naming its URL with every key [`address_credentials`] finds in
 /// `address` masked, so that it still says where the call went; an error
 /// whose URL cannot be shown masked names none.

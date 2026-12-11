@@ -949,7 +949,12 @@ when the provider is built and when model discovery sends a credential.
   refusal is recorded once.
 - `allow` — requests are sent and nothing is recorded.
 
-A provider with no credential is never judged. The voice provider shares
+A provider with no credential is never judged. A credential is a key the
+provider is configured with, or one its `base_url` carries: a user name or
+password, a query value, or a path segment holding a run of twenty or more
+letters and digits with no separator, as a generated key is written. A
+route named for a deployment or a model, such as `deployments/gpt-4o-mini`,
+carries none. The voice provider shares
 the default provider's route and follows the same setting.
 
 The built-in Codex app server (`protocol = "codex"`) is temporarily
