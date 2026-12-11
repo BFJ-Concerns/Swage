@@ -28,9 +28,14 @@
 //! program ended, the caller knows what the program was.
 //!
 //! The isolate is built and used on one thread: V8 isolates do not move
-//! between threads, so a [`Program`] is not `Send`. The gateway already gives
-//! each workflow run a thread of its own; a context assembly runs on the
-//! thread that composes the turn. The engine schedules its own housekeeping
+//! between threads, so a [`Program`] is not `Send`. That thread is the
+//! program's own. The engine counts the stack a program may use down from the
+//! top of the thread it is entered on, so a program entered beneath a caller's
+//! frames starts with part of its allowance spent, and beneath enough of them
+//! the engine aborts the process at the program's first script. The gateway
+//! gives each workflow run and each plugin a thread; a caller with a short
+//! program to run in the middle of other work, such as a turn composing its
+//! context, runs it through [`on_engine_thread`]. The engine schedules its own housekeeping
 //! through a tokio runtime, so a program built outside one carries a
 //! runtime of its own — entered for each call into the engine, never driven,
 //! which is enough for synchronous use ([`Program::execute`]) and no more: a
@@ -62,6 +67,26 @@ use buffers::BufferBudget;
 /// embeds.
 pub fn engine_version() -> String {
     format!("v8-{}", v8::VERSION_STRING)
+}
+
+/// Run `work` on a thread of its own and return what it returns, so that a
+/// program built, used and dropped inside it has the whole of the engine's
+/// stack allowance whatever its caller's stack holds. The caller waits for
+/// it. No tokio runtime is current on that thread, so a program built there
+/// carries its own and takes synchronous use only.
+///
+/// A panic in `work` continues in the caller.
+pub fn on_engine_thread<T: Send>(work: impl FnOnce() -> T + Send) -> Result<T, IsolateError> {
+    std::thread::scope(|scope| {
+        let engine = std::thread::Builder::new()
+            .name("swage-isolate".into())
+            .spawn_scoped(scope, work)
+            .map_err(|error| IsolateError::Engine(error.to_string()))?;
+        match engine.join() {
+            Ok(value) => Ok(value),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
 }
 
 /// The least heap a program may be given: below it the engine cannot finish
