@@ -269,6 +269,9 @@ fn provider_snapshot(
         return None;
     }
     let mut view = json!({ "models": models });
+    if let Some(count) = settings.listed_model_counts.get(id) {
+        view["listed_model_count"] = json!(count);
+    }
     if let Some(provider) = provider {
         let mut visible = json!(provider);
         visible["base_url"] = json!(provider_overview(provider).base_url);
@@ -318,7 +321,8 @@ struct SettingsAudit<'a> {
     after: &'a SettingsResponse,
     action: &'static str,
     summary: &'a str,
-    caller: ConfigChangeCaller<'a>,
+    source: &'a str,
+    session_id: Option<uuid::Uuid>,
     rotations: &'a HashMap<String, CredentialRotation>,
 }
 
@@ -394,15 +398,14 @@ impl SettingsAudit<'_> {
         if prior_state == new_state {
             return Ok(false);
         }
-        let (source, session_id) = self.caller.audit_fields();
         crate::config_change::record_config_change(
             state,
             crate::config_change::ConfigChange {
                 entity_kind: kind,
                 entity_id: id,
                 action: self.action,
-                source,
-                session_id,
+                source: self.source,
+                session_id: self.session_id,
                 summary: self.summary,
                 prior_state,
                 new_state,
@@ -619,18 +622,25 @@ fn diagnosis_models_the_save_breaks(
         if swage_config::validation::model_catalogue_contains(models, name) {
             return None;
         }
-        let switched_off = models
-            .withheld
-            .iter()
-            .any(|(id, entry)| id == name || entry.aliases.iter().any(|alias| alias == name));
+        let switched_off =
+            swage_config::validation::diagnosis_model_is_switched_off(resolved, name);
         let was_offered =
             swage_config::validation::model_catalogue_contains(&previous_config.models, name);
-        let message = if switched_off && (newly_named || was_offered) {
+        let owner_row_removed = previous_config
+            .models
+            .entries
+            .iter()
+            .any(|(key, row)| !row.from_listing && (key == name || row.aliases.contains(name)));
+        let message = if switched_off
+            && (newly_named
+                || owner_row_removed
+                || (was_offered && models.withheld.contains_key(name)))
+        {
             format!(
                 "context.{field} names model '{name}', which is switched off; choose another \
                  model for context.{field}, or clear it, before switching this one off"
             )
-        } else if newly_named && !switched_off {
+        } else if newly_named || owner_row_removed {
             format!(
                 "context.{field} references '{name}', which is neither a model entry nor an \
                  alias of one"
@@ -860,14 +870,42 @@ pub(crate) async fn change_catalogue_with_keys(
         &mut swage_config::ModelListings,
     ) -> Result<SettingsEdit, ApiError>,
 ) -> Result<SettingsResponse, ApiError> {
+    Box::pin(change_catalogue_on_publish(
+        state,
+        keys,
+        caller,
+        entity,
+        edit,
+        || {},
+    ))
+    .await
+}
+
+pub(super) async fn change_catalogue_on_publish(
+    state: &AppState,
+    keys: &crate::provider_keys::ProviderKeys,
+    caller: ConfigChangeCaller<'_>,
+    entity: SettingsEntity<'_>,
+    edit: impl FnOnce(
+        &mut SaveSettingsRequest,
+        &mut swage_config::ModelListings,
+    ) -> Result<SettingsEdit, ApiError>,
+    published: impl FnOnce() + Send + 'static,
+) -> Result<SettingsResponse, ApiError> {
     // Serialise with every other writer of the configuration: settings
     // saves, security saves and permanent approvals.
-    let _config_update = state.config_updates.lock().await;
+    let config_update = state.config_updates.clone().lock_owned().await;
     let prior_settings = load_settings(state).await?;
     let mut request = saved_document(&prior_settings);
     let mut listings = state.active_config().models.listings;
     let SettingsEdit { action, summary } = edit(&mut request, &mut listings)?;
-    validate_settings_request(&request)?;
+    let automatic = request.default_model_automatic
+        && (request.default_model.is_empty()
+            || request.default_model == prior_settings.default_model);
+    if automatic && !request.providers.contains_key(&request.default_provider) {
+        request.default_provider.clear();
+    }
+    validate_settings_request(&request, automatic)?;
     if let Some(context) = &request.runtime.context {
         validate_context_assembly(state, &context.assembly).await?;
     }
@@ -876,7 +914,7 @@ pub(crate) async fn change_catalogue_with_keys(
         default_provider,
         providers: requested_providers,
         default_model,
-        default_model_automatic,
+        default_model_automatic: _,
         models: mut requested_models,
         generation_presets,
         runtime,
@@ -918,10 +956,17 @@ pub(crate) async fn change_catalogue_with_keys(
 
     let path = global_config_path(&state.config_root);
     let on_disk = read_partial_config(&path).await?;
-    // A default other than the one in force is picked, and so the owner's,
-    // whatever the edit left of the flag.
-    let automatic = default_model_automatic
-        && (default_model.is_empty() || default_model == prior_settings.default_model);
+    for (key, row) in &mut requested_models {
+        row.from_listing = previous_config
+            .models
+            .entries
+            .get(key)
+            .is_some_and(|served| {
+                served.from_listing
+                    && served.provider_id == row.provider_id
+                    && served.model_id == row.model_id
+            });
+    }
     let (default_model, owners_default) = settle_default_model(
         default_model,
         automatic,
@@ -953,13 +998,11 @@ pub(crate) async fn change_catalogue_with_keys(
                 default: default_provider.clone(),
                 entries: providers.clone(),
             };
-            requested_models.get(name).is_some_and(|row| {
-                row.offered
-                    && (!row.from_listing
-                        || swage_config::model_listing::listing_key_readings(name, &catalogue)
-                            .len()
-                            == 1)
-            })
+            let readings = swage_config::model_listing::listing_key_readings(name, &catalogue);
+            requested_models.get(name).map_or_else(
+                || readings.len() == 1,
+                |row| row.offered && (!row.from_listing || readings.len() == 1),
+            )
         })
         .unwrap_or_default();
     let written_default = |owners: bool, default: &str, owner_had_one: bool| {
@@ -1011,17 +1054,7 @@ pub(crate) async fn change_catalogue_with_keys(
             )
         })
         .filter(|(id, model)| {
-            let listing_alone = model.from_listing
-                || previous_config
-                    .models
-                    .entries
-                    .get(id)
-                    .is_some_and(|served| {
-                        served.from_listing
-                            && served.provider_id == model.provider_id
-                            && served.model_id == model.model_id
-                    });
-            !(listing_alone
+            !(model.from_listing
                 && model.sets_nothing_of_its_own()
                 && !named_by_document.contains(&Some(id)))
         })
@@ -1065,6 +1098,10 @@ pub(crate) async fn change_catalogue_with_keys(
         );
         toml_value(&unchanged)?
     };
+    let prior_file = swage_config::merge::resolve(swage_config::PartialConfig {
+        model_listings: Some(previous_config.models.listings.clone()),
+        ..on_disk.clone()
+    });
     let mut partial = on_disk;
     write_owner_catalogue(
         &mut partial,
@@ -1087,8 +1124,8 @@ pub(crate) async fn change_catalogue_with_keys(
         .map_err(|problems| ApiError::validation(format!("invalid settings: {problems:?}")))?;
     validated.model_listings = Some(listings.clone());
     let resolved = swage_config::merge::resolve(validated);
-    // The diagnosis settings are judged on what this save changes, below,
-    // and not on what the file holds, which may have been edited by hand.
+    // Check both the runtime and the file because a hand edit may have
+    // changed the diagnosis model without applying it to the runtime.
     let mut problems: Vec<_> =
         swage_config::validation::validate_resolved_catalog_references(&resolved, &path)
             .into_iter()
@@ -1099,6 +1136,12 @@ pub(crate) async fn change_catalogue_with_keys(
                     .is_some_and(|field| field.starts_with("context.diagnosis_"))
             })
             .collect();
+    problems.extend(diagnosis_models_the_save_breaks(
+        &resolved,
+        &resolved.runtime.context,
+        &prior_file,
+        &path,
+    ));
     problems.extend(unserved_new_default_efforts(
         &resolved,
         &previous_config.models,
@@ -1179,163 +1222,190 @@ pub(crate) async fn change_catalogue_with_keys(
         },
     );
 
-    let refused = scope_files::refusals(&state.config_root, &previous_config, &runtime_config);
-    if !refused.is_empty() {
-        return Err(ApiError::validation(format!(
-            "invalid settings: {}",
-            scope_files::describe(&refused)
-        )));
-    }
-
     let response = settings_from_config(runtime_config.clone(), false, state.managed_gateway)?;
-    // Settle any earlier cleanup failure before admitting a key again.
-    let previous_keys = previous_config.models.keys_with_settings();
-    if runtime_config
-        .models
-        .keys_with_settings()
-        .iter()
-        .any(|key| !previous_keys.contains(key))
-    {
-        state
-            .plugins
-            .prune_model_settings(&previous_config.models)
-            .await
-            .map_err(|error| {
-                ApiError::internal(format!(
-                    "Could not discard settings for removed models: {error}"
-                ))
-            })?;
-    }
-    // The listings are written first. A save cut off between the two files
-    // then leaves `config.toml` as it was beside the new listings, which a
-    // start reads as the owner's default where the file names one and
-    // otherwise settles Swage's afresh; either way the root starts.
-    if listings_changed {
-        write_config_atomically(
-            &swage_config::ModelListings::path(&state.config_root),
-            &runtime_config.models.listings.to_json(),
-        )
-        .await?;
-    }
-    if toml_value(&partial)? != unchanged {
-        write_config_atomically(&path, &body).await?;
-    }
-    let cleanup = if previous_keys
-        .iter()
-        .any(|key| !runtime_config.models.keys_with_settings().contains(key))
-    {
-        state
-            .plugins
-            .prune_model_settings(&runtime_config.models)
-            .await
-    } else {
-        Ok(())
-    };
-    // An existing credential is rotated only once the configuration naming
-    // it is written; a failed write leaves it as it was.
-    let mut failed_credentials = Vec::new();
-    let mut rotations = HashMap::new();
-    for (provider_id, write) in credentials {
-        match write.apply(state).await {
-            Ok(Some(rotation)) => {
-                rotations.insert(provider_id, rotation);
-            }
-            Ok(None) => {}
-            Err(error) => failed_credentials.push(format!(
-                "{provider_id} ({})",
-                ApiError::from(error).message()
-            )),
-        }
-    }
-    // Keys read before this change waited for the lock, or before the
-    // credentials above were written, are read again where their secret has
-    // changed since, here or anywhere else; the rest are reused, by this
-    // change and by the operation that holds them.
-    keys.forget_changed().await;
-    let provider = crate::startup::create_state_provider(state, &runtime_config, keys).await;
-    let tool_dispatcher =
-        crate::startup::build_tool_dispatcher(&runtime_config, state.storage.clone());
-    // Keep observed speech failures until the voice configuration changes or a
-    // speech retry succeeds; an unrelated settings save is not a voice check.
-    // A voice provider built while a key could not be read is built again,
-    // since installing this change clears the mark that would rebuild it.
-    let voice_provider = if !state.provider_keys_unread()
-        && crate::startup::voice_route(&runtime_config)
-            == crate::startup::voice_route(&previous_config)
-        && requested_providers
-            .values()
-            .all(|provider| provider.api_key.as_deref().is_none_or(str::is_empty))
-    {
-        state.active_voice_provider()
-    } else {
-        crate::startup::create_voice_provider(
-            &runtime_config,
-            keys,
-            state.storage.as_ref(),
-            state.provider_call_wrapper(),
-        )
-        .await
-    };
-    state
-        .browser_runtime
-        .apply_launch(crate::browser::BrowserConfig::from_tool_config(
-            &runtime_config.runtime.tools.browser,
-            &state.config_root,
-        ))
-        .await;
-    state.replace_runtime(runtime_config, provider, tool_dispatcher);
-    state.replace_voice_provider(voice_provider);
-    state.note_provider_keys_unread(keys.any_failed().await);
-
-    let audit = SettingsAudit {
-        before: &prior_settings,
-        after: &response,
-        action,
-        summary: &summary,
-        caller,
-        rotations: &rotations,
-    };
-    let mut changed = audit.record(state, entity).await?;
-    // Every other provider the edit changed has its own record too: a
-    // page save can touch any of them, and moving the default model from
-    // one provider to another changes the provider that lost it.
-    let addressed = match entity {
+    let state = state.clone();
+    let keys = keys.clone();
+    let entity_id = match entity {
         SettingsEntity::Document => None,
-        SettingsEntity::ModelProvider(id) => Some(id),
+        SettingsEntity::ModelProvider(id) => Some(id.to_owned()),
     };
-    let providers: std::collections::BTreeSet<_> = [&prior_settings, &response]
-        .into_iter()
-        .flat_map(|settings| {
-            settings
-                .providers
-                .keys()
-                .chain(settings.models.values().map(|model| &model.provider_id))
-        })
-        .filter(|id| Some(id.as_str()) != addressed)
-        .collect();
-    for id in providers {
-        changed |= audit
-            .record(state, SettingsEntity::ModelProvider(id))
+    let write_settings = toml_value(&partial)? != unchanged;
+    let (source, session_id) = caller.audit_fields();
+    let source = source.to_owned();
+    use tracing::instrument::WithSubscriber;
+    // Once a write begins, finish publishing and recording it even if its
+    // caller disconnects. Hold the writer lock until publication is settled.
+    tokio::spawn(async move {
+        let _config_update = config_update;
+        let state = &state;
+        let keys = &keys;
+        let entity = entity_id
+            .as_deref()
+            .map_or(SettingsEntity::Document, SettingsEntity::ModelProvider);
+        // Settle any earlier cleanup failure before admitting a key again.
+        let previous_keys = previous_config.models.keys_with_settings();
+        if runtime_config
+            .models
+            .keys_with_settings()
+            .iter()
+            .any(|key| !previous_keys.contains(key))
+        {
+            state
+                .plugins
+                .prune_model_settings(&previous_config.models)
+                .await
+                .map_err(|error| {
+                    ApiError::internal(format!(
+                        "Could not discard settings for removed models: {error}"
+                    ))
+                })?;
+        }
+        #[cfg(test)]
+        if write_settings {
+            config_write_pause::wait(&path).await;
+        }
+        let refused = scope_files::refusals(&state.config_root, &previous_config, &runtime_config);
+        if !refused.is_empty() {
+            return Err(ApiError::validation(format!(
+                "invalid settings: {}",
+                scope_files::describe(&refused)
+            )));
+        }
+
+        // A listing belongs to the endpoint that supplied it. Publish the
+        // configuration before discarding the old endpoint's listing, so either
+        // configuration can still start if the save is interrupted.
+        if write_settings {
+            write_config_atomically(&path, &body).await?;
+        }
+        if listings_changed {
+            write_config_atomically(
+                &swage_config::ModelListings::path(&state.config_root),
+                &runtime_config.models.listings.to_json(),
+            )
             .await?;
-    }
-    if changed {
-        let _ = state
-            .broadcast
-            .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
-    }
-    cleanup.map_err(|error| ApiError::internal(format!(
-        "Settings saved, but overrides for removed models could not be discarded from storage: {error}"
-    )))?;
-    if !failed_credentials.is_empty() {
-        return Err(ApiError::new(
-            swage_protocol::client::error::ErrorCode::InternalError,
-            format!(
-                "Settings saved, but the API key for {} was not stored. Paste it again to retry.",
-                failed_credentials.join(", ")
-            ),
-        ));
-    }
-    Ok(response)
+        }
+        let cleanup = if previous_keys
+            .iter()
+            .any(|key| !runtime_config.models.keys_with_settings().contains(key))
+        {
+            state
+                .plugins
+                .prune_model_settings(&runtime_config.models)
+                .await
+        } else {
+            Ok(())
+        };
+        // An existing credential is rotated only once the configuration naming
+        // it is written; a failed write leaves it as it was.
+        let mut failed_credentials = Vec::new();
+        let mut rotations = HashMap::new();
+        for (provider_id, write) in credentials {
+            match write.apply(state).await {
+                Ok(Some(rotation)) => {
+                    rotations.insert(provider_id, rotation);
+                }
+                Ok(None) => {}
+                Err(error) => failed_credentials.push(format!(
+                    "{provider_id} ({})",
+                    ApiError::from(error).message()
+                )),
+            }
+        }
+        // Keys read before this change waited for the lock, or before the
+        // credentials above were written, are read again where their secret has
+        // changed since, here or anywhere else; the rest are reused, by this
+        // change and by the operation that holds them.
+        keys.forget_changed().await;
+        let provider = crate::startup::create_state_provider(state, &runtime_config, keys).await;
+        let tool_dispatcher =
+            crate::startup::build_tool_dispatcher(&runtime_config, state.storage.clone());
+        // Keep observed speech failures until the voice configuration changes or a
+        // speech retry succeeds; an unrelated settings save is not a voice check.
+        // A voice provider built while a key could not be read is built again,
+        // since installing this change clears the mark that would rebuild it.
+        let voice_provider = if !state.provider_keys_unread()
+            && crate::startup::voice_route(&runtime_config)
+                == crate::startup::voice_route(&previous_config)
+            && requested_providers
+                .values()
+                .all(|provider| provider.api_key.as_deref().is_none_or(str::is_empty))
+        {
+            state.active_voice_provider()
+        } else {
+            crate::startup::create_voice_provider(
+                &runtime_config,
+                keys,
+                state.storage.as_ref(),
+                state.provider_call_wrapper(),
+            )
+            .await
+        };
+        state
+            .browser_runtime
+            .apply_launch(crate::browser::BrowserConfig::from_tool_config(
+                &runtime_config.runtime.tools.browser,
+                &state.config_root,
+            ))
+            .await;
+        state.replace_runtime(runtime_config, provider, tool_dispatcher);
+        published();
+        state.replace_voice_provider(voice_provider);
+        state.note_provider_keys_unread(keys.any_failed().await);
+
+        let audit = SettingsAudit {
+            before: &prior_settings,
+            after: &response,
+            action,
+            summary: &summary,
+            source: &source,
+            session_id,
+            rotations: &rotations,
+        };
+        let mut changed = audit.record(state, entity).await?;
+        // Every other provider the edit changed has its own record too: a
+        // page save can touch any of them, and moving the default model from
+        // one provider to another changes the provider that lost it.
+        let addressed = match entity {
+            SettingsEntity::Document => None,
+            SettingsEntity::ModelProvider(id) => Some(id),
+        };
+        let providers: std::collections::BTreeSet<_> = [&prior_settings, &response]
+            .into_iter()
+            .flat_map(|settings| {
+                settings
+                    .providers
+                    .keys()
+                    .chain(settings.models.values().map(|model| &model.provider_id))
+            })
+            .filter(|id| Some(id.as_str()) != addressed)
+            .collect();
+        for id in providers {
+            changed |= audit
+                .record(state, SettingsEntity::ModelProvider(id))
+                .await?;
+        }
+        if changed {
+            let _ = state
+                .broadcast
+                .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
+        }
+        cleanup.map_err(|error| ApiError::internal(format!(
+            "Settings saved, but overrides for removed models could not be discarded from storage: {error}"
+        )))?;
+        if !failed_credentials.is_empty() {
+            return Err(ApiError::new(
+                swage_protocol::client::error::ErrorCode::InternalError,
+                format!(
+                    "Settings saved, but the API key for {} was not stored. Paste it again to retry.",
+                    failed_credentials.join(", ")
+                ),
+            ));
+        }
+        Ok(response)
+    }.with_current_subscriber())
+    .await
+    .map_err(|error| ApiError::internal(format!("Settings publication failed: {error}")))?
 }
 
 /// The models a provider's listing names, with what it declares of each,
@@ -1783,7 +1853,10 @@ pub async fn restart_gateway(state: &AppState) -> Result<RestartStatusResponse, 
     Ok(restart_status(state))
 }
 
-fn validate_settings_request(request: &SaveSettingsRequest) -> Result<(), ApiError> {
+fn validate_settings_request(
+    request: &SaveSettingsRequest,
+    automatic: bool,
+) -> Result<(), ApiError> {
     for (id, provider) in &request.providers {
         if let Some(endpoint) = provider.base_url.as_deref() {
             let endpoint = endpoint.trim().to_ascii_lowercase();
@@ -1805,7 +1878,10 @@ fn validate_settings_request(request: &SaveSettingsRequest) -> Result<(), ApiErr
         ));
     }
     // An empty default is settled by the save, from the models offered.
-    if !request.default_model.is_empty() && !request.models.contains_key(&request.default_model) {
+    if !automatic
+        && !request.default_model.is_empty()
+        && !request.models.contains_key(&request.default_model)
+    {
         return Err(ApiError::validation(
             "default model does not exist".to_string(),
         ));
@@ -3520,6 +3596,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_save_cannot_switch_off_a_hand_written_diagnosis_model() {
+        let home = SwageHomeGuard::new();
+        let storage = std::sync::Arc::new(crate::test_support::MockStorage::new());
+        let state = AppState::new_with_config_root(
+            storage.clone(),
+            storage,
+            std::sync::Arc::new(crate::test_support::MockProvider::new(vec![])),
+            swage_config::ResolvedConfig::default(),
+            crate::tool::ToolDispatcher::allow_all(vec![]),
+            None,
+            home.path().to_path_buf(),
+        );
+        let saved = save_settings(&state, succession_settings_request(None))
+            .await
+            .unwrap();
+        let path = home.path().join("config.toml");
+        let original = std::fs::read_to_string(&path).unwrap();
+        let manual = format!("{original}\n[context]\ndiagnosis_reader_model = 'kept'\n");
+        std::fs::write(&path, &manual).unwrap();
+
+        let mut request = saved_document(&saved);
+        request.models.get_mut("kept").unwrap().offered = false;
+        let refused = save_settings(&state, request).await.unwrap_err();
+        assert!(
+            refused.message().contains("diagnosis_reader_model"),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), manual);
+        assert!(swage_config::load_running_config_from(home.path()).is_ok());
+    }
+
+    #[tokio::test]
     async fn valid_succession_settings_are_written_and_reload() {
         let home = SwageHomeGuard::new();
         let storage = std::sync::Arc::new(crate::test_support::MockStorage::new());
@@ -3774,7 +3882,7 @@ mod tests {
         assert!(error.contains("brave"));
         assert!(error.contains("searxng"));
         tools["search"]["provider_type"] = json!("searxng");
-        validate_settings_request(&request(&tools).unwrap()).expect("SearxNG is supported");
+        validate_settings_request(&request(&tools).unwrap(), false).expect("SearxNG is supported");
     }
 
     #[test]
@@ -4948,7 +5056,8 @@ mod tests {
             },
         };
 
-        let error = validate_settings_request(&request).expect_err("empty deny rule is invalid");
+        let error =
+            validate_settings_request(&request, false).expect_err("empty deny rule is invalid");
         assert!(error.message().contains("tools.deny: tool deny rules"));
 
         request.runtime.tools = Some(tools_save(swage_config::ToolConfig::default()));
@@ -4956,7 +5065,8 @@ mod tests {
             timeout: Some(0),
             ..Default::default()
         });
-        let error = validate_settings_request(&request).expect_err("zero HITL timeout is invalid");
+        let error =
+            validate_settings_request(&request, false).expect_err("zero HITL timeout is invalid");
         assert!(error.message().contains("hitl.timeout: must be at least 1"));
 
         request.runtime.hitl = Some(Default::default());
@@ -4964,8 +5074,8 @@ mod tests {
             timeout: 0,
             ..Default::default()
         });
-        let error =
-            validate_settings_request(&request).expect_err("zero context timeout is invalid");
+        let error = validate_settings_request(&request, false)
+            .expect_err("zero context timeout is invalid");
         assert!(
             error
                 .message()
@@ -4978,7 +5088,8 @@ mod tests {
             ..Default::default()
         };
         request.runtime.tools = Some(tools_save(tools.clone()));
-        let error = validate_settings_request(&request).expect_err("zero shell timeout is invalid");
+        let error =
+            validate_settings_request(&request, false).expect_err("zero shell timeout is invalid");
         assert!(
             error
                 .message()
@@ -4988,7 +5099,8 @@ mod tests {
         tools.shell_timeout_secs = 30;
         tools.python_execute.warm_target = 0;
         request.runtime.tools = Some(tools_save(tools.clone()));
-        let error = validate_settings_request(&request).expect_err("zero warm target is invalid");
+        let error =
+            validate_settings_request(&request, false).expect_err("zero warm target is invalid");
         assert!(
             error
                 .message()
@@ -4998,8 +5110,8 @@ mod tests {
         tools.python_execute.warm_target = 1;
         tools.python_execute.runtime_path = Some("/definitely/missing/python".to_string());
         request.runtime.tools = Some(tools_save(tools));
-        let error =
-            validate_settings_request(&request).expect_err("missing python runtime is invalid");
+        let error = validate_settings_request(&request, false)
+            .expect_err("missing python runtime is invalid");
         assert!(
             error
                 .message()
@@ -5052,10 +5164,12 @@ mod tests {
                 .collect(),
             runtime: Default::default(),
         };
-        validate_settings_request(&request).expect("an empty preset the loader takes saves back");
+        validate_settings_request(&request, false)
+            .expect("an empty preset the loader takes saves back");
 
         request.generation_presets.insert(" ".to_string(), empty);
-        let error = validate_settings_request(&request).expect_err("an unnamed preset is refused");
+        let error =
+            validate_settings_request(&request, false).expect_err("an unnamed preset is refused");
         assert!(error.message().contains("generation presets must be named"));
 
         request.generation_presets.remove(" ");
@@ -5068,7 +5182,7 @@ mod tests {
                 metadata: Some(json!({"tier": "fast", "optional": null})),
             },
         );
-        validate_settings_request(&request)
+        validate_settings_request(&request, false)
             .expect("metadata is any JSON value, null members included");
     }
 

@@ -51,7 +51,10 @@ impl Model {
         Some(DiscoveredModel {
             id,
             listed: ListedCapabilities {
-                name: self.display_name,
+                name: self
+                    .display_name
+                    .as_deref()
+                    .and_then(super::model_listing::string_value),
                 context_window: tokens(self.input_token_limit),
                 output_limit: tokens(self.output_token_limit),
                 ..ListedCapabilities::default()

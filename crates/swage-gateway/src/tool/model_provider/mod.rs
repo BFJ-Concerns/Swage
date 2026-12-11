@@ -264,6 +264,7 @@ impl super::Tool for ModelProviderTool {
         )?;
         match request {
             Request::List => {
+                let _config_update = state.config_updates.lock().await;
                 let settings = load_settings(state)
                     .await
                     .map_err(|error| super::configuration_call_error(NAME, error))?;
@@ -430,10 +431,14 @@ impl super::Tool for ModelProviderTool {
                         if make_default {
                             // Making a model the default is the owner's
                             // choice, the model Swage chose included.
+                            if document.default_model == model && document.default_model_automatic {
+                                summary.push(format!("Made {model} the owner's default model"));
+                            } else if document.default_model != model {
+                                summary.push(format!("Default model set to {model}"));
+                            }
                             document.default_model.clone_from(&model);
                             document.default_model_automatic = false;
                             document.default_provider.clone_from(&provider);
-                            summary.push(format!("Default model set to {model}"));
                             actions.push("set_default_model");
                         }
                         let action = match actions.as_slice() {

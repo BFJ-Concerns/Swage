@@ -59,5 +59,6 @@ pub use merge::PartialConfig;
 // Resolution pipeline — primary public API
 pub use resolve::{
     apply_overlay, configuration_hierarchy, load_resolved_config, load_resolved_config_from,
-    load_running_config, load_running_config_from, overlay_scope_layers, validate_files,
+    load_running_config, load_running_config_from, overlay_scope_configuration,
+    overlay_scope_layers, validate_files,
 };

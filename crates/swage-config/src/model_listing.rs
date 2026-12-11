@@ -308,8 +308,11 @@ impl ModelCatalogConfig {
             let listing = listing_of(&row.provider_id);
             let listed = listing.and_then(|listing| listing.models.get(&row.model_id));
             row.listed = listed.map(|model| model.listed.clone()).unwrap_or_default();
-            row.missing_from_listing =
-                listing.is_some() && listed.is_none_or(|model| model.missing);
+            row.missing_from_listing = listing.is_some()
+                && listed.is_none_or(|model| {
+                    model.missing
+                        || (key == self.default && model.listed.answers_chat == Some(false))
+                });
             if row.offered {
                 entries.insert(key, row);
             } else {
@@ -346,7 +349,8 @@ impl ModelCatalogConfig {
                         provider_id: provider_id.clone(),
                         model_id: model_id.clone(),
                         listed: model.listed.clone(),
-                        missing_from_listing: model.missing,
+                        missing_from_listing: model.missing
+                            || model.listed.answers_chat == Some(false),
                         from_listing: true,
                         ..ModelEndpointConfig::default()
                     },
@@ -520,8 +524,8 @@ mod tests {
         let mut models = catalogue(&[], listings);
         models.default = "local/alpha".into();
         models.serve(&providers("http://a/v1"));
-        assert!(models.entries.contains_key("local/alpha"));
-        assert!(models.entries.contains_key("local/beta"));
+        assert!(models.entries["local/alpha"].missing_from_listing);
+        assert!(!models.entries["local/beta"].missing_from_listing);
     }
 
     /// A default no listing names, the listings lost or unreadable, is

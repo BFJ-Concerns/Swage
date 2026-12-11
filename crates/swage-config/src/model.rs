@@ -277,9 +277,17 @@ impl ModelEndpointConfig {
     /// `protocol` takes where the model's own row names none
     /// ([`Self::default_effort_in_force`]).
     pub fn listed_default_effort(&self, protocol: &Protocol) -> Option<swage_core::Effort> {
-        self.listed.default_effort.filter(|_| {
-            self.listed.effort != Some(swage_core::EffortCapability::Switch)
-                || self.served_effort(protocol) == swage_core::EffortCapability::Switch
+        let served = self.served_effort(protocol);
+        self.listed.default_effort.filter(|&level| {
+            if self.listed.effort == Some(swage_core::EffortCapability::Switch) {
+                served == swage_core::EffortCapability::Switch
+            } else {
+                // Keep the listed source when the protocol cannot carry
+                // effort at all. Where named choices exist, an inherited
+                // default must be one of those choices.
+                let choices = served.choices();
+                choices.levels.is_empty() || choices.serves(level)
+            }
         })
     }
 
@@ -2116,6 +2124,30 @@ mod tests {
         );
 
         assert!(resolve_provider_route(&models, &providers, Some("absent")).is_none());
+    }
+
+    #[test]
+    fn an_owner_effort_control_excludes_a_listed_default_it_cannot_serve() {
+        let model = ModelEndpointConfig {
+            capabilities: ModelCapabilitiesConfig {
+                effort: Some(swage_core::EffortCapability::Levels {
+                    levels: vec![swage_core::Effort::Low],
+                    can_disable: false,
+                }),
+                ..Default::default()
+            },
+            listed: crate::ListedCapabilities {
+                effort: Some(swage_core::EffortCapability::Levels {
+                    levels: vec![swage_core::Effort::Low, swage_core::Effort::High],
+                    can_disable: false,
+                }),
+                default_effort: Some(swage_core::Effort::High),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(model.effort_choices(&Protocol::OpenAi).listed_default, None);
+        assert!(model.default_effort_in_force(&Protocol::OpenAi).is_none());
     }
 
     #[test]

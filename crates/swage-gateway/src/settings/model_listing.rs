@@ -47,7 +47,16 @@ fn read_entry(entry: &Value) -> Option<DiscoveredModel> {
         .to_owned();
     let mut listed = ListedCapabilities::default();
     for reader in READERS {
-        listed.fill_from(reader(entry));
+        let mut fields = reader(entry);
+        if fields.effort == Some(EffortCapability::Switch)
+            && listed
+                .effort
+                .as_ref()
+                .is_some_and(|effort| *effort != EffortCapability::Switch)
+        {
+            fields.default_effort = None;
+        }
+        listed.fill_from(fields);
     }
     Some(DiscoveredModel {
         id,
@@ -317,11 +326,12 @@ fn effort(name: &str) -> Option<Effort> {
 }
 
 fn string(value: Option<&Value>) -> Option<String> {
-    value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
+    value.and_then(Value::as_str).and_then(string_value)
+}
+
+pub(super) fn string_value(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 /// The names a listing's list holds, trimmed and lower-cased; `None` where
@@ -411,6 +421,22 @@ mod tests {
             read_listing(&json!({"data": [{"id": ""}, {"id": "  "}]})),
             None
         );
+    }
+
+    #[test]
+    fn a_listing_switch_supplies_no_default_to_named_levels() {
+        let model = only(json!({"data": [{
+            "id": "reasoner",
+            "reasoning": {
+                "default_enabled": true,
+                "supported_efforts": ["low", "medium", "high"]
+            }
+        }]}));
+        assert!(matches!(
+            model.listed.effort,
+            Some(EffortCapability::Levels { .. })
+        ));
+        assert_eq!(model.listed.default_effort, None);
     }
 
     #[test]

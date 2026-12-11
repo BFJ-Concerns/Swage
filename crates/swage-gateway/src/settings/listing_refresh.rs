@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 use swage_config::model_listing::ListingChange;
 use swage_protocol::client::settings::DiscoveredModel;
 
-use super::{SettingsEdit, SettingsEntity, change_catalogue_with_keys, provider_for_discovery};
+use super::{SettingsEdit, SettingsEntity, change_catalogue_on_publish, provider_for_discovery};
 use crate::config_change::ConfigChangeCaller;
 use crate::error::ApiError;
 use crate::provider_keys::ProviderKeys;
@@ -62,6 +62,14 @@ impl ListingReads {
     /// Mark a listing request about to be sent.
     pub(crate) fn begin(&self) -> ListingRead {
         ListingRead(self.asked.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+
+    fn accepts(&self, provider_id: &str, read: ListingRead) -> bool {
+        self.followed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(provider_id)
+            .is_none_or(|latest| read.0 >= *latest)
     }
 
     /// Whether `read` was asked for no earlier than the latest of
@@ -107,7 +115,16 @@ pub(crate) async fn follow_listing(
         // an answer that changes nothing is still the provider's latest read
         // followed, so an older answer arriving after it is dropped.
         let _config_update = state.config_updates.lock().await;
-        let mut unchanged = state.active_config().models.listings;
+        let active = state.active_config();
+        if !active
+            .providers
+            .entries
+            .get(provider_id)
+            .is_some_and(|saved| super::same_endpoint(saved, queried))
+        {
+            return Ok(false);
+        }
+        let mut unchanged = active.models.listings;
         if unchanged
             .follow(provider_id, queried, listing_entries(listing))
             .is_empty()
@@ -118,7 +135,9 @@ pub(crate) async fn follow_listing(
     }
     let mut superseded = false;
     let mut changed = false;
-    let followed = Box::pin(change_catalogue_with_keys(
+    let listing_reads = state.listing_reads.clone();
+    let published_provider = provider_id.to_owned();
+    let followed = Box::pin(change_catalogue_on_publish(
         state,
         keys,
         ConfigChangeCaller::MODEL_LISTING,
@@ -136,7 +155,7 @@ pub(crate) async fn follow_listing(
                     "provider {provider_id} changed while its listing was read"
                 )));
             }
-            if !state.listing_reads.follow(provider_id, read) {
+            if !state.listing_reads.accepts(provider_id, read) {
                 superseded = true;
                 return Err(ApiError::conflict(format!(
                     "a later read of provider {provider_id}'s listing was followed first"
@@ -167,6 +186,9 @@ pub(crate) async fn follow_listing(
                     changes.join("; ")
                 ),
             })
+        },
+        move || {
+            listing_reads.follow(&published_provider, read);
         },
     ))
     .await;
@@ -336,6 +358,144 @@ mod tests {
             .await
             .unwrap();
         (state, home)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_listing_write_does_not_supersede_an_older_read() {
+        let (state, home) = configured("http://127.0.0.1:65535/v1").await;
+        let endpoint = state.active_config().providers.entries["local"].clone();
+        let older = state.listing_reads.begin();
+        let newer = state.listing_reads.begin();
+        let keys = ProviderKeys::new(&state.secret_manager);
+        let listing = |id: &str| {
+            [DiscoveredModel {
+                id: id.to_owned(),
+                listed: ListedCapabilities::default(),
+            }]
+        };
+        let path = swage_config::ModelListings::path(home.path());
+        std::fs::create_dir(&path).unwrap();
+        assert!(
+            follow_listing(&state, &keys, newer, "local", &endpoint, &listing("newer"))
+                .await
+                .is_err()
+        );
+        std::fs::remove_dir(path).unwrap();
+
+        assert!(
+            follow_listing(&state, &keys, older, "local", &endpoint, &listing("older"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            state
+                .active_config()
+                .models
+                .entries
+                .contains_key("local/older")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_listing_row_edited_to_name_a_different_model_becomes_an_owner_row() {
+        let (state, home) = configured("http://127.0.0.1:65535/v1").await;
+        let endpoint = state.active_config().providers.entries["local"].clone();
+        let keys = ProviderKeys::new(&state.secret_manager);
+        follow_listing(
+            &state,
+            &keys,
+            state.listing_reads.begin(),
+            "local",
+            &endpoint,
+            &[DiscoveredModel {
+                id: "listed".into(),
+                listed: ListedCapabilities::default(),
+            }],
+        )
+        .await
+        .unwrap();
+        let mut request =
+            super::super::saved_document(&crate::settings::load_settings(&state).await.unwrap());
+        let model = request.models.get_mut("local/listed").unwrap();
+        assert!(model.from_listing);
+        model.model_id = "edited".into();
+        crate::settings::save_settings(&state, request)
+            .await
+            .unwrap();
+
+        let reloaded = swage_config::load_running_config_from(home.path()).unwrap();
+        assert_eq!(reloaded.models.entries["local/listed"].model_id, "edited");
+        assert!(!reloaded.models.entries["local/listed"].from_listing);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_save_finishes_publication_after_the_first_write() {
+        let (state, home) = configured("http://127.0.0.1:65535/v1").await;
+        let endpoint = state.active_config().providers.entries["local"].clone();
+        let keys = ProviderKeys::new(&state.secret_manager);
+        follow_listing(
+            &state,
+            &keys,
+            state.listing_reads.begin(),
+            "local",
+            &endpoint,
+            &[DiscoveredModel {
+                id: "listed".into(),
+                listed: ListedCapabilities::default(),
+            }],
+        )
+        .await
+        .unwrap();
+
+        let mut request =
+            super::super::saved_document(&crate::settings::load_settings(&state).await.unwrap());
+        let replacement = "http://127.0.0.1:65534/v1";
+        request.providers.get_mut("local").unwrap().base_url = Some(replacement.into());
+        let listings = swage_config::ModelListings::path(home.path());
+        let (reached, resume) = crate::settings::config_write_pause::before_write(listings.clone());
+        let mut events = state.broadcast.subscribe();
+        let save = tokio::spawn({
+            let state = state.clone();
+            async move { crate::settings::save_settings(&state, request).await }
+        });
+        reached.await.unwrap();
+        assert_eq!(
+            swage_config::load_running_config_from(home.path())
+                .unwrap()
+                .providers
+                .entries["local"]
+                .base_url
+                .as_deref(),
+            Some(replacement)
+        );
+        assert!(
+            swage_config::ModelListings::load(home.path())
+                .unwrap()
+                .providers
+                .contains_key("local")
+        );
+        save.abort();
+        assert!(save.await.unwrap_err().is_cancelled());
+        resume.send(()).unwrap();
+        let _settled = state.config_updates.lock().await;
+        assert_eq!(
+            state.active_config().providers.entries["local"]
+                .base_url
+                .as_deref(),
+            Some(replacement)
+        );
+        assert!(
+            !swage_config::ModelListings::load(home.path())
+                .unwrap()
+                .providers
+                .contains_key("local")
+        );
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+            matches!(
+                event,
+                swage_protocol::client::websocket::ServerEvent::SettingsChanged
+            )
+        }));
     }
 
     async fn listing_changes(state: &AppState) -> Vec<swage_storage::AuditEvent> {

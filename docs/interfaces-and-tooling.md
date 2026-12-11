@@ -648,8 +648,9 @@ setting, and the model takes the listing's answer once more. A context
 window from the listing shows as `(listed)`. The `model_provider` tool lists
 each value beside its source (`model`, `listing` or `protocol_default`;
 an output limit the model's endpoint stated, lower than the protocol's
-figure, is listed as `provider` until the gateway restarts or the provider
-is rebuilt), `swage.model()` gives a plugin each answer's `source`, and a
+figure, is listed as `provider` until the gateway restarts or rebuilds its
+provider connections. Saving Settings, updating a stored provider
+credential or following a changed listing can rebuild them), `swage.model()` gives a plugin each answer's `source`, and a
 turn's record
 names an output limit taken from the listing with the source `listing`.
 
@@ -712,9 +713,12 @@ provider and model it is; a diagnosis model under `[context]` named that
 way is refused the same way. Choosing a default in Settings writes that
 row.
 
-An install whose default you have not chosen takes one Swage chooses: the
-first model offered, by key. That choice is kept in `model-listings.json`,
-not in `config.toml`, and is made again from what is still offered when
+Swage keeps its automatic default while that model is offered. If the
+model is offered under a different key on the same provider, that key takes
+over. Otherwise Swage chooses the first offered key in sort order. A
+listing update or Settings save records that choice in
+`model-listings.json`. A choice made at startup is first saved on a
+subsequent listing update or Settings save. Swage chooses again when
 the listing drops the model, when the model is switched off, and when the
 gateway starts with no choice saved, so a root starts with a default
 whichever of the two files is missing or out of date. The gateway's log
@@ -763,8 +767,8 @@ alone and leaves `config.toml` as it is on disk, an edit you have made by
 hand and not yet restarted into included. Listings are followed in the
 order they were asked for: one answered after a later read of the same
 provider has been followed is dropped. A save that changes both files
-writes `model-listings.json` first, so one cut off between them leaves
-`config.toml` as it was. Each change is written to the audit trail as a change to the
+writes `config.toml` first. If writing is interrupted, the configuration
+on disk still has any listing it can use. Each change is written to the audit trail as a change to the
 provider's configuration by `model_listing`, with the provider's models
 before and after. A listing that cannot be read changes nothing; its models
 keep what was last listed, and the gateway logs a warning.

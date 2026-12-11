@@ -214,8 +214,9 @@ row has its own `default_effort`. The options are those levels
 (`served_effort(protocol).choices()`), with **On** beside `off` where
 `switch_on` is set (a switch, saved as `switch_on` or kept as the level
 already saved), a first option that clears the row's value (labelled
-`From listing (<level>)` where the listing declares a default, the level
-read as Off or On on a switch, else `No effort`), and the row's own value
+`From listing (<level>)` when a listed default is available among the
+effective choices, Off or On for a switch, or `No effort` when no listing
+default applies), and the row's own value
 as a disabled `(unavailable)` option when it is not among the levels. It
 sets the row's `default_effort`.
 

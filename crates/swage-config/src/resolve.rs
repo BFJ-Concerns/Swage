@@ -139,7 +139,17 @@ pub fn overlay_scope_layers(
     scope: &ScopeLocation,
     agent: &str,
 ) -> Result<ResolvedConfig, ConfigError> {
-    let scope_layers = configuration_hierarchy(root, scope, Some(agent))
+    overlay_scope_configuration(running, root, scope, Some(agent))
+}
+
+/// Overlay the authored files for a scope, with an agent layer when selected.
+pub fn overlay_scope_configuration(
+    running: ResolvedConfig,
+    root: &Path,
+    scope: &ScopeLocation,
+    agent: Option<&str>,
+) -> Result<ResolvedConfig, ConfigError> {
+    let scope_layers = configuration_hierarchy(root, scope, agent)
         .into_iter()
         .filter(|(level, _)| *level != HierarchyLevel::Global)
         .collect::<Vec<_>>();
@@ -263,13 +273,11 @@ fn resolve_layers(
 }
 
 /// Name each catalogue refusal of an overlay against the layer files that
-/// bring it. A file brings a refusal that it makes alone, laid over the
-/// running base (`chain[0]`) where the base alone does not, or whose field
-/// it sets itself ([`layer_sets`]): so a topic file and an agent file
-/// beneath it that each break the same way are both named, and so is a
-/// file that sets the same broken value as the base. A refusal the base
-/// alone makes is still named against the data root as well. One no file
-/// brings is named against the first file whose chain makes it. Each of
+/// bring it. Removing a file that contributes to a refusal clears that
+/// refusal. Where several layers independently bring the same refusal,
+/// use the last file setting its field or the first layer whose chain
+/// introduces it. A refusal already in
+/// the running base is named against the data root. Each of
 /// `files` carries the length of `chain` that ends with it.
 fn name_layer_files(
     problems: &mut Vec<ConfigProblem>,
@@ -286,11 +294,12 @@ fn name_layer_files(
             .collect()
     };
     let base = refused(chain[..1].to_vec());
-    let alone: Vec<(&PathBuf, &PartialConfig, Vec<_>)> = files
+    let without: Vec<(&PathBuf, Vec<_>)> = files
         .iter()
         .map(|(length, file)| {
-            let layer = &chain[length - 1];
-            (file, layer, refused(vec![chain[0].clone(), layer.clone()]))
+            let mut remaining = chain.to_vec();
+            remaining.remove(length - 1);
+            (file, refused(remaining))
         })
         .collect();
     let cumulative: Vec<(&PathBuf, Vec<_>)> = files
@@ -301,24 +310,27 @@ fn name_layer_files(
     for problem in problems.drain(..) {
         let problem_key = key(&problem);
         let base_refuses = base.contains(&problem_key);
-        let mut bringing: Vec<&PathBuf> = alone
+        let mut bringing: Vec<&PathBuf> = without
             .iter()
-            .filter(|(_, layer, refused)| {
-                (!base_refuses && refused.contains(&problem_key))
-                    || problem
-                        .field_path
-                        .as_deref()
-                        .is_some_and(|field| layer_sets(layer, field))
-            })
-            .map(|(file, _, _)| *file)
+            .filter(|(_, refusals)| !refusals.contains(&problem_key))
+            .map(|(file, _)| *file)
             .collect();
-        if bringing.is_empty() && !base_refuses {
-            bringing.extend(
-                cumulative
-                    .iter()
-                    .find(|(_, refused)| refused.contains(&problem_key))
-                    .map(|(file, _)| *file),
-            );
+        if bringing.is_empty() {
+            let last_setting = files.iter().rev().find(|(length, _)| {
+                problem
+                    .field_path
+                    .as_deref()
+                    .is_some_and(|field| layer_sets(&chain[*length - 1], field))
+            });
+            bringing.extend(last_setting.map(|(_, file)| file));
+            if bringing.is_empty() && !base_refuses {
+                bringing.extend(
+                    cumulative
+                        .iter()
+                        .find(|(_, refused)| refused.contains(&problem_key))
+                        .map(|(file, _)| *file),
+                );
+            }
         }
         let copies = bringing.iter().map(|file| ConfigProblem {
             file_path: (*file).clone(),
@@ -544,6 +556,32 @@ mod tests {
         assert_eq!(loaded.models.default, "local/beta");
         assert!(loaded.models.entries["local/beta"].missing_from_listing);
         assert!(!loaded.models.default_is_automatic());
+    }
+
+    #[test]
+    fn an_owner_row_can_supply_the_automatic_default_after_the_listing_cache_is_lost() {
+        let root = TempDir::new().unwrap();
+        fs::write(
+            root.path().join("config.toml"),
+            r#"
+            [providers.entries.local]
+            protocol = "openai"
+            base_url = "http://127.0.0.1:65535/v1"
+            [models.entries.spare]
+            provider_id = "local"
+            model_id = "spare-wire"
+        "#,
+        )
+        .unwrap();
+        let cache = crate::model_listing::ModelListings::path(root.path());
+        for corrupt in [false, true] {
+            if corrupt {
+                fs::write(&cache, "not json").unwrap();
+            }
+            let config = load_running_config_from(root.path()).unwrap();
+            assert_eq!(config.models.default, "spare");
+            assert!(config.models.default_is_automatic());
+        }
     }
 
     fn build_fixture(
