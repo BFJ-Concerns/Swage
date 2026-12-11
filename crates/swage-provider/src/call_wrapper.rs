@@ -1064,22 +1064,57 @@ fn redact(bytes: &[u8], secrets: &[Bytes], end: bool) -> (Vec<u8>, usize) {
     (output, consumed)
 }
 
-/// A reply that a reader stands around, as whoever settles it holds it:
-/// closing it tells the body that the rest of the provider's bytes will not
-/// be read. A part the reader is already deciding on is still finished, so
-/// a stop it decided reaches whoever reads the reply.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct WrappedReply(CancellationToken);
+/// A reply that a reader or request-only watch stands around, as whoever
+/// settles it holds it: closing it tells the body that the rest of the
+/// provider's bytes will not be read. A part the reader is already deciding on
+/// is still finished, so a stop it decided reaches whoever reads the reply.
+/// For a request-only watch (`reads_reply == false`), marking it finished lets
+/// the watch distinguish normal adapter completion from caller abandonment.
+#[derive(Clone, Debug)]
+pub(crate) struct WrappedReply {
+    closing: CancellationToken,
+    reads_reply: bool,
+    finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Default for WrappedReply {
+    fn default() -> Self {
+        Self {
+            closing: CancellationToken::new(),
+            reads_reply: true,
+            finished: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+}
 
 impl WrappedReply {
+    fn for_request_only(finished: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            closing: CancellationToken::new(),
+            reads_reply: false,
+            finished,
+        }
+    }
+
+    /// Whether a reply wrapper reads this reply's body.
+    pub(crate) fn reads_reply(&self) -> bool {
+        self.reads_reply
+    }
+
+    /// The adapter finished reading what it needed from an unwrapped reply.
+    pub(crate) fn mark_finished(&self) {
+        self.finished
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// No more of the provider's bytes are to be read.
     pub(crate) fn close(&self) {
-        self.0.cancel();
+        self.closing.cancel();
     }
 
     #[cfg(test)]
     pub(crate) fn is_closed(&self) -> bool {
-        self.0.is_cancelled()
+        self.closing.is_cancelled()
     }
 }
 
@@ -1124,8 +1159,14 @@ async fn read_ahead(
         },
         None => Bytes::new(),
     };
-    let wrapped = reader.is_some().then(WrappedReply::default);
-    if wrapped.is_some() {
+    let wrapped = if reader.is_some() {
+        Some(WrappedReply::default())
+    } else if watched.is_watching() {
+        Some(WrappedReply::for_request_only(watched.finished_flag()))
+    } else {
+        None
+    };
+    if wrapped.as_ref().is_some_and(WrappedReply::reads_reply) {
         // The body's length is the reader's to decide from here.
         headers.remove(CONTENT_LENGTH);
     }
@@ -1143,7 +1184,10 @@ async fn read_ahead(
             secrets,
             pending: bytes::BytesMut::new(),
             provider,
-            closing: wrapped.as_ref().map(|wrapped| wrapped.0.clone()),
+            closing: wrapped
+                .as_ref()
+                .filter(|wrapped| wrapped.reads_reply())
+                .map(|wrapped| wrapped.closing.clone()),
         },
         |mut reply| async move { Ok::<_, Failure>(reply.next().await?.map(|bytes| (bytes, reply))) },
     );

@@ -225,7 +225,7 @@ pub(crate) async fn record_placement_read_at_start(
         prior_state: Some(prior),
         new_state: Some(new),
     });
-    record(storage, event).await;
+    record_batch(storage, vec![event]).await;
 }
 
 /// One placed wrapper as it serves a call.
@@ -547,11 +547,7 @@ impl CallRecord {
             if let Some(earlier) = earlier {
                 let _ = earlier.await;
             }
-            let mut committed = true;
-            for event in events {
-                committed &= record(storage.as_ref(), event).await;
-            }
-            committed
+            record_batch(storage.as_ref(), events).await
         }))
     }
 
@@ -565,6 +561,25 @@ impl CallRecord {
             Some(task) => task.await.unwrap_or(false),
             None => false,
         }
+    }
+
+    /// Write `events` in order after earlier writes without detaching them: if
+    /// the caller is cancelled before the write runs, nothing is committed.
+    async fn write_cancellable(&self, events: Vec<NewAuditEvent>) -> bool {
+        if events.is_empty() {
+            return true;
+        }
+        let (written, next) = oneshot::channel::<()>();
+        let earlier = self
+            .last_write
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(next);
+        let _written = written;
+        if let Some(earlier) = earlier {
+            let _ = earlier.await;
+        }
+        record_batch(self.storage.as_ref(), events).await
     }
 
     /// Record a stop after `events`, the records it ends, then give the call
@@ -634,6 +649,7 @@ impl CallWrapper for InstallCallWrapper {
             }),
             decided: Vec::new(),
             deciding: None,
+            reading: None,
             watched: false,
             handed: Vec::new(),
             readers: Vec::new(),
@@ -651,12 +667,12 @@ impl CallWrapper for InstallCallWrapper {
                 Err(reason) => return Err(wrapped.stop_request(&fallback, reason).await),
             };
             let placed = &wrapper.placed;
-            wrapped.deciding = Some(placed.clone());
+            let entered = Arc::new(AtomicU64::new(0));
+            wrapped.deciding = Some((placed.clone(), Arc::clone(&entered)));
             let host = match wrapper_host(&record, &wrapper) {
                 Ok(host) => host,
                 Err(reason) => return Err(wrapped.stop_request(placed, reason).await),
             };
-            let entered = Arc::new(AtomicU64::new(0));
             if wrapper.runtime.wrapper_reads_replies(&placed.wrapper) {
                 wrapped.readers.push(PluginReplyReader {
                     wrapper: wrapper.clone(),
@@ -740,7 +756,6 @@ impl CallWrapper for InstallCallWrapper {
             record,
             handed: std::mem::take(&mut wrapped.handed),
             rewrites,
-            reads_reply: !wrapped.readers.is_empty(),
         }));
         wrapped.readers.reverse();
         wrapped.watched = true;
@@ -862,12 +877,15 @@ fn handler_failed(
     (reason, termination)
 }
 
-async fn record(storage: &dyn Storage, event: NewAuditEvent) -> bool {
-    let kind = event.event_kind.clone();
-    match storage.create_audit_event(event).await {
+async fn record_batch(storage: &dyn Storage, events: Vec<NewAuditEvent>) -> bool {
+    if events.is_empty() {
+        return true;
+    }
+    let kinds: Vec<String> = events.iter().map(|event| event.event_kind.clone()).collect();
+    match storage.create_audit_events(events).await {
         Ok(_) => true,
         Err(error) => {
-            tracing::warn!(%error, kind, "a wrapped provider call could not be recorded");
+            tracing::warn!(%error, ?kinds, "a wrapped provider call could not be recorded");
             false
         }
     }
@@ -889,7 +907,6 @@ struct CallWatch {
     record: Arc<CallRecord>,
     handed: Vec<PlacedWrapper>,
     rewrites: Vec<RequestRewrite>,
-    reads_reply: bool,
 }
 
 #[async_trait]
@@ -902,12 +919,14 @@ impl AttemptWatch for CallWatch {
             .collect();
         if let Some(attempt) = &self.record.scope.attempt_id {
             let secrets = self.record.secret_values();
-            let body = masked_run(std::slice::from_ref(&request.body), &secrets).concat();
-            let body = serde_json::from_slice::<serde_json::Value>(&body)
-                .unwrap_or_else(|_| json!(call_bytes(&body)));
+            let raw_body = masked_run(std::slice::from_ref(&request.body), &secrets).concat();
+            let body_bytes = call_bytes(&raw_body);
+            let body = serde_json::from_slice::<serde_json::Value>(&raw_body)
+                .unwrap_or_else(|_| json!(&body_bytes));
             let mut metadata = json!({
                 "call_id": self.record.scope.call_id,
                 "body": body,
+                "body_bytes": body_bytes,
                 "headers": text_headers(&request.headers),
             });
             swage_core::secret_masking::mask_json_strings(&mut metadata, &secrets);
@@ -921,7 +940,7 @@ impl AttemptWatch for CallWatch {
                 metadata,
             });
         }
-        if self.record.write(events).await {
+        if self.record.write_cancellable(events).await {
             Ok(())
         } else {
             Err(CallStopped {
@@ -941,9 +960,6 @@ impl AttemptWatch for CallWatch {
             let secrets = self.record.secret_values();
             let events = match end.cause {
                 EndCause::ReplyEnded => Vec::new(),
-                EndCause::Released if end.reached == Reached::Reply && !self.reads_reply => {
-                    Vec::new()
-                }
                 EndCause::Refused { reason, target } => {
                     let reply_actor = self
                         .record
@@ -1056,6 +1072,12 @@ impl PluginReplyReader {
             call_id: record.scope.call_id,
             part,
         };
+        // Once `end` is handed to the wrapper it has received its terminal
+        // part and must never also receive `unfinished` if the caller drops
+        // while the handler is still running.
+        if kind == ReplyPartKind::End {
+            self.open = false;
+        }
         let decision = self
             .wrapper
             .runtime
@@ -1172,8 +1194,10 @@ struct WrappedCallState {
     record: Arc<CallRecord>,
     /// What the wrappers decided of the request and is not yet written.
     decided: Vec<NewAuditEvent>,
-    /// The wrapper deciding the request now, if one is.
-    deciding: Option<PlacedWrapper>,
+    /// The wrapper deciding the request now, if one is, and its entered program id.
+    deciding: Option<(PlacedWrapper, Arc<AtomicU64>)>,
+    /// The wrapper reading a reply part now, if one is, and its entered program id.
+    reading: Option<(PlacedWrapper, Arc<AtomicU64>)>,
     /// The transport owns final accounting once it has the watch.
     watched: bool,
     /// The wrappers that let the request go, in the order placed.
@@ -1201,7 +1225,13 @@ impl WrappedCallState {
             ReplyPart::Body { bytes } => bytes_of(bytes),
             _ => None,
         };
-        match self.readers[index].decide(&record, part).await {
+        self.reading = Some((
+            self.readers[index].wrapper.placed.clone(),
+            Arc::clone(&self.readers[index].entered),
+        ));
+        let outcome = self.readers[index].decide(&record, part).await;
+        self.reading = None;
+        match outcome {
             Ok(bytes) => {
                 // The first reader nearest the endpoint whose answer differs
                 // from the bytes it was handed changed this part; one that
@@ -1257,9 +1287,42 @@ impl Drop for WrappedCallState {
         // A rewrite a caller went away before accepting was never passed on.
         events.extend(self.take_proposed_rewrites());
         let record = Arc::clone(&self.record);
+        let deciding = self.deciding.take();
+        if let Some((ref placed, ref entered)) = deciding
+            && entered.load(Ordering::SeqCst) != 0
+        {
+            events.push(super::termination_event(
+                record.scope.session_id,
+                &placed.plugin,
+                &placed.wrapper,
+                swage_plugin::Termination::Cancelled.reason(),
+                json!({
+                    "provider_wrapper": placed.wrapper,
+                    "step": "decide on the request",
+                    "call_id": record.scope.call_id,
+                    "turn_id": record.scope.turn_id,
+                }),
+            ));
+        }
+        if let Some((placed, entered)) = self.reading.take()
+            && entered.load(Ordering::SeqCst) != 0
+        {
+            events.push(super::termination_event(
+                record.scope.session_id,
+                &placed.plugin,
+                &placed.wrapper,
+                swage_plugin::Termination::Cancelled.reason(),
+                json!({
+                    "provider_wrapper": placed.wrapper,
+                    "step": "read the reply",
+                    "call_id": record.scope.call_id,
+                    "turn_id": record.scope.turn_id,
+                }),
+            ));
+        }
         if !self.watched && !record.settled.swap(true, Ordering::SeqCst) {
             let secrets = record.secret_values();
-            if let Some(placed) = self.deciding.take() {
+            if let Some((placed, _)) = deciding {
                 events.push(record.of(&placed).abandoned(StoppedAt::Request, &secrets));
             }
             for placed in &self.handed {

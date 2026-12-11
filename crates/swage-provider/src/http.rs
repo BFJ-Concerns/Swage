@@ -158,22 +158,42 @@ pub async fn reply_json<R: DeserializeOwned>(
 pub(crate) async fn read_failure_body(
     mut response: reqwest::Response,
 ) -> (String, Option<reqwest::Error>) {
-    let wrapped = reply_is_wrapped(&response);
+    let wrapped = response.extensions().get::<WrappedReply>().cloned();
+    let reads_reply = wrapped.as_ref().is_some_and(WrappedReply::reads_reply);
     let mut body = Vec::new();
-    let read = async {
-        while let Some(chunk) = response.chunk().await? {
-            let remaining = FAILURE_BODY_LIMIT - body.len();
-            body.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
-            if !wrapped && body.len() == FAILURE_BODY_LIMIT {
-                break;
+    let error = {
+        let read = async {
+            while let Some(chunk) = response.chunk().await? {
+                let remaining = FAILURE_BODY_LIMIT - body.len();
+                body.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
+                if !reads_reply && body.len() == FAILURE_BODY_LIMIT {
+                    if let Some(wrapped) = &wrapped {
+                        wrapped.mark_finished();
+                    }
+                    break;
+                }
             }
+            Ok::<_, reqwest::Error>(())
+        };
+        tokio::pin!(read);
+        match tokio::time::timeout(FAILURE_DRAIN_LIMIT, &mut read).await {
+            Ok(result) => result.err(),
+            Err(_) => match &wrapped {
+                Some(wrapped) if reads_reply => {
+                    wrapped.close();
+                    tokio::time::timeout(CLOSING_LIMIT, read)
+                        .await
+                        .ok()
+                        .and_then(Result::err)
+                }
+                Some(wrapped) => {
+                    wrapped.mark_finished();
+                    None
+                }
+                None => None,
+            },
         }
-        Ok::<_, reqwest::Error>(())
     };
-    let error = tokio::time::timeout(FAILURE_DRAIN_LIMIT, read)
-        .await
-        .ok()
-        .and_then(Result::err);
     (String::from_utf8_lossy(&body).into_owned(), error)
 }
 
@@ -505,7 +525,10 @@ async fn read_bytes_to_end(
 
 /// Whether there is a reader that needs the rest of this reply.
 pub fn reply_is_wrapped(response: &reqwest::Response) -> bool {
-    response.extensions().get::<WrappedReply>().is_some()
+    response
+        .extensions()
+        .get::<WrappedReply>()
+        .is_some_and(WrappedReply::reads_reply)
 }
 
 /// The reader standing around this reply, as whoever settles the reply
@@ -547,9 +570,17 @@ pub(crate) async fn end_reply_by(
     deadline: Option<tokio::time::Instant>,
 ) {
     let limit = match (&terminal, wrapped) {
-        (StreamChunk::Done { .. }, Some(wrapped)) => Some((WRAPPED_END_LIMIT, wrapped)),
-        (StreamChunk::Error { .. } | StreamChunk::ProviderAnomaly { .. }, Some(wrapped)) => {
+        (StreamChunk::Done { .. }, Some(wrapped)) if wrapped.reads_reply() => {
+            Some((WRAPPED_END_LIMIT, wrapped))
+        }
+        (StreamChunk::Error { .. } | StreamChunk::ProviderAnomaly { .. }, Some(wrapped))
+            if wrapped.reads_reply() =>
+        {
             Some((FAILURE_DRAIN_LIMIT, wrapped))
+        }
+        (_, Some(wrapped)) => {
+            wrapped.mark_finished();
+            None
         }
         _ => None,
     };

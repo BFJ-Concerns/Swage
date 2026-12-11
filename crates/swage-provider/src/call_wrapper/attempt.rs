@@ -145,6 +145,7 @@ pub enum RewriteTarget {
 pub(super) struct Watched {
     watch: Option<Box<dyn AttemptWatch>>,
     reached: Reached,
+    finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Watched {
@@ -152,7 +153,12 @@ impl Watched {
         Self {
             watch,
             reached: Reached::Admission,
+            finished: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    pub(super) fn finished_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.finished)
     }
 
     /// Whether there is a watch still to be told the attempt is over.
@@ -190,9 +196,14 @@ impl Drop for Watched {
         let Some(watch) = self.watch.take() else {
             return;
         };
+        let cause = if self.finished.load(std::sync::atomic::Ordering::Acquire) {
+            EndCause::ReplyEnded
+        } else {
+            EndCause::Released
+        };
         let end = AttemptEnd {
             reached: self.reached,
-            cause: EndCause::Released,
+            cause,
         };
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {

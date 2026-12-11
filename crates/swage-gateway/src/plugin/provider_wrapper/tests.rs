@@ -1904,3 +1904,201 @@ async fn an_echoed_wrapper_credential_reaches_no_wrapper_without_its_grant() {
         .expect("the reading wrapper never sees the secret");
     assert_eq!(reply.content, format!("echo {value}"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_capture_preserves_json_whitespace_in_body_bytes() {
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let endpoint_seen = Arc::clone(&seen);
+    let endpoint = Router::new().route(
+        "/v1/chat/completions",
+        post(move |body: String| {
+            let endpoint_seen = Arc::clone(&endpoint_seen);
+            async move {
+                endpoint_seen.lock().unwrap().push(body);
+                let delta =
+                    json!({ "choices": [{ "index": 0, "delta": { "content": "hello" } }] });
+                let done = json!({
+                    "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+                    "usage": { "prompt_tokens": 3, "completion_tokens": 1 }
+                });
+                let sse = format!("data: {delta}\n\ndata: {done}\n\ndata: [DONE]\n\n");
+                axum::response::Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from(sse))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, endpoint).await;
+    });
+    let base_url = format!("http://{addr}/v1");
+    let pretty = (
+        r#"
+        name = "pretty-calls"
+        version = "1"
+        description = "Reformats JSON request bodies with custom indentation."
+        script = "plugin.js"
+        [[provides.provider_wrappers]]
+        name = "pretty"
+        "#,
+        r#"swage.provide.providerWrapper("pretty", {
+            request(call) {
+                const parsed = JSON.parse(call.body.text);
+                return { action: "rewrite", body: { text: JSON.stringify(parsed, null, 4) } };
+            },
+        });"#,
+    );
+    let (state, storage) = gateway(
+        &base_url,
+        &[pretty],
+        vec![placed("pretty-calls", "pretty", 1)],
+    )
+    .await;
+
+    let mut stream = state.active_provider().stream(request("hi"));
+    let mut streamed = String::new();
+    while let Some(chunk) = stream.next().await {
+        if let StreamChunk::Delta { content } = chunk {
+            streamed.push_str(&content);
+        }
+    }
+    assert_eq!(streamed, "hello");
+
+    let sent_body = seen.lock().unwrap()[0].clone();
+    assert!(sent_body.contains("\n    "), "{sent_body:?}");
+
+    let leaving = events(&storage, super::LEAVING_EVENT).await;
+    assert_eq!(leaving.len(), 1, "{leaving:?}");
+    assert_eq!(
+        leaving[0].metadata["body_bytes"]["text"].as_str(),
+        Some(sent_body.as_str())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn request_only_wrapper_records_abandonment_when_reply_is_dropped_after_headers() {
+    let (headers_sent_tx, headers_sent_rx) = tokio::sync::oneshot::channel::<()>();
+    let headers_sent_tx = Arc::new(Mutex::new(Some(headers_sent_tx)));
+    let endpoint = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let headers_sent_tx = Arc::clone(&headers_sent_tx);
+            async move {
+                if let Some(tx) = headers_sent_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let body = axum::body::Body::from_stream(futures::stream::pending::<
+                    Result<bytes::Bytes, std::io::Error>,
+                >());
+                axum::response::Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(body)
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, endpoint).await;
+    });
+    let base_url = format!("http://{addr}/v1");
+
+    let request_only = (
+        r#"
+        name = "req-only-calls"
+        version = "1"
+        description = "Request-only wrapper."
+        script = "plugin.js"
+        [[provides.provider_wrappers]]
+        name = "req-only"
+        "#,
+        r#"swage.provide.providerWrapper("req-only", {
+            request() { return { action: "continue" }; },
+        });"#,
+    );
+    let (state, storage) = gateway(
+        &base_url,
+        &[request_only],
+        vec![placed("req-only-calls", "req-only", 1)],
+    )
+    .await;
+
+    let mut stream = state.active_provider().stream(request("hi"));
+    let first = tokio::spawn(async move {
+        let _ = stream.next().await;
+        // Hold stream until cancelled by abort below.
+        std::future::pending::<()>().await;
+    });
+    headers_sent_rx.await.expect("endpoint sent headers");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    first.abort();
+    let _ = first.await;
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let abandoned = events(&storage, super::ABANDONED_EVENT).await;
+        if abandoned.iter().any(|event| {
+            event.metadata["stopped_at"] == "reply" && event.metadata["cause"] == "released"
+        }) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected provider_call_abandoned at reply for request-only wrapper; got {abandoned:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_a_call_while_a_request_wrapper_is_running_records_termination() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_endpoint(Arc::clone(&seen), false).await;
+    let spinning = (
+        r#"
+        name = "spinning-calls"
+        version = "1"
+        description = "Spins until cancelled."
+        script = "plugin.js"
+        [[provides.provider_wrappers]]
+        name = "spinning"
+        "#,
+        r#"swage.provide.providerWrapper("spinning", {
+            request() { for (;;) {} },
+        });"#,
+    );
+    let (state, storage) = gateway(
+        &base_url,
+        &[spinning],
+        vec![placed("spinning-calls", "spinning", 1)],
+    )
+    .await;
+
+    let provider = state.active_provider();
+    let call = tokio::spawn(async move { provider.complete(request("hi")).await });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    call.abort();
+    let _ = call.await;
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let terminated = events(&storage, "plugin_terminated").await;
+        let abandoned = events(&storage, super::ABANDONED_EVENT).await;
+        if !terminated.is_empty() && !abandoned.is_empty() {
+            assert_eq!(terminated[0].entity_id, "spinning-calls");
+            assert_eq!(terminated[0].metadata["reason"], "cancelled");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected plugin_terminated and provider_call_abandoned; terminated={terminated:?} abandoned={abandoned:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
