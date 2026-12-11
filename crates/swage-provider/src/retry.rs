@@ -151,7 +151,7 @@ fn provider_output_limit(inner: &dyn LlmProvider, model: Option<&str>) -> Option
 /// Streaming adapters expose rendered errors here, so only the leading status
 /// token is authoritative. Provider body text must never supply a status or
 /// override the envelope.
-fn is_permanent_stream_error(message: &str) -> bool {
+pub(crate) fn is_permanent_stream_error(message: &str) -> bool {
     if message.starts_with("authentication failed for provider ") {
         return true;
     }
