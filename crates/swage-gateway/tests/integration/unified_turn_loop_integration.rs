@@ -1250,9 +1250,16 @@ async fn output_limit_marks_the_detached_child_and_parent_notice_incomplete() {
                 .contains("output token limit reached (length)")),
         "the open child must receive its cause: {child_events:?}"
     );
+    // The parent is idle when the child ends, so its Result is delivered as
+    // it arrives: read it by its delegation, whatever its delivery state.
+    let delegate_message_id =
+        uuid::Uuid::parse_str(detached["delegate_message_id"].as_str().unwrap()).unwrap();
     let results = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let results = storage.list_pending_for_agent("gateway").await.unwrap();
+            let results = storage
+                .list_by_correlation(delegate_message_id)
+                .await
+                .unwrap();
             if results
                 .iter()
                 .any(|r| r.kind == swage_core::MessageKind::Result)
@@ -1291,17 +1298,19 @@ async fn output_limit_marks_the_detached_child_and_parent_notice_incomplete() {
         .unwrap();
     assert_eq!(child_reply["turn_state"], "incomplete");
     assert_eq!(child_reply["content"], "The detached child ends at a");
-    ws_send(
-        &mut sink,
-        json!({"type":"send_message", "content":"Continue"}),
-    )
+    // The parent's open view is told without a new turn.
+    let mut events = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = crate::support::ws_recv_lenient(&mut stream).await {
+            let is_notice =
+                event["type"] == "message_appended" && event["message"]["origin"] == "delegation";
+            events.push(event);
+            if is_notice {
+                break;
+            }
+        }
+    })
     .await;
-    let mut events = ws_collect_until(&mut stream, "turn_complete", Duration::from_secs(10)).await;
-    if !events.iter().any(|e| e["type"] == "message_appended") {
-        events.extend(
-            ws_collect_until(&mut stream, "message_appended", Duration::from_secs(10)).await,
-        );
-    }
     let (_, detail) = http(&gateway, "GET", &format!("/api/conversations/{id}")).await;
     let notice = detail["messages"]
         .as_array()
