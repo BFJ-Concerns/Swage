@@ -22,6 +22,10 @@ effective_default_model?: string | null,
  */
 workspaces?: Array<WorkspaceAttachmentResponse> | null,
 /**
+ * Why the listing could not read the topic's workspace attachments.
+ */
+workspaces_error?: string | null,
+/**
  * The topic's security settings in the listing, as shown in Settings.
  */
 security?: SecuritySettingsResponse | null,

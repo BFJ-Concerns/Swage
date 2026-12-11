@@ -91,6 +91,7 @@ impl TopicService {
             tags: topic.tags,
             effective_default_model: default_model,
             workspaces: None,
+            workspaces_error: None,
             security: None,
             security_error: None,
             configuration_error,
@@ -237,26 +238,40 @@ impl TopicService {
 }
 
 /// List topics with their workspace attachments and security settings.
-pub(crate) async fn list_topics(state: &AppState) -> Result<TopicListResponse, GatewayError> {
+pub(crate) async fn list_topics(
+    state: &AppState,
+    include_security: bool,
+) -> Result<TopicListResponse, GatewayError> {
     let service = TopicService::for_gateway(state);
     let topics = service.topic_store.list_all().await?;
     let mut entries = Vec::with_capacity(topics.len());
     for topic in topics {
         let mut entry = service.topic_to_response(topic)?;
-        let attachments = state
+        match state
             .storage
             .list_workspace_attachments_by_topic(entry.id)
-            .await?;
-        entry.workspaces = Some(
-            attachments
-                .into_iter()
-                .map(super::workspace_attachment::current_workspace_response)
-                .collect(),
-        );
-        let scope = SettingsScope::Topic { topic_id: entry.id };
-        match crate::security_settings::read_security_settings(state, scope).await {
-            Ok(security) => entry.security = Some(security),
-            Err(error) => entry.security_error = Some(error.message().to_owned()),
+            .await
+        {
+            Ok(attachments) => {
+                entry.workspaces = Some(
+                    attachments
+                        .into_iter()
+                        .map(super::workspace_attachment::current_workspace_response)
+                        .collect(),
+                );
+            }
+            Err(error) => {
+                tracing::warn!(topic_id = %entry.id, %error, "could not read topic workspace attachments");
+                entry.workspaces_error =
+                    Some("Could not read the topic's workspace attachments.".into());
+            }
+        }
+        if include_security {
+            let scope = SettingsScope::Topic { topic_id: entry.id };
+            match crate::security_settings::read_security_settings(state, scope).await {
+                Ok(security) => entry.security = Some(security),
+                Err(error) => entry.security_error = Some(error.message().to_owned()),
+            }
         }
         entries.push(entry);
     }

@@ -51,6 +51,10 @@ pub struct TopicResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub workspaces: Option<Vec<WorkspaceAttachmentResponse>>,
+    /// Why the listing could not read the topic's workspace attachments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub workspaces_error: Option<String>,
     /// The topic's security settings in the listing, as shown in Settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
@@ -110,6 +114,10 @@ pub struct WorkspaceAttachmentResponse {
     pub path: String,
     pub canonical_path: String,
     pub is_missing: bool,
+    /// Why the topic listing could not check the path. The attachment is treated as missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub path_error: Option<String>,
     pub is_default: bool,
     pub permissions: Vec<String>,
     pub is_trusted: bool,

@@ -271,6 +271,7 @@ fn workspace_to_response(workspace: WorkspaceAttachment) -> WorkspaceAttachmentR
         path: workspace.path,
         canonical_path: workspace.canonical_path,
         is_missing: workspace.is_missing,
+        path_error: None,
         is_default: workspace.is_default,
         permissions: workspace.permissions,
         is_trusted: workspace.is_trusted,
@@ -278,19 +279,30 @@ fn workspace_to_response(workspace: WorkspaceAttachment) -> WorkspaceAttachmentR
     }
 }
 
-fn workspace_is_missing(workspace: &WorkspaceAttachment) -> bool {
-    let path = if workspace.canonical_path.is_empty() {
+fn workspace_path(workspace: &WorkspaceAttachment) -> &Path {
+    Path::new(if workspace.canonical_path.is_empty() {
         &workspace.path
     } else {
         &workspace.canonical_path
-    };
-    !Path::new(path).exists()
+    })
+}
+
+fn workspace_is_missing(workspace: &WorkspaceAttachment) -> bool {
+    !workspace_path(workspace).exists()
 }
 
 /// Observe attachment availability without updating the stored missing flag.
 pub(super) fn current_workspace_response(
-    mut workspace: WorkspaceAttachment,
+    workspace: WorkspaceAttachment,
 ) -> WorkspaceAttachmentResponse {
-    workspace.is_missing = workspace_is_missing(&workspace);
-    workspace_to_response(workspace)
+    let availability = workspace_path(&workspace).try_exists();
+    let mut response = workspace_to_response(workspace);
+    match availability {
+        Ok(exists) => response.is_missing = !exists,
+        Err(error) => {
+            response.is_missing = true;
+            response.path_error = Some(error.to_string());
+        }
+    }
+    response
 }
