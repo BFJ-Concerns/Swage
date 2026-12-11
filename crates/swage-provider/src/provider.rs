@@ -33,6 +33,8 @@ pub(crate) fn contains_user_visible_content(chunk: &StreamChunk) -> bool {
         | StreamChunk::ProviderAttempt(_)
         | StreamChunk::ProviderRequestSent { .. }
         | StreamChunk::ProviderRequestNotSent
+        | StreamChunk::ProviderRequestHeld
+        | StreamChunk::ProviderRequestLeft
         | StreamChunk::Error { .. }
         | StreamChunk::ProviderAnomaly { .. }
         | StreamChunk::ProviderClientUnavailable { .. }
@@ -85,6 +87,8 @@ pub(crate) fn may_forward_before_attempt_commits(chunk: &StreamChunk) -> bool {
         | StreamChunk::ProviderAttempt(_)
         | StreamChunk::ProviderRequestSent { .. }
         | StreamChunk::ProviderRequestNotSent
+        | StreamChunk::ProviderRequestHeld
+        | StreamChunk::ProviderRequestLeft
         | StreamChunk::ProviderResponseWitness(_) => true,
         // A caller that stops before the attempt commits keeps the text it
         // holds, so the caller is told of it as it changes. A wrapper that

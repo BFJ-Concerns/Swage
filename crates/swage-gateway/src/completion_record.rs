@@ -283,7 +283,9 @@ impl CompletionAccount {
                 self.sent_request = Some(request.clone());
             }
             // The failure that follows it is what the record keeps.
-            StreamChunk::ProviderRequestNotSent => {}
+            StreamChunk::ProviderRequestNotSent
+            | StreamChunk::ProviderRequestHeld
+            | StreamChunk::ProviderRequestLeft => {}
             // A one-off completion has no later request to send it back on.
             StreamChunk::NativeReasoning(_)
             | StreamChunk::ProviderAttempt(_)

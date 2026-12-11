@@ -212,6 +212,16 @@ pub enum StreamChunk {
     /// the call ended before it was sent — so the attempt's record settles
     /// as not sent. The failure itself follows as its own chunk.
     ProviderRequestNotSent,
+    /// The current attempt's request is ready and has not left: a wrapper
+    /// may still be deciding on it, or the transport reaching its endpoint.
+    /// An adapter that says this says [`ProviderRequestLeft`] when it
+    /// leaves, so a caller that stops the stream between the two knows the
+    /// attempt sent nothing.
+    ///
+    /// [`ProviderRequestLeft`]: Self::ProviderRequestLeft
+    ProviderRequestHeld,
+    /// The current attempt's request has left for its endpoint.
+    ProviderRequestLeft,
     /// A provider retry is waiting before the next attempt.
     ProviderRetryStarted {
         /// 1-indexed retry attempt number.
@@ -297,6 +307,8 @@ impl ReportedHeldText {
             | StreamChunk::ProviderAttempt(_)
             | StreamChunk::ProviderRequestSent { .. }
             | StreamChunk::ProviderRequestNotSent
+            | StreamChunk::ProviderRequestHeld
+            | StreamChunk::ProviderRequestLeft
             | StreamChunk::ProviderRetryStarted { .. }
             | StreamChunk::ProviderRetrySettled { .. }
             | StreamChunk::Error { .. }

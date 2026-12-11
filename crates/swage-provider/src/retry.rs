@@ -815,13 +815,19 @@ mod tests {
         }
     }
 
-    // Attempt records are asserted through the gateway's stored turn. These
-    // tests pin retry control, progress and content independently of that trail.
+    // Attempt records, and when each attempt's request left, are asserted
+    // through the gateway's stored turn. These tests pin retry control,
+    // progress and content independently of that trail.
     fn progress_and_output(
         stream: Pin<Box<dyn Stream<Item = StreamChunk> + Send>>,
     ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
         Box::pin(stream.filter(|chunk| {
-            futures::future::ready(!matches!(chunk, StreamChunk::ProviderAttempt(_)))
+            futures::future::ready(!matches!(
+                chunk,
+                StreamChunk::ProviderAttempt(_)
+                    | StreamChunk::ProviderRequestHeld
+                    | StreamChunk::ProviderRequestLeft
+            ))
         }))
     }
 

@@ -1670,6 +1670,81 @@ async fn a_stopped_turn_keeps_the_usage_already_reported() {
     );
 }
 
+/// A turn stopped while its attempt's request is still held — a wrapper
+/// deciding on it, or the transport reaching its endpoint — records the
+/// attempt as not sent; one stopped after the request left records it as
+/// interrupted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_stopped_before_its_request_leaves_records_it_not_sent() {
+    use swage_core::{ProviderAttemptOutcome, ProviderAttemptRecord};
+    for (left, expected) in [
+        (false, ProviderAttemptOutcome::NotSent),
+        (true, ProviderAttemptOutcome::Interrupted),
+    ] {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let mut chunks = vec![
+            StreamChunk::ProviderAttempt(ProviderAttemptRecord {
+                id: "attempt-1".into(),
+                round: 0,
+                attempt: 1,
+                provider: "openai".into(),
+                provider_id: None,
+                model_id: "model".into(),
+                contributed_output: false,
+                route_id: "direct".into(),
+                destination: None,
+                request: Some(json!({"body": {"model": "model"}})),
+                started_at_ms: 1,
+                ended_at_ms: None,
+                outcome: ProviderAttemptOutcome::Outstanding,
+                usage: None,
+                error: None,
+            }),
+            StreamChunk::ProviderRequestHeld,
+        ];
+        if left {
+            chunks.push(StreamChunk::ProviderRequestLeft);
+        }
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(Arc::new(HeldOpenProvider { chunks }))
+            .storage(storage.clone())
+            .build()
+            .expect("agent");
+        let request = test_request(topic.id, session.id, thread.id, "Hello", None);
+        let cancel = request.cancellation_token.clone();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let running =
+            tokio::spawn(async move { agent.process_turn_streaming(request, event_tx).await });
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !matches!(
+                event_rx.recv().await.expect("the turn reports progress"),
+                AgentEvent::ProviderAttempt { .. }
+            ) {}
+        })
+        .await
+        .expect("the attempt opens");
+        // The departure chunks follow the attempt's record on the stream.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(30), running)
+            .await
+            .expect("the stopped turn settles")
+            .unwrap()
+            .expect_err("Stop ends the turn");
+        let settled: Vec<_> = drain_events(event_rx)
+            .into_iter()
+            .filter_map(|event| match event {
+                AgentEvent::ProviderAttempt { record, .. } => Some(record),
+                _ => None,
+            })
+            .collect();
+        let last = settled.last().expect("the stop settles the attempt");
+        assert_eq!(last.outcome, expected, "left: {left}: {last:?}");
+        assert!(last.ended_at_ms.is_some());
+    }
+}
+
 /// Text the provider's stream was still holding back when the turn was
 /// stopped, such as a fragment that might open a reasoning tag, ends the
 /// partial reply the stop saves.

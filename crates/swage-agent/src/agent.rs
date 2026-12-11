@@ -2964,6 +2964,9 @@ impl Agent {
             }
         };
         let mut active_attempt: Option<swage_core::ProviderAttemptRecord> = None;
+        // Whether the open attempt's request has left, where its adapter
+        // says: `Some(false)` from when it is ready until it leaves.
+        let mut attempt_left: Option<bool> = None;
 
         loop {
             tokio::select! {
@@ -2976,7 +2979,14 @@ impl Agent {
                     record_witness(&mut latest_witness);
                     if let Some(mut record) = active_attempt.take() {
                         record.ended_at_ms = Some(chrono::Utc::now().timestamp_millis().try_into().unwrap_or_default());
-                        record.outcome = swage_core::ProviderAttemptOutcome::Interrupted;
+                        // A request still held when the stream was dropped
+                        // never left.
+                        if attempt_left == Some(false) {
+                            record.outcome = swage_core::ProviderAttemptOutcome::NotSent;
+                            record.error = Some("the turn was stopped before its request was sent".to_owned());
+                        } else {
+                            record.outcome = swage_core::ProviderAttemptOutcome::Interrupted;
+                        }
                         let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record });
                     }
                     // Where steps after the model call hold the round's
@@ -3067,6 +3077,7 @@ impl Agent {
                                 if active_attempt.as_ref().is_none_or(|previous| previous.id != record.id) {
                                     record_witness(&mut latest_witness);
                                     provider_stop_reason = None;
+                                    attempt_left = None;
                                 }
                                 Some(record.clone())
                             } else {
@@ -3085,6 +3096,8 @@ impl Agent {
                         // The retry layer settles its attempt by this; the
                         // attempt records reaching here are already settled.
                         Some(StreamChunk::ProviderRequestNotSent) => {}
+                        Some(StreamChunk::ProviderRequestHeld) => attempt_left = Some(false),
+                        Some(StreamChunk::ProviderRequestLeft) => attempt_left = Some(true),
                         Some(StreamChunk::ProviderRetryStarted { attempt, max_retries, provider, wait_ms }) => {
                             let _ = event_tx.send(AgentEvent::ProviderRetryStarted {
                                 turn_id: execution.turn_id,

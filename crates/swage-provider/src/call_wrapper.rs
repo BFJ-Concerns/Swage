@@ -603,10 +603,13 @@ impl StreamDeparture {
         self.0.store(true, Ordering::SeqCst);
     }
 
-    /// The `sent` callback for [`send_observed`]: marks the request left
-    /// and, where a wrapper replaced the body built, tells the stream's
-    /// reader the request as it left, `document` with the replacement in
-    /// place (`StreamChunk::ProviderRequestSent`).
+    /// The `sent` callback for [`send_observed`], telling the stream's
+    /// reader now that the request has not left
+    /// (`StreamChunk::ProviderRequestHeld`). Called as the request leaves,
+    /// it marks it left, says so (`StreamChunk::ProviderRequestLeft`) and,
+    /// where a wrapper replaced the body built, tells the reader the request
+    /// as it left, `document` with the replacement in place
+    /// (`StreamChunk::ProviderRequestSent`).
     pub(crate) fn reporter(
         &self,
         tx: &tokio::sync::mpsc::UnboundedSender<swage_core::StreamChunk>,
@@ -614,8 +617,10 @@ impl StreamDeparture {
     ) -> impl FnOnce(Option<Bytes>) + use<> {
         let departure = self.clone();
         let tx = tx.clone();
+        let _ = tx.send(swage_core::StreamChunk::ProviderRequestHeld);
         move |rewritten| {
             departure.left();
+            let _ = tx.send(swage_core::StreamChunk::ProviderRequestLeft);
             if let Some(rewritten) = rewritten {
                 let _ = tx.send(swage_core::StreamChunk::ProviderRequestSent {
                     request: as_sent(document, Some(&rewritten)),
