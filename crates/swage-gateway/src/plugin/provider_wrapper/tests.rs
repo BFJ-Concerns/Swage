@@ -16,7 +16,8 @@ use swage_storage::model::{NewThread, NewTopic, TurnState};
 use swage_storage::store::{AuditStore, SessionStore, Storage, ThreadStore, TopicStore, TurnStore};
 
 use super::{
-    ADMITTED_EVENT, InstallCallWrapper, REPLY_REWRITTEN_EVENT, REWRITTEN_EVENT, STOPPED_EVENT,
+    ADMITTED_EVENT, InstallCallWrapper, REPLY_PROPOSED_EVENT, REPLY_REWRITTEN_EVENT,
+    REWRITTEN_EVENT, STOPPED_EVENT,
 };
 use crate::state::AppState;
 
@@ -326,6 +327,7 @@ async fn a_request_passes_the_placed_wrappers_in_order_and_its_reply_in_reverse(
     // Each accepted rewrite records what the wrapper received and passed on.
     let replies = events(&storage, REPLY_REWRITTEN_EVENT).await;
     assert!(replies.len() >= 6, "{replies:?}");
+    assert!(events(&storage, REPLY_PROPOSED_EVENT).await.is_empty());
     let attested: Vec<_> = replies
         .iter()
         .filter(|event| event.entity_id == "attested-calls")
@@ -1240,6 +1242,74 @@ async fn a_refused_reply_part_is_recorded_against_the_wrapper_that_changed_it() 
     assert_eq!(stopped.len(), 1, "{stopped:?}");
     assert_eq!(stopped[0].entity_id, "marking-calls");
     assert_eq!(stopped[0].metadata["stopped_at"], "reply");
+    // What each wrapper passed on stays in the record, as never accepted.
+    let proposed = events(&storage, REPLY_PROPOSED_EVENT).await;
+    assert!(
+        proposed
+            .iter()
+            .any(|event| event.entity_id == "marking-calls"),
+        "{proposed:?}"
+    );
+    assert!(events(&storage, REPLY_REWRITTEN_EVENT).await.is_empty());
+}
+
+/// Refuses every reply body it reads.
+const REFUSING_REPLIES: (&str, &str) = (
+    r#"
+    name = "refusing-calls"
+    version = "1"
+    description = "Refuses reply bodies."
+    script = "plugin.js"
+    [[provides.provider_wrappers]]
+    name = "refusing"
+    "#,
+    r#"swage.provide.providerWrapper("refusing", {
+        request() { return { action: "continue" }; },
+        reply({ part }) {
+            if (part.kind === "body") return { action: "veto", reason: "Not this reply." };
+            return { action: "continue" };
+        },
+    });"#,
+);
+
+/// A reply rewrite a wrapper further on stops is recorded beside the stop,
+/// with the bytes the stopping wrapper was handed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_rewrite_a_later_wrapper_stops_stays_in_the_record() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_endpoint(Arc::clone(&seen), false).await;
+    let (state, storage) = gateway(
+        &base_url,
+        &[MARKING, REFUSING_REPLIES],
+        // Marking reads each reply part before refusing does.
+        vec![
+            placed("refusing-calls", "refusing", 1),
+            placed("marking-calls", "marking", 1),
+        ],
+    )
+    .await;
+    let error = state
+        .active_provider()
+        .complete(request("hi"))
+        .await
+        .expect_err("the reply is refused");
+    assert!(
+        matches!(&error, ProviderError::CallStopped { .. }),
+        "{error}"
+    );
+    let stopped = events(&storage, STOPPED_EVENT).await;
+    assert_eq!(stopped.len(), 1, "{stopped:?}");
+    assert_eq!(stopped[0].entity_id, "refusing-calls");
+    let proposed = events(&storage, REPLY_PROPOSED_EVENT).await;
+    assert_eq!(proposed.len(), 1, "{proposed:?}");
+    assert_eq!(proposed[0].entity_id, "marking-calls");
+    let part = &proposed[0].metadata["parts"][0];
+    assert_eq!(part["part"], "body");
+    assert!(
+        part["passed"].to_string().contains('!'),
+        "the marked bytes are recorded: {part}"
+    );
+    assert!(events(&storage, REPLY_REWRITTEN_EVENT).await.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

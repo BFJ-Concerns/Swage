@@ -2490,7 +2490,9 @@ first, nearest the endpoint, to change the bytes of the refused reply
 part. A reply a wrapper rewrote leaves a `provider_call_reply_rewritten`
 event for that wrapper, listing each part it rewrote with the bytes it was
 handed and the bytes it passed on, committed before the adapter reads the
-changed bytes. A call that ended with nothing else saying how — its caller
+changed bytes. A rewrite that never reached the adapter, because a wrapper
+further on stopped the call or the rewrite was refused, leaves the same
+record as a `provider_call_reply_rewrite_proposed` event. A call that ended with nothing else saying how — its caller
 went away, its request could not be sent, or its reply failed — leaves a
 `provider_call_abandoned` event for each wrapper it reached, with how far
 the call got and whether a transport failure or the caller letting go

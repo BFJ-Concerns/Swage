@@ -99,6 +99,10 @@ const LEAVING_EVENT: &str = "provider_call_leaving";
 /// The audit event kind of a provider reply a placed wrapper rewrote.
 pub(crate) const REPLY_REWRITTEN_EVENT: &str = "provider_call_reply_rewritten";
 
+/// The audit event kind of a reply rewrite that never reached the adapter:
+/// a wrapper further on, or the transport, stopped the call first.
+pub(crate) const REPLY_PROPOSED_EVENT: &str = "provider_call_reply_rewrite_proposed";
+
 /// The audit event kind of a call a placed wrapper stood around that ended
 /// with nothing else recording how: its caller went away, its request
 /// could not be sent, or its reply failed.
@@ -1211,11 +1215,11 @@ impl WrappedCallState {
                 Ok(bytes)
             }
             Err(failure) => {
-                let events: Vec<_> = failure
-                    .termination
-                    .into_iter()
-                    .map(|event| *event)
-                    .collect();
+                // What wrappers nearer the endpoint changed was handed on
+                // and never accepted: it is recorded as proposed, before
+                // the stop.
+                let mut events = self.take_proposed_rewrites();
+                events.extend(failure.termination.into_iter().map(|event| *event));
                 let placed = self.readers[index].wrapper.placed.clone();
                 Err(record
                     .stop(events, &placed, StoppedAt::Reply, failure.reason)
@@ -1231,11 +1235,27 @@ impl WrappedCallState {
             .filter_map(|reader| reader.take_rewrites(&record))
             .collect()
     }
+
+    /// The rewrites handed on that no acceptance followed, as proposals.
+    fn take_proposed_rewrites(&mut self) -> Vec<NewAuditEvent> {
+        let mut events = self.take_rewrites();
+        for event in &mut events {
+            event.event_kind = REPLY_PROPOSED_EVENT.to_owned();
+            event.summary = format!(
+                "A wrapper proposed a reply rewrite from provider {} that was not passed on",
+                self.record.scope.provider
+            );
+        }
+        events
+    }
 }
 
 impl Drop for WrappedCallState {
     fn drop(&mut self) {
         let mut events = std::mem::take(&mut self.decided);
+        // A rewrite the transport refused, or one a caller went away
+        // before accepting, was never passed on.
+        events.extend(self.take_proposed_rewrites());
         let record = Arc::clone(&self.record);
         if !self.watched && !record.settled.swap(true, Ordering::SeqCst) {
             let secrets = record.secret_values();
