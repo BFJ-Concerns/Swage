@@ -1387,6 +1387,22 @@ Stopping a turn ends a shell command running inside the sandbox — in both
 bubblewrap and fallback modes — and its tool-call record settles as
 cancelled.
 
+## A reply while it runs
+
+The conversation draws a reply as it happens: each passage of text and each
+tool call where it came, in the order they came. The settled reply keeps
+that order, so nothing moves when the turn ends or the page is reloaded.
+
+A page refreshed, or one whose connection dropped, shows the running turn
+from its start and goes on receiving it. A connection that has gone quiet
+without closing is replaced after fifteen seconds.
+
+One tab shows a conversation live at a time. A second tab on the same
+conversation says that it is open in another tab and follows the record,
+so a reply appears there once it has settled. It shows the conversation
+live once the first tab closes; a tab in the background waits until you
+look at it.
+
 ## Turn completion states
 
 A turn passes through several states as it runs. The two worth knowing

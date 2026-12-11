@@ -1516,17 +1516,20 @@ HTTP failures use the [wire error contract](#wire-error-contract).
 Get the conversation ID from `GET /api/conversations` or the response to
 `POST /api/conversations`. Open a WebSocket at
 `ws://<gateway>/api/conversations/<id>/ws` (use `wss://` over TLS). The
-gateway admits one socket per conversation. A second socket receives an
-`error` event with code `already_connected`, then closes. When pairing is
+socket is a view of the conversation, and the gateway admits one view per
+conversation at a time. A second socket receives an `error` event with code
+`already_connected`, then closes. It may dial again, and is admitted once
+the holding view has closed its socket or fallen silent. When pairing is
 required, send the gateway token in the upgrade's `Authorization: Bearer <token>`
 header and on the HTTP request. See [Access gate beyond loopback](#access-gate-beyond-loopback)
-for other token carriers.
+for other token carriers. The frames and their order are the contract in
+`swage_protocol::client::websocket`.
 
-After the socket opens, send this JSON text frame to request all three
-optional channels.
+Name the optional channels in the address's query, where they are in force
+from the socket's first frame. This address asks for all three.
 
-```json
-{"type":"subscribe","channels":["context","tools","retry"]}
+```text
+ws://<gateway>/api/conversations/<id>/ws?channels=context,tools,retry
 ```
 
 - `context` adds context assembly reports, output schema retries and
@@ -1534,10 +1537,34 @@ optional channels.
 - `tools` adds `tool_start` and `tool_end`.
 - `retry` adds provider retry progress.
 
-Wait for the gateway's `subscribed` JSON event before submitting over HTTP.
-Its `channels` array lists the recognised names from the request, including
-names this socket had already subscribed to. An empty array acknowledges a
-request with no recognised names. Send the subscription again on reconnect.
+A name the gateway does not recognise is ignored. A `subscribe` frame
+(`{"type":"subscribe","channels":["tools"]}`) adds channels to an open
+socket and is acknowledged with `subscribed`, whose `channels` array lists
+the recognised names from the request. It carries only what is sent after
+that acknowledgement.
+
+The first frame an admitted socket receives is `attached`. It lists the
+channels in force (`channels`), says how often the gateway sends
+`heartbeat` (`heartbeat_interval_ms`, 5000 unless set otherwise) and how
+long to wait in silence before taking the socket for dead and dialling
+again (`silence_limit_ms`, 15000 unless set otherwise), and names the turn
+that is running, where one is (`running_turn_id`). Answer every `heartbeat`
+frame at once with `{"type":"heartbeat"}`. The gateway closes the socket of
+a view it has not heard from for one interval less than the silence limit,
+which releases the conversation to another view. The answer does not count
+as activity in the conversation.
+
+Where a turn is running when the socket attaches, the gateway then sends
+that turn from its start: `turn_replay_started`, the turn's frames in the
+order they were sent, with a run of `token` frames coalesced into fewer and
+longer ones, then `turn_replay_ended`. Drop any output held for a running
+turn at the first, and read what follows the second as live. A turn's
+frames open with `turn_started` or `queue_drained` and close with
+`turn_complete`, `turn_failed`, `turn_interrupted`, `cancelled` or
+`output_schema_failed`. A `token`, `tool_start` or `tool_end` frame names
+no turn: it belongs to the turn opened last.
+
+Wait for `attached` before submitting over HTTP.
 
 Keep reading the socket and send `POST /api/turns` with
 `Content-Type: application/json` and a body such as
@@ -1746,11 +1773,15 @@ is what the conversation shows after a reload. `MessageView` has no
 The partial text the model produced is retained on the assistant message.
 
 A failed, interrupted or cancelled turn keeps its explanation text and its
-tool calls in the conversation after a reload. In `MessageView`,
-`tool_calls` appear on assistant messages, including a partial reply.
-If the turn has no assistant message, the last message carries the
-calls. The last message carries `failure_message` when present, including
-the reason a required step failed. `step_failure_notices` carries reasons
+tool calls in the conversation after a reload. A `MessageView` carries its
+text and its tool calls as `parts`, in the order they happened:
+`{"type":"text","text":…}` and `{"type":"tool_call","call":…}`, the text
+parts joined being `content`. A reply whose order was not recorded carries
+its calls and then its whole text as one part. Calls appear on assistant
+messages, including a partial reply. If the turn has no assistant message,
+the last message carries the calls after its text. The last message
+carries `failure_message` when present, including the reason a required
+step failed. `step_failure_notices` carries reasons
 that were shown while taking the site's normal fallback. The last
 assistant reply carries them, or the last turn message if there is no
 assistant reply. The web UI renders both fields as text and offers
