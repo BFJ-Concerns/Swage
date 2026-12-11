@@ -622,6 +622,7 @@ pub async fn run_gateway_holding(
     // Serve until shutdown.
     info!("Swage gateway listening on {bound_addr}");
     let state_for_shutdown = state.clone();
+    let background_for_shutdown = background_shutdown.clone();
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
@@ -633,6 +634,10 @@ pub async fn run_gateway_holding(
                 info!("HTTP shutdown endpoint triggered graceful shutdown");
             }
         }
+        // Cancel background loops (including periodic model listing refreshes)
+        // as soon as shutdown begins so no new wrapped request dispatches
+        // while active turns are shutting down.
+        background_for_shutdown.cancel();
         crate::shutdown::shutdown_active_turns(&state_for_shutdown).await;
     })
     .await

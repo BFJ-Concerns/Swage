@@ -198,6 +198,7 @@ pub(super) async fn settle_turn_dispatcher(
                             TurnState::Interrupted => {
                                 let shutdown =
                                     matches!(outcome, SandboxDegradationApproval::Shutdown)
+                                        || state.shutdown_signal.is_cancelled()
                                         || turn.failure_message.as_deref()
                                             == Some(crate::shutdown::TURN_SHUTDOWN_REASON);
                                 let (code, fallback) = if shutdown {

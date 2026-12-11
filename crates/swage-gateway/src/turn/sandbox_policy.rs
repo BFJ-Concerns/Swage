@@ -122,11 +122,8 @@ impl PolicySource {
     /// derivation, made when the turn's dispatcher is built and again after
     /// every change.
     async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
-        let mut roots = PolicyRoots::from_environment(&self.state.config_root)?;
+        let roots = PolicyRoots::from_environment(&self.state.config_root)?;
         let placement = self.state.provider_call_placement_file.as_deref();
-        if let Some(held_root) = placement.and_then(|file| file.path().parent()) {
-            roots.data_root = held_root.to_path_buf();
-        }
         let workspace_policy = self.workspace_policy().await;
         build_sandbox_config_with_placement(
             &self.agent_config,

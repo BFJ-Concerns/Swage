@@ -160,7 +160,7 @@
       ]
     },
     "ReplyPart": {
-      "description": "One part of a reply in reading order. The head comes first, followed\nby body parts from the endpoint or preceding wrapper, then the end.\nA call that ends early delivers `unfinished` to any live handler\nthat still needs its terminal part.",
+      "description": "One part of a reply in reading order. The head comes first, followed\nby body parts from the endpoint or preceding wrapper, then the end.\nA call that ends early while the gateway is serving delivers `unfinished`\nto any live handler that still needs its terminal part; nothing is\ndelivered once the gateway is shutting down.",
       "oneOf": [
         {
           "description": "The reply's status and headers, by lower-case name, a repeated\nheader's values joined with `, ` as a request's are. A value that is\nnot text is left out.",
@@ -220,7 +220,7 @@
           "type": "object"
         },
         {
-          "description": "The call ended before its reply was read to the end: the request\ncould not be sent or a wrapper stopped it, the reply\nfailed or was stopped, or whoever made the call went away. Nothing\nmore of the call arrives, and the answer is not read. It reaches a\nwrapper only in the program that handled the call's request.",
+          "description": "The call ended before its reply was read to the end: the request\ncould not be sent or a wrapper stopped it, the reply\nfailed or was stopped, or whoever made the call went away. Nothing\nmore of the call arrives, and the answer is not read. It reaches a\nwrapper only in the program that handled the call's request, and not\nonce the gateway is shutting down.",
           "properties": {
             "kind": {
               "const": "unfinished",
