@@ -126,6 +126,7 @@
   let destroyed = false;
   onDestroy(() => {
     destroyed = true;
+    window.clearTimeout(refreshRetry);
     if (editsPending && !isPersisting && !saveFailed) void persist();
   });
 
@@ -344,9 +345,13 @@
   }
 
   let readSettingsRevision = 0;
+  let refreshRetry: ReturnType<typeof window.setTimeout> | undefined;
+  let refreshAttempts = $state(0);
   $effect(() => {
+    void refreshAttempts;
     const revision = settingsRevision;
     if (!settings || !saved || isPersisting || revision === readSettingsRevision) return;
+    window.clearTimeout(refreshRetry);
     readSettingsRevision = revision;
     const baseline = saved;
     void fetchSettings().then(live => {
@@ -369,7 +374,14 @@
       adoptCatalogue(previous, baseline, live);
       previous.providers = providersForSave(live, live);
       savedRequest = requestKey(previous);
-    }).catch(err => console.error("Failed to refresh provider and model settings:", err));
+    }).catch(err => {
+      console.error("Failed to refresh provider and model settings:", err);
+      if (destroyed || revision !== settingsRevision) return;
+      refreshRetry = window.setTimeout(() => {
+        readSettingsRevision = revision - 1;
+        refreshAttempts += 1;
+      }, 2_000);
+    });
   });
 
   async function persist(): Promise<boolean> {
