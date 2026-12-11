@@ -251,6 +251,10 @@ impl LlmProvider for ArcProvider {
         self.0.model_id()
     }
 
+    fn configured_provider_id(&self) -> Option<&str> {
+        self.0.configured_provider_id()
+    }
+
     fn provider_request_snapshot(
         &self,
         request: &CompletionRequest,

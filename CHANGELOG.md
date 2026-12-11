@@ -6,6 +6,24 @@ All notable changes to Swage are documented in this file.
 
 ### Added
 
+- A client can make a submission and follow it on a stream of its own:
+  a WebSocket at `/api/turns/follow` takes one `submit` frame carrying the
+  body `POST /api/turns` takes, and answers `accepted` (or
+  `not_accepted`), `started`, the reply's `token`s, each
+  `approval_required` and `approval_settled`, and last `ended`, carrying
+  what `GET /api/turns/{turn_id}` answers from then on. Any number may
+  follow one conversation, beside its browser view, and a followed
+  submission asks its questions and waits for the answers where one made
+  with `POST /api/turns` runs unattended. The frames are the
+  `TurnFollowEvent` schema in the client contract.
+- `GET /api/turns/{turn_id}` names, for a turn that has ended, the models
+  and providers that supplied its reply or part of it (`serving_models`,
+  each with `model_id`, `provider` and the configured `provider_id` where
+  it was recorded), read from the turn's own record, so a reply stays
+  attributed after the conversation moves to another model. A failed or
+  interrupted attempt counts where its output reached the turn, and a
+  Codex turn names what its app server reported serving it.
+
 - A model takes its capabilities from what its provider's model listing
   declares: display name, context window, output limit, whether it reads
   images, whether it takes tools, its effort levels, default level and
@@ -249,6 +267,34 @@ All notable changes to Swage are documented in this file.
 
 ### Changed
 
+- `swage run` follows its submission on a stream of its own and no longer
+  holds the conversation's browser view, so the conversation can be open
+  in a browser while the command runs. When the turn needs an approval,
+  the command exits with the question and a link to the conversation,
+  where the turn waits for the answer.
+- Stopping a turn during inbound admission returns the untouched inputs to
+  the front of the queue. The open conversation shows them waiting again.
+- Every outbound TLS connection the gateway and the command line make —
+  provider calls, model listings, fetches, channels, deliveries, and the
+  command line's and a device's link to a gateway — offers post-quantum
+  key exchange first (X25519MLKEM768, then the other ML-KEM groups), P-384
+  and P-521 next, then X25519 and P-256. It asks the server to sign with
+  ML-DSA first and ECDSA on P-384 or P-521 next, verifies a certificate
+  chain signed with ML-DSA-44, -65 or -87, and offers cipher suites hashed
+  with SHA-384 before those hashed with SHA-256. A server that offers only
+  post-quantum cryptography now connects, and nothing that connected
+  before is refused; a TLS 1.3 server with no post-quantum key exchange
+  takes one more round trip to agree one. The command line's and a device's
+  WebSocket links use rustls instead of the system's OpenSSL, against the
+  same system roots, and building Swage no longer needs OpenSSL's headers.
+  Two kinds of connection keep their own TLS and are not covered: the
+  desktop shell's own connection to a gateway, which Electron's Chromium
+  secures with key exchange, suites and certificate verification Electron
+  gives no way to set; and the connections of the programs Swage starts,
+  which use those programs' own TLS: git, the Codex app server, the
+  browser the gateway drives for its browser tools, and any other command
+  an agent runs or process a plugin runs.
+
 - A data root made by release 0.0.2 or 0.0.3, which shipped the same
   schema, opens under this release with its stored data and configuration.
   Its store is rebuilt in this release's form with every row, rows a
@@ -258,17 +304,35 @@ All notable changes to Swage are documented in this file.
   the release's store, and a replacement that fails or is cut off leaves
   every row the release committed, its log included. A store whose schema
   is 0.0.1's, or one no release shipped, as a build of main between
-  releases or a later build may write, is still refused, now before
-  anything under the data root is written: `swage gateway start` and
-  `swage gateway restart` write no log there, clear no runtime metadata
-  and leave a running gateway running, and the store and its files keep
-  their bytes. The refusal names the release whose schema the store has
-  where it is a past release's, and says what to do.
+  releases or a later build may write, is refused. The schema check may
+  use a temporary reading copy beside the database. It leaves the original
+  store files intact. On a schema refusal, `swage gateway start` and
+  `swage gateway restart` leave the log, runtime metadata and any running
+  gateway as they found them. The refusal names the schema where it can and
+  says what to do.
 - On upgrade from 0.0.2 or 0.0.3, a conversation's saved model alias is
   kept as the catalogue key it names in its own scope, read from the
-  configuration the release left. If the alias cannot be matched to one
-  model, the conversation asks for an explicit choice before sending
-  another turn.
+  saved configuration. A known withdrawn listing key stays with its own
+  model. Workflow workers use the catalogue scope saved by their run.
+  A conversation whose choice cannot be matched asks for an explicit choice
+  before sending another turn. If the carry cannot read the configuration,
+  listings it needs or the existing managed-secret key, the start refuses
+  and leaves the store available for another attempt.
+- A conversation whose topic or agent configuration switches off every
+  model it has is refused, saying every model it could run on is switched
+  off, rather than run on the install's provider.
+- A workflow call that inherits its agent's model, where that model is no
+  longer offered, runs on the call's declared `fallbackModel` instead of
+  being refused before the fallback is tried.
+- A workflow budget charges each attempt of a worker call to the
+  allowance that admitted it: a declared fallback, or a re-dispatch on
+  another provider route, spends its own route's allowance, and a
+  re-dispatch on the same route keeps its admission and takes no further
+  `max_agent_calls` slot. Usage a provider reports is charged however the
+  attempt ended. A fallback its budget refuses throws `AgentCallError`
+  carrying the first provider's failure, and leaves wind-down as it was. A
+  budget with no closing reserve refuses an exhausted call with
+  `BudgetExceededError`.
 - A conversation whose model has left the catalogue, because its
   provider's listing dropped it or it was switched off, is no longer sent
   on to the default model. The composer says the model is no longer
@@ -276,17 +340,14 @@ All notable changes to Swage are documented in this file.
   one is refused in words that name the model. An agent whose definition
   chooses a model no longer offered is refused the same way, where a
   conversation has no model of its own and when it is delegated to.
-- A default model Swage chooses from a listing, on an install whose owner
-  has chosen none, is kept in `model-listings.json` rather than written to
-  `config.toml`, and is chosen again from what is still offered when the
-  listing drops it, and as the gateway starts where none is saved. Settings
-  says when the default is Swage's, and picking a model there, the one in
-  force included, makes it the owner's. A default the owner chose stays
-  offered whatever its listing says of it, so a root starts though
-  `model-listings.json` is lost or a listing calls the model one that
-  answers no chat; the start's log names the default and whose it is. A
-  save no longer writes the default model's provider as the default
-  provider unless the owner picked the default.
+- Swage keeps its automatic default in `model-listings.json` while the
+  model remains offered and chooses again when the listing drops it.
+  Settings identifies the automatic choice. Picking a model in Settings
+  makes it the owner's and writes the default and its model row to
+  `config.toml`. That choice stays offered if the listing omits it, says
+  it answers no chat or is unavailable. An older `config.toml` that still
+  names a default is read as the owner's choice. The startup log names
+  the default and where it came from.
 - The composer's model menu shows each model by the name its listing
   gives it, as Settings does, and still chooses it by its catalogue key.
 - One start holds a data root at a time: `swage gateway start` holds it from
@@ -311,7 +372,7 @@ All notable changes to Swage are documented in this file.
 - Gateway integration tests and browser end-to-end runs create their disposable state under the system temporary directory, or under `SWAGE_TEST_SCRATCH_DIR` when it is set.
 - CI runs the full verification gate (`just verify`) on GitHub Actions hosted runners and names any test that passed only on retry.
 - The operator history names each changed configuration field with its prior and new value — nested settings by their path, such as Context › Assembly — and keeps the whole prior and new objects collapsed one click away, so variant selections and assembly decisions sit close below.
-- Per-turn sandboxing is on by default, so bubblewrap is a required install prerequisite. With `[sandbox] enabled = false`, a topic’s local gateway turns, including Python calls, run without the per-turn sandbox. The turn records a degraded execution boundary unless the install declares its own boundary.
+- Per-turn sandboxing is on by default, so bubblewrap is a required install prerequisite. With `[sandbox] enabled = false`, a topic’s local gateway turns, including Python calls, run without the per-turn sandbox. Each such turn's record says the sandbox was switched off (`sandbox_disabled`).
 - The built-in Codex app server (`protocol = "codex"`) is temporarily disabled: configuration naming it does not load, and Settings does not offer it as a provider kind, until Swage can ask the operator to approve the commands and file changes it makes. Codex models stay reachable through any OpenAI-protocol provider.
 - Unused keys in `[tools.search]` are refused at configuration load.
 - Voice transcription and speech synthesis request the models set in `[voice]` (`transcription_model`, `speech_model`), editable under Settings → Voice (the Voice entry in the settings navigation, which states the prerequisite: an OpenAI-protocol default provider plus the two model ids), from the default provider's endpoint; they never use the chat model. With a model unset, that capability reports itself unavailable, and the voice capabilities route (`unavailable_reason`) says what to configure.
@@ -364,6 +425,7 @@ All notable changes to Swage are documented in this file.
 - Structured-output turns now provide the configured JSON Schema to the model on initial requests and validation retries, keeping responses aligned with the declared shape.
 - Session orientation now explains what activity is recorded and that managed secret values are redacted from the local record.
 - Interrupted timer waits now resume with their remaining duration instead of restarting from the full delay.
+- A digest that protects something is SHA-384: the digest a long tool result's replay checks a stored result against (its field is now `sha384`), the hash a workflow journal entry's request must match before its recorded result answers a replayed call (`args_hash`), the fingerprint by which a managed secret names its encryption key, and the pin `just fetch-v8` checks the V8 archive against (`sha384` in `v8-archive.toml`). Content addresses and identifiers keep SHA-256. Upgrading from 0.0.3 takes each stored digest again with SHA-384 and records what it did in the audit trail. A replay or journal entry whose digested text the store no longer holds is given no digest, so its stored result is never used in its place. A managed secret whose key the data root does not hold at the upgrade is marked unconfirmed, and is read with whichever key decrypts it, so restoring the right key afterwards still reads it.
 
 ### Removed
 
@@ -399,6 +461,41 @@ All notable changes to Swage are documented in this file.
   retried request makes one conversation.
 - A delegated agent or workflow call whose scope switches off every model
   is refused instead of being sent to the installation's model.
+- A workflow run's Stop always ends the run. A Stop that arrives while the
+  run is parking ends it rather than leaving it parked to wake later; one
+  that arrives after the script returned, while its workers finish, is
+  accepted and halts them; and an interrupted run can be stopped before it
+  resumes. A parent's Stop ends a composed child that is parked, and a
+  parent now waits for a parked child instead of failing. A composed child
+  whose parent has ended is never woken or resumed, even where stopping it
+  could not be written.
+- A workflow run's ending, its terminal account, its last budget reading
+  and the audit event of what ended it are written together or not at all.
+  An ending that fails to write is written again until it succeeds, keeping
+  the result or error the script reached, and open views are told while it
+  waits; the outcome is also recorded on its own, so a gateway that stops
+  before the ending is written writes that same ending at its next start
+  rather than running the script again. A Stop
+  that reached a run after its script returned is recorded apart from a
+  cancellation, so such a run keeps the result it returned. A composed child
+  whose parent was stopped, during its drain or before, is ended rather
+  than resumed even before the parent's own ending is written, a parked child is ended once its parent
+  ends whether or not its wake is due, and a child stopped by its parent
+  names the parent in its account even where recording the Stop failed.
+- A workflow run whose caller goes away while it is starting, or while it
+  is being cancelled, still starts or is still cancelled in full. A launch
+  that fails before its engine starts ends the run as failed rather than
+  leaving it running; a resume that fails that way returns the run to
+  interrupted for the next attempt, without writing an account for it, and
+  keeps trying that return while it fails to write.
+- A workflow script that failed on its own keeps its failure when the
+  gateway begins stopping at that moment, rather than being run again at
+  the next start.
+- Work a workflow run's script left behind — a composed child, a gate's
+  evaluation, a wait on an event or a decision — finishes before the run's
+  ending is written, so it can no longer discard that ending.
+- A workflow that throws after a budget snapshot began its wind-down is
+  recorded as wound down, as one whose wind-down a refused call began is.
 - A read of a provider's listing no longer rewrites `config.toml`: a
   comment, or an edit made by hand and not yet restarted into, is kept.
   A save that changes nothing the file holds leaves it as it is.
@@ -442,8 +539,10 @@ All notable changes to Swage are documented in this file.
   differs. The time to the second no longer opens the request each turn:
   each message a turn was sent carries the time the turn began, so the
   date survives compaction and trimming, and a workflow call retried on
-  its fallback model sends its own time. A platform notice, such as the
-  one a vetoed message leaves, carries none.
+  its fallback model sends its own time, as do the rounds it ran when it
+  was stopped before answering. A brief the platform sends as a turn's
+  input, such as the memory curator's, keeps its turn's time; a platform
+  notice, such as the one a vetoed message leaves, carries none.
 - A conversation carried on by another model sends a transcript that
   model's provider accepts. A tool call's id another provider would refuse
   is sent in a form it takes; a tool result reaches Anthropic and Gemini as
@@ -456,16 +555,25 @@ All notable changes to Swage are documented in this file.
   servers. On Chat Completions, text joined to text stays one string,
   the two a blank line apart. An image attached by web address on another
   provider's turn reaches Gemini as a note that it was attached.
-- A local model's `<think>…</think>` block at the start of a reply is shown
+- A `<think>…</think>` block at the start of a reply from a server on the
+  `openai` or `openrouter` protocol is shown
   and kept as its reasoning, and no longer sent on as what it said, unless
-  the server gave the reply's reasoning in a field of its own. The block
-  goes back to the model that wrote it at the head of its reply, as the
-  server sent it, and a reply's first line keeps its indent.
+  the server gave the reply's reasoning in a field of its own before any of
+  the block had gone out as reasoning. Where a turn sends its model's
+  reasoning back on every request, the block goes back at the head of its
+  reply, as the server sent it, to the same model on the same provider, and
+  to no other; a reply's first line keeps its indent. A reply stopped
+  while the opening of its text was still being read keeps that text,
+  where it was left out.
 - A summary of earlier tool rounds is written by a model that has read the
   person's request those rounds answer. The summariser is told which of the
   messages it reads stays after the summary, and is no longer told that a
-  message it replaces stays; that message is kept by any later cut, and
-  a message that spells the summary request's tags marks nothing. A
+  message it replaces stays; a later cut keeps that message where it has
+  room for it beside the turn's own request, and the turn's own request
+  where it has not. A message that spells the summary request's tags marks
+  nothing. A cut never leaves the system messages alone, and a
+  conversation whose every user message is delivered material still opens
+  on one. A
   delegated agent's result, a platform notice, background handed to a
   delegated agent and the platform's own requests within a turn are never
   kept or marked in place of the person's request.
@@ -511,8 +619,10 @@ All notable changes to Swage are documented in this file.
 - Failed workflow workers count their reported tokens against the run's
   budget, including when worktree completion fails. Workers that fail
   before calling a provider leave the budget complete.
-- Stopping a turn during workflow preparation leaves no run behind. A
-  stop after the run is recorded cancels it.
+- Stopping a turn while a workflow that serves one of its steps is
+  starting leaves no run behind, and a Stop that arrives after that run is
+  recorded, before its script starts, cancels it. A run an agent starts
+  with `workflow_run` is not stopped with its turn.
 - `workflow_save` explains when the script header supplies the name or
   description, which metadata an update keeps, and how to save a copy.
 - `budget.spent()` includes settled usage on every provider route, and `budget.remaining()` reads the fallback allowance alone, as `budgetSnapshot()` does, rather than adding route allowances into one figure.
@@ -801,7 +911,7 @@ All notable changes to Swage are documented in this file.
 - Bare skill commands now run as persisted conversation turns instead of leaving the composer waiting indefinitely after activation.
 - Restarting a gateway now preserves its effective data root and runtime directory, and leaves the running gateway untouched when those values cannot be recovered.
 - Workflow scripts now reject non-string `agent` and `agentStart` prompts before dispatch instead of silently sending coerced text such as `[object Object]` to workers.
-- Starting a new conversation now returns the composer reasoning effort to **Model default** instead of carrying over the previous conversation's choice.
+- Starting a new conversation now returns the composer reasoning effort to **Model's default** instead of carrying over the previous conversation's choice.
 - Channel delivery totals and latest-delivery times now include only responses that were actually sent.
 - Conversations with unrecognised model selections no longer apply the configured default model's reasoning effort.
 - Rejected malformed tool calls no longer replay into provider history and prevent the conversation from continuing.
@@ -865,6 +975,15 @@ All notable changes to Swage are documented in this file.
 - Conversation and topic-session creation now rejects undeclared request fields instead of silently ignoring them, preventing accidental creation in the wrong topic.
 - Delegated and dispatched workers now remain limited to the tools and approvals granted by every agent in their dispatch chain, including after nested delegation and after permissions change while a run is paused.
 - Workflow runs now replay consistently across gateway restarts and parked waits, without resurrecting runs cancelled concurrently.
+- Attaching a workspace to a topic, changing its trust or access, and
+  detaching it write the attachment, any change to a topic's or a
+  session's working folder, and the audit record together, or none of
+  them: an attach that is refused no longer leaves the topic's working
+  folder set, and changes made at the same time each record the state
+  they replaced. A change already accepted when the gateway begins to
+  stop is finished before the data root is released.
+- A turn's failure reaches open views only once it is recorded, so what
+  a view is told and what polling the turn answers agree.
 
 ## 0.0.3
 
@@ -912,7 +1031,9 @@ All notable changes to Swage are documented in this file.
     plugin model providers and model-listing reads. Codex turns bypass them.
   - Place or remove wrappers by editing `provider-calls.toml` in the data
     root and restarting the gateway. The gateway creates the file empty on
-    first start and refuses to start if it is unreadable or a symlink.
+    first start and refuses to start if it is unreadable, places a wrapper
+    twice, or is anything but a regular file with no other name: a
+    symlink, a directory or a hard link at that path stops the start.
     Placement is available only through this file.
   - If a placed wrapper cannot run because its plugin is uninstalled, the
     installed revision differs or the plugin failed to load, every provider
@@ -939,10 +1060,10 @@ All notable changes to Swage are documented in this file.
   the store needs rebuilding, `swage gateway start` reports the rebuild and
   completes it before starting the gateway. The original store is read-only
   until the rebuild succeeds, so a failure or interruption leaves it intact.
-- **Unsupported data roots:** Swage refuses data roots made by 0.0.1 or by a
-  build of main between releases before writing anything under them. The
-  files, log and any running gateway are left untouched. The refusal
-  identifies the release that made the store and tells you what to do.
+- **Unsupported store schemas:** Swage refuses the 0.0.1 schema and any
+  schema this version does not recognise. It keeps the original store,
+  log and any running gateway intact. The refusal identifies the schema
+  where it can and tells you what to do.
 - **One gateway per data root:** only one start can hold a data root at a
   time. `swage gateway restart` checks the store before restarting a systemd
   service and waits for a gateway that is still rebuilding its store.
@@ -974,8 +1095,9 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
-- **Local model reasoning:** a leading `<think>…</think>` block in a local
-  model's reply is displayed and stored as reasoning.
+- **Inline reasoning:** a leading `<think>…</think>` block in a reply from
+  a server on the `openai` or `openrouter` protocol is displayed and
+  stored as reasoning.
 - **Tool-round summaries:** the model summarising earlier tool rounds sees
   the request those rounds answer. The request stays in context when
   delivered material is included.

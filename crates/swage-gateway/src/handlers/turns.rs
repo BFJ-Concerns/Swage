@@ -10,6 +10,10 @@ use axum::{
 use uuid::Uuid;
 
 use swage_core::GatewayError;
+use swage_protocol::client::{
+    context::{ProviderAttemptOutcome, ProviderAttemptRecord},
+    turn::TurnServingModel,
+};
 
 use crate::{
     answer_masking::{mask_turn_list, mask_turn_poll, mask_turn_submission, typed_response},
@@ -19,7 +23,7 @@ use crate::{
 
 pub use swage_protocol::client::turn::{
     SubmitTurnRequest, SubmitTurnResponse, TurnIsolationView, TurnListQuery, TurnListResponse,
-    TurnPollResponse,
+    TurnPollResponse, TurnStateView,
 };
 
 /// `POST /api/conversations/:id/cancel` — stop the conversation's running turn.
@@ -100,7 +104,23 @@ pub async fn submit_turn(
     State(state): State<AppState>,
     Json(req): Json<SubmitTurnRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    use swage_storage::model::NewTurn;
+    let storage = state.storage.clone();
+    let (response, _) = tokio::spawn(accept_submission(state, req, Uuid::new_v4(), false))
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))??;
+    Ok((
+        StatusCode::ACCEPTED,
+        typed_response(storage.as_ref(), response, mask_turn_submission),
+    ))
+}
+
+pub(crate) async fn accept_submission(
+    state: AppState,
+    req: SubmitTurnRequest,
+    id: Uuid,
+    attended: bool,
+) -> Result<(SubmitTurnResponse, Uuid), ApiError> {
+    use swage_storage::model::{NewQueuedTurnInput, NewTurn, TurnAttribution};
 
     let session = state
         .storage
@@ -163,13 +183,20 @@ pub async fn submit_turn(
         Ok(claim) => (
             state
                 .storage
-                .create_turn(NewTurn {
-                    thread_id: thread.id,
-                    agent_id: session.agent_id.clone(),
-                    state: swage_storage::TurnState::Pending,
-                    user_input: Some(req.message.clone()),
-                    parent_turn_id: None,
-                })
+                .create_reserved_turn(
+                    id,
+                    NewTurn {
+                        thread_id: thread.id,
+                        agent_id: session.agent_id.clone(),
+                        state: swage_storage::TurnState::Pending,
+                        user_input: Some(req.message.clone()),
+                        parent_turn_id: None,
+                    },
+                    TurnAttribution {
+                        attended,
+                        ..Default::default()
+                    },
+                )
                 .await
                 .map(|turn| Some((turn, claim))),
             None,
@@ -184,28 +211,45 @@ pub async fn submit_turn(
                     output_schema: req.output_schema,
                     compaction_focus: req.compaction_focus,
                 });
-            let queued = crate::turn_queue::queue_input_with_options(
+            let queued = crate::turn_queue::queue_arrival(
                 &state,
                 req.conversation_id,
-                thread.id,
-                crate::turn::TurnInput::with_attachments(req.message, req.attachments),
-                model,
-                turn_options,
-                crate::turn_queue::QueueAttendance::Api,
                 found_holding,
+                async {
+                    state
+                        .storage
+                        .enqueue_reserved_turn_input(
+                            id,
+                            NewQueuedTurnInput {
+                                session_id: req.conversation_id,
+                                thread_id: thread.id,
+                                client_id: None,
+                                origin: swage_storage::MessageOrigin::User,
+                                content: req.message,
+                                attachments: crate::turn::attachment_records(&req.attachments),
+                                attended,
+                                own_turn: true,
+                                requested_model: model,
+                                turn_options,
+                                delivery_targets: Vec::new(),
+                                schedule_run_id: None,
+                                channel_message_ids: Vec::new(),
+                            },
+                        )
+                        .await
+                        .map(|queued| vec![queued])
+                },
             )
-            .await?;
+            .await?
+            .pop()
+            .expect("announced one queued submission");
             return Ok((
-                StatusCode::ACCEPTED,
-                typed_response(
-                    state.storage.as_ref(),
-                    SubmitTurnResponse {
-                        turn_id: queued.id,
-                        status: "queued".into(),
-                        queued: Some(queued),
-                    },
-                    mask_turn_submission,
-                ),
+                SubmitTurnResponse {
+                    turn_id: id,
+                    status: TurnStateView::Queued,
+                    queued: Some(queued),
+                },
+                thread.id,
             ));
         }
         Err(other) => return Err(ApiError::internal(other.to_string())),
@@ -246,7 +290,11 @@ pub async fn submit_turn(
             None,
             None,
             crate::turn::TurnAuthority::Owned(owner),
-            crate::turn::TurnAttendance::Unattended,
+            if attended {
+                crate::turn::TurnAttendance::Attended
+            } else {
+                crate::turn::TurnAttendance::Unattended
+            },
             compaction_focus,
             model,
         )
@@ -259,16 +307,12 @@ pub async fn submit_turn(
     });
 
     Ok((
-        StatusCode::ACCEPTED,
-        typed_response(
-            state.storage.as_ref(),
-            SubmitTurnResponse {
-                turn_id,
-                status: "pending".into(),
-                queued: None,
-            },
-            mask_turn_submission,
-        ),
+        SubmitTurnResponse {
+            turn_id,
+            status: TurnStateView::Pending,
+            queued: None,
+        },
+        thread_id,
     ))
 }
 
@@ -282,6 +326,17 @@ pub async fn get_turn(
     State(state): State<AppState>,
     Path(turn_id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
+    Ok(typed_response(
+        state.storage.as_ref(),
+        poll_submission(&state, turn_id).await?,
+        mask_turn_poll,
+    ))
+}
+
+pub(crate) async fn poll_submission(
+    state: &AppState,
+    turn_id: Uuid,
+) -> Result<TurnPollResponse, ApiError> {
     // The drain replaces the queue row with a turn in one transaction.
     // Check the queue before reading the turn so polling also works across
     // that hand-off.
@@ -295,17 +350,35 @@ pub async fn get_turn(
         .get_turn(turn_id)
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?;
+    // A Stop can atomically put a provisional turn back in the queue.
+    // If neither initial read found the request, check the queue again.
+    let queued = if queued.is_none() && turn.is_none() {
+        state
+            .storage
+            .queued_api_request(turn_id)
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?
+    } else {
+        queued
+    };
     let response = match turn {
-        Some(turn) => turn_poll_response(turn),
+        Some(turn) => {
+            let settled = turn.state.is_terminal();
+            let mut response = turn_poll_response(turn);
+            if settled {
+                response.serving_models = read_serving_models(state, turn_id).await;
+            }
+            response
+        }
         None => match queued {
             Some(swage_storage::QueuedApiRequest::Waiting) => TurnPollResponse {
                 turn_id,
-                state: "queued".into(),
+                state: TurnStateView::Queued,
                 ..Default::default()
             },
             Some(swage_storage::QueuedApiRequest::Discarded { reason }) => TurnPollResponse {
                 turn_id,
-                state: "discarded".into(),
+                state: TurnStateView::Discarded,
                 failure_message: Some(reason),
                 ..Default::default()
             },
@@ -313,18 +386,73 @@ pub async fn get_turn(
         },
     };
 
-    Ok(typed_response(
-        state.storage.as_ref(),
-        response,
-        mask_turn_poll,
-    ))
+    Ok(response)
+}
+
+/// A missing diagnostic does not keep the client's turn result from it.
+async fn read_serving_models(state: &AppState, turn_id: Uuid) -> Option<Vec<TurnServingModel>> {
+    match state.storage.get_snapshot(turn_id).await {
+        Ok(Some(snapshot)) => match serving_models(&snapshot) {
+            Ok(models) => Some(models),
+            Err(error) => {
+                tracing::warn!(%turn_id, %error, "could not read serving models from turn snapshot");
+                None
+            }
+        },
+        Ok(None) => Some(Vec::new()),
+        Err(error) => {
+            tracing::warn!(%turn_id, %error, "could not read turn snapshot for serving models");
+            None
+        }
+    }
+}
+
+/// Read only the serving evidence from the snapshot. Selection and request
+/// metadata can describe a model that never supplied anything to this turn.
+fn serving_models(snapshot: &str) -> Result<Vec<TurnServingModel>, serde_json::Error> {
+    #[derive(serde::Deserialize)]
+    struct ServingEvidence {
+        #[serde(default)]
+        provider_attempts: Vec<ProviderAttemptRecord>,
+        provider_visible: Option<RuntimeEvidence>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct RuntimeEvidence {
+        #[serde(default)]
+        runtime_serving_models: Vec<TurnServingModel>,
+    }
+
+    let evidence: ServingEvidence = serde_json::from_str(snapshot)?;
+    let native_models = evidence
+        .provider_attempts
+        .into_iter()
+        .filter_map(|attempt| {
+            let served = attempt.outcome == ProviderAttemptOutcome::Succeeded
+                || (attempt.contributed_output
+                    && attempt.outcome != ProviderAttemptOutcome::NotSent);
+            served.then_some(TurnServingModel {
+                model_id: attempt.model_id,
+                provider: attempt.provider,
+                provider_id: attempt.provider_id,
+            })
+        });
+    let runtime_models = evidence
+        .provider_visible
+        .into_iter()
+        .flat_map(|runtime| runtime.runtime_serving_models);
+    let mut seen = std::collections::HashSet::new();
+    Ok(native_models
+        .chain(runtime_models)
+        .filter(|model| seen.insert(model.clone()))
+        .collect())
 }
 
 fn turn_poll_response(turn: swage_storage::Turn) -> TurnPollResponse {
     TurnPollResponse {
         turn_id: turn.id,
         failure_message: turn.failure_message,
-        state: turn.state.to_string(),
+        state: turn_state_view(turn.state),
         assistant_response: turn.assistant_response,
         structured_output: turn.structured_output,
         input_tokens: turn.input_tokens,
@@ -333,6 +461,24 @@ fn turn_poll_response(turn: swage_storage::Turn) -> TurnPollResponse {
         delegated_output_tokens: turn.delegated_output_tokens,
         parent_turn_id: turn.parent_turn_id,
         execution_isolation: turn.execution_isolation.map(isolation_view),
+        serving_models: None,
+    }
+}
+
+fn turn_state_view(state: swage_storage::TurnState) -> TurnStateView {
+    use swage_storage::TurnState;
+    match state {
+        TurnState::Pending => TurnStateView::Pending,
+        TurnState::Processing => TurnStateView::Processing,
+        TurnState::AwaitingApproval => TurnStateView::AwaitingApproval,
+        TurnState::Delegating => TurnStateView::Delegating,
+        TurnState::Completed => TurnStateView::Completed,
+        TurnState::Refused => TurnStateView::Refused,
+        TurnState::Incomplete => TurnStateView::Incomplete,
+        TurnState::Failed => TurnStateView::Failed,
+        TurnState::Cancelled => TurnStateView::Cancelled,
+        TurnState::Interrupted => TurnStateView::Interrupted,
+        TurnState::BranchPrefix => TurnStateView::BranchPrefix,
     }
 }
 

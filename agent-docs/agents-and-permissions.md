@@ -45,8 +45,11 @@ general scope has no topic layer.
 
 1. Instructions are appended to the configuration's `instructions`
    (`apply_agent_definition` in `turn/configuration.rs`).
-2. `allow` lists intersect by literal entries before bundle expansion.
-   A wildcard list defers to the other list. `deny` lists are unioned.
+2. `allow` lists intersect after bundle expansion: each side is expanded
+   with its own `bundles` (`expanded_allow`, `apply_tool_permission_bound`)
+   and the concrete names are intersected, so `browsing` against
+   `browser_navigate` keeps `browser_navigate`. A wildcard list defers to
+   the other list. `deny` lists are unioned.
    A malformed overlay is logged and ignored (the config's own grants
    stand).
 3. `declared_skills` is replaced by the definition's skills; `output.schema`
@@ -80,8 +83,17 @@ delegation grants still apply; this tool cannot grant itself access.
 the display name must not be blank. Skill names must be non-empty and unique,
 permission overlays must be valid, and output contracts must be valid JSON
 Schemas. Saving an unknown model id is refused with the configured ids.
-At run time, a saved model preference no longer in the catalogue leaves the
-resolved default model in place. Tool grants can only narrow the configuration's
+At run time, a definition model the catalogue no longer offers refuses the
+turn (`ensure_model_offered`, through `conversation_model_config` in
+`turn/configuration.rs`), naming the agent, the model and why
+(`switched off in Settings` or `no longer offered`), where neither the
+request nor the session selects a model and no task definition names one,
+and where a delegation has no fixed selection and its task names no model;
+it never falls back to the default model. A task definition's `model_id`
+replaces the agent's (`apply_task_definition`) and is refused the same way,
+naming the task, when the catalogue no longer offers it. A workflow call
+that inherits the agent's model falls back to its declared `fallbackModel`
+instead (see [Agent model fallback](workflow-engine.md#agent-model-fallback)). Tool grants can only narrow the configuration's
 grants; `require_approval` is refused even
 as an empty list. Set approval requirements in configuration files. The shipped
 **Swage default** (`gateway`) and **Memory curator** (`memory-curator`) cannot
@@ -137,21 +149,24 @@ Each configurable domain is one tool whose name is also its grant and the
 | Tool | Actions | Changes |
 |---|---|---|
 | `agent_definition` | see [Creating and editing definitions](#creating-and-editing-definitions) | Authored definitions, global or the conversation's topic |
-| `model_provider` | `list`; `update` with `provider`, `model` and at least one of `default_effort` (a level or `null` to clear), `reasoning_replay` (`off`, `tool_rounds`, `every_request`, or `null` to clear the model's own value so its listing's value, else the provider's default, applies; refused for a `codex` or `plugin` provider), `accepts_supplied_reasoning` and `drops_earlier_reasoning` (`true`, `false`, or `null` to clear the model's own answer, so that for `accepts_supplied_reasoning` false applies where the listing says the model does not reason, and otherwise the protocol's default; refused for no protocol), `reads_images` and `supports_tools` (`true`, `false`, or `null` to clear the model's own answer so its listing's value, else the protocol's default, applies; `reads_images = true` refused for a provider whose protocol cannot carry images) and `make_default: true` | The install's providers and models. `list` and `update` give each model's `context_window`, `output_limit`, `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `reads_images` and `supports_tools` in force, each with a `<name>_source` (`model`, `listing` or `protocol_default`; null where no source gives a value), its own `capabilities`, and `missing_from_listing` when the provider's listing no longer names it. A `default_effort` level for a model served no effort control is refused by configuration validation, naming the model, with none of the call's settings applied. A model on a provider whose protocol is `codex` or `plugin` is given as `off` from `protocol_default`, and an `update` carrying `reasoning_replay` for it, `null` included, is refused as a validation error with none of the call's settings applied and no change recorded. An `update` naming several settings is recorded as `update_model_settings`, one naming a single setting under that setting's action. Adding providers or models, endpoints and credentials stay in Settings; no credential is returned or accepted. |
+| `model_provider` | `list`; `update` with `provider`, `model` and at least one of `default_effort` (a level or `null` to clear), `reasoning_replay` (`off`, `tool_rounds`, `every_request`, or `null` to clear the model's own value so its listing's value, else the provider's default, applies; refused for a `codex` or `plugin` provider), `accepts_supplied_reasoning` and `drops_earlier_reasoning` (`true`, `false`, or `null` to clear the model's own answer, so that for `accepts_supplied_reasoning` false applies where the listing says the model does not reason, and otherwise the protocol's default; refused for no protocol), `reads_images` and `supports_tools` (`true`, `false`, or `null` to clear the model's own answer so its listing's value, else the protocol's default, applies; `reads_images = true` refused for a provider whose protocol cannot carry images, and on such a protocol `ModelEndpointConfig::reads_images` answers `false` before consulting either) and `make_default: true` | The install's providers and models. `list` and `update` give each model's `context_window`, `output_limit`, `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `reads_images` and `supports_tools` in force, each with a `<name>_source` (`model`, `listing` or `protocol_default`; null where no source gives a value), its own `capabilities`, and `missing_from_listing` when the provider's listing no longer names it. A `default_effort` level set or changed on a model served no effort control is refused, naming the model, with none of the call's settings applied (`unserved_new_default_efforts`, `settings.rs`); a level the model already had is kept, and clearing one is never refused. A model on a provider whose protocol is `codex` or `plugin` is given as `off` from `protocol_default`, and an `update` carrying `reasoning_replay` for it, `null` included, is refused as a validation error with none of the call's settings applied and no change recorded. An `update` naming several settings is recorded as `update_model_settings`, one naming a single setting under that setting's action. Adding providers or models, endpoints and credentials stay in Settings; no credential is returned or accepted. |
 | `topic` | `list`; `update` with `topic_id` and at least one of `name`, `description`, `tags` | A topic's name, description and tags. `tags` and `description` replace the stored value. A rename keeps the topic's `slug` and directory. |
 | `security_settings` | `read`, `save` with `scope` (`install` or `topic`, `topic_id` defaulting to the session's topic) | `sandbox_enabled`, `sandbox_network`, `require_approval`, `access_gate` (install only), `permission_preset`; `null` clears a scope's setting |
 | `session_permission_preset` | `read`; `switch` with `preset` | The calling session's preset, with no confirmation question |
 | `plugin_settings` (not in the bundle) | `list`; `read` with `plugin`, `section` and optional `key`; `save` additionally takes `revision` and `values` | A plugin section's defaults or one catalogue key's values. Save all fields or pass null to clear an override. See [Reply controls and plugin settings](interfaces-and-tooling.md#reply-controls-and-plugin-settings) |
-| `plugin_package` (not in the bundle) | `list`; `install` with `source_path`; `enable`, `disable` with `plugin`; each change with `scope` (`topic`, `install`, `none` for install only) and `topic_id`, defaulting to the session's topic or, in the general scope, the install | Installed plugins and their enablement, through `plugin::installation`; recorded as `plugin_installed`, `plugin_enabled` and `plugin_disabled` audit events against the session, not as `configuration_change`. See [Plugins](interfaces-and-tooling.md#plugins) |
+| `plugin_package` (not in the bundle) | `list`; `install` with `source_path`; `enable`, `disable` with `plugin`; each change with `scope` (`topic`, `install`, `none` for install only) and `topic_id`, defaulting to the session's topic or, in the general scope, the install | Installed plugins and their enablement, through `plugin::installation`; recorded as `plugin_installed`, `plugin_enabled` and `plugin_disabled` audit events against the session, not as `configuration_change`. See [Plugin packages](interfaces-and-tooling.md#plugin-packages) |
 
 `list` and `read` are observations (`Tool::effect` returns `Observe`): with
 the tool granted they run in a `read_only` session, where every other action
 is refused. On `model_provider`, `topic`, `security_settings`,
-`session_permission_preset` and `plugin_settings`, arguments the call's
-`list` or `read` action never reads are discarded before any check
-(`Tool::normalise_call`, `swage-tool/src/normalisation.rs`), and on
-`plugin_package` the arguments any action never reads; an argument
-the action does read is validated as sent. The call record keeps the
+`session_permission_preset` and `plugin_settings`, the arguments the tool's
+`IGNORED` table names for the call's `list` or `read` action are discarded
+after the call hook has seen the call as raised and before any check
+(`Tool::normalise_call`, `without_ignored_arguments` in
+`swage-tool/src/normalisation.rs`), and on `plugin_package` those it names
+for each action. Only the named arguments go: every other argument is
+validated as sent, so an argument the tool does not declare is still
+refused by the schema (`additionalProperties: false`). The call record keeps the
 arguments as raised; a call that discarded arguments and was not refused
 also records the arguments it ran with under `admitted_as`
 (`Admission::admitted_as` is absent when they equal the raised ones).
@@ -216,18 +231,25 @@ row has its own `default_effort`. The options are those levels
 already saved), a first option that clears the row's value (labelled
 `From listing (<level>)` where the listing declares a default, the level
 read as Off or On on a switch, else `No effort`), and the row's own value
-as a disabled `(unavailable)` option when it is not among the levels. It
-sets the row's `default_effort`.
+as a disabled `(unavailable)` option when it is not among the levels and
+the control is not a switch (on a switch, a saved level other than `off`
+is the **On** option). It sets the row's `default_effort`.
 
 A listing's switch that names no field for it (one that says only that
-the model reasons) is the model's control only where the protocol
-documents no levels for the model's id (`declared_effort`); a listing's
-levels, mandatory reasoning, or a named switch field still decide.
+the model reasons: `listed.effort` is `Switch`, the row has no
+`capabilities.effort`, and neither the row's nor the listing's
+`effort_parameters` names a `switch`) gives way to the control the
+protocol documents for the model's id (`documented_effort_capability`,
+named levels or a thinking budget) where there is one
+(`declared_effort`), and is the model's control where there is none. A
+switch field named by the row or the listing keeps the listing's switch.
 
 A default effort is sent only where the model is served a control; over
 `None` it is sent as none and the turn's record says so. Load validation
 refuses `default_effort` only where `owner_effort` (the row's own
-`capabilities.effort`, as its protocol carries it) is `None`. A Settings
+`capabilities.effort`, as its protocol carries it) is
+`Some(EffortCapability::None)`; a row with no control of its own
+(`owner_effort` returns `Option::None`) is not refused there. A Settings
 save or `model_provider` update that sets or changes `default_effort` on a
 row whose `served_effort` is `None` is refused
 (`unserved_new_default_efforts`); an unchanged one is kept.
@@ -254,7 +276,7 @@ declares one. Four capability shapes (`control` on the wire):
 |---|---|---|
 | `Levels` | `levels: [Effort]`, `can_disable: bool` | The control takes named levels from a fixed set. `can_disable` governs whether `off` sends the model's own disable or clamps to the lowest supported level. |
 | `Budget` | `min_tokens: u32`, `max_tokens: u32`, `can_disable: bool` | The control takes a numeric thinking budget. The six non-off levels spread monotonically across the declared range. |
-| `Switch` | — | Reasoning only on or off: `off` resolves to `Disabled`, every other level to `Enabled` with a note that no level was sent. Carried by `openai`/`openrouter` only with `effort_parameters.switch` set (own, else listed), and by `plugin`, which carries every shape and hands the resolved control to the adapter; refused on the other protocols. |
+| `Switch` | — | Reasoning only on or off: `off` resolves to `Disabled`, every other level to `Enabled` with a note that no level was sent. Carried by `openrouter` always (its own `reasoning.enabled` where no field is named), by `openai` only with `effort_parameters.switch` set (own, else listed), and by `plugin`, which carries every shape and hands the resolved control to the adapter; refused on the other protocols. |
 | `None` | — | No effort control; every intent is omitted from the request. |
 
 `resolve_effort` (`swage-core/src/effort.rs`) is the single resolution
@@ -279,15 +301,30 @@ The built-in adapters declare:
 
 | Adapter | Capability |
 |---|---|
-| Anthropic | Per model id, exact or with a `-YYYYMMDD` snapshot suffix (`anthropic_effort_capability`, `swage-config/src/effort_control.rs`); any other id returns `None`. `low`–`max` with `xhigh`: `claude-fable-5`, `-5-1`, `-5-2`, `claude-mythos-5`, `-5-1`, `-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5` (`can_disable: false`); `claude-opus-5`, `claude-sonnet-5`, `claude-haiku-5-5`, `claude-opus-4-8`, `claude-opus-4-7` (`can_disable: true`). `low`, `medium`, `high`, `max`: `claude-mythos-preview` (`false`); `claude-opus-4-6`, `claude-sonnet-4-6` (`true`). `low`, `medium`, `high`: `claude-opus-4-5` (`true`). |
+| Anthropic | Per model id, exact or with a `-YYYYMMDD` snapshot suffix (`anthropic_effort_capability`, `swage-config/src/effort_control.rs`); any other id returns `None`. `low`–`max` with `xhigh`: `claude-fable-5`, `-5-1`, `-5-2`, `claude-mythos-5`, `-5-1`, `-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5` (`can_disable: false`); `claude-opus-5`, `claude-sonnet-5`, `claude-haiku-5-5`, `claude-opus-4-8`, `claude-opus-4-7` (`can_disable: true`). `low`, `medium`, `high`, `max`: `claude-mythos-preview` (`false`); `claude-opus-4-6`, `claude-sonnet-4-6` (`true`). `low`, `medium`, `high`: `claude-opus-4-5` and `claude-opus-4-5@20251101`, a separate id (`true`). |
 | Chat Completions (OpenAI), OpenRouter | Levels: `minimal`, `low`, `medium`, `high`, `xhigh`; `can_disable: true` for ids (lower-cased) starting `gpt-5`, `o1`, `o3` or `o4`, equal to `gpt-6`, or starting `gpt-6.` or `gpt-6-` (`is_openai_reasoning_model`); any other id returns `None` |
 | Responses (OpenAI) | Same as Chat Completions |
-| Google | Budget: Gemini 2.5 Flash `1`–`24576` tokens, Flash Lite `512`–`24576` tokens; `can_disable: true`. Non-Flash Google models return `None`. |
+| Google | Budget (`google_effort_capability`, id trimmed and lower-cased): prefix `gemini-2.5-flash-lite` `512`–`24576` tokens, other prefix `gemini-2.5-flash` `1`–`24576` tokens; `can_disable: true`. Any other id returns `None`. |
 | Codex | Levels: `low`, `medium`, `high`, `xhigh`; `can_disable: false` for ids starting `gpt-5.`; others return `None` |
 | Plugin | `None` from the adapter's own account; a plugin adapter's `models()` declares controls as a listing |
 
 A catalogue entry's `capabilities.effort` overrides the listing's and the
 adapter's declaration for that model.
+
+`Protocol::carries_effort(effort, capabilities.effort_parameters)`
+(`swage-config/src/model.rs`) accepts exactly these combinations of a row's
+own declaration and its provider's protocol: `None` on every protocol; any
+shape on `plugin`; `Levels` on `openai`, `openai-responses`, `anthropic`
+and `openrouter`; `Budget` on `google`; `Switch` on `openrouter`, and on
+`openai` when the row's own `effort_parameters.switch` is set; `Levels`
+with `can_disable: false` on `codex`. Config validation
+(`swage-config/src/validation.rs`) refuses every other combination at
+`models.entries.<id>.capabilities.effort`.
+
+One exception is not refused: a `Switch` row on `openai` with no own
+`effort_parameters` (`leaves_switch_field_to_listing`) is accepted and
+served no control until a listing names the field. A listing's
+declaration is never refused; one the protocol cannot carry serves `None`.
 
 ### Audit trail
 
@@ -409,12 +446,17 @@ resolved config carries the session's preset.
 call after the grants, through the `TurnCallPolicy` attached to the main,
 plugin and nested Python dispatchers:
 
-- A tool's `CallEffect` is `Observe`, `Act` or `Run` (shell,
-  `python_execute`). Read-only refuses anything but `Observe`.
+- A tool's `CallEffect` is `Observe`, `Act`, `Run` (shell,
+  `python_execute`) or `Admit` (admitting code that runs outside the
+  turn's sandbox in later turns, such as installing or enabling a
+  plugin). Read-only refuses anything but `Observe`. An attended `Admit`
+  call in a session that reviews calls is always treated as unconfined
+  and asks, whatever the sandbox, unless a remembered answer covers it.
 - Workspace asks per call for every `Act` and `Run` tool — anything that
   can change state outside the conversation — when the configuration enables
   the sandbox and the call runs outside it (the sandbox could not start).
-  With the sandbox switched off in configuration (`sandbox_enabled = false`)
+  With the sandbox switched off in configuration (`enabled = false` under
+  `[sandbox]`; `sandbox_enabled` in a Security settings request)
   no such question is added: commands run unconfined under the grants'
   ordinary review (`SessionPolicy::check_call`). Unattended turns and turns
   that skip questions are not reviewed.
@@ -522,8 +564,9 @@ in the allow set. An entry for a tool outside `allow` is inert.
 
 ### Defaults
 
-The file-config default (`ToolPermissionConfig::default()` in
-`swage-config/src/model.rs`) is:
+The file-config default (`ToolPermissionConfig::default()`, declared in
+`swage-protocol/src/client/runtime_settings/tool_settings.rs` and
+re-exported by `swage-config/src/model.rs`) is:
 
 - `allow: ["*"]` — all tools permitted
 - `deny: []`
@@ -648,8 +691,10 @@ sandbox (`swage-sandbox`):
 2. **Landlock** — kernel-enforced per-path filesystem access control,
    applied inside the child process with the same write set; everything
    else is readable and executable. Supports ABI 1 (Linux 5.13+), ABI 2
-   (5.19+, adds `REFER`), ABI 3 (6.2+, adds `TRUNCATE`). Degrades
-   gracefully on older kernels. Restrictions are irrevocable within the
+   (5.19+, adds `REFER`), ABI 3 (6.2+, adds `TRUNCATE`), ABI 5 (6.12+,
+   handles `ACCESS_FS_IOCTL_DEV`, never granted on writable paths; ABI 3
+   and 4 use the ABI 3 flags, and below ABI 5 the device-ioctl restriction
+   is reported missing). Degrades gracefully on older kernels. Restrictions are irrevocable within the
    process.
 
 The policy is built per turn in `build_sandbox_config`
@@ -778,7 +823,11 @@ install's `sandbox_enabled = false` through the security settings route.
 When `enabled` is true and the machine cannot sandbox, or a turn's sandbox
 fails to start, the recovery path depends on the turn's attendance:
 
-- **Attended turns** (interactive client connected) — the turn pauses with
+- **Attended turns under the `Workspace` preset** (interactive client
+  connected; `dispatcher_settlement.rs` asks only where
+  `config.sandbox.enabled`, `TurnAttendance::Attended` and
+  `PermissionPreset::Workspace` all hold, so an attended `ReadOnly` turn
+  takes the failure path) — the turn pauses with
   the `unsandboxed` question, naming what stops the sandbox and the ways out
   (make bubblewrap work and restart, or turn the sandbox off for the
   install). An approval is offered for the session and remembered there as
@@ -972,16 +1021,26 @@ is stored and sent with no `timeout_at`, and its gate waits until it is
 answered or the turn is cancelled.
 
 A question its turn was stopped before it was answered is settled
-`Expired` with a reason saying who stopped it: the person's Stop
-(`turn::cancel_turn`) writes "stopped by the person" before it cancels the
-turn, and the gate keeps a reason already written, recording
-`TURN_STOPPED_REASON` only where nothing else did (a delegation's cancel,
-shutdown).
+`Expired` with a reason saying who stopped it. The person's Stop
+(`turn::cancel_turn`) cancels the turn's token and then, still holding the
+session's turn slot, writes "stopped by the person" to each pending
+question owned by that turn (`record_questions_stopped`, owner
+`QuestionOwner::Turn(turn_id)`). A reason already written is kept:
+`update_approval_state` changes only a pending row. Where nothing else
+wrote one (a delegation's cancel, shutdown, or a Stop whose listing or
+write of the questions failed, which is logged and not retried), the
+agent's approval gate writes `TURN_STOPPED_REASON` ("its turn was stopped
+before it was answered"). The question about running without the sandbox
+(`turn/sandbox_approval.rs`) is settled by its own gate, which reads
+`cancellation_reason` under the same slot lock: "stopped by the person"
+when the person's Stop is on that running turn, otherwise "turn
+cancelled".
 
 Per-tool overrides use an object entry in `require_approval` instead of a
 plain string:
 
 ```toml
+[tools]
 require_approval = ["file_write", { tool = "shell", timeout = 600 }]
 ```
 
@@ -1244,7 +1303,8 @@ a heading or navigation are elided last) and `interactive` (no outline
 preference). `interactive` is registered only while the resolved
 `experimentation.locations` has a `"browser.snapshot_priority"` key;
 otherwise only `page-outline` is registered. Selection runs only when a
-snapshot exceeds `max_snapshot_bytes`, and an invalid pin fails the
+snapshot with accessibility page content exceeds `max_snapshot_bytes` (the
+flat DOM fallback returns before it), and there an invalid pin fails the
 snapshot call with "the browser snapshot settings are invalid".
 
 ### How the effect shows in operator history
@@ -1270,13 +1330,15 @@ the older part of the conversation history is replaced by a summary, the newer
 part is kept verbatim, and every other context element — orientation, norms,
 prompts, briefings, skills — is rendered afresh from its sources.
 
-Kept history always opens on a message from the person
+Kept history opens on a message from the person
 (`ChatMessage::is_from_person`: a user-role message that is not a replayed
-tool result):
+tool result and not marked `delivered`) wherever the history holds one:
 
 - Succession moves its split forward to the next such message, falling back
-  to the nearest earlier one (`swage-context/src/succession.rs`); a split
-  recorded by an earlier pass that does not open on one is refused. The
+  to the nearest earlier one (`retained_boundary`,
+  `swage-context/src/succession.rs`; with neither it fails `TooShort` and
+  there is no successor); a split recorded by an earlier pass that does not
+  open on one is refused. The
   wall-diagnosis readers' slices are exempt.
 - Budget truncation (`swage-context/src/compaction.rs`) drops the oldest
   rounds until the kept part opens on one, and the protected latest
@@ -1284,7 +1346,16 @@ tool result):
 - The agent's summarising and truncating tiers
   (`swage-agent/src/compaction.rs`) carry the message that began a tool
   loop ahead of the kept rounds; the last-resort tier keeps the latest such
-  message alone.
+  message alone. Each truncating tier tries its cut keeping the message a
+  summary left (`staying`) and, where that cut does not fit, the same cut
+  without it, and `truncate` keeps `staying` only where the cut also keeps
+  the turn's latest request; it never keeps fewer than the latest request,
+  so no cut leaves the system messages alone. Where no user-role message
+  `is_from_person` (every one is delivered material), the kept messages
+  open on a user-role message that carries no tool result
+  (`opens_conversation`): a cut already starting on one keeps it, and
+  later ones, as they are; otherwise `opening_person` reaches back to the
+  latest one before the cut.
 
 ### Wall-triggered succession
 

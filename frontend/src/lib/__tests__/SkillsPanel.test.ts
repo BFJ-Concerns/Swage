@@ -46,13 +46,16 @@ describe("SkillsPanel", () => {
     expect(notes?.querySelector(".shipped")).toBeNull();
     flushSync(() => research?.click());
     const shippedDetail = document.querySelector('[aria-label="Research details"]');
+    expect(Array.from(shippedDetail?.querySelectorAll("dd") ?? [], (value) => value.textContent))
+      .toEqual(expect.arrayContaining(["This topic", "Always active"]));
     expect(shippedDetail?.textContent).toContain("Shipped with Swage");
     expect(shippedDetail?.querySelector(".shipped")?.textContent).toBe("Shipped");
     flushSync(() => notes?.click());
     const detail = document.querySelector('[aria-label="Notes details"]');
     expect(detail?.textContent).toContain("Maintain project notes.");
     expect(detail?.textContent).toContain("file_write");
-    expect(detail?.textContent).toContain("Available on invocation");
+    expect(Array.from(detail?.querySelectorAll("dd") ?? [], (value) => value.textContent))
+      .toEqual(expect.arrayContaining(["Global", "Available on invocation"]));
     expect(detail?.textContent).toContain("Operator-defined");
     expect(detail?.querySelector("button, input, select, textarea")).toBeNull();
     expect(detail?.textContent).not.toContain("variant");

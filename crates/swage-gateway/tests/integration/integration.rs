@@ -823,7 +823,7 @@ async fn conversation_creation_and_history_keep_typed_fields_when_secrets_collid
     })
     .await
     .expect("the fixture turn should settle");
-    assert_eq!(settled.state, "completed", "{settled:?}");
+    assert_eq!(settled.state.as_str(), "completed", "{settled:?}");
     assert_eq!(settled.assistant_response.as_deref(), Some("fixture reply"));
 
     let history = client
@@ -950,7 +950,10 @@ async fn credential_matching_event_type_preserves_websocket_completion() {
     .await
     .expect("the completion event should arrive");
     assert_eq!(streamed, "literal [REDACTED_SECRET] came back");
-    assert_eq!(client.poll_turn(turn_id).await.unwrap().state, "completed");
+    assert_eq!(
+        client.poll_turn(turn_id).await.unwrap().state.as_str(),
+        "completed"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -982,7 +985,7 @@ async fn credential_matching_turn_status_preserves_poll_and_list_responses() {
     let poll = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let poll = client.poll_turn(turn_id).await.unwrap();
-            if poll.state == "completed" {
+            if poll.state.as_str() == "completed" {
                 break poll;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1013,7 +1016,7 @@ async fn credential_matching_turn_status_preserves_poll_and_list_responses() {
         ("completed", "completed")
     );
     assert_eq!(listed.turns[0].assistant_response, poll.assistant_response);
-    assert_eq!(submission.status, "pending");
+    assert_eq!(submission.status.as_str(), "pending");
 }
 
 /// Full conversation lifecycle through HTTP and WebSocket.

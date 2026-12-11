@@ -421,6 +421,36 @@ describe("ambient channel control path", () => {
     expect(wsClient.connect).not.toHaveBeenCalled();
   });
 
+  it.each(["Surfaces", "Conversation"])("shows the recovered conversation on %s after reconnecting in Operator", async (destination) => {
+    vi.spyOn(operatorApi, "fetchOperatorOverview").mockRejectedValue(new Error("operator service unavailable"));
+    await mountAppOnConversation();
+    const setStatus = wsClient.onStatusChange.mock.lastCall![0];
+    setStatus("connected");
+
+    surfaceButton("Operator").click();
+    await vi.waitFor(() => {
+      expect(surfaceButton("Operator").getAttribute("aria-pressed")).toBe("true");
+    });
+    wsClient.connect.mockClear();
+    vi.mocked(getConversation).mockClear();
+
+    const recovered = detail("conv-1");
+    recovered.messages[0].content = "History updated while Operator was open";
+    vi.mocked(getConversation).mockResolvedValueOnce(recovered);
+    setStatus("reconnecting");
+    setStatus("connected");
+    expect(getConversation).toHaveBeenCalledExactlyOnceWith("conv-1");
+
+    surfaceButton(destination).click();
+    await vi.waitFor(() => {
+      expect(surfaceButton(destination).getAttribute("aria-pressed")).toBe("true");
+      expect(document.querySelector('main [aria-label="Conversation"]')?.textContent)
+        .toContain("History updated while Operator was open");
+    });
+    expect(wsClient.connect).not.toHaveBeenCalled();
+    expect(wsClient.disconnect).not.toHaveBeenCalled();
+  });
+
   it("cycles sessions in place, leaving the user on the work surface", async () => {
     await mountAppOnConversation();
     surfaceButton("Surfaces").click();

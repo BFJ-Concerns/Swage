@@ -37,12 +37,21 @@ impl GatewayWebSocket {
         conversation_id: Uuid,
         token: Option<&str>,
     ) -> Result<Self, ClientError> {
+        let url = build_ws_url(address, conversation_id).map_err(|message| {
+            ClientError::WebSocketFailed {
+                address: address.to_owned(),
+                message,
+            }
+        })?;
+        Self::connect_url(address, &url, token).await
+    }
+
+    async fn connect_url(
+        address: &str,
+        url: &str,
+        token: Option<&str>,
+    ) -> Result<Self, ClientError> {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-        let url =
-            build_ws_url(address, conversation_id).map_err(|msg| ClientError::WebSocketFailed {
-                address: address.to_string(),
-                message: msg,
-            })?;
 
         let mut request =
             url.into_client_request()
@@ -216,12 +225,11 @@ impl GatewayWebSocket {
 // ---------------------------------------------------------------------------
 
 /// Build the WebSocket URL for a conversation endpoint from an HTTP base address.
-///
-/// Converts `http://` → `ws://` and `https://` → `wss://` then appends the
-/// conversation path. A `ws://` or `wss://` prefix is passed through unchanged.
-///
-/// Returns an error string if the scheme cannot be inferred from the address.
 pub(crate) fn build_ws_url(address: &str, conversation_id: Uuid) -> Result<String, String> {
+    websocket_url(address, &format!("/api/conversations/{conversation_id}/ws"))
+}
+
+fn websocket_url(address: &str, path: &str) -> Result<String, String> {
     let base = if let Some(rest) = address.strip_prefix("https://") {
         format!("wss://{rest}")
     } else if let Some(rest) = address.strip_prefix("http://") {
@@ -237,7 +245,59 @@ pub(crate) fn build_ws_url(address: &str, conversation_id: Uuid) -> Result<Strin
 
     // Trim any trailing slash so the path is always well-formed.
     let base = base.trim_end_matches('/');
-    Ok(format!("{base}/api/conversations/{conversation_id}/ws"))
+    Ok(format!("{base}{path}"))
+}
+
+/// A stream that submits and follows one turn without opening a conversation view.
+pub struct GatewayTurnFollower(GatewayWebSocket);
+
+impl GatewayTurnFollower {
+    pub async fn submit(
+        address: &str,
+        token: Option<&str>,
+        request: swage_protocol::client::turn::SubmitTurnRequest,
+    ) -> Result<Self, ClientError> {
+        use swage_protocol::client::turn_follow::{TURN_FOLLOW_PATH, TurnFollowRequest};
+
+        let failure = |message: String| ClientError::WebSocketFailed {
+            address: address.to_owned(),
+            message,
+        };
+        let url = websocket_url(address, TURN_FOLLOW_PATH).map_err(failure)?;
+        let mut socket = GatewayWebSocket::connect_url(address, &url, token).await?;
+        let frame = serde_json::to_string(&TurnFollowRequest::Submit { request })
+            .map_err(|error| failure(error.to_string()))?;
+        socket
+            .inner
+            .send(Message::Text(frame.into()))
+            .await
+            .map_err(|error| failure(error.to_string()))?;
+        Ok(Self(socket))
+    }
+
+    pub async fn next_event(
+        &mut self,
+    ) -> Result<Option<swage_protocol::client::turn_follow::TurnFollowEvent>, ClientError> {
+        let failure = |message: String| ClientError::WebSocketFailed {
+            address: self.0.address.clone(),
+            message,
+        };
+        while let Some(frame) = self.0.inner.next().await {
+            match frame.map_err(|error| failure(error.to_string()))? {
+                Message::Close(_) => return Ok(None),
+                Message::Text(frame) => {
+                    return serde_json::from_str(&frame)
+                        .map(Some)
+                        .map_err(|error| failure(error.to_string()));
+                }
+                Message::Binary(_) => {
+                    return Err(failure("unexpected binary follower frame".into()));
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
 }
 
 // ---------------------------------------------------------------------------

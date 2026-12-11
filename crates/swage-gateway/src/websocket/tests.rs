@@ -1490,22 +1490,40 @@ async fn a_duplicate_socket_receives_the_reason_over_the_websocket() {
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let url = format!("ws://{address}/ws/{session_id}");
-    let (mut first, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-    let duplicate = tokio_tungstenite::connect_async(&url).await;
-    assert!(
-        duplicate.is_ok(),
-        "the browser must receive the rejection reason on the socket: {duplicate:?}"
+    let (first, second) = tokio::join!(
+        tokio_tungstenite::connect_async(&url),
+        tokio_tungstenite::connect_async(&url),
     );
-    let (mut duplicate, _) = duplicate.unwrap();
-    let frame = timeout(Duration::from_secs(3), duplicate.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let event: ServerEvent = serde_json::from_str(frame.to_text().unwrap()).unwrap();
-    assert!(matches!(event, ServerEvent::Error { code, .. } if code == "already_connected"));
-    assert!(first.close(None).await.is_ok());
-    let _ = duplicate.close(None).await;
+    async fn observe(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) -> ServerEvent {
+        use futures::SinkExt;
+        // One socket may have already received its refusal and close.
+        let _ = ws
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                r#"{"type":"subscribe","channels":[]}"#.into(),
+            ))
+            .await;
+        let frame = timeout(Duration::from_secs(3), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(frame.to_text().unwrap()).unwrap()
+    }
+    let (mut first, _) = first.unwrap();
+    let (mut second, _) = second.unwrap();
+    let (a, b) = tokio::join!(observe(&mut first), observe(&mut second));
+    assert!(
+        matches!((&a, &b),
+            (ServerEvent::Subscribed { .. }, ServerEvent::Error { code, .. })
+            | (ServerEvent::Error { code, .. }, ServerEvent::Subscribed { .. })
+            if code == "already_connected"
+        ),
+        "{a:?}, {b:?}"
+    );
     server.abort();
 }
 

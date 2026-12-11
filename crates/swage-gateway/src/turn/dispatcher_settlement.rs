@@ -257,11 +257,15 @@ pub(super) async fn settle_turn_dispatcher(
                 }
                 None => format!("Sandbox setup failed; the turn was not executed: {error}"),
             };
-            let _ = ws_tx.send(ServerEvent::Error {
-                code: "sandbox_unavailable".into(),
-                message: message.clone(),
-            });
-            record_failed_state(state, session_id, prepared_turn_id, &message).await?;
+
+            if record_failed_state(state, session_id, prepared_turn_id, &message).await?
+                == TurnState::Failed
+            {
+                let _ = ws_tx.send(ServerEvent::Error {
+                    code: "sandbox_unavailable".into(),
+                    message: message.clone(),
+                });
+            }
             record_sandbox_setup_failure(
                 state,
                 &error,

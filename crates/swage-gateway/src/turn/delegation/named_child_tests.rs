@@ -494,6 +494,23 @@ async fn a_named_child_is_delegated_to_again_with_everything_it_was_told_before(
             first[..],
             "the first turn is resent unchanged"
         );
+        // The background handed down is delivered material on both turns,
+        // so no cut keeps it in place of what the child was asked.
+        let background_delivered = |request: &swage_core::CompletionRequest| {
+            request
+                .messages
+                .iter()
+                .find(|message| {
+                    message
+                        .text_content()
+                        .contains("Inherited Background Context")
+                })
+                .is_some_and(ChatMessage::is_delivered)
+        };
+        assert!(
+            background_delivered(&requests[0]) && background_delivered(&requests[1]),
+            "the inherited background is delivered material on each turn"
+        );
         let stamped = |message: &[swage_core::ContentPart]| {
             message
                 .iter()

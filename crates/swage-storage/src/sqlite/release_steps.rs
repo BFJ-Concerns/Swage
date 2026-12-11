@@ -54,31 +54,28 @@
 //! place, and the next open carries it again from the rows the release
 //! wrote.
 //!
-//! Each release has one step, from the release before it, in the module
-//! `from_<that release>`. The step from the latest release reaches this
-//! build's schema and grows with every schema change until the next release
-//! is tagged; after that it is that release's step and is not edited again.
-//! The first change to the stored schema after a release records the
-//! release here: its `schema.sql` as tagged becomes
-//! `release_steps/<version>.sql`, and it joins [`CARRIED`] with a step
-//! module of its own. A store more than one release behind takes each step
-//! in turn. A release that shipped the latest entry's schema unchanged has
-//! no form of its own, so it takes no entry, file or step there: it is
-//! named in [`SCHEMA_UNCHANGED`], its stores take the step from the form
-//! they have, and that step goes on growing until a release ships a
-//! schema of its own.
+//! Each distinct form has one step. The step from the latest form reaches
+//! this build's schema and grows with each schema change until a release
+//! ships a distinct form. At that release cut, `just record-release-schema`
+//! saves the definitions and adds an entry to [`CARRIED`] with an empty
+//! step. The preceding step then carries stores into that release's form.
+//! A store more than one form behind takes each step in turn.
+//!
+//! A release that ships the latest form unchanged takes an entry in
+//! [`SCHEMA_UNCHANGED`]. Its stores take the step from the form they have,
+//! and that step grows until a release ships a distinct form.
 //!
 //! A release in the 0.x line before this build's is carried, and none
-//! further back: when a release opens a line, the entries of the line
-//! before the previous one leave [`CARRIED`] with their files and modules,
-//! and each joins [`NOT_CARRIED`] under the fingerprint its file gives, so a
-//! store it made is still refused by its name; the [`SCHEMA_UNCHANGED`]
-//! entries naming it leave with it.
+//! further back. Keep each form in [`CARRIED`] as long as any supported
+//! release shipped it, including those in [`SCHEMA_UNCHANGED`]. Remove
+//! aliases as their releases leave support. When the last release of a
+//! form leaves support, remove its definitions and step, and name the
+//! last release that shipped it in [`NOT_CARRIED`] under that fingerprint.
 
 mod from_0_0_2;
 
 use rusqlite::Connection;
-use swage_config::ModelCatalogConfig;
+use swage_config::ResolvedConfig;
 use swage_core::ScopeLocation;
 
 use super::carry::Failure;
@@ -89,8 +86,8 @@ pub(super) struct Release {
     pub version: &'static str,
     /// The schema definitions the release builds a store from, as tagged.
     pub definitions: &'static str,
-    /// What carries a store this release made to the form of the release
-    /// after it: the next entry of [`CARRIED`], or this build for the last.
+    /// What carries a store in this schema to the next distinct schema in
+    /// [`CARRIED`], or to this build's schema for the last.
     pub step: &'static Step,
 }
 
@@ -130,18 +127,22 @@ pub(super) type FromDataRoot = fn(&Connection, &dyn DataRoot) -> Result<(), Fail
 /// it, which is how it stands until this build first writes there; the
 /// store is opened, and so carried, before that
 /// ([`SqliteStorage::open_in_data_root`](super::SqliteStorage::open_in_data_root)).
-/// Each method is one thing a carried release's step asks, added with the
-/// step that first asks it and removed when no step in [`CARRIED`] does. An
-/// `Err` says why the data root cannot be asked at all; it stops the carry,
-/// and the store is carried again at the next open. A file there that does
-/// not load is answered for, as each method says, and is no `Err`: one
-/// broken file does not keep the whole store from opening.
+/// Each method answers a question a carried step needs. An error stops
+/// the carry, so the next start can retry from the same store.
 pub trait DataRoot {
-    /// The models a session of `agent` in `scope` is offered: the
-    /// installation's catalogue with the scope's and the agent's own
-    /// configuration over it. A scope or agent whose configuration does not
-    /// load offers none.
-    fn models(&self, scope: &ScopeLocation, agent: &str) -> Result<ModelCatalogConfig, String>;
+    /// The configuration of the catalogue a session of `agent` in `scope`
+    /// uses, including the providers its listings were read from.
+    fn catalogue_config(
+        &self,
+        scope: &ScopeLocation,
+        agent: &str,
+    ) -> Result<ResolvedConfig, String>;
+
+    /// The key the release encrypted its managed secrets with, as the
+    /// base64 text it read: the process's `SWAGE_MANAGED_SECRET_KEY` where
+    /// set, which the store reads first, and otherwise the data root's key
+    /// file. `None` where neither holds one.
+    fn managed_secret_key(&self) -> Result<Option<String>, String>;
 }
 
 /// The answer for a store opened on its own
@@ -150,9 +151,16 @@ pub trait DataRoot {
 pub(super) struct NoDataRoot;
 
 impl DataRoot for NoDataRoot {
-    fn models(&self, _: &ScopeLocation, _: &str) -> Result<ModelCatalogConfig, String> {
+    fn catalogue_config(&self, _: &ScopeLocation, _: &str) -> Result<ResolvedConfig, String> {
         Err(
             "carrying it asks which models the data root's configuration offered, and the store was opened on its own, with no data root to read: start the gateway on its data root, which carries it"
+                .into(),
+        )
+    }
+
+    fn managed_secret_key(&self) -> Result<Option<String>, String> {
+        Err(
+            "carrying it asks which key the data root's managed secrets were encrypted with, and the store was opened on its own, with no data root to read: start the gateway on its data root, which carries it"
                 .into(),
         )
     }
@@ -210,8 +218,9 @@ pub(super) struct LeftBehind {
     pub because: &'static str,
 }
 
-/// The carried releases, oldest first. The last is the latest release, and
-/// its step is the one a schema change extends.
+/// The releases that introduced distinct carried schemas, oldest first.
+/// A schema change extends the last entry's step. Later releases with
+/// that same schema belong in [`SCHEMA_UNCHANGED`].
 pub(super) const CARRIED: &[Release] = &[Release {
     version: "0.0.2",
     definitions: include_str!("release_steps/0.0.2.sql"),
@@ -269,15 +278,19 @@ pub(super) mod made_by_release {
 
     use rusqlite::Connection;
 
-    use super::CARRIED;
+    use super::{CARRIED, SCHEMA_UNCHANGED};
 
     /// A store file built from the definitions release `version` shipped,
     /// holding the rows `rows` inserts, and closed as that release's gateway
     /// closes it on a clean stop.
     pub fn store(version: &str, rows: &str) -> (tempfile::TempDir, PathBuf) {
+        let schema_of = SCHEMA_UNCHANGED
+            .iter()
+            .find(|release| release.version == version)
+            .map_or(version, |release| release.schema_of);
         let index = CARRIED
             .iter()
-            .position(|release| release.version == version)
+            .position(|release| release.version == schema_of)
             .unwrap_or_else(|| panic!("release {version} is not carried"));
         let directory = tempfile::tempdir().expect("temporary data root");
         let path = directory.path().join("swage.db");
@@ -426,6 +439,35 @@ mod tests {
             "the schema has changed since release {version}, whose stores nothing carries: \
              add the release to CARRIED with a step module of its own"
         );
+    }
+
+    #[test]
+    fn a_store_made_by_0_0_3_is_carried_by_the_step_from_0_0_2() {
+        let (_directory, path) = made_by_release::store(
+            "0.0.3",
+            "INSERT INTO topics (id, name, slug, is_general, created_at, updated_at)
+             VALUES ('general', 'general', 'general', 1, 'now', 'now');",
+        );
+        let original = Connection::open(&path).unwrap();
+        let fingerprint = schema::fingerprint(&original).unwrap();
+        drop(original);
+        let index = fingerprints()
+            .iter()
+            .position(|form| *form == fingerprint)
+            .unwrap();
+        assert_eq!(CARRIED[index].version, "0.0.2");
+        carry::forward(&path, CARRIED, index, &NoDataRoot).unwrap();
+        let store = Connection::open(path).unwrap();
+        assert_eq!(
+            schema::fingerprint(&store).unwrap(),
+            *schema::expected_fingerprint().unwrap()
+        );
+        let name: String = store
+            .query_row("SELECT name FROM topics WHERE id = 'general'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(name, "general");
     }
 
     /// Each release that shipped a carried release's schema names one that

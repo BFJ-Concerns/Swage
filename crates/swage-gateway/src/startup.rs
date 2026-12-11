@@ -64,25 +64,27 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
 }
 
 /// [`run_gateway`] on the data root `hold` holds, which stays held until the
-/// gateway stops. Nothing under the root is written before its store is
-/// checked, and the store is opened, and carried forward where it is owed,
-/// with no other start able to touch it.
+/// gateway stops. The store schema is checked before startup writes, and
+/// the hold covers any carry and the subsequent open.
 pub async fn run_gateway_holding(
     port: Option<u16>,
     host: Option<String>,
     hold: crate::data_root_lock::DataRootLock,
 ) {
-    if let Err(refusal) = check_data_root_store(&swage_config::discovery::effective_root_path()) {
+    let start_root = swage_config::discovery::effective_root_path();
+    let carry_owed = check_data_root_store(&start_root).unwrap_or_else(|refusal| {
         eprintln!("{refusal}");
         std::process::exit(1);
-    }
+    });
 
-    // Step 1: Load the running configuration. Errors go to stderr — no
-    // logging yet. This is the global layer, read from disk here and at no
-    // later point: settings saves replace it in place, and each turn overlays
-    // its session's topic and agent layers on it (swage-config's resolver
-    // states the reload policy).
-    let mut config = match swage_config::load_running_config() {
+    // The installation layer is loaded here. Each turn overlays the topic
+    // and agent layers on it.
+    let loaded = if carry_owed.is_some() {
+        swage_config::load_running_config_for_carry(&start_root)
+    } else {
+        swage_config::load_running_config()
+    };
+    let mut config = match loaded {
         Ok(c) => c,
         Err(e) => {
             for problem in &e.problems {
@@ -136,24 +138,29 @@ pub async fn run_gateway_holding(
     // The configuration loaded above took saved listings it could not read
     // as none; the refresh started below reads each listing again and
     // writes the file afresh.
-    if let Err(problem) = swage_config::ModelListings::load(&root) {
+    if carry_owed.is_none()
+        && let Err(problem) = swage_config::ModelListings::load(&root)
+    {
         warn!(%problem, "the saved model listings could not be read");
     }
     let db_path = root.join(STORE_FILE);
 
-    // Step 4: Open persistent storage. A store a release made is carried
-    // forward here, and may ask what that release's configuration said: it
-    // is answered from the configuration loaded above, before anything of
-    // this build's is written beside it.
+    // Validate the existing managed-secret key before storage can carry the
+    // schema forward. Provision a new key only after the store opens.
+    let managed_secret_key = read_managed_secret_key(&root).unwrap_or_else(|problem| {
+        eprintln!("{problem}");
+        std::process::exit(1);
+    });
     let raw_storage = open_storage(
         &db_path,
         &DataRootAtStart {
             root: &root,
             config: &config,
+            managed_secret_key: &managed_secret_key,
         },
     );
     log_default_model(&config.models);
-    if let Err(problem) = ensure_managed_secret_key(&root) {
+    if let Err(problem) = install_managed_secret_key(&root, managed_secret_key) {
         eprintln!("{problem}");
         std::process::exit(1);
     }
@@ -607,6 +614,7 @@ pub async fn run_gateway_holding(
     .await
     .expect("server error");
     state.plugin_invocations.drained().await;
+    state.drain_workspace_changes().await;
 
     {
         state.stop_agent_message_expiry();
@@ -1017,30 +1025,26 @@ struct DataRootAtStart<'a> {
     root: &'a std::path::Path,
     /// The installation's configuration as loaded at start.
     config: &'a swage_config::ResolvedConfig,
+    managed_secret_key: &'a ManagedSecretKey,
 }
 
 impl swage_storage::sqlite::DataRoot for DataRootAtStart<'_> {
-    fn models(
+    fn catalogue_config(
         &self,
         scope: &swage_core::ScopeLocation,
         agent: &str,
-    ) -> Result<swage_config::ModelCatalogConfig, String> {
-        // A scope whose files do not load serves no turn until they are
-        // mended, and is read as offering no model: failing instead would
-        // keep the whole data root from starting over one topic's file.
-        Ok(
-            swage_config::overlay_scope_layers(self.config.clone(), self.root, scope, agent)
-                .map(|config| config.models)
-                .unwrap_or_else(|error| {
-                    warn!(
-                        %scope,
-                        agent,
-                        %error,
-                        "this scope's configuration does not load, so it is read as offering no model while the store is carried forward"
-                    );
-                    swage_config::ModelCatalogConfig::default()
-                }),
-        )
+    ) -> Result<swage_config::ResolvedConfig, String> {
+        swage_config::overlay_scope_layers(self.config.clone(), self.root, scope, agent)
+            .map_err(|error| error.to_string())
+    }
+
+    fn managed_secret_key(&self) -> Result<Option<String>, String> {
+        Ok(match self.managed_secret_key {
+            ManagedSecretKey::Environment(encoded) | ManagedSecretKey::Local(encoded) => {
+                Some(encoded.clone())
+            }
+            ManagedSecretKey::Missing => None,
+        })
     }
 }
 
@@ -1053,13 +1057,9 @@ fn storage_open_error(path: &std::path::Path, error: &swage_core::StorageError) 
     }
 }
 
-/// Refuse the data root at `root` where its store is one this build will
-/// not open, before anything under the root is written: the store and every
-/// file beside it are left as the build that wrote them expects to find
-/// them. Every start asks this first, holding the root, the CLI's before it
-/// writes its log or clears stale runtime metadata, and a restart before it
-/// stops the running gateway. Otherwise gives the release whose schema the
-/// store has where opening it carries it forward.
+/// Classify the store's schema without writing to the database. If it
+/// needs carrying, return the release that introduced its schema. The
+/// carry itself still needs readable configuration and a usable store.
 pub(crate) fn check_data_root_store(
     root: &std::path::Path,
 ) -> Result<Option<&'static str>, String> {
@@ -1068,20 +1068,19 @@ pub(crate) fn check_data_root_store(
         .map_err(|error| storage_open_error(&store, &error))
 }
 
-/// Carry the store under the held data root `root` forward to this build's
-/// form, as opening it would, without opening it for use. What carrying asks
-/// of the data root is answered from the configuration found there, read as
-/// the gateway reads it at start and before this build writes any: a
-/// configuration that does not load refuses the carry with its problems, as
-/// it would refuse the gateway's start.
+/// Carry the store under the held data root before launching the gateway.
+/// The saved catalogue and the existing managed-secret key must be readable.
 pub(crate) fn carry_data_root_store(root: &std::path::Path) -> Result<(), String> {
     let store = root.join(STORE_FILE);
-    let config = swage_config::load_running_config_from(root).map_err(|error| error.to_string())?;
+    let managed_secret_key = read_managed_secret_key(root)?;
+    let config =
+        swage_config::load_running_config_for_carry(root).map_err(|error| error.to_string())?;
     swage_storage::SqliteStorage::carry_forward(
         &store,
         &DataRootAtStart {
             root,
             config: &config,
+            managed_secret_key: &managed_secret_key,
         },
     )
     .map(|_| ())
@@ -1325,54 +1324,78 @@ fn python_execute_tool(
     }
 }
 
-fn ensure_managed_secret_key(root: &std::path::Path) -> Result<PathBuf, String> {
-    if std::env::var_os(swage_storage::MANAGED_SECRET_KEY_ENV).is_some() {
-        return Ok(root.join("secrets").join("managed-secret.key"));
+/// A checked key from the environment or the local file, if present.
+enum ManagedSecretKey {
+    Environment(String),
+    Local(String),
+    Missing,
+}
+
+fn read_managed_secret_key(root: &std::path::Path) -> Result<ManagedSecretKey, String> {
+    let env = swage_storage::MANAGED_SECRET_KEY_ENV;
+    if let Some(encoded) = std::env::var_os(env) {
+        let encoded = encoded
+            .to_str()
+            .ok_or_else(|| format!("{env} is not UTF-8"))?;
+        validate_managed_secret_key(encoded, env)?;
+        return Ok(ManagedSecretKey::Environment(encoded.to_owned()));
     }
 
-    let key_path = root.join("secrets").join("managed-secret.key");
-    let encoded = if key_path.exists() {
-        std::fs::read_to_string(&key_path).map_err(|error| {
-            format!(
-                "failed to read managed secret key at {}: {error}",
-                key_path.display()
-            )
-        })?
-    } else {
-        let mut key = [0_u8; 32];
-        rand::fill(&mut key);
-        let encoded = BASE64.encode(key);
-        if let Some(parent) = key_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| {
+    let path = root.join("secrets").join("managed-secret.key");
+    let source = format!("managed secret key at {}", path.display());
+    match std::fs::read_to_string(&path) {
+        Ok(encoded) => {
+            validate_managed_secret_key(&encoded, &source)?;
+            Ok(ManagedSecretKey::Local(encoded))
+        }
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && matches!(path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(ManagedSecretKey::Missing)
+        }
+        Err(error) => Err(format!("failed to read {source}: {error}")),
+    }
+}
+
+fn validate_managed_secret_key(encoded: &str, source: &str) -> Result<(), String> {
+    let bytes = BASE64
+        .decode(encoded.trim())
+        .map_err(|error| format!("{source} is invalid base64: {error}"))?;
+    if bytes.len() != 32 {
+        return Err(format!("{source} must decode to exactly 32 bytes"));
+    }
+    Ok(())
+}
+
+fn install_managed_secret_key(
+    root: &std::path::Path,
+    key: ManagedSecretKey,
+) -> Result<PathBuf, String> {
+    let directory = root.join("secrets");
+    let path = directory.join("managed-secret.key");
+    let encoded = match key {
+        ManagedSecretKey::Environment(_) => return Ok(path),
+        ManagedSecretKey::Local(encoded) => encoded,
+        ManagedSecretKey::Missing => {
+            let mut key = [0_u8; 32];
+            rand::fill(&mut key);
+            let encoded = BASE64.encode(key);
+            std::fs::create_dir_all(&directory).map_err(|error| {
                 format!(
                     "failed to create managed secret key directory {}: {error}",
-                    parent.display()
+                    directory.display()
                 )
             })?;
+            write_managed_secret_key(&path, &encoded)?;
+            encoded
         }
-        write_managed_secret_key(&key_path, &encoded)?;
-        encoded
     };
 
-    let encoded = encoded.trim();
-    let bytes = BASE64.decode(encoded).map_err(|error| {
-        format!(
-            "managed secret key at {} is invalid base64: {error}",
-            key_path.display()
-        )
-    })?;
-    if bytes.len() != 32 {
-        return Err(format!(
-            "managed secret key at {} must decode to exactly 32 bytes",
-            key_path.display()
-        ));
-    }
-
     // SAFETY: this runs during gateway startup before serving requests. The
-    // storage encryption code intentionally reads the key from the process
-    // environment, so the local key file is bridged into that existing path.
-    unsafe { std::env::set_var(swage_storage::MANAGED_SECRET_KEY_ENV, encoded) };
-    Ok(key_path)
+    // storage encryption code reads the key from the process environment.
+    unsafe { std::env::set_var(swage_storage::MANAGED_SECRET_KEY_ENV, encoded.trim()) };
+    Ok(path)
 }
 
 #[cfg(unix)]
@@ -1865,6 +1888,7 @@ async fn recorded_completion_adapter(
             Arc::clone(storage),
             secret_manager.clone(),
         )
+        .with_provider_id(provider_id)
         .refusing_supplied_reasoning(serving.refused_reasoning),
     )
 }
@@ -2324,10 +2348,6 @@ mod tests {
     "#,
             )
             .unwrap();
-            let broken = swage_core::ScopeLocation::topic("broken").data_dir(root);
-            std::fs::create_dir_all(&broken).unwrap();
-            std::fs::write(broken.join("config.toml"), "[broken").unwrap();
-
             let path = root.join(STORE_FILE);
             let cases = [
                 (
@@ -2359,7 +2379,6 @@ mod tests {
                     "disabled-model",
                     Some("disabled-model"),
                 ),
-                (Uuid::new_v4(), "broken", "gateway", "general-alias", None),
             ];
             {
                 let connection = rusqlite::Connection::open(&path).unwrap();
@@ -2368,7 +2387,7 @@ mod tests {
                         "../../swage-storage/src/sqlite/release_steps/0.0.2.sql"
                     ))
                     .unwrap();
-                let scopes: std::collections::HashMap<_, _> = ["general", "research", "broken"]
+                let scopes: std::collections::HashMap<_, _> = ["general", "research"]
                     .into_iter()
                     .map(|slug| (slug, Uuid::new_v4().to_string()))
                     .collect();
@@ -2394,11 +2413,13 @@ mod tests {
                 carry_data_root_store(root).unwrap();
             }
             let config = swage_config::load_running_config_from(root).unwrap();
+            let managed_secret_key = ManagedSecretKey::Missing;
             let storage = SqliteStorage::open_in_data_root(
                 &path,
                 &DataRootAtStart {
                     root,
                     config: &config,
+                    managed_secret_key: &managed_secret_key,
                 },
             )
             .unwrap();
@@ -2560,7 +2581,8 @@ mod tests {
         let mut environment = crate::test_support::ProcessEnvGuard::lock().await;
         environment.remove_managed_secret_key();
 
-        let result = ensure_managed_secret_key(root.path());
+        let result = read_managed_secret_key(root.path())
+            .and_then(|key| install_managed_secret_key(root.path(), key));
 
         let key_path = result.expect("managed secret key should be provisioned");
         let encoded = std::fs::read_to_string(&key_path).expect("key file should exist");
@@ -2588,7 +2610,8 @@ mod tests {
         let explicit_key = BASE64.encode([23_u8; 32]);
         environment.set_managed_secret_key(23);
 
-        let result = ensure_managed_secret_key(root.path());
+        let result = read_managed_secret_key(root.path())
+            .and_then(|key| install_managed_secret_key(root.path(), key));
 
         let key_path = result.expect("explicit managed secret key should be accepted");
         assert!(!key_path.exists());

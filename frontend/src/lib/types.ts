@@ -257,6 +257,7 @@ const serverEventKinds = {
   message_queued: true,
   message_refused: true,
   queue_drained: true,
+  queue_restored: true,
   queued_message_sent: true,
   request_recorded: true,
   turn_failed: true,

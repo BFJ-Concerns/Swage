@@ -213,6 +213,12 @@ pub enum ServerEvent {
         thread_id: Uuid,
         queued_ids: Vec<Uuid>,
     },
+    /// A Stop put inputs back at the front of their conversation's queue
+    /// before they passed admission.
+    QueueRestored {
+        session_id: Uuid,
+        inputs: Vec<super::conversation::QueuedMessageView>,
+    },
     /// Context assembly completed for a turn.
     ///
     /// Contains the full assembly report for diagnostics and token budget

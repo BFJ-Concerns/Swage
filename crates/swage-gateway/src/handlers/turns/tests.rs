@@ -7,6 +7,7 @@ use axum::{
 use tower::ServiceExt;
 use uuid::Uuid;
 
+use swage_protocol::client::turn::TurnStateView;
 use swage_provider::LlmProvider;
 use swage_storage::store::{SessionStore, Storage, TopicStore, TurnStore};
 
@@ -139,7 +140,7 @@ async fn async_turn_focus_reaches_compaction_prompt_and_snapshot() {
     loop {
         let turn = client.poll_turn(turn_id).await.expect("poll focused turn");
         if matches!(turn.state.as_str(), "completed" | "failed" | "interrupted") {
-            assert_eq!(turn.state, "completed");
+            assert_eq!(turn.state.as_str(), "completed");
             break;
         }
         assert!(
@@ -312,7 +313,7 @@ async fn queued_api_turn_can_be_polled_before_and_after_a_sibling_finishes() {
 
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
     let body: SubmitTurnResponse = serde_json::from_value(body_json(resp).await).unwrap();
-    assert_eq!(body.status, "queued");
+    assert_eq!(body.status, TurnStateView::Queued);
     let turn_id = body.turn_id;
     assert_ne!(turn_id, first.id);
     let queued = storage
@@ -347,7 +348,7 @@ async fn queued_api_turn_can_be_polled_before_and_after_a_sibling_finishes() {
 
     let waiting = poll(&router, turn_id).await;
     assert_eq!(waiting.turn_id, turn_id);
-    assert_eq!(waiting.state, "queued");
+    assert_eq!(waiting.state, TurnStateView::Queued);
     storage
         .update_turn_state(first.id, TurnState::Completed)
         .await
@@ -362,7 +363,7 @@ async fn queued_api_turn_can_be_polled_before_and_after_a_sibling_finishes() {
 
     let completed = poll(&router, turn_id).await;
     assert_eq!(completed.turn_id, turn_id);
-    assert_eq!(completed.state, "completed");
+    assert_eq!(completed.state, TurnStateView::Completed);
     assert_eq!(
         completed.structured_output,
         Some(serde_json::json!({"answer":"queued"}))
@@ -1145,5 +1146,57 @@ async fn redacted_context_stays_readable_after_a_provider_capture_is_appended() 
     assert_eq!(
         provider.reasoning[0].content,
         "thought about [REDACTED_SECRET]"
+    );
+}
+
+#[test]
+fn serving_evidence_keeps_partial_output_and_distinguishes_same_model_on_two_providers() {
+    use serde_json::json;
+    use swage_protocol::client::turn::TurnServingModel;
+
+    let attempt = |id, provider_id, outcome, contributed_output| {
+        json!({
+            "id": id, "round": 1, "attempt": 1, "provider": "openai", "model_id": "shared",
+            "provider_id": provider_id, "route_id": "direct", "started_at_ms": 1,
+            "outcome": outcome, "contributed_output": contributed_output,
+        })
+    };
+    let snapshot = json!({
+        "provider_attempts": [
+            attempt("a", Some("refused"), "not_sent", false),
+            attempt("b", Some("first"), "failed", true),
+            attempt("c", Some("second"), "succeeded", true),
+            attempt("d", Some("second"), "succeeded", true),
+            attempt("e", Some("unreachable"), "failed", false),
+        ],
+    });
+    let models = super::serving_models(&snapshot.to_string()).unwrap();
+    assert_eq!(
+        models,
+        ["first", "second"].map(|id| TurnServingModel {
+            model_id: "shared".into(),
+            provider: "openai".into(),
+            provider_id: Some(id.into()),
+        })
+    );
+
+    let mut legacy = attempt("legacy", None, "succeeded", false);
+    legacy.as_object_mut().unwrap().remove("provider_id");
+    legacy.as_object_mut().unwrap().remove("contributed_output");
+    let snapshot = json!({"provider_attempts": [legacy]});
+    assert_eq!(
+        super::serving_models(&snapshot.to_string()).unwrap(),
+        [TurnServingModel {
+            model_id: "shared".into(),
+            provider: "openai".into(),
+            provider_id: None,
+        }]
+    );
+    assert!(
+        super::serving_models(
+            r#"{"provider_visible":{"effective_model":{"model_id":"selected"}}}"#
+        )
+        .unwrap()
+        .is_empty()
     );
 }
