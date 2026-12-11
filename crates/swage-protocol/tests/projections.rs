@@ -96,6 +96,8 @@ fn typescript_bindings_are_regenerated() {
     client::permission::PermissionPresetResponse::export_all(&cfg).expect("export preset");
     client::websocket::ClientEvent::export_all(&cfg).expect("export client events");
     client::websocket::ServerEvent::export_all(&cfg).expect("export server events");
+    client::websocket::ConversationSocketQuery::export_all(&cfg)
+        .expect("export conversation socket query");
     client::topic::CreateTopicRequest::export_all(&cfg).expect("export create topic");
     client::topic::UpdateTopicRequest::export_all(&cfg).expect("export update topic");
     client::topic::TopicListResponse::export_all(&cfg).expect("export topics");

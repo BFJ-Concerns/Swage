@@ -156,6 +156,7 @@ pub async fn run_gateway_holding(
         &DataRootAtStart {
             root: &root,
             config: &config,
+            managed_secret_key: &managed_secret_key,
         },
     );
     log_default_model(&config.models);
@@ -1024,6 +1025,7 @@ struct DataRootAtStart<'a> {
     root: &'a std::path::Path,
     /// The installation's configuration as loaded at start.
     config: &'a swage_config::ResolvedConfig,
+    managed_secret_key: &'a ManagedSecretKey,
 }
 
 impl swage_storage::sqlite::DataRoot for DataRootAtStart<'_> {
@@ -1034,6 +1036,15 @@ impl swage_storage::sqlite::DataRoot for DataRootAtStart<'_> {
     ) -> Result<swage_config::ResolvedConfig, String> {
         swage_config::overlay_scope_layers(self.config.clone(), self.root, scope, agent)
             .map_err(|error| error.to_string())
+    }
+
+    fn managed_secret_key(&self) -> Result<Option<String>, String> {
+        Ok(match self.managed_secret_key {
+            ManagedSecretKey::Environment(encoded) | ManagedSecretKey::Local(encoded) => {
+                Some(encoded.clone())
+            }
+            ManagedSecretKey::Missing => None,
+        })
     }
 }
 
@@ -1061,7 +1072,7 @@ pub(crate) fn check_data_root_store(
 /// The saved catalogue and the existing managed-secret key must be readable.
 pub(crate) fn carry_data_root_store(root: &std::path::Path) -> Result<(), String> {
     let store = root.join(STORE_FILE);
-    read_managed_secret_key(root)?;
+    let managed_secret_key = read_managed_secret_key(root)?;
     let config =
         swage_config::load_running_config_for_carry(root).map_err(|error| error.to_string())?;
     swage_storage::SqliteStorage::carry_forward(
@@ -1069,6 +1080,7 @@ pub(crate) fn carry_data_root_store(root: &std::path::Path) -> Result<(), String
         &DataRootAtStart {
             root,
             config: &config,
+            managed_secret_key: &managed_secret_key,
         },
     )
     .map(|_| ())
@@ -1314,7 +1326,7 @@ fn python_execute_tool(
 
 /// A checked key from the environment or the local file, if present.
 enum ManagedSecretKey {
-    Environment,
+    Environment(String),
     Local(String),
     Missing,
 }
@@ -1326,7 +1338,7 @@ fn read_managed_secret_key(root: &std::path::Path) -> Result<ManagedSecretKey, S
             .to_str()
             .ok_or_else(|| format!("{env} is not UTF-8"))?;
         validate_managed_secret_key(encoded, env)?;
-        return Ok(ManagedSecretKey::Environment);
+        return Ok(ManagedSecretKey::Environment(encoded.to_owned()));
     }
 
     let path = root.join("secrets").join("managed-secret.key");
@@ -1363,7 +1375,7 @@ fn install_managed_secret_key(
     let directory = root.join("secrets");
     let path = directory.join("managed-secret.key");
     let encoded = match key {
-        ManagedSecretKey::Environment => return Ok(path),
+        ManagedSecretKey::Environment(_) => return Ok(path),
         ManagedSecretKey::Local(encoded) => encoded,
         ManagedSecretKey::Missing => {
             let mut key = [0_u8; 32];
@@ -2401,11 +2413,13 @@ mod tests {
                 carry_data_root_store(root).unwrap();
             }
             let config = swage_config::load_running_config_from(root).unwrap();
+            let managed_secret_key = ManagedSecretKey::Missing;
             let storage = SqliteStorage::open_in_data_root(
                 &path,
                 &DataRootAtStart {
                     root,
                     config: &config,
+                    managed_secret_key: &managed_secret_key,
                 },
             )
             .unwrap();

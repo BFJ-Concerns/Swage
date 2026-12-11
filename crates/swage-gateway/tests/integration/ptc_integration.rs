@@ -700,9 +700,13 @@ async fn ptc_sub_tool_calls_persist_with_parent_id() {
         .find(|m| m["role"] == "assistant")
         .expect("assistant message should exist after turn");
 
-    let tool_calls = assistant_msg["tool_calls"]
+    let tool_calls: Vec<&Value> = assistant_msg["parts"]
         .as_array()
-        .expect("tool_calls field should be present");
+        .expect("a reply must carry its parts")
+        .iter()
+        .filter(|part| part["type"] == "tool_call")
+        .map(|part| &part["call"])
+        .collect();
 
     // There should be at least the python_execute call and a sub-tool call.
     assert!(

@@ -16,7 +16,8 @@ use swage_protocol::client::conversation::TurnState as WireTurnState;
 pub use swage_protocol::client::conversation::{
     ConversationBranchListResponse, ConversationBranchResponse, ConversationDetail,
     ConversationResponse, ConversationSummary, ConversationThreadDetail,
-    CreateConversationBranchRequest, CreateConversationRequest, MessageView, ToolCallView,
+    CreateConversationBranchRequest, CreateConversationRequest, MessagePart, MessageView,
+    ToolCallView,
 };
 
 /// How much of the branch-point message a branch listing shows.
@@ -36,6 +37,7 @@ pub(crate) fn message_view(
     turn_state: Option<WireTurnState>,
     tool_calls: Vec<ToolCallView>,
 ) -> Result<MessageView, GatewayError> {
+    let parts = parts_in_no_recorded_order(message.role, &message.content, tool_calls);
     Ok(MessageView {
         id: message.id,
         position: message.position,
@@ -49,10 +51,32 @@ pub(crate) fn message_view(
         attachments: crate::turn::message_attachments(&message.attachments)?,
         timestamp: message.created_at,
         turn_state,
-        tool_calls,
+        parts,
         failure_message: None,
         step_failure_notices: Vec::new(),
     })
+}
+
+/// The parts of a message whose record does not say where its text fell
+/// among its calls: a reply's calls and then its whole text, and any other
+/// message's text and then the calls it carries, as that message was written
+/// before them.
+fn parts_in_no_recorded_order(
+    role: Role,
+    content: &str,
+    tool_calls: Vec<ToolCallView>,
+) -> Vec<MessagePart> {
+    let text = (!content.is_empty()).then(|| MessagePart::Text {
+        text: content.to_owned(),
+    });
+    let calls = tool_calls.into_iter().map(|call| MessagePart::ToolCall {
+        call: Box::new(call),
+    });
+    if role == Role::Assistant {
+        calls.chain(text).collect()
+    } else {
+        text.into_iter().chain(calls).collect()
+    }
 }
 
 /// Project a recorded row with the same turn account the conversation loads.
@@ -1066,6 +1090,56 @@ fn normalise_selected_model_id(selected_model_id: Option<String>) -> Option<Stri
 }
 
 #[cfg(test)]
+mod message_part_tests {
+    use super::*;
+
+    fn call(call_id: &str) -> ToolCallView {
+        serde_json::from_value(serde_json::json!({
+            "call_id": call_id,
+            "tool": "file_list",
+            "arguments": {},
+            "truncated": false
+        }))
+        .expect("a call view parses")
+    }
+
+    fn drawn(parts: &[MessagePart]) -> Vec<&str> {
+        parts
+            .iter()
+            .map(|part| match part {
+                MessagePart::Text { text } => text.as_str(),
+                MessagePart::ToolCall { call } => call.call_id.as_str(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_reply_with_no_recorded_order_carries_its_calls_and_then_its_text() {
+        let parts = parts_in_no_recorded_order(
+            Role::Assistant,
+            "All three passages.",
+            vec![call("call-1"), call("call-2")],
+        );
+
+        assert_eq!(drawn(&parts), ["call-1", "call-2", "All three passages."]);
+    }
+
+    #[test]
+    fn a_request_carries_its_text_before_the_calls_of_its_replyless_turn() {
+        let parts = parts_in_no_recorded_order(Role::User, "List the files.", vec![call("call-1")]);
+
+        assert_eq!(drawn(&parts), ["List the files.", "call-1"]);
+    }
+
+    #[test]
+    fn a_message_without_text_carries_no_text_part() {
+        let parts = parts_in_no_recorded_order(Role::Assistant, "", vec![call("call-1")]);
+
+        assert_eq!(drawn(&parts), ["call-1"]);
+    }
+}
+
+#[cfg(test)]
 mod branch_tests {
     use std::sync::Arc;
 
@@ -1427,8 +1501,7 @@ mod branch_tests {
         let detail = service.get_conversation(session_id).await.unwrap();
         let calls = |message: &MessageView| {
             message
-                .tool_calls
-                .iter()
+                .tool_calls()
                 .map(|call| call.call_id.clone())
                 .collect::<Vec<_>>()
         };
@@ -1554,8 +1627,7 @@ mod branch_tests {
         let detail = service.get_conversation(session_id).await.unwrap();
         let calls = |message: &MessageView| {
             message
-                .tool_calls
-                .iter()
+                .tool_calls()
                 .map(|call| (call.call_id.clone(), call.arguments.to_string()))
                 .collect::<Vec<_>>()
         };

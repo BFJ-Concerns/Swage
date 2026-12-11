@@ -187,7 +187,9 @@ async fn account_for_response(
             .unwrap()
             .iter()
             .filter(|message| message["role"] == "assistant")
-            .flat_map(|message| message["tool_calls"].as_array().unwrap())
+            .flat_map(|message| message["parts"].as_array().unwrap())
+            .filter(|part| part["type"] == "tool_call")
+            .map(|part| &part["call"])
             .collect::<Vec<_>>();
         assert_eq!(
             projected.len(),

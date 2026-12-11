@@ -337,8 +337,10 @@ async fn forward_events<S>(
 /// is held back while its end could be the start of a registered value, so a
 /// value split across two tokens is masked whole. An event of the turn first
 /// releases what is held, so the text it follows reaches the client ahead of
-/// it; an answer to the client's own request on the connection interrupts no
-/// text, so it goes out at once and leaves the text held.
+/// it; an answer to the client's own request on the connection, or a frame
+/// about the socket itself, interrupts no text, so it goes out at once and
+/// leaves the text held. The end of a replay is such a frame: the text it
+/// follows may be the start of a value whose rest arrives live.
 fn held_back_stream(
     streamed: &mut swage_core::secret_masking::StreamMasking,
     event: ServerEvent,
@@ -346,7 +348,11 @@ fn held_back_stream(
 ) -> Vec<ServerEvent> {
     let values = secret_values.current();
     match event {
-        ServerEvent::Subscribed { .. }
+        ServerEvent::Attached { .. }
+        | ServerEvent::TurnReplayStarted { .. }
+        | ServerEvent::TurnReplayEnded { .. }
+        | ServerEvent::Heartbeat
+        | ServerEvent::Subscribed { .. }
         | ServerEvent::SkillActivated { .. }
         | ServerEvent::SkillAlreadyActive { .. }
         | ServerEvent::SkillDeactivated { .. }
