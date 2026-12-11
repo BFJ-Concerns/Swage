@@ -4184,7 +4184,14 @@ after it reached an endpoint is stopped as sent (`SendError::Withdrawn`
 with `sent: true`), and no later redirect is followed for it: a streaming adapter that fails before its request left
 says so with `StreamChunk::ProviderRequestNotSent`
 (`call_wrapper::StreamDeparture`), and the retry layer records that attempt
-as not sent. The inspector shows a rewritten request as it left.
+as not sent. A streaming adapter's request starts held:
+`StreamChunk::ProviderRequestHeld` hands the turn a
+`swage_core::RequestDeparture` that the transport marks the moment it is
+handed the request (`Departing::marks`, set in `transmit`), so a Stop reads
+it directly and records the attempt as not sent only where it is still
+unmarked (`settle_attempt_on_stop`); one stopped after the hand-off,
+whether or not a connection was yet open, is recorded as interrupted. The
+inspector shows a rewritten request as it left.
 Request rewrites that set a protected credential, routing, connection,
 framing or masked header stop before the request is sent. A package with
 a wrapper holds no grants, provides nothing else an isolate serves, and
@@ -4255,7 +4262,12 @@ the read at a provider error frame; then `http::end_reply_by` reads what
 remains no later than the bound set at the finish. Only a wrapper's stop
 met in that rest, past any other read error, replaces the outcome; a read
 that fails or runs out of time leaves the provider's word, so a finished
-reply is never retried or failed over for what followed it.
+reply is never retried or failed over for what followed it. When the bound
+passes, the reply is closed (`WrappedReply::close`): the body takes no more
+of the provider's bytes (`ReplyBody::upstream_next`), and a part a wrapper
+is already deciding on, and recording, is given up to `CLOSING_LIMIT` (two
+seconds) more, so a stop decided in time is not lost to the time its record
+takes.
 `GET /api/plugins` carries `provider_calls` (file path, each placed
 wrapper with `problem`) for Settings → Providers, which shows the path
 and the placement, read-only, also when it places nothing

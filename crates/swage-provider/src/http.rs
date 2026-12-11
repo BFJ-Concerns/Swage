@@ -205,7 +205,7 @@ pub struct SseEvent {
 pub struct StreamResponseMetadata {
     pub status: u16,
     pub request_id: Option<String>,
-    pub(crate) wrapped: bool,
+    pub(crate) wrapped: Option<WrappedReply>,
 }
 
 /// Where a request to `path` under `base_url` goes, as an adapter states it
@@ -283,7 +283,7 @@ impl HttpClient {
         &self,
         path: &str,
         body: &T,
-        sent: impl FnOnce(Option<Bytes>),
+        sent: impl crate::call_wrapper::Departing,
     ) -> Result<R, ProviderError>
     where
         T: Serialize,
@@ -323,7 +323,7 @@ impl HttpClient {
         path: &str,
         body: &impl Serialize,
         extra_headers: HeaderMap,
-        sent: impl FnOnce(Option<Bytes>),
+        sent: impl crate::call_wrapper::Departing,
     ) -> Result<
         (
             StreamResponseMetadata,
@@ -363,14 +363,15 @@ impl HttpClient {
         }
 
         let request_id = reply_request_id(&response, &self.base_url);
-        let wrapped = reply_is_wrapped(&response);
+        let wrapped = wrapped_reply(&response);
+        let is_wrapped = wrapped.is_some();
         Ok((
             StreamResponseMetadata {
                 status,
                 request_id,
                 wrapped,
             },
-            sse_stream_from_bytes(response.bytes_stream(), wrapped, &self.base_url),
+            sse_stream_from_bytes(response.bytes_stream(), is_wrapped, &self.base_url),
         ))
     }
 }
@@ -507,20 +508,30 @@ pub fn reply_is_wrapped(response: &reqwest::Response) -> bool {
     response.extensions().get::<WrappedReply>().is_some()
 }
 
+/// The reader standing around this reply, as whoever settles the reply
+/// holds it ([`end_reply`]); none for a reply no reader reads.
+pub(crate) fn wrapped_reply(response: &reqwest::Response) -> Option<WrappedReply> {
+    response.extensions().get::<WrappedReply>().cloned()
+}
+
 /// Settle a reply whose provider has given its last word as `terminal`.
 ///
 /// An unwrapped reply settles at once. A wrapped one is read on so that its
 /// wrappers read the rest and may stop the call at the body's end: up to
 /// [`WRAPPED_END_LIMIT`] after a completed reply and [`FAILURE_DRAIN_LIMIT`]
-/// after a known failure. Only a wrapper's stop takes the place of
-/// `terminal`, wherever in the rest it comes; a read that fails or runs out
-/// of time leaves the provider's word as it was, so a reply the endpoint
-/// finished is never sent again for what followed it.
+/// after a known failure. When that bound passes the reply is closed: no
+/// more of the provider's bytes are read, and a part a wrapper is already
+/// deciding on is given up to [`CLOSING_LIMIT`] more, so that a stop it
+/// decided in time is not lost to the time its record takes. Only a
+/// wrapper's stop takes the place of `terminal`, wherever in the rest it
+/// comes; a read that fails or runs out of time leaves the provider's word
+/// as it was, so a reply the endpoint finished is never sent again for what
+/// followed it.
 pub(crate) async fn end_reply(
     tx: &tokio::sync::mpsc::UnboundedSender<StreamChunk>,
     events: impl Stream<Item = Result<SseEvent, ProviderError>> + Unpin,
     terminal: StreamChunk,
-    wrapped: bool,
+    wrapped: Option<&WrappedReply>,
 ) {
     end_reply_by(tx, events, terminal, wrapped, None).await;
 }
@@ -532,29 +543,42 @@ pub(crate) async fn end_reply_by(
     tx: &tokio::sync::mpsc::UnboundedSender<StreamChunk>,
     events: impl Stream<Item = Result<SseEvent, ProviderError>> + Unpin,
     terminal: StreamChunk,
-    wrapped: bool,
+    wrapped: Option<&WrappedReply>,
     deadline: Option<tokio::time::Instant>,
 ) {
-    let limit = match &terminal {
-        StreamChunk::Done { .. } if wrapped => Some(WRAPPED_END_LIMIT),
-        StreamChunk::Error { .. } | StreamChunk::ProviderAnomaly { .. } if wrapped => {
-            Some(FAILURE_DRAIN_LIMIT)
+    let limit = match (&terminal, wrapped) {
+        (StreamChunk::Done { .. }, Some(wrapped)) => Some((WRAPPED_END_LIMIT, wrapped)),
+        (StreamChunk::Error { .. } | StreamChunk::ProviderAnomaly { .. }, Some(wrapped)) => {
+            Some((FAILURE_DRAIN_LIMIT, wrapped))
         }
         _ => None,
     };
     let terminal = match limit {
-        Some(limit) => {
+        Some((limit, wrapped)) => {
             let bound = tokio::time::Instant::now() + limit;
             let bound = deadline.map_or(bound, |deadline| deadline.min(bound));
-            match tokio::time::timeout_at(bound, stop_before_end(events)).await {
-                Ok(Some(stopped)) => failure_chunk(stopped),
-                _ => terminal,
-            }
+            let reading = stop_before_end(events);
+            tokio::pin!(reading);
+            let stopped = match tokio::time::timeout_at(bound, &mut reading).await {
+                Ok(stopped) => stopped,
+                Err(_) => {
+                    wrapped.close();
+                    tokio::time::timeout(CLOSING_LIMIT, reading)
+                        .await
+                        .ok()
+                        .flatten()
+                }
+            };
+            stopped.map_or(terminal, failure_chunk)
         }
         None => terminal,
     };
     let _ = tx.send(terminal);
 }
+
+/// How long a wrapped reply closed at its bound is still read for a part a
+/// wrapper was already deciding on, and recording, when the bound passed.
+pub(crate) const CLOSING_LIMIT: Duration = Duration::from_secs(2);
 
 /// The read of a stream that goes on past its provider's last word, for an
 /// adapter whose provider can say more after it — usage, and on Chat
@@ -602,7 +626,7 @@ impl ReadOn {
         tx: &tokio::sync::mpsc::UnboundedSender<StreamChunk>,
         events: impl Stream<Item = Result<SseEvent, ProviderError>> + Unpin,
         terminal: StreamChunk,
-        wrapped: bool,
+        wrapped: Option<&WrappedReply>,
     ) {
         if self.held_open {
             let _ = tx.send(terminal);
@@ -910,7 +934,7 @@ mod tests {
                 StreamChunk::Done {
                     finish_reason: None,
                 },
-                false,
+                None,
             ),
         )
         .await
@@ -1009,7 +1033,13 @@ mod tests {
         terminal: StreamChunk,
     ) -> StreamChunk {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        end_reply(&tx, futures::stream::iter(events), terminal, true).await;
+        end_reply(
+            &tx,
+            futures::stream::iter(events),
+            terminal,
+            Some(&WrappedReply::default()),
+        )
+        .await;
         rx.try_recv().expect("settled")
     }
 
@@ -1050,14 +1080,43 @@ mod tests {
         }
     }
 
+    /// A stop a wrapper was still deciding, and recording, on a part it read
+    /// before the bound passed ends the call, though it reaches the reply
+    /// after the bound; one still undecided once the reply has been closed
+    /// for `CLOSING_LIMIT` leaves the provider's word.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_being_decided_as_the_bound_passes_ends_the_call() {
+        for (deciding_for, stopped) in [
+            (WRAPPED_END_LIMIT + CLOSING_LIMIT / 2, true),
+            (WRAPPED_END_LIMIT + CLOSING_LIMIT * 2, false),
+        ] {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let deciding = Box::pin(futures::stream::once(async move {
+                tokio::time::sleep(deciding_for).await;
+                Err(stop())
+            }));
+            let wrapped = WrappedReply::default();
+            end_reply(&tx, deciding, done(), Some(&wrapped)).await;
+            assert!(wrapped.is_closed());
+            let settled = rx.try_recv().unwrap();
+            assert_eq!(
+                matches!(settled, StreamChunk::ProviderCallStopped { .. }),
+                stopped,
+                "{deciding_for:?}: {settled:?}"
+            );
+        }
+    }
+
     /// The rest of a finished wrapped reply is read within a bound: a body
     /// left open settles the reply as finished when the bound runs out.
     #[tokio::test(start_paused = true)]
     async fn a_finished_wrapped_reply_is_read_on_within_a_bound() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let started = tokio::time::Instant::now();
-        end_reply(&tx, futures::stream::pending(), done(), true).await;
-        assert_eq!(started.elapsed(), WRAPPED_END_LIMIT);
+        let wrapped = WrappedReply::default();
+        end_reply(&tx, futures::stream::pending(), done(), Some(&wrapped)).await;
+        assert_eq!(started.elapsed(), WRAPPED_END_LIMIT + CLOSING_LIMIT);
+        assert!(wrapped.is_closed());
         assert!(matches!(rx.try_recv(), Ok(StreamChunk::Done { .. })));
     }
 
@@ -1072,13 +1131,13 @@ mod tests {
                 StreamChunk::Error {
                     message: "already failed".into(),
                 },
-                wrapped,
+                wrapped.then(WrappedReply::default).as_ref(),
             )
             .await;
             assert_eq!(
                 started.elapsed(),
                 if wrapped {
-                    FAILURE_DRAIN_LIMIT
+                    FAILURE_DRAIN_LIMIT + CLOSING_LIMIT
                 } else {
                     Duration::ZERO
                 }

@@ -827,9 +827,7 @@ mod tests {
         Box::pin(stream.filter(|chunk| {
             futures::future::ready(!matches!(
                 chunk,
-                StreamChunk::ProviderAttempt(_)
-                    | StreamChunk::ProviderRequestHeld
-                    | StreamChunk::ProviderRequestLeft
+                StreamChunk::ProviderAttempt(_) | StreamChunk::ProviderRequestHeld(_)
             ))
         }))
     }

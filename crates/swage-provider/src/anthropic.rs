@@ -649,7 +649,7 @@ async fn forward_anthropic_stream(
                     &tx,
                     sse_stream.as_mut(),
                     crate::http::failure_chunk(error),
-                    metadata.wrapped,
+                    metadata.wrapped.as_ref(),
                 )
                 .await;
             }
@@ -661,7 +661,13 @@ async fn forward_anthropic_stream(
             let error = StreamChunk::Error {
                 message: format!("failed to parse Anthropic SSE payload: {error}"),
             };
-            return crate::http::end_reply(&tx, sse_stream.as_mut(), error, metadata.wrapped).await;
+            return crate::http::end_reply(
+                &tx,
+                sse_stream.as_mut(),
+                error,
+                metadata.wrapped.as_ref(),
+            )
+            .await;
         }
         if let Some(growth) = witness.witness.usage.clone().and_then(|u| usage.growth(u))
             && tx.send(StreamChunk::Usage(growth)).is_err()
@@ -683,8 +689,13 @@ async fn forward_anthropic_stream(
                 if tx.send(witness.witness_chunk()).is_err() {
                     return;
                 }
-                return crate::http::end_reply(&tx, sse_stream.as_mut(), chunk, metadata.wrapped)
-                    .await;
+                return crate::http::end_reply(
+                    &tx,
+                    sse_stream.as_mut(),
+                    chunk,
+                    metadata.wrapped.as_ref(),
+                )
+                .await;
             }
             if tx.send(chunk).is_err() {
                 return;
@@ -705,8 +716,13 @@ async fn forward_anthropic_stream(
                 if tx.send(witness.witness_chunk()).is_err() {
                     return;
                 }
-                return crate::http::end_reply(&tx, sse_stream.as_mut(), chunk, metadata.wrapped)
-                    .await;
+                return crate::http::end_reply(
+                    &tx,
+                    sse_stream.as_mut(),
+                    chunk,
+                    metadata.wrapped.as_ref(),
+                )
+                .await;
             }
             if tx.send(chunk).is_err() {
                 return;
@@ -745,7 +761,13 @@ async fn forward_anthropic_stream(
         }
         terminal
     };
-    crate::http::end_reply(&tx, sse_stream.as_mut(), terminal, metadata.wrapped).await;
+    crate::http::end_reply(
+        &tx,
+        sse_stream.as_mut(),
+        terminal,
+        metadata.wrapped.as_ref(),
+    )
+    .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1536,15 +1558,19 @@ impl AnthropicProvider {
     ) -> Result<MessagesResponse, ProviderError> {
         let client = self.make_http_client(false)?;
         let result: Result<MessagesResponse, _> = client
-            .post_json(ANTHROPIC_MESSAGES_PATH, body, |rewritten| {
-                report(CallObservation::RequestSent {
-                    model: body.model.clone(),
-                    request: crate::call_wrapper::as_sent(
-                        Self::request_document(body, temperature, false),
-                        rewritten.as_ref(),
-                    ),
-                });
-            })
+            .post_json(
+                ANTHROPIC_MESSAGES_PATH,
+                body,
+                |rewritten: Option<bytes::Bytes>| {
+                    report(CallObservation::RequestSent {
+                        model: body.model.clone(),
+                        request: crate::call_wrapper::as_sent(
+                            Self::request_document(body, temperature, false),
+                            rewritten.as_ref(),
+                        ),
+                    });
+                },
+            )
             .await;
         match &result {
             Ok(response) => {
@@ -2176,7 +2202,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         forward_anthropic_stream(
             StreamResponseMetadata {
-                wrapped: false,
+                wrapped: None,
                 status: 200,
                 request_id: Some("req_fixture".to_owned()),
             },

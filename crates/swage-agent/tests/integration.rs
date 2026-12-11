@@ -1671,9 +1671,9 @@ async fn a_stopped_turn_keeps_the_usage_already_reported() {
 }
 
 /// A turn stopped while its attempt's request is still held — a wrapper
-/// deciding on it, or the transport reaching its endpoint — records the
-/// attempt as not sent; one stopped after the request left records it as
-/// interrupted.
+/// deciding on it — records the attempt as not sent; one stopped once the
+/// transport has been handed the request records it as interrupted, though
+/// no chunk after the hand-off has reached the turn.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_stopped_before_its_request_leaves_records_it_not_sent() {
     use swage_core::{ProviderAttemptOutcome, ProviderAttemptRecord};
@@ -1682,29 +1682,25 @@ async fn a_turn_stopped_before_its_request_leaves_records_it_not_sent() {
         (true, ProviderAttemptOutcome::Interrupted),
     ] {
         let (storage, topic, session, thread) = setup_conversation("agent-a").await;
-        let mut chunks = vec![
-            StreamChunk::ProviderAttempt(ProviderAttemptRecord {
-                id: "attempt-1".into(),
-                round: 0,
-                attempt: 1,
-                provider: "openai".into(),
-                provider_id: None,
-                model_id: "model".into(),
-                contributed_output: false,
-                route_id: "direct".into(),
-                destination: None,
-                request: Some(json!({"body": {"model": "model"}})),
-                started_at_ms: 1,
-                ended_at_ms: None,
-                outcome: ProviderAttemptOutcome::Outstanding,
-                usage: None,
-                error: None,
-            }),
-            StreamChunk::ProviderRequestHeld,
-        ];
-        if left {
-            chunks.push(StreamChunk::ProviderRequestLeft);
-        }
+        let mut chunks = vec![StreamChunk::ProviderAttempt(ProviderAttemptRecord {
+            id: "attempt-1".into(),
+            round: 0,
+            attempt: 1,
+            provider: "openai".into(),
+            provider_id: None,
+            model_id: "model".into(),
+            contributed_output: false,
+            route_id: "direct".into(),
+            destination: None,
+            request: Some(json!({"body": {"model": "model"}})),
+            started_at_ms: 1,
+            ended_at_ms: None,
+            outcome: ProviderAttemptOutcome::Outstanding,
+            usage: None,
+            error: None,
+        })];
+        let departure = swage_core::RequestDeparture::default();
+        chunks.push(StreamChunk::ProviderRequestHeld(departure.clone()));
         let agent = AgentBuilder::new()
             .config(resolved_config("agent-a"))
             .provider(Arc::new(HeldOpenProvider { chunks }))
@@ -1724,8 +1720,12 @@ async fn a_turn_stopped_before_its_request_leaves_records_it_not_sent() {
         })
         .await
         .expect("the attempt opens");
-        // The departure chunks follow the attempt's record on the stream.
+        // The held chunk follows the attempt's record on the stream; the
+        // transport is handed the request only after the turn has read it.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        if left {
+            departure.mark();
+        }
         cancel.cancel();
         tokio::time::timeout(std::time::Duration::from_secs(30), running)
             .await

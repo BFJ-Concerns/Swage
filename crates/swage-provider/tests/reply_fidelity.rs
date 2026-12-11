@@ -488,16 +488,11 @@ async fn anthropic_sends_configured_sampling_and_stop_sequences() {
     );
 }
 
-/// What a stream says of the reply, without the chunks that say whether
+/// What a stream says of the reply, without the chunk that holds whether
 /// its request has left yet.
 async fn reply_chunks(stream: impl futures::Stream<Item = StreamChunk>) -> Vec<StreamChunk> {
     stream
-        .filter(|chunk| {
-            std::future::ready(!matches!(
-                chunk,
-                StreamChunk::ProviderRequestHeld | StreamChunk::ProviderRequestLeft
-            ))
-        })
+        .filter(|chunk| std::future::ready(!matches!(chunk, StreamChunk::ProviderRequestHeld(_))))
         .collect()
         .await
 }

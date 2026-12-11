@@ -1809,13 +1809,14 @@ pub struct Agent {
 // ---------------------------------------------------------------------------
 
 /// The record a Stop leaves of `attempt`: a settlement the provider already
-/// queued where one waits, otherwise ended now, as not sent where the
-/// request was still held (`left`, or a `ProviderRequestLeft` waiting)
+/// queued where one waits, otherwise ended now — as not sent where the
+/// adapter said its request was held (`departure`, or a
+/// `ProviderRequestHeld` waiting) and the transport had not been handed it,
 /// and as interrupted otherwise.
 fn settle_attempt_on_stop(
     stream: &mut (impl futures::Stream<Item = swage_core::StreamChunk> + Unpin),
     mut attempt: swage_core::ProviderAttemptRecord,
-    mut left: Option<bool>,
+    mut departure: Option<swage_core::RequestDeparture>,
 ) -> swage_core::ProviderAttemptRecord {
     use futures::{FutureExt, StreamExt};
 
@@ -1827,8 +1828,8 @@ fn settle_attempt_on_stop(
         let Some(Some(chunk)) = stream.next().now_or_never() else {
             break;
         };
-        if matches!(chunk, swage_core::StreamChunk::ProviderRequestLeft) {
-            left = Some(true);
+        if let swage_core::StreamChunk::ProviderRequestHeld(held) = &chunk {
+            departure = Some(held.clone());
         }
         if let swage_core::StreamChunk::ProviderAttempt(record) = chunk
             && record.id == attempt.id
@@ -1847,8 +1848,8 @@ fn settle_attempt_on_stop(
             .try_into()
             .unwrap_or_default(),
     );
-    // A request still held when the stream was dropped never left.
-    if left == Some(false) {
+    // A request the transport was never handed never left.
+    if departure.is_some_and(|departure| !departure.may_have_left()) {
         attempt.outcome = swage_core::ProviderAttemptOutcome::NotSent;
         attempt.error = Some("the turn was stopped before its request was sent".to_owned());
     } else {
@@ -3015,7 +3016,7 @@ impl Agent {
         let mut active_attempt: Option<swage_core::ProviderAttemptRecord> = None;
         // Whether the open attempt's request has left, where its adapter
         // says: `Some(false)` from when it is ready until it leaves.
-        let mut attempt_left: Option<bool> = None;
+        let mut attempt_departure: Option<swage_core::RequestDeparture> = None;
 
         loop {
             tokio::select! {
@@ -3025,7 +3026,7 @@ impl Agent {
                     // stream ends its attempt and any retry it would start,
                     // before the stop's settlement is written.
                     let settled_attempt = active_attempt.take()
-                        .map(|record| settle_attempt_on_stop(&mut stream, record, attempt_left));
+                        .map(|record| settle_attempt_on_stop(&mut stream, record, attempt_departure.take()));
                     drop(stream);
                     record_witness(&mut latest_witness);
                     if let Some(record) = settled_attempt {
@@ -3119,7 +3120,7 @@ impl Agent {
                                 if active_attempt.as_ref().is_none_or(|previous| previous.id != record.id) {
                                     record_witness(&mut latest_witness);
                                     provider_stop_reason = None;
-                                    attempt_left = None;
+                                    attempt_departure = None;
                                 }
                                 Some(record.clone())
                             } else {
@@ -3138,8 +3139,7 @@ impl Agent {
                         // The retry layer settles its attempt by this; the
                         // attempt records reaching here are already settled.
                         Some(StreamChunk::ProviderRequestNotSent) => {}
-                        Some(StreamChunk::ProviderRequestHeld) => attempt_left = Some(false),
-                        Some(StreamChunk::ProviderRequestLeft) => attempt_left = Some(true),
+                        Some(StreamChunk::ProviderRequestHeld(departure)) => attempt_departure = Some(departure),
                         Some(StreamChunk::ProviderRetryStarted { attempt, max_retries, provider, wait_ms }) => {
                             let _ = event_tx.send(AgentEvent::ProviderRetryStarted {
                                 turn_id: execution.turn_id,

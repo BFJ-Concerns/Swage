@@ -615,15 +615,19 @@ impl OpenAiProvider {
     ) -> Result<ChatCompletionsResponse, ProviderError> {
         let client = self.make_http_client(false)?;
         let response: ChatCompletionsResponse = client
-            .post_json(CHAT_COMPLETIONS_PATH, body, |rewritten| {
-                report(CallObservation::RequestSent {
-                    model: body.model.clone(),
-                    request: crate::call_wrapper::as_sent(
-                        Self::request_document(body, false),
-                        rewritten.as_ref(),
-                    ),
-                });
-            })
+            .post_json(
+                CHAT_COMPLETIONS_PATH,
+                body,
+                |rewritten: Option<bytes::Bytes>| {
+                    report(CallObservation::RequestSent {
+                        model: body.model.clone(),
+                        request: crate::call_wrapper::as_sent(
+                            Self::request_document(body, false),
+                            rewritten.as_ref(),
+                        ),
+                    });
+                },
+            )
             .await?;
         if let Some(model) = &response.model {
             report(CallObservation::ResponseModel(model.clone()));
@@ -1766,7 +1770,12 @@ impl LlmProvider for OpenAiProvider {
                 return;
             }
             read_on
-                .end(&tx, sse_stream.as_mut(), terminal, metadata.wrapped)
+                .end(
+                    &tx,
+                    sse_stream.as_mut(),
+                    terminal,
+                    metadata.wrapped.as_ref(),
+                )
                 .await;
         })
     }

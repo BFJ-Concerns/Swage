@@ -846,7 +846,7 @@ impl ResponsesProvider {
     ) -> Result<ResponsesResponse, ProviderError> {
         let client = self.make_http_client(false)?;
         let response: ResponsesResponse = client
-            .post_json(RESPONSES_PATH, body, |rewritten| {
+            .post_json(RESPONSES_PATH, body, |rewritten: Option<bytes::Bytes>| {
                 report(CallObservation::RequestSent {
                     model: body.model.clone(),
                     request: crate::call_wrapper::as_sent(
@@ -1036,7 +1036,7 @@ async fn forward_responses_stream(
     tokio::pin!(sse_stream);
     let mut saw_tool_call = false;
     let mut output = ModelOutputWitness::default();
-    let wrapped = metadata.wrapped;
+    let wrapped = metadata.wrapped.clone();
     let mut witness = ResponsesStreamWitness::new(metadata);
     // Give the consumer the current account before the frame's content, so
     // it can settle the round even when Stop drops this stream.
@@ -1063,7 +1063,7 @@ async fn forward_responses_stream(
                     &tx,
                     sse_stream.as_mut(),
                     StreamChunk::Error { message },
-                    wrapped,
+                    wrapped.as_ref(),
                 )
                 .await;
             }
@@ -1104,12 +1104,13 @@ async fn forward_responses_stream(
                     &tx,
                     sse_stream.as_mut(),
                     output.anomaly("Responses"),
-                    wrapped,
+                    wrapped.as_ref(),
                 )
                 .await;
             };
             if settles {
-                return crate::http::end_reply(&tx, sse_stream.as_mut(), chunk, wrapped).await;
+                return crate::http::end_reply(&tx, sse_stream.as_mut(), chunk, wrapped.as_ref())
+                    .await;
             }
             if tx.send(chunk).is_err() {
                 return;
@@ -1123,7 +1124,7 @@ async fn forward_responses_stream(
     } else {
         output.anomaly("Responses")
     };
-    crate::http::end_reply(&tx, sse_stream.as_mut(), early, wrapped).await;
+    crate::http::end_reply(&tx, sse_stream.as_mut(), early, wrapped.as_ref()).await;
 }
 
 /// The provider's account of a Responses reply, without its content: the
@@ -2222,7 +2223,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         forward_responses_stream(
             StreamResponseMetadata {
-                wrapped: false,
+                wrapped: None,
                 status: 200,
                 request_id: Some("req_fixture".to_owned()),
             },
@@ -2436,7 +2437,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         forward_responses_stream(
             StreamResponseMetadata {
-                wrapped: true,
+                wrapped: Some(crate::call_wrapper::WrappedReply::default()),
                 status: 200,
                 request_id: None,
             },

@@ -221,7 +221,7 @@ pub async fn send_observed(
     provider: &str,
     address: &str,
     request: reqwest::RequestBuilder,
-    sent: impl FnOnce(Option<Bytes>),
+    sent: impl Departing,
 ) -> Result<reqwest::Response, SendError> {
     let withdrawn = crate::withdrawal::current();
     let is_withdrawn = || withdrawn.as_ref().is_some_and(|token| token.is_cancelled());
@@ -390,6 +390,9 @@ enum Untransmitted {
 struct Connecting {
     /// The transport was handed the request.
     handed: AtomicBool,
+    /// Marked as the transport is handed the request, for a reader that
+    /// must know at once whether it may have left ([`Departing::marks`]).
+    marks: Option<swage_core::RequestDeparture>,
     /// The connector was asked for a new connection for it.
     opening: AtomicBool,
     /// The connector gave it one.
@@ -503,6 +506,9 @@ async fn transmit(
 ) -> Result<reqwest::Response, Untransmitted> {
     let sending = CONNECTING.scope(Arc::clone(connecting), async {
         connecting.handed.store(true, Ordering::SeqCst);
+        if let Some(marks) = &connecting.marks {
+            marks.mark();
+        }
         client.execute(request).await
     });
     match withdrawn {
@@ -519,16 +525,19 @@ async fn transmit(
 /// dropped while the transport still holds it, a request that has left
 /// ([`Connecting::left`]) counts as sent and one that has not counts as
 /// never sent.
-struct Departure<F: FnOnce(Option<Bytes>)> {
+struct Departure<F: Departing> {
     sent: Option<(Option<Bytes>, F)>,
     connecting: Arc<Connecting>,
 }
 
-impl<F: FnOnce(Option<Bytes>)> Departure<F> {
+impl<F: Departing> Departure<F> {
     fn new(rewritten: Option<Bytes>, sent: F) -> Self {
         Self {
+            connecting: Arc::new(Connecting {
+                marks: sent.marks(),
+                ..Connecting::default()
+            }),
             sent: Some((rewritten, sent)),
-            connecting: Arc::default(),
         }
     }
 
@@ -554,7 +563,7 @@ impl<F: FnOnce(Option<Bytes>)> Departure<F> {
         if let Some((rewritten, sent)) = self.sent.take()
             && left
         {
-            sent(rewritten);
+            sent.left(rewritten);
         }
         outcome.map_err(|error| match error {
             Untransmitted::Transport(error) => SendError::Transport(address_masked(error, address)),
@@ -566,13 +575,34 @@ impl<F: FnOnce(Option<Bytes>)> Departure<F> {
     }
 }
 
-impl<F: FnOnce(Option<Bytes>)> Drop for Departure<F> {
+impl<F: Departing> Drop for Departure<F> {
     fn drop(&mut self) {
         if let Some((rewritten, sent)) = self.sent.take()
             && self.connecting.left()
         {
-            sent(rewritten);
+            sent.left(rewritten);
         }
+    }
+}
+
+/// Who [`send_observed`] tells of its request's departure: told once the
+/// request has left, with the body a wrapper replaced it with, and never
+/// for a request that did not leave. A closure taking that body is one.
+pub trait Departing {
+    /// The request left for its endpoint.
+    fn left(self, rewritten: Option<Bytes>);
+
+    /// A departure for the transport to mark as soon as it is handed the
+    /// request, for a reader that must know at once whether the request
+    /// may have left; none by default.
+    fn marks(&self) -> Option<swage_core::RequestDeparture> {
+        None
+    }
+}
+
+impl<F: FnOnce(Option<Bytes>)> Departing for F {
+    fn left(self, rewritten: Option<Bytes>) {
+        self(rewritten);
     }
 }
 
@@ -603,30 +633,27 @@ impl StreamDeparture {
         self.0.store(true, Ordering::SeqCst);
     }
 
-    /// The `sent` callback for [`send_observed`], telling the stream's
-    /// reader now that the request has not left
-    /// (`StreamChunk::ProviderRequestHeld`). Called as the request leaves,
-    /// it marks it left, says so (`StreamChunk::ProviderRequestLeft`) and,
-    /// where a wrapper replaced the body built, tells the reader the request
-    /// as it left, `document` with the replacement in place
+    /// What [`send_observed`] tells of this stream's request. It tells the
+    /// stream's reader now that the request has not left, handing it the
+    /// departure the transport marks once it is handed the request
+    /// (`StreamChunk::ProviderRequestHeld`). As the request leaves, it marks
+    /// it left and, where a wrapper replaced the body built, tells the reader
+    /// the request as it left, `document` with the replacement in place
     /// (`StreamChunk::ProviderRequestSent`).
     pub(crate) fn reporter(
         &self,
         tx: &tokio::sync::mpsc::UnboundedSender<swage_core::StreamChunk>,
         document: serde_json::Value,
-    ) -> impl FnOnce(Option<Bytes>) + use<> {
-        let departure = self.clone();
-        let tx = tx.clone();
-        let _ = tx.send(swage_core::StreamChunk::ProviderRequestHeld);
-        move |rewritten| {
-            departure.left();
-            let _ = tx.send(swage_core::StreamChunk::ProviderRequestLeft);
-            if let Some(rewritten) = rewritten {
-                let _ = tx.send(swage_core::StreamChunk::ProviderRequestSent {
-                    request: as_sent(document, Some(&rewritten)),
-                    destination: None,
-                });
-            }
+    ) -> StreamReport {
+        let request = swage_core::RequestDeparture::default();
+        let _ = tx.send(swage_core::StreamChunk::ProviderRequestHeld(
+            request.clone(),
+        ));
+        StreamReport {
+            departure: self.clone(),
+            request,
+            tx: tx.clone(),
+            document,
         }
     }
 
@@ -641,6 +668,31 @@ impl StreamDeparture {
             let _ = tx.send(swage_core::StreamChunk::ProviderRequestNotSent);
         }
         let _ = tx.send(failure);
+    }
+}
+
+/// What a streaming adapter's [`StreamDeparture::reporter`] gives
+/// [`send_observed`].
+pub(crate) struct StreamReport {
+    departure: StreamDeparture,
+    request: swage_core::RequestDeparture,
+    tx: tokio::sync::mpsc::UnboundedSender<swage_core::StreamChunk>,
+    document: serde_json::Value,
+}
+
+impl Departing for StreamReport {
+    fn left(self, rewritten: Option<Bytes>) {
+        self.departure.left();
+        if let Some(rewritten) = rewritten {
+            let _ = self.tx.send(swage_core::StreamChunk::ProviderRequestSent {
+                request: as_sent(self.document, Some(&rewritten)),
+                destination: None,
+            });
+        }
+    }
+
+    fn marks(&self) -> Option<swage_core::RequestDeparture> {
+        Some(self.request.clone())
     }
 }
 
@@ -935,8 +987,34 @@ fn redact(bytes: &[u8], secrets: &[Bytes], end: bool) -> (Vec<u8>, usize) {
     (output, consumed)
 }
 
-#[derive(Clone)]
-pub(crate) struct WrappedReply;
+/// A reply that a reader stands around, as whoever settles it holds it:
+/// closing it tells the body that the rest of the provider's bytes will not
+/// be read. A part the reader is already deciding on is still finished, so
+/// a stop it decided reaches whoever reads the reply.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WrappedReply(CancellationToken);
+
+impl WrappedReply {
+    /// No more of the provider's bytes are to be read.
+    pub(crate) fn close(&self) {
+        self.0.cancel();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.is_cancelled()
+    }
+}
+
+/// What a wrapped reply carries is a signal, not a value: any two are
+/// alike, as two replies' metadata compare.
+impl PartialEq for WrappedReply {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for WrappedReply {}
 
 /// `response` with `reader`, where there is one, between the endpoint and
 /// whoever reads it, and with `watched` told how the reading ends. With no
@@ -969,8 +1047,8 @@ async fn read_ahead(
         },
         None => Bytes::new(),
     };
-    let wrapped = reader.is_some();
-    if wrapped {
+    let wrapped = reader.is_some().then(WrappedReply::default);
+    if wrapped.is_some() {
         // The body's length is the reader's to decide from here.
         headers.remove(CONTENT_LENGTH);
     }
@@ -988,12 +1066,13 @@ async fn read_ahead(
             secrets,
             pending: bytes::BytesMut::new(),
             provider,
+            closing: wrapped.as_ref().map(|wrapped| wrapped.0.clone()),
         },
         |mut reply| async move { Ok::<_, Failure>(reply.next().await?.map(|bytes| (bytes, reply))) },
     );
     let mut passed = http::Response::new(reqwest::Body::wrap_stream(body));
-    if wrapped {
-        passed.extensions_mut().insert(WrappedReply);
+    if let Some(wrapped) = wrapped {
+        passed.extensions_mut().insert(wrapped);
     }
     *passed.status_mut() = status;
     *passed.headers_mut() = headers;
@@ -1011,6 +1090,10 @@ enum Reading {
 /// What ends a reply's body short of its end, as the adapter is given it.
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
+/// A wrapped reply was closed before its body's end
+/// ([`WrappedReply::close`]); the adapter reads no more of it.
+struct Closed;
+
 /// One reply's body as the adapter reads it. Dropped before its end,
 /// `watched` tells the watch that whoever read it let go.
 struct ReplyBody {
@@ -1021,6 +1104,9 @@ struct ReplyBody {
     secrets: Vec<Bytes>,
     pending: bytes::BytesMut,
     provider: String,
+    /// Cancelled once the rest of the provider's bytes will not be read
+    /// ([`WrappedReply::close`]).
+    closing: Option<CancellationToken>,
 }
 
 impl ReplyBody {
@@ -1029,17 +1115,18 @@ impl ReplyBody {
     async fn next(&mut self) -> Result<Option<Bytes>, Failure> {
         match std::mem::replace(&mut self.reading, Reading::Body) {
             Reading::Head(first) => Ok(Some(first)),
-            Reading::Body => match self.upstream.next().await {
-                Some(Ok(bytes)) => match self.part(bytes, false).await {
+            Reading::Body => match self.upstream_next().await {
+                Err(Closed) => Ok(None),
+                Ok(Some(Ok(bytes))) => match self.part(bytes, false).await {
                     Ok(bytes) => Ok(Some(bytes)),
                     Err(halt) => Err(self.halted(halt).await),
                 },
-                Some(Err(error)) => {
+                Ok(Some(Err(error))) => {
                     let error = error.without_url();
                     self.watched.over(EndCause::Failed(error.to_string())).await;
                     Err(Failure::from(error))
                 }
-                None => {
+                Ok(None) => {
                     self.reading = Reading::Ended;
                     let tail = match self.end().await {
                         Ok(tail) => tail,
@@ -1053,6 +1140,23 @@ impl ReplyBody {
                 self.reading = Reading::Ended;
                 Ok(None)
             }
+        }
+    }
+
+    /// The provider's next bytes, or `Err(Closed)` once the reply is
+    /// closed: the reading then ends as if its reader had let go of it, and
+    /// the watch is told so when the body is dropped.
+    async fn upstream_next(&mut self) -> Result<Option<reqwest::Result<Bytes>>, Closed> {
+        let Some(closing) = self.closing.clone() else {
+            return Ok(self.upstream.next().await);
+        };
+        tokio::select! {
+            biased;
+            () = closing.cancelled() => {
+                self.reading = Reading::Ended;
+                Err(Closed)
+            }
+            next = self.upstream.next() => Ok(next),
         }
     }
 
@@ -2035,6 +2139,116 @@ mod tests {
                 "{redirect}"
             );
         }
+    }
+
+    /// A wrapped reply closed while its endpoint holds the body open reads
+    /// no more of it: the next read ends the body at once.
+    #[tokio::test]
+    async fn a_closed_wrapped_reply_reads_no_more_of_the_provider() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let _ = socket.read(&mut request);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n")
+                .unwrap();
+            // The rest never comes; the socket stays open until the test ends.
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        });
+        let wrapper: Arc<dyn CallWrapper> = Arc::new(Recording::default());
+        let mut response = send(
+            Some(&wrapper),
+            "hosted",
+            &base_url,
+            reqwest::Client::new()
+                .post(format!("{base_url}/held"))
+                .body("hi"),
+        )
+        .await
+        .expect("sent");
+        let wrapped = crate::http::wrapped_reply(&response).expect("a wrapped reply");
+        assert_eq!(
+            response.chunk().await.unwrap().as_deref(),
+            Some(&b"hello"[..])
+        );
+        wrapped.close();
+        let rest = tokio::time::timeout(std::time::Duration::from_secs(5), response.chunk())
+            .await
+            .expect("the closed body ends at once");
+        assert!(matches!(rest, Ok(None)), "{rest:?}");
+    }
+
+    /// Marks its departure as the transport is handed the request.
+    struct Marking(swage_core::RequestDeparture);
+
+    impl Departing for Marking {
+        fn left(self, _: Option<Bytes>) {}
+
+        fn marks(&self) -> Option<swage_core::RequestDeparture> {
+            Some(self.0.clone())
+        }
+    }
+
+    /// The departure a reader holds is marked once the transport is handed
+    /// the request, while the endpoint still holds it unanswered, and not
+    /// for a call withdrawn before then.
+    #[tokio::test]
+    async fn a_request_handed_to_the_transport_marks_its_departure_at_once() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (accepted, arrived) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                // Held open, never answered.
+                accepted.send(socket.unwrap()).unwrap();
+            }
+        });
+
+        let departure = swage_core::RequestDeparture::default();
+        let call = tokio::spawn({
+            let base_url = base_url.clone();
+            let departure = Marking(departure.clone());
+            async move {
+                send_observed(
+                    None,
+                    "hosted",
+                    &base_url,
+                    reqwest::Client::new()
+                        .post(format!("{base_url}/held"))
+                        .body("hello"),
+                    departure,
+                )
+                .await
+            }
+        });
+        let _held = tokio::task::spawn_blocking(move || arrived.recv().unwrap())
+            .await
+            .unwrap();
+        assert!(departure.may_have_left());
+        call.abort();
+
+        let token = CancellationToken::new();
+        token.cancel();
+        let withdrawn = swage_core::RequestDeparture::default();
+        let outcome = crate::withdrawal::within(
+            token,
+            send_observed(
+                None,
+                "hosted",
+                &base_url,
+                reqwest::Client::new().post(format!("{base_url}/withdrawn")),
+                Marking(withdrawn.clone()),
+            ),
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            Err(SendError::Withdrawn { sent: false, .. })
+        ));
+        assert!(!withdrawn.may_have_left());
     }
 
     /// A call withdrawn while the endpoint holds its request is given up

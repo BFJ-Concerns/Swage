@@ -481,7 +481,7 @@ impl GoogleProvider {
             self.config.provider_id_or(ADAPTER),
             &self.config.base_url,
             request,
-            |rewritten| {
+            |rewritten: Option<bytes::Bytes>| {
                 report(CallObservation::RequestSent {
                     model: model.to_owned(),
                     request: crate::call_wrapper::as_sent(
@@ -1362,8 +1362,9 @@ impl LlmProvider for GoogleProvider {
             }
 
             let http_status = response.status().as_u16();
-            let wrapped = crate::http::reply_is_wrapped(&response);
-            let events = sse_stream_from_bytes(response.bytes_stream(), wrapped, &address);
+            let wrapped = crate::http::wrapped_reply(&response);
+            let events =
+                sse_stream_from_bytes(response.bytes_stream(), wrapped.is_some(), &address);
             tokio::pin!(events);
             let mut stream = GeminiStream {
                 origin: Some(origin),
@@ -1415,7 +1416,13 @@ impl LlmProvider for GoogleProvider {
                                 api_key.as_deref(),
                             ),
                         };
-                        return crate::http::end_reply(&tx, events.as_mut(), error, wrapped).await;
+                        return crate::http::end_reply(
+                            &tx,
+                            events.as_mut(),
+                            error,
+                            wrapped.as_ref(),
+                        )
+                        .await;
                     }
                 };
                 for chunk in chunks {
@@ -1452,7 +1459,7 @@ impl LlmProvider for GoogleProvider {
                 // The rest is read as a known failure's is, for a wrapper's
                 // stop in it.
                 let early = stream_ended_early("Gemini", saw_output);
-                return crate::http::end_reply(&tx, events.as_mut(), early, wrapped).await;
+                return crate::http::end_reply(&tx, events.as_mut(), early, wrapped.as_ref()).await;
             }
             for kept in stream.take_signed_text() {
                 if tx.send(kept).is_err() {
@@ -1480,7 +1487,9 @@ impl LlmProvider for GoogleProvider {
             let done = StreamChunk::Done {
                 finish_reason: Some(finish_reason),
             };
-            read_on.end(&tx, events.as_mut(), done, wrapped).await;
+            read_on
+                .end(&tx, events.as_mut(), done, wrapped.as_ref())
+                .await;
         })
     }
 }

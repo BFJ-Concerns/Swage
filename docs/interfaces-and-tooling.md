@@ -2433,7 +2433,9 @@ last word — its final event, or a failure the gateway already knows — the
 gateway reads on to the body's end so that each such wrapper reads the
 whole reply: up to ten seconds after a finished reply, and up to two
 seconds after a failed one or a failure reply's body. A wrapper's stop in
-that time fails the call. Nothing else read there changes the outcome: a
+that time fails the call; a wrapper still deciding on a part it was handed
+when the time ran out has up to two seconds more, while nothing further is
+read. Nothing else read there changes the outcome: a
 body that breaks off or stays open after the final event leaves the reply
 as the provider gave it, and it is not sent again. A wrapper with no
 `reply` handler leaves the adapter to finish reading as it would with no
