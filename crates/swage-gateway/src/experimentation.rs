@@ -387,7 +387,7 @@ pub async fn record_selection(
     .await
 }
 
-async fn record_selection_in(
+pub(crate) async fn record_selection_in(
     storage: &dyn swage_storage::store::Storage,
     location_id: &str,
     decision: &VariantDecision,

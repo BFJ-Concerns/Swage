@@ -23,12 +23,16 @@ use crate::state::AppState;
 /// Every installed plugin, each with what became of its placements, and
 /// what stands around the install's provider calls.
 pub async fn list(state: &AppState) -> Result<PluginListResponse, PluginServiceError> {
-    let mut response = state.plugins.list().await?;
+    let mut response = {
+        let _installing = state.plugins.install_lock.lock().await;
+        let mut response = state.plugins.list_installed().await?;
+        response.provider_calls = provider_call_placement(state);
+        response
+    };
     let composed = state.turn_graph.placements().await;
     for summary in &mut response.plugins {
         attach_outcomes(summary, &composed);
     }
-    response.provider_calls = provider_call_placement(state);
     Ok(response)
 }
 

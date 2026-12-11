@@ -60,29 +60,44 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
             std::process::exit(1);
         },
     );
-    run_gateway_holding(port, host, hold).await;
+    require_held_root_path(&hold);
+    let defaults = match crate::cli::install::load_install_config_for_root(hold.path()) {
+        Ok(saved) => saved.unwrap_or_default(),
+        Err(error) => {
+            eprintln!("Error: {error}");
+            std::process::exit(1);
+        }
+    };
+    run_gateway_holding(port.or(defaults.port), host.or(defaults.host), hold).await;
 }
 
 /// [`run_gateway`] on the data root `hold` holds, which stays held until the
-/// gateway stops. The store schema is checked before startup writes, and
-/// the hold covers any carry and the subsequent open.
+/// gateway stops. Nothing under the root is written before its store is
+/// checked; every refusal the start can make before it changes the store
+/// is made first; and the store is opened, and carried forward where it is
+/// owed, with no other start able to touch it.
 pub async fn run_gateway_holding(
     port: Option<u16>,
     host: Option<String>,
     hold: crate::data_root_lock::DataRootLock,
 ) {
-    let start_root = swage_config::discovery::effective_root_path();
-    let carry_owed = check_data_root_store(&start_root).unwrap_or_else(|refusal| {
+    let root = hold.path().to_path_buf();
+    require_held_root_path(&hold);
+    let carry_owed = check_data_root_store(&root).unwrap_or_else(|refusal| {
         eprintln!("{refusal}");
         std::process::exit(1);
     });
 
-    // The installation layer is loaded here. Each turn overlays the topic
-    // and agent layers on it.
+    // Step 1: Load the running configuration. Errors go to stderr — no
+    // logging yet. This is the global layer, read from disk here and at no
+    // later point: settings saves replace it in place, and each turn overlays
+    // its session's topic and agent layers on it (swage-config's resolver
+    // states the reload policy). A store owed a carry reads its saved model
+    // listings too, which must then be readable.
     let loaded = if carry_owed.is_some() {
-        swage_config::load_running_config_for_carry(&start_root)
+        swage_config::load_running_config_for_carry(&root)
     } else {
-        swage_config::load_running_config()
+        swage_config::load_running_config_from(&root)
     };
     let mut config = match loaded {
         Ok(c) => c,
@@ -117,16 +132,6 @@ pub async fn run_gateway_holding(
     // Step 2: Initialise logging from (possibly overridden) configuration.
     init_logging(&config);
 
-    // Step 3: Resolve the canonical Swage data root before opening its store.
-    let root = {
-        match swage_config::discovery::resolve_root() {
-            Ok(path) => path,
-            Err(problem) => {
-                eprintln!("{problem}");
-                std::process::exit(1);
-            }
-        }
-    };
     // Name the root before anything opens under it: a gateway launched
     // without SWAGE_HOME silently resolves to the operator's own root, and
     // the log line is what makes that visible.
@@ -143,14 +148,44 @@ pub async fn run_gateway_holding(
     {
         warn!(%problem, "the saved model listings could not be read");
     }
-    let db_path = root.join(STORE_FILE);
+    log_default_model(&config.models);
 
-    // Validate the existing managed-secret key before storage can carry the
-    // schema forward. Provision a new key only after the store opens.
+    // A start refuses everything it can before it changes the store: a
+    // store carried forward cannot be opened by the release that made it,
+    // so a refusal after the carry would leave a store only this build
+    // opens, and no gateway. The address is reserved, the root's hold
+    // confirmed, what stands around provider calls read and held where the
+    // root has a placement, and the managed-secret key checked, and only
+    // then is the store opened.
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!(
+                "Failed to bind to port {} — is something already using it? ({e})",
+                addr.port()
+            );
+            std::process::exit(1);
+        }
+    };
+
+    let opened_placement = open_provider_call_placement(&hold).unwrap_or_else(|problem| {
+        eprintln!("{problem}");
+        std::process::exit(1);
+    });
+    require_held_root_path(&hold);
     let managed_secret_key = read_managed_secret_key(&root).unwrap_or_else(|problem| {
         eprintln!("{problem}");
         std::process::exit(1);
     });
+    let db_path = root.join(STORE_FILE);
+
+    // Step 4: Open persistent storage, carrying a release's store forward
+    // where it is owed. The carry reads the data root as the release left
+    // it — the configuration loaded above, each scope's layers, and the
+    // managed-secret key — and nothing it reads is written before it: a
+    // missing key is provisioned only once the store is open, and the
+    // shipped skills and plugins a scope's configuration can name are
+    // published once the start has passed its checks.
     let raw_storage = open_storage(
         &db_path,
         &DataRootAtStart {
@@ -159,29 +194,21 @@ pub async fn run_gateway_holding(
             managed_secret_key: &managed_secret_key,
         },
     );
-    log_default_model(&config.models);
     if let Err(problem) = install_managed_secret_key(&root, managed_secret_key) {
         eprintln!("{problem}");
         std::process::exit(1);
     }
-    if let Err(error) = crate::shipped_skill_projection::regenerate(&root).await {
-        warn!(%error, "failed to regenerate shipped skill resources");
-    }
-    if let Err(error) = crate::shipped_plugins::regenerate(&root).await {
-        warn!(%error, "failed to regenerate shipped plugin packages");
-    }
-
-    // What stands around every provider call is read once the store has
-    // accepted the root, and before anything that sends to a provider is
-    // built; a placement that cannot be read stops the start, since the
-    // gateway could not say what its calls pass.
-    let placement = match swage_config::ProviderCallPlacement::settle(&root) {
-        Ok(placement) => placement,
-        Err(problem) => {
+    // A root with no placement places nothing; the file that says so is
+    // written only now the store is open, so a start refused before it
+    // leaves the root as it found it.
+    let (placement, placement_file) = match opened_placement {
+        Some(held) => held,
+        None => hold_provider_call_placement(&hold).unwrap_or_else(|problem| {
             eprintln!("{problem}");
             std::process::exit(1);
-        }
+        }),
     };
+
     crate::plugin::provider_wrapper::record_placement_read_at_start(
         raw_storage.as_ref(),
         &placement,
@@ -239,6 +266,7 @@ pub async fn run_gateway_holding(
         None,
         root,
     );
+    state.provider_call_placement_file = Some(Arc::new(placement_file));
     state.replace_voice_provider(voice_provider);
     state.telegram = telegram;
     // The wrappers are served from the plugins this state holds, loaded
@@ -290,53 +318,6 @@ pub async fn run_gateway_holding(
         eprintln!("Failed to load installed plugins: {error}");
         std::process::exit(1);
     }
-    // The parts the gateway ships on the plugin contracts install
-    // themselves once per shipped version, through the same path an
-    // operator's package takes, with provenance `shipped`.
-    {
-        let reserved = crate::plugin::built_in_tool_names(&state);
-        let names: Vec<&str> = crate::shipped_plugins::SHIPPED_PLUGINS
-            .iter()
-            .map(|plugin| plugin.name)
-            .collect();
-        for installed in state
-            .plugins
-            .install_shipped(
-                &crate::shipped_plugins::root(&state.config_root),
-                &names,
-                &reserved,
-            )
-            .await
-        {
-            info!(
-                "Installed shipped plugin {} revision {}",
-                installed.name, installed.revision
-            );
-        }
-    }
-    // Overrides for models a hand edit removed leave memory whatever happens;
-    // a failed discard keeps them stored until the next start or until the
-    // key is added again, which settles it first.
-    if let Err(error) = state
-        .plugins
-        .prune_model_settings(&state.active_config().models)
-        .await
-    {
-        warn!(%error, "settings for removed models could not be discarded from storage");
-    }
-    // A provider entry an installed plugin serves was built before the
-    // plugins loaded; build the chain again now that its adapter can serve.
-    if config
-        .providers
-        .entries
-        .values()
-        .any(|provider| provider.protocol == swage_config::Protocol::Plugin)
-    {
-        state.replace_provider(create_state_provider(&state, &config, &startup_keys).await);
-    }
-    // A provider whose key could not be read is built without it; the next
-    // listing sweep builds the providers again once it reads.
-    state.note_provider_keys_unread(startup_keys.any_failed().await);
     // The turn graph's revisions come up from their records; an install
     // with none starts on the shipped graph.
     if let Err(error) = state.turn_graph.load().await {
@@ -470,6 +451,61 @@ pub async fn run_gateway_holding(
         eprintln!("Failed to restore question timers: {error}");
         std::process::exit(1);
     }
+    // Publish shipped resources only once the gateway has passed its
+    // admission and recovery checks.
+    if let Err(error) = crate::shipped_plugins::regenerate(&state.config_root).await {
+        warn!(%error, "failed to regenerate shipped plugin packages");
+    }
+    // The parts the gateway ships on the plugin contracts install
+    // themselves once per shipped version, through the same path an
+    // operator's package takes, with provenance `shipped`.
+    {
+        let reserved = crate::plugin::built_in_tool_names(&state);
+        let names: Vec<&str> = crate::shipped_plugins::SHIPPED_PLUGINS
+            .iter()
+            .map(|plugin| plugin.name)
+            .collect();
+        for installed in state
+            .plugins
+            .install_shipped(
+                &crate::shipped_plugins::root(&state.config_root),
+                &names,
+                &reserved,
+            )
+            .await
+        {
+            info!(
+                "Installed shipped plugin {} revision {}",
+                installed.name, installed.revision
+            );
+        }
+    }
+    // Overrides for models a hand edit removed leave memory whatever happens;
+    // a failed discard keeps them stored until the next start or until the
+    // key is added again, which settles it first.
+    if let Err(error) = state
+        .plugins
+        .prune_model_settings(&state.active_config().models)
+        .await
+    {
+        warn!(%error, "settings for removed models could not be discarded from storage");
+    }
+    // A provider entry an installed plugin serves was built before the
+    // plugins loaded; build the chain again now that its adapter can serve.
+    if config
+        .providers
+        .entries
+        .values()
+        .any(|provider| provider.protocol == swage_config::Protocol::Plugin)
+    {
+        state.replace_provider(create_state_provider(&state, &config, &startup_keys).await);
+    }
+    // A provider whose key could not be read is built without it; the next
+    // listing sweep builds the providers again once it reads.
+    state.note_provider_keys_unread(startup_keys.any_failed().await);
+    if let Err(error) = crate::shipped_skill_projection::regenerate(&state.config_root).await {
+        warn!(%error, "failed to regenerate shipped skill resources");
+    }
     let router = crate::server::build_router(state.clone());
     let background_shutdown = CancellationToken::new();
     let schedule_handle = crate::schedule::spawn_schedule_loop_until_cancelled(
@@ -565,19 +601,7 @@ pub async fn run_gateway_holding(
         background_shutdown.clone(),
     );
 
-    // Step 10: Bind the TCP listener.
-    let listener = match tokio::net::TcpListener::bind(addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!(
-                "Failed to bind to port {} — is something already using it? ({e})",
-                addr.port()
-            );
-            std::process::exit(1);
-        }
-    };
-
-    // Step 11: Write runtime metadata so the CLI can discover this process.
+    // Write runtime metadata so the CLI can discover this process.
     //
     // Use the bound port, including an OS-assigned port, with an address
     // clients on this machine can open.
@@ -595,7 +619,7 @@ pub async fn run_gateway_holding(
         warn!("Failed to write runtime metadata: {e} — CLI discovery will not work");
     }
 
-    // Step 12: Serve until shutdown.
+    // Serve until shutdown.
     info!("Swage gateway listening on {bound_addr}");
     let state_for_shutdown = state.clone();
     axum::serve(
@@ -613,12 +637,17 @@ pub async fn run_gateway_holding(
     })
     .await
     .expect("server error");
+    // Drop in-flight background requests before waiting for their wrapper
+    // audit and cleanup tasks. The listing loop owns those request futures.
+    background_shutdown.cancel();
+    if let Err(error) = model_listing_handle.await {
+        warn!(%error, "background model listing loop did not shut down cleanly");
+    }
     state.plugin_invocations.drained().await;
     state.drain_workspace_changes().await;
 
     {
         state.stop_agent_message_expiry();
-        background_shutdown.cancel();
         for (name, handle) in [
             ("schedule", schedule_handle),
             ("workflow wake", workflow_wake_handle),
@@ -641,9 +670,6 @@ pub async fn run_gateway_holding(
         }
     }
 
-    if let Err(error) = model_listing_handle.await {
-        warn!(%error, "background model listing loop did not shut down cleanly");
-    }
     if let Err(error) = plugin_idle_handle.await {
         warn!(%error, "background plugin idle loop did not shut down cleanly");
     }
@@ -1000,6 +1026,71 @@ fn init_logging(config: &swage_config::ResolvedConfig) {
 // Construction helpers (private)
 // ---------------------------------------------------------------------------
 
+/// Stop the start where the data root's path no longer names the directory
+/// `hold` holds.
+fn require_held_root_path(hold: &crate::data_root_lock::DataRootLock) {
+    if !hold.names_held_directory() {
+        eprintln!(
+            "The data root {} moved while the gateway was starting.",
+            hold.path().display()
+        );
+        std::process::exit(1);
+    }
+}
+
+/// What stands around provider calls, as the placement file in the data
+/// root `root` holds says, read and held open; `None` where the root has no
+/// such file.
+fn open_provider_call_placement(
+    root: &crate::data_root_lock::DataRootLock,
+) -> Result<Option<(swage_config::ProviderCallPlacement, swage_sandbox::HeldFile)>, String> {
+    match root.open_entry(swage_config::PROVIDER_CALLS_FILE) {
+        Ok(file) => read_provider_call_placement(root, file).map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(placement_unopened(root, &error)),
+    }
+}
+
+/// [`open_provider_call_placement`], writing a placement that places nothing
+/// where the root has none.
+pub(crate) fn hold_provider_call_placement(
+    root: &crate::data_root_lock::DataRootLock,
+) -> Result<(swage_config::ProviderCallPlacement, swage_sandbox::HeldFile), String> {
+    use swage_config::PROVIDER_CALLS_FILE;
+
+    if let Some(held) = open_provider_call_placement(root)? {
+        return Ok(held);
+    }
+    let file = match root.create_empty_entry(PROVIDER_CALLS_FILE) {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            root.open_entry(PROVIDER_CALLS_FILE)
+        }
+        result => result,
+    }
+    .map_err(|error| placement_unopened(root, &error))?;
+    read_provider_call_placement(root, file)
+}
+
+fn read_provider_call_placement(
+    root: &crate::data_root_lock::DataRootLock,
+    mut file: std::fs::File,
+) -> Result<(swage_config::ProviderCallPlacement, swage_sandbox::HeldFile), String> {
+    let path = swage_config::ProviderCallPlacement::path(root.path());
+    let placement = swage_config::ProviderCallPlacement::read_open_file(&path, &mut file)
+        .map_err(|problem| problem.to_string())?;
+    Ok((placement, swage_sandbox::HeldFile::hold(path, file)))
+}
+
+fn placement_unopened(
+    root: &crate::data_root_lock::DataRootLock,
+    error: &std::io::Error,
+) -> String {
+    format!(
+        "{}: what stands around provider calls could not be opened: {error}",
+        swage_config::ProviderCallPlacement::path(root.path()).display()
+    )
+}
+
 /// Open the persistent SQLite storage backend.
 ///
 /// Returns `Arc<SqliteStorage>` rather than an erased trait object so the caller
@@ -1068,13 +1159,47 @@ pub(crate) fn check_data_root_store(
         .map_err(|error| storage_open_error(&store, &error))
 }
 
-/// Carry the store under the held data root before launching the gateway.
-/// The saved catalogue and the existing managed-secret key must be readable.
-pub(crate) fn carry_data_root_store(root: &std::path::Path) -> Result<(), String> {
+/// Carry the store under the data root `hold` holds before the gateway is
+/// launched on it, to listen where `port` and `host` say or the
+/// configuration does. A carried store cannot be opened by the release that
+/// made it, so what the gateway's own start would refuse and can be known
+/// here is refused first: an address already taken, what stands around
+/// provider calls, a root no longer held, and the managed-secret key. The
+/// carry then reads the data root as the release left it, the saved
+/// catalogue included, which must be readable. `carrying` is called as the
+/// carry begins, once nothing before it has refused.
+pub(crate) fn carry_data_root_store(
+    hold: &crate::data_root_lock::DataRootLock,
+    port: Option<u16>,
+    host: Option<&str>,
+    carrying: impl FnOnce(),
+) -> Result<(), String> {
+    let root = hold.path();
     let store = root.join(STORE_FILE);
-    let managed_secret_key = read_managed_secret_key(root)?;
     let config =
         swage_config::load_running_config_for_carry(root).map_err(|error| error.to_string())?;
+    let addr = gateway_bind_address(
+        host.unwrap_or(&config.server.host),
+        port.unwrap_or(config.server.port),
+    )
+    .map_err(|error| error.to_string())?;
+    // The gateway reserves the address once it is launched; one taken now
+    // is refused before the store is touched.
+    drop(std::net::TcpListener::bind(addr).map_err(|error| {
+        format!(
+            "Failed to bind to port {} — is something already using it? ({error})",
+            addr.port()
+        )
+    })?);
+    drop(open_provider_call_placement(hold)?);
+    if !hold.names_held_directory() {
+        return Err(format!(
+            "The data root {} moved while the gateway was starting.",
+            root.display()
+        ));
+    }
+    let managed_secret_key = read_managed_secret_key(root)?;
+    carrying();
     swage_storage::SqliteStorage::carry_forward(
         &store,
         &DataRootAtStart {
@@ -1631,6 +1756,8 @@ fn runtime_serves_route(
 /// here, so an entry reuses another's provider only when these agree.
 #[derive(Debug, PartialEq, Eq)]
 struct EntryServing {
+    /// Translations resolve per-model settings by the selected catalogue key.
+    adapter_model_key: Option<String>,
     reasoning_replay: Option<swage_config::ReasoningReplay>,
     /// Set where the entry's model does not take supplied reasoning; it
     /// names the entry, so the record of reasoning left out names the
@@ -1650,6 +1777,8 @@ impl EntryServing {
     ) -> Self {
         let accepts = model.accepts_supplied_reasoning(&provider.protocol);
         Self {
+            adapter_model_key: (provider.protocol == swage_config::Protocol::Plugin)
+                .then(|| key.to_owned()),
             reasoning_replay: model.declared_reasoning_replay(),
             short_replies: model.asks_for_short_replies(provider).answer,
             refused_reasoning: (!accepts.answer).then(|| {
@@ -1866,6 +1995,7 @@ async fn recorded_completion_adapter(
     .await
     {
         Ok(()) => concrete_provider(
+            model_key,
             endpoint,
             provider_config
                 .with_provider_id(provider_id)
@@ -1911,9 +2041,12 @@ fn ordered_runtime_model_ids(config: &swage_config::ResolvedConfig) -> Vec<Strin
     ordered
 }
 
-/// The adapter for `endpoint`'s protocol. A `plugin` entry resolves its
-/// adapter from the gateway's installed functions when a round starts.
+/// The adapter for `endpoint`'s protocol, serving the catalogue model
+/// `model_key`. A `plugin` entry resolves its adapter from the gateway's
+/// installed functions when a round starts, and translates under the
+/// settings saved for that key.
 fn concrete_provider(
+    model_key: &str,
     endpoint: &swage_config::ProviderEndpointConfig,
     provider_config: swage_provider::ProviderConfig,
     plugin_host: Option<(&crate::state::AppState, bool)>,
@@ -1966,6 +2099,7 @@ fn concrete_provider(
                 Arc::new(crate::plugin::provider::PluginEndpointTranslator::new(
                     state,
                     adapter,
+                    model_key,
                     config,
                     resolve_topic,
                 )),
@@ -2007,6 +2141,7 @@ pub(crate) fn build_provider_chain(
 
 #[cfg(test)]
 mod tests {
+
     use crate::test_support::SwageHomeGuard;
 
     use super::*;
@@ -2027,6 +2162,28 @@ mod tests {
     use tokio::net::TcpListener;
 
     use swage_agent::fixtures::TraceRecorder;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn provider_placement_is_opened_under_the_held_directory() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("data");
+        let held = crate::data_root_lock::DataRootLock::acquire(&root).unwrap();
+        let moved = scratch.path().join("moved");
+        std::fs::rename(&root, &moved).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let replacement = swage_config::ProviderCallPlacement::path(&root);
+        std::fs::write(&replacement, "replacement_marker = true").unwrap();
+
+        let (placement, file) = super::hold_provider_call_placement(&held).unwrap();
+        assert!(placement.wrappers.is_empty());
+        assert_eq!(file.file().metadata().unwrap().len(), 0);
+        assert!(swage_config::ProviderCallPlacement::path(&moved).is_file());
+        assert_eq!(
+            std::fs::read_to_string(&replacement).unwrap(),
+            "replacement_marker = true"
+        );
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn startup_recovery_retains_replayable_and_finalised_changed_worktrees() {
@@ -2410,7 +2567,8 @@ mod tests {
             }
             assert_eq!(check_data_root_store(root).unwrap(), Some("0.0.2"));
             if carried_by_start {
-                carry_data_root_store(root).unwrap();
+                let hold = crate::data_root_lock::DataRootLock::acquire(root).unwrap();
+                carry_data_root_store(&hold, Some(0), Some("127.0.0.1"), || {}).unwrap();
             }
             let config = swage_config::load_running_config_from(root).unwrap();
             let managed_secret_key = ManagedSecretKey::Missing;

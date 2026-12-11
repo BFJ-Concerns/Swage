@@ -8,14 +8,26 @@
 //! built, change the bytes sent, or stop the call with a reason. A request
 //! it lets go may come back with a [`ReplyReader`], which then reads the
 //! reply before the adapter does: its status and headers, each run of body
-//! bytes as it arrives, and its end.
+//! bytes as it arrives, and its end. It may also come back with an
+//! [`AttemptWatch`], which is handed the request as it leaves, may still
+//! stop it there, and is told when the attempt is over and how ([`attempt`]).
 //!
 //! The adapter above sees none of this. It is handed a `reqwest::Response`
 //! either way, whose body is what the reader passed on, so everything that
 //! reads a reply — JSON, text, an event stream — reads a wrapped one
 //! unchanged. Retry, failover and the circuit breaker sit above the
 //! adapters, so a wrapper is asked once for each attempt, about the request
-//! that attempt sends.
+//! that attempt sends, and is handed the name the attempt's record gives it
+//! where it has one ([`OutgoingCall::attempt`]).
+//!
+//! # The order of one attempt
+//!
+//! [`send`] asks the wrapper ([`CallWrapper::before_send`]); checks what it
+//! answered and applies it; hands the watch the request as it leaves
+//! ([`AttemptWatch::leaving`]); sends; hands the reader the reply's head;
+//! and returns the reply, whose body passes the reader as the adapter reads
+//! it. A step that fails ends the attempt there, and whatever ends it the
+//! watch is told once ([`AttemptWatch::over`]).
 //!
 //! # What a wrapper is handed
 //!
@@ -38,6 +50,8 @@
 //! out of the `reqwest::Error` an adapter is given, and
 //! `http::failure_chunk` is how an adapter's stream ends on either.
 
+pub mod attempt;
+
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,6 +62,11 @@ use bytes::Bytes;
 use futures::StreamExt;
 use reqwest::header::{CONTENT_LENGTH, HeaderMap, HeaderName, HeaderValue};
 use swage_core::ProviderError;
+
+use attempt::Watched;
+pub use attempt::{AttemptEnd, AttemptWatch, EndCause, LeavingRequest, Reached, RewriteTarget};
+
+use crate::attribution::AttemptId;
 
 /// What stands around every call to a provider's endpoint.
 ///
@@ -64,6 +83,10 @@ pub trait CallWrapper: Send + Sync + fmt::Debug {
 /// A request as a wrapper is handed it.
 #[derive(Debug, Clone)]
 pub struct OutgoingCall {
+    /// The attempt the request is sent for, as its record names it; `None`
+    /// where whoever makes the call records no attempt
+    /// ([`crate::attribution::current_attempt`]).
+    pub attempt: Option<AttemptId>,
     /// The provider the request is for, by its configured id; the adapter's
     /// own name where the configuration gives none.
     pub provider: String,
@@ -86,6 +109,9 @@ pub struct Admitted {
     /// Reads the reply before the adapter does; `None` hands the reply
     /// over as it arrives.
     pub reply: Option<Box<dyn ReplyReader>>,
+    /// Is handed the request as it leaves and told when the attempt is
+    /// over; `None` where the wrapper follows the attempt no further.
+    pub watch: Option<Box<dyn AttemptWatch>>,
 }
 
 /// Reads one reply ahead of the adapter. Each method returns the bytes the
@@ -105,27 +131,12 @@ pub trait ReplyReader: Send {
     async fn body(&mut self, bytes: Bytes) -> Result<Bytes, CallStopped>;
     /// The body has ended; what the reader still holds goes on from here.
     async fn end(&mut self) -> Result<Bytes, CallStopped>;
-    /// The transport refused `rewrite`, one this call's wrappers answered
-    /// with, and stopped the call for `stopped`'s reason. Told at most once;
-    /// nothing more of the call is read after it. A reader that records
-    /// what its wrappers decide records the refusal here, against the
-    /// wrapper that made the refused change; one that records nothing has
-    /// nothing to do.
-    async fn refused(&mut self, rewrite: &RefusedRewrite, stopped: &CallStopped) {
-        let _ = (rewrite, stopped);
-    }
-}
 
-/// The part of a call whose rewrite the transport refused.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RefusedRewrite {
-    /// A request header set where a wrapper may not set one: protected,
-    /// sensitive, or holding a credential.
-    RequestHeader(HeaderName),
-    /// The request body, which carried masked credentials.
-    RequestBody,
-    /// The reply part just read, which carried masked credentials.
-    ReplyPart,
+    /// Record the last part after transport validation and before exposing it
+    /// to the adapter. A stop here withholds the part.
+    async fn part_accepted(&mut self) -> Result<(), CallStopped> {
+        Ok(())
+    }
 }
 
 /// A call a wrapper stopped, with the wrapper's reason.
@@ -249,13 +260,19 @@ pub async fn send_observed(
         redact(&body, &secrets, true).0.into()
     };
     let asked = wrapper.before_send(OutgoingCall {
+        attempt: crate::attribution::current_attempt(),
         provider: provider.to_owned(),
         method: request.method().clone(),
         url: endpoint_origin(request.url()),
         headers: visible_headers(request.headers(), &secrets),
         body: masked_body.clone(),
     });
-    let mut admitted = match &withdrawn {
+    let Admitted {
+        body: replacement,
+        headers: set,
+        reply,
+        watch,
+    } = match &withdrawn {
         Some(token) => tokio::select! {
             biased;
             () = token.cancelled() => return Err(withdrawal()),
@@ -264,60 +281,85 @@ pub async fn send_observed(
         None => asked.await,
     }
     .map_err(SendError::Stopped)?;
-    let protected = admitted.headers.iter().find_map(|(name, value)| {
-        (protected_header(name)
+    // From here the attempt has a watch to tell, whichever way it ends.
+    let mut watched = Watched::new(watch);
+    let replacement = replacement.filter(|replacement| *replacement != masked_body);
+    let refused = if let Some((name, _)) = set.iter().find(|(name, value)| {
+        protected_header(name)
             || value.is_sensitive()
-            || request.headers().get_all(name).iter().any(|original| {
+            || request.headers().get_all(*name).iter().any(|original| {
                 original.is_sensitive() || contains_credential(original.as_bytes(), &secrets)
-            }))
-        .then(|| name.clone())
-    });
-    let refusal = if let Some(name) = protected {
+            })
+    }) {
         Some((
-            RefusedRewrite::RequestHeader(name),
             "the wrapper tried to set a protected request header",
+            RewriteTarget::RequestHeader(name.clone()),
         ))
-    } else if admitted
-        .body
-        .as_ref()
-        .is_some_and(|replacement| *replacement != masked_body && masked_body != body)
-    {
+    } else if replacement.is_some() && masked_body != body {
         Some((
-            RefusedRewrite::RequestBody,
             "the wrapper tried to rewrite a request body containing masked credentials",
+            RewriteTarget::RequestBody,
         ))
     } else {
         None
     };
-    if let Some((rewrite, reason)) = refusal {
-        let refused = stopped(reason);
-        if let Some(reader) = admitted.reply.as_mut() {
-            reader.refused(&rewrite, &refused).await;
-        }
-        return Err(SendError::Stopped(refused));
+    if let Some((reason, target)) = refused {
+        watched
+            .over(EndCause::Refused {
+                reason: reason.to_owned(),
+                target,
+            })
+            .await;
+        return Err(SendError::Stopped(stopped(reason)));
     }
-    request.headers_mut().extend(admitted.headers);
-    let mut rewritten = None;
-    if let Some(replacement) = admitted.body
-        && replacement != masked_body
-    {
+    request.headers_mut().extend(set);
+    if let Some(replacement) = &replacement {
         *request.body_mut() = Some(replacement.clone().into());
         request.headers_mut().remove(CONTENT_LENGTH);
-        rewritten = Some(replacement);
+    }
+    let leaving = LeavingRequest {
+        headers: visible_headers(request.headers(), &secrets),
+        body_replaced: replacement.is_some(),
+        body: replacement.clone().unwrap_or(masked_body),
+    };
+    if let Err(stop) = watched.leaving(&leaving).await {
+        watched.over(EndCause::Stopped(stop.reason.clone())).await;
+        return Err(SendError::Stopped(stop));
     }
     // A wrapper's answer can arrive after its caller went away: what it let
     // go is not sent then.
     if is_withdrawn() {
+        watched.over(EndCause::Released).await;
         return Err(withdrawal());
     }
-    let departure = Departure::new(rewritten, sent);
+    watched.reach(Reached::Dispatch);
+    let departure = Departure::new(replacement, sent);
     let outcome = transmit(&client, request, &departure.connecting, withdrawn.as_ref()).await;
-    let response = departure.settle(outcome, provider, address)?;
-    let response = match admitted.reply {
-        Some(reader) => read_ahead(response, reader, secrets, provider.to_owned())
+    let response = match departure.settle(outcome, provider, address) {
+        Ok(response) => response,
+        Err(error) => {
+            let cause = match &error {
+                SendError::Withdrawn { sent, .. } => {
+                    if !sent {
+                        watched.reach(Reached::Admission);
+                    }
+                    EndCause::Released
+                }
+                SendError::Transport(error) => EndCause::Failed(error.to_string()),
+                // The transport ends a request only as withdrawn or failed.
+                other => EndCause::Failed(format!("{other:?}")),
+            };
+            watched.over(cause).await;
+            return Err(error);
+        }
+    };
+    watched.reach(Reached::Reply);
+    let response = if reply.is_some() || watched.is_watching() {
+        read_ahead(response, reply, watched, secrets, provider.to_owned())
             .await
-            .map_err(SendError::ReplyStopped)?,
-        None => response,
+            .map_err(SendError::ReplyStopped)?
+    } else {
+        response
     };
     if response.status().is_redirection() {
         let status = response.status().as_u16();
@@ -889,86 +931,186 @@ fn redact(bytes: &[u8], secrets: &[Bytes], end: bool) -> (Vec<u8>, usize) {
 #[derive(Clone)]
 pub(crate) struct WrappedReply;
 
-/// `response` with `reader` between the endpoint and whoever reads it.
+/// `response` with `reader`, where there is one, between the endpoint and
+/// whoever reads it, and with `watched` told how the reading ends. With no
+/// reader the bytes pass as they arrive and the reply is not a wrapped one.
 async fn read_ahead(
     response: reqwest::Response,
-    mut reader: Box<dyn ReplyReader>,
+    mut reader: Option<Box<dyn ReplyReader>>,
+    mut watched: Watched,
     secrets: Vec<Bytes>,
     provider: String,
 ) -> Result<reqwest::Response, CallStopped> {
     let status = response.status();
     let mut headers = response.headers().clone();
-    let first = reader
-        .head(status, &visible_headers(&headers, &secrets))
-        .await?;
-    // The body's length is the reader's to decide from here.
-    headers.remove(CONTENT_LENGTH);
-
-    enum Reading {
-        Head(Bytes),
-        Body,
-        Ended,
-    }
-    let upstream = response.bytes_stream().boxed();
-    let body = futures::stream::try_unfold(
-        (
-            Reading::Head(first),
-            upstream,
-            reader,
-            secrets,
-            bytes::BytesMut::new(),
-            provider,
-        ),
-        |(reading, mut upstream, mut reader, secrets, mut pending, provider)| async move {
-            type Failure = Box<dyn std::error::Error + Send + Sync>;
-            let (bytes, next) = match reading {
-                Reading::Head(first) => (first, Reading::Body),
-                Reading::Body => match upstream.next().await {
-                    Some(Ok(bytes)) if secrets.is_empty() => {
-                        (reader.body(bytes).await?, Reading::Body)
-                    }
-                    Some(Ok(bytes)) => {
-                        pending.extend_from_slice(&bytes);
-                        let output = read_body_part(
-                            reader.as_mut(),
-                            &mut pending,
-                            &secrets,
-                            false,
-                            &provider,
-                        )
-                        .await?;
-                        (output, Reading::Body)
-                    }
-                    Some(Err(error)) => return Err(Failure::from(error)),
-                    None => {
-                        let mut tail = bytes::BytesMut::new();
-                        tail.extend_from_slice(
-                            &read_body_part(
-                                reader.as_mut(),
-                                &mut pending,
-                                &secrets,
-                                true,
-                                &provider,
-                            )
-                            .await?,
-                        );
-                        tail.extend_from_slice(&reader.end().await?);
-                        (tail.freeze(), Reading::Ended)
-                    }
-                },
-                Reading::Ended => return Ok(None),
-            };
-            Ok::<_, Failure>(Some((
-                bytes,
-                (next, upstream, reader, secrets, pending, provider),
-            )))
+    let first = match &mut reader {
+        Some(reader) => match reader
+            .head(status, &visible_headers(&headers, &secrets))
+            .await
+        {
+            Ok(first) => match reader.part_accepted().await {
+                Ok(()) => first,
+                Err(stop) => {
+                    watched.over(EndCause::Stopped(stop.reason.clone())).await;
+                    return Err(stop);
+                }
+            },
+            Err(stop) => {
+                watched.over(EndCause::Stopped(stop.reason.clone())).await;
+                return Err(stop);
+            }
         },
+        None => Bytes::new(),
+    };
+    let wrapped = reader.is_some();
+    if wrapped {
+        // The body's length is the reader's to decide from here.
+        headers.remove(CONTENT_LENGTH);
+    }
+
+    let body = futures::stream::try_unfold(
+        ReplyBody {
+            reading: if first.is_empty() {
+                Reading::Body
+            } else {
+                Reading::Head(first)
+            },
+            upstream: response.bytes_stream().boxed(),
+            reader,
+            watched,
+            secrets,
+            pending: bytes::BytesMut::new(),
+            provider,
+        },
+        |mut reply| async move { Ok::<_, Failure>(reply.next().await?.map(|bytes| (bytes, reply))) },
     );
-    let mut wrapped = http::Response::new(reqwest::Body::wrap_stream(body));
-    wrapped.extensions_mut().insert(WrappedReply);
-    *wrapped.status_mut() = status;
-    *wrapped.headers_mut() = headers;
-    Ok(reqwest::Response::from(wrapped))
+    let mut passed = http::Response::new(reqwest::Body::wrap_stream(body));
+    if wrapped {
+        passed.extensions_mut().insert(WrappedReply);
+    }
+    *passed.status_mut() = status;
+    *passed.headers_mut() = headers;
+    Ok(reqwest::Response::from(passed))
+}
+
+/// Where the reading of a reply's body has got to.
+enum Reading {
+    /// What the reader answered to the head is still to be passed on.
+    Head(Bytes),
+    Body,
+    Ended,
+}
+
+/// What ends a reply's body short of its end, as the adapter is given it.
+type Failure = Box<dyn std::error::Error + Send + Sync>;
+
+/// One reply's body as the adapter reads it. Dropped before its end,
+/// `watched` tells the watch that whoever read it let go.
+struct ReplyBody {
+    reading: Reading,
+    upstream: futures::stream::BoxStream<'static, reqwest::Result<Bytes>>,
+    reader: Option<Box<dyn ReplyReader>>,
+    watched: Watched,
+    secrets: Vec<Bytes>,
+    pending: bytes::BytesMut,
+    provider: String,
+}
+
+impl ReplyBody {
+    /// The bytes the adapter reads next, or `None` at the body's end.
+    /// Whatever ends the reading here is told to the watch first.
+    async fn next(&mut self) -> Result<Option<Bytes>, Failure> {
+        match std::mem::replace(&mut self.reading, Reading::Body) {
+            Reading::Head(first) => Ok(Some(first)),
+            Reading::Body => match self.upstream.next().await {
+                Some(Ok(bytes)) => match self.part(bytes, false).await {
+                    Ok(bytes) => Ok(Some(bytes)),
+                    Err(halt) => Err(self.halted(halt).await),
+                },
+                Some(Err(error)) => {
+                    let error = error.without_url();
+                    self.watched.over(EndCause::Failed(error.to_string())).await;
+                    Err(Failure::from(error))
+                }
+                None => {
+                    self.reading = Reading::Ended;
+                    let tail = match self.end().await {
+                        Ok(tail) => tail,
+                        Err(halt) => return Err(self.halted(halt).await),
+                    };
+                    self.watched.over(EndCause::ReplyEnded).await;
+                    Ok((!tail.is_empty()).then_some(tail))
+                }
+            },
+            Reading::Ended => {
+                self.reading = Reading::Ended;
+                Ok(None)
+            }
+        }
+    }
+
+    /// What the adapter reads for `bytes` of the body.
+    async fn part(&mut self, bytes: Bytes, end: bool) -> Result<Bytes, Halt> {
+        let Some(reader) = &mut self.reader else {
+            return Ok(bytes);
+        };
+        if self.secrets.is_empty() {
+            let passed = reader.body(bytes).await.map_err(Halt::Stopped)?;
+            reader.part_accepted().await.map_err(Halt::Stopped)?;
+            return Ok(passed);
+        }
+        self.pending.extend_from_slice(&bytes);
+        read_body_part(
+            reader.as_mut(),
+            &mut self.pending,
+            &self.secrets,
+            end,
+            &self.provider,
+        )
+        .await
+    }
+
+    /// What the adapter reads at the body's end: what was held back for a
+    /// credential that might have continued, then what the reader still
+    /// held.
+    async fn end(&mut self) -> Result<Bytes, Halt> {
+        if self.reader.is_none() {
+            return Ok(Bytes::new());
+        }
+        let mut tail = bytes::BytesMut::new();
+        if !self.secrets.is_empty() {
+            tail.extend_from_slice(&self.part(Bytes::new(), true).await?);
+        }
+        if let Some(reader) = &mut self.reader {
+            tail.extend_from_slice(&reader.end().await.map_err(Halt::Stopped)?);
+            reader.part_accepted().await.map_err(Halt::Stopped)?;
+        }
+        Ok(tail.freeze())
+    }
+
+    async fn halted(&mut self, halt: Halt) -> Failure {
+        let (cause, stop) = match halt {
+            Halt::Stopped(stop) => (EndCause::Stopped(stop.reason.clone()), stop),
+            Halt::Refused(stop) => (
+                EndCause::Refused {
+                    reason: stop.reason.clone(),
+                    target: RewriteTarget::ReplyBody,
+                },
+                stop,
+            ),
+        };
+        self.watched.over(cause).await;
+        Failure::from(stop)
+    }
+}
+
+/// Why a reply's reading stopped part-way.
+#[derive(Debug)]
+enum Halt {
+    /// The reader stopped it.
+    Stopped(CallStopped),
+    /// The transport refused what the reader answered.
+    Refused(CallStopped),
 }
 
 /// Return the original bytes when the reader accepts its masked view.
@@ -978,27 +1120,27 @@ async fn read_body_part(
     secrets: &[Bytes],
     end: bool,
     provider: &str,
-) -> Result<Bytes, CallStopped> {
+) -> Result<Bytes, Halt> {
     let (visible, consumed) = redact(pending, secrets, end);
     if consumed == 0 {
         return Ok(Bytes::new());
     }
     let original = pending.split_to(consumed).freeze();
     let visible = Bytes::from(visible);
-    let replacement = reader.body(visible.clone()).await?;
-    if replacement == visible {
-        return Ok(original);
-    }
-    if original != visible {
-        let refused = CallStopped {
+    let replacement = reader.body(visible.clone()).await.map_err(Halt::Stopped)?;
+    if replacement != visible && original != visible {
+        return Err(Halt::Refused(CallStopped {
             provider: provider.to_owned(),
             reason: "the wrapper tried to rewrite a reply part containing masked credentials"
                 .into(),
-        };
-        reader.refused(&RefusedRewrite::ReplyPart, &refused).await;
-        return Err(refused);
+        }));
     }
-    Ok(replacement)
+    reader.part_accepted().await.map_err(Halt::Stopped)?;
+    Ok(if replacement == visible {
+        original
+    } else {
+        replacement
+    })
 }
 
 #[cfg(test)]
@@ -1007,7 +1149,7 @@ mod tests {
 
     /// A local endpoint that answers one request with `reply` and hands
     /// back the request as it arrived, head and body.
-    fn serve_once(reply: &'static str) -> (String, std::sync::mpsc::Receiver<String>) {
+    pub(super) fn serve_once(reply: &'static str) -> (String, std::sync::mpsc::Receiver<String>) {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -1075,6 +1217,7 @@ mod tests {
                 body: Some(call.body.iter().rev().copied().collect()),
                 headers,
                 reply: Some(Box::new(UpperCasing)),
+                ..Admitted::default()
             })
         }
     }
@@ -1097,7 +1240,7 @@ mod tests {
         }
     }
 
-    fn request(base_url: &str, path: &str) -> reqwest::RequestBuilder {
+    pub(super) fn request(base_url: &str, path: &str) -> reqwest::RequestBuilder {
         let mut key = reqwest::header::HeaderValue::from_static("sealing-key");
         key.set_sensitive(true);
         reqwest::Client::new()

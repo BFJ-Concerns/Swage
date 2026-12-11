@@ -17,6 +17,7 @@ use swage_core::{
 
 use swage_core::{ProviderAttemptDestination, ProviderAttemptOutcome, ProviderAttemptRecord};
 
+use crate::attribution::{AttemptId, opening_attempt};
 use crate::provider::{
     CallReport, LlmProvider, contains_user_visible_content, may_forward_before_attempt_commits,
     spawn_stream_forwarder,
@@ -370,7 +371,11 @@ impl LlmProvider for RetryProvider {
                 {
                     return;
                 }
-                let mut stream = inner.stream(request.clone());
+                // Everything beneath, down to what stands around the
+                // request, reads this attempt's name as its record has it.
+                let mut stream = opening_attempt(AttemptId(attempt_record.id.clone()), || {
+                    inner.stream(request.clone())
+                });
                 let mut output_started = false;
                 let mut pending_chunks = Vec::new();
                 let mut failure = None;
@@ -885,6 +890,65 @@ mod tests {
                 message: reason.to_owned()
             })
         );
+    }
+
+    /// Serves its stream from a task of its own, as an adapter does, and
+    /// answers with the attempt that task finds it is serving.
+    struct NamesItsAttempt;
+
+    #[async_trait]
+    impl LlmProvider for NamesItsAttempt {
+        fn model_id(&self) -> &str {
+            "naming"
+        }
+
+        async fn complete(
+            &self,
+            _: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            unreachable!("streaming-only")
+        }
+
+        async fn complete_with_tools(
+            &self,
+            _: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, ProviderError> {
+            unreachable!("streaming-only")
+        }
+
+        fn stream(&self, _: CompletionRequest) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+            crate::provider::spawn_stream_forwarder(|tx| async move {
+                let attempt = crate::attribution::current_attempt();
+                let _ = tx.send(StreamChunk::Delta {
+                    content: attempt.map(|attempt| attempt.0).unwrap_or_default(),
+                });
+                let _ = tx.send(StreamChunk::Done {
+                    finish_reason: None,
+                });
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn what_serves_a_stream_attempt_reads_the_name_its_record_has() {
+        let retry = RetryProvider::new(NamesItsAttempt, zero_backoff());
+        let chunks: Vec<StreamChunk> = retry.stream(completion_req()).collect().await;
+
+        let recorded = chunks
+            .iter()
+            .find_map(|chunk| match chunk {
+                StreamChunk::ProviderAttempt(record) => Some(record.id.clone()),
+                _ => None,
+            })
+            .expect("the attempt is recorded");
+        let read = chunks
+            .iter()
+            .find_map(|chunk| match chunk {
+                StreamChunk::Delta { content } => Some(content.clone()),
+                _ => None,
+            })
+            .expect("the provider answered");
+        assert_eq!(read, recorded, "{chunks:?}");
     }
 
     #[tokio::test]

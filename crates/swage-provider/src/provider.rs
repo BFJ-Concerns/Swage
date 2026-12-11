@@ -248,10 +248,11 @@ fn forwarder_panic_message(error: tokio::task::JoinError) -> String {
 ///
 /// The task belongs to the returned stream: dropping the stream aborts the
 /// forwarder even when it is waiting for provider output or a retry timer.
-/// The task runs under the completion attribution of the code that asked for
-/// the stream, so a provider it calls still records the turn it serves. A
-/// task that panics ends the stream on a failure (`ForwarderFailure`) that
-/// says so.
+/// The task runs under the completion attribution and the attempt of the
+/// code that asked for the stream (`attribution::CallPurpose`), so a
+/// provider it calls still records the turn it serves and a request it
+/// sends still names the attempt it is sent for. A task that panics ends
+/// the stream on a failure (`ForwarderFailure`) that says so.
 pub(crate) fn spawn_stream_forwarder<T, F, Fut>(
     forwarder: F,
 ) -> Pin<Box<dyn Stream<Item = T> + Send>>
@@ -260,17 +261,16 @@ where
     F: FnOnce(tokio::sync::mpsc::UnboundedSender<T>) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let attribution = crate::attribution::current_attribution();
+    let purpose = crate::attribution::CallPurpose::current();
     // Dropping the stream withdraws every call made for it at once, before
     // the aborts reach the tasks beneath.
     let withdrawn = crate::withdrawal::child_of_current();
     let withdraw_on_drop = withdrawn.clone().drop_guard();
     let lazy_receiver = futures::stream::once(async move {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut task = Some(AbortTaskOnDrop(tokio::spawn(crate::attribution::carried(
-            attribution,
-            crate::withdrawal::within(withdrawn, forwarder(tx)),
-        ))));
+        let mut task = Some(AbortTaskOnDrop(tokio::spawn(
+            purpose.carried(crate::withdrawal::within(withdrawn, forwarder(tx))),
+        )));
         futures::stream::poll_fn(move |cx| {
             let _ = &withdraw_on_drop;
             use std::task::Poll;

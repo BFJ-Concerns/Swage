@@ -164,6 +164,8 @@ pub struct AppState {
     /// nothing. Every adapter and model listing the gateway builds is given
     /// it ([`Self::provider_call_wrapper`]).
     pub(crate) provider_calls: Option<Arc<crate::plugin::provider_wrapper::InstallCallWrapper>>,
+    /// The placement file the gateway read at startup, held for sandbox mounts.
+    pub(crate) provider_call_placement_file: Option<Arc<swage_sandbox::HeldFile>>,
     /// The turn graph's revisions and the one that serves.
     pub turn_graph: Arc<crate::turn_graph::TurnGraphService>,
     /// The count of changes to what sandbox policies are derived from.
@@ -412,6 +414,7 @@ impl AppState {
             plugin_invocations: Default::default(),
             plugins,
             provider_calls: None,
+            provider_call_placement_file: None,
             turn_graph,
             sandbox_grants: crate::turn::SandboxGrants::default(),
             channel_routes: Arc::new(AsyncMutex::new(HashMap::new())),
@@ -586,11 +589,7 @@ impl AppState {
         &mut self,
         wrapper: Arc<crate::plugin::provider_wrapper::InstallCallWrapper>,
     ) {
-        wrapper.serve_from(
-            Arc::clone(&self.plugins),
-            Arc::clone(&self.storage),
-            self.plugin_invocations.clone(),
-        );
+        wrapper.serve_from(self);
         self.provider_calls = Some(wrapper);
     }
 

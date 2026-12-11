@@ -10,6 +10,10 @@ pub async fn run(args: &RestartArgs) -> Result<(), ClientError> {
     // with, unless this command names another. A supervised gateway
     // restarts through its service, on the service's own configuration.
     let mut explicit_bind = super::recovery::ExplicitBind::default();
+    // The directory a standalone gateway holds as its data root, taken
+    // before the stop so that the start below is on that directory and not
+    // on whatever its path names once the gateway has stopped.
+    let mut stopped = None;
     let environment = match running_gateway_metadata(args).await? {
         Some(RunningGateway {
             metadata,
@@ -47,6 +51,13 @@ pub async fn run(args: &RestartArgs) -> Result<(), ClientError> {
                 )?;
             explicit_bind = super::recovery::recover_explicit_bind(metadata.pid);
             refuse_unknown_store(environment.swage_home())?;
+            stopped = Some(
+                crate::data_root_lock::DataRootLock::running(environment.swage_home()).map_err(
+                    |refused| ClientError::GatewayRestartRefused {
+                        reason: refused.to_string(),
+                    },
+                )?,
+            );
             if recovered {
                 super::recovery::restore_metadata(&metadata, &metadata_path);
             }
@@ -70,7 +81,7 @@ pub async fn run(args: &RestartArgs) -> Result<(), ClientError> {
         foreground: args.foreground,
         log_file: args.log_file.clone(),
     };
-    super::start::run_with_environment(&start_args, environment.as_ref()).await
+    super::start::run_with_environment(&start_args, environment.as_ref(), stopped).await
 }
 
 /// Refuse the restart where the start would refuse the data root at
