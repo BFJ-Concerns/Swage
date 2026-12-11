@@ -10,6 +10,10 @@ All notable changes to Swage are documented in this file.
   two configured providers could generate, add a model row at that key
   naming its provider and model ID. Startup requires an unambiguous
   choice.
+- Tool-result images saved by delegated sessions in a shared output
+  directory on 0.0.2, 0.0.3 or a 0.0.4 release that uses shared output
+  are replayed as text references. The files stay on disk. Swage cannot
+  tell which session owns each file in the shared directory.
 
 ### Added
 
