@@ -98,7 +98,7 @@ pub async fn shutdown_active_turns(state: &AppState) {
         let result = match ending {
             swage_storage::TurnState::Interrupted => state
                 .storage
-                .interrupt_turn_for_shutdown(turn_id)
+                .interrupt_turn_for_shutdown(turn_id, TURN_SHUTDOWN_REASON)
                 .await
                 .map_err(swage_core::GatewayError::from),
             swage_storage::TurnState::Cancelled => {
@@ -264,10 +264,11 @@ async fn recover_orphaned_turns_with_lifetime(
                     // recovery mark. Until then the turn remains recoverable.
                     if !delegating {
                         storage
-                            .record_turn_failure_message(turn.id, TURN_RECOVERY_REASON)
-                            .await?;
-                        storage
-                            .update_turn_state(turn.id, TurnState::Interrupted)
+                            .end_turn_with_reason(
+                                turn.id,
+                                TurnState::Interrupted,
+                                TURN_RECOVERY_REASON,
+                            )
                             .await?;
                     }
                 }
@@ -416,7 +417,7 @@ async fn resume_delegating_parent(
     if parent.attribution.automation_owned {
         // Automation recovery owns the next step for this turn.
         storage
-            .update_turn_state(parent.id, TurnState::Interrupted)
+            .end_turn_with_reason(parent.id, TurnState::Interrupted, TURN_RECOVERY_REASON)
             .await?;
         return Ok(());
     }
@@ -446,6 +447,7 @@ async fn resume_delegating_parent(
     storage
         .enqueue_delegation_continuation(
             parent.id,
+            TURN_RECOVERY_REASON,
             NewQueuedTurnInput {
                 own_turn: false,
                 requested_model: None,
@@ -581,7 +583,7 @@ pub async fn recover_expired_approvals(
         // permanently (blocking the conversation with TurnInProgress).
         if let QuestionOwner::Turn(turn_id) = approval.owner
             && let Err(e) = storage
-                .update_turn_state(turn_id, TurnState::Interrupted)
+                .end_turn_with_reason(turn_id, TurnState::Interrupted, reason)
                 .await
         {
             warn!(
@@ -855,7 +857,7 @@ mod tests {
             .unwrap();
         if interrupted_by_shutdown {
             storage
-                .interrupt_turn_for_shutdown(drained.turn.id)
+                .interrupt_turn_for_shutdown(drained.turn.id, TURN_SHUTDOWN_REASON)
                 .await
                 .unwrap();
         }
@@ -2195,7 +2197,7 @@ mod tests {
             .await
             .unwrap();
         storage
-            .interrupt_turn_for_shutdown(parent.id)
+            .interrupt_turn_for_shutdown(parent.id, TURN_SHUTDOWN_REASON)
             .await
             .unwrap();
         let router = MessageRouter::new(storage.clone(), None);
@@ -2289,7 +2291,7 @@ mod tests {
             "the batch as drained was attended"
         );
         storage
-            .interrupt_turn_for_shutdown(drained.turn.id)
+            .interrupt_turn_for_shutdown(drained.turn.id, TURN_SHUTDOWN_REASON)
             .await
             .unwrap();
 
@@ -2889,7 +2891,7 @@ mod tests {
         // The stop's first write landed; the turn's task never set the
         // thread idle.
         storage
-            .interrupt_turn_for_shutdown(turn.id)
+            .interrupt_turn_for_shutdown(turn.id, TURN_SHUTDOWN_REASON)
             .await
             .expect("interrupt for shutdown");
 

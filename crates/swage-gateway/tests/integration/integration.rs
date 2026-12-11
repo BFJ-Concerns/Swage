@@ -1277,6 +1277,80 @@ async fn an_interrupted_turn_keeps_its_tool_calls_after_restart() {
     assert_eq!(status_of("call-shell"), "interrupted");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_audits_the_running_turns_reason() {
+    let (chunks, receiver) = tokio::sync::mpsc::channel(10);
+    let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(ChannelProvider::new("channel-model", vec![receiver])),
+        swage_config::ResolvedConfig::default(),
+        swage_gateway::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let router = build_router(state.clone());
+    let (addr, _server) = start_live_server(router.clone()).await;
+    let (status, body) = http(&router, "POST", "/api/conversations").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let session_id = body["id"].as_str().unwrap();
+    let (mut write, mut read) = connect_ws(addr, session_id).await;
+    ws_send(
+        &mut write,
+        json!({"type": "send_message", "content": "Keep working"}),
+    )
+    .await;
+    chunks
+        .send(StreamChunk::Delta {
+            content: "Working".into(),
+        })
+        .await
+        .unwrap();
+    ws_recv_uncorrelated_request(&mut read, "Keep working").await;
+    assert_eq!(
+        ws_recv_until(&mut read, |event| event["type"] == "token").await["content"],
+        "Working"
+    );
+    let thread = storage
+        .list_by_session(session_id.parse().unwrap())
+        .await
+        .unwrap()
+        .remove(0);
+    let turn = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(turn.state, TurnState::Processing);
+
+    swage_gateway::shutdown::shutdown_active_turns(&state).await;
+
+    let reason = "The gateway shut down while the turn was running.";
+    let ended = storage.get_turn(turn.id).await.unwrap().unwrap();
+    assert_eq!(ended.state, TurnState::Interrupted);
+    assert_eq!(ended.failure_message.as_deref(), Some(reason));
+    let (status, audit) = http(
+        &router,
+        "GET",
+        &format!(
+            "/api/operator/audit-events?entity_kind=turn&entity_id={}",
+            turn.id
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let events = audit["events"].as_array().unwrap();
+    let interrupted = events
+        .iter()
+        .find(|event| {
+            event["event_kind"] == "state_transition"
+                && event["metadata"]["to_state"] == "interrupted"
+        })
+        .expect("the audit contains the interruption");
+    assert_eq!(interrupted["metadata"]["from_state"], "processing");
+    assert_eq!(interrupted["metadata"]["reason"], reason);
+}
+
 /// Proves: cancellation aborts the LLM stream, a cancelled event is sent,
 ///   the partial response is saved, and the conversation remains usable for
 ///   subsequent messages.
@@ -1369,6 +1443,25 @@ async fn stream_cancellation_preserves_partial_response() {
         .into_iter()
         .find(|turn| turn.state == TurnState::Cancelled)
         .expect("cancelled turn");
+    let (status, audit) = http(
+        &router,
+        "GET",
+        &format!(
+            "/api/operator/audit-events?entity_kind=turn&entity_id={}",
+            cancelled_turn.id
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        audit["events"].as_array().unwrap().iter().any(|event| {
+            event["event_kind"] == "state_transition"
+                && event["metadata"]["to_state"] == "cancelled"
+                && event["metadata"]["reason"] == "A cancellation request stopped the turn."
+        }),
+        "{audit}"
+    );
+
     let rounds = storage
         .list_provider_rounds_by_turn(cancelled_turn.id)
         .await

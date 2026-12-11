@@ -204,7 +204,11 @@ pub async fn handle_shutdown(
 
     for turn in active_turns {
         storage
-            .update_turn_state(turn.id, TurnState::Interrupted)
+            .end_turn_with_reason(
+                turn.id,
+                TurnState::Interrupted,
+                "A shutdown request interrupted the agent.",
+            )
             .await?;
     }
 
@@ -364,6 +368,20 @@ mod tests {
 
         async fn append_step_failure_notice(&self, _: Uuid, _: &str) -> Result<(), StorageError> {
             unimplemented!()
+        }
+
+        async fn end_turn_with_reason(
+            &self,
+            id: Uuid,
+            state: TurnState,
+            reason: &str,
+        ) -> Result<(), StorageError> {
+            match self.injected_failure {
+                InjectedFailure::UpdateTurnState => Err(self.injected_error()),
+                InjectedFailure::UpdateThreadState | InjectedFailure::ThreadIdleWonRace => {
+                    self.inner.end_turn_with_reason(id, state, reason).await
+                }
+            }
         }
 
         async fn update_turn_state(&self, id: Uuid, state: TurnState) -> Result<(), StorageError> {

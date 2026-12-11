@@ -2874,16 +2874,15 @@ impl Agent {
             let _ = event_tx.send(failed);
             return Err(AgentError::StorageFailed(error));
         }
-        self.storage
-            .update_turn_state(
-                turn.id,
-                if incomplete_reason.is_some() {
-                    TurnState::Incomplete
-                } else {
-                    TurnState::Completed
-                },
-            )
-            .await?;
+        if let Some(account) = &incomplete_account {
+            self.storage
+                .end_turn_with_reason(turn.id, TurnState::Incomplete, &account.content)
+                .await?;
+        } else {
+            self.storage
+                .update_turn_state(turn.id, TurnState::Completed)
+                .await?;
+        }
 
         // 12. Thread → Idle.
         self.storage
@@ -3034,7 +3033,13 @@ impl Agent {
                         Some(StreamChunk::Done { finish_reason: Some(swage_core::FinishReason::Refusal) }) => {
                             record_witness(&mut latest_witness);
                             self.persist_terminal_response(execution, &format!("{accumulated_prefix}{text}"), reply_events).await?;
-                            self.storage.update_turn_state(execution.turn_id, TurnState::Refused).await?;
+                            let reason = provider_stop_reason.as_deref().map_or_else(
+                                || "The model refused this request.".to_owned(),
+                                |reason| format!("The model refused this request. The provider said: {reason}"),
+                            );
+                            self.storage
+                                .end_turn_with_reason(execution.turn_id, TurnState::Refused, &reason)
+                                .await?;
                             self.storage.update_state(execution.thread_id, ThreadState::Idle).await?;
                             let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
                                 turn_id: execution.turn_id,

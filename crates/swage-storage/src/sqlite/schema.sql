@@ -242,6 +242,8 @@ CREATE TABLE turns (
     isolation_kind TEXT,
     isolation_detail TEXT,
     failure_message TEXT,
+    -- Provider refusals and truncated replies have their own transcript accounts.
+    provider_ending_reason TEXT,
     branch_source_turn_id TEXT,
     step_failure_notices TEXT NOT NULL DEFAULT '[]'
 );
@@ -562,9 +564,48 @@ CREATE INDEX idx_thread_branches_parent_thread_id ON thread_branches(parent_thre
 
 CREATE INDEX idx_messages_turn_id ON messages(turn_id);
 
+-- The transition captures the explanation held by the turn at settlement.
+-- Some runtimes deliver an explanation after the state has been settled.
+-- Keep that as a later event under the same turn.
 CREATE TRIGGER trg_turns_state_audit
-    AFTER UPDATE OF state ON turns
-    WHEN OLD.state <> NEW.state
+    AFTER UPDATE OF state, failure_message ON turns
+    WHEN OLD.state <> NEW.state OR (
+        NEW.state IN ('failed', 'interrupted')
+        AND OLD.failure_message IS NULL AND NEW.failure_message IS NOT NULL
+    )
+    BEGIN
+        INSERT INTO audit_events (
+            id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
+        ) VALUES (
+            lower(hex(randomblob(16))),
+            (SELECT session_id FROM threads WHERE id = NEW.thread_id),
+            'turn',
+            NEW.id,
+            CASE WHEN OLD.state <> NEW.state THEN 'state_transition' ELSE 'ending_reason_recorded' END,
+            CASE WHEN OLD.state <> NEW.state THEN 'turn state ' || OLD.state || ' -> ' || NEW.state
+                 ELSE 'turn ending reason recorded' END,
+            json_patch(
+                json_object(
+                    'from_state', OLD.state,
+                    'to_state', NEW.state,
+                    'thread_id', NEW.thread_id,
+                    'agent_id', NEW.agent_id
+                ),
+                json_object('reason', CASE
+                    WHEN NEW.state IN ('failed', 'interrupted') THEN NEW.failure_message
+                    WHEN NEW.state IN ('refused', 'incomplete') THEN NEW.provider_ending_reason
+                    WHEN NEW.state = 'cancelled' THEN 'A cancellation request stopped the turn.'
+                END)
+            ),
+            strftime('%Y-%m-%dT%H:%M:%fZ','now')
+        );
+    END;
+
+-- A queued input refused during admission can acquire a turn that is
+-- already failed. Branch copies describe an existing ending.
+CREATE TRIGGER trg_turns_insert_failed_audit
+    AFTER INSERT ON turns
+    WHEN NEW.state = 'failed' AND NEW.failure_message IS NOT NULL AND NEW.branch_source_turn_id IS NULL
     BEGIN
         INSERT INTO audit_events (
             id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
@@ -574,12 +615,12 @@ CREATE TRIGGER trg_turns_state_audit
             'turn',
             NEW.id,
             'state_transition',
-            'turn state ' || OLD.state || ' -> ' || NEW.state,
+            'turn recorded as ' || NEW.state,
             json_object(
-                'from_state', OLD.state,
                 'to_state', NEW.state,
                 'thread_id', NEW.thread_id,
-                'agent_id', NEW.agent_id
+                'agent_id', NEW.agent_id,
+                'reason', NEW.failure_message
             ),
             strftime('%Y-%m-%dT%H:%M:%fZ','now')
         );
