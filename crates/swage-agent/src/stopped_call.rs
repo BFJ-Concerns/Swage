@@ -40,10 +40,24 @@ pub(crate) enum StoppedCall {
 /// call's stop, nor after the answer is due; dropping it then ends the call.
 pub(crate) async fn stop_call(
     ctx: &AgentToolContext,
-    dispatch: Pin<&mut impl Future<Output = Result<ToolOutput, ToolError>>>,
+    mut dispatch: Pin<&mut impl Future<Output = Result<ToolOutput, ToolError>>>,
 ) -> StoppedCall {
     let answer = match ctx.stop.raise() {
-        Some(answer_by) => tokio::time::timeout_at(answer_by, dispatch).await.ok(),
+        Some(answer_by) => {
+            // Tokio's timeout may poll its inner future first. Once the
+            // deadline arrives, do not give dispatch another poll.
+            let answer = std::future::poll_fn(|cx| {
+                if tokio::time::Instant::now() >= answer_by {
+                    std::task::Poll::Ready(None)
+                } else {
+                    dispatch.as_mut().poll(cx).map(Some)
+                }
+            });
+            tokio::time::timeout_at(answer_by, answer)
+                .await
+                .ok()
+                .flatten()
+        }
         None => None,
     };
     match (answer, ctx.stop.reported_cut_off()) {
@@ -173,6 +187,24 @@ mod tests {
             ),
             "{stopped:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn dispatch_ready_after_the_deadline_cannot_answer_the_stop() {
+        let ctx = ctx();
+        ctx.mark_execution_started();
+        let _attended = ctx.stop.attend();
+        let expires = ctx.stop.raise().unwrap();
+        tokio::time::sleep_until(expires).await;
+        let result = std::future::ready(Ok(written()));
+        tokio::pin!(result);
+
+        let stopped = stop_call(&ctx, result).await;
+
+        assert!(matches!(
+            stopped,
+            StoppedCall::CutOff(execution) if execution == CutOff::Started.execution()
+        ));
     }
 
     #[tokio::test]

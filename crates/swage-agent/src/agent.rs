@@ -2172,14 +2172,6 @@ impl Agent {
                 for call in &round_tool_calls {
                     // Re-check cancellation before each tool execution.
                     if cancel_token.is_cancelled() {
-                        let _ = self
-                            .storage
-                            .update_turn_state(turn.id, TurnState::Cancelled)
-                            .await;
-                        let _ = self
-                            .storage
-                            .update_state(thread_id, ThreadState::Idle)
-                            .await;
                         return Err(AgentError::Cancelled);
                     }
 
@@ -2486,6 +2478,11 @@ impl Agent {
                     });
                     tool_position += 1;
                     total_tool_calls += 1;
+                    // The call's own result is saved even if it answered a Stop.
+                    // Settle the partial reply before processing any further work.
+                    if cancel_token.is_cancelled() {
+                        return Err(AgentError::Cancelled);
+                    }
                     if let Some(error) = interruption.or_else(|| self.required_step_error()) {
                         return Err(error);
                     }
@@ -3699,45 +3696,48 @@ impl Agent {
         let mut ctx = ctx.clone();
         ctx.questions = (!approval_scope.unattended && !approval_scope.bypasses_permissions)
             .then_some(questions);
-        let dispatch = async {
-            if reviewed {
-                dispatcher
-                    .dispatch_approved(
-                        &action.name,
-                        action.arguments.clone(),
-                        &ctx,
-                        &self.config.agent_id,
-                    )
-                    .await
-            } else {
-                dispatcher
-                    .dispatch(
-                        &action.name,
-                        action.arguments.clone(),
-                        &ctx,
-                        &self.config.agent_id,
-                    )
-                    .await
-            }
-        };
-        tokio::pin!(dispatch);
-        loop {
-            tokio::select! {
-                result = &mut dispatch => return Ok(result),
-                _ = cancel_token.cancelled() => break,
-                Some(request) = requests.recv() => {
-                    match self.answer_tool_question(request, execution, event_tx, cancel_token, approval_scope).await {
-                        Err(AgentError::Cancelled) if cancel_token.is_cancelled() => break,
-                        result => result?,
+        let stopped = {
+            let dispatch = async {
+                if reviewed {
+                    dispatcher
+                        .dispatch_approved(
+                            &action.name,
+                            action.arguments.clone(),
+                            &ctx,
+                            &self.config.agent_id,
+                        )
+                        .await
+                } else {
+                    dispatcher
+                        .dispatch(
+                            &action.name,
+                            action.arguments.clone(),
+                            &ctx,
+                            &self.config.agent_id,
+                        )
+                        .await
+                }
+            };
+            tokio::pin!(dispatch);
+            loop {
+                tokio::select! {
+                    result = &mut dispatch => return Ok(result),
+                    _ = cancel_token.cancelled() => break,
+                    Some(request) = requests.recv() => {
+                        match self.answer_tool_question(request, execution, event_tx, cancel_token, approval_scope).await {
+                            Err(AgentError::Cancelled) if cancel_token.is_cancelled() => break,
+                            result => result?,
+                        }
                     }
                 }
             }
-        }
-        // Whatever is running the call hears the stop and may still answer
-        // it (`crate::stopped_call`). An answered call is the caller's to
-        // record, as any call's answer is; only a cut-off call is settled
-        // here.
-        let execution_outcome = match crate::stopped_call::stop_call(&ctx, dispatch).await {
+            // Whatever is running the call hears the stop and may still answer
+            // it (`crate::stopped_call`). An answered call is the caller's to
+            // record, as any call's answer is; only a cut-off call is settled
+            // here.
+            crate::stopped_call::stop_call(&ctx, dispatch).await
+        };
+        let execution_outcome = match stopped {
             crate::stopped_call::StoppedCall::Answered(result) => return Ok(result),
             crate::stopped_call::StoppedCall::CutOff(execution) => execution,
         };

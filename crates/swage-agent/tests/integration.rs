@@ -2182,8 +2182,16 @@ async fn a_call_that_answers_stop_keeps_its_result_and_the_turn_stays_stopped() 
 
     let (storage, topic, session, thread) = setup_conversation("agent-a").await;
     let provider = Arc::new(StreamingProvider::new(vec![vec![
+        StreamChunk::Delta {
+            content: "Starting the write".into(),
+        },
         StreamChunk::ToolUse {
             call_id: "write".into(),
+            name: "completed_write".into(),
+            arguments: json!({}),
+        },
+        StreamChunk::ToolUse {
+            call_id: "later-write".into(),
             name: "completed_write".into(),
             arguments: json!({}),
         },
@@ -2213,10 +2221,29 @@ async fn a_call_that_answers_stop_keeps_its_result_and_the_turn_stays_stopped() 
         .await
         .unwrap();
     stop.cancel();
+    // Read the reply at the point where the turn first becomes terminal.
+    let settled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let turn = storage
+                .list_turns_by_thread(thread.id)
+                .await
+                .unwrap()
+                .remove(0);
+            if turn.state.is_terminal() {
+                break turn;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the turn ended");
+    assert_eq!(settled.state, TurnState::Cancelled);
+    assert_eq!(
+        settled.assistant_response.as_deref(),
+        Some("Starting the write")
+    );
     assert!(matches!(turn.await.unwrap(), Err(AgentError::Cancelled)));
-    let turns = storage.list_turns_by_thread(thread.id).await.unwrap();
-    assert_eq!(turns[0].state, TurnState::Cancelled);
-    let calls = storage.list_tool_calls_by_turn(turns[0].id).await.unwrap();
+    let calls = storage.list_tool_calls_by_turn(settled.id).await.unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].status.as_deref(), Some("success"));
     assert_eq!(calls[0].result.as_deref(), Some("{\"written\":true}"));
