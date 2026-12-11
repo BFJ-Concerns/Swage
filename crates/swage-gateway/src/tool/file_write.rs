@@ -8,11 +8,11 @@ use serde_json::{Value, json};
 use swage_core::ToolError;
 use swage_protocol::client::question::LocationAccess;
 use swage_tool::context::ToolContext;
-use tokio::io::AsyncWriteExt;
 
 use crate::tool::Tool;
 use crate::tool::workspace::{
-    location_approval_error, require_workspace_write_access, resolve_new_context_path,
+    WholeWrite, WriteOpening, location_approval_error, open_beneath_for_write,
+    require_workspace_write_access, resolve_new_context_path, write_whole,
 };
 
 // ---------------------------------------------------------------------------
@@ -104,37 +104,34 @@ impl Tool for FileWriteTool {
 
         require_workspace_write_access(ctx, &resolved.path, self.name()).await?;
 
-        // Create parent directories so the write doesn't fail on a missing tree.
-        if let Some(parent) = resolved.path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| ToolError::ExecutionFailed {
-                    name: self.name().to_owned(),
-                    message: format!("Permission denied: {path_str}: {e}"),
-                })?;
-        }
-
         let byte_count = content.len();
 
-        let mut options = tokio::fs::OpenOptions::new();
-        options.write(true).create(true).append(append);
-        #[cfg(unix)]
-        options.custom_flags(libc::O_NOFOLLOW);
-        let mut file =
-            options
-                .open(&resolved.path)
+        // Missing directories above the file are made as it is opened, each
+        // beneath the one before it.
+        let opened = {
+            let (root, path) = (resolved.root.clone(), resolved.path.clone());
+            let opening = if append {
+                WriteOpening::CreateAppending
+            } else {
+                WriteOpening::Create
+            };
+            tokio::task::spawn_blocking(move || open_beneath_for_write(&root, &path, opening))
                 .await
-                .map_err(|e| ToolError::ExecutionFailed {
-                    name: self.name().into(),
-                    message: format!("Failed to open {path_str}: {e}"),
-                })?;
-        let metadata = file
-            .metadata()
-            .await
-            .map_err(|e| ToolError::ExecutionFailed {
-                name: self.name().into(),
-                message: format!("Failed to inspect {path_str}: {e}"),
-            })?;
+                .unwrap_or_else(|error| Err(std::io::Error::other(error)))
+        };
+        let file = opened.map_err(|e| ToolError::ExecutionFailed {
+            name: self.name().into(),
+            message: match e.kind() {
+                std::io::ErrorKind::PermissionDenied => {
+                    format!("Permission denied: {path_str}: {e}")
+                }
+                _ => format!("Failed to open {path_str}: {e}"),
+            },
+        })?;
+        let metadata = file.metadata().map_err(|e| ToolError::ExecutionFailed {
+            name: self.name().into(),
+            message: format!("Failed to inspect {path_str}: {e}"),
+        })?;
         #[cfg(unix)]
         super::workspace::require_open_file_not_placement(ctx, &metadata).map_err(|error| {
             ToolError::ExecutionFailed {
@@ -143,15 +140,13 @@ impl Tool for FileWriteTool {
             }
         })?;
         let prior_bytes = metadata.len();
-        if !append {
-            file.set_len(0)
-                .await
-                .map_err(|e| ToolError::ExecutionFailed {
-                    name: self.name().into(),
-                    message: format!("Failed to truncate {path_str}: {e}"),
-                })?;
-        }
-        file.write_all(content.as_bytes()).await.map_err(|e| {
+        write_whole(vec![WholeWrite {
+            file,
+            contents: content.into_bytes(),
+            replace: !append,
+        }])
+        .await
+        .map_err(|(_, e)| {
             let message = match e.kind() {
                 std::io::ErrorKind::PermissionDenied => {
                     format!("Permission denied: {path_str}")
@@ -163,13 +158,6 @@ impl Tool for FileWriteTool {
                 message,
             }
         })?;
-
-        file.flush()
-            .await
-            .map_err(|error| ToolError::ExecutionFailed {
-                name: self.name().into(),
-                message: format!("Failed to flush {path_str}: {error}"),
-            })?;
         let output = if append {
             format!("Appended {byte_count} bytes to {path_str}")
         } else if prior_bytes > 0 {
