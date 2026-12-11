@@ -484,6 +484,61 @@ async fn process_turn_carries_the_declared_output_limit_and_records_its_source()
     );
 }
 
+#[tokio::test]
+async fn the_turn_snapshot_records_the_output_limit_of_the_resend() {
+    use swage_protocol::client::context::{ProviderAttemptOutcome, ProviderAttemptRecord};
+
+    let (storage, _) = make_storage_with_session().await;
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        storage as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let mut report = serde_json::json!({
+        "provider_visible": {"output_limit": {"tokens": 64_000, "source": "adapter"}}
+    });
+    let turn_id = uuid::Uuid::new_v4();
+    for (attempt, limit) in [(1, 64_000), (2, 16_000)] {
+        super::super::provider_record::apply_provider_snapshot_event(
+            &state,
+            &mut report,
+            swage_agent::AgentEvent::ProviderAttempt {
+                turn_id,
+                record: ProviderAttemptRecord {
+                    id: attempt.to_string(),
+                    round: 0,
+                    attempt,
+                    provider: "anthropic".into(),
+                    model_id: "claude-haiku-4-5".into(),
+                    route_id: "direct".into(),
+                    destination: None,
+                    request: Some(serde_json::json!({"body": {"max_tokens": limit}})),
+                    started_at_ms: u64::from(attempt),
+                    ended_at_ms: None,
+                    outcome: ProviderAttemptOutcome::Outstanding,
+                    usage: None,
+                    error: None,
+                },
+            },
+            super::super::provider_record::ProviderSnapshotCapturePath::Ordinary,
+        )
+        .await;
+    }
+
+    assert_eq!(
+        report["provider_visible"]["requests"][0]["request"]["body"]["max_tokens"],
+        64_000
+    );
+    assert_eq!(report["provider_visible"]["output_limit"]["tokens"], 16_000);
+    assert_eq!(
+        report["provider_visible"]["output_limit"]["source"],
+        "adapter"
+    );
+}
+
 /// What a turn on a model whose provider listing declares its capabilities
 /// sends: the listing's default effort in the fields the listing names, the
 /// listing's output limit with that source, and no tools where the listing
