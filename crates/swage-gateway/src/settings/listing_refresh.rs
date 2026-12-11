@@ -498,6 +498,110 @@ mod tests {
         }));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_can_echo_the_automatic_default_while_removing_its_provider() {
+        let (state, home) = configured("http://127.0.0.1:65535/v1").await;
+        let mut request =
+            super::super::saved_document(&crate::settings::load_settings(&state).await.unwrap());
+        request.default_model_automatic = true;
+        let saved = crate::settings::save_settings(&state, request)
+            .await
+            .unwrap();
+        assert!(saved.default_model_automatic);
+        let mut request = super::super::saved_document(&saved);
+        request.models.clear();
+        request.providers.clear();
+        assert!(!request.default_model.is_empty());
+        assert!(!request.default_provider.is_empty());
+        let saved = crate::settings::save_settings(&state, request)
+            .await
+            .unwrap();
+        assert!(saved.default_model.is_empty());
+        let loaded = swage_config::load_running_config_from(home.path()).unwrap();
+        assert!(loaded.models.default.is_empty());
+        assert!(loaded.providers.entries.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_listing_change_to_only_non_chat_models_notifies_settings() {
+        let (state, _home) = configured("http://127.0.0.1:65535/v1").await;
+        let endpoint = state.active_config().providers.entries["local"].clone();
+        let keys = ProviderKeys::new(&state.secret_manager);
+        let mut events = state.broadcast.subscribe();
+        for count in 1..=2 {
+            let listing: Vec<_> = (0..count)
+                .map(|id| DiscoveredModel {
+                    id: format!("embedding-{id}"),
+                    listed: ListedCapabilities {
+                        answers_chat: Some(false),
+                        ..Default::default()
+                    },
+                })
+                .collect();
+            follow_listing(
+                &state,
+                &keys,
+                state.listing_reads.begin(),
+                "local",
+                &endpoint,
+                &listing,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                events.try_recv().unwrap(),
+                swage_protocol::client::websocket::ServerEvent::SettingsChanged
+            ));
+            assert_eq!(state.active_config().models.entries.len(), 1);
+        }
+        assert!(listing_changes(&state).await.iter().any(
+            |event| event.metadata["prior_state"]["listed_model_count"] == 1
+                && event.metadata["new_state"]["listed_model_count"] == 2
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_cannot_remove_the_owner_row_or_alias_a_diagnosis_model_uses() {
+        let (state, home) = configured("http://127.0.0.1:65535/v1").await;
+        let saved = crate::settings::load_settings(&state).await.unwrap();
+        let mut request = super::super::saved_document(&saved);
+        let mut diagnostic = request.models["local:vision"].clone();
+        diagnostic.model_id = "diagnostic-wire".into();
+        diagnostic.aliases = vec!["diagnosis".into()];
+        request.models.insert("diagnostic".into(), diagnostic);
+        for name in ["diagnosis", "diagnostic"] {
+            let mut initial = request.clone();
+            let mut context = state.active_config().runtime.context.clone();
+            context.diagnosis_reader_model = Some(name.into());
+            initial.runtime.context = Some(context);
+            let saved = crate::settings::save_settings(&state, initial)
+                .await
+                .unwrap();
+            let mut edit = super::super::saved_document(&saved);
+            if name == "diagnosis" {
+                edit.models.get_mut("diagnostic").unwrap().aliases.clear();
+            } else {
+                edit.models.remove("diagnostic");
+            }
+            let error = crate::settings::save_settings(&state, edit)
+                .await
+                .unwrap_err();
+            assert!(
+                error.message().contains("diagnosis_reader_model"),
+                "{error}"
+            );
+            assert_eq!(
+                swage_config::load_running_config_from(home.path())
+                    .unwrap()
+                    .runtime
+                    .context
+                    .diagnosis_reader_model
+                    .as_deref(),
+                Some(name)
+            );
+        }
+    }
+
     async fn listing_changes(state: &AppState) -> Vec<swage_storage::AuditEvent> {
         state
             .storage

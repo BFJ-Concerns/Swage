@@ -146,7 +146,7 @@ mod tests {
                                 "models": [
                                     {
                                         "name": "models/gemini-pro",
-                                        "displayName": "Gemini Pro",
+                                        "displayName": " Gemini Pro ",
                                         "inputTokenLimit": 1_048_576,
                                         "outputTokenLimit": 65_536,
                                         "supportedGenerationMethods": ["generateContent", "countTokens"]
@@ -161,6 +161,7 @@ mod tests {
                             Some(_) => serde_json::json!({
                                 "models": [{
                                     "name": "models/gemini-flash",
+                                    "displayName": "  ",
                                     "supportedGenerationMethods": ["generateContent"]
                                 }]
                             }),
@@ -189,6 +190,7 @@ mod tests {
         assert_eq!(models[0].listed.name.as_deref(), Some("Gemini Pro"));
         assert_eq!(models[0].listed.context_window, Some(1_048_576));
         assert_eq!(models[0].listed.output_limit, Some(65_536));
+        assert_eq!(models[1].listed.name, None);
         assert_eq!(
             *seen.lock().unwrap(),
             [

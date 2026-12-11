@@ -598,6 +598,20 @@ async fn run_ephemeral_agent_call_with_admission(
                         session_ref.thread_id, session_ref.session_id
                     )
                 })?;
+            if request.worker.is_some()
+                && request.effort.is_none()
+                && session
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.get("effort"))
+                    .is_none()
+            {
+                state
+                    .storage
+                    .set_session_metadata_key(session.id, "effort", Value::Null)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
             (session.id, thread.id, Some(persisted_skills))
         }
         None => {
@@ -629,8 +643,8 @@ async fn run_ephemeral_agent_call_with_admission(
                     .await
                     .map_err(|error| error.to_string())?;
             }
-            if let Some(effort) = request.effort {
-                metadata["effort"] = serde_json::json!(effort);
+            if request.worker.is_some() || request.effort.is_some() {
+                metadata["effort"] = serde_json::json!(request.effort);
             }
             if let Some(skills) = request.skills.as_ref() {
                 let topic = state
@@ -1227,9 +1241,14 @@ async fn check_agent_effort_floor(
             .and_then(|session| session.metadata),
         None => None,
     };
+    let pinned_no_effort = serde_json::json!({"effort": null});
     let requested = crate::turn::requested_effort(
         request.effort,
-        continued_session_metadata.as_ref(),
+        if request.worker.is_some() {
+            Some(&pinned_no_effort)
+        } else {
+            continued_session_metadata.as_ref()
+        },
         None,
         config,
     )

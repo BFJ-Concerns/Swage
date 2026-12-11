@@ -2374,7 +2374,10 @@ mod tests {
                     assert!(!headers.contains_key("authorization"));
                     axum::Json(match query.get("after_id").map(String::as_str) {
                         None => json!({
-                            "data": [{"id": "first", "display_name": "First Claude"}],
+                            "data": [
+                                {"id": "first", "display_name": " First Claude "},
+                                {"id": "unnamed", "display_name": "  "}
+                            ],
                             "has_more": true,
                             "last_id": "first"
                         }),
@@ -2413,6 +2416,25 @@ mod tests {
             Some("Second Claude")
         );
         assert_eq!(response.models[0].listed.context_window, None);
+        let unfiltered = discover_models(
+            &state,
+            "draft".into(),
+            None,
+            Some(
+                serde_json::from_value(json!({
+                    "protocol": "anthropic", "base_url": base_url, "api_key": "fixture-key"
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            unfiltered.models[0].listed.name.as_deref(),
+            Some("First Claude")
+        );
+        assert_eq!(unfiltered.models[1].id, "unnamed");
+        assert_eq!(unfiltered.models[1].listed.name, None);
         server.abort();
     }
 

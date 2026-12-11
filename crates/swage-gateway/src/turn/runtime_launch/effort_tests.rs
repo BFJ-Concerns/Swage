@@ -11,6 +11,32 @@ use crate::test_support::{
 };
 use crate::turn::{TurnInput, process_turn};
 
+#[test]
+fn a_worker_that_pinned_no_effort_does_not_take_a_later_default() {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.models.default = "worker".into();
+    config.models.entries.insert(
+        "worker".into(),
+        swage_config::ModelEndpointConfig {
+            default_effort: Some(swage_core::Effort::High),
+            ..Default::default()
+        },
+    );
+    let pinned = serde_json::json!({"effort": null});
+    assert_eq!(
+        requested_effort(None, None, None, &config).unwrap(),
+        Some(swage_core::Effort::High)
+    );
+    assert_eq!(
+        requested_effort(None, Some(&pinned), None, &config).unwrap(),
+        None
+    );
+    assert_eq!(
+        requested_effort(Some(swage_core::Effort::Low), Some(&pinned), None, &config).unwrap(),
+        Some(swage_core::Effort::Low)
+    );
+}
+
 async fn capture_provider_effort_for_session(
     metadata: Option<serde_json::Value>,
     config: swage_config::ResolvedConfig,
