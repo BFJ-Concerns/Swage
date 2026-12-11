@@ -1619,6 +1619,9 @@ pub enum QueuedInputAdmission {
     Unreached,
 }
 
+/// Transcript account of an inbound veto.
+pub const INBOUND_VETO_NOTICE: &str = "Your message was refused before it reached the agent, and it was not kept in this conversation.";
+
 /// What becomes of one queued message refused at admission while others
 /// queued beside it go on to their turn (`refuse_queued_message`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2688,8 +2691,7 @@ pub struct QueuedTurnInput {
     pub client_id: Option<Uuid>,
     /// Whether the source expects a person to review tool approvals.
     pub attended: bool,
-    /// An API request: it drains alone, as an unattended turn whose ID is
-    /// this row's. Stored in the queue's `unattended_only` column.
+    /// A submission that drains alone under the ID of this row.
     pub own_turn: bool,
     pub id: Uuid,
     pub session_id: Uuid,
@@ -2768,6 +2770,13 @@ pub struct DrainedTurnQueue {
     pub messages: Vec<Message>,
     /// The inputs corresponding, in order, to the recorded messages.
     pub inputs: Vec<QueuedTurnInput>,
+}
+
+/// What a cancelled admission returned to the conversation's queue.
+pub struct RestoredTurnQueue {
+    pub session_id: Uuid,
+    pub inputs: Vec<QueuedTurnInput>,
+    pub removed_messages: Vec<Uuid>,
 }
 
 /// Input for appending a new message at the end of a thread.

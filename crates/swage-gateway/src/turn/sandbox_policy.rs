@@ -21,7 +21,7 @@
 //!   on. It names no turn and no path; every running turn derives again and
 //!   only one whose policy came out different starts a new sandbox. The
 //!   workspace attachment service is the worked example
-//!   (`WorkspaceAttachmentService::record_change`).
+//!   (`WorkspaceAttachmentService::change_workspace`).
 //!
 //! A turn keeps the isolation it started at. A derivation that would move it
 //! to another — a sandbox that can no longer start where degraded execution

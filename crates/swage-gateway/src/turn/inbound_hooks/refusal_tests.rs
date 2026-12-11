@@ -723,7 +723,7 @@ impl Hook for PausingInboundRefusal {
 }
 
 #[tokio::test]
-async fn stop_during_inbound_refusal_keeps_the_recorded_cancelled_request() {
+async fn stop_during_inbound_refusal_leaves_the_unadmitted_request_out_of_history() {
     let (mut state, session_id) = make_state_with_session(vec![]).await;
     let reached = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
@@ -765,31 +765,20 @@ async fn stop_during_inbound_refusal_keeps_the_recorded_cancelled_request() {
     .get_conversation(session_id)
     .await
     .unwrap();
-    let [message] = conversation.messages.as_slice() else {
-        panic!("the reopened conversation must keep one request");
-    };
-    assert_eq!(message.content, "cancel this request");
-    assert_eq!(
-        message.turn_state,
-        Some(swage_protocol::client::conversation::TurnState::Cancelled)
-    );
-    assert_eq!(message.client_id, Some(client_id));
-    assert_eq!(message.failure_message, None);
-    let stored = state
-        .storage
-        .get_message(message.id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        stored.history,
-        swage_storage::MessageHistory::TranscriptOnly
-    );
+    assert!(conversation.messages.is_empty());
+    let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    let turn_id = events
+        .iter()
+        .find_map(|event| match event {
+            ServerEvent::Cancelled { turn_id } => Some(*turn_id),
+            _ => None,
+        })
+        .expect("the view hears that the turn stopped");
+    let stored = state.storage.get_turn(turn_id).await.unwrap().unwrap();
+    assert_eq!(stored.state, swage_storage::TurnState::Cancelled);
     assert!(
-        std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
-            event,
-            ServerEvent::RequestRecorded { message: recorded, .. }
-                if recorded.client_id == Some(client_id) && recorded.id == message.id
-        ))
+        !events
+            .iter()
+            .any(|event| matches!(event, ServerEvent::RequestRecorded { .. }))
     );
 }

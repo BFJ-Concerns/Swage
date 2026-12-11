@@ -12,14 +12,21 @@ use super::{
 
 pub(crate) async fn server_event_text(
     store: &dyn SecretStore,
-    mut event: ServerEvent,
+    event: ServerEvent,
 ) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&mask_server_event(store, event).await)
+}
+
+pub(crate) async fn mask_server_event(
+    store: &dyn SecretStore,
+    mut event: ServerEvent,
+) -> ServerEvent {
     let secrets = store.registered_secret_values().current();
     if !secrets.is_empty() {
         mask_event_references(store, &mut event, &secrets).await;
         mask_event_content(&mut event, &secrets);
     }
-    serde_json::to_string(&event)
+    event
 }
 
 /// Provider and model strings can name records or carry supplied text
@@ -172,6 +179,11 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
             mask_payload(payload, secrets);
         }
         // These events carry protocol state or record identities.
+        ServerEvent::QueueRestored { inputs, .. } => {
+            for queued in inputs {
+                mask_queued_message(queued, secrets);
+            }
+        }
         ServerEvent::Subscribed { .. }
         | ServerEvent::Lagged { .. }
         | ServerEvent::SurfaceUpdated { .. }

@@ -91,6 +91,7 @@ export interface ConversationStore {
   appendRecordedMessage(message: WireMessageView, conversationId: string, queuedId?: string): void;
   /** Show a message the gateway is holding for the conversation's next turn. */
   appendQueuedMessage(queued: WireQueuedMessageView, conversationId: string): void;
+  restoreQueuedMessages?(inputs: WireQueuedMessageView[], conversationId: string): void;
   /** Drop the held messages a drain took, by id; later arrivals stay held. */
   clearQueuedMessages(conversationId: string, queuedIds: string[]): void;
   /**
@@ -843,6 +844,18 @@ export function createConversationStore(
         ...activeConversation,
         messages: activeConversation.messages.filter((_, index) => index !== optimisticIndex),
         queued: [...held, queued],
+      });
+    },
+
+    restoreQueuedMessages(inputs, conversationId) {
+      const drained = drainedQueueIds.get(conversationId);
+      const restored = new Set(inputs.map((input) => input.id));
+      for (const id of restored) drained?.delete(id);
+      const activeConversation = get(activeConversationStore);
+      if (activeConversation?.id !== conversationId) return;
+      activeConversationStore.set({
+        ...activeConversation,
+        queued: [...inputs, ...(activeConversation.queued ?? []).filter((input) => !restored.has(input.id))],
       });
     },
 

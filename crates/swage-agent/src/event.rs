@@ -53,6 +53,12 @@ pub enum AgentEvent {
         record: swage_protocol::client::context::ProviderAttemptRecord,
     },
 
+    /// A runtime that owns its own calls reported a model that contributed.
+    RuntimeModelServed {
+        turn_id: Uuid,
+        model: swage_protocol::client::turn::TurnServingModel,
+    },
+
     /// A provider-visible request body has been prepared for a model call.
     ///
     /// This is diagnostic data for context snapshots. It is emitted before the

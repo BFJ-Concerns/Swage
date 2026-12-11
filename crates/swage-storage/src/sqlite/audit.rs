@@ -106,6 +106,22 @@ impl AuditStore for SqliteStorage {
         .await
     }
 
+    async fn create_audit_events(
+        &self,
+        events: Vec<NewAuditEvent>,
+    ) -> Result<Vec<AuditEvent>, StorageError> {
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let events = events
+                .into_iter()
+                .map(|event| insert_audit_event(&tx, event))
+                .collect::<Result<Vec<_>, _>>()?;
+            tx.commit()?;
+            Ok(events)
+        })
+        .await
+    }
+
     async fn list_audit_events(&self) -> Result<Vec<AuditEvent>, StorageError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(

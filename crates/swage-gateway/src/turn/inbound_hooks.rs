@@ -7,6 +7,8 @@
 //! refusal a blocking hook raised. Recording the inbound audit and failing
 //! the turn on a refusal stay the coordinator's.
 
+use tokio_util::sync::CancellationToken;
+
 use super::{Arc, GatewayError, HookEvent, HookOutcome, HookRegistry};
 
 #[derive(Debug, Clone)]
@@ -81,10 +83,13 @@ pub(crate) async fn pass_inbound_hooks(
         crate::plugin::slot::PluginSlot,
     )],
     content: &str,
+    stop: &CancellationToken,
 ) -> Result<BeforeInboundDispatchResult, InboundRefusal> {
-    let mut result = dispatch_before_inbound(hook_registry, content)
-        .await
-        .map_err(InboundRefusal::Refused)?;
+    let mut result = tokio::select! {
+        biased;
+        () = stop.cancelled() => return Err(InboundRefusal::Refused(admission_cancelled())),
+        result = dispatch_before_inbound(hook_registry, content) => result.map_err(InboundRefusal::Refused)?,
+    };
     if !plugin_hooks.is_empty() {
         let outcome = Box::pin(crate::plugin::slot::inbound_hooks(
             plugin_hooks,
@@ -99,7 +104,27 @@ pub(crate) async fn pass_inbound_hooks(
         result.canonical_content = outcome.content;
         result.modified_by_hooks.extend(outcome.rewritten_by);
     }
+    if stop.is_cancelled() {
+        return Err(InboundRefusal::Refused(admission_cancelled()));
+    }
     Ok(result)
+}
+
+/// Cancel a storage operation still waiting to enter its write. Once the
+/// SQLite operation enters its synchronous transaction it finishes as one write.
+pub(super) async fn admission_write<T>(
+    stop: &CancellationToken,
+    write: impl std::future::Future<Output = Result<T, swage_core::StorageError>>,
+) -> Result<T, GatewayError> {
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => Err(admission_cancelled()),
+        result = write => result.map_err(GatewayError::from),
+    }
+}
+
+pub(super) fn admission_cancelled() -> GatewayError {
+    GatewayError::RuntimeError("turn cancelled during input admission".into())
 }
 
 /// Admit one message a drained queue recorded for the turn as it would have
@@ -114,13 +139,20 @@ pub(crate) async fn admit_queued_message(
         crate::plugin::slot::PluginSlot,
     )],
     message: &swage_storage::Message,
+    stop: &CancellationToken,
 ) -> Result<BeforeInboundDispatchResult, InboundRefusal> {
     let attachments =
         super::message_attachments(&message.attachments).map_err(InboundRefusal::Refused)?;
     super::admit_attachments(state, config, session_id, &attachments)
         .await
         .map_err(InboundRefusal::Refused)?;
-    pass_inbound_hooks(state.hook_registry.as_ref(), plugin_hooks, &message.content).await
+    pass_inbound_hooks(
+        state.hook_registry.as_ref(),
+        plugin_hooks,
+        &message.content,
+        stop,
+    )
+    .await
 }
 
 #[cfg(test)]

@@ -846,33 +846,18 @@ impl WorkflowStore for SqliteStorage {
                 entries.push(id);
             }
             let intent = finalisation.budget_intent;
-            // A terminal reading from an earlier gateway can survive
-            // interrupted finalisation. Reuse it unless more workers have
-            // settled since it was taken.
             let previous = tx.query_row(
-                "SELECT audit.id, audit.status, audit.args_hash, EXISTS(
-                    SELECT 1 FROM workflow_journal AS worker
-                    WHERE worker.run_id=audit.run_id AND worker.kind='agent_call'
-                        AND worker.completed_order > audit.completed_order
-                 )
-                 FROM workflow_journal AS audit
-                 WHERE audit.run_id=?1 AND audit.kind='terminal_budget'",
+                "SELECT id, args_hash FROM workflow_journal WHERE run_id=?1 AND kind='terminal_budget'",
                 [&run_id],
-                |row| Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, bool>(3)?,
-                )),
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
             ).optional()?;
             let budget_id = match previous {
-                Some((_, _, hash, _)) if hash != intent.args_hash => {
+                Some((_, hash)) if hash != intent.args_hash => {
                     return Ok(Err(StorageError::QueryFailed(
                         "terminal budget intent does not match".into(),
                     )));
                 }
-                Some((_, status, _, false)) if status == "completed" => None,
-                Some((id, _, _, _)) => Some(uuid(id)?),
+                Some((id, _)) => uuid(id)?,
                 None => {
                     let id = Uuid::new_v4();
                     tx.execute(
@@ -880,19 +865,17 @@ impl WorkflowStore for SqliteStorage {
                          VALUES (?1, ?2, ?3, 'terminal_budget', 'started', ?4, ?5, ?6)",
                         params![id.to_string(), run_id, intent.seq as i64, intent.args_hash, intent.request.to_string(), now],
                     )?;
-                    Some(id)
+                    id
                 }
             };
-            if let Some(id) = budget_id {
-                tx.execute(
-                    "UPDATE workflow_journal
-                     SET status='completed', result_json=?2, completed_order=?3, completed_at=?4,
-                         error_message=NULL, termination_json=NULL
-                     WHERE id=?1",
-                    params![id.to_string(), finalisation.budget_reading.to_string(), order + 1, now],
-                )?;
-                entries.push(id);
-            }
+            tx.execute(
+                "UPDATE workflow_journal
+                 SET status='completed', result_json=?2, completed_order=?3, completed_at=?4,
+                     error_message=NULL, termination_json=NULL
+                 WHERE id=?1",
+                params![budget_id.to_string(), finalisation.budget_reading.to_string(), order + 1, now],
+            )?;
+            entries.push(budget_id);
             let entries = entries.into_iter().map(|id| tx.query_row(
                 &format!("SELECT {JOURNAL_COLUMNS} FROM workflow_journal WHERE id=?1"),
                 [id.to_string()],

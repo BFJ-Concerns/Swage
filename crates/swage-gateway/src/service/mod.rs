@@ -34,8 +34,8 @@ mod tests {
     use swage_core::compact_tool_result_for_model;
     use swage_storage::sqlite::SqliteStorage;
     use swage_storage::{
-        AuditStore,
-        model::{NewMessage, NewToolCall, NewTurn, TurnState},
+        AuditStore, WorkspaceAttachmentStore,
+        model::{NewMessage, NewToolCall, NewTurn, SessionOrigin, TurnState},
     };
 
     use super::*;
@@ -55,20 +55,28 @@ mod tests {
 
     async fn make_workspace_service() -> (WorkspaceAttachmentService, Arc<SqliteStorage>, Uuid) {
         let storage = Arc::new(SqliteStorage::in_memory().expect("sqlite should initialise"));
+        let (state, topic_id) = workspace_state(&storage).await;
+        (
+            WorkspaceAttachmentService::from_state(state),
+            storage,
+            topic_id,
+        )
+    }
+
+    async fn workspace_state(storage: &Arc<SqliteStorage>) -> (crate::state::AppState, Uuid) {
         let topic = storage
             .general_scope()
             .await
             .expect("default topic should exist");
         let state = crate::state::AppState::for_test(
-            Arc::clone(&storage) as Arc<dyn Storage>,
-            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            Arc::clone(storage) as Arc<dyn Storage>,
+            Arc::clone(storage) as Arc<dyn TopicStore>,
             Arc::new(MockProvider::new(vec![])),
             swage_config::ResolvedConfig::default(),
             crate::tool::ToolDispatcher::allow_all(vec![]),
             None,
         );
-        let service = WorkspaceAttachmentService::from_state(state);
-        (service, storage, topic.id)
+        (state, topic.id)
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -102,12 +110,15 @@ mod tests {
         );
     }
 
-    /// A relink whose request is dropped while the store is busy still
-    /// moves the workspace and records the old and new paths.
+    /// Shutdown drains a relink whose request was dropped while the store
+    /// was busy, keeping both the new path and the audit event on reopen.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_dropped_relink_request_still_moves_and_records_the_workspace() {
-        let (service, storage, topic_id) = make_workspace_service().await;
+    async fn shutdown_drains_a_dropped_workspace_relink() {
         let temp = tempfile::tempdir().expect("tempdir");
+        let database = temp.path().join("store.sqlite3");
+        let storage = Arc::new(SqliteStorage::open(&database).unwrap());
+        let (state, topic_id) = workspace_state(&storage).await;
+        let service = WorkspaceAttachmentService::from_state(state.clone());
         let before = temp.path().join("before");
         let after = temp.path().join("after");
         std::fs::create_dir(&before).expect("workspace dir");
@@ -126,7 +137,7 @@ mod tests {
             .await
             .expect("workspace should attach");
 
-        // Hold the store so the request stops at its first read, then drop it.
+        // Hold the store so the relink cannot enter its transaction, then drop the request.
         let (held_tx, held_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let holder = {
@@ -151,35 +162,34 @@ mod tests {
         ));
         assert!(futures::poll!(request.as_mut()).is_pending());
         drop(request);
+        let mut drain = Box::pin(state.drain_workspace_changes());
+        let stayed_pending = futures::poll!(drain.as_mut()).is_pending();
         release_tx.send(()).unwrap();
         holder.await.unwrap().unwrap();
+        assert!(stayed_pending, "shutdown must wait for the detached change");
+        tokio::time::timeout(std::time::Duration::from_secs(10), drain)
+            .await
+            .expect("workspace drain finishes");
+        drop(service);
+        drop(state);
+        drop(storage);
 
-        let recorded = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                let relinked = storage
-                    .list_audit_events()
-                    .await
-                    .expect("audit events")
-                    .into_iter()
-                    .find(|event| {
-                        event.entity_id == attached.id.to_string()
-                            && event.metadata["action"] == "relink_workspace"
-                    });
-                if let Some(event) = relinked {
-                    return event;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the relink is recorded");
-        let moved = swage_storage::store::WorkspaceAttachmentStore::get_workspace_attachment(
-            storage.as_ref(),
-            attached.id,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let storage = SqliteStorage::open(&database).unwrap();
+        let recorded = storage
+            .list_audit_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|event| {
+                event.entity_id == attached.id.to_string()
+                    && event.metadata["action"] == "relink_workspace"
+            })
+            .expect("the relink is recorded after shutdown");
+        let moved = storage
+            .get_workspace_attachment(attached.id)
+            .await
+            .unwrap()
+            .unwrap();
         let after = after.canonicalize().unwrap().to_string_lossy().into_owned();
         assert_eq!(moved.path, after);
         assert_eq!(recorded.metadata["prior_state"]["path"], attached.path);
@@ -255,6 +265,263 @@ mod tests {
         assert!(attached.is_trusted, "attaching a folder trusts it");
         assert_eq!(trusted.metadata["prior_state"]["is_trusted"], true);
         assert_eq!(trusted.metadata["new_state"]["is_trusted"], false);
+    }
+
+    fn workspace_request(path: &std::path::Path) -> CreateWorkspaceAttachmentRequest {
+        CreateWorkspaceAttachmentRequest {
+            path: path.to_string_lossy().into_owned(),
+            label: None,
+            set_as_default: true,
+            active_session_id: None,
+            permissions: vec!["read".into()],
+        }
+    }
+
+    async fn workspace_session(storage: &SqliteStorage, topic_id: Uuid) -> Uuid {
+        storage
+            .create_session(NewSession {
+                topic_id,
+                agent_id: "agent".into(),
+                origin: SessionOrigin::Direct,
+                metadata: None,
+                active_workspace_attachment_id: None,
+            })
+            .await
+            .unwrap()
+            .id
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn workspace_attach_refuses_missing_and_foreign_sessions_without_changes() {
+        let (service, storage, topic_id) = make_workspace_service().await;
+        let existing = tempfile::tempdir().unwrap();
+        let candidate = tempfile::tempdir().unwrap();
+        let other_topic = storage
+            .create(NewTopic {
+                name: "Other".into(),
+                slug: TopicSlug::new("other").unwrap(),
+            })
+            .await
+            .unwrap();
+        let foreign_session = workspace_session(&storage, other_topic.id).await;
+        let original = service
+            .attach_workspace(topic_id, workspace_request(existing.path()))
+            .await
+            .unwrap();
+        let missing_session = Uuid::new_v4();
+
+        for session in [missing_session, foreign_session] {
+            let mut request = workspace_request(candidate.path());
+            request.active_session_id = Some(session);
+            let error = service
+                .attach_workspace(topic_id, request)
+                .await
+                .unwrap_err();
+            if session == missing_session {
+                assert!(
+                    matches!(error, GatewayError::ConversationNotFound { id } if id == session)
+                );
+            } else {
+                assert!(
+                    matches!(error, GatewayError::ValidationError(message) if message.contains("does not belong to topic"))
+                );
+            }
+            let attached = storage
+                .list_workspace_attachments_by_topic(topic_id)
+                .await
+                .unwrap();
+            assert_eq!(attached.len(), 1);
+            assert_eq!(attached[0].id, original.id);
+            assert!(attached[0].is_default);
+            assert_eq!(storage.list_audit_events().await.unwrap().len(), 1);
+        }
+        assert_eq!(
+            storage
+                .get_session(foreign_session)
+                .await
+                .unwrap()
+                .unwrap()
+                .active_workspace_attachment_id,
+            None,
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn audit_insert_failure_rolls_back_every_workspace_operation() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("store.sqlite3");
+        let storage = Arc::new(SqliteStorage::open(&database).unwrap());
+        let (state, topic_id) = workspace_state(&storage).await;
+        let service = WorkspaceAttachmentService::from_state(state);
+        let original_dir = tempfile::tempdir().unwrap();
+        let candidate = tempfile::tempdir().unwrap();
+        let session_id = workspace_session(&storage, topic_id).await;
+        let mut original_request = workspace_request(original_dir.path());
+        original_request.active_session_id = Some(session_id);
+        let original = service
+            .attach_workspace(topic_id, original_request)
+            .await
+            .unwrap();
+        assert!(original.is_default);
+        assert_eq!(
+            storage
+                .get_session(session_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .active_workspace_attachment_id,
+            Some(original.id),
+        );
+
+        let snapshots =
+            |rows: Vec<swage_storage::WorkspaceAttachment>| serde_json::to_value(rows).unwrap();
+        let before = snapshots(
+            storage
+                .list_workspace_attachments_by_topic(topic_id)
+                .await
+                .unwrap(),
+        );
+        storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "CREATE TEMP TRIGGER refuse_workspace_audit BEFORE INSERT ON audit_events
+                 WHEN NEW.entity_kind = 'workspace_attachment'
+                 BEGIN SELECT RAISE(ABORT, 'workspace audit unavailable'); END;",
+                )
+            })
+            .await
+            .unwrap();
+
+        let mut request = workspace_request(candidate.path());
+        request.active_session_id = Some(session_id);
+        let rejected = [
+            service
+                .attach_workspace(topic_id, request)
+                .await
+                .map(|_| ()),
+            service
+                .set_trust(
+                    topic_id,
+                    original.id,
+                    UpdateWorkspaceTrustRequest { is_trusted: false },
+                )
+                .await
+                .map(|_| ()),
+            service
+                .relink_workspace(
+                    topic_id,
+                    original.id,
+                    RelinkWorkspaceAttachmentRequest {
+                        path: candidate.path().to_string_lossy().into_owned(),
+                    },
+                )
+                .await
+                .map(|_| ()),
+            service.detach_workspace(topic_id, original.id).await,
+        ];
+        for result in rejected {
+            assert!(matches!(
+                result,
+                Err(GatewayError::Storage(StorageError::QueryFailed(message)))
+                    if message.contains("workspace audit unavailable")
+            ));
+        }
+        drop(service);
+        drop(storage);
+
+        let reopened = SqliteStorage::open(&database).unwrap();
+        assert_eq!(
+            snapshots(
+                reopened
+                    .list_workspace_attachments_by_topic(topic_id)
+                    .await
+                    .unwrap()
+            ),
+            before
+        );
+        assert_eq!(
+            reopened
+                .get_session(session_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .active_workspace_attachment_id,
+            Some(original.id),
+        );
+        let events = reopened.list_audit_events().await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].metadata["action"], "attach_workspace");
+        assert_eq!(events[0].metadata["new_state"], before[0]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_workspace_changes_record_the_state_each_replaced() {
+        let (service, storage, topic_id) = make_workspace_service().await;
+        let original = tempfile::tempdir().unwrap();
+        let moved = tempfile::tempdir().unwrap();
+        let attached = service
+            .attach_workspace(topic_id, workspace_request(original.path()))
+            .await
+            .unwrap();
+
+        let (trust, relink) = tokio::join!(
+            service.set_trust(
+                topic_id,
+                attached.id,
+                UpdateWorkspaceTrustRequest { is_trusted: false }
+            ),
+            service.relink_workspace(
+                topic_id,
+                attached.id,
+                RelinkWorkspaceAttachmentRequest {
+                    path: moved.path().to_string_lossy().into_owned(),
+                }
+            )
+        );
+        trust.unwrap();
+        relink.unwrap();
+
+        let (first, second) = tokio::join!(
+            service.detach_workspace(topic_id, attached.id),
+            service.detach_workspace(topic_id, attached.id)
+        );
+        let refused = match (first, second) {
+            (Ok(()), Err(error)) | (Err(error), Ok(())) => error,
+            other => panic!("expected one detach, got {other:?}"),
+        };
+        assert!(
+            matches!(refused, GatewayError::ValidationError(message) if message.contains("not found"))
+        );
+
+        let events = storage.list_audit_events().await.unwrap();
+        let snapshot = |action: &str| {
+            &events
+                .iter()
+                .find(|event| event.metadata["action"] == action)
+                .unwrap()
+                .metadata
+        };
+        assert_eq!(events.len(), 4);
+        let attach = snapshot("attach_workspace");
+        let trust = snapshot("set_workspace_trust");
+        let relink = snapshot("relink_workspace");
+        let detach = snapshot("detach_workspace");
+        let (first, second) = if trust["prior_state"] == attach["new_state"] {
+            (trust, relink)
+        } else {
+            (relink, trust)
+        };
+        assert_eq!(first["prior_state"], attach["new_state"]);
+        assert_eq!(second["prior_state"], first["new_state"]);
+        assert_eq!(detach["prior_state"], second["new_state"]);
+        assert!(detach["new_state"].is_null());
+        assert!(
+            storage
+                .get_workspace_attachment(attached.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

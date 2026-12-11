@@ -256,6 +256,7 @@ const serverEventKinds = {
   approval_decision_error: true,
   message_queued: true,
   queue_drained: true,
+  queue_restored: true,
   queued_message_sent: true,
   request_recorded: true,
   turn_failed: true,

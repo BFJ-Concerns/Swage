@@ -18,11 +18,16 @@ use swage_config::{
 use swage_core::ScopeLocation;
 
 use super::super::carry::Failure;
-use super::{DataRoot, Step};
+use super::{DataRoot, RenamedColumn, Step};
 use crate::WorkflowRunModels;
 
 pub(super) const STEP: Step = Step {
     from_data_root: Some(key_chosen_models),
+    renamed_columns: &[RenamedColumn {
+        table: "turn_queue",
+        column: "own_turn",
+        was: "unattended_only",
+    }],
     ..Step::BY_NAME
 };
 
@@ -256,6 +261,8 @@ mod tests {
         VALUES ('thread-1', 'session-1', 'agent-1', '2026-12-01T09:01:00Z', '2026-12-01T09:01:00Z');
         INSERT INTO turns (id, thread_id, agent_id, state, created_at)
         VALUES ('turn-1', 'thread-1', 'agent-1', 'pending', '2026-12-01T09:02:00Z');
+        INSERT INTO turn_queue (id, session_id, thread_id, seq, origin, content, created_at, attended, unattended_only)
+        VALUES ('queued-1', 'session-1', 'thread-1', 0, 'user', 'waiting', '2026-12-01T09:03:00Z', 0, 1);
     ";
 
     /// The data root 0.0.2 left: the installation offers two models that
@@ -401,7 +408,7 @@ mod tests {
         let storage = SqliteStorage::open_in_data_root(&path, &AsReleaseLeftIt)
             .expect("a 0.0.2 store carries forward and opens");
 
-        let (topics, turn_thread, choices, recorded) = storage
+        let (topics, turn_thread, own_turn, choices, recorded) = storage
             .with_conn(|conn| {
                 let column = |query: &str| {
                     conn.prepare(query)?
@@ -416,6 +423,11 @@ mod tests {
                         "SELECT thread_id FROM turns WHERE id = 'turn-1'",
                         [],
                         |row| row.get::<_, String>(0),
+                    )?,
+                    conn.query_row(
+                        "SELECT own_turn FROM turn_queue WHERE id = 'queued-1'",
+                        [],
+                        |row| row.get::<_, bool>(0),
                     )?,
                     column(
                         "SELECT id || ': ' || coalesce(selected_model_id, '-')
@@ -436,6 +448,7 @@ mod tests {
             "the general topic is carried and not seeded again"
         );
         assert_eq!(turn_thread, "thread-1");
+        assert!(own_turn);
         assert_eq!(
             choices,
             [
