@@ -11,6 +11,15 @@
 //! system, the request is sent by [`swage_provider::TranslatedProvider`]
 //! under the turn's cancellation, and the body sent is the one recorded.
 //!
+//! A provider is built for one model of the catalogue, and its adapter
+//! translates under the settings saved for that model's catalogue key:
+//! the key goes into [`PluginEndpointTranslator::new`] from the route the
+//! provider is built for, each round binds it, and the round's `request`
+//! and `reply` translations are both given it. The endpoint's own name for
+//! the model plays no part in that. Listing an endpoint's models
+//! ([`discover_models`]) is for no model, and the adapter is given each
+//! section's shared values there.
+//!
 //! Each round binds the route and both translations to one serving
 //! revision. Upgrades, isolate restarts and enablement changes are read
 //! at admission to the next round. Enablement is read for the topic of the
@@ -24,7 +33,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::Value;
 use swage_core::{CompletionRequest, ProviderError};
-use swage_plugin::{PluginError, PluginHost, PluginRuntime, ProviderDeclaration};
+use swage_plugin::{AdapterRound, PluginError, PluginHost, PluginRuntime, ProviderDeclaration};
 use swage_protocol::client::settings::DiscoveredModel;
 use swage_protocol::plugin::provider::ProviderReply;
 use swage_provider::{EndpointRound, EndpointTranslator};
@@ -202,6 +211,8 @@ pub(crate) struct PluginEndpointTranslator {
     plugins: Arc<PluginService>,
     storage: Arc<dyn Storage>,
     adapter: AdapterRef,
+    /// The catalogue key of the model the provider is built for.
+    model_key: String,
     experimentation: ExperimentationConfig,
     topic_config: Option<TopicExperimentation>,
     invocations: PluginInvocations,
@@ -239,9 +250,12 @@ impl TopicExperimentation {
 }
 
 impl PluginEndpointTranslator {
+    /// The translator of the provider built for the catalogue model
+    /// `model_key`, whose saved settings its rounds are translated under.
     pub(crate) fn new(
         state: &crate::state::AppState,
         adapter: AdapterRef,
+        model_key: &str,
         config: &swage_config::ResolvedConfig,
         resolve_topic: bool,
     ) -> Self {
@@ -258,6 +272,7 @@ impl PluginEndpointTranslator {
             plugins: Arc::clone(&state.plugins),
             storage: Arc::clone(&state.storage),
             adapter,
+            model_key: model_key.to_owned(),
             experimentation: config.experimentation.clone(),
             topic_config,
             invocations: state.plugin_invocations.clone(),
@@ -300,7 +315,10 @@ impl EndpointTranslator for PluginEndpointTranslator {
                 swage_provider::attribution::current_attribution(),
             )
             .await?;
-        Ok(Arc::new(adapter))
+        Ok(Arc::new(ServingRound {
+            adapter,
+            model_key: self.model_key.clone(),
+        }))
     }
 }
 
@@ -314,6 +332,7 @@ impl ServingAdapter {
             .begin(&self.owner, self.revision, self.session_id)
             .map_err(|error| ProviderError::ProviderAnomaly(error.message))?;
         Ok(Some(Arc::new(SecretOnlyHost {
+            delivered_values: None,
             storage: self.storage.clone(),
             lifetime,
         })))
@@ -348,10 +367,28 @@ impl ServingAdapter {
     }
 }
 
+/// A serving adapter bound to one completion round: the catalogue model
+/// the round is for, whose saved settings both translations are given.
+/// Listing an endpoint's models uses the [`ServingAdapter`] alone, since no
+/// model is selected there.
+struct ServingRound {
+    adapter: ServingAdapter,
+    model_key: String,
+}
+
+impl ServingRound {
+    fn round(&self) -> AdapterRound<'_> {
+        AdapterRound {
+            provider: &self.adapter.declaration.name,
+            catalogue_key: &self.model_key,
+        }
+    }
+}
+
 #[async_trait]
-impl EndpointRound for ServingAdapter {
+impl EndpointRound for ServingRound {
     fn completion_path(&self) -> &str {
-        &self.declaration.completion_path
+        &self.adapter.declaration.completion_path
     }
 
     async fn prepare(
@@ -359,24 +396,26 @@ impl EndpointRound for ServingAdapter {
         default_model: &str,
         request: &CompletionRequest,
     ) -> Result<Value, ProviderError> {
-        match self
+        let adapter = &self.adapter;
+        match adapter
             .runtime
-            .provider_request(&self.declaration.name, default_model, request, self.host()?)
+            .provider_request(self.round(), default_model, request, adapter.host()?)
             .await
         {
             Ok(body) => Ok(body),
-            Err(error) => Err(self.failed("prepare the request", error).await),
+            Err(error) => Err(adapter.failed("prepare the request", error).await),
         }
     }
 
     async fn read_reply(&self, answer: &Value) -> Result<ProviderReply, ProviderError> {
-        match self
+        let adapter = &self.adapter;
+        match adapter
             .runtime
-            .provider_reply(&self.declaration.name, answer, self.host()?)
+            .provider_reply(self.round(), answer, adapter.host()?)
             .await
         {
             Ok(reply) => Ok(reply),
-            Err(error) => Err(self.failed("read the reply", error).await),
+            Err(error) => Err(adapter.failed("read the reply", error).await),
         }
     }
 }
@@ -384,7 +423,9 @@ impl EndpointRound for ServingAdapter {
 /// The models the endpoint lists, read through the plugin's adapter: GET
 /// the declared listing route under `base_url`, with the provider's
 /// credential where it has one and through what stands around the
-/// install's provider calls, and hand the document to the isolate.
+/// install's provider calls, and hand the document to the isolate. No
+/// model is selected while an endpoint is listed, so the adapter reads the
+/// listing under each settings section's shared values.
 pub async fn discover_models(
     state: &crate::state::AppState,
     provider_id: &str,
@@ -410,7 +451,11 @@ pub async fn discover_models(
     );
     let wrapper = state.provider_call_wrapper();
     let client = swage_provider::http::build_client_for(&url, || {
-        swage_provider::http::under_wrapper(wrapper.as_ref(), reqwest::Client::builder())
+        swage_provider::http::under_wrapper(
+            wrapper.as_ref(),
+            reqwest::Client::builder(),
+            reqwest::redirect::Policy::default(),
+        )
     })
     .map_err(|reason| ProviderError::ClientUnavailable {
         provider: serving.declaration.name.clone(),
@@ -420,20 +465,19 @@ pub async fn discover_models(
     if let Some(key) = api_key {
         get = get.bearer_auth(key);
     }
-    let response = swage_provider::call_wrapper::send(wrapper.as_ref(), provider_id, get).await?;
+    let response =
+        swage_provider::call_wrapper::send(wrapper.as_ref(), provider_id, base_url, get).await?;
     let status = response.status();
     if !status.is_success() {
         return Err(ProviderError::HttpError {
             status: status.as_u16(),
-            body: swage_provider::http::failure_text(response).await?,
+            body: swage_provider::http::failure_text(response, base_url).await?,
         });
     }
-    let listing: Value = response.json().await.map_err(|error| {
-        swage_provider::call_wrapper::stopped_in(&error).map_or_else(
-            || ProviderError::InvalidResponse(format!("the model listing was not JSON: {error}")),
-            Into::into,
-        )
-    })?;
+    let listing: Value = swage_provider::http::reply_json(response, base_url, |error| {
+        ProviderError::InvalidResponse(format!("the model listing was not JSON: {error}"))
+    })
+    .await?;
     match serving
         .runtime
         .provider_models(&serving.declaration.name, &listing, serving.host()?)

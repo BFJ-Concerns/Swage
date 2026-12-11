@@ -3536,6 +3536,7 @@ name = "swage-plugin"
 version = "0.0.4"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "serde",
  "serde_json",
  "swage-core",
@@ -3573,6 +3574,7 @@ dependencies = [
  "futures",
  "http",
  "mime_guess",
+ "percent-encoding",
  "rand 0.10.2",
  "reqwest",
  "serde",
@@ -3583,6 +3585,9 @@ dependencies = [
  "swage-protocol",
  "thiserror",
  "tokio",
+ "tokio-util",
+ "tower-layer",
+ "tower-service",
  "tracing",
  "url",
  "uuid",

@@ -179,12 +179,20 @@ pub(super) async fn settle_turn_dispatcher(
                     )));
                 }
                 outcome @ (SandboxDegradationApproval::Interrupted
+                | SandboxDegradationApproval::Shutdown
                 | SandboxDegradationApproval::Cancelled) => {
                     let timeout_reason =
                         "Turn interrupted because approval to run without the sandbox timed out.";
+                    let shutdown = matches!(outcome, SandboxDegradationApproval::Shutdown)
+                        || state.shutdown_signal.is_cancelled();
                     let (ending, reason) =
                         if matches!(outcome, SandboxDegradationApproval::Cancelled) {
                             (TurnState::Cancelled, None)
+                        } else if shutdown {
+                            (
+                                TurnState::Interrupted,
+                                Some(crate::shutdown::TURN_SHUTDOWN_REASON),
+                            )
                         } else {
                             (TurnState::Interrupted, Some(timeout_reason))
                         };
@@ -194,12 +202,23 @@ pub(super) async fn settle_turn_dispatcher(
                     if let Some(turn) = recorded {
                         let event = match turn.state {
                             TurnState::Interrupted => {
-                                let message = turn
-                                    .failure_message
-                                    .unwrap_or_else(|| timeout_reason.into());
+                                let shutdown = shutdown
+                                    || turn.failure_message.as_deref()
+                                        == Some(crate::shutdown::TURN_SHUTDOWN_REASON);
+                                let (code, fallback) = if shutdown {
+                                    ("gateway_shutdown", crate::shutdown::TURN_SHUTDOWN_REASON)
+                                } else {
+                                    ("approval_timeout", timeout_reason)
+                                };
+                                let message =
+                                    turn.failure_message.unwrap_or_else(|| fallback.into());
+                                state
+                                    .storage
+                                    .record_turn_failure_message(prepared_turn_id, &message)
+                                    .await?;
                                 Some(ServerEvent::TurnInterrupted {
                                     turn_id: prepared_turn_id,
-                                    code: "approval_timeout".into(),
+                                    code: code.into(),
                                     message,
                                 })
                             }

@@ -920,6 +920,19 @@ describe("SettingsPage", () => {
     expect(pluginsApi.readPluginListing).toHaveBeenCalledTimes(1);
   });
 
+  it("shows the placement path before the first wrapper is placed", async () => {
+    vi.mocked(pluginsApi.readPluginListing).mockResolvedValueOnce(listing([], {
+      file: "/home/person/.swage/provider-calls.toml",
+      wrappers: [],
+    }));
+    component = mount(SettingsPage, { target: document.body, props: { tab: "providers" } });
+    await flushUi();
+    const placement = document.querySelector('[aria-label="Around every provider call"]');
+    expect(placement?.textContent).toContain("No provider call wrappers placed");
+    expect(placement?.textContent).toContain("/home/person/.swage/provider-calls.toml");
+    expect(placement?.textContent).toContain("restart Swage");
+  });
+
   it("says what stands around provider calls is unknown where the listing fails, and reads it again", async () => {
     vi.mocked(pluginsApi.readPluginListing).mockRejectedValueOnce(new Error("503 Service Unavailable"))
       .mockResolvedValue(listing([], {

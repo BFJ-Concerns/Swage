@@ -715,7 +715,7 @@ async fn record_body_visit(
             })
         })
         .map_err(|error| crate::turn_graph::steps::StepFailure::host(error.to_string()));
-    crate::turn_graph::steps::record_step(
+    let _ = crate::turn_graph::steps::record_step(
         state,
         crate::turn_graph::execution::StepInvocation {
             graph_revision: graph.revision,

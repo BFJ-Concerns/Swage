@@ -4,6 +4,17 @@ All notable changes to Swage are documented in this file.
 
 ## Unreleased
 
+### Before upgrading
+
+- Tool-result images saved by delegated sessions in a shared output
+  directory on 0.0.2, 0.0.3 or a 0.0.4 release that uses shared output
+  are replayed as text references. The files stay on disk. Swage cannot
+  tell which session owns each file in the shared directory.
+- A provider-call wrapper that returns a body rewrite carrying a secret
+  value delivered to that invocation is now refused and stops the call,
+  where 0.0.3 masked the value in place. Review any placed wrapper that
+  injects delivered secrets into request bodies rather than headers.
+
 ### Added
 
 - **Settings → Accessibility**, kept in the browser: movement on, off or
@@ -405,6 +416,16 @@ All notable changes to Swage are documented in this file.
   failure. A restart through a systemd service waits for a gateway still
   rebuilding its store, however long that takes, rather than report a
   failure while it goes on.
+- The data root a gateway holds is the directory a start opened, not
+  whatever its path later names. `swage gateway start` resolves the links
+  in the path once and holds that directory; `swage gateway restart` of a
+  standalone gateway starts the next gateway on the directory the running
+  one holds, and is refused, with the gateway left running, where no
+  gateway holds the directory the path names. A gateway from 0.0.2 or
+  earlier holds nothing: stop it and start it again rather than restart it.
+- A plugin's provider adapter is given the settings saved for the model a
+  round is for in both `request` and `reply`, where a settings section
+  varies by model; `models` is still given the section defaults.
 - The built-in browser offers three tools. `browser_act` handles clicks,
   typing, selections and scrolling alongside `browser_navigate` and
   `browser_snapshot`. Explicit grants and approval settings use
@@ -481,6 +502,10 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
+- A turn that composes its context with a named JavaScript assembly no
+  longer risks aborting the gateway with `Check failed: IsOnCentralStack()`.
+  The script runs on a thread of its own, so the JavaScript engine has its
+  whole stack however deep in a turn the assembly is reached.
 - A detached delegation's result reaches its parent's conversation as soon
   as the parent can be told, instead of waiting for the conversation's next
   turn. One that ends while the parent is working, a delegated child

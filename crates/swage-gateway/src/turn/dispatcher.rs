@@ -731,11 +731,22 @@ pub(crate) fn private_path_covering(path: &Path, roots: &PolicyRoots) -> Option<
 /// private paths and the gateway's data root (unless a grant names it),
 /// writes the workspace as its grant allows, the workspace's git metadata,
 /// the shared caches, temporary space and any attachment granted write.
+#[cfg(test)]
 pub(crate) fn build_sandbox_config(
+    agent_config: &AgentConfig,
+    policy: Option<&TrustedWorkspacePolicy>,
+    roots: &PolicyRoots,
+    config: &swage_config::ResolvedConfig,
+) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
+    build_sandbox_config_with_placement(agent_config, policy, roots, config, None)
+}
+
+pub(super) fn build_sandbox_config_with_placement(
     agent_config: &AgentConfig,
     workspace_policy: Option<&TrustedWorkspacePolicy>,
     roots: &PolicyRoots,
     config: &swage_config::ResolvedConfig,
+    held_placement: Option<&swage_sandbox::HeldFile>,
 ) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
     let working_directory = sandbox_path(&agent_config.working_directory);
     let host_network = config.sandbox.network == swage_config::SandboxNetwork::Open;
@@ -913,25 +924,16 @@ pub(crate) fn build_sandbox_config(
     if shipped_skills.is_dir() {
         builder = builder.read_only_path(sandbox_path(&shipped_skills));
     }
-    // What stands around provider calls is placed only by the person at the
-    // machine: a grant that reaches the file, the data root's included,
-    // shows it read-only. The mount over the file is what holds its entry,
-    // so where nothing can be held there — the file is missing, or is not
-    // a regular file with one name — a command the grant would let make or
-    // reach it is not started.
+    // A write grant reaching the placement needs a read-only mount over
+    // its entry. The running gateway holds the file it read at startup.
     let placement = swage_config::ProviderCallPlacement::path(&roots.data_root);
-    if matches!(
-        authority.resolve(&placement, LocationAccess::Write),
-        LocationDecision::Granted(_)
-    ) {
-        if let Err(reason) = swage_config::ProviderCallPlacement::holdable(&roots.data_root) {
-            return Err(swage_core::SandboxError::SpawnFailed {
-                message: format!(
-                    "this command is granted the data root, and {reason}; until then no command granted it is started"
-                ),
-            });
+    let placement_path = held_placement.map_or(placement.as_path(), swage_sandbox::HeldFile::path);
+    if authority.sandbox_access(placement_path, preset) == Some(LocationAccess::Write) {
+        if held_placement.is_none() {
+            swage_config::ProviderCallPlacement::holdable(&roots.data_root)
+                .map_err(|message| swage_core::SandboxError::SpawnFailed { message })?;
         }
-        builder = builder.read_only_path(sandbox_path(&placement));
+        builder = builder.read_only_path(placement_path);
     }
     let mut policy = builder
         .build()
@@ -1340,10 +1342,11 @@ impl Sandbox for PolicyEnforcingTestSandbox {
         Ok(())
     }
 
-    async fn execute_tool(
+    async fn execute_tool_with_stop(
         &self,
         tool_name: &str,
         params: serde_json::Value,
+        _stop: Option<&swage_tool::call_stop::CallStop>,
     ) -> Result<swage_sandbox::ToolCallResult, swage_core::SandboxError> {
         let path = params
             .get("path")

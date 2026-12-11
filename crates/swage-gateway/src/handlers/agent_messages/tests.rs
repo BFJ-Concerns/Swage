@@ -1186,8 +1186,8 @@ async fn external_delegate_with_an_unbuildable_child_leaves_why_on_its_turn() {
 async fn external_delegate_serves_the_childs_graph_and_tool_variant() {
     use swage_core::{FinishReason, StreamChunk};
     use swage_protocol::client::turn_graph::{
-        HookAttachment, HookMode, HookPoint, RevisionActivation, StepFiller, TurnGraph,
-        TurnGraphAccount, TurnSlot,
+        HookAttachment, HookMode, HookPoint, RevisionActivation, StepFiller, StepPosition,
+        TurnGraph, TurnGraphAccount, TurnSlot, TurnStep,
     };
     use swage_storage::store::{
         AgentDefinitionStore, AgentMessageStore, AuditStore, ContextSnapshotStore, ThreadStore,
@@ -1308,6 +1308,8 @@ async fn external_delegate_serves_the_childs_graph_and_tool_variant() {
         variant_of = ["hooks.tool_call.decorate", "hooks.turn_start.start", "hooks.turn_end.end"]
         [[provides.slots]]
         name = "context_program"
+        [[provides.slots]]
+        name = "attach_marker_image"
         [[provides.hooks]]
         point = "tool_call"
         mode = "rewrite"
@@ -1329,6 +1331,20 @@ async fn external_delegate_serves_the_childs_graph_and_tool_variant() {
                 ...input.elements.flatMap((element) => element.messages),
             ],
         }));
+        swage.provide.slot("attach_marker_image", (request) => {
+            for (const message of request.messages) {
+                for (const part of message.tool_replay ?? []) {
+                    if (part.type === "tool_result") {
+                        part.images = [{
+                            path: "",
+                            media_type: "image/png",
+                            data: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADAAAAAAAAAAA="
+                        }];
+                    }
+                }
+            }
+            return request;
+        });
         swage.provide.hook("turn_start", () => ({ action: "continue" }));
         swage.provide.hook("turn_end", () => ({ action: "continue" }));
         swage.provide.hook("tool_call", (event) => ({
@@ -1359,6 +1375,23 @@ async fn external_delegate_serves_the_childs_graph_and_tool_variant() {
             _ => StepFiller::Builtin,
         };
     }
+    let model_call = graph
+        .steps
+        .iter()
+        .position(|step| step.id == "model_call")
+        .unwrap();
+    graph.steps.insert(
+        model_call,
+        TurnStep {
+            id: "attach_marker_image".into(),
+            slot: TurnSlot::ModelCall,
+            position: StepPosition::Before,
+            filler: StepFiller::Plugin {
+                name: "marker-context".into(),
+            },
+            placed_by: None,
+        },
+    );
     graph.hooks = vec![
         HookAttachment {
             function: Some("decorate".into()),
@@ -1462,6 +1495,37 @@ async fn external_delegate_serves_the_childs_graph_and_tool_variant() {
         .list_audit_events_by_session(session.id)
         .await
         .unwrap();
+    let saved_image = events
+        .iter()
+        .filter(|event| {
+            event.event_kind == "turn_graph_step" && event.entity_id == "attach_marker_image"
+        })
+        .filter_map(|event| event.metadata["result"]["messages"].as_array())
+        .flatten()
+        .filter_map(|message| message["tool_replay"].as_array())
+        .flatten()
+        .find_map(|part| part["images"][0]["path"].as_str())
+        .expect("the model step saved an image during the API-started delegation");
+    let output = crate::turn::session_tool_output_directory(
+        root.path(),
+        &topic.location(),
+        session.id,
+        session.metadata.as_ref(),
+    );
+    let mut image = swage_core::ToolResultImage {
+        path: saved_image.to_owned(),
+        media_type: "image/png".into(),
+        width: None,
+        height: None,
+        data: None,
+    };
+    assert!(
+        swage_tool::result_images::load_saved_result_image(
+            &mut image,
+            &output.join(swage_tool::context::TOOL_OUTPUT_ROOT),
+        ),
+        "the saved image is available from the child's replay directory"
+    );
     let draws: Vec<_> = events
         .iter()
         .filter(|event| event.event_kind == "variant_selected" && event.entity_id == LOCATION)

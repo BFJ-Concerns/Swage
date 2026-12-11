@@ -272,6 +272,7 @@
             </div>
           </header>
 
+          {#if !selected.provides.provider_wrappers?.length}
           <div class="enablement" aria-label="Where the plugin is enabled">
             <label class="check">
               <input
@@ -297,6 +298,7 @@
             {/if}
           </div>
 
+          {/if}
           {#each selected.provides.settings_sections ?? [] as section (`${selected.name}:${selected.revision}:${section.name}`)}
             {#if section.varies_by === "model"}
               <ScopedPluginSettings plugin={selected.name} {section} keys={Object.keys(models).sort()} />
@@ -462,7 +464,7 @@
       </div>
     </div>
     <div class="setting">
-      <label class="setting-text" for="plugin-enable">Enable it for</label>
+      <label class="setting-text" for="plugin-enable">Enable turn functions for</label>
       <div class="setting-control">
         <select id="plugin-enable" class="input" bind:value={enableIn}>
           <option value="install">The whole install</option>

@@ -154,6 +154,7 @@ fn turn_request(
         existing_turn_id: None,
         effort: None,
         cancellation_token: CancellationToken::new(),
+        provider_withdrawal: None,
     }
 }
 

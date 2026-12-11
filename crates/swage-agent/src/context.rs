@@ -68,6 +68,10 @@ pub struct AgentToolContext {
     /// Clones of the context share it, so the dispatch that follows an
     /// approval reports into the admission the call is settled from.
     pub admission: swage_tool::admission::Admission,
+    /// The call's stop (`swage_tool::call_stop`). Clones of the context
+    /// share it, so whatever attends it under any dispatch of the call
+    /// hears the one stop its turn raises.
+    pub stop: swage_tool::call_stop::CallStop,
     pub agent_id: String,
     pub session_id: String,
     pub thread_id: Option<Uuid>,
@@ -98,6 +102,7 @@ impl AgentToolContext {
             execution_started: Default::default(),
             progress: Default::default(),
             admission: Default::default(),
+            stop: Default::default(),
             agent_id: agent_id.into(),
             session_id: session_id.into(),
             thread_id: None,
@@ -145,6 +150,10 @@ impl ToolContext for AgentToolContext {
 
     fn call_progress(&self) -> Option<&swage_tool::context::CallProgress> {
         Some(&self.progress)
+    }
+
+    fn call_stop(&self) -> Option<&swage_tool::call_stop::CallStop> {
+        Some(&self.stop)
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self

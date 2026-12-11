@@ -408,6 +408,7 @@ describe("PluginsPanel", () => {
     await vi.waitFor(() => expect(document.querySelector('[aria-label="sealing details"]')).not.toBeNull());
     expect(document.querySelector('[aria-label="Provider call wrappers"]')?.textContent).toContain("sealed");
     expect(document.querySelector('[aria-label="sealing details"]')?.textContent).toContain("provider-calls.toml");
+    expect(document.querySelector('[aria-label="sealing details"] [aria-label="Where the plugin is enabled"]')).toBeNull();
 
     const plainButton = Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.includes("plain"))!;
     flushSync(() => plainButton.click());

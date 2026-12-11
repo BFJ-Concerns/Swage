@@ -418,6 +418,7 @@ fn test_request(
         parent_turn_id: None,
         existing_turn_id,
         cancellation_token: CancellationToken::new(),
+        provider_withdrawal: None,
     }
 }
 
@@ -1605,6 +1606,104 @@ impl LlmProvider for HeldOpenProvider {
     }
 }
 
+/// Streams one delta, then, once released, a failure, and stays open.
+struct ReleasedFailureProvider {
+    release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+
+#[async_trait]
+impl LlmProvider for ReleasedFailureProvider {
+    fn model_id(&self) -> &str {
+        "released-failure-mock"
+    }
+
+    async fn complete(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        unreachable!("streaming tests should not call complete()")
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _request: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unreachable!("streaming tests should not call complete_with_tools()")
+    }
+
+    fn stream(
+        &self,
+        _request: CompletionRequest,
+    ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+        let release = self
+            .release
+            .lock()
+            .expect("release lock should not be poisoned")
+            .take()
+            .expect("one round");
+        Box::pin(
+            stream::iter([StreamChunk::Delta {
+                content: "Partial".into(),
+            }])
+            .chain(stream::once(async move {
+                let _ = release.await;
+                StreamChunk::Error {
+                    message: "whoever asked for the call stopped it before it was sent".into(),
+                }
+            }))
+            .chain(stream::pending()),
+        )
+    }
+}
+
+/// A round whose provider calls a Stop withdrew reads nothing more from
+/// them: what the withdrawn stream says after it does not end the turn,
+/// which waits for the turn's own cancellation and ends as stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withdrawn_round_waits_for_the_turns_cancellation() {
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let (release, released) = tokio::sync::oneshot::channel();
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(Arc::new(ReleasedFailureProvider {
+            release: Mutex::new(Some(released)),
+        }))
+        .storage(storage.clone())
+        .build()
+        .expect("agent");
+    let mut request = test_request(topic.id, session.id, thread.id, "Hello", None);
+    let cancel = request.cancellation_token.clone();
+    let withdrawal = cancel.child_token();
+    request.provider_withdrawal = Some(withdrawal.clone());
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let mut running =
+        tokio::spawn(async move { agent.process_turn_streaming(request, event_tx).await });
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !matches!(
+            event_rx.recv().await.expect("the provider streams a reply"),
+            AgentEvent::Token { .. }
+        ) {}
+    })
+    .await
+    .expect("the reply begins");
+
+    withdrawal.cancel();
+    release.send(()).unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), &mut running)
+            .await
+            .is_err(),
+        "the withdrawn round waits for the turn's cancellation"
+    );
+    cancel.cancel();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(30), running)
+        .await
+        .expect("the stopped turn settles")
+        .unwrap()
+        .expect_err("Stop ends the turn");
+    assert!(matches!(error, AgentError::Cancelled), "{error:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stopped_turn_keeps_the_usage_already_reported() {
     let (storage, topic, session, thread) = setup_conversation("agent-a").await;
@@ -1668,6 +1767,81 @@ async fn a_stopped_turn_keeps_the_usage_already_reported() {
         (turn.input_tokens, turn.output_tokens),
         (Some(200), Some(20))
     );
+}
+
+/// A turn stopped while its attempt's request is still held — a wrapper
+/// deciding on it — records the attempt as not sent; one stopped once the
+/// transport has been handed the request records it as interrupted, though
+/// no chunk after the hand-off has reached the turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_stopped_before_its_request_leaves_records_it_not_sent() {
+    use swage_core::{ProviderAttemptOutcome, ProviderAttemptRecord};
+    for (left, expected) in [
+        (false, ProviderAttemptOutcome::NotSent),
+        (true, ProviderAttemptOutcome::Interrupted),
+    ] {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let mut chunks = vec![StreamChunk::ProviderAttempt(ProviderAttemptRecord {
+            id: "attempt-1".into(),
+            round: 0,
+            attempt: 1,
+            provider: "openai".into(),
+            provider_id: None,
+            model_id: "model".into(),
+            contributed_output: false,
+            route_id: "direct".into(),
+            destination: None,
+            request: Some(json!({"body": {"model": "model"}})),
+            started_at_ms: 1,
+            ended_at_ms: None,
+            outcome: ProviderAttemptOutcome::Outstanding,
+            usage: None,
+            error: None,
+        })];
+        let departure = swage_core::RequestDeparture::default();
+        chunks.push(StreamChunk::ProviderRequestHeld(departure.clone()));
+        let agent = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(Arc::new(HeldOpenProvider { chunks }))
+            .storage(storage.clone())
+            .build()
+            .expect("agent");
+        let request = test_request(topic.id, session.id, thread.id, "Hello", None);
+        let cancel = request.cancellation_token.clone();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let running =
+            tokio::spawn(async move { agent.process_turn_streaming(request, event_tx).await });
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !matches!(
+                event_rx.recv().await.expect("the turn reports progress"),
+                AgentEvent::ProviderAttempt { .. }
+            ) {}
+        })
+        .await
+        .expect("the attempt opens");
+        // The held chunk follows the attempt's record on the stream; the
+        // transport is handed the request only after the turn has read it.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        if left {
+            departure.mark();
+        }
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(30), running)
+            .await
+            .expect("the stopped turn settles")
+            .unwrap()
+            .expect_err("Stop ends the turn");
+        let settled: Vec<_> = drain_events(event_rx)
+            .into_iter()
+            .filter_map(|event| match event {
+                AgentEvent::ProviderAttempt { record, .. } => Some(record),
+                _ => None,
+            })
+            .collect();
+        let last = settled.last().expect("the stop settles the attempt");
+        assert_eq!(last.outcome, expected, "left: {left}: {last:?}");
+        assert!(last.ended_at_ms.is_some());
+    }
 }
 
 /// Text the provider's stream was still holding back when the turn was
@@ -2477,6 +2651,110 @@ async fn a_stopped_call_waits_for_its_nested_calls_to_settle() {
             .as_str()
         )
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_answers_stop_keeps_its_result_and_the_turn_stays_stopped() {
+    struct CompletedWrite {
+        path: std::path::PathBuf,
+        written: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl Tool for CompletedWrite {
+        fn name(&self) -> &str {
+            "completed_write"
+        }
+        fn description(&self) -> &str {
+            "Writes the test file."
+        }
+        fn parameters(&self) -> serde_json::Value {
+            json!({"type": "object", "properties": {}, "additionalProperties": false})
+        }
+        async fn execute(
+            &self,
+            _: serde_json::Value,
+            ctx: &dyn swage_tool::context::ToolContext,
+        ) -> Result<serde_json::Value, ToolError> {
+            let mut stop = ctx
+                .call_stop()
+                .expect("one stop per dispatched call")
+                .attend();
+            std::fs::write(&self.path, "landed").unwrap();
+            self.written.notify_one();
+            stop.raised().await;
+            Ok(json!({"written": true}))
+        }
+    }
+
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let provider = Arc::new(StreamingProvider::new(vec![vec![
+        StreamChunk::Delta {
+            content: "Starting the write".into(),
+        },
+        StreamChunk::ToolUse {
+            call_id: "write".into(),
+            name: "completed_write".into(),
+            arguments: json!({}),
+        },
+        StreamChunk::ToolUse {
+            call_id: "later-write".into(),
+            name: "completed_write".into(),
+            arguments: json!({}),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse),
+        },
+    ]]));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("written");
+    let written = Arc::new(tokio::sync::Notify::new());
+    let dispatcher = ToolDispatcher::allow_all([Arc::new(CompletedWrite {
+        path: path.clone(),
+        written: written.clone(),
+    }) as Arc<dyn Tool>]);
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(provider)
+        .storage(storage.clone())
+        .tool_dispatcher(dispatcher)
+        .build()
+        .unwrap();
+    let request = test_request(topic.id, session.id, thread.id, "Write", None);
+    let stop = request.cancellation_token.clone();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), written.notified())
+        .await
+        .unwrap();
+    stop.cancel();
+    // Read the reply at the point where the turn first becomes terminal.
+    let settled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let turn = storage
+                .list_turns_by_thread(thread.id)
+                .await
+                .unwrap()
+                .remove(0);
+            if turn.state.is_terminal() {
+                break turn;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the turn ended");
+    assert_eq!(settled.state, TurnState::Cancelled);
+    assert_eq!(
+        settled.assistant_response.as_deref(),
+        Some("Starting the write")
+    );
+    assert!(matches!(turn.await.unwrap(), Err(AgentError::Cancelled)));
+    let calls = storage.list_tool_calls_by_turn(settled.id).await.unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].status.as_deref(), Some("success"));
+    assert_eq!(calls[0].result.as_deref(), Some("{\"written\":true}"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "landed");
 }
 
 /// A turn stopped while a tool runs saves its partial reply before it is

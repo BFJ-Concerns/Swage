@@ -16,8 +16,9 @@ use swage_tool::context::ToolContext;
 use crate::tool::Tool;
 use crate::tool::exact_text_replacement::{ReplacementError, replace_exact_text};
 use crate::tool::workspace::{
-    FileContent, binary_size_description, location_approval_error, read_file_content,
-    require_workspace_write_access, resolve_context_path,
+    FileContent, WholeWrite, WriteOpening, binary_size_description, location_approval_error,
+    open_beneath_for_write, read_file_content, require_workspace_write_access,
+    resolve_context_path, write_whole,
 };
 
 // ---------------------------------------------------------------------------
@@ -154,6 +155,7 @@ impl Tool for FileEditTool {
 
             prepared.push(PreparedFileEdit {
                 requested_path: change.requested_path.clone(),
+                root: change.root.clone(),
                 resolved_path: change.resolved_path.clone(),
                 content,
                 edit_count: change.edits.len(),
@@ -162,11 +164,33 @@ impl Tool for FileEditTool {
             });
         }
 
+        // Every file is opened and checked before any is changed; then all
+        // are written together, which a Stop does not cut short.
+        let mut writes = Vec::with_capacity(prepared.len());
         for file in &prepared {
-            tokio::fs::write(&file.resolved_path, file.content.as_bytes())
-                .await
-                .map_err(|error| write_error(self.name(), &file.requested_path, error))?;
+            let failed = |error| write_error(self.name(), &file.requested_path, error);
+            let (root, path) = (file.root.clone(), file.resolved_path.clone());
+            let opened = tokio::task::spawn_blocking(move || {
+                open_beneath_for_write(&root, &path, WriteOpening::Existing)
+            })
+            .await
+            .unwrap_or_else(|error| Err(std::io::Error::other(error)))
+            .map_err(failed)?;
+            #[cfg(unix)]
+            super::workspace::require_open_file_not_placement(
+                ctx,
+                &opened.metadata().map_err(failed)?,
+            )
+            .map_err(failed)?;
+            writes.push(WholeWrite {
+                file: opened,
+                contents: file.content.as_bytes().to_vec(),
+                replace: true,
+            });
         }
+        write_whole(writes).await.map_err(|(index, error)| {
+            write_error(self.name(), &prepared[index].requested_path, error)
+        })?;
 
         let files = prepared
             .iter()
@@ -197,6 +221,8 @@ impl Tool for FileEditTool {
 #[derive(Debug)]
 struct FileChange {
     requested_path: String,
+    /// The permitted place the path was resolved against.
+    root: PathBuf,
     resolved_path: PathBuf,
     edits: Vec<FileEditOperation>,
 }
@@ -223,6 +249,8 @@ enum FileEditOperation {
 #[derive(Debug)]
 struct PreparedFileEdit {
     requested_path: String,
+    /// The permitted place the path was resolved against.
+    root: PathBuf,
     resolved_path: PathBuf,
     content: String,
     edit_count: usize,
@@ -293,6 +321,7 @@ fn parse_changes(
 
         parsed.push(FileChange {
             requested_path,
+            root: resolved.root,
             resolved_path: resolved.path,
             edits,
         });

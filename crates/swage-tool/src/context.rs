@@ -203,6 +203,17 @@ pub trait ToolContext: Send + Sync {
         None
     }
 
+    /// The [`CallStop`](crate::call_stop::CallStop) of the raised call this
+    /// context serves, through which whatever runs the call's work hears
+    /// its turn's stop and says what became of the call; the module says
+    /// who attends it, who raises it and how long the answer may take. A
+    /// context that wraps another for a nested call has none of the wrapped
+    /// call's, and a context with none serves a call that ends by being
+    /// dropped.
+    fn call_stop(&self) -> Option<&crate::call_stop::CallStop> {
+        None
+    }
+
     /// The turn_id for the currently executing turn.
     ///
     /// Available when the dispatcher is invoked from within an agent turn.
