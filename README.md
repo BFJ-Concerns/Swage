@@ -10,7 +10,7 @@ context, tool calls and the permissions a turn ran under.
 It is written in Rust (gateway, agent runtime, workflow engine, sandbox) with
 a Svelte 5 web UI and an Electron desktop shell.
 
-![A Swage conversation: the agent writes and runs a Monte Carlo script with its shell tool, then reports the results as a table](docs/images/conversation.png)
+![A Swage conversation: the agent runs a Monte Carlo script with its Python tool, then reports the results as a table](docs/images/conversation.png)
 
 > [!WARNING]
 > **Swage is very early alpha.**
