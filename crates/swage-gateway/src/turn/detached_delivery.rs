@@ -10,17 +10,19 @@ use swage_storage::store::ThreadStore;
 use super::{AppState, GatewayError, Uuid};
 use crate::service::{PlatformMessage, append_platform_message};
 
-/// Which turn a delivery attaches its notices to.
+/// When a delivery is made. Wherever it is made, a child's notice is
+/// attached to the first of the thread's turns that ended after the child
+/// did: that turn's reply could give only the child's earlier state. Only a
+/// child that ended after every ended turn depends on the point.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum DeliveryPoint {
-    /// A turn of the thread beginning or ending: everything waiting is
-    /// attached to it.
+    /// A turn of the thread beginning or ending: a child that ended after
+    /// every ended turn is attached to this one.
     Turn(Uuid),
-    /// A result arriving while no turn runs on the thread: a child that ended
-    /// before the thread's last turn did is attached to that turn, whose
-    /// reply could give only its earlier state; one that ended later stands
-    /// on its own.
-    Idle,
+    /// A result arriving: a child that ended after every ended turn waits
+    /// for the turn running on the thread to end, and stands on its own
+    /// where none runs.
+    Arrival,
 }
 
 /// Deliveries into each thread, one at a time, so a result arriving as a
@@ -58,11 +60,12 @@ impl ThreadDeliveries {
 }
 
 /// Deliver completed detached delegations. A detached child's Result is
-/// delivered at the first of three points: as it arrives, when no turn runs
-/// on its parent's thread ([`deliver_to_idle_thread`]); as the turn running
-/// when it arrived ends, so the child is reported with that turn's reply
-/// rather than left standing as the launch state the reply gave; or as the
-/// thread's next turn begins, so its model reads the result. Each point
+/// delivered at the first of three points: as it arrives
+/// ([`deliver_on_arrival`]), unless it is the turn running on the parent's
+/// thread that should report it; as a turn of the thread ends, so the child
+/// is reported with that turn's reply rather than left standing as the
+/// launch state the reply gave; or as the thread's next turn begins, so its
+/// model reads the result. Each point
 /// delivers everything addressed to the thread that waits, so a delivery
 /// that fails is made by the next. Each Result is appended as a durable
 /// platform message of origin `delegation`, so the result enters the thread
@@ -92,9 +95,9 @@ pub(super) async fn deliver_detached_results(
     delivered
 }
 
-/// Deliver what waits for `thread_id` now, unless a turn is running on it:
-/// that turn delivers it as it ends.
-pub(crate) async fn deliver_to_idle_thread(
+/// Deliver what waits for `thread_id` as a Result arrives, leaving to the
+/// turn running there any child that ended while it ran.
+pub(crate) async fn deliver_on_arrival(
     state: &AppState,
     thread_id: Uuid,
 ) -> Result<(), GatewayError> {
@@ -106,7 +109,7 @@ pub(crate) async fn deliver_to_idle_thread(
         thread.session_id,
         &thread.agent_id,
         thread_id,
-        DeliveryPoint::Idle,
+        DeliveryPoint::Arrival,
     )
     .await
 }
@@ -120,16 +123,8 @@ async fn deliver_waiting(
 ) -> Result<(), GatewayError> {
     // Read under the thread's gate: a turn that begins or ends after this
     // read makes its own delivery once the gate is free.
-    let last_turn = match point {
-        DeliveryPoint::Turn(_) => None,
-        DeliveryPoint::Idle => {
-            let last = state.storage.list_turns_by_thread(thread_id).await?.pop();
-            if last.as_ref().is_some_and(|turn| !turn.state.is_terminal()) {
-                return Ok(());
-            }
-            last
-        }
-    };
+    let turns = state.storage.list_turns_by_thread(thread_id).await?;
+    let turn_running = turns.last().is_some_and(|turn| !turn.state.is_terminal());
     let pending_results = swage_agent::mailbox::pending_results(&state.storage, agent_id)
         .await
         .map_err(|error| GatewayError::WebSocketError(error.to_string()))?;
@@ -154,7 +149,7 @@ async fn deliver_waiting(
         }
         // Arrival delivers only what names this thread: an unaddressed
         // Result waits for whichever of the agent's sessions turns next.
-        DeliveryPoint::Idle => {
+        DeliveryPoint::Arrival => {
             named(result, "parent_session_id").as_deref() == Some(here_session.as_str())
                 && named(result, "parent_thread_id").as_deref() == Some(here_thread.as_str())
         }
@@ -164,6 +159,20 @@ async fn deliver_waiting(
         .iter()
         .filter(|result| addressed_here(result))
     {
+        let reply = child_ended_at(state, result).await.and_then(|child_ended| {
+            turns.iter().find(|turn| {
+                turn.state.is_terminal()
+                    && turn
+                        .completed_at
+                        .is_some_and(|turn_ended| turn_ended >= child_ended)
+            })
+        });
+        let turn_id = match (reply, point) {
+            (Some(reply), _) => Some(reply.id),
+            (None, DeliveryPoint::Turn(turn_id)) => Some(turn_id),
+            (None, DeliveryPoint::Arrival) if turn_running => continue,
+            (None, DeliveryPoint::Arrival) => None,
+        };
         let content = match router.check_delivery(result).await {
             Ok(()) => render_delegation_result(result),
             Err(AgentError::HookBlocked { reason, .. }) => format!(
@@ -171,13 +180,6 @@ async fn deliver_waiting(
                 result.sender_agent_id
             ),
             Err(error) => return Err(GatewayError::WebSocketError(error.to_string())),
-        };
-        let turn_id = match point {
-            DeliveryPoint::Turn(turn_id) => Some(turn_id),
-            DeliveryPoint::Idle => match &last_turn {
-                Some(last) => ended_before(state, result, last).await.then_some(last.id),
-                None => None,
-            },
         };
         append_platform_message(
             state,
@@ -201,33 +203,22 @@ async fn deliver_waiting(
     Ok(())
 }
 
-/// Whether the child that sent `result` ended before `turn` did, read from
-/// the child thread's last turn. A child or turn with no recorded ending
-/// reads as not.
-async fn ended_before(
+/// When the child that sent `result` ended, read from the child thread's
+/// last turn; none where that is not recorded.
+async fn child_ended_at(
     state: &AppState,
     result: &swage_storage::model::AgentMessage,
-    turn: &swage_storage::model::Turn,
-) -> bool {
-    let Some(turn_ended) = turn.completed_at else {
-        return false;
-    };
-    let Some(child_thread) = result
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let child_thread = result
         .payload
         .get("child_thread_id")
         .and_then(|value| value.as_str())
-        .and_then(|value| Uuid::parse_str(value).ok())
-    else {
-        return false;
-    };
+        .and_then(|value| Uuid::parse_str(value).ok())?;
     match state.storage.list_turns_by_thread(child_thread).await {
-        Ok(turns) => turns
-            .last()
-            .and_then(|child| child.completed_at)
-            .is_some_and(|child_ended| child_ended <= turn_ended),
+        Ok(turns) => turns.last().and_then(|child| child.completed_at),
         Err(error) => {
-            tracing::warn!(%error, %child_thread, "the child's ending could not be read; its notice stands on its own");
-            false
+            tracing::warn!(%error, %child_thread, "the child's ending could not be read; its notice is placed by when it is delivered");
+            None
         }
     }
 }

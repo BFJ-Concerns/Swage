@@ -2066,21 +2066,21 @@ impl DelegationHandler for GatewayDelegationHandler {
 
                     match result {
                         // execute_delegation has persisted the Result as Pending.
-                        // It is delivered now where no turn runs on the parent's
-                        // thread, and otherwise as that turn ends
-                        // (turn/detached_delivery.rs).
+                        // It is delivered now, attached to the first of the
+                        // parent's replies that ended after the child did; one
+                        // that ended while the parent's running turn ran is left
+                        // for that turn's end (turn/detached_delivery.rs).
                         Ok(result_msg) => {
                             if let Some(parent_thread) = result_msg
                                 .payload
                                 .get("parent_thread_id")
                                 .and_then(|value| value.as_str())
                                 .and_then(|value| Uuid::parse_str(value).ok())
-                                && let Err(error) =
-                                    super::detached_delivery::deliver_to_idle_thread(
-                                        &tracking_state,
-                                        parent_thread,
-                                    )
-                                    .await
+                                && let Err(error) = super::detached_delivery::deliver_on_arrival(
+                                    &tracking_state,
+                                    parent_thread,
+                                )
+                                .await
                             {
                                 tracing::warn!(%error, %parent_thread, "a detached result could not be delivered as it arrived; the parent's next turn delivers it");
                             }

@@ -528,19 +528,32 @@ async fn a_readdressed_result_is_delivered_only_in_the_parents_session() {
 }
 
 /// A child's result can arrive well after its turn ended — its end hooks run
-/// first — and so after a reply that was delivered between the two. It is
-/// delivered as it arrives, attached to that reply where the child ended
-/// before the reply's turn did, standing on its own where it ended later,
-/// and not at all while a turn runs on the thread.
+/// first — and so after replies delivered in between, while a later turn
+/// runs. Wherever it is delivered, its notice is attached to the first of the
+/// parent's turns that ended after the child did; one that ended after every
+/// ended turn is left to the running turn's end, or stands on its own when
+/// nothing runs.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_result_arriving_while_the_thread_is_idle_is_attached_to_the_reply_its_child_ended_before()
- {
+async fn a_late_result_is_attached_to_the_first_reply_that_ended_after_its_child() {
     use swage_core::MessageKind;
     use swage_storage::model::NewAgentMessage;
     use swage_storage::store::AgentMessageStore;
 
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
     let topic = storage.general_scope().await.unwrap();
+    let new_turn = async |thread_id: Uuid, agent: &str| {
+        storage
+            .create_turn(NewTurn {
+                thread_id,
+                agent_id: agent.to_string(),
+                state: TurnState::Processing,
+                user_input: Some("work".to_string()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap()
+            .id
+    };
     let new_thread = async |agent: &str| {
         let session = storage
             .create_session(NewSession {
@@ -558,28 +571,30 @@ async fn a_result_arriving_while_the_thread_is_idle_is_attached_to_the_reply_its
         )
         .await
         .unwrap();
-        let turn = storage
-            .create_turn(NewTurn {
-                thread_id: thread.id,
-                agent_id: agent.to_string(),
-                state: TurnState::Processing,
-                user_input: Some("work".to_string()),
-                parent_turn_id: None,
-            })
+        (session.id, thread.id)
+    };
+    let end = async |turn_id: Uuid| {
+        storage
+            .update_turn_state(turn_id, TurnState::Completed)
             .await
             .unwrap();
-        (session.id, thread.id, turn.id)
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     };
-    let (parent_session, parent_thread, parent_turn) = new_thread("lead").await;
-    let (_, early_thread, early_turn) = new_thread("scout").await;
-    let (_, late_thread, late_turn) = new_thread("scout").await;
-    let pause = || tokio::time::sleep(std::time::Duration::from_millis(5));
-
-    storage
-        .update_turn_state(early_turn, TurnState::Completed)
-        .await
-        .unwrap();
-    pause().await;
+    let (parent_session, parent_thread) = new_thread("lead").await;
+    let first_turn = new_turn(parent_thread, "lead").await;
+    let mut children = Vec::new();
+    for _ in 0..3 {
+        let (_, child_thread) = new_thread("scout").await;
+        children.push((child_thread, new_turn(child_thread, "scout").await));
+    }
+    let [
+        (early_thread, early_turn),
+        (during_thread, during_turn),
+        (after_thread, after_turn),
+    ] = children[..]
+    else {
+        unreachable!()
+    };
     let result_of = async |child_thread: Uuid, answer: &str| {
         let delegate = storage
             .create_agent_message(NewAgentMessage {
@@ -609,7 +624,7 @@ async fn a_result_arriving_while_the_thread_is_idle_is_attached_to_the_reply_its
                 }),
             })
             .await
-            .unwrap()
+            .unwrap();
     };
     let root = tempfile::tempdir().unwrap();
     let state = AppState::new_with_config_root(
@@ -621,49 +636,60 @@ async fn a_result_arriving_while_the_thread_is_idle_is_attached_to_the_reply_its
         None,
         root.path().to_path_buf(),
     );
-    let notices = async || {
-        storage
+    let notice_of = async |answer: &str| {
+        let notices: Vec<_> = storage
             .list_messages_by_thread(parent_thread)
             .await
             .unwrap()
             .into_iter()
-            .filter(|message| message.origin == swage_storage::MessageOrigin::Delegation)
-            .map(|message| (message.turn_id, message.content))
-            .collect::<Vec<_>>()
+            .filter(|message| {
+                message.origin == swage_storage::MessageOrigin::Delegation
+                    && message.content.contains(answer)
+            })
+            .map(|message| message.turn_id)
+            .collect();
+        assert!(notices.len() <= 1, "{answer} is reported once: {notices:?}");
+        notices.first().copied()
     };
 
-    // The early child has ended; its result arrives while the parent's turn
-    // runs, which delivers it as it ends rather than on arrival.
+    // The early child ends while the first turn runs; that reply goes out
+    // without its result, and a follow-up starts before the result arrives.
+    end(early_turn).await;
+    end(first_turn).await;
+    let follow_up = new_turn(parent_thread, "lead").await;
+    end(during_turn).await;
     result_of(early_thread, "Early answer.").await;
-    deliver_to_idle_thread(&state, parent_thread).await.unwrap();
-    assert!(notices().await.is_empty());
+    result_of(during_thread, "During answer.").await;
+    deliver_on_arrival(&state, parent_thread).await.unwrap();
+    assert_eq!(
+        notice_of("Early answer.").await,
+        Some(Some(first_turn)),
+        "the early child goes with the reply it ended before, at once"
+    );
+    assert_eq!(
+        notice_of("During answer.").await,
+        None,
+        "a child that ended during the follow-up waits for its end"
+    );
 
-    // The parent's reply is delivered without it, a later child ends after
-    // that reply, and the next arrival finds the thread idle.
-    storage
-        .update_turn_state(parent_turn, TurnState::Completed)
-        .await
-        .unwrap();
-    pause().await;
-    storage
-        .update_turn_state(late_turn, TurnState::Completed)
-        .await
-        .unwrap();
-    result_of(late_thread, "Late answer.").await;
-    deliver_to_idle_thread(&state, parent_thread).await.unwrap();
+    end(follow_up).await;
+    deliver_detached_results(
+        &state,
+        parent_session,
+        "lead",
+        parent_thread,
+        DeliveryPoint::Turn(follow_up),
+    )
+    .await
+    .unwrap();
+    assert_eq!(notice_of("During answer.").await, Some(Some(follow_up)));
 
-    let delivered = notices().await;
-    assert_eq!(delivered.len(), 2, "{delivered:?}");
-    let early = delivered
-        .iter()
-        .find(|(_, content)| content.contains("Early answer."))
-        .expect("the early child is reported");
-    assert_eq!(early.0, Some(parent_turn));
-    let late = delivered
-        .iter()
-        .find(|(_, content)| content.contains("Late answer."))
-        .expect("the late child is reported");
-    assert_eq!(late.0, None);
-    deliver_to_idle_thread(&state, parent_thread).await.unwrap();
-    assert_eq!(notices().await.len(), 2, "each result is delivered once");
+    // A child that ends after every reply, with nothing running, stands on
+    // its own.
+    end(after_turn).await;
+    result_of(after_thread, "After answer.").await;
+    deliver_on_arrival(&state, parent_thread).await.unwrap();
+    assert_eq!(notice_of("After answer.").await, Some(None));
+    deliver_on_arrival(&state, parent_thread).await.unwrap();
+    assert_eq!(notice_of("Early answer.").await, Some(Some(first_turn)));
 }
