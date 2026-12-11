@@ -7,7 +7,7 @@
 use std::pin::Pin;
 
 use async_trait::async_trait;
-use futures::{Stream, StreamExt};
+use futures::Stream;
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use swage_core::{
@@ -1780,6 +1780,7 @@ impl LlmProvider for OpenAiProvider {
 mod tests {
     use super::*;
     use crate::test_support::{empty_completion_request, local_provider_config};
+    use futures::StreamExt;
     use swage_config::effort_control::openai_effort_capability;
     use swage_core::{ChatMessage, Role, ToolCall};
     use swage_core::{Effort, ReasoningReplay};

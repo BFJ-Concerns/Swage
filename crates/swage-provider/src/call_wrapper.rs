@@ -1702,7 +1702,11 @@ mod tests {
             "https://example.openai.azure.com/openai/deployments/my-deployment-name",
             "https://models.example.net/serving-endpoints/anthropic",
         ] {
-            assert_eq!(address_credentials(address), Vec::<String>::new(), "{address}");
+            assert_eq!(
+                address_credentials(address),
+                Vec::<String>::new(),
+                "{address}"
+            );
             assert!(
                 crate::credential_transport::PlaintextExposure::of_request(address, false)
                     .is_none(),
@@ -1714,9 +1718,18 @@ mod tests {
             );
         }
         for (address, key) in [
-            ("http://models.example.net/proxy/abcdefghijklmnop/v1", "abcdefghijklmnop"),
-            ("http://models.example.net/proxy/sk-key-12345678/v1", "sk-key-12345678"),
-            ("http://models.example.net/proxy/key+value~here/v1", "key+value~here"),
+            (
+                "http://models.example.net/proxy/abcdefghijklmnop/v1",
+                "abcdefghijklmnop",
+            ),
+            (
+                "http://models.example.net/proxy/sk-key-12345678/v1",
+                "sk-key-12345678",
+            ),
+            (
+                "http://models.example.net/proxy/key+value~here/v1",
+                "key+value~here",
+            ),
         ] {
             assert!(
                 address_credentials(address).contains(&key.to_owned()),
