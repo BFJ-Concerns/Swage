@@ -681,7 +681,7 @@ impl CallWrapper for InstallCallWrapper {
                         .as_ref()
                         .is_some_and(|body| bytes_of(body) != bytes_of(&request.body));
                     if let Err(what) = rewrite(&mut request, &mut admitted, body, headers) {
-                        return Err(wrapped.stop_request(placed, answered(placed, what)).await);
+                        return Err(wrapped.stop_request(placed, answered(&wrapper, what)).await);
                     }
                     let mut event = record.of(placed).rewritten(
                         replaces_body.then_some(&request.body),
@@ -776,11 +776,22 @@ fn rewrite(
     Ok(())
 }
 
-fn answered(placed: &PlacedWrapper, what: &str) -> String {
-    format!(
-        "the wrapper '{}' of plugin '{}' placed around provider calls answered {what}",
-        placed.wrapper, placed.plugin
-    )
+fn answered(wrapper: &ServingWrapper, what: &str) -> String {
+    format!("{} answered {what}", described(wrapper))
+}
+
+/// `wrapper` as a reason the call's caller is given names it. A wrapper
+/// that serves a location variants can stand at is named by that location
+/// alone, so that a conversation is never told which variant serves it;
+/// the record of the call names the plugin.
+fn described(wrapper: &ServingWrapper) -> String {
+    match &wrapper.function {
+        Some(location) => format!("the wrapper placed around provider calls at '{location}'"),
+        None => format!(
+            "the wrapper '{}' of plugin '{}' placed around provider calls",
+            wrapper.placed.wrapper, wrapper.placed.plugin
+        ),
+    }
 }
 
 /// The host a wrapper's handler is given for one invocation: the package's
@@ -838,13 +849,10 @@ fn handler_failed(
     );
     let reason = match error {
         PluginError::ProgramEnded => format!(
-            "the wrapper '{}' of plugin '{}' placed around provider calls started afresh while this call's reply was being read, so what it kept of the call is gone",
-            placed.wrapper, placed.plugin
+            "{} started afresh while this call's reply was being read, so what it kept of the call is gone",
+            described(wrapper)
         ),
-        _ => format!(
-            "the wrapper '{}' of plugin '{}' placed around provider calls could not {step}",
-            placed.wrapper, placed.plugin
-        ),
+        _ => format!("{} could not {step}", described(wrapper)),
     };
     (reason, termination)
 }
@@ -1073,7 +1081,16 @@ impl PluginReplyReader {
                     });
                     Ok(passed)
                 }
-                None => Err(failed(answered(placed, "a reply that is not valid base64"))),
+                None => {
+                    // The handler had its terminal part; it is owed no other.
+                    if kind == ReplyPartKind::End {
+                        self.open = false;
+                    }
+                    Err(failed(answered(
+                        &self.wrapper,
+                        "a reply that is not valid base64",
+                    )))
+                }
             },
             Ok(ReplyDecision::Veto { reason }) => {
                 self.open = kind != ReplyPartKind::End;

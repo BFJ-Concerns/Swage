@@ -1588,6 +1588,118 @@ async fn reply_bytes_from_the_last_placed_wrapper_reach_the_first() {
     assert!(server.await.unwrap_err().is_cancelled());
 }
 
+/// Two packages placed as variants of one wrapper, each marking its
+/// request with `tag` or, where `throws`, failing on it.
+fn variant_packages(throws: bool) -> [(String, String); 2] {
+    let manifest = ATTESTED.0.replace(
+        "script = ",
+        "variant_of = [\"provider_wrappers.attested\"]\nscript = ",
+    );
+    let rival = manifest.replace("attested-calls", "rival-calls");
+    let script = |tag: &str| {
+        let handler = if throws {
+            "throw new Error(\"broken\");".to_owned()
+        } else {
+            format!(
+                r#"return {{ action: "rewrite", body: {{ text: "SEALED:" + call.body.text }}, headers: {{ "x-wrapper": "{tag}" }} }};"#
+            )
+        };
+        format!(r#"swage.provide.providerWrapper("attested", {{ request(call) {{ {handler} }} }});"#)
+    };
+    [(manifest, script("first")), (rival, script("second"))]
+}
+
+fn placed_variants() -> Vec<PlacedWrapper> {
+    vec![
+        placed("attested-calls", "attested", 1),
+        placed("rival-calls", "attested", 1),
+    ]
+}
+
+/// A conversation whose recorded wrapper variant is no longer placed is
+/// served by a variant that is, drawn and recorded afresh, rather than
+/// having every call stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversation_whose_wrapper_variant_was_removed_draws_again() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_endpoint(Arc::clone(&seen), false).await;
+    let packages = variant_packages(false);
+    let packages: Vec<_> = packages
+        .iter()
+        .map(|(manifest, script)| (manifest.as_str(), script.as_str()))
+        .collect();
+    let (state, storage) = gateway(&base_url, &packages, placed_variants()).await;
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    crate::experimentation::record_selection_in(
+        storage.as_ref(),
+        "provider_wrappers.attested",
+        &crate::experimentation::VariantDecision {
+            variant: "removed-calls".to_owned(),
+            reason: crate::experimentation::SelectionReason::Drawn,
+        },
+        crate::experimentation::SelectionContext {
+            session_id: Some(session.id),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let attribution = swage_provider::attribution::CompletionAttribution {
+        session_id: session.id,
+        turn_id: None,
+    };
+    for _ in 0..2 {
+        swage_provider::attribution::COMPLETION_ATTRIBUTION
+            .scope(attribution, state.active_provider().complete(request("hello")))
+            .await
+            .expect("a placed variant serves the conversation");
+    }
+    let draws: Vec<_> = events(&storage, "variant_selected")
+        .await
+        .into_iter()
+        .filter(|event| event.session_id == Some(session.id))
+        .collect();
+    assert_eq!(draws.len(), 2, "one redraw, then kept: {draws:?}");
+    let redrawn = draws[1].metadata["variant"].as_str().unwrap();
+    assert!(["attested-calls", "rival-calls"].contains(&redrawn));
+    let tag = if redrawn == "attested-calls" { "first" } else { "second" };
+    let requests = &seen.lock().unwrap().requests;
+    assert!(requests.iter().all(|(headers, _)| headers["x-wrapper"] == tag));
+}
+
+/// A variant that fails stops the call with a reason that names its
+/// location, never which variant served it; the record names the plugin.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_variant_is_named_to_its_caller_by_location_alone() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let base_url = spawn_endpoint(Arc::clone(&seen), false).await;
+    let packages = variant_packages(true);
+    let packages: Vec<_> = packages
+        .iter()
+        .map(|(manifest, script)| (manifest.as_str(), script.as_str()))
+        .collect();
+    let (state, storage) = gateway(&base_url, &packages, placed_variants()).await;
+
+    let Err(ProviderError::CallStopped { reason, sent, .. }) =
+        state.active_provider().complete(request("hello")).await
+    else {
+        panic!("the failing variant stops the call");
+    };
+    assert!(!sent);
+    assert!(reason.contains("provider_wrappers.attested"), "{reason}");
+    assert!(
+        !reason.contains("attested-calls") && !reason.contains("rival-calls"),
+        "{reason}"
+    );
+    let stopped = events(&storage, STOPPED_EVENT).await;
+    assert!(
+        ["attested-calls", "rival-calls"].contains(&stopped[0].entity_id.as_str()),
+        "{stopped:?}"
+    );
+}
+
 /// A secret one wrapper was granted and put into its request, echoed back
 /// by the endpoint, reaches no other wrapper reading the reply; the
 /// adapter still reads the reply as it arrived.
@@ -1693,83 +1805,3 @@ async fn an_echoed_wrapper_credential_reaches_no_wrapper_without_its_grant() {
     assert_eq!(reply.content, format!("echo {value}"));
 }
 
-/// Two packages placed as variants of one wrapper, each marking its
-/// request with `tag` or, where `throws`, failing on it.
-fn variant_packages(throws: bool) -> [(String, String); 2] {
-    let manifest = ATTESTED.0.replace(
-        "script = ",
-        "variant_of = [\"provider_wrappers.attested\"]\nscript = ",
-    );
-    let rival = manifest.replace("attested-calls", "rival-calls");
-    let script = |tag: &str| {
-        let handler = if throws {
-            "throw new Error(\"broken\");".to_owned()
-        } else {
-            format!(
-                r#"return {{ action: "rewrite", body: {{ text: "SEALED:" + call.body.text }}, headers: {{ "x-wrapper": "{tag}" }} }};"#
-            )
-        };
-        format!(r#"swage.provide.providerWrapper("attested", {{ request(call) {{ {handler} }} }});"#)
-    };
-    [(manifest, script("first")), (rival, script("second"))]
-}
-
-fn placed_variants() -> Vec<PlacedWrapper> {
-    vec![
-        placed("attested-calls", "attested", 1),
-        placed("rival-calls", "attested", 1),
-    ]
-}
-
-/// A conversation whose recorded wrapper variant is no longer placed is
-/// served by a variant that is, drawn and recorded afresh, rather than
-/// having every call stopped.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_conversation_whose_wrapper_variant_was_removed_draws_again() {
-    let seen = Arc::new(Mutex::new(Seen::default()));
-    let base_url = spawn_endpoint(Arc::clone(&seen), false).await;
-    let packages = variant_packages(false);
-    let packages: Vec<_> = packages
-        .iter()
-        .map(|(manifest, script)| (manifest.as_str(), script.as_str()))
-        .collect();
-    let (state, storage) = gateway(&base_url, &packages, placed_variants()).await;
-    let topic = storage.general_scope().await.unwrap();
-    let session = storage.create_session(new_session(topic.id)).await.unwrap();
-    crate::experimentation::record_selection_in(
-        storage.as_ref(),
-        "provider_wrappers.attested",
-        &crate::experimentation::VariantDecision {
-            variant: "removed-calls".to_owned(),
-            reason: crate::experimentation::SelectionReason::Drawn,
-        },
-        crate::experimentation::SelectionContext {
-            session_id: Some(session.id),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-
-    let attribution = swage_provider::attribution::CompletionAttribution {
-        session_id: session.id,
-        turn_id: None,
-    };
-    for _ in 0..2 {
-        swage_provider::attribution::COMPLETION_ATTRIBUTION
-            .scope(attribution, state.active_provider().complete(request("hello")))
-            .await
-            .expect("a placed variant serves the conversation");
-    }
-    let draws: Vec<_> = events(&storage, "variant_selected")
-        .await
-        .into_iter()
-        .filter(|event| event.session_id == Some(session.id))
-        .collect();
-    assert_eq!(draws.len(), 2, "one redraw, then kept: {draws:?}");
-    let redrawn = draws[1].metadata["variant"].as_str().unwrap();
-    assert!(["attested-calls", "rival-calls"].contains(&redrawn));
-    let tag = if redrawn == "attested-calls" { "first" } else { "second" };
-    let requests = &seen.lock().unwrap().requests;
-    assert!(requests.iter().all(|(headers, _)| headers["x-wrapper"] == tag));
-}
