@@ -10,12 +10,14 @@ pub(super) const DESCRIPTION: &str = "Read or switch the permission preset of th
      nothing and its commands run without the sandbox, on anything its tools reach. No \
      preset changes which tools the session may call. `read` returns the preset in force. \
      `switch` puts the session under the preset it names, with no confirmation from the \
-     person, and returns what that did: `status` is `changed`, with the preset before as \
-     `previous_preset` and the one now in force as `preset`, or `unchanged` where the \
-     session was already under the preset named. A change is written to the audit trail \
-     against this session with the preset before and after, and the person sees the new \
-     preset on the session's preset control; an `unchanged` call stops nothing and records \
-     nothing.\n\n\
+     person, and returns what that did: the preset before the call as `previous_preset`, \
+     the one in force after it as `preset`, and as `status` either `changed`, or \
+     `unchanged` where the session was already under the preset named and both fields \
+     name it. A change is written to the audit trail against this session with the preset \
+     before and after, and the person sees the new preset on the session's preset \
+     control. An `unchanged` call changes nothing: it stops no work and writes no change \
+     to the audit trail, though the call itself is recorded like any other tool \
+     call.\n\n\
      It applies when the person asks for this session to be made read-only, to stop \
      asking, or to be put back as it was. The preset new sessions start under, for a topic \
      or for the whole installation, is set with `security_settings`.\n\n\
@@ -24,8 +26,8 @@ pub(super) const DESCRIPTION: &str = "Read or switch the permission preset of th
      and every further tool call in this turn is refused, so make it the turn's last call \
      and tell the person in your reply what the result says changed. Calls run under the \
      new preset from the next turn. A change to a looser preset leaves this turn as it is \
-     and applies from the next one. Under `read_only` a switch is refused like any other change: the person switches \
-     the session back from the conversation.";
+     and applies from the next one. Under `read_only` a switch is refused like any other \
+     change: the person switches the session back from the conversation.";
 
 pub(super) const IGNORED: &[IgnoredArguments] = &[IgnoredArguments {
     action: "read",
