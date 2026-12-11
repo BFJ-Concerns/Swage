@@ -22,6 +22,7 @@ pub mod voice;
 pub mod builder;
 pub mod circuit_breaker;
 pub mod failover;
+pub mod following;
 pub mod model_router;
 pub mod retry;
 
@@ -37,6 +38,7 @@ pub(crate) mod test_support;
 
 pub use call_wrapper::{Admitted, CallStopped, CallWrapper, OutgoingCall, ReplyReader};
 pub use credential_transport::{PlaintextCredentialVerdict, PlaintextExposure};
+pub use following::FollowingProvider;
 pub use provider::{
     CallObservation, CallReport, LlmProvider, ProviderConfig, UnsupportedLlmProvider,
 };
