@@ -587,6 +587,29 @@ mod tests {
         );
     }
 
+    /// A conversation whose creation fails after the store recorded it is
+    /// removed again, so a retried request makes exactly one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_creation_that_fails_after_it_is_recorded_leaves_no_conversation() {
+        let (svc, storage) = make_definition_service();
+        let topic = storage.general_scope().await.unwrap();
+        storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "ALTER TABLE surface_library_entries RENAME TO unavailable_entries",
+                )
+            })
+            .await
+            .unwrap();
+
+        assert!(svc.create_conversation().await.is_err());
+        assert!(
+            svc.create_session_in_topic(topic.id).await.is_err(),
+            "a conversation opened in a topic fails the same way"
+        );
+        assert!(storage.list_by_topic(topic.id).await.unwrap().is_empty());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn an_aliased_choice_is_kept_by_its_key_without_an_effort() {
         let config_root = tempfile::tempdir().expect("config root");
