@@ -14,7 +14,9 @@ pub(super) const DESCRIPTION: &str = "Read or change the security checks of this
      scope beneath decides it again.\n\n\
      It applies when the person asks what sessions may do without asking, or asks for a \
      check to be relaxed, tightened or restored for a topic or for the whole installation. \
-     To change how much the session you are in asks, use `session_permission_preset`. \
+     To see every topic's checks in one call, use `topic`, whose `list` gives each topic \
+     this tool's reading of it. To change how much the session you are in asks, use \
+     `session_permission_preset`. \
      Which tools an agent may call is not a check and is not set here: grants are narrowed \
      per agent with `agent_definition`.\n\n\
      A `save` is made as given, with no confirmation from the person. It applies to turns \
