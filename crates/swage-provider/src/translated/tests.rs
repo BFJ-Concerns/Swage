@@ -154,6 +154,11 @@ async fn a_turn_round_sends_the_prepared_body_and_streams_the_translated_reply()
     let chunks: Vec<_> = provider.stream(request()).collect().await;
     let (head, sent) = server.join().unwrap();
 
+    let StreamChunk::ProviderRequestHeld(held) = &chunks[0] else {
+        panic!("the request is held first: {chunks:?}");
+    };
+    assert!(held.may_have_left(), "the transport was handed it");
+    let chunks = &chunks[1..];
     assert!(head.starts_with("POST /v1/generate "), "{head}");
     assert!(
         head.to_ascii_lowercase()
@@ -277,9 +282,10 @@ async fn an_endpoint_refusal_ends_the_stream_with_its_status() {
     let chunks: Vec<_> = provider.stream(request()).collect().await;
     server.join().unwrap();
 
-    assert!(matches!(chunks[0], StreamChunk::ProviderRequestSent { .. }));
+    assert!(matches!(chunks[0], StreamChunk::ProviderRequestHeld(_)));
+    assert!(matches!(chunks[1], StreamChunk::ProviderRequestSent { .. }));
     assert!(
-        matches!(&chunks[1], StreamChunk::Error { message } if message.starts_with("HTTP error 400: ")),
+        matches!(&chunks[2], StreamChunk::Error { message } if message.starts_with("HTTP error 400: ")),
         "{chunks:?}"
     );
 }
@@ -367,6 +373,11 @@ async fn dropping_the_stream_abandons_the_request() {
     );
 
     let mut stream = provider.stream(request());
+    // The stream first says the request is held, with the departure the
+    // transport marks once it is handed it.
+    let Some(StreamChunk::ProviderRequestHeld(departure)) = stream.next().await else {
+        panic!("the stream opens by holding its request");
+    };
     // Keep the stream polled until the endpoint holds the request.
     let held =
         tokio::task::spawn_blocking(move || received_rx.recv_timeout(Duration::from_secs(5)));
@@ -374,6 +385,7 @@ async fn dropping_the_stream_abandons_the_request() {
         chunk = stream.next() => panic!("the endpoint never answers: {chunk:?}"),
         held = held => held.unwrap().expect("the request reaches the endpoint"),
     }
+    assert!(departure.may_have_left(), "the transport was handed it");
     drop(stream);
 
     tokio::task::spawn_blocking(move || closed_rx.recv_timeout(Duration::from_secs(5)))

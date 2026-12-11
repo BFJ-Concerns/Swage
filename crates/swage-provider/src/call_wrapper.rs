@@ -606,6 +606,23 @@ impl<F: FnOnce(Option<Bytes>)> Departing for F {
     }
 }
 
+/// `left`, told as a closure is, with `request` for the transport to mark
+/// as soon as it is handed the request.
+pub(crate) struct Marked<F> {
+    pub(crate) request: swage_core::RequestDeparture,
+    pub(crate) left: F,
+}
+
+impl<F: FnOnce(Option<Bytes>)> Departing for Marked<F> {
+    fn left(self, rewritten: Option<Bytes>) {
+        (self.left)(rewritten);
+    }
+
+    fn marks(&self) -> Option<swage_core::RequestDeparture> {
+        Some(self.request.clone())
+    }
+}
+
 /// `document`, an adapter's account of a request with its body under
 /// `body`, as the request left: with the bytes a wrapper had it sent with in
 /// place of the body built, where it replaced it — as JSON where they read
@@ -645,16 +662,26 @@ impl StreamDeparture {
         tx: &tokio::sync::mpsc::UnboundedSender<swage_core::StreamChunk>,
         document: serde_json::Value,
     ) -> StreamReport {
-        let request = swage_core::RequestDeparture::default();
-        let _ = tx.send(swage_core::StreamChunk::ProviderRequestHeld(
-            request.clone(),
-        ));
+        let request = Self::held(tx);
         StreamReport {
             departure: self.clone(),
             request,
             tx: tx.clone(),
             document,
         }
+    }
+
+    /// Tell the stream's reader that its request has not left, and give
+    /// the departure the transport marks once it is handed the request
+    /// (`StreamChunk::ProviderRequestHeld`).
+    pub(crate) fn held(
+        tx: &tokio::sync::mpsc::UnboundedSender<swage_core::StreamChunk>,
+    ) -> swage_core::RequestDeparture {
+        let request = swage_core::RequestDeparture::default();
+        let _ = tx.send(swage_core::StreamChunk::ProviderRequestHeld(
+            request.clone(),
+        ));
+        request
     }
 
     /// End the stream on `failure`, saying first that the request never

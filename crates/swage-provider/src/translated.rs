@@ -132,7 +132,7 @@ impl TranslatedProvider {
         label: &str,
         round: &dyn EndpointRound,
         post: reqwest::RequestBuilder,
-        sent: impl FnOnce(Option<bytes::Bytes>),
+        sent: impl crate::call_wrapper::Departing,
     ) -> Result<Exchange, ProviderError> {
         let response = crate::call_wrapper::send_observed(
             config.call_wrapper(),
@@ -187,7 +187,7 @@ impl TranslatedProvider {
         let post = Self::prepare_post(&self.config, label, &url, &body)?;
         let document = request_document(label, &model, body);
         let Exchange { reply, .. } =
-            Self::exchange(&self.config, label, round.as_ref(), post, |rewritten| {
+            Self::exchange(&self.config, label, round.as_ref(), post, |rewritten: Option<bytes::Bytes>| {
                 report(CallObservation::RequestSent {
                     model: model.clone(),
                     request: crate::call_wrapper::as_sent(document, rewritten.as_ref()),
@@ -472,17 +472,20 @@ impl LlmProvider for TranslatedProvider {
                 Err(error) => return fail(error),
             };
             let document = request_document(&label, &model, body);
-            let left = {
-                let tx = tx.clone();
-                let address = config.base_url.clone();
-                let departure = departure.clone();
-                move |rewritten: Option<bytes::Bytes>| {
-                    departure.left();
-                    let _ = tx.send(StreamChunk::ProviderRequestSent {
-                        request: crate::call_wrapper::as_sent(document, rewritten.as_ref()),
-                        destination: crate::http::destination_at(&url, &address),
-                    });
-                }
+            let left = crate::call_wrapper::Marked {
+                request: crate::call_wrapper::StreamDeparture::held(&tx),
+                left: {
+                    let tx = tx.clone();
+                    let address = config.base_url.clone();
+                    let departure = departure.clone();
+                    move |rewritten: Option<bytes::Bytes>| {
+                        departure.left();
+                        let _ = tx.send(StreamChunk::ProviderRequestSent {
+                            request: crate::call_wrapper::as_sent(document, rewritten.as_ref()),
+                            destination: crate::http::destination_at(&url, &address),
+                        });
+                    }
+                },
             };
             match Self::exchange(&config, &label, round.as_ref(), post, left).await {
                 Ok(exchange) => {
