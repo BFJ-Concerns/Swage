@@ -1,6 +1,11 @@
 //! The releases whose stores this build carries forward, and the step that
 //! carries each one.
 //!
+//! For each release, keep the configuration and provider listing files its
+//! gateway writes beside the store in `crates/swage-config/tests/release_data_roots/`.
+//! The configuration load test reads those files from a copy of the release's
+//! data root.
+//!
 //! A store is known by its schema alone: its fingerprint is that of the
 //! definitions it was built from, and each carried release's are kept here
 //! as the release tagged them (`release_steps/<version>.sql`). The schema
