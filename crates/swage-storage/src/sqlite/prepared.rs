@@ -172,7 +172,7 @@ mod tests {
     const RELEASE: &[Release] = &[Release {
         version: "0.0.9-test",
         definitions: concat!(
-            include_str!("release_steps/0.0.2.sql"),
+            include_str!("schema.sql"),
             "CREATE TABLE retired_notes (id TEXT NOT NULL PRIMARY KEY);"
         ),
         step: &Step {
