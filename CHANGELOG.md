@@ -6,6 +6,15 @@ All notable changes to Swage are documented in this file.
 
 ### Added
 
+- The conversation view draws a running reply's passages and tool calls in
+  the order they arrived, keeps that order when the reply settles or reloads
+  where delivery order was recorded, replays a running turn from its start
+  after a refresh or dropped connection, and replaces a silent socket after
+  fifteen seconds. For conversation-socket clients: `attached` is the first
+  frame of every admitted socket; answer every `heartbeat` frame or be
+  released after ten seconds; name channels in the upgrade query (a later
+  `subscribe` takes effect at its `subscribed` acknowledgement and replays
+  nothing); and `MessageView` carries `parts` in place of `tool_calls`.
 - A client can submit a turn and follow it on its own WebSocket at
   `/api/turns/follow`. The gateway sends the polling ID in `ready` before
   the client submits. The stream carries tokens and the settled outcome

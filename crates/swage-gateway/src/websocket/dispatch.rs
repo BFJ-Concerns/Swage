@@ -173,6 +173,41 @@ async fn submit_person_turn(
     }
 }
 
+/// Dispatch a client frame arriving on a live conversation WebSocket.
+/// Subscription changes are enqueued on `view_tx` as [`crate::state::ViewFrame`]
+/// items so they take effect in FIFO order at their acknowledgement rather than
+/// re-filtering frames already queued ahead of them.
+pub(crate) async fn dispatch_client_message_on_view(
+    text: &str,
+    state: &AppState,
+    session_id: Uuid,
+    view_tx: mpsc::UnboundedSender<crate::state::ViewFrame>,
+) {
+    match serde_json::from_str::<ClientEvent>(text) {
+        Ok(ClientEvent::Subscribe { channels }) => {
+            let _ = view_tx.send(crate::state::ViewFrame::Subscribe(channels));
+            return;
+        }
+        Ok(ClientEvent::Unsubscribe { channels }) => {
+            let _ = view_tx.send(crate::state::ViewFrame::Unsubscribe(channels));
+            return;
+        }
+        _ => {}
+    }
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let forward = view_tx.clone();
+    let bridge = tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            if forward.send(crate::state::ViewFrame::event(event)).is_err() {
+                break;
+            }
+        }
+    });
+    let unused_subscription = Arc::new(Mutex::new(SubscriptionState::new(false)));
+    dispatch_client_message(text, state, session_id, tx, unused_subscription).await;
+    let _ = bridge.await;
+}
+
 pub(crate) async fn dispatch_client_message(
     text: &str,
     state: &AppState,
@@ -453,6 +488,10 @@ pub(crate) async fn dispatch_client_message(
                 reason,
             });
         }
+
+        // The view's answer to the gateway's heartbeat asks for nothing:
+        // being heard is its whole effect.
+        ClientEvent::Heartbeat => {}
     }
 }
 

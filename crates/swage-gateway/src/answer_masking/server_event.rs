@@ -184,7 +184,11 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
                 mask_queued_message(queued, secrets);
             }
         }
-        ServerEvent::Subscribed { .. }
+        ServerEvent::Attached { .. }
+        | ServerEvent::TurnReplayStarted { .. }
+        | ServerEvent::TurnReplayEnded { .. }
+        | ServerEvent::Heartbeat
+        | ServerEvent::Subscribed { .. }
         | ServerEvent::Lagged { .. }
         | ServerEvent::SurfaceUpdated { .. }
         | ServerEvent::LibraryUpdated { .. }

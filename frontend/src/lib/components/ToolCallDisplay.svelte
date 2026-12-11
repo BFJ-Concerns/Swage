@@ -3,9 +3,20 @@
   in the conversation. Shows tool name, arguments summary, result (collapsible),
   duration, and success/error status.
 -->
+<script module lang="ts">
+  export interface ToolCallOpenState {
+    result: boolean;
+    raw: boolean;
+    args: boolean;
+    original: boolean;
+  }
+
+  export const TOOL_CALL_OPEN_CONTEXT = Symbol("tool-call-open-state");
+</script>
+
 <script lang="ts">
   import type { ToolCallView } from "../types";
-  import { onDestroy } from "svelte";
+  import { getContext, onDestroy } from "svelte";
   // Self-import for recursive sub-call rendering.
   import ToolCallDisplay from "./ToolCallDisplay.svelte";
 
@@ -15,14 +26,34 @@
     toolCall: ToolCallView;
     // true for live calls in the current turn; false for persisted history.
     isLive: boolean;
+    // The call is drawn from the turn's own frames, ahead of the record,
+    // which alone says what later turns receive of its result.
+    awaitsRecord?: boolean;
   }
 
-  let { toolCall, isLive }: Props = $props();
+  let { toolCall, isLive, awaitsRecord = false }: Props = $props();
 
   // ---- State ----------------------------------------------------------------
 
+  const openStates = getContext<Map<string, ToolCallOpenState> | undefined>(TOOL_CALL_OPEN_CONTEXT);
+  const readInitialOpen = () => openStates?.get(toolCall.call_id);
+
   // Whether the result block is currently expanded. Default depends on length.
-  let isExpanded = $state(false);
+  let isExpanded = $state(readInitialOpen()?.result ?? false);
+  let rawOpen = $state(readInitialOpen()?.raw ?? false);
+  let argsOpen = $state(readInitialOpen()?.args ?? false);
+  let originalOpen = $state(readInitialOpen()?.original ?? false);
+
+  function rememberOpen(field: keyof ToolCallOpenState, value: boolean): void {
+    if (!openStates) return;
+    const prev = openStates.get(toolCall.call_id) ?? {
+      result: false,
+      raw: false,
+      args: false,
+      original: false,
+    };
+    openStates.set(toolCall.call_id, { ...prev, [field]: value });
+  }
 
   // Elapsed seconds displayed while the call is in-progress.
   let elapsedSeconds = $state(0);
@@ -272,6 +303,10 @@
 
   {#if typeof toolCall.model_replay_truncated === "boolean" && !isCutShort}
     <p class="model-delivery">{toolCall.model_replay_truncated ? "Later turns receive a preview." : "Later turns receive the full result."}</p>
+  {:else if awaitsRecord && (toolCall.status === "success" || toolCall.status === "error")}
+    <!-- The line is held open for what the record will say, so the card
+         keeps its height when the record takes the running reply's place. -->
+    <p class="model-delivery" aria-hidden="true">&nbsp;</p>
   {/if}
 
   {#if childIncomplete}
@@ -303,7 +338,13 @@
     </div>
 
     {#if hasEnvelope}
-      <details>
+      <details
+        open={rawOpen}
+        ontoggle={(event) => {
+          rawOpen = event.currentTarget.open;
+          rememberOpen("raw", rawOpen);
+        }}
+      >
         <summary>Raw result</summary>
         <pre class="result-content">{rawResult}</pre>
       </details>
@@ -315,6 +356,7 @@
         class="toggle-btn"
         onclick={() => {
           isExpanded = !isExpanded;
+          rememberOpen("result", isExpanded);
         }}
         aria-expanded={isExpanded}
       >
@@ -324,13 +366,26 @@
   {/if}
 
   {#if toolCall.admitted_as || toolCall.arguments !== null}
-    <details class="tool-arguments">
+    <details
+      class="tool-arguments"
+      open={argsOpen}
+      ontoggle={(event) => {
+        argsOpen = event.currentTarget.open;
+        rememberOpen("args", argsOpen);
+      }}
+    >
       <summary>{toolCall.admitted_as ? "Arguments sent for execution" : "Arguments"}</summary>
       <pre class="argument-content">{JSON.stringify(displayedArguments, null, 2)}</pre>
     </details>
   {/if}
   {#if toolCall.admitted_as && toolCall.arguments !== null}
-    <details>
+    <details
+      open={originalOpen}
+      ontoggle={(event) => {
+        originalOpen = event.currentTarget.open;
+        rememberOpen("original", originalOpen);
+      }}
+    >
       <summary>Original request for {toolCall.tool}</summary>
       <pre class="argument-content">{JSON.stringify(toolCall.arguments, null, 2)}</pre>
     </details>
@@ -341,7 +396,7 @@
     <div class="sub-calls">
       {#each toolCall.sub_calls as subCall, index (`${index}:${subCall.call_id}`)}
         <!-- Each sub-call has its own independent expand/collapse and elapsed timer. -->
-        <ToolCallDisplay toolCall={subCall} {isLive} />
+        <ToolCallDisplay toolCall={subCall} {isLive} {awaitsRecord} />
       {/each}
     </div>
   {/if}

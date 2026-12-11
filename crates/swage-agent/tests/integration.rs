@@ -3229,6 +3229,203 @@ async fn native_reasoning_is_sent_back_as_far_as_the_model_is_set_to() {
     }
 }
 
+/// A round's text is recorded with whether views had been sent any of the
+/// reply's text when the round ended. A reply that hooks may yet rewrite is
+/// sent whole when its turn ends, after its calls; one that may be a
+/// document holding a registered secret is kept until it reads as prose.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_s_text_is_recorded_with_whether_views_had_been_sent_the_reply() {
+    use swage_storage::{ProviderRoundStore, SecretStore};
+    enum Kept {
+        Never,
+        ForHooks,
+        ForARegisteredSecret,
+    }
+    for kept_from_views in [Kept::Never, Kept::ForHooks, Kept::ForARegisteredSecret] {
+        let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+        let call = |call_id: &str| StreamChunk::ToolUse {
+            call_id: call_id.into(),
+            name: "counting".into(),
+            arguments: json!({}),
+        };
+        let provider = Arc::new(StreamingProvider::new(vec![
+            vec![
+                call("call-1"),
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::ToolUse),
+                },
+            ],
+            vec![
+                StreamChunk::Delta {
+                    content: "Counting. ".into(),
+                },
+                call("call-2"),
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::ToolUse),
+                },
+            ],
+            vec![
+                StreamChunk::Delta {
+                    content: "Counted.".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(FinishReason::Stop),
+                },
+            ],
+        ]));
+        let mut builder = AgentBuilder::new()
+            .config(resolved_config("agent-a"))
+            .provider(provider)
+            .storage(storage.clone())
+            .tool_dispatcher(ToolDispatcher::allow_all([
+                Arc::new(CountingTool::new()) as Arc<dyn Tool>
+            ]));
+        match kept_from_views {
+            Kept::Never => {}
+            Kept::ForHooks => builder = builder.hook_registry(Arc::new(HookRegistry::new())),
+            Kept::ForARegisteredSecret => storage
+                .registered_secret_values()
+                .replace(vec!["hidden-value".into()]),
+        }
+        let agent = builder.build().expect("agent");
+        let request = test_request(topic.id, session.id, thread.id, "Count", None);
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let outbound = agent
+            .process_turn_streaming(request, event_tx)
+            .await
+            .expect("the turn completes");
+
+        // What a view was sent, in order: each run of text and each call's
+        // start.
+        let mut sent: Vec<String> = Vec::new();
+        let mut in_text = false;
+        while let Ok(event) = event_rx.try_recv() {
+            match event {
+                swage_agent::AgentEvent::Token { content } if content.is_empty() => {}
+                swage_agent::AgentEvent::Token { content } => {
+                    match sent.last_mut().filter(|_| in_text) {
+                        Some(text) => text.push_str(&content),
+                        None => sent.push(content),
+                    }
+                    in_text = true;
+                }
+                swage_agent::AgentEvent::ToolStart { call_id, .. } => {
+                    sent.push(call_id);
+                    in_text = false;
+                }
+                _ => {}
+            }
+        }
+        let kept = storage
+            .list_provider_round_text(outbound.turn_id)
+            .await
+            .expect("recorded text");
+        let kept: Vec<_> = kept
+            .iter()
+            .map(|kept| (kept.text.as_str(), kept.emitted_text.as_deref()))
+            .collect();
+
+        match kept_from_views {
+            Kept::Never => {
+                assert_eq!(sent, ["call-1", "Counting. ", "call-2", "Counted."]);
+                assert_eq!(kept, [("", Some("")), ("Counting. ", Some("Counting. "))]);
+            }
+            Kept::ForHooks => {
+                assert_eq!(sent, ["call-1", "call-2", "Counting. Counted."]);
+                assert_eq!(kept, [("", Some("")), ("Counting. ", Some(""))]);
+            }
+            Kept::ForARegisteredSecret => {
+                assert_eq!(sent, ["call-1", "Counting. ", "call-2", "Counted."]);
+                assert_eq!(kept, [("", Some("")), ("Counting. ", Some("Counting. "))]);
+            }
+        }
+    }
+}
+
+/// When the stream masker holds a trailing prefix of a registered secret across
+/// a tool call, `emitted_text` records only what views actually received before
+/// the call — and a secret in a round's text is stored masked.
+#[tokio::test(flavor = "multi_thread")]
+async fn stream_masker_held_suffix_and_redacted_round_record_exact_emitted_text() {
+    use swage_storage::{ProviderRoundStore, SecretStore};
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    storage
+        .registered_secret_values()
+        .replace(vec!["hidden-value".into()]);
+
+    let provider = Arc::new(StreamingProvider::new(vec![
+        vec![
+            StreamChunk::Delta {
+                content: "Key hidden-value. Look h".into(),
+            },
+            StreamChunk::ToolUse {
+                call_id: "call-1".into(),
+                name: "counting".into(),
+                arguments: json!({}),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::ToolUse),
+            },
+        ],
+        vec![
+            StreamChunk::Delta {
+                content: "ere.".into(),
+            },
+            StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            },
+        ],
+    ]));
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(provider)
+        .storage(storage.clone())
+        .tool_dispatcher(ToolDispatcher::allow_all([
+            Arc::new(CountingTool::new()) as Arc<dyn Tool>
+        ]))
+        .build()
+        .expect("agent");
+
+    let request = test_request(topic.id, session.id, thread.id, "Count", None);
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let outbound = agent
+        .process_turn_streaming(request, event_tx)
+        .await
+        .expect("the turn completes");
+
+    let mut sent: Vec<String> = Vec::new();
+    let mut in_text = false;
+    while let Ok(event) = event_rx.try_recv() {
+        match event {
+            swage_agent::AgentEvent::Token { content } if content.is_empty() => {}
+            swage_agent::AgentEvent::Token { content } => {
+                match sent.last_mut().filter(|_| in_text) {
+                    Some(text) => text.push_str(&content),
+                    None => sent.push(content),
+                }
+                in_text = true;
+            }
+            swage_agent::AgentEvent::ToolStart { call_id, .. } => {
+                sent.push(call_id);
+                in_text = false;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(sent, ["Key [REDACTED_SECRET]. Look ", "call-1", "here."]);
+
+    let kept = storage
+        .list_provider_round_text(outbound.turn_id)
+        .await
+        .expect("recorded text");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].text, "Key [REDACTED_SECRET]. Look h");
+    assert_eq!(
+        kept[0].emitted_text.as_deref(),
+        Some("Key [REDACTED_SECRET]. Look ")
+    );
+}
+
 /// Saves a screenshot each call among the tool output and names it in its
 /// result's `images` as the host records a saved copy: by absolute path,
 /// with its kind and size.

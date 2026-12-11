@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import type { MessageView } from "../types";
 
-describe("MessageView tool_calls", () => {
-  it("can represent legacy messages that omit tool_calls entirely", () => {
+describe("MessageView parts", () => {
+  it("can represent a text-only row appended on the page, which carries no parts", () => {
     const msg: MessageView = {
       role: "assistant",
       content: "Hello",
@@ -11,7 +11,7 @@ describe("MessageView tool_calls", () => {
       turn_state: "completed",
     };
 
-    expect("tool_calls" in msg).toBe(false);
-    expect(msg.tool_calls).toBeUndefined();
+    expect("parts" in msg).toBe(false);
+    expect(msg.parts).toBeUndefined();
   });
 });

@@ -148,13 +148,17 @@ type WsStream = futures::stream::SplitStream<
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
 >;
 
-/// Connect to a conversation's WebSocket endpoint and split into writer/reader.
+/// Attach a view to a conversation and split its socket into writer/reader,
+/// read past the frame that says the view holds the conversation.
 async fn connect_ws(addr: SocketAddr, conversation_id: &str) -> (WsSink, WsStream) {
     let url = format!("ws://{addr}/api/conversations/{conversation_id}/ws");
     let (ws, _) = tokio_tungstenite::connect_async(&url)
         .await
         .expect("WebSocket connection should succeed");
-    ws.split()
+    let (sink, mut stream) = ws.split();
+    let attached = ws_recv(&mut stream).await;
+    assert_eq!(attached["type"], "attached", "{attached}");
+    (sink, stream)
 }
 
 /// Send a JSON payload over the WebSocket.
@@ -843,7 +847,7 @@ async fn conversation_creation_and_history_keep_typed_fields_when_secrets_collid
     let call = history
         .messages
         .iter()
-        .flat_map(|message| &message.tool_calls)
+        .flat_map(|message| message.tool_calls())
         .next()
         .expect("history should include the echo call");
     assert_eq!(call.call_id, "history-echo");
@@ -1265,7 +1269,13 @@ async fn an_interrupted_turn_keeps_its_tool_calls_after_restart() {
         .find(|m| m["content"] == "write the file")
         .expect("the request stays in the conversation");
     assert_eq!(request["turn_state"], "interrupted", "{body}");
-    let calls = request["tool_calls"].as_array().unwrap();
+    let calls: Vec<&Value> = request["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|part| part["type"] == "tool_call")
+        .map(|part| &part["call"])
+        .collect();
     let status_of = |call_id: &str| {
         calls
             .iter()
@@ -1872,14 +1882,15 @@ async fn queued_messages_reach_real_sockets_in_turn_order_and_stay_in_their_sess
 ///   tool-calls-schema, sqlite-tool-call-store,
 ///   api-tool-calls
 ///
-/// Proves: the HTTP API response for conversation detail includes a tool_calls
-/// field on assistant messages. This is the persistence half of the activity
-/// display — after a surface refresh, tool calls must be visible from the HTTP
-/// response, not just from live WebSocket events.
+/// Proves: the HTTP API response for conversation detail carries each
+/// reply's parts. This is the persistence half of the activity display —
+/// after a surface refresh, a reply's text and tool calls must be visible
+/// from the HTTP response, not just from live WebSocket events.
 ///
-/// Verifies that assistant messages always include the tool_calls field.
+/// Verifies that a text-only reply carries its parts, and no tool call
+/// among them.
 #[tokio::test(flavor = "multi_thread")]
-async fn conversation_history_includes_tool_calls_field() {
+async fn conversation_history_carries_each_replys_parts() {
     let provider = MockProvider::new(vec![
         StreamChunk::Delta {
             content: "Done.".into(),
@@ -1917,11 +1928,14 @@ async fn conversation_history_includes_tool_calls_field() {
         .find(|m| m["role"] == "assistant")
         .expect("assistant message should exist");
 
-    // Tool-dispatch tests require tool_calls on assistant messages.
-    // For a text-only response, the field should be present (empty array).
+    // A reply always says how it is drawn: a text-only reply carries its
+    // text as its one part.
+    let parts = assistant_msg["parts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a reply must carry its parts; got: {assistant_msg}"));
     assert!(
-        assistant_msg.get("tool_calls").is_some(),
-        "assistant messages must include tool_calls field; got: {assistant_msg}"
+        parts.iter().all(|part| part["type"] == "text"),
+        "a text-only reply carries no tool call; got: {assistant_msg}"
     );
 }
 
@@ -2048,11 +2062,15 @@ async fn tool_execution_round_trip_with_persistence() {
         .find(|m| m["role"] == "assistant")
         .expect("assistant message should exist after turn");
 
-    // Tool calls should persist in conversation history.
-    let tool_calls = assistant_msg
-        .get("tool_calls")
-        .and_then(|v| v.as_array())
-        .expect("tool_calls should be an array on assistant messages");
+    // Tool calls should persist in conversation history, among the reply's
+    // parts.
+    let tool_calls: Vec<&Value> = assistant_msg["parts"]
+        .as_array()
+        .expect("a reply must carry its parts")
+        .iter()
+        .filter(|part| part["type"] == "tool_call")
+        .map(|part| &part["call"])
+        .collect();
 
     // When tools were actually invoked, the array should contain the calls.
     // For text-only turns, it should be empty — but the field must exist.

@@ -51,7 +51,7 @@ it("installs a socket refusal account and renders its usable Retry control witho
     type: "message_appended", session_id: "conv-1",
     message: { id: "notice-1", thread_id: "root-1", turn_id: "turn-1", role: "user",
       origin: "platform", content: "The model refused this request. You can amend your request or retry it.",
-      timestamp: "2026-10-04T20:00:01Z", turn_state: "refused", tool_calls: [] },
+      timestamp: "2026-10-04T20:00:01Z", turn_state: "refused", parts: [{ type: "text", text: "The model refused this request. You can amend your request or retry it." }] },
   });
   await tick();
   expect(document.body.textContent, "the carried account must appear in the already open view").toContain("The model refused this request.");

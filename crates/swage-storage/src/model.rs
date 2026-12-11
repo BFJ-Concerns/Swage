@@ -3175,6 +3175,11 @@ pub struct ProviderRoundReasoning {
 pub struct ProviderRoundText {
     pub round: i64,
     pub text: String,
+    /// The reply text sent to views since the previous recorded round, in the
+    /// form views received it. Empty when held back until a later round or the
+    /// turn's end; `None` when carried from a release that did not record
+    /// delivery order.
+    pub emitted_text: Option<String>,
 }
 
 /// A run's outcome and the journal changes that must become visible with it.

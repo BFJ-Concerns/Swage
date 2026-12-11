@@ -43,7 +43,7 @@ it.each(["completed", "cancelled", "incomplete"] as const)(
       message: {
         id: "reply-1", position: 0, thread_id: "thread-1", turn_id: "turn-1",
         role: "assistant", origin: "assistant", content: "Recorded child reply",
-        timestamp: "2026-10-20T20:00:01Z", turn_state: ending, tool_calls: [],
+        timestamp: "2026-10-20T20:00:01Z", turn_state: ending, parts: [{ type: "text", text: "Recorded child reply" }],
         ...(ending === "completed" ? { step_failure_notices: ["Preparation failed."] } : {}),
       },
     };
@@ -109,7 +109,7 @@ it.each(["replaced", "removed"])("keeps the opened reply offer after it is %s", 
     type: "message_appended", session_id: "child",
     message: {
       id: "reply-2", position: 1, thread_id: "thread-1", turn_id: "turn-2", role: "assistant",
-      origin: "assistant", content: "Later reply", tool_calls: [], timestamp: "2026-10-20T20:00:02Z",
+      origin: "assistant", content: "Later reply", parts: [{ type: "text", text: "Later reply" }], timestamp: "2026-10-20T20:00:02Z",
     },
   }, "child");
   streaming.handleServerEvent({ type: "turn_complete", turn_id: "turn-2" }, "child");

@@ -2084,6 +2084,7 @@ impl Agent {
             sender: &event_tx,
             text: reply_text,
             secrets,
+            emitted_since_record: String::new(),
         };
         // 5–6. Streaming LLM loop with tool dispatch.
         let mut accumulated = String::new();
@@ -3266,6 +3267,7 @@ impl Agent {
                     execution.turn_id,
                     round as i64,
                     text.clone(),
+                    Some(reply_events.take_emitted()),
                     native_reasoning.clone(),
                 )
                 .await?;
@@ -3296,13 +3298,24 @@ struct ReplyEvents<'a> {
     sender: &'a tokio::sync::mpsc::UnboundedSender<AgentEvent>,
     text: ReplyText,
     secrets: RegisteredSecretValues,
+    /// Masked reply text emitted to views since the previous recorded provider
+    /// round, so the stored record places each passage on the exact side of
+    /// each tool call that views drew it on.
+    emitted_since_record: String,
 }
 
 impl ReplyEvents<'_> {
+    fn take_emitted(&mut self) -> String {
+        std::mem::take(&mut self.emitted_since_record)
+    }
+
     fn push(&mut self, text: &str) {
         match &mut self.text {
             ReplyText::Held => {}
-            ReplyText::Plain => self.send_text(text),
+            ReplyText::Plain => {
+                let text = text.to_owned();
+                self.send_text(&text);
+            }
             ReplyText::Masked(masking) => {
                 let safe = masking.push(text, &self.secrets.current());
                 self.send_text(&safe);
@@ -3346,8 +3359,9 @@ impl ReplyEvents<'_> {
         }
     }
 
-    fn send_text(&self, text: &str) {
+    fn send_text(&mut self, text: &str) {
         if !text.is_empty() {
+            self.emitted_since_record.push_str(text);
             let _ = self.sender.send(AgentEvent::Token {
                 content: text.to_owned(),
             });
@@ -3416,6 +3430,7 @@ mod reply_event_tests {
                 sender: &sender,
                 text: ReplyText::Start(String::new()),
                 secrets,
+                emitted_since_record: String::new(),
             };
             reply.push(opening);
             assert!(events.try_recv().is_err());
@@ -3447,6 +3462,7 @@ mod reply_event_tests {
             sender: &sender,
             text: ReplyText::Start(String::new()),
             secrets: secrets.clone(),
+            emitted_since_record: String::new(),
         };
         let mut text = r#"["hi\u0064den"]"#.to_owned();
         reply.push(&text[..5]);
