@@ -22,6 +22,13 @@
   }: Props = $props();
 
   const triggerId = nextTriggerId++;
+  let trigger: HTMLButtonElement | undefined = $state();
+
+  // Closing hands the keyboard back to the control that opened the panel.
+  function close(): void {
+    inspectedTurn = null;
+    trigger?.focus();
+  }
 
   onDestroy(() => {
     if (inspectedTurn?.triggerId === triggerId) {
@@ -57,6 +64,7 @@
   class:message={presentation === "message"}
   class:history={presentation === "history"}
   class="context-link"
+  bind:this={trigger}
   onclick={() => (inspectedTurn = { triggerId, turnId })}
 >
   {label}
@@ -66,7 +74,7 @@
   {#if inspectedTurn?.triggerId === triggerId}
     <TurnContextInspector
       turnId={inspectedTurn.turnId}
-      onClose={() => (inspectedTurn = null)}
+      onClose={close}
     />
   {/if}
 </div>

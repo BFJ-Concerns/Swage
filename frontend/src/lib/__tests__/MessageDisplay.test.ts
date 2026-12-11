@@ -565,6 +565,8 @@ describe("turn context inspector trigger", () => {
     await vi.waitFor(() =>
       expect(document.querySelector(".context-inspector")).toBeNull(),
     );
+    // Closing hands the keyboard back to the control that opened the panel.
+    expect(document.activeElement).toBe(contextLinks[1]);
   });
 });
 
