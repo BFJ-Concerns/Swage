@@ -1351,20 +1351,31 @@ mod tests {
         std::fs::write(outside.join("target.txt"), "outside").unwrap();
         let root = root.canonicalize().unwrap();
 
-        let made = open_beneath_for_write(&root, &root.join("new/deeper/file.txt"), WriteOpening::Create);
+        let made = open_beneath_for_write(
+            &root,
+            &root.join("new/deeper/file.txt"),
+            WriteOpening::Create,
+        );
         assert!(made.is_ok(), "{made:?}");
         assert!(root.join("new/deeper/file.txt").is_file());
 
         // The checked directory is swapped for a link to somewhere else.
         std::fs::remove_dir(root.join("sub")).unwrap();
         std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
-        for opening in [WriteOpening::Existing, WriteOpening::Create, WriteOpening::CreateAppending] {
+        for opening in [
+            WriteOpening::Existing,
+            WriteOpening::Create,
+            WriteOpening::CreateAppending,
+        ] {
             assert!(
                 open_beneath_for_write(&root, &root.join("sub/target.txt"), opening).is_err(),
                 "{opening:?}"
             );
         }
-        assert_eq!(std::fs::read_to_string(outside.join("target.txt")).unwrap(), "outside");
+        assert_eq!(
+            std::fs::read_to_string(outside.join("target.txt")).unwrap(),
+            "outside"
+        );
         assert!(
             open_beneath_for_write(&root, &outside.join("target.txt"), WriteOpening::Existing)
                 .is_err()
@@ -1380,18 +1391,20 @@ mod tests {
         std::fs::write(&path, "the old contents").unwrap();
         let contents = vec![b'x'; 16 << 20];
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        let writing = write_whole(vec![WholeWrite {
+        let mut writing = Box::pin(write_whole(vec![WholeWrite {
             file,
             contents: contents.clone(),
             replace: true,
-        }]);
-        tokio::pin!(writing);
+        }]));
         // Begun, then let go, as a Stop lets go of a tool's dispatch.
         let _ = futures::poll!(&mut writing);
         drop(writing);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         while std::fs::metadata(&path).unwrap().len() != contents.len() as u64 {
-            assert!(tokio::time::Instant::now() < deadline, "the write did not finish");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the write did not finish"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!(std::fs::read(&path).unwrap(), contents);
