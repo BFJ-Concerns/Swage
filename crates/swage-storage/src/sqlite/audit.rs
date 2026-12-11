@@ -264,6 +264,49 @@ mod tests {
         assert_eq!(listed[0].created_at, created.created_at);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_audit_record_masks_shared_encodings_before_it_is_read_back() {
+        use crate::store::SecretStore;
+        use swage_core::secret_masking::REDACTED_SECRET;
+
+        let storage = SqliteStorage::in_memory().unwrap();
+        storage.registered_secret_values().replace(vec![
+            "a password/value".into(),
+            "private-token".into(),
+            r#"{"key":"private"}"#.into(),
+        ]);
+        storage
+            .create_audit_event(NewAuditEvent {
+                id: "encoded-audit".into(),
+                session_id: None,
+                entity_kind: "example".into(),
+                entity_id: "test".into(),
+                event_kind: "example_uploaded".into(),
+                summary: r#"Sent { "key": "private" } to the example service"#.into(),
+                metadata: serde_json::json!({
+                    "detail": "Open https://example.test/?key=a%252Bpassword%252Fvalue",
+                    "encoded_json": "%7B%22token%22%3A%22%5Cu0070rivate-token%22%7D",
+                    "count": 3,
+                }),
+            })
+            .await
+            .unwrap();
+
+        let events = storage.list_audit_events().await.unwrap();
+        assert_eq!(
+            events[0].summary,
+            "Sent [REDACTED_SECRET] to the example service"
+        );
+        assert_eq!(
+            events[0].metadata,
+            serde_json::json!({
+                "detail": REDACTED_SECRET,
+                "encoded_json": REDACTED_SECRET,
+                "count": 3,
+            })
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn audit_event_records_approval_state_transition() {
         let storage = SqliteStorage::in_memory().unwrap();
