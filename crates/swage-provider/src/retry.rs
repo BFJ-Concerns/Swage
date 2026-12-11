@@ -409,6 +409,20 @@ impl LlmProvider for RetryProvider {
                         StreamChunk::ProviderClientUnavailable { message } => {
                             settle_attempt(&tx, &mut attempt_record, false, Some(message.clone()));
                         }
+                        // A request its caller withdrew in flight was
+                        // interrupted, as the caller records it, whichever
+                        // of the two settles it first.
+                        StreamChunk::ProviderCallStopped { message, sent: true }
+                            if crate::withdrawal::current()
+                                .is_some_and(|withdrawn| withdrawn.is_cancelled()) =>
+                        {
+                            settle_attempt_as(
+                                &tx,
+                                &mut attempt_record,
+                                ProviderAttemptOutcome::Interrupted,
+                                Some(message.clone()),
+                            );
+                        }
                         StreamChunk::ProviderCallStopped { message, sent } => {
                             settle_attempt(&tx, &mut attempt_record, *sent, Some(message.clone()));
                         }
@@ -628,17 +642,28 @@ fn settle_attempt(
     sent: bool,
     error: Option<String>,
 ) {
-    if record.ended_at_ms.is_some() {
-        return;
-    }
-    record.ended_at_ms = Some(now_ms());
-    record.outcome = if !sent {
+    let outcome = if !sent {
         ProviderAttemptOutcome::NotSent
     } else if error.is_some() {
         ProviderAttemptOutcome::Failed
     } else {
         ProviderAttemptOutcome::Succeeded
     };
+    settle_attempt_as(tx, record, outcome, error);
+}
+
+/// Settle `record` on `outcome`, once.
+fn settle_attempt_as(
+    tx: &tokio::sync::mpsc::UnboundedSender<StreamChunk>,
+    record: &mut ProviderAttemptRecord,
+    outcome: ProviderAttemptOutcome,
+    error: Option<String>,
+) {
+    if record.ended_at_ms.is_some() {
+        return;
+    }
+    record.ended_at_ms = Some(now_ms());
+    record.outcome = outcome;
     record.error = error;
     let _ = tx.send(StreamChunk::ProviderAttempt(record.clone()));
 }
@@ -2250,5 +2275,66 @@ mod tests {
             destinations,
             vec![Some("https://provider.example/v1/sequenced".to_owned()); 2]
         );
+    }
+
+    /// Stops each stream as its caller withdrew it while it was in flight.
+    struct WithdrawnInFlight;
+
+    #[async_trait]
+    impl LlmProvider for WithdrawnInFlight {
+        fn model_id(&self) -> &str {
+            "test"
+        }
+        async fn complete(
+            &self,
+            _: CompletionRequest,
+        ) -> Result<CompletionResponse, ProviderError> {
+            unreachable!("only streamed")
+        }
+        async fn complete_with_tools(
+            &self,
+            _: ToolCompletionRequest,
+        ) -> Result<ToolCompletionResponse, ProviderError> {
+            unreachable!("only streamed")
+        }
+        fn stream(&self, _: CompletionRequest) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send>> {
+            Box::pin(futures::stream::iter([crate::http::failure_chunk(
+                ProviderError::CallStopped {
+                    provider: "test".into(),
+                    reason: "whoever asked for the call stopped it while it was in flight".into(),
+                    sent: true,
+                },
+            )]))
+        }
+    }
+
+    /// A request its caller withdrew in flight is recorded as interrupted,
+    /// as the caller records it, and not as a failed attempt; the same stop
+    /// with nobody withdrawing it is a failure.
+    #[tokio::test]
+    async fn a_request_withdrawn_in_flight_is_recorded_as_interrupted() {
+        for (withdrawn, outcome) in [
+            (true, ProviderAttemptOutcome::Interrupted),
+            (false, ProviderAttemptOutcome::Failed),
+        ] {
+            let provider = RetryProvider::with_defaults(WithdrawnInFlight);
+            let token = tokio_util::sync::CancellationToken::new();
+            let stream =
+                crate::withdrawal::withdrawn_with(&token, || provider.stream(count_req()));
+            if withdrawn {
+                token.cancel();
+            }
+            let chunks: Vec<_> = stream.collect().await;
+            let settled: Vec<_> = chunks
+                .iter()
+                .filter_map(|chunk| match chunk {
+                    StreamChunk::ProviderAttempt(record) if record.ended_at_ms.is_some() => {
+                        Some(record.outcome)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(settled, [outcome], "withdrawn: {withdrawn}: {chunks:?}");
+        }
     }
 }
