@@ -436,12 +436,14 @@ async fn a_silent_view_loses_its_conversation_before_it_would_dial_again() {
     state.view_liveness = quick_liveness();
     let (address, server) = serve(state.clone()).await;
     let url = format!("ws://{address}/ws/{session_id}");
+    // Start the clock before the upgrade completes so it never lags the
+    // gateway's own silence timer on a busy runner.
+    let connected_at = tokio::time::Instant::now();
     let (mut silent, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
     assert!(matches!(
         next_event(&mut silent).await,
         ServerEvent::Attached { .. }
     ));
-    let attached_at = tokio::time::Instant::now();
 
     // The gateway's socket is not read, as a dead connection's is not.
     timeout(Duration::from_secs(5), async {
@@ -452,7 +454,7 @@ async fn a_silent_view_loses_its_conversation_before_it_would_dial_again() {
     .await
     .expect("the gateway releases the silent view");
     assert!(
-        attached_at.elapsed() >= Duration::from_millis(120),
+        connected_at.elapsed() >= Duration::from_millis(120),
         "released after the gateway's silence limit, not before"
     );
 
@@ -488,11 +490,11 @@ async fn a_view_cut_off_after_an_answer_is_released_within_the_gateway_s_limit()
         next_event(&mut socket).await,
         ServerEvent::Heartbeat
     ));
+    let answered_at = tokio::time::Instant::now();
     socket
         .send(Message::Text(r#"{"type":"heartbeat"}"#.into()))
         .await
         .unwrap();
-    let answered_at = tokio::time::Instant::now();
 
     // The view's own limit ends 1200 ms after the heartbeat it answered;
     // the gateway's 800 ms after the answer.
