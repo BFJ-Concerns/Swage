@@ -1342,10 +1342,11 @@ impl Sandbox for PolicyEnforcingTestSandbox {
         Ok(())
     }
 
-    async fn execute_tool(
+    async fn execute_tool_with_stop(
         &self,
         tool_name: &str,
         params: serde_json::Value,
+        _stop: Option<&swage_tool::call_stop::CallStop>,
     ) -> Result<swage_sandbox::ToolCallResult, swage_core::SandboxError> {
         let path = params
             .get("path")
@@ -1773,6 +1774,8 @@ impl DispatcherEnvironment {
         let state = &self.state;
         let call_policy = self.call_policy;
         let permissions = self.permissions.clone();
+        let can_read_topic_security =
+            crate::tool::topic::can_read_topic_security(&registry, &permissions, call_policy);
         let strategy = || {
             GatewayExecutionStrategy::new(
                 self.inner_strategy.clone(),
@@ -1785,6 +1788,7 @@ impl DispatcherEnvironment {
             .with_plugin_completion_config(Arc::clone(&self.plugin_completion_config))
             .with_admission(admission.clone())
             .with_call_policy(call_policy)
+            .with_topic_security_read(can_read_topic_security)
         };
         let dispatcher = ToolDispatcher::new(
             Arc::clone(&registry),

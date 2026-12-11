@@ -451,6 +451,7 @@ impl GatewayDelegatedContextAssembler {
         }));
         // What the steps after the child's model calls change of the calls,
         // read where the calls are dispatched.
+        let step_failures = Arc::new(crate::turn_graph::steps::StepFailurePolicy::default());
         let model_choices = crate::turn_graph::model_call::ModelChoices::default();
         let dispatcher = match &self.delegated_tools {
             Some(tools) => {
@@ -469,7 +470,7 @@ impl GatewayDelegatedContextAssembler {
                         graph_revision: active_graph.revision,
                         provider: &provider,
                         stop: Some(cancel_token),
-                        failures: None,
+                        failures: Some(&step_failures),
                     }),
                     &model_choices,
                 );
@@ -629,7 +630,7 @@ impl GatewayDelegatedContextAssembler {
                 graph_revision: active_graph.revision,
                 provider: &provider,
                 stop: Some(cancel_token),
-                failures: None,
+                failures: Some(&step_failures),
             },
         );
         let output = context_program
@@ -654,7 +655,7 @@ impl GatewayDelegatedContextAssembler {
                 variables: &session_variables,
                 tokeniser: &tokeniser,
                 stop: Some(cancel_token),
-                failures: None,
+                failures: Some(&step_failures),
             },
             elements,
             output,
@@ -707,9 +708,15 @@ impl GatewayDelegatedContextAssembler {
                 graph_revision: active_graph.revision,
                 provider: &provider,
                 stop: Some(cancel_token),
-                failures: None,
+                failures: Some(&step_failures),
             },
             &model_choices,
+            &super::configuration::session_tool_output_directory(
+                &self.state.config_root,
+                &self.topic.location(),
+                session.id,
+                session.metadata.as_ref(),
+            ),
         );
         Ok(DelegatedAssembly {
             tool_dispatcher: dispatcher,
@@ -717,6 +724,7 @@ impl GatewayDelegatedContextAssembler {
             report,
             compaction_summariser,
             model_call_steps,
+            required_step_failure: Some(step_failures.stop_reason()),
             observe_end: observe_end.take(),
         })
     }
@@ -997,6 +1005,7 @@ pub(crate) async fn track_delegated_session(
                     let result = execution.await;
                     // The guard stays armed until the child has handed its
                     // session on: a stop can drop this future while it settles.
+                    deliver_after_delegated_turn(state, session_id, turn_id).await;
                     announce_delegated_outcome(state, session_id, turn_id, &result).await;
                     match registration.owner.take() {
                         Some(owner) => {
@@ -1016,6 +1025,7 @@ pub(crate) async fn track_delegated_session(
             if let Ok(started) = started_rx.try_recv() {
                 let session_id = started.child_session_id;
                 let turn_id = started.child_turn_id;
+                deliver_after_delegated_turn(state, session_id, turn_id).await;
                 announce_delegated_outcome(state, session_id, turn_id, &result).await;
                 crate::service::announce_session_updated(&state.broadcast, session_id);
                 if let Some(sender) = forward_started { let _ = sender.send(started); }
@@ -1023,6 +1033,30 @@ pub(crate) async fn track_delegated_session(
             }
             result
         },
+    }
+}
+
+/// Deliver, as a delegated child's turn ends, what its own detached
+/// children left waiting for it, attached to that turn as any turn's ending
+/// delivers them. A failed delivery leaves them waiting for the child's next
+/// turn.
+async fn deliver_after_delegated_turn(state: &AppState, session_id: Uuid, turn_id: Uuid) {
+    let delivered = match state.storage.get_turn(turn_id).await {
+        Ok(Some(turn)) => {
+            super::detached_delivery::deliver_detached_results(
+                state,
+                session_id,
+                &turn.agent_id,
+                turn.thread_id,
+                super::detached_delivery::DeliveryPoint::Turn(turn_id),
+            )
+            .await
+        }
+        Ok(None) => Ok(()),
+        Err(error) => Err(error.into()),
+    };
+    if let Err(error) = delivered {
+        tracing::warn!(%error, %turn_id, "detached results that ended during a delegated turn could not be delivered with it; its next turn delivers them");
     }
 }
 
@@ -1598,6 +1632,9 @@ impl DelegationHandler for GatewayDelegationHandler {
         if let Some(existing) = existing_named_child.as_ref() {
             session_metadata = existing.metadata.clone();
         }
+        let output_owner = existing_named_child
+            .as_ref()
+            .map_or_else(Uuid::new_v4, |child| child.session.id);
         let (mut target_agent_config, mut tool_root) = build_agent_config_for_topic_workspace(
             &self.state,
             target_agent_id.to_string(),
@@ -1614,16 +1651,18 @@ impl DelegationHandler for GatewayDelegationHandler {
             child_provider.as_ref(),
             &mut target_agent_config,
         );
-        // The child's tool output is saved where its configuration puts it,
-        // made before the child's session exists; recorded with the session,
-        // a later turn in the child's conversation reads the images its tools
-        // saved from there.
-        if existing_named_child.is_none()
-            && let Some(directory) = &target_agent_config.tool_output_directory
-        {
-            session_metadata[TOOL_OUTPUT_DIRECTORY_METADATA_KEY] =
-                serde_json::Value::String(directory.to_string_lossy().into_owned());
+        if existing_named_child.is_none() {
+            session_metadata[TOOL_OUTPUT_DIRECTORY_METADATA_KEY] = serde_json::Value::String(
+                super::configuration::delegated_tool_output_name(output_owner),
+            );
         }
+        target_agent_config.tool_output_directory =
+            Some(super::configuration::session_tool_output_directory(
+                &self.state.config_root,
+                &topic.location(),
+                output_owner,
+                Some(&session_metadata),
+            ));
         let mut worktree_owner_id = None;
         let placement = if existing_named_child.is_some() {
             reauthorise_named_child_placement(
@@ -2054,9 +2093,25 @@ impl DelegationHandler for GatewayDelegationHandler {
 
                         match result {
                             // execute_delegation has persisted the Result as Pending.
-                            // The parent's next turn owns its delivery: Step 7 appends
-                            // it to the parent thread before claiming it Delivered.
+                            // It is delivered now, attached to the first of the
+                            // parent's replies that ended after the child did; one
+                            // that ended while the parent's running turn ran is left
+                            // for that turn's end (turn/detached_delivery.rs).
                             Ok(result_msg) => {
+                                if let Some(parent_thread) = result_msg
+                                    .payload
+                                    .get("parent_thread_id")
+                                    .and_then(|value| value.as_str())
+                                    .and_then(|value| Uuid::parse_str(value).ok())
+                                    && let Err(error) =
+                                        super::detached_delivery::deliver_on_arrival(
+                                            &tracking_state,
+                                            parent_thread,
+                                        )
+                                        .await
+                                {
+                                    tracing::warn!(%error, %parent_thread, "a detached result could not be delivered as it arrived; the parent's next turn delivers it");
+                                }
                                 if result_msg.payload.get("error").is_none()
                                     && !retain_worktree
                                     && let Some(owner_id) = worktree_owner_id

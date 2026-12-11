@@ -447,6 +447,7 @@ pub trait TurnQueueStore: Send + Sync {
     async fn enqueue_delegation_continuation(
         &self,
         parent_turn_id: Uuid,
+        reason: &str,
         input: NewQueuedTurnInput,
     ) -> Result<QueuedTurnInput, StorageError>;
     /// What became of the API request queued under this reserved turn ID,
@@ -804,8 +805,13 @@ pub trait TurnStore: Send + Sync {
 
     async fn get_turn(&self, id: Uuid) -> Result<Option<Turn>, StorageError>;
     /// Interrupt a live turn while retaining any delegation it was waiting on.
-    async fn interrupt_turn_for_shutdown(&self, id: Uuid) -> Result<(), StorageError> {
-        self.update_turn_state(id, TurnState::Interrupted).await
+    async fn interrupt_turn_for_shutdown(
+        &self,
+        id: Uuid,
+        reason: &str,
+    ) -> Result<(), StorageError> {
+        self.end_turn_with_reason(id, TurnState::Interrupted, reason)
+            .await
     }
     /// List all turns for a thread ordered by created_at ascending.
     async fn list_turns_by_thread(&self, thread_id: Uuid) -> Result<Vec<Turn>, StorageError>;
@@ -821,6 +827,23 @@ pub trait TurnStore: Send + Sync {
     async fn list_child_turns(&self, parent_turn_id: Uuid) -> Result<Vec<Turn>, StorageError>;
     /// Update a turn's state, preserving a terminal state once recorded.
     async fn update_turn_state(&self, id: Uuid, state: TurnState) -> Result<(), StorageError>;
+    /// Keep the cause with the terminal state of a turn that is still open.
+    async fn end_turn_with_reason(
+        &self,
+        id: Uuid,
+        state: TurnState,
+        reason: &str,
+    ) -> Result<(), StorageError> {
+        if matches!(state, TurnState::Failed | TurnState::Interrupted)
+            && self
+                .get_turn(id)
+                .await?
+                .is_some_and(|turn| !turn.state.is_terminal())
+        {
+            self.record_turn_failure_message(id, reason).await?;
+        }
+        self.update_turn_state(id, state).await
+    }
     /// Fail a turn still open, with `reason` as its failure message unless an
     /// earlier one stands, in one write: the turn never reads failed without
     /// why, and a write that cannot keep the reason leaves the turn open.
@@ -1068,32 +1091,56 @@ pub trait ToolCallStore: Send + Sync {
     ) -> Result<usize, StorageError> {
         let mut settled = 0;
         for record in self.list_tool_calls_by_turn(turn_id).await? {
-            if record.status.is_some() {
-                continue;
+            if self
+                .settle_started_tool_call(record, result, status)
+                .await?
+                .is_some()
+            {
+                settled += 1;
             }
-            let (model_result, execution) = started_call_settled_record(
-                turn_id,
-                &record.call_id,
-                record.id,
-                record.execution,
-                result,
-                status,
-            );
-            self.update_tool_call_result(
-                record.id,
-                result,
-                &model_result,
-                status,
-                0,
-                false,
-                None,
-                execution,
-                record.admitted_as,
-            )
-            .await?;
-            settled += 1;
         }
         Ok(settled)
+    }
+
+    /// Settle `record` as [`settle_started_tool_calls`](Self::settle_started_tool_calls)
+    /// settles each started call, when it has not settled. Returns the call
+    /// as settled, or `None` where it had already settled.
+    async fn settle_started_tool_call(
+        &self,
+        record: ToolCallRecord,
+        result: &str,
+        status: &str,
+    ) -> Result<Option<ToolCallRecord>, StorageError> {
+        if record.status.is_some() {
+            return Ok(None);
+        }
+        let (model_result, execution) = started_call_settled_record(
+            record.turn_id,
+            &record.call_id,
+            record.id,
+            record.execution,
+            result,
+            status,
+        );
+        self.update_tool_call_result(
+            record.id,
+            result,
+            &model_result,
+            status,
+            0,
+            false,
+            None,
+            execution,
+            record.admitted_as.clone(),
+        )
+        .await?;
+        Ok(Some(ToolCallRecord {
+            result: Some(result.to_owned()),
+            model_result: Some(model_result),
+            status: Some(status.to_owned()),
+            execution,
+            ..record
+        }))
     }
 }
 
@@ -1141,6 +1188,38 @@ pub const CANCELLED_TOOL_STATUS: &str = "cancelled";
 /// call's dispatch was dropped. Completion certainty is recorded separately;
 /// dropping a future does not establish that external effects stopped.
 pub const CANCELLED_TOOL_RESULT: &str = "tool call was cancelled when its turn was stopped";
+
+/// The result a call cut short before it returned settles with: `settlement`,
+/// which says why it has no result of its own, then what the call had
+/// reported doing by then, where it reported anything.
+pub fn cut_short_result(settlement: &str, progress: Option<&str>) -> String {
+    match progress
+        .map(str::trim)
+        .filter(|account| !account.is_empty())
+    {
+        Some(account) => format!("{settlement}. What it had done by then: {account}"),
+        None => settlement.to_owned(),
+    }
+}
+
+/// How a started call settles when its turn's dispatch was cut off: a
+/// shutdown records the turn interrupted before it wakes the token a Stop
+/// uses, so a call it cut off is interrupted with its turn, and any other
+/// wake is a stop, which cancels the call.
+pub async fn cut_short_settlement<S: TurnStore + ?Sized>(
+    storage: &S,
+    turn_id: Uuid,
+) -> (&'static str, &'static str) {
+    let interrupted = storage
+        .get_turn(turn_id)
+        .await
+        .is_ok_and(|turn| turn.is_some_and(|turn| turn.state == TurnState::Interrupted));
+    started_call_settlement(if interrupted {
+        &TurnState::Interrupted
+    } else {
+        &TurnState::Cancelled
+    })
+}
 
 /// Status for a call that ran but whose result could not be recorded.
 pub const TOOL_RESULT_UNAVAILABLE_STATUS: &str = "result_unavailable";
@@ -2753,6 +2832,7 @@ mod tests {
         async fn enqueue_delegation_continuation(
             &self,
             _: Uuid,
+            _: &str,
             _: NewQueuedTurnInput,
         ) -> Result<QueuedTurnInput, StorageError> {
             unimplemented!()

@@ -6,10 +6,10 @@ All notable changes to Swage are documented in this file.
 
 ### Before upgrading
 
-- If an installation default or a diagnosis model uses a listing key that
-  two configured providers could generate, add a model row at that key
-  naming its provider and model ID. Startup requires an unambiguous
-  choice.
+- Tool-result images saved by delegated sessions in a shared output
+  directory on 0.0.2, 0.0.3 or a 0.0.4 release that uses shared output
+  are replayed as text references. The files stay on disk. Swage cannot
+  tell which session owns each file in the shared directory.
 - A provider-call wrapper that returns a body rewrite carrying a secret
   value delivered to that invocation is now refused and stops the call,
   where 0.0.3 masked the value in place. Review any placed wrapper that
@@ -457,6 +457,24 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
+- A detached delegation's result reaches its parent's conversation as soon
+  as the parent can be told, instead of waiting for the conversation's next
+  turn. One that ends while the parent is working, a delegated child
+  included, is attached to the parent's reply as a delegation notice when
+  that turn ends; one whose result arrives later, after further replies,
+  is delivered at once and attached to the first reply that went out after
+  the child ended. A reply could give only the child's state at launch,
+  so a finished child stood as pending with nothing to correct it.
+- A tool call cut short by a Stop says in the conversation what it had
+  already done, live and after reload, and later turns are told the same.
+  This holds for a call a plugin or a Python program makes, whose card and
+  its caller's both say what it had done.
+  A browser action that a Stop cuts short names what it acted on and where
+  the page then stood, such as a click that had already reached a new
+  page. A finished browser action's result names the element it acted on,
+  which its arguments give only as a snapshot reference. A cancelled or
+  interrupted call's card no longer says that later turns receive its full
+  result.
 - A workflow run's Stop always ends the run. A Stop that arrives while the
   run is parking ends it rather than leaving it parked to wake later; one
   that arrives after the script returned, while its workers finish, is
@@ -980,6 +998,151 @@ All notable changes to Swage are documented in this file.
   stop is finished before the data root is released.
 - A turn's failure reaches open views only once it is recorded, so what
   a view is told and what polling the turn answers agree.
+
+## 0.0.4
+
+### Breaking changes and upgrade notes
+
+- **Upgrading from 0.0.2 or 0.0.3:** a data root made by release 0.0.2 or
+  0.0.3 (which shipped the same schema) opens under 0.0.4 and rebuilds its
+  store into 0.0.4's schema before the gateway starts. The new store is
+  built beside the release store, which is only read, and replaces its rows
+  in one transaction with WAL rows preserved and a SHA-384 replacement
+  guard. Stores from 0.0.1 or from builds of `main` between releases are
+  refused untouched.
+- **Ambiguous listing keys and scope defaults in `config.toml`:** check the
+  following before upgrading from 0.0.3:
+  - If an installation default (`models.default`), a topic or agent scope
+    default, or a diagnosis model (`context.diagnosis_reader_model` /
+    `diagnosis_synthesis_model`, including one named by hand through an
+    alias equal to an ambiguous listing key) uses a listing key that two
+    configured providers could generate, add a model row at that key naming
+    its provider and model ID. Startup requires an unambiguous choice.
+  - A topic or agent scope default whose configuration switches off every
+    model it has is now refused, saying every model it could run on is
+    switched off, rather than silently running on the install's provider.
+- **Saved conversation model choices on upgrade:** a conversation's saved
+  model alias is carried as the catalogue key it names in its own scope,
+  read from the saved configuration; known withdrawn listing keys stay with
+  their model, and workflow workers use the catalogue scope saved by their
+  run. Conversations whose choice cannot be matched ask for an explicit
+  choice before sending another turn. After upgrading from 0.0.3, a
+  conversation model choice saved under a generated listing key owned by a
+  configured row, or one made in a workflow worker's session written to
+  directly, may need to be chosen again (and the latter may be carried to
+  another model).
+- **Stored digests upgraded to SHA-384:** upgrading from 0.0.2 or 0.0.3
+  recomputes protecting digests with SHA-384 and records the carry in the
+  audit trail. A tool-result replay (`sha384`) or workflow journal entry
+  (`args_hash`) whose digested text can no longer be found in the store is
+  left with no digest, so the replay's preview stands and a resumed run
+  does not reuse the recorded result. A managed secret whose encryption key
+  was not at hand at upgrade time (or belonged to another key) is marked
+  unconfirmed and read with whichever key decrypts its ciphertext, so
+  restoring the right key afterwards still reads it.
+- **Protocol and API changes:** tool-result replay digests now use `sha384`
+  in place of `sha256`. `GET /api/turns/{turn_id}` adds `serving_models`.
+  `TopicResponse` (`GET /api/topics`) and the `topic` tool listing add live
+  workspace attachments and security readings (or `security_error`,
+  `workspaces_error`, and `path_error`), and `session_permission_preset`
+  `switch` distinguishes `changed` from `unchanged` with `previous_preset`
+  and `preset`.
+
+### Added
+
+- **Post-quantum outbound TLS:** every outbound TLS connection made by the
+  gateway and CLI — provider calls, model listings, fetches, channels,
+  deliveries, and CLI and device links to a gateway — offers post-quantum
+  key exchange first (`X25519MLKEM768`, then the other ML-KEM groups),
+  P-384 and P-521 next, then X25519 and P-256; requests ML-DSA signatures
+  first and ECDSA on P-384 or P-521 next; verifies certificate chains
+  signed with ML-DSA-44, -65, or -87; and prefers SHA-384 cipher suites
+  over SHA-256. CLI and device WebSocket links use `rustls` against system
+  roots, removing the build-time dependency on OpenSSL headers.
+  - **Exceptions:** the desktop shell's own connection to a gateway is
+    excepted because Electron makes it with Chromium's TLS stack, which
+    Electron exposes no API to configure. External programs Swage runs keep
+    their own TLS and sit outside Swage's TLS stack: the browser driven by
+    the gateway's browser tools, `git`, the Codex app server, and any other
+    command an agent runs or process a plugin runs.
+- **Protecting digests on SHA-384:** every hash that guards integrity or
+  key binding now uses SHA-384, with no protecting hash excepted:
+  tool-result replay digests (`sha384`), managed-secret encryption key
+  fingerprints, workflow journal request hashes (`args_hash`), the pinned
+  V8 archive checksum (`sha384` in `v8-archive.toml`), and the store
+  replacement guard.
+  - **Identifiers and content addresses kept on SHA-256:** hashes that act
+    only as identifiers or content addresses remain SHA-256: experiment
+    variant draws, git SSH signing-key fingerprints (OpenSSH's own format),
+    synthetic and portable tool call IDs, delegate worktree owner
+    identities, workflow run source records, store schema fingerprints,
+    audit payload and knowledge body content addresses, and build stamps.
+- **Independent turn follow stream (`/api/turns/follow`):** clients and
+  `swage run` can submit and follow a turn on its own WebSocket without
+  holding the browser conversation view. `swage run` activates leading
+  skill slash commands, applies the unattended approval policy, and reports
+  incomplete replies.
+- **Turn serving-model attribution:** `GET /api/turns/{turn_id}` reports
+  `serving_models` (`model_id`, `provider`, and `provider_id`) from the
+  turn's own record, including failed or interrupted attempts whose output
+  reached the turn and Codex app-server reports.
+- **Live topic configuration and preset switch outcomes:** `GET /api/topics`
+  and the `topic` tool share one listing carrying attached workspaces and
+  security settings as Settings shows them (scoped in the tool to what the
+  caller can read without asking, with per-topic errors isolated).
+  `session_permission_preset` `switch` reports `changed` or `unchanged`
+  with both `previous_preset` and `preset`.
+- **Turn-ending and interrupted-call audit reasons:** the audit trail
+  records why each turn ended (shutdown, Stop, failure, provider refusal,
+  content filter, output limit, approval timeout) and why unfinished tool
+  calls were interrupted, including calls recovered on startup after a
+  shutdown.
+
+### Changed
+
+- **Unavailable models refused before dispatch:** conversations and agent
+  definitions referencing a model that left the catalogue or was switched
+  off are refused before running; workflow calls inheriting an unavailable
+  agent model fall back to their declared `fallbackModel`.
+- **Per-route workflow budget accounting:** each attempt of a workflow
+  worker call (including declared fallbacks and re-dispatches across
+  provider routes) is charged against the route allowance that admitted it,
+  keeping reported usage however the attempt ended.
+- **Atomic workspace attachments:** attaching a workspace, changing its
+  trust or access, and detaching it write the attachment, any working-folder
+  change, and the audit record atomically, finishing accepted changes before
+  gateway shutdown releases the data root.
+- **Queued-turn Stop admission:** stopping a turn during inbound admission
+  returns untouched inputs to the front of the durable queue.
+
+### Fixed
+
+- **Stopped tool-call accounts:** a tool call cut short by a Stop reports
+  what it had already done in the conversation live, after reload, and in
+  later turns' replay — covering direct calls as well as nested calls from
+  Python, isolate plugins, and process plugins — with registered-secret
+  masking and leak detection applied before persistence or emission. A
+  stopped browser action names the element it acted on and the page reached
+  (including if Stop arrives during `finish_audit`), a completed browser
+  action's result opens with its resolved target, and cancelled or
+  interrupted cards omit the "Later turns receive the full result" line.
+- **Prompt detached-delegation delivery:** a detached delegation's result
+  reaches its parent conversation as soon as the parent can be told —
+  attached to the reply when the parent's turn ends, or delivered
+  immediately and attached to the first reply after the child ended —
+  instead of leaving a finished child shown as pending until a later turn.
+- **Durable single-transaction workflow run endings and Stop handling:**
+  workflow run endings, terminal accounts, last budget readings, and ending
+  audit events write together; Stops arriving while parking or draining
+  reliably end runs and composed children; and a failed script keeps its
+  failure across gateway shutdown.
+- **Browser audit and shared secret masking:** browser actions write
+  consistent audit records and share registered-secret masking across
+  encoded spellings.
+- **Transcript dates, inline reasoning, and delegated output limits:**
+  fixed edge cases in per-message turn timestamps, `<think>…</think>`
+  reasoning handling across OpenAI/OpenRouter streams and Stops, Settings
+  listing counts, and delegated turn output limits.
 
 ## 0.0.3
 

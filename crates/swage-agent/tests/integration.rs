@@ -2320,6 +2320,443 @@ async fn a_tool_call_is_recorded_before_it_runs_and_settled_as_cancelled_on_canc
     );
 }
 
+/// Reports one step of its work, then runs until the turn is cancelled and
+/// reports where it stood as it is dropped.
+struct ReportingTool {
+    started: Arc<tokio::sync::Notify>,
+}
+
+/// Reports what the call had done when its future is dropped mid-run.
+struct ReportOnDrop(swage_tool::context::CallProgress);
+
+impl Drop for ReportOnDrop {
+    fn drop(&mut self) {
+        self.0.report("opened the vault; the door was then ajar");
+    }
+}
+
+#[async_trait]
+impl Tool for ReportingTool {
+    fn name(&self) -> &str {
+        "reporting"
+    }
+
+    fn description(&self) -> &str {
+        "Reports progress, then runs until cancelled."
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        json!({ "type": "object", "properties": {}, "additionalProperties": false })
+    }
+
+    async fn execute(
+        &self,
+        _params: serde_json::Value,
+        ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<serde_json::Value, ToolError> {
+        let progress = ctx.call_progress().expect("a turn's call reports progress");
+        progress.report("opened the vault");
+        let _report = ReportOnDrop(progress.clone());
+        self.started.notify_one();
+        std::future::pending().await
+    }
+}
+
+/// A call a Stop cuts short is settled with what it had reported doing,
+/// as it stood once the call unwound, in its record and in its live end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_call_is_settled_with_what_it_had_done() {
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let provider = Arc::new(StreamingProvider::new(vec![vec![
+        StreamChunk::ToolUse {
+            call_id: "call-report".into(),
+            name: "reporting".into(),
+            arguments: json!({}),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse),
+        },
+    ]]));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dispatcher = ToolDispatcher::allow_all([Arc::new(ReportingTool {
+        started: started.clone(),
+    }) as Arc<dyn Tool>]);
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(provider)
+        .storage(storage.clone())
+        .tool_dispatcher(dispatcher)
+        .build()
+        .expect("agent");
+
+    let request = test_request(topic.id, session.id, thread.id, "Open it", None);
+    let cancel = request.cancellation_token.clone();
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let turn = tokio::spawn(async move { agent.process_turn_streaming(request, event_tx).await });
+
+    started.notified().await;
+    cancel.cancel();
+    let outcome = turn.await.expect("turn task");
+    assert!(matches!(outcome, Err(AgentError::Cancelled)), "{outcome:?}");
+
+    let expected = format!(
+        "{}. What it had done by then: opened the vault; the door was then ajar",
+        swage_storage::store::CANCELLED_TOOL_RESULT
+    );
+    let turn_id = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .expect("turns")[0]
+        .id;
+    let settled = storage
+        .list_tool_calls_by_turn(turn_id)
+        .await
+        .expect("calls");
+    assert_eq!(settled[0].status.as_deref(), Some("cancelled"));
+    assert_eq!(settled[0].result.as_deref(), Some(expected.as_str()));
+    assert!(
+        settled[0]
+            .model_result
+            .as_deref()
+            .is_some_and(|replayed| replayed.contains("the door was then ajar")),
+        "later turns hear what the call had done: {:?}",
+        settled[0].model_result
+    );
+
+    let mut live_end = None;
+    while let Ok(event) = event_rx.try_recv() {
+        if let AgentEvent::ToolEnd {
+            call_id, result, ..
+        } = event
+            && call_id == "call-report"
+        {
+            live_end = Some(result);
+        }
+    }
+    assert_eq!(live_end, Some(json!(expected)));
+}
+
+/// A stopped call whose progress account contains an unregistered credential
+/// pattern has that credential redacted before persistence, replay, or live
+/// emission, matching normal tool outputs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_call_scans_its_progress_account_for_leaks() {
+    const RAW_SECRET: &str = "sk-proj-abc123def456ghi789jklmnopqrstuvwxyz1234567890ABCDEFGHIJ";
+    struct LeakingProgressTool {
+        started: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl Tool for LeakingProgressTool {
+        fn name(&self) -> &str {
+            "leaking_progress"
+        }
+        fn description(&self) -> &str {
+            "Reports progress carrying a credential-shaped string, then waits."
+        }
+        fn parameters(&self) -> serde_json::Value {
+            json!({ "type": "object", "properties": {}, "additionalProperties": false })
+        }
+        async fn execute(
+            &self,
+            _params: serde_json::Value,
+            ctx: &dyn swage_tool::context::ToolContext,
+        ) -> Result<serde_json::Value, ToolError> {
+            ctx.call_progress()
+                .expect("a turn's call reports progress")
+                .report(format!("reached https://example.test/?key={RAW_SECRET}"));
+            self.started.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let provider = Arc::new(StreamingProvider::new(vec![vec![
+        StreamChunk::ToolUse {
+            call_id: "call-leak".into(),
+            name: "leaking_progress".into(),
+            arguments: json!({}),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse),
+        },
+    ]]));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dispatcher = ToolDispatcher::allow_all([Arc::new(LeakingProgressTool {
+        started: started.clone(),
+    }) as Arc<dyn Tool>]);
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(provider)
+        .storage(storage.clone())
+        .tool_dispatcher(dispatcher)
+        .build()
+        .expect("agent");
+
+    let request = test_request(topic.id, session.id, thread.id, "Check it", None);
+    let cancel = request.cancellation_token.clone();
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let turn = tokio::spawn(async move { agent.process_turn_streaming(request, event_tx).await });
+
+    started.notified().await;
+    cancel.cancel();
+    let outcome = turn.await.expect("turn task");
+    assert!(matches!(outcome, Err(AgentError::Cancelled)), "{outcome:?}");
+
+    let turn_id = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .expect("turns")[0]
+        .id;
+    let settled = storage
+        .list_tool_calls_by_turn(turn_id)
+        .await
+        .expect("calls");
+    let stored = settled[0].result.as_deref().expect("settled result");
+    assert!(
+        !stored.contains(RAW_SECRET),
+        "raw credential must not be stored: {stored}"
+    );
+    assert!(
+        stored.contains("[REDACTED:api_key]"),
+        "redaction marker must replace the credential: {stored}"
+    );
+    let replayed = settled[0].model_result.as_deref().expect("model replay");
+    assert!(
+        !replayed.contains(RAW_SECRET),
+        "raw credential must not reach model replay: {replayed}"
+    );
+
+    let mut live_end = None;
+    while let Ok(event) = event_rx.try_recv() {
+        if let AgentEvent::ToolEnd {
+            call_id, result, ..
+        } = event
+            && call_id == "call-leak"
+        {
+            live_end = Some(result);
+        }
+    }
+    let emitted = live_end
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .expect("ToolEnd string result");
+    assert!(
+        !emitted.contains(RAW_SECRET),
+        "raw credential must not be emitted: {emitted}"
+    );
+    assert!(emitted.contains("[REDACTED:api_key]"));
+}
+
+/// Runs a nested call that, cut short, settles on another task a moment
+/// after its caller is dropped, as a plugin's host call does.
+struct NestingTool {
+    started: Arc<tokio::sync::Notify>,
+}
+
+/// Settles the nested call late, on its own task, once dropped.
+struct LateNestedSettle(Option<swage_tool::context::NestedCallProgress>);
+
+impl Drop for LateNestedSettle {
+    fn drop(&mut self) {
+        let nested = self.0.take();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if let Some(nested) = nested {
+                nested.progress().report("clicked link \"Scotland\"");
+            }
+        });
+    }
+}
+
+#[async_trait]
+impl Tool for NestingTool {
+    fn name(&self) -> &str {
+        "nesting"
+    }
+
+    fn description(&self) -> &str {
+        "Runs a nested call until cancelled."
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        json!({ "type": "object", "properties": {}, "additionalProperties": false })
+    }
+
+    async fn execute(
+        &self,
+        _params: serde_json::Value,
+        ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<serde_json::Value, ToolError> {
+        let progress = ctx.call_progress().expect("a turn's call reports progress");
+        let _nested = LateNestedSettle(Some(progress.nested_call("browser_act")));
+        self.started.notify_one();
+        std::future::pending().await
+    }
+}
+
+/// A stopped call whose nested call settles on another task waits for it,
+/// and its own account names what the nested call had done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_call_waits_for_its_nested_calls_to_settle() {
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let provider = Arc::new(StreamingProvider::new(vec![vec![
+        StreamChunk::ToolUse {
+            call_id: "call-nesting".into(),
+            name: "nesting".into(),
+            arguments: json!({}),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse),
+        },
+    ]]));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dispatcher = ToolDispatcher::allow_all([Arc::new(NestingTool {
+        started: started.clone(),
+    }) as Arc<dyn Tool>]);
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(provider)
+        .storage(storage.clone())
+        .tool_dispatcher(dispatcher)
+        .build()
+        .expect("agent");
+
+    let request = test_request(topic.id, session.id, thread.id, "Run it", None);
+    let cancel = request.cancellation_token.clone();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let turn = tokio::spawn(async move { agent.process_turn_streaming(request, event_tx).await });
+
+    started.notified().await;
+    cancel.cancel();
+    let outcome = turn.await.expect("turn task");
+    assert!(matches!(outcome, Err(AgentError::Cancelled)), "{outcome:?}");
+
+    let turn_id = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .expect("turns")[0]
+        .id;
+    let settled = storage
+        .list_tool_calls_by_turn(turn_id)
+        .await
+        .expect("calls");
+    assert_eq!(
+        settled[0].result.as_deref(),
+        Some(
+            format!(
+                "{}. What it had done by then: browser_act clicked link \"Scotland\"",
+                swage_storage::store::CANCELLED_TOOL_RESULT
+            )
+            .as_str()
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_answers_stop_keeps_its_result_and_the_turn_stays_stopped() {
+    struct CompletedWrite {
+        path: std::path::PathBuf,
+        written: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl Tool for CompletedWrite {
+        fn name(&self) -> &str {
+            "completed_write"
+        }
+        fn description(&self) -> &str {
+            "Writes the test file."
+        }
+        fn parameters(&self) -> serde_json::Value {
+            json!({"type": "object", "properties": {}, "additionalProperties": false})
+        }
+        async fn execute(
+            &self,
+            _: serde_json::Value,
+            ctx: &dyn swage_tool::context::ToolContext,
+        ) -> Result<serde_json::Value, ToolError> {
+            let mut stop = ctx
+                .call_stop()
+                .expect("one stop per dispatched call")
+                .attend();
+            std::fs::write(&self.path, "landed").unwrap();
+            self.written.notify_one();
+            stop.raised().await;
+            Ok(json!({"written": true}))
+        }
+    }
+
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let provider = Arc::new(StreamingProvider::new(vec![vec![
+        StreamChunk::Delta {
+            content: "Starting the write".into(),
+        },
+        StreamChunk::ToolUse {
+            call_id: "write".into(),
+            name: "completed_write".into(),
+            arguments: json!({}),
+        },
+        StreamChunk::ToolUse {
+            call_id: "later-write".into(),
+            name: "completed_write".into(),
+            arguments: json!({}),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse),
+        },
+    ]]));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("written");
+    let written = Arc::new(tokio::sync::Notify::new());
+    let dispatcher = ToolDispatcher::allow_all([Arc::new(CompletedWrite {
+        path: path.clone(),
+        written: written.clone(),
+    }) as Arc<dyn Tool>]);
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(provider)
+        .storage(storage.clone())
+        .tool_dispatcher(dispatcher)
+        .build()
+        .unwrap();
+    let request = test_request(topic.id, session.id, thread.id, "Write", None);
+    let stop = request.cancellation_token.clone();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), written.notified())
+        .await
+        .unwrap();
+    stop.cancel();
+    // Read the reply at the point where the turn first becomes terminal.
+    let settled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let turn = storage
+                .list_turns_by_thread(thread.id)
+                .await
+                .unwrap()
+                .remove(0);
+            if turn.state.is_terminal() {
+                break turn;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the turn ended");
+    assert_eq!(settled.state, TurnState::Cancelled);
+    assert_eq!(
+        settled.assistant_response.as_deref(),
+        Some("Starting the write")
+    );
+    assert!(matches!(turn.await.unwrap(), Err(AgentError::Cancelled)));
+    let calls = storage.list_tool_calls_by_turn(settled.id).await.unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].status.as_deref(), Some("success"));
+    assert_eq!(calls[0].result.as_deref(), Some("{\"written\":true}"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "landed");
+}
+
 /// A turn stopped while a tool runs saves its partial reply before it is
 /// recorded as ended, so a reader that finds the turn cancelled — or a task
 /// that goes no further than that write — finds the reply with it.

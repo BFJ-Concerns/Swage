@@ -689,4 +689,25 @@ describe("model replay evidence", () => {
       preview ? "Later turns receive a preview." : "Later turns receive the full result.",
     );
   });
+
+  it.each(["cancelled", "interrupted"])("does not offer a %s call's account as its full result", (status) => {
+    const account = "tool call was cancelled when its turn was stopped. What it had done by then: "
+      + "clicked link \"Scotland\" on https://en.wikipedia.org/wiki/United_Kingdom";
+    component = mount(ToolCallDisplay, {
+      target: document.body,
+      props: {
+        toolCall: makeCompletedCall({
+          status,
+          result: account,
+          model_replay_truncated: false,
+          truncated: false,
+          execution: { outcome: "cancelled", stage: "unknown", completion: "unknown" },
+        }),
+        isLive: false,
+      },
+    });
+    expect(document.querySelector(".model-delivery")).toBeNull();
+    expect(document.querySelector("[role=status]")?.textContent).toContain("Completion unconfirmed.");
+    expect(document.body.textContent).toContain('clicked link "Scotland"');
+  });
 });

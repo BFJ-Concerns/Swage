@@ -10,6 +10,136 @@ pub use swage_protocol::device::{SerializableToolContext, ToolOutputLocation, Us
 /// directory is read as tool output.
 pub const TOOL_OUTPUT_ROOT: &str = ".swage/tool-output";
 
+/// What a running call has done so far, as the tool tells it. A call a Stop
+/// or a shutdown cuts short returns nothing, so its caller settles it with
+/// this account beside the cancellation: the conversation then says what the
+/// call had already done. A tool reports in words a person and a model read,
+/// and reports again as it does more; the latest report stands. Clones share
+/// one account.
+///
+/// A call that runs calls of its own on the session's behalf (a program, a
+/// plugin) registers each one with [`nested_call`](Self::nested_call). A
+/// nested call cut short with its caller settles its own record, and the
+/// caller's settler waits for that with
+/// [`nested_calls_settled`](Self::nested_calls_settled) before it says the
+/// turn has ended.
+#[derive(Clone, Debug, Default)]
+pub struct CallProgress {
+    account: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    nested: std::sync::Arc<std::sync::Mutex<Vec<NestedCallWatch>>>,
+}
+
+/// A registered nested call, as its caller's settler watches it.
+#[derive(Debug)]
+struct NestedCallWatch {
+    tool_name: String,
+    progress: CallProgress,
+    settled: tokio::sync::watch::Receiver<()>,
+}
+
+/// A nested call's side of its registration: its own [`CallProgress`], and
+/// the signal that it has settled, given by dropping this.
+#[derive(Debug)]
+pub struct NestedCallProgress {
+    progress: CallProgress,
+    _settled: tokio::sync::watch::Sender<()>,
+}
+
+impl NestedCallProgress {
+    /// Where the nested call reports what it has done.
+    pub fn progress(&self) -> &CallProgress {
+        &self.progress
+    }
+}
+
+impl CallProgress {
+    /// Replace the account of what the call has done so far.
+    pub fn report(&self, account: impl Into<String>) {
+        *self
+            .account
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(account.into());
+    }
+
+    /// The latest account the call reported, if it reported one.
+    pub fn account(&self) -> Option<String> {
+        self.account
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Register a call of `tool_name` this call runs on the session's
+    /// behalf. The nested call holds the returned progress until it has
+    /// settled, cut short or not, and drops it then.
+    pub fn nested_call(&self, tool_name: impl Into<String>) -> NestedCallProgress {
+        let (sender, settled) = tokio::sync::watch::channel(());
+        let progress = CallProgress::default();
+        self.nested
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(NestedCallWatch {
+                tool_name: tool_name.into(),
+                progress: progress.clone(),
+                settled,
+            });
+        NestedCallProgress {
+            progress,
+            _settled: sender,
+        }
+    }
+
+    /// What the call had done, as a call cut short is settled with: its own
+    /// latest report, then what each call it ran had reported, named by
+    /// tool. None where nothing reported anything.
+    pub fn cut_short_account(&self) -> Option<String> {
+        let nested: Vec<_> = self
+            .nested
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .map(|watch| (watch.tool_name.clone(), watch.progress.clone()))
+            .collect();
+        let parts: Vec<String> = self
+            .account()
+            .into_iter()
+            .chain(nested.into_iter().filter_map(|(tool_name, progress)| {
+                progress
+                    .cut_short_account()
+                    .map(|account| format!("{tool_name} {account}"))
+            }))
+            .collect();
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+
+    /// Wait, up to `limit`, until every call registered under this one —
+    /// and under those, in turn — has settled. Returns whether they all did.
+    pub async fn nested_calls_settled(&self, limit: std::time::Duration) -> bool {
+        tokio::time::timeout(limit, self.all_nested_settled())
+            .await
+            .is_ok()
+    }
+
+    fn all_nested_settled(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let watches: Vec<_> = self
+                .nested
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .map(|watch| (watch.progress.clone(), watch.settled.clone()))
+                .collect();
+            for (progress, mut settled) in watches {
+                // Changes are never sent: the wait ends when the sender goes.
+                while settled.changed().await.is_ok() {}
+                progress.all_nested_settled().await;
+            }
+        })
+    }
+}
+
 /// Context passed to every tool execution.
 ///
 /// Provides the tool with access to agent and session identity, filesystem
@@ -65,6 +195,24 @@ pub trait ToolContext: Send + Sync {
     /// starting, from which a call cancelled mid-flight is settled as
     /// started or not.
     fn mark_execution_started(&self) {}
+
+    /// Where the running call reports what it has done so far, for a
+    /// caller that settles the call if it is cut short before it returns.
+    /// Absent where nothing would read the report.
+    fn call_progress(&self) -> Option<&CallProgress> {
+        None
+    }
+
+    /// The [`CallStop`](crate::call_stop::CallStop) of the raised call this
+    /// context serves, through which whatever runs the call's work hears
+    /// its turn's stop and says what became of the call; the module says
+    /// who attends it, who raises it and how long the answer may take. A
+    /// context that wraps another for a nested call has none of the wrapped
+    /// call's, and a context with none serves a call that ends by being
+    /// dropped.
+    fn call_stop(&self) -> Option<&crate::call_stop::CallStop> {
+        None
+    }
 
     /// The turn_id for the currently executing turn.
     ///

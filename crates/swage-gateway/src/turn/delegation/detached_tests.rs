@@ -2,7 +2,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use futures::stream;
+use futures::{StreamExt, stream};
 use swage_core::{
     ChatMessage, CompletionRequest, CompletionResponse, MessageStatus, ProviderError, StreamChunk,
     ToolCompletionRequest, ToolCompletionResponse,
@@ -672,4 +672,706 @@ async fn exercise_detached_cancellation(via_session_stop: bool) {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     panic!("detached delegation registry entry should be removed after cancellation");
+}
+
+// -----------------------------------------------------------------------
+// Children that end while their parent's turn is still running
+// -----------------------------------------------------------------------
+
+/// A parent that launches one detached child per task in its first round,
+/// then signals `parent_closing` and holds its closing round until
+/// `parent_release`; each child answers with its own marker once its gate
+/// in `child_gates` is released.
+struct ScriptedDetachProvider {
+    tasks: Vec<&'static str>,
+    child_gates: std::collections::HashMap<&'static str, Arc<Notify>>,
+    parent_closing: Arc<Notify>,
+    parent_release: Arc<Notify>,
+    parent_round: AtomicUsize,
+}
+
+fn child_marker(task: &str) -> String {
+    format!("answer to {task}")
+}
+
+#[async_trait]
+impl LlmProvider for ScriptedDetachProvider {
+    fn model_id(&self) -> &str {
+        "mock-scripted-detach"
+    }
+
+    async fn complete(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        unimplemented!("streaming provider only")
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _request: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unimplemented!("streaming provider only")
+    }
+
+    fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        let request_text = request
+            .messages
+            .iter()
+            .map(ChatMessage::text_content)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let answer = |content: String| {
+            Box::pin(stream::iter(vec![
+                StreamChunk::Delta { content },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ])) as Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>>
+        };
+
+        if let Some(task) = self
+            .tasks
+            .iter()
+            .find(|task| request_text.contains(&format!("Delegated Task\n\n{task}")))
+        {
+            let gate = self.child_gates[task].clone();
+            let marker = child_marker(task);
+            return Box::pin(
+                stream::once(async move {
+                    gate.notified().await;
+                    answer(marker)
+                })
+                .flatten(),
+            );
+        }
+
+        match self.parent_round.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                let mut chunks: Vec<_> = self
+                    .tasks
+                    .iter()
+                    .enumerate()
+                    .map(|(index, task)| StreamChunk::ToolUse {
+                        call_id: format!("delegate-{index}"),
+                        name: "delegate".into(),
+                        arguments: serde_json::json!({
+                            "target_agent": "agent-b",
+                            "task": task,
+                            "completion_mode": "detach",
+                        }),
+                    })
+                    .collect();
+                chunks.push(StreamChunk::Done {
+                    finish_reason: None,
+                });
+                Box::pin(stream::iter(chunks))
+            }
+            1 => {
+                self.parent_closing.notify_one();
+                let release = self.parent_release.clone();
+                Box::pin(
+                    stream::once(async move {
+                        release.notified().await;
+                        answer("The children are under way.".into())
+                    })
+                    .flatten(),
+                )
+            }
+            _ => answer("Next reply".into()),
+        }
+    }
+}
+
+struct DetachFixture {
+    state: AppState,
+    _home: tempfile::TempDir,
+    session_id: Uuid,
+    thread_id: Uuid,
+    child_gates: std::collections::HashMap<&'static str, Arc<Notify>>,
+    parent_closing: Arc<Notify>,
+    parent_release: Arc<Notify>,
+}
+
+async fn detach_fixture(tasks: Vec<&'static str>) -> DetachFixture {
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+    let topic = storage.general_scope().await.expect("default topic");
+    register_test_agent(storage.as_ref(), "agent-b").await;
+    let session = storage
+        .create_session(new_session(topic.id))
+        .await
+        .expect("create session");
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: "gateway".to_string(),
+        },
+    )
+    .await
+    .expect("create root thread");
+    let child_gates: std::collections::HashMap<_, _> = tasks
+        .iter()
+        .map(|task| (*task, Arc::new(Notify::new())))
+        .collect();
+    let parent_closing = Arc::new(Notify::new());
+    let parent_release = Arc::new(Notify::new());
+    let provider = ScriptedDetachProvider {
+        tasks,
+        child_gates: child_gates.clone(),
+        parent_closing: parent_closing.clone(),
+        parent_release: parent_release.clone(),
+        parent_round: AtomicUsize::new(0),
+    };
+    let home = tempfile::tempdir().expect("gateway home");
+    let state = AppState::new_with_config_root(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(swage_tool::delegate::DelegateTool) as Arc<dyn crate::tool::Tool>
+        ]),
+        None,
+        home.path().join("home"),
+    );
+    DetachFixture {
+        state,
+        _home: home,
+        session_id: session.id,
+        thread_id: thread.id,
+        child_gates,
+        parent_closing,
+        parent_release,
+    }
+}
+
+impl DetachFixture {
+    /// Attach a `turn_end` hook that runs until its plugin's limit of
+    /// `seconds` stops it, on every turn the gateway runs.
+    async fn attach_slow_end_hook(&self, seconds: u64) {
+        use swage_protocol::client::turn_graph::{
+            HookAttachment, HookMode, HookPoint, StepFiller, TurnGraph,
+        };
+        let package = self._home.path().join("slow-end-hook");
+        std::fs::create_dir(&package).unwrap();
+        std::fs::write(
+            package.join("plugin.toml"),
+            format!(
+                "name = \"slow-end-hook\"\nversion = \"1\"\ndescription = \"Takes its time over each turn's end.\"\nscript = \"plugin.js\"\n[[provides.hooks]]\npoint = \"turn_end\"\nmode = \"observe\"\n[limits]\ncontinuous_execution_secs = {seconds}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("plugin.js"),
+            r#"swage.provide.hook("turn_end", () => { while (true) {} });"#,
+        )
+        .unwrap();
+        self.state
+            .plugins
+            .install(&package, &[], None)
+            .await
+            .unwrap();
+        self.state
+            .plugins
+            .set_enablement("slow-end-hook", None, true, None)
+            .await
+            .unwrap();
+        let mut graph = TurnGraph::shipped();
+        for step in &mut graph.steps {
+            step.filler = StepFiller::Builtin;
+        }
+        graph.hooks = vec![HookAttachment {
+            plugin: "slow-end-hook".into(),
+            point: HookPoint::TurnEnd,
+            mode: HookMode::Observe,
+            function: None,
+            placed_by: None,
+        }];
+        self.state.turn_graph.propose(graph, None).await.unwrap();
+    }
+
+    /// Start a parent turn on its own task; it runs until `parent_release`.
+    fn start_turn(
+        &self,
+        input: &str,
+    ) -> tokio::task::JoinHandle<Result<(), swage_core::GatewayError>> {
+        let state = self.state.clone();
+        let session_id = self.session_id;
+        let input = input.to_owned();
+        tokio::spawn(async move {
+            let (tx, _rx) = mpsc::unbounded_channel();
+            process_turn(
+                &state,
+                session_id,
+                None,
+                input,
+                tx,
+                Arc::new(Mutex::new(SubscriptionState::new(true))),
+                None,
+            )
+            .await
+        })
+    }
+
+    /// Wait until the parent has every launch's answer and is writing its
+    /// reply.
+    async fn await_parent_closing(&self) {
+        tokio::time::timeout(HANG_BOUND, self.parent_closing.notified())
+            .await
+            .expect("the parent reaches its closing round");
+    }
+
+    /// Let the child given `task` answer, and wait until its result waits in
+    /// the parent's mailbox or has been delivered.
+    async fn end_child(&self, task: &str) {
+        self.child_gates[task].notify_one();
+        let marker = child_marker(task);
+        observe_until(async || {
+            let pending = self
+                .state
+                .storage
+                .list_pending_for_agent("gateway")
+                .await
+                .expect("read the parent's mailbox");
+            let delivered = self
+                .delegation_notices()
+                .await
+                .iter()
+                .any(|(_, content)| content.contains(&marker));
+            (delivered
+                || pending
+                    .iter()
+                    .any(|message| message.payload["response"] == marker.as_str()))
+            .then_some(())
+        })
+        .await
+        .unwrap_or_else(|| panic!("the child given {task:?} never ended"));
+    }
+
+    async fn turn_for(&self, input: &str) -> swage_storage::model::Turn {
+        self.state
+            .storage
+            .list_turns_by_thread(self.thread_id)
+            .await
+            .expect("list parent turns")
+            .into_iter()
+            .find(|turn| turn.user_input.as_deref() == Some(input))
+            .unwrap_or_else(|| panic!("no parent turn for {input:?}"))
+    }
+
+    /// The delegation notices on the parent's thread, as (turn, content).
+    async fn delegation_notices(&self) -> Vec<(Option<Uuid>, String)> {
+        self.state
+            .storage
+            .list_messages_by_thread(self.thread_id)
+            .await
+            .expect("list parent messages")
+            .into_iter()
+            .filter(|message| message.origin == swage_storage::MessageOrigin::Delegation)
+            .map(|message| (message.turn_id, message.content))
+            .collect()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_detached_child_that_ends_while_its_parent_works_is_reported_with_the_reply() {
+    let task = "Write one alternative heading";
+    let fixture = detach_fixture(vec![task]).await;
+
+    let turn = fixture.start_turn("Delegate a heading and answer me");
+    fixture.await_parent_closing().await;
+    fixture.end_child(task).await;
+    fixture.parent_release.notify_one();
+    tokio::time::timeout(HANG_BOUND, turn)
+        .await
+        .expect("the parent turn ends once released")
+        .expect("the parent turn task")
+        .expect("the parent turn completes");
+
+    let parent_turn = fixture.turn_for("Delegate a heading and answer me").await;
+    assert_eq!(parent_turn.state, TurnState::Completed);
+    // The reply could give only the launch state ...
+    let launch = fixture
+        .state
+        .storage
+        .list_tool_calls_by_turn(parent_turn.id)
+        .await
+        .expect("list tool calls")
+        .into_iter()
+        .find(|call| call.tool == "delegate")
+        .expect("the delegate call is recorded");
+    let launch: serde_json::Value =
+        serde_json::from_str(launch.result.as_deref().expect("launch result")).unwrap();
+    assert!(
+        matches!(launch["status"].as_str(), Some("pending" | "processing")),
+        "{launch}"
+    );
+    // ... so the ending is attached to the reply's turn as a notice.
+    let notices = fixture.delegation_notices().await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].0, Some(parent_turn.id));
+    assert!(
+        notices[0].1.contains(&child_marker(task)) && notices[0].1.contains("completed"),
+        "{}",
+        notices[0].1
+    );
+    assert!(
+        fixture
+            .state
+            .storage
+            .list_pending_for_agent("gateway")
+            .await
+            .unwrap()
+            .is_empty(),
+        "the delivered result no longer waits in the mailbox"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_detached_children_that_end_apart_are_each_reported_once_as_soon_as_the_parent_can_be_told()
+ {
+    let early = "Write the early heading";
+    let late = "Write the late heading";
+    let fixture = detach_fixture(vec![early, late]).await;
+
+    // The early child ends while the parent works; the late one is still
+    // running when the parent's reply is delivered.
+    let turn = fixture.start_turn("Delegate two headings");
+    fixture.await_parent_closing().await;
+    fixture.end_child(early).await;
+    fixture.parent_release.notify_one();
+    tokio::time::timeout(HANG_BOUND, turn)
+        .await
+        .expect("the parent turn ends once released")
+        .expect("the parent turn task")
+        .expect("the parent turn completes");
+    let first = fixture.turn_for("Delegate two headings").await;
+    let notices = fixture.delegation_notices().await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].0, Some(first.id));
+    assert!(notices[0].1.contains(&child_marker(early)), "{notices:?}");
+
+    // The late child ends after that reply, while nothing runs on the
+    // parent's thread: it is reported as it ends, standing on its own, and
+    // the next turn reports nothing again.
+    fixture.end_child(late).await;
+    let notices = fixture.delegation_notices().await;
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    assert_eq!(notices[1].0, None);
+    assert!(notices[1].1.contains(&child_marker(late)), "{notices:?}");
+    let next = fixture.start_turn("What came back?");
+    tokio::time::timeout(HANG_BOUND, next)
+        .await
+        .expect("the next turn ends")
+        .expect("the next turn task")
+        .expect("the next turn completes");
+    assert_eq!(
+        fixture.delegation_notices().await.len(),
+        2,
+        "each child is reported once"
+    );
+}
+
+/// A delegated middle child that launches a detached grandchild, then holds
+/// its closing round until `middle_release`; the grandchild answers once
+/// `grand_release` lets it.
+struct NestedDetachProvider {
+    middle_round: AtomicUsize,
+    middle_closing: Arc<Notify>,
+    middle_release: Arc<Notify>,
+    grand_release: Arc<Notify>,
+}
+
+const MIDDLE_TASK: &str = "Launch a helper and report";
+const GRAND_TASK: &str = "Help the middle child";
+
+#[async_trait]
+impl LlmProvider for NestedDetachProvider {
+    fn model_id(&self) -> &str {
+        "mock-nested-detach"
+    }
+
+    async fn complete(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        unimplemented!("streaming provider only")
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _request: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, ProviderError> {
+        unimplemented!("streaming provider only")
+    }
+
+    fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>> {
+        let request_text = request
+            .messages
+            .iter()
+            .map(ChatMessage::text_content)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let answer_after = |gate: Arc<Notify>, content: String| {
+            Box::pin(
+                stream::once(async move {
+                    gate.notified().await;
+                    stream::iter(vec![
+                        StreamChunk::Delta { content },
+                        StreamChunk::Done {
+                            finish_reason: None,
+                        },
+                    ])
+                })
+                .flatten(),
+            ) as Pin<Box<dyn futures::Stream<Item = StreamChunk> + Send>>
+        };
+        if request_text.contains(&format!("Delegated Task\n\n{GRAND_TASK}")) {
+            return answer_after(self.grand_release.clone(), child_marker(GRAND_TASK));
+        }
+        assert!(
+            request_text.contains(&format!("Delegated Task\n\n{MIDDLE_TASK}")),
+            "only the middle child and its helper call the model: {request_text}"
+        );
+        if self.middle_round.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Box::pin(stream::iter(vec![
+                StreamChunk::ToolUse {
+                    call_id: "delegate-grandchild".into(),
+                    name: "delegate".into(),
+                    arguments: serde_json::json!({
+                        "target_agent": "agent-c",
+                        "task": GRAND_TASK,
+                        "completion_mode": "detach",
+                    }),
+                },
+                StreamChunk::Done {
+                    finish_reason: None,
+                },
+            ]));
+        }
+        self.middle_closing.notify_one();
+        answer_after(
+            self.middle_release.clone(),
+            "The helper is under way.".into(),
+        )
+    }
+}
+
+async fn exercise_nested_detached_ending(mode: DelegateCompletionMode) {
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().expect("in-memory storage"));
+    let topic = storage.general_scope().await.expect("default topic");
+    register_test_agent(storage.as_ref(), "agent-b").await;
+    register_test_agent(storage.as_ref(), "agent-c").await;
+    let session = storage
+        .create_session(new_session(topic.id))
+        .await
+        .expect("create session");
+    let root_thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: "gateway".to_string(),
+        },
+    )
+    .await
+    .expect("create root thread");
+    let parent_turn = storage
+        .create_turn(NewTurn {
+            thread_id: root_thread.id,
+            agent_id: "gateway".to_string(),
+            state: TurnState::Processing,
+            user_input: Some("delegate to a middle child".to_string()),
+            parent_turn_id: None,
+        })
+        .await
+        .expect("create parent turn");
+    let middle_closing = Arc::new(Notify::new());
+    let middle_release = Arc::new(Notify::new());
+    let grand_release = Arc::new(Notify::new());
+    let provider = NestedDetachProvider {
+        middle_round: AtomicUsize::new(0),
+        middle_closing: middle_closing.clone(),
+        middle_release: middle_release.clone(),
+        grand_release: grand_release.clone(),
+    };
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider) as Arc<dyn LlmProvider>,
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![
+            Arc::new(swage_tool::delegate::DelegateTool) as Arc<dyn crate::tool::Tool>
+        ]),
+        None,
+    );
+
+    let handler = GatewayDelegationHandler::new(state.clone());
+    let delegation = tokio::spawn(async move {
+        handler
+            .handle_delegation(
+                "agent-b",
+                MIDDLE_TASK,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                DispatchContextComposition::default(),
+                "outer-delegate",
+                "gateway",
+                parent_turn.id,
+                topic.id,
+                CancellationToken::new(),
+                mode,
+            )
+            .await
+            .map(|_| ())
+    });
+
+    // The grandchild ends while the middle child is still working.
+    tokio::time::timeout(HANG_BOUND, middle_closing.notified())
+        .await
+        .expect("the middle child reaches its closing round");
+    grand_release.notify_one();
+    let grand_marker = child_marker(GRAND_TASK);
+    observe_until(async || {
+        state
+            .storage
+            .list_pending_for_agent("agent-b")
+            .await
+            .expect("read the middle child's mailbox")
+            .iter()
+            .any(|message| message.payload["response"] == grand_marker.as_str())
+            .then_some(())
+    })
+    .await
+    .expect("the grandchild's result waits while the middle child works");
+    middle_release.notify_one();
+    tokio::time::timeout(HANG_BOUND, delegation)
+        .await
+        .expect("the delegation returns")
+        .expect("the delegation task")
+        .expect("the middle child is delegated");
+
+    let middle_session = storage
+        .list_sessions_by_agent_id("agent-b")
+        .await
+        .expect("list middle sessions")
+        .into_iter()
+        .next()
+        .expect("the middle child's session");
+    let middle_thread = storage
+        .list_by_session(middle_session.id)
+        .await
+        .expect("list middle threads")
+        .into_iter()
+        .next()
+        .expect("the middle child's thread");
+    let middle_turn = observe_until(async || {
+        storage
+            .list_turns_by_thread(middle_thread.id)
+            .await
+            .expect("list middle turns")
+            .into_iter()
+            .next()
+            .filter(|turn| turn.state.is_terminal())
+    })
+    .await
+    .expect("the middle child's turn ends");
+    let notices = observe_until(async || {
+        let notices: Vec<_> = state
+            .storage
+            .list_messages_by_thread(middle_thread.id)
+            .await
+            .expect("list middle messages")
+            .into_iter()
+            .filter(|message| {
+                message.origin == swage_storage::MessageOrigin::Delegation
+                    && message.content.contains(&grand_marker)
+            })
+            .collect();
+        (!notices.is_empty()).then_some(notices)
+    })
+    .await
+    .expect("the grandchild's ending is reported to the middle child");
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].turn_id, Some(middle_turn.id));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waited_on_childs_detached_child_that_ends_while_it_works_is_reported_with_its_reply() {
+    exercise_nested_detached_ending(DelegateCompletionMode::Wait).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_detached_childs_detached_child_that_ends_while_it_works_is_reported_with_its_reply() {
+    exercise_nested_detached_ending(DelegateCompletionMode::Detach).await;
+}
+
+/// A child's end hooks can run long after its turn is recorded ended. Its
+/// result is written before they are told, so a parent that ends meanwhile
+/// reports the child with its reply rather than once the hooks are done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_whose_end_hooks_are_slow_is_reported_with_the_reply_that_followed_its_end() {
+    let task = "Write one alternative heading";
+    let fixture = detach_fixture(vec![task]).await;
+    let hook_seconds = 3;
+    fixture.attach_slow_end_hook(hook_seconds).await;
+
+    let turn = fixture.start_turn("Delegate a heading and answer me");
+    fixture.await_parent_closing().await;
+    fixture.child_gates[task].notify_one();
+    // The child's turn is recorded ended; its end hooks are still running.
+    let child_turn = observe_until(async || {
+        let launched = fixture.turn_for("Delegate a heading and answer me").await;
+        let child_turns: Vec<_> = fixture
+            .state
+            .storage
+            .list_child_turns(launched.id)
+            .await
+            .expect("list child turns");
+        child_turns
+            .into_iter()
+            .find(|turn| turn.state.is_terminal())
+    })
+    .await
+    .expect("the child's turn ends");
+    fixture.parent_release.notify_one();
+    tokio::time::timeout(HANG_BOUND, turn)
+        .await
+        .expect("the parent turn ends once released")
+        .expect("the parent turn task")
+        .expect("the parent turn completes");
+
+    let parent_turn = fixture.turn_for("Delegate a heading and answer me").await;
+    let reply_ended = parent_turn.completed_at.expect("the reply's ending");
+    let notice = fixture
+        .state
+        .storage
+        .list_messages_by_thread(fixture.thread_id)
+        .await
+        .expect("list parent messages")
+        .into_iter()
+        .find(|message| {
+            message.origin == swage_storage::MessageOrigin::Delegation
+                && message.content.contains(&child_marker(task))
+        })
+        .expect("the child is reported");
+    assert_eq!(notice.turn_id, Some(parent_turn.id));
+    let child_ended = child_turn.completed_at.expect("the child's ending");
+    assert!(
+        notice.created_at - child_ended < chrono::Duration::seconds(hook_seconds as i64)
+            && notice.created_at - reply_ended < chrono::Duration::seconds(1),
+        "the notice went with the reply ({reply_ended}), not after the child's end hooks \
+         (child ended {child_ended}, notice {})",
+        notice.created_at
+    );
 }

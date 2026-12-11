@@ -1403,6 +1403,7 @@ mod tests {
             session_id,
             failing.id,
             TurnState::Failed,
+            None,
         )
         .await
         .unwrap();
