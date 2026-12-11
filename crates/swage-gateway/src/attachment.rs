@@ -222,8 +222,7 @@ async fn session_turn_capabilities(
         .location();
     let (config, _) =
         crate::turn::resolve_turn_admission_config(state, &scope, session, None).await?;
-    let config =
-        crate::turn::effective_session_config(config, session.selected_model_id.as_deref());
+    let config = crate::turn::conversation_model_config(config, session)?;
     Ok(crate::capabilities::WorkflowCapabilities::for_config(
         &config,
     ))

@@ -46,8 +46,11 @@ general scope has no topic layer.
 
 1. Instructions are appended to the configuration's `instructions`
    (`apply_agent_definition` in `turn/configuration.rs`).
-2. `allow` lists intersect by literal entries before bundle expansion.
-   A wildcard list defers to the other list. `deny` lists are unioned.
+2. `allow` lists intersect after bundle expansion: each side is expanded
+   with its own `bundles` (`expanded_allow`, `apply_tool_permission_bound`)
+   and the concrete names are intersected, so `browsing` against
+   `browser_navigate` keeps `browser_navigate`. A wildcard list defers to
+   the other list. `deny` lists are unioned.
    A malformed overlay is logged and ignored (the config's own grants
    stand).
 3. `declared_skills` is replaced by the definition's skills; `output.schema`
@@ -81,8 +84,12 @@ delegation grants still apply; this tool cannot grant itself access.
 the display name must not be blank. Skill names must be non-empty and unique,
 permission overlays must be valid, and output contracts must be valid JSON
 Schemas. Saving an unknown model id is refused with the configured ids.
-At run time, a saved model preference no longer in the catalogue leaves the
-resolved default model in place. Tool grants can only narrow the configuration's
+At run time, a definition model the catalogue no longer offers refuses the
+turn (`unavailable_definition_model`, `turn/configuration.rs`), naming the
+agent, the model and why, where neither the request nor the session selects
+a model (interactive admission, sessions with no `task_definition_id`) and
+where a delegation has no fixed selection and its task names no model; it
+never falls back to the default model. Tool grants can only narrow the configuration's
 grants; `require_approval` is refused even
 as an empty list. Set approval requirements in configuration files. The shipped
 **Swage default** (`gateway`) and **Memory curator** (`memory-curator`) cannot
@@ -138,7 +145,7 @@ Each configurable domain is one tool whose name is also its grant and the
 | Tool | Actions | Changes |
 |---|---|---|
 | `agent_definition` | see [Creating and editing definitions](#creating-and-editing-definitions) | Authored definitions, global or the conversation's topic |
-| `model_provider` | `list`; `update` with `provider`, `model` and at least one of `default_effort` (a level or `null` to clear), `reasoning_replay` (`off`, `tool_rounds`, `every_request`, or `null` to clear the model's own value so its listing's value, else the provider's default, applies; refused for a `codex` or `plugin` provider), `accepts_supplied_reasoning` and `drops_earlier_reasoning` (`true`, `false`, or `null` to clear the model's own answer, so that for `accepts_supplied_reasoning` false applies where the listing says the model does not reason, and otherwise the protocol's default; refused for no protocol), `reads_images` and `supports_tools` (`true`, `false`, or `null` to clear the model's own answer so its listing's value, else the protocol's default, applies; `reads_images = true` refused for a provider whose protocol cannot carry images) and `make_default: true` | The install's providers and models. `list` and `update` give each model's `context_window`, `output_limit`, `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `reads_images` and `supports_tools` in force, each with a `<name>_source` (`model`, `listing` or `protocol_default`; null where no source gives a value), its own `capabilities`, and `missing_from_listing` when the provider's listing no longer names it. A `default_effort` level for a model served no effort control is refused by configuration validation, naming the model, with none of the call's settings applied. A model on a provider whose protocol is `codex` or `plugin` is given as `off` from `protocol_default`, and an `update` carrying `reasoning_replay` for it, `null` included, is refused as a validation error with none of the call's settings applied and no change recorded. An `update` naming several settings is recorded as `update_model_settings`, one naming a single setting under that setting's action. Adding providers or models, endpoints and credentials stay in Settings; no credential is returned or accepted. |
+| `model_provider` | `list`; `update` with `provider`, `model` and at least one of `default_effort` (a level or `null` to clear), `reasoning_replay` (`off`, `tool_rounds`, `every_request`, or `null` to clear the model's own value so its listing's value, else the provider's default, applies; refused for a `codex` or `plugin` provider), `accepts_supplied_reasoning` and `drops_earlier_reasoning` (`true`, `false`, or `null` to clear the model's own answer, so that for `accepts_supplied_reasoning` false applies where the listing says the model does not reason, and otherwise the protocol's default; refused for no protocol), `reads_images` and `supports_tools` (`true`, `false`, or `null` to clear the model's own answer so its listing's value, else the protocol's default, applies; `reads_images = true` refused for a provider whose protocol cannot carry images, and on such a protocol `ModelEndpointConfig::reads_images` answers `false` before consulting either) and `make_default: true` | The install's providers and models. `list` and `update` give each model's `context_window`, `output_limit`, `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `reads_images` and `supports_tools` in force, each with a `<name>_source` (`model`, `listing` or `protocol_default`; null where no source gives a value), its own `capabilities`, and `missing_from_listing` when the provider's listing no longer names it. A `default_effort` level set or changed on a model served no effort control is refused, naming the model, with none of the call's settings applied (`unserved_new_default_efforts`, `settings.rs`); a level the model already had is kept, and clearing one is never refused. A model on a provider whose protocol is `codex` or `plugin` is given as `off` from `protocol_default`, and an `update` carrying `reasoning_replay` for it, `null` included, is refused as a validation error with none of the call's settings applied and no change recorded. An `update` naming several settings is recorded as `update_model_settings`, one naming a single setting under that setting's action. Adding providers or models, endpoints and credentials stay in Settings; no credential is returned or accepted. |
 | `topic` | `list`; `update` with `topic_id` and at least one of `name`, `description`, `tags` | A topic's name, description and tags. `tags` and `description` replace the stored value. A rename keeps the topic's `slug` and directory. |
 | `security_settings` | `read`, `save` with `scope` (`install` or `topic`, `topic_id` defaulting to the session's topic) | `sandbox_enabled`, `sandbox_network`, `require_approval`, `access_gate` (install only), `permission_preset`; `null` clears a scope's setting |
 | `session_permission_preset` | `read`; `switch` with `preset` | The calling session's preset, with no confirmation question |
@@ -148,11 +155,13 @@ Each configurable domain is one tool whose name is also its grant and the
 `list` and `read` are observations (`Tool::effect` returns `Observe`): with
 the tool granted they run in a `read_only` session, where every other action
 is refused. On `model_provider`, `topic`, `security_settings`,
-`session_permission_preset` and `plugin_settings`, arguments the call's
-`list` or `read` action never reads are discarded before any check
-(`Tool::normalise_call`, `swage-tool/src/normalisation.rs`), and on
-`plugin_package` the arguments any action never reads; an argument
-the action does read is validated as sent. The call record keeps the
+`session_permission_preset` and `plugin_settings`, the arguments the tool's
+`IGNORED` table names for the call's `list` or `read` action are discarded
+before any check (`Tool::normalise_call`, `without_ignored_arguments` in
+`swage-tool/src/normalisation.rs`), and on `plugin_package` those it names
+for each action. Only the named arguments go: every other argument is
+validated as sent, so an argument the tool does not declare is still
+refused by the schema (`additionalProperties: false`). The call record keeps the
 arguments as raised; a call that discarded arguments and was not refused
 also records the arguments it ran with under `admitted_as`
 (`Admission::admitted_as` is absent when they equal the raised ones).
@@ -228,7 +237,9 @@ levels, mandatory reasoning, or a named switch field still decide.
 A default effort is sent only where the model is served a control; over
 `None` it is sent as none and the turn's record says so. Load validation
 refuses `default_effort` only where `owner_effort` (the row's own
-`capabilities.effort`, as its protocol carries it) is `None`. A Settings
+`capabilities.effort`, as its protocol carries it) is
+`Some(EffortCapability::None)`; a row with no control of its own
+(`owner_effort` returns `Option::None`) is not refused there. A Settings
 save or `model_provider` update that sets or changes `default_effort` on a
 row whose `served_effort` is `None` is refused
 (`unserved_new_default_efforts`); an unchanged one is kept.
@@ -255,7 +266,7 @@ declares one. Four capability shapes (`control` on the wire):
 |---|---|---|
 | `Levels` | `levels: [Effort]`, `can_disable: bool` | The control takes named levels from a fixed set. `can_disable` governs whether `off` sends the model's own disable or clamps to the lowest supported level. |
 | `Budget` | `min_tokens: u32`, `max_tokens: u32`, `can_disable: bool` | The control takes a numeric thinking budget. The six non-off levels spread monotonically across the declared range. |
-| `Switch` | — | Reasoning only on or off: `off` resolves to `Disabled`, every other level to `Enabled` with a note that no level was sent. Carried by `openai`/`openrouter` only with `effort_parameters.switch` set (own, else listed), and by `plugin`, which carries every shape and hands the resolved control to the adapter; refused on the other protocols. |
+| `Switch` | — | Reasoning only on or off: `off` resolves to `Disabled`, every other level to `Enabled` with a note that no level was sent. Carried by `openrouter` always (its own `reasoning.enabled` where no field is named), by `openai` only with `effort_parameters.switch` set (own, else listed), and by `plugin`, which carries every shape and hands the resolved control to the adapter; refused on the other protocols. |
 | `None` | — | No effort control; every intent is omitted from the request. |
 
 `resolve_effort` (`swage-core/src/effort.rs`) is the single resolution
@@ -280,15 +291,30 @@ The built-in adapters declare:
 
 | Adapter | Capability |
 |---|---|
-| Anthropic | Per model id, exact or with a `-YYYYMMDD` snapshot suffix (`anthropic_effort_capability`, `swage-config/src/effort_control.rs`); any other id returns `None`. `low`–`max` with `xhigh`: `claude-fable-5`, `-5-1`, `-5-2`, `claude-mythos-5`, `-5-1`, `-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5` (`can_disable: false`); `claude-opus-5`, `claude-sonnet-5`, `claude-haiku-5-5`, `claude-opus-4-8`, `claude-opus-4-7` (`can_disable: true`). `low`, `medium`, `high`, `max`: `claude-mythos-preview` (`false`); `claude-opus-4-6`, `claude-sonnet-4-6` (`true`). `low`, `medium`, `high`: `claude-opus-4-5` (`true`). |
+| Anthropic | Per model id, exact or with a `-YYYYMMDD` snapshot suffix (`anthropic_effort_capability`, `swage-config/src/effort_control.rs`); any other id returns `None`. `low`–`max` with `xhigh`: `claude-fable-5`, `-5-1`, `-5-2`, `claude-mythos-5`, `-5-1`, `-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5` (`can_disable: false`); `claude-opus-5`, `claude-sonnet-5`, `claude-haiku-5-5`, `claude-opus-4-8`, `claude-opus-4-7` (`can_disable: true`). `low`, `medium`, `high`, `max`: `claude-mythos-preview` (`false`); `claude-opus-4-6`, `claude-sonnet-4-6` (`true`). `low`, `medium`, `high`: `claude-opus-4-5` and `claude-opus-4-5@20251101`, a separate id (`true`). |
 | Chat Completions (OpenAI), OpenRouter | Levels: `minimal`, `low`, `medium`, `high`, `xhigh`; `can_disable: true` for ids (lower-cased) starting `gpt-5`, `o1`, `o3` or `o4`, equal to `gpt-6`, or starting `gpt-6.` or `gpt-6-` (`is_openai_reasoning_model`); any other id returns `None` |
 | Responses (OpenAI) | Same as Chat Completions |
-| Google | Budget: Gemini 2.5 Flash `1`–`24576` tokens, Flash Lite `512`–`24576` tokens; `can_disable: true`. Non-Flash Google models return `None`. |
+| Google | Budget (`google_effort_capability`, id trimmed and lower-cased): prefix `gemini-2.5-flash-lite` `512`–`24576` tokens, other prefix `gemini-2.5-flash` `1`–`24576` tokens; `can_disable: true`. Any other id returns `None`. |
 | Codex | Levels: `low`, `medium`, `high`, `xhigh`; `can_disable: false` for ids starting `gpt-5.`; others return `None` |
 | Plugin | `None` from the adapter's own account; a plugin adapter's `models()` declares controls as a listing |
 
 A catalogue entry's `capabilities.effort` overrides the listing's and the
 adapter's declaration for that model.
+
+`Protocol::carries_effort(effort, capabilities.effort_parameters)`
+(`swage-config/src/model.rs`) accepts exactly these combinations of a row's
+own declaration and its provider's protocol: `None` on every protocol; any
+shape on `plugin`; `Levels` on `openai`, `openai-responses`, `anthropic`
+and `openrouter`; `Budget` on `google`; `Switch` on `openrouter`, and on
+`openai` when the row's own `effort_parameters.switch` is set; `Levels`
+with `can_disable: false` on `codex`. Config validation
+(`swage-config/src/validation.rs`) refuses every other combination at
+`models.entries.<id>.capabilities.effort`.
+
+One exception is not refused: a `Switch` row on `openai` with no own
+`effort_parameters` (`leaves_switch_field_to_listing`) is accepted and
+served no control until a listing names the field. A listing's
+declaration is never refused; one the protocol cannot carry serves `None`.
 
 ### Audit trail
 
@@ -410,12 +436,17 @@ resolved config carries the session's preset.
 call after the grants, through the `TurnCallPolicy` attached to the main,
 plugin and nested Python dispatchers:
 
-- A tool's `CallEffect` is `Observe`, `Act` or `Run` (shell,
-  `python_execute`). Read-only refuses anything but `Observe`.
+- A tool's `CallEffect` is `Observe`, `Act`, `Run` (shell,
+  `python_execute`) or `Admit` (admitting code that runs outside the
+  turn's sandbox in later turns, such as installing or enabling a
+  plugin). Read-only refuses anything but `Observe`. An attended `Admit`
+  call in a session that reviews calls is always treated as unconfined
+  and asks, whatever the sandbox, unless a remembered answer covers it.
 - Workspace asks per call for every `Act` and `Run` tool — anything that
   can change state outside the conversation — when the configuration enables
   the sandbox and the call runs outside it (the sandbox could not start).
-  With the sandbox switched off in configuration (`sandbox_enabled = false`)
+  With the sandbox switched off in configuration (`enabled = false` under
+  `[sandbox]`; `sandbox_enabled` in a Security settings request)
   no such question is added: commands run unconfined under the grants'
   ordinary review (`SessionPolicy::check_call`). Unattended turns and turns
   that skip questions are not reviewed.
@@ -523,8 +554,9 @@ in the allow set. An entry for a tool outside `allow` is inert.
 
 ### Defaults
 
-The file-config default (`ToolPermissionConfig::default()` in
-`swage-config/src/model.rs`) is:
+The file-config default (`ToolPermissionConfig::default()`, declared in
+`swage-protocol/src/client/runtime_settings/tool_settings.rs` and
+re-exported by `swage-config/src/model.rs`) is:
 
 - `allow: ["*"]` — all tools permitted
 - `deny: []`
@@ -649,8 +681,10 @@ sandbox (`swage-sandbox`):
 2. **Landlock** — kernel-enforced per-path filesystem access control,
    applied inside the child process with the same write set; everything
    else is readable and executable. Supports ABI 1 (Linux 5.13+), ABI 2
-   (5.19+, adds `REFER`), ABI 3 (6.2+, adds `TRUNCATE`). Degrades
-   gracefully on older kernels. Restrictions are irrevocable within the
+   (5.19+, adds `REFER`), ABI 3 (6.2+, adds `TRUNCATE`), ABI 5 (6.12+,
+   handles `ACCESS_FS_IOCTL_DEV`, never granted on writable paths; ABI 3
+   and 4 use the ABI 3 flags, and below ABI 5 the device-ioctl restriction
+   is reported missing). Degrades gracefully on older kernels. Restrictions are irrevocable within the
    process.
 
 The policy is built per turn in `build_sandbox_config`
@@ -779,7 +813,11 @@ install's `sandbox_enabled = false` through the security settings route.
 When `enabled` is true and the machine cannot sandbox, or a turn's sandbox
 fails to start, the recovery path depends on the turn's attendance:
 
-- **Attended turns** (interactive client connected) — the turn pauses with
+- **Attended turns under the `Workspace` preset** (interactive client
+  connected; `dispatcher_settlement.rs` asks only where
+  `config.sandbox.enabled`, `TurnAttendance::Attended` and
+  `PermissionPreset::Workspace` all hold, so an attended `ReadOnly` turn
+  takes the failure path) — the turn pauses with
   the `unsandboxed` question, naming what stops the sandbox and the ways out
   (make bubblewrap work and restart, or turn the sandbox off for the
   install). An approval is offered for the session and remembered there as
@@ -973,11 +1011,18 @@ is stored and sent with no `timeout_at`, and its gate waits until it is
 answered or the turn is cancelled.
 
 A question its turn was stopped before it was answered is settled
-`Expired` with a reason saying who stopped it: the person's Stop
-(`turn::cancel_turn`) writes "stopped by the person" before it cancels the
-turn, and the gate keeps a reason already written, recording
-`TURN_STOPPED_REASON` only where nothing else did (a delegation's cancel,
-shutdown).
+`Expired` with a reason saying who stopped it. The person's Stop
+(`turn::cancel_turn`) cancels the turn's token and then, still holding the
+session's turn slot, writes "stopped by the person" to each question the
+turn is waiting on (`record_questions_stopped`). A reason already written
+is kept: `update_approval_state` changes only a pending row. Where nothing
+else wrote one (a delegation's cancel, shutdown), the agent's approval gate
+writes `TURN_STOPPED_REASON` ("its turn was stopped before it was
+answered"). The question about running without the sandbox
+(`turn/sandbox_approval.rs`) is settled by its own gate, which reads
+`cancellation_reason` under the same slot lock: "stopped by the person"
+when the person's Stop is on that running turn, otherwise "turn
+cancelled".
 
 Per-tool overrides use an object entry in `require_approval` instead of a
 plain string:
@@ -1245,7 +1290,8 @@ a heading or navigation are elided last) and `interactive` (no outline
 preference). `interactive` is registered only while the resolved
 `experimentation.locations` has a `"browser.snapshot_priority"` key;
 otherwise only `page-outline` is registered. Selection runs only when a
-snapshot exceeds `max_snapshot_bytes`, and an invalid pin fails the
+snapshot with accessibility page content exceeds `max_snapshot_bytes` (the
+flat DOM fallback returns before it), and there an invalid pin fails the
 snapshot call with "the browser snapshot settings are invalid".
 
 ### How the effect shows in operator history
@@ -1490,8 +1536,10 @@ for the install only, `access_gate` (a topic request carrying it is
 refused). In `SaveSecuritySettingsRequest` an absent field keeps the stored
 override, `null` clears it so the scope beneath decides, and a supplied
 `require_approval` list replaces the stored one. A response
-(`SecuritySettingsResponse`) carries `available_tools` (the names an
-approval list accepts), `scope`, `effective` (`EffectiveSecurityChecks`:
+(`SecuritySettingsResponse`) carries `available_tools` (the registered and
+serving plugin tool names the approval picker offers; a save checks only
+that no entry is blank, and an entry may also name a bundle, which applies
+to its member tools), `scope`, `effective` (`EffectiveSecurityChecks`:
 the five settings in force plus the read-only `questions_skipped`, true when
 `dangerously_skip_permissions` is set for the scope or the gateway), the
 scope's own `overrides`, and `relaxed`: each check below the shipped default
@@ -1579,7 +1627,11 @@ tab renders each citation in a page body as a link: to
 for a branch. The conversation view opens the thread `?branch=` names, gives
 each message of the active thread the id `message-<position>` on the root
 thread and `branch-<thread-uuid>-message-<position>` on a branch, scrolls a
-fragment's message into view on load and outlines it.
+fragment's message into view on load and outlines it. An instruction pass
+(`instruction_brief`) tells the curator to cite a fact the instruction
+states as `(settings instruction, YYYY-MM-DD)`, the UTC date the pass was
+given; `MemoryPanel.svelte` matches conversation citations only, so that
+one stays text.
 
 ## Operator history
 
@@ -1616,6 +1668,17 @@ whole prior and new objects collapsed beneath each entry.
 
 The pane also shows variant selections (location, variant, reason, session,
 turn) and assembly decisions.
+
+`GET /api/operator/runs` lists runs as `RunSummary` (`kind` beside the
+flattened `RunRecord`: `id`, `status`, `title`, `session_id`, `topic_id`,
+`started_at`, `updated_at`, `completed_at`). `GET
+/api/operator/runs/{kind}/{id}`, `kind` one of `user_turn`,
+`delegated_turn` and `schedule_run`, answers `RunDetailResponse`, tagged by
+`kind` at the top level: `{ kind, run, detail }`, where `detail` is a
+`TurnRunDetail` for either turn kind and a `ScheduleRunDetail` for a
+schedule run, and holds that kind's fields only (`swage-protocol/src/hosting.rs`). A turn is
+`delegated_turn` exactly when it has a parent turn; asking for it under the
+other turn kind answers `404`.
 
 Two event families record what the gateway paid for and ran. A `tool_call`
 event is written by storage triggers (`trg_tool_calls_*_audit` in
@@ -1722,7 +1785,10 @@ message and submit the new text with `POST /api/turns`, `thread_id` set to
 the branch's thread. A person-authored
 `MessageView` whose recorded `content` was rewritten on admission carries
 the text as sent in `submitted_content`; resubmit that, not `content`, so an
-inbound hook rewrites it once.
+inbound hook rewrites it once. Send the request's `MessageView.attachments`
+as the submission's `attachments` too: a `SubmitTurnRequest` without
+`attachments` is text alone, and nothing is recovered from the request
+being repeated. The web client's repeat sends them.
 
 ### Branch listing
 
@@ -1876,7 +1942,10 @@ Settings discovery and a plugin adapter's `models()` both return.
   decided, `offered` (default true, written only as `offered = false`)
   included; `listed`, `missing_from_listing` and `from_listing` on
   `ModelEndpointConfig` are `#[serde(skip)]` and filled when the catalogue
-  is served. All are mirrored on `ModelSettings`, where a save ignores the
+  is served. `ModelEndpointConfig`, `ModelCapabilitiesConfig` and
+  `EffortParameters` are `deny_unknown_fields`: an unknown key in a model
+  row, its `capabilities` or its `effort_parameters` fails the
+  configuration load as a `ConfigProblem`. All are mirrored on `ModelSettings`, where a save ignores the
   three served fields. `ModelSettings` ↔ `ModelEndpointConfig` convert with
   `From`.
 - Catalogue: `ModelCatalogConfig::serve` (run by `merge::resolve`, so by
@@ -1903,7 +1972,10 @@ Settings discovery and a plugin adapter's `models()` both return.
   judges every row and refuses a withheld default by name.
 - Writing: `settings::change_catalogue` (behind `change_settings`) edits the
   Settings document and the listings together, writes `model-listings.json`
-  then `config.toml`, applies and records them. A row served
+  where the listings changed and then `config.toml` only where the owner's
+  configuration differs from the one on disk (a listing-only change, or a
+  save that changes nothing, leaves the file's bytes and comments as they
+  are), applies and records them. A row served
   `from_listing` that `sets_nothing_of_its_own` and is not newly named as
   the owner's default or a diagnosis model is not written; every written
   row is the owner's. `settle_default_model` decides the default:
@@ -2005,9 +2077,13 @@ Settings discovery and a plugin adapter's `models()` both return.
   `reasoning_effort`; `off` without a switch field is sent as the level
   `EffortParameters::off_level()`: `off_level` where set, else `none`).
   Only llama-swap's `meta.llamaswap` reader (`read_llama_swap_meta`,
-  `settings/model_listing.rs`) sets `off_level`: to the listing's spelling of
-  `off` in `reasoning_levels`, where the block gives `reasoning_key` and no
-  `reasoning_toggle`. `read_openrouter` sets no `effort_parameters`.
+  `settings/model_listing.rs`) sets `off_level`: to the listing's trimmed
+  spelling of the level in `reasoning_levels` that matches `off` or `none`
+  case-insensitively (the last such, where several do), where the block
+  gives `reasoning_key` and no `reasoning_toggle` and `reasoning` is not
+  `false`. `reasoning: false` sets `effort` to `Some(EffortCapability::None)`
+  and no `effort_parameters`, whatever `reasoning_key`, `reasoning_toggle`
+  or `reasoning_levels` say. `read_openrouter` sets no `effort_parameters`.
 - Output limit: `OutputLimitSource::Listing` for a limit from `listed`.
 
 ### Storage
@@ -2136,7 +2212,9 @@ reasoning** on rows for providers that support replay.
   provider id, upstream `model_id` and protocol form. Another model's
   reasoning is dropped from history (`keep_reasoning_sent_back` in
   `turn/history.rs`). A branch copies the reasoning of each turn it copies
-  (`provider_round_reasoning` rows), so its next request carries it.
+  (`provider_round_reasoning` rows, those recorded by the branch's cut),
+  so the branch has it; whether its next request sends it is decided by
+  `keep_reasoning_sent_back` as above.
 - Reasoning kept for sending back counts in the compaction estimate and the
   context tokeniser, at a quarter of its stored length in tokens.
 - `openai-responses`: a value of `tool_rounds` or `every_request` adds
@@ -2152,6 +2230,30 @@ reasoning** on rows for providers that support replay.
   `null` included; on the other protocols `null` clears the model's own
   value (see
   [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation)).
+
+### Reasoning inline in the reply
+
+The Chat Completions adapter (`openai` and `openrouter` protocols;
+`swage-provider/src/inline_thinking.rs`, used from `openai.rs`) reads an
+opening `<think>…</think>` block out of the reply text as reasoning
+(`StreamChunk::Reasoning`), fresh for each response:
+
+- The text must open, after optional whitespace, with exactly `<think>`
+  (case-sensitive); the first `</think>` closes the block. Tags split
+  across stream fragments are matched. Text after the block is the reply,
+  with the line breaks after the block removed; a later `<think>` stays
+  literal. A block never closed is reasoning to the end of the stream.
+- Reasoning the server supplies in a field of its own (non-empty
+  `reasoning` or `reasoning_content`, or `reasoning_details` other than
+  null, `[]` or `{}`) turns the reading off: for a whole response, at
+  once; in a stream, only until some inline reasoning has gone out, after
+  which the reading stands and the field's reasoning is recorded too.
+- The text read out ahead of the reply (whitespace, block and the line
+  breaks after it) is kept with the reply's native reasoning as
+  `reply_opening`. Where `keep_reasoning_sent_back` keeps that reasoning,
+  `OpenAiProvider` prepends it to the assistant message's content
+  (`OpenAiContent::opened_by`), so the request carries the block as the
+  server sent it; where it is dropped, the content goes without it.
 
 ### Supplied reasoning
 
@@ -2221,7 +2323,10 @@ sets none (see agents-and-permissions.md).
 `ProviderConfig::with_short_replies` (set in `startup.rs` from
 `EntryServing`) carries it, and the Responses adapter sends
 `text: {"verbosity": "low"}` where it is true; no other adapter sends a
-reply-length preference.
+reply-length preference. Config validation refuses `short_replies = true`
+(`false` and unset are accepted) on a row whose provider protocol is not
+`openai-responses` (`Protocol::carries_short_replies`), at
+`models.entries.<id>.capabilities.short_replies`.
 
 ## Provider credentials
 
@@ -2380,6 +2485,18 @@ API key inline in `value`:
 Replace the placeholder. The response's `reference` is used verbatim for
 `api_key_secret_ref`. Create echoes the submitted value in `revealed_value`;
 keep that response out of logs and reports.
+
+`POST /api/secrets/generate` (`GenerateSecretRequest`: `name`,
+`material_kind`, `owner_kind`, `scope_kind`, `scope_id?`, `length?`,
+`metadata?`) generates a managed secret and answers `201` with a
+`SecretResponse`. `length` is the total length, default 32; above 1024
+(`MAX_GENERATED_SECRET_LENGTH`) it is refused with `validation_error`
+("generated secret length must be at most 1024 characters"), and below the
+kind's minimum it is raised to it. By `material_kind`: `token`,
+`provider_key`, `channel_token`, `device_credential` and `plugin_secret` are
+`swg-` and lower-case hex (minimum 20); `password` is `Pw!` and hex
+(minimum 19); `totp_secret` is base32 with no prefix (minimum 20). Any
+other kind is refused.
 
 ### Codex auth store registration
 
@@ -2870,10 +2987,16 @@ supplied in the request. The `queue_drained` event names that turn, and
 message ID. A request that turn refuses ends it `failed`, with
 `failure_message` saying why:
 
-- Refused at admission, or by an inbound hook that refuses: the message is
-  kept on the failed turn, and `request_recorded` carries it; read it in
-  `GET /api/conversations/<id>` (`ConversationDetail.messages`).
-- Vetoed by a plugin's `message_inbound` hook: the message is deleted
+- Refused at admission, or blocked by an inbound hook from the gateway's
+  hook registry (`InboundRefusal::Refused`, which also covers attachments the
+  turn's provider does not accept): the message is
+  kept on the failed turn, and `request_recorded` carries it; read it from
+  the thread `queue_drained.thread_id` names: `GET /api/threads/{id}`
+  (`ConversationThreadDetail`). `GET /api/conversations/<id>`
+  (`ConversationDetail.messages`) reads the root thread alone, so it holds
+  a request refused on a branch only when that branch is the root.
+- Vetoed by a plugin hook the turn's revision attaches at `message_inbound`
+  (`InboundRefusal::Vetoed`): the message is deleted
   (`messages_removed` names its `id`), and a platform-origin message saying
   the request was refused and not kept stands for it on the failed turn.
 
@@ -2889,6 +3012,21 @@ or validated `structured_output` when available. Handle failure and
 cancellation events as well. For recorded state and results, poll
 `GET /api/turns/<turn_id>`. The socket delivers live events and may miss
 events sent while it is disconnected.
+
+### `swage run` and approvals
+
+`swage run` streams one turn's reply to stdout. When the gateway sends
+`ApprovalRequired`, it stops and exits `1` with this on stderr
+(`cli/run.rs`); reply text already printed stays on stdout:
+
+```text
+Error: Approval required: <prompt>
+  Call: <tool_name> <arguments as compact JSON>
+Open <gateway URL>/conversations/<conversation id> in Swage to review and answer.
+```
+
+The `Call:` line is absent without a tool name, and carries the name alone
+without arguments. The turn waits in that conversation for the answer.
 
 ## Build and test commands
 
@@ -3092,7 +3230,9 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
     definition (its tools and model fixed; `instructions` replace the
     definition's for that turn, and only without them is the
     `prompts.memory_curator` draw recorded) and answers `PluginTurnReply`
-    `{session_id, turn_id, reply, tool_calls[{name, arguments, succeeded}]}`.
+    `{session_id, turn_id, reply, tool_calls[{name, arguments, succeeded}]}`
+    (from `list_tool_calls_by_turn`: the stored arguments, masked against
+    registered secret values at `create_tool_call`).
     The answer's session, turn and pages must match the turn's record. A
     second call, or a turn whose path runs a hook or step of the same
     plugin, is refused; the turn is marked awaited by the plugin
@@ -3148,7 +3288,9 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   `tool_call`, `turn_start` and `turn_end`. Use an installed, serving
   plugin's declared hook at that point, at most once per plugin and point.
   Modes are `observe`, `rewrite` and `veto` in ascending order. The requested
-  mode must be at or below the declared mode. `function` (`[a-z][a-z0-9_]*`,
+  mode must be at or below the declared mode. At `turn_start` and
+  `turn_end` only `observe` is accepted, whatever the manifest declares
+  (`turn_graph.rs` refuses the graph otherwise). `function` (`[a-z][a-z0-9_]*`,
   unique at the point) makes the position a shared function: candidates
   are the serving packages whose `variant_of` lists
   `hooks.<point>.<function>` and whose declared mode the attachment's
@@ -3183,12 +3325,22 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   `PluginSlot::hook` records each hook's outcome: `plugin_hook_failed`
   (entity the plugin; `point`, `location`, `revision`, `turn_id`,
   `reason`) when the handler cannot be reached, throws, is terminated or
-  is stopped mid-run, and `plugin_hook_answer_unused` (`problem`) for an
-  unusable answer; at a `function` position, `plugin_hook_admitted` only
-  once the handler has run, otherwise `plugin_hook_skipped` with `reason`
-  (no serving package, plugin switched off, host not begun, a failed
-  reload, or the turn stopped before the isolate took the call; on Stop
-  the invocation is interrupted and still awaited). Every outcome but a
+  is stopped, and `plugin_hook_answer_unused` (`problem`) for an
+  unusable answer. The Stop reasons of `plugin_hook_failed`: "the turn
+  was stopped before the handler started" (a directly attached hook, the
+  stop token already cancelled or `PluginError::CancelledBeforeStart`);
+  "the turn was stopped while the handler ran: {error}"; and "the turn
+  was stopped as the handler answered, so its answer was not applied"
+  (an `Ok` answer discarded, its rewrite or veto unused). A hook future
+  dropped before its outcome (`UnsettledHook`, as when a `tool_call`
+  hook's dispatch is dropped on cancellation) records `plugin_hook_failed`
+  with "the call it served was stopped before the hook came to an
+  outcome". At a `function` position, `plugin_hook_admitted` only once
+  the handler has run, otherwise `plugin_hook_skipped` with `reason` (no
+  serving package, "the session's variant could not be chosen: {error}"
+  when `select_hook` fails, plugin switched off, host not begun, a failed
+  reload, or "the turn was stopped" before the isolate took the call; on
+  Stop the invocation is interrupted and still awaited). Every outcome but a
   used answer continues the event. `turn_end` hooks are resolved without
   the turn's stop token; `coordinate_turn` holds them in `TurnEnd` for its
   caller (`process_turn_with_composition_and_focus`), which tells them of
@@ -3206,7 +3358,13 @@ A step is `{id, slot, filler}`. Fillers use `{"kind":"builtin"}`,
   where they were not yet resolved), and `execute_delegation` calls it
   once it has settled the child, as it does after the agent runs. A child
   dropped with its parent is told by `RegisteredChild`'s cleanup when that
-  cleanup records it cancelled.
+  cleanup records it cancelled. Not told: a child whose
+  `append_message` of its delegated history fails before `assemble`
+  (`execute_delegation` returns with `observe_end` still `None` after
+  `fail_turn`); and, at shutdown (`shutdown_active_turns`: turns
+  interrupted, then `plugin_invocations.stop()`), an end hook admitted
+  after the stop is refused by `begin_with_stop` with "the gateway is
+  shutting down" and recorded `plugin_hook_failed`, its handler not run.
 - A branch is `{id, from, steps}`. `from` is the live succession step's ID.
   A branch has exactly one step, also in `succession`. Branch IDs must be
   unique, and step IDs must be unique across live and branch steps.
@@ -3359,6 +3517,13 @@ Each returns a text accessibility snapshot. Over `max_snapshot_bytes`
   `browser.snapshot_priority` in
   [Experimentation controls](agents-and-permissions.md#experimentation-controls)).
 - Output still over the limit is cut at the tail.
+- A page with no accessibility content (`PreparedSnapshot::has_page_content`
+  false) is read with `read_dom_snapshot` and rendered flat
+  (`render_dom_snapshot`): one `- role "name" state ref=` line per node,
+  cut at the tail by `tail_truncate` with
+  `... (snapshot truncated - full snapshot saved)`; no subtree is elided,
+  nothing is protected, and `browser.snapshot_priority` is neither drawn
+  nor checked.
 
 ### Knowledge base
 
@@ -3499,8 +3664,9 @@ defined once as `swage_protocol::plugin::ReturnedImage` and published in
   the escaped quotes of an envelope's preview). A result
   replayed as `REDACTED_SECRET` carries no images, and an image whose path
   now holds a registered secret is left out.
-- In the main agent loop only (a turn-graph tool step returns its result
-  as text; a slot or hook handler's `swage.callTool` is refused by
+- In the main agent loop only (the turn graph has no tool step of its own:
+  a step after tool dispatch adds images through `settle_hooked_result`, as
+  above; a slot or hook handler's `swage.callTool` is refused by
   `SlotHost`), `Agent::carry_recent_result_images` runs on the assembled context
   before the compaction threshold check (where `AgentConfig.reads_images` is
   false — `turn_reads_images`, the routed model answering no — the context
@@ -3554,7 +3720,7 @@ a non-truncated stream is reported inline and the artefact file is removed.
 With screenshots enabled, `browser_act` can capture the page after a click,
 selection or scroll. It skips capture after typing. The executor identifies
 registered secrets it resolved (`GatewayToolContext::is_resolved_secret`).
-A secret the tool typed is kept for the page's lifetime (`PageSession::typed_secrets`), and a
+A secret the tool typed is kept for the page's lifetime (`SiteGate::typed_secrets`, held through `PageSession.sites`), and a
 capture is discarded when the browser's own DOM snapshot
 (`DOMSnapshot.captureSnapshot`, which page scripts cannot change) holds it
 in any string, before or after the capture. The snapshot covers in-process
@@ -3564,8 +3730,10 @@ process (a cross-site `iframe`, `frame`, `object`, `embed` or
 the capture (`snapshot_may_hold`), as does a snapshot that cannot be
 taken. Every browser tool writes the full accessibility snapshot
 as `snapshot.txt`, named by the result's `full_snapshot`, only when the
-returned snapshot was elided or cut; otherwise the result is inline with no
-artefact. `url_fetch` keeps every successfully fetched body
+returned snapshot was elided or cut; otherwise the snapshot is inline with
+no full-snapshot artefact. `browser_act` still calls `write_screenshot`
+after `click`, `select` and `scroll` (not `type`), so an inline snapshot can
+come with a screenshot artefact. `url_fetch` keeps every successfully fetched body
 whole, whatever its size — `raw-body.html` for HTML, `raw-body.txt` for
 other text — and reports the artefact even when the body fits inline.
 
@@ -3682,14 +3850,15 @@ registers as built in) is refused at install, the refusal naming the tool.
 and `[graph]` (the steps and hooks it places in the turn graph; see the
 turn graph's placement rules). `[limits]`: `heap_mib` (default 64, at least 4) and
 `continuous_execution_secs` (default 5); an isolate crossing one is
-terminated, recorded as `plugin_terminated`, and restarts on its next call.
+terminated, recorded as `plugin_terminated` (metadata `serving`, `reason`; a reply control's also `control` and `invocation_id`, with `serving` = `reply control {control}`), and restarts on its next call.
 `[process]`: `command` (relative to the package), `args`, `idle_secs`
 (default 300); a process plugin provides tools only. The gateway tells a
 process why it stops (`PluginProcessStopReason`): `session_closed`,
 `idle`, `gateway_stopping`, `superseded` (a newer revision installed),
-`removed` (the plugin removed) or `boundary_changed` (the session's turns
-now run under another sandbox boundary; the process starts again under
-it).
+`removed` (the plugin removed) or `boundary_changed` (checked in
+`ProcessPlugin::invoke_tool`: at the next tool call, a serving process
+whose boundary differs from the call's is stopped and one is started under
+the call's boundary).
 
 Host grants (`HostGrant`) and the functions they add to `swage`; a function
 whose grant is absent is not defined:
@@ -3699,6 +3868,7 @@ whose grant is absent is not defined:
 | `tools` | `swage.callTool(name, arguments)`; a name any plugin provides is refused with `HostCapabilityError` (`GatewayPluginHost::call_tool`), from a tool handler and a reply control alike |
 | `model` | `swage.complete({ messages, model?, max_tokens?, temperature? })`, recorded as `plugin_completion` |
 | `context` | `swage.context(request)` |
+| `run_turn` | `swage.runTurn({ message, instructions? })`: one agent turn in the session the plugin's slot was invoked for, as that session's agent, recorded as the session's own. A manifest with this grant and no slot is refused; only the memory curator's host serves it, any other answering `HostCapabilityError` "this host runs no turns" |
 
 Slot and hook hosts refuse `swage.callTool` with `HostCapabilityError` even
 when the plugin has the `tools` grant.
@@ -3931,7 +4101,7 @@ A host without a single catalogue model uses the section defaults.
 Provider adapter calls also use those defaults.
 
 `plugin::reply_control::invoke` runs the handler on a spawned task, so a
-dropped request does not end it. The handler receives `{ content, text }`
+dropped request does not end it. The handler receives `{ message_id, content, text }` (the stored reply's id and content, and the submitted text)
 and the context. `swage.callTool` runs on the reply's session with its
 registry, grants, deny list, sandbox and location checks; a call needing
 approval or reaching an ungranted location asks in the conversation as the
@@ -4022,10 +4192,43 @@ returns `WorkflowEngineError::Terminated` and the gateway records
 A script may open with `export const meta = { ... };` to declare portable
 metadata. Fields: `name` (string), `description` (string), `task` (string —
 opaque identity grouping runs of the same task), `argumentSchema` (JSON Schema
-governing the workflow's arguments). Named starts of saved or carried workflows and the succession slot
-validate against the schema. Inline starts and children started by
-`workflow(name, args)` skip schema validation. The header is parsed at save time and
-never exposed to the caged runtime.
+governing the workflow's arguments). Every start validates its arguments
+against the schema with `check_workflow_arguments` before its call is
+journalled: named starts of saved or carried workflows, inline starts (the
+inline source's own `argumentSchema`, `workflow/start.rs`), children
+started by `workflow(name, args)` (`workflow/child_run.rs`) and the
+succession slot. On an update (`update_workflow_script`) the header is read
+only when the update carries `source`; its `description` then overrides
+the supplied one. The header is parsed at save time and never exposed to
+the caged runtime.
+
+### Worker model roles
+
+`meta.modelRoles` maps a role name to a `ModelRole` (`swage-workflow/src/model_role.rs`, unknown
+fields refused): `defaultModel` (required; Settings catalogue key or unique
+alias), `overrideFrom` (optional RFC 6901 JSON Pointer into the original
+arguments) and `when` (optional JSON Schema matched against the original
+arguments; omitted means every run).
+
+Before the script runs, `capture_models` (`workflow/staffing.rs`) skips each
+role whose `when` does not match, takes the value at `overrideFrom` when
+present (it must be a non-blank string, or the start is refused) and
+`defaultModel` otherwise, and resolves it against the catalogue
+(`resolve_requested_turn_model`; catalogue keys before unique aliases). A
+role that does not resolve refuses the start with
+"model role '<name>': <reason>". Resolved keys are stored in the run's
+`models.roles`, apart from the arguments, and reused on resume; each child
+run captures its own roles. A saved graph workflow resolves against the
+calling turn's catalogue and records the turn's selected key as
+`models.inherited`, used by calls with no model; a start whose inherited key
+is no longer configured is refused.
+
+`workerModel(role)` returns a captured key and is defined before the
+defaults header is evaluated, so the header may call it. A name that is not
+a string or not captured throws `InvalidAgentOptionError`
+("no configured worker model for '<name>' at run start"). The bindings are
+read as `run.models` in the run detail response and as `metadata.models` in
+the `workflow_run` start event.
 
 ### Defaults header
 
@@ -4108,6 +4311,10 @@ attempt. Continuations use a persisted selection, including a selected
 fallback, when present. An ordinary `agentStart()` worker with neither
 can follow a changed configured default. Held workers resolve their model
 when opened.
+
+A fallback attempt is admitted against the ledger for the fallback model's
+own route before it runs. A refusal there fails the call with the requested
+model's failure and not with a budget error (*Attempt attribution*).
 
 ### Effort floor
 
@@ -4286,15 +4493,15 @@ them. The route's balance is read from its entry in `per_route`
 (*Per-route budgets*).
 
 `budget.remaining()` is `undefined` in two cases: the run has no top-level
-`max_total_tokens`, or the fallback ledger's usage is unavailable, because a
-call it admitted settled with spend the record cannot vouch for in full. That
-call may have completed without full usage from its provider or from its
-declared fallback attempts, failed, or been cut short (*Usage*). The ledger's
-spend is then missing tokens, and the read gives no figure in place of one
-that is too high. The snapshot gives `remaining: null` in the same two cases
-and counts the second in `usage_unavailable_calls`. Unavailable usage on a
-route's ledger leaves `budget.remaining()` as it was and makes that route's
-`per_route` balances `null`.
+`max_total_tokens`, or the fallback ledger's usage is unavailable, because an
+attempt it admitted sent a provider request that reported no usage (*Attempt
+attribution*). The ledger's spend is then missing tokens, and the read gives
+no figure in place of one that is too high. A call that failed, fell back,
+was cut short or was dispatched again does not make usage unavailable where
+its providers reported what they spent. The snapshot gives `remaining: null`
+in the same two cases and counts the second in `usage_unavailable_calls`.
+Unavailable usage on a route's ledger leaves `budget.remaining()` as it was
+and makes that route's `per_route` balances `null`.
 
 The live reads exist for informational display. Branching on them is unsafe
 because replay sees end-state values: a resumed run starts them from all
@@ -4401,9 +4608,11 @@ Each entry in `per_route` names a provider entry and carries its own
 | `max_total_tokens` | `Option<u64>` | Token ceiling for calls resolved to this provider entry. |
 | `reserved_closing_tokens` | `Option<u64>` | Closing reserve for this route. Requires `max_total_tokens` on the same entry and cannot exceed it. |
 
-Every agent call is admitted against the ledger governing its resolved
-provider route. Routes without a `per_route` entry share the top-level
-ledger. Declared fallbacks are checked against the ledger for their route.
+Every attempt of an agent call is admitted against the ledger governing the
+provider route its model resolves to. Routes without a `per_route` entry
+share the top-level ledger. A declared fallback and a re-dispatch are
+attempts of their own, admitted and charged as *Attempt attribution*
+describes.
 
 An explicit route ledger checks settled spend without reserving tokens per
 call. If admission finds `spent >= max_total_tokens - reserved_closing_tokens`
@@ -4422,16 +4631,19 @@ say which ledger raised it. A `budgetSnapshot()` taken after the refusal that
 reads `winding_down: false` shows it was a route's, and the completed
 `wind_down` journal entry names the ledger.
 
-A ledger is charged what each call it admitted is recorded as spending,
-whether the call completed, failed or was cut short (*Usage*). When the
-record cannot vouch for a call's whole spend, the ledger adds the tokens
-that are known, increments `usage_unavailable_calls` and reports unknown
-balances. This applies to completed, failed and cut-short calls, including
-a successful declared fallback whose first attempt has incomplete usage. Explicit route
-ledgers and a capped top-level ledger refuse later new calls. An uncapped
-top-level ledger can still admit them. The refusal throws `AgentCallError`
-with a message starting `BudgetUsageUnavailableError:`. Exhausting a ledger
-with no closing allowance left refuses new calls with `BudgetExceededError`.
+A ledger is charged the usage that providers reported for the attempts it
+admitted, whether the call completed, failed or was cut short (*Attempt
+attribution*). When a provider request of one of those attempts reported no
+usage, the ledger adds the tokens that are known, counts the call in
+`usage_unavailable_calls` and reports unknown balances. Explicit route
+ledgers and a capped top-level ledger then refuse later new calls. An
+uncapped top-level ledger can still admit them. The refusal throws
+`AgentCallError` with a message starting `BudgetUsageUnavailableError:`.
+
+An exhausted ledger refuses new calls with `BudgetExceededError`: once its
+closing allowance is spent where it has a closing reserve, and as soon as
+its ceiling is reached where it has none, since such a ledger never winds
+down (*Wind-down trigger*).
 
 `budgetSnapshot()` reports balances for explicit routes in its `per_route`
 map. Each entry reports `{spent, remaining,
@@ -4480,6 +4692,18 @@ Once `winding_down` is true, new agent calls are admitted against
 `closing_limit`. If `closing_limit - (spent + closing_reserved) <
 reservation`, the call is refused with `BudgetExceededError`.
 
+A ledger with no `reserved_closing_tokens`, or with a reserve of zero, has
+no closing partition and never winds down. No `wind_down` entry is written
+for it, `BudgetWindDownError` is never thrown for it, and a reading of it
+never shows `winding_down: true`. Once it is exhausted, each new call on it
+is refused with `BudgetExceededError` and recorded as a failed `agent_call`
+entry: on the top-level ledger when a per-call reservation no longer fits
+under `max_total_tokens`, and on a route's ledger when settled spend has
+reached that route's `max_total_tokens`. The rule is applied to each ledger
+separately. A route with no reserve of its own does not wind down on the
+top-level reserve, and a route with one winds down whether or not the
+top-level ledger has any.
+
 ### In-flight working calls after wind-down
 
 Working-partition calls admitted before wind-down that settle after it
@@ -4497,6 +4721,63 @@ Replay constructs `closing_limit` from
 reserved_closing_tokens + replayed_working_credit`, scanning the journal
 for completed agent-call token counts before the transition — not from
 the live `accounting.spent` counter.
+
+### Attempt attribution
+
+A call is dispatched as one or more attempts, each listed in the dispatch
+record's `attempts` with its cause (*Dispatch record*): `first`,
+`provider_fallback`, `after_interruption` or `after_provider_failure`. A
+budget admits and charges the attempt, not the call.
+
+- **Ledger.** An attempt belongs to the ledger for the route its own model
+  resolves to: that route's `per_route` ledger, or the fallback ledger where
+  the route has none. A declared fallback on another route belongs to that
+  route's ledger, and so does a re-dispatch made after the catalogue has
+  moved the call's model to another route.
+- **Admission.** An attempt on a ledger that has not yet admitted the call
+  is admitted afresh and can be refused. A re-dispatch on the route the
+  journal records for the call stands on the admission already recorded: it
+  is not refused, and it does not count again towards `max_agent_calls`.
+- **Partition.** An attempt is a working attempt or a closing attempt
+  according to whether its ledger was winding down when the ledger admitted
+  it, and it keeps that standing until it settles. A re-dispatch that stands
+  on a recorded admission has that admission's partition. A working attempt
+  that settles after the wind-down raises `closing_limit` by what it spent
+  (*In-flight working calls after wind-down*). A closing attempt's spend
+  counts against `closing_limit`. Spend is never credited to a working
+  allowance the attempt did not draw on.
+- **Charge.** The usage a provider reported for an attempt is charged once,
+  to the ledger and partition that admitted that attempt. A later attempt
+  adds to what earlier attempts were charged and replaces none of it, so a
+  call served by its fallback, or by a second dispatch, still carries what
+  its earlier attempts spent, each share on its own ledger.
+
+The charge does not depend on which attempt served the call or on how the
+call ended. A call that completed, failed, was cut short by the run's end,
+or whose completion could not be written to the journal charges the same
+tokens to the same ledgers, and a resumed run that rebuilds its ledgers from
+the journal arrives at the same charges.
+
+Usage a provider reported is known spend, whatever became of the attempt
+afterwards: an attempt that reported usage and then failed, was interrupted
+or gave way to a fallback is charged those tokens and leaves the ledger's
+count whole. A ledger loses count only where a provider request went out
+and reported no usage. It then counts that call in
+`usage_unavailable_calls`, once however many of the call's requests on that
+ledger went unreported, and a call with unreported requests on two ledgers
+is counted on each. A request that was never sent spent nothing and is a
+known zero.
+
+A declared fallback that its ledger refuses does not turn the call's failure
+into a budget error. The refusal can be an exhausted ledger or one whose
+usage is unavailable. The call fails with `AgentCallError`, and the message
+gives the requested model's provider failure first and the refusal after it,
+as it does when the fallback model is unavailable or itself fails. No
+`BudgetExceededError` or `BudgetWindDownError` reaches the script from a
+fallback's admission. The refusal latches no wind-down and writes no
+`wind_down` entry, and the first attempt's spend stays charged to the ledger
+that admitted it. A provider's failure is the worker's own and is never
+rewritten as budget exhaustion.
 
 ### Token accounting
 
@@ -4894,7 +5175,7 @@ never read as a call that made no provider request.
 | Variant | Fields | Meaning |
 |---|---|---|
 | `known` | `input_tokens`, `output_tokens` | The provider reported token counts. |
-| `recorded_spend` | `tokens`, `incomplete` | Recorded input and output tokens combined, including spend from the first attempt when a declared fallback succeeds. |
+| `recorded_spend` | `tokens`, `incomplete` | Recorded input and output tokens combined, summed over every attempt of the call. |
 | `unavailable` | `reason` | Usage is not known. |
 
 A failed or cut-short call reads one of three ways, and each is a different
@@ -4905,14 +5186,17 @@ fact:
   request or whose provider reported none spent, and is not an absent
   record.
 - `recorded_spend` with `incomplete: true`: part of the spend is known and
-  part went unreported, as when one of several attempts or rounds returned no
-  usage. `tokens` is a lower bound.
+  part went unreported, because a provider request in one of the call's
+  attempts or rounds reported no usage. `tokens` is a lower bound.
 - `unavailable` with reason `call_did_not_settle`: nothing of the spend was
   recorded. It is never read as zero.
 
-The ledger that admitted the call is charged `tokens` in the first two
-cases and counts the call in `usage_unavailable_calls` in the last two,
-where its whole spend is not known (*Per-route budgets*).
+`usage` is the call's own figure, over all its attempts. The ledgers are
+charged by attempt (*Attempt attribution*): each ledger is charged the part
+of `tokens` that the attempts it admitted reported, and counts the call in
+`usage_unavailable_calls` where one of those attempts sent a request that
+reported none. On a call whose attempts were admitted by different ledgers,
+no one ledger is charged the whole of `tokens`.
 
 `WorkflowUsageUnavailableReason` values: `provider_reported_no_usage` (the
 turn completed without token counts from the provider) and
@@ -4939,7 +5223,7 @@ turn completed without token counts from the provider) and
 
 | Field | Type | Notes |
 |---|---|---|
-| `started_at` | `DateTime<Utc>` | When the worker's dispatch window opened — captured between requesting and entering provider dispatch. |
+| `started_at` | `DateTime<Utc>` | The call's journal entry's `started_at`, set when `create_workflow_journal_intent` created the entry, before the worker runs; a re-executed unfinished entry keeps its existing time. |
 | `first_evidence_at` | `Option<DateTime<Utc>>` | When the first provider evidence arrived. `None` if the worker settled without producing any evidence (e.g. refused at admission or cut short before a response). |
 
 Liveness stamps are persisted at settlement and appear on the live run

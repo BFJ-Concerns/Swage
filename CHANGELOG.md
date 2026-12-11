@@ -4,6 +4,11 @@ All notable changes to Swage are documented in this file.
 
 ## Unreleased
 
+- `swage run` follows its submission without holding the conversation's
+  browser view. An approval link opens the conversation while the turn waits.
+- Stopping a turn during inbound admission returns the untouched inputs to
+  the front of the queue. The open conversation shows them waiting again.
+
 ### Added
 
 - A model takes its capabilities from what its provider's model listing
@@ -249,23 +254,64 @@ All notable changes to Swage are documented in this file.
 
 ### Changed
 
-- A data root made by release 0.0.2 opens under this release with its
-  stored data and configuration. While this release's schema is 0.0.2's,
-  the store is opened as it is; once it differs, the store is rebuilt in
-  this release's form with every row, rows a killed gateway left only in
-  its write-ahead log included. The new store is built beside the 0.0.2 one,
-  which is only read, and then replaces its rows in one transaction, so a
-  rebuild that fails leaves every byte of the 0.0.2 store, and a
-  replacement that fails or is cut off leaves every row 0.0.2 committed,
-  its log included. A release that ships 0.0.2's schema unchanged has its
-  stores carried the same way. A store whose schema is 0.0.1's, or one
-  no release shipped, as a build of main between releases or a later build
-  may write, is still refused, now before anything under the data root is
-  written: `swage gateway start` and `swage gateway restart` write no log
-  there, clear no runtime metadata and leave a running gateway running, and
-  the store and its files keep their bytes. The refusal names the release
-  whose schema the store has where it is a past release's, and says what to
-  do.
+- Every outbound TLS connection the gateway and the command line make —
+  provider calls, model listings, fetches, channels, deliveries, and the
+  command line's and a device's link to a gateway — offers post-quantum
+  key exchange first (X25519MLKEM768, then the other ML-KEM groups), P-384
+  and P-521 next, then X25519 and P-256. It asks the server to sign with
+  ML-DSA first and ECDSA on P-384 or P-521 next, verifies a certificate
+  chain signed with ML-DSA-44, -65 or -87, and offers cipher suites hashed
+  with SHA-384 before those hashed with SHA-256. A server that offers only
+  post-quantum cryptography now connects, and nothing that connected
+  before is refused; a server with no post-quantum key exchange takes one
+  more round trip to agree one. The command line's and a device's
+  WebSocket links use rustls instead of the system's OpenSSL, against the
+  same system roots, and building Swage no longer needs OpenSSL's headers.
+  Excepted from the contract's lines on cryptography: the desktop shell's
+  own connection to a gateway, which Electron's Chromium secures with key
+  exchange, suites and certificate verification Electron gives no way to
+  set.
+
+- A data root made by release 0.0.2 or 0.0.3, which shipped the same
+  schema, opens under this release with its stored data and configuration.
+  Its store is rebuilt in this release's form with every row, rows a
+  killed gateway left only in its write-ahead log included. The new store
+  is built beside the release's, which is only read, and then replaces its
+  rows in one transaction, so a rebuild that fails leaves every byte of
+  the release's store, and a replacement that fails or is cut off leaves
+  every row the release committed, its log included. A store whose schema
+  is 0.0.1's, or one no release shipped, as a build of main between
+  releases or a later build may write, is refused. The schema check may
+  use a temporary reading copy beside the database. It leaves the original
+  store files intact. On a schema refusal, `swage gateway start` and
+  `swage gateway restart` leave the log, runtime metadata and any running
+  gateway as they found them. The refusal names the schema where it can and
+  says what to do.
+- On upgrade from 0.0.2 or 0.0.3, a conversation's saved model alias is
+  kept as the catalogue key it names in its own scope, read from the
+  saved configuration. A known withdrawn listing key stays with its own
+  model. Workflow workers use the catalogue scope saved by their run.
+  A conversation whose choice cannot be matched asks for an explicit choice
+  before sending another turn. If the carry cannot read the configuration,
+  listings it needs or the existing managed-secret key, the start refuses
+  and leaves the store available for another attempt.
+- A conversation whose model has left the catalogue, because its
+  provider's listing dropped it or it was switched off, is no longer sent
+  on to the default model. The composer says the model is no longer
+  offered and waits for another to be chosen, and a message sent without
+  one is refused in words that name the model. An agent whose definition
+  chooses a model no longer offered is refused the same way, where a
+  conversation has no model of its own and when it is delegated to.
+- Swage keeps its automatic default in `model-listings.json` while the
+  model remains offered and chooses again when the listing drops it.
+  Settings identifies the automatic choice. Picking a model in Settings
+  makes it the owner's and writes the default and its model row to
+  `config.toml`. That choice stays offered if the listing omits it, says
+  it answers no chat or is unavailable. An older `config.toml` that still
+  names a default is read as the owner's choice. The startup log names
+  the default and where it came from.
+- The composer's model menu shows each model by the name its listing
+  gives it, as Settings does, and still chooses it by its catalogue key.
 - One start holds a data root at a time: `swage gateway start` holds it from
   its first read of the store until the gateway it starts stops, and a
   second start on the same root is refused as another gateway's. A store
@@ -275,26 +321,6 @@ All notable changes to Swage are documented in this file.
   failure. A restart through a systemd service waits for a gateway still
   rebuilding its store, however long that takes, rather than report a
   failure while it goes on.
-- A conversation whose model has left the catalogue, because its
-  provider's listing dropped it or it was switched off, is no longer sent
-  on to the default model. The composer says the model is no longer
-  offered and waits for another to be chosen, and a message sent without
-  one is refused in words that name the model. An agent whose definition
-  chooses a model no longer offered is refused the same way, where a
-  conversation has no model of its own and when it is delegated to.
-- A default model Swage chooses from a listing, on an install whose owner
-  has chosen none, is kept in `model-listings.json` rather than written to
-  `config.toml`, and is chosen again from what is still offered when the
-  listing drops it, and as the gateway starts where none is saved. Settings
-  says when the default is Swage's, and picking a model there, the one in
-  force included, makes it the owner's. A default the owner chose stays
-  offered whatever its listing says of it, so a root starts though
-  `model-listings.json` is lost or a listing calls the model one that
-  answers no chat; the start's log names the default and whose it is. A
-  save no longer writes the default model's provider as the default
-  provider unless the owner picked the default.
-- The composer's model menu shows each model by the name its listing
-  gives it, as Settings does, and still chooses it by its catalogue key.
 - The built-in browser offers three tools. `browser_act` handles clicks,
   typing, selections and scrolling alongside `browser_navigate` and
   `browser_snapshot`. Explicit grants and approval settings use
@@ -448,8 +474,10 @@ All notable changes to Swage are documented in this file.
   differs. The time to the second no longer opens the request each turn:
   each message a turn was sent carries the time the turn began, so the
   date survives compaction and trimming, and a workflow call retried on
-  its fallback model sends its own time. A platform notice, such as the
-  one a vetoed message leaves, carries none.
+  its fallback model sends its own time, as do the rounds it ran when it
+  was stopped before answering. A brief the platform sends as a turn's
+  input, such as the memory curator's, keeps its turn's time; a platform
+  notice, such as the one a vetoed message leaves, carries none.
 - A conversation carried on by another model sends a transcript that
   model's provider accepts. A tool call's id another provider would refuse
   is sent in a form it takes; a tool result reaches Anthropic and Gemini as
@@ -464,14 +492,22 @@ All notable changes to Swage are documented in this file.
   provider's turn reaches Gemini as a note that it was attached.
 - A local model's `<think>…</think>` block at the start of a reply is shown
   and kept as its reasoning, and no longer sent on as what it said, unless
-  the server gave the reply's reasoning in a field of its own. The block
-  goes back to the model that wrote it at the head of its reply, as the
-  server sent it, and a reply's first line keeps its indent.
+  the server gave the reply's reasoning in a field of its own before any of
+  the block had gone out as reasoning. Where a turn sends its model's
+  reasoning back on every request, the block goes back at the head of its
+  reply, as the server sent it, to the same model on the same provider, and
+  to no other; a reply's first line keeps its indent. A reply stopped
+  while the opening of its text was still being read keeps that text,
+  where it was left out.
 - A summary of earlier tool rounds is written by a model that has read the
   person's request those rounds answer. The summariser is told which of the
   messages it reads stays after the summary, and is no longer told that a
-  message it replaces stays; that message is kept by any later cut, and
-  a message that spells the summary request's tags marks nothing. A
+  message it replaces stays; a later cut keeps that message where it has
+  room for it beside the turn's own request, and the turn's own request
+  where it has not. A message that spells the summary request's tags marks
+  nothing. A cut never leaves the system messages alone, and a
+  conversation whose every user message is delivered material still opens
+  on one. A
   delegated agent's result, a platform notice, background handed to a
   delegated agent and the platform's own requests within a turn are never
   kept or marked in place of the person's request.
@@ -945,10 +981,10 @@ All notable changes to Swage are documented in this file.
   the store needs rebuilding, `swage gateway start` reports the rebuild and
   completes it before starting the gateway. The original store is read-only
   until the rebuild succeeds, so a failure or interruption leaves it intact.
-- **Unsupported data roots:** Swage refuses data roots made by 0.0.1 or by a
-  build of main between releases before writing anything under them. The
-  files, log and any running gateway are left untouched. The refusal
-  identifies the release that made the store and tells you what to do.
+- **Unsupported store schemas:** Swage refuses the 0.0.1 schema and any
+  schema this version does not recognise. It keeps the original store,
+  log and any running gateway intact. The refusal identifies the schema
+  where it can and tells you what to do.
 - **One gateway per data root:** only one start can hold a data root at a
   time. `swage gateway restart` checks the store before restarting a systemd
   service and waits for a gateway that is still rebuilding its store.

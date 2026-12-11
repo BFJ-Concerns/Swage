@@ -349,7 +349,7 @@ describe("MessageInput", () => {
 
     expect(store.startTurn).toHaveBeenCalledWith(
       "Use maximum effort",
-      "provider/model-a",
+      null,
       null,
       "max",
     );
@@ -387,6 +387,37 @@ describe("MessageInput", () => {
       null,
     );
     input.$destroy();
+  });
+
+  it("holds a draft when its explicitly chosen model leaves the catalogue", () => {
+    const store = makeStreamingStore();
+    const input = createClassComponent({
+      component: MessageInput, target: document.body, props: {
+        store, modelOptions: ["default", "picked"], selectedModelId: "default", switchedOffModels: [] as string[],
+        modelCatalogueReady: true,
+      },
+    });
+    try {
+      flushSync();
+      const picker = document.querySelector<HTMLSelectElement>('[aria-label="Model"]')!;
+      picker.value = "picked";
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+      flushSync();
+      input.$set({ modelOptions: ["default"], switchedOffModels: ["picked"] });
+      flushSync();
+      setTextareaValue("Keep this draft");
+      expect(document.querySelector(".model-guidance")?.textContent).toContain("picked is switched off in Settings");
+      const send = document.querySelector<HTMLButtonElement>(".action.send")!;
+      expect(send.disabled).toBe(true);
+      expect(store.startTurn).not.toHaveBeenCalled();
+      picker.value = "default";
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+      flushSync();
+      send.click();
+      expect(store.startTurn).toHaveBeenCalledWith("Keep this draft", "default", null, null);
+    } finally {
+      input.$destroy();
+    }
   });
 
   it("follows a changed session default while retaining a manual choice within that session", () => {

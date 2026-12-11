@@ -174,6 +174,9 @@ pub struct ConversationSummary {
     pub agent_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_model_id: Option<String>,
+    /// A previous release's model choice that could not be matched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unmatched_model_choice: Option<String>,
     pub created_at: DateTime<Utc>,
     pub last_activity: DateTime<Utc>,
     pub message_preview: Option<String>,
@@ -198,6 +201,9 @@ pub struct ConversationDetail {
     pub agent_display_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_model_id: Option<String>,
+    /// A previous release's model choice that could not be matched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unmatched_model_choice: Option<String>,
     /// How much the session asks before it acts.
     pub permission_preset: super::permission::PermissionPreset,
     pub created_at: DateTime<Utc>,

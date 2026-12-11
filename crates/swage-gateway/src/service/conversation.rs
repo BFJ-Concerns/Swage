@@ -8,9 +8,7 @@ use serde_json::Value as JsonValue;
 use swage_core::{GatewayError, Role, StorageError};
 use swage_storage::{
     SessionActivity, SessionListing,
-    model::{
-        NewAuditEvent, NewSession, NewThread, SessionOrigin, ThreadBranch, ThreadState, TurnState,
-    },
+    model::{NewAuditEvent, NewSession, SessionOrigin, ThreadBranch, ThreadState, TurnState},
     store::{Storage, TopicStore},
 };
 
@@ -339,20 +337,10 @@ impl ConversationService {
             agent_id,
             topic_id,
         )
-        .await
+        .await?
         {
-            Ok(Some(definition)) => {
-                crate::turn::apply_agent_definition(config, &definition.definition)
-            }
-            Ok(None) => config,
-            Err(error) => {
-                tracing::warn!(
-                    agent_id,
-                    %error,
-                    "failed to resolve the agent definition while selecting session defaults; using file config alone"
-                );
-                config
-            }
+            Some(definition) => crate::turn::apply_agent_definition(config, &definition.definition),
+            None => config,
         };
         Ok(Some(config))
     }
@@ -381,6 +369,18 @@ impl ConversationService {
         crate::permission_preset::settle(self.storage.as_ref(), session, default).await
     }
 
+    fn resolve_model_choice(
+        config: Option<&swage_config::ResolvedConfig>,
+        choice: Option<String>,
+    ) -> Result<Option<String>, GatewayError> {
+        match (config, choice) {
+            (Some(config), Some(choice)) => {
+                crate::turn::resolve_requested_turn_model(config, &choice).map(Some)
+            }
+            (_, choice) => Ok(choice),
+        }
+    }
+
     fn resolved_effort(
         config: Option<&swage_config::ResolvedConfig>,
         selected_model_id: Option<&str>,
@@ -388,9 +388,11 @@ impl ConversationService {
     ) -> Option<swage_protocol::client::settings::Effort> {
         requested.or_else(|| {
             let config = config?;
-            let selected_model_id = selected_model_id.unwrap_or(&config.models.default);
-            crate::turn::resolve_model_catalogue_entry(&config.models, selected_model_id)
-                .and_then(|(_, model)| config.model_default_effort(model))
+            config
+                .models
+                .entries
+                .get(selected_model_id?)
+                .and_then(|model| config.model_default_effort(model))
                 .map(|default| default.value)
         })
     }
@@ -432,43 +434,25 @@ impl ConversationService {
         let config = self
             .resolved_config(topic.id, &topic.location(), &agent_id)
             .await?;
+        let selected_model_id = Self::resolve_model_choice(config.as_ref(), selected_model_id)?;
         let effort = Self::resolved_effort(
             config.as_ref(),
             selected_model_id.as_deref(),
             request.effort,
         );
-        // The conversation keeps the model it starts on, as one in a topic
-        // does: the one asked for, else its agent's or the default.
-        let selected_model_id = selected_model_id.or_else(|| {
-            config
-                .as_ref()
-                .and_then(|config| normalise_selected_model_id(Some(config.models.default.clone())))
-        });
         let active_workspace_attachment_id = self.default_workspace_for_topic(topic.id).await?;
-        let mut session = self
+        let session = self
             .storage
-            .create_session(NewSession {
-                topic_id: topic.id,
-                agent_id: agent_id.clone(),
-                origin: swage_storage::SessionOrigin::Direct,
-                metadata: Self::effort_metadata(effort),
-                active_workspace_attachment_id,
-            })
-            .await?;
-        if let Some(selected_model_id) = selected_model_id {
-            session = self
-                .storage
-                .set_session_selected_model(session.id, Some(selected_model_id))
-                .await?;
-        }
-
-        // Create the conversation's root thread. Additional branch threads may
-        // be added later under the same session.
-        self.storage
-            .create(NewThread {
-                session_id: session.id,
-                agent_id,
-            })
+            .create_conversation_session(
+                NewSession {
+                    topic_id: topic.id,
+                    agent_id,
+                    origin: swage_storage::SessionOrigin::Direct,
+                    metadata: Self::effort_metadata(effort),
+                    active_workspace_attachment_id,
+                },
+                selected_model_id,
+            )
             .await?;
         let default = config
             .map(|config| config.permission_preset)
@@ -590,6 +574,7 @@ impl ConversationService {
             )
             .await?,
             selected_model_id: session.selected_model_id,
+            unmatched_model_choice: session.unmatched_model_choice,
             permission_preset,
             created_at: session.created_at,
             last_activity: session.updated_at,
@@ -706,42 +691,29 @@ impl ConversationService {
         let config = self
             .resolved_config(topic_id, &topic.location(), agent_id)
             .await?;
-        let selected_model_id = normalise_selected_model_id(selected_model_id);
+        let selected_model_id = Self::resolve_model_choice(
+            config.as_ref(),
+            normalise_selected_model_id(selected_model_id),
+        )?;
         let effort = if person_opened {
             Self::resolved_effort(config.as_ref(), selected_model_id.as_deref(), effort)
         } else {
             effort
         };
-        let selected_model_id = selected_model_id.or_else(|| {
-            config
-                .as_ref()
-                .and_then(|config| normalise_selected_model_id(Some(config.models.default.clone())))
-        });
         let active_workspace_attachment_id = self.default_workspace_for_topic(topic_id).await?;
 
-        let mut session = self
+        let session = self
             .storage
-            .create_session(NewSession {
-                topic_id,
-                agent_id: agent_id.to_string(),
-                origin,
-                metadata: Self::effort_metadata(effort),
-                active_workspace_attachment_id,
-            })
-            .await?;
-        if let Some(selected_model_id) = normalise_selected_model_id(selected_model_id) {
-            session = self
-                .storage
-                .set_session_selected_model(session.id, Some(selected_model_id))
-                .await?;
-        }
-
-        // Create the default thread for the new session.
-        self.storage
-            .create(NewThread {
-                session_id: session.id,
-                agent_id: agent_id.to_string(),
-            })
+            .create_conversation_session(
+                NewSession {
+                    topic_id,
+                    agent_id: agent_id.to_string(),
+                    origin,
+                    metadata: Self::effort_metadata(effort),
+                    active_workspace_attachment_id,
+                },
+                selected_model_id,
+            )
             .await?;
         let default = config
             .map(|config| config.permission_preset)
@@ -1025,6 +997,7 @@ fn conversation_summary(activity: SessionActivity) -> ConversationSummary {
         id: session.id,
         agent_id: session.agent_id,
         selected_model_id: session.selected_model_id,
+        unmatched_model_choice: session.unmatched_model_choice,
         created_at: session.created_at,
         last_activity: activity.last_activity,
         message_preview: activity.latest_message,
@@ -1156,10 +1129,8 @@ mod branch_tests {
         );
     }
 
-    /// A conversation opened without a model keeps the one it starts on,
-    /// so that the default changing later does not move it.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_conversation_opened_without_a_model_keeps_the_default_it_starts_on() {
+    async fn creation_keeps_only_an_explicit_model_as_its_canonical_key() {
         let storage = Arc::new(SqliteStorage::in_memory().expect("sqlite"));
         let root = tempfile::tempdir().expect("configuration root");
         let mut config = swage_config::ResolvedConfig::default();
@@ -1168,15 +1139,16 @@ mod branch_tests {
             "house".into(),
             swage_config::ModelEndpointConfig {
                 model_id: "house-wire".into(),
+                aliases: vec!["friendly".into(), "friendly".into()],
                 ..Default::default()
             },
         );
         let service = ConversationService::new(storage.clone(), storage.clone())
             .with_config(config, root.path().into());
         let general = service.create_conversation().await.unwrap();
-        assert_eq!(general.selected_model_id.as_deref(), Some("house"));
+        assert_eq!(general.selected_model_id, None);
         let chosen = service
-            .create_conversation_with_model(Some("house".into()))
+            .create_conversation_with_model(Some("friendly".into()))
             .await
             .unwrap();
         assert_eq!(chosen.selected_model_id.as_deref(), Some("house"));

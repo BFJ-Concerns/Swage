@@ -10,7 +10,7 @@ use swage_protocol::client::workflow::{
 };
 use swage_storage::{
     NewWorkflowJournalIntent, NewWorkflowRun, NewWorkflowScript, SessionStore, SqliteStorage,
-    Storage, TopicStore, WorkflowJournalRecord, WorkflowStore,
+    Storage, TopicStore, TurnStore, WorkflowJournalRecord, WorkflowStore,
 };
 use swage_workflow::{AgentCallRequest, AgentCallResult, journal_args_hash};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
@@ -34,8 +34,8 @@ use crate::workflow::resumption::resume_run;
 use crate::workflow::run_projection::get_run;
 use crate::workflow::start::{source_hash, start_inline_run, start_saved_run};
 use crate::workflow::test_support::{
-    ScriptedRecordingProvider, fallback_test_config, scripted_text_output,
-    scripted_text_output_with_usage, terminal_account_of, wait_for_terminal,
+    ScriptedRecordingProvider, dispatch_attempt, fallback_test_config, scripted_text_output,
+    scripted_text_output_with_usage, terminal_account_of, wait_for_terminal, worker_turn,
 };
 
 #[tokio::test]
@@ -52,9 +52,20 @@ async fn declared_model_fallback_keeps_explicit_route_unknown_usage_gate() {
         accounting: Arc::new(Mutex::new(accounting)),
     };
 
-    let explicit = admission.admit(Some("explicit")).await.unwrap_err();
+    let explicit = admission
+        .admit(Some("explicit"), &super::CallSpend::default(), None, None)
+        .await
+        .unwrap_err();
     assert!(explicit.to_string().contains("BudgetUsageUnavailableError"));
-    admission.admit(Some("unconfigured")).await.unwrap();
+    admission
+        .admit(
+            Some("unconfigured"),
+            &super::CallSpend::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
 }
 
 #[test]
@@ -1850,7 +1861,7 @@ async fn budget_snapshot_funds_the_following_closing_segment_from_the_reserve() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn terminal_budget_is_read_back_and_replayed_without_recomputation() {
+async fn finalisation_replaces_an_old_terminal_budget_reading() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");
     let provider = Arc::new(ScriptedRecordingProvider {
@@ -1906,9 +1917,8 @@ async fn terminal_budget_is_read_back_and_replayed_without_recomputation() {
     assert_eq!(terminal.result.as_ref().unwrap()["remaining"], 0);
     let terminal_id = terminal.id;
 
-    // The stored entry deliberately disagrees with the accounting that
-    // produced it. Replay must surface the durable audit reading rather
-    // than derive a replacement from its end-state counters.
+    // The stored entry deliberately disagrees with the engine. Finalisation
+    // must store the engine reading even when no new calls settled.
     storage
         .with_conn(move |connection| {
             connection.execute_batch(&format!(
@@ -1962,7 +1972,7 @@ async fn terminal_budget_is_read_back_and_replayed_without_recomputation() {
     assert!(matches!(
         replayed.result,
         Some(WorkflowJournalResult::TerminalBudget {
-            closing_remaining: Some(99),
+            closing_remaining: Some(0),
             ..
         })
     ));
@@ -4215,12 +4225,24 @@ impl swage_provider::LlmProvider for FixedUsageProvider {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_resumed_call_spends_the_route_that_serves_after_a_config_change() {
+async fn a_resumed_call_keeps_prior_spend_when_its_model_moves_to_another_route() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");
     let run_id = empty_journal_run(&storage, topic.id).await;
     let resumed_request = route_test_request("interrupted call", Some("alpha"));
     journal_routed_agent_call(&storage, run_id, 0, &resumed_request, "alpha-route", None).await;
+    // This attempt used the released journal shape, where admission was on
+    // the intent. It reported usage before the gateway went away.
+    let first = storage.list_workflow_journal(run_id).await.unwrap()[0].id;
+    let turn = worker_turn(&storage, topic.id, "interrupted call").await;
+    storage.update_tokens(turn, 3, 0).await.unwrap();
+    dispatch_attempt(
+        storage.as_ref(),
+        first,
+        swage_protocol::client::workflow::WorkflowAttemptCause::First,
+        turn,
+    )
+    .await;
     let budget: WorkflowBudget = serde_json::from_value(serde_json::json!({
         "max_concurrent_agent_calls": 1,
         "per_route": {
@@ -4251,7 +4273,7 @@ async fn a_resumed_call_spends_the_route_that_serves_after_a_config_change() {
         vec![],
         None,
         None,
-        budget,
+        budget.clone(),
         replay,
         Arc::new(AtomicU32::new(1)),
         Arc::default(),
@@ -4268,10 +4290,15 @@ async fn a_resumed_call_spends_the_route_that_serves_after_a_config_change() {
         reply: resumed_reply,
     })
     .expect("resumed command");
-    resumed_receive
+    let result = resumed_receive
         .await
         .expect("resumed reply")
         .expect("resumed result");
+    assert_eq!(result.usage.known_total(), Some(7));
+    let journal = storage.list_workflow_journal(run_id).await.unwrap();
+    let restored = terminal_budget_accounting_from_journal(&journal, &budget);
+    assert_eq!(restored.ledgers["alpha-route"].spent, 3);
+    assert_eq!(restored.ledgers["beta-route"].spent, 4);
     let (exhausted_reply, exhausted_receive) = oneshot::channel();
     tx.send(HostCommand::Agent {
         request: route_test_request("beyond the serving route ceiling", None),
@@ -4293,7 +4320,7 @@ async fn a_resumed_call_spends_the_route_that_serves_after_a_config_change() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_resumed_fallback_call_spends_the_route_that_served_it() {
+async fn a_resumed_fallback_leaves_unreported_usage_on_the_primary_route() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");
     let run_id = empty_journal_run(&storage, topic.id).await;
@@ -4364,7 +4391,7 @@ async fn a_resumed_fallback_call_spends_the_route_that_served_it() {
 
     let (next_reply, next_receive) = oneshot::channel();
     tx.send(HostCommand::Agent {
-        request: route_test_request("the serving route has incomplete usage", Some("fallback")),
+        request: route_test_request("the serving route is exhausted", Some("fallback")),
         resolved_working_directory: None,
         cancellation: CancellationToken::new(),
         reply: next_reply,
@@ -4374,9 +4401,9 @@ async fn a_resumed_fallback_call_spends_the_route_that_served_it() {
         next_receive
             .await
             .expect("next reply")
-            .expect_err("the failed first attempt makes the serving route incomplete")
+            .expect_err("fallback spend reaches the serving route ceiling")
             .to_string(),
-        "BudgetUsageUnavailableError: token usage unavailable for 1 call(s)"
+        "BudgetExceededError: token limit reached"
     );
     drop(tx);
     task.await.expect("host task");
@@ -5057,7 +5084,7 @@ async fn unavailable_usage_closes_only_its_configured_route() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn failed_route_spend_is_partial_and_stops_only_its_ledger_on_run_and_replay() {
+async fn reported_failure_spend_leaves_the_route_usable_on_run_and_replay() {
     let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
     let topic = storage.general_scope().await.expect("topic");
     let provider = Arc::new(ScriptedRecordingProvider {
@@ -5072,6 +5099,7 @@ async fn failed_route_spend_is_partial_and_stops_only_its_ledger_on_run_and_repl
                         message: "pinned failed".into(),
                     },
                 ],
+                scripted_text_output_with_usage("same route", 1, 0),
                 scripted_text_output_with_usage("shared answer", 2, 1),
             ]
             .into(),
@@ -5099,37 +5127,35 @@ async fn failed_route_spend_is_partial_and_stops_only_its_ledger_on_run_and_repl
         ..Default::default()
     };
     let Json(started) = start_inline_run(
-        State(state.clone()), Path(topic.id),
+        State(state.clone()),
+        Path(topic.id),
         Json(StartInlineWorkflowRunRequest {
             source: r#"
                 const routed = { agent: "gateway", model: "pinned" };
                 try { await agent("failure", routed); } catch (_) {}
-                let refusal;
-                try { await agent("must refuse", routed); } catch (error) { refusal = String(error); }
+                const next = await agent("same route remains usable", routed);
                 await agent("other ledger", { agent: "gateway", model: "fallback" });
-                return { refusal, remaining: budget.remaining(), snapshot: await budgetSnapshot() };
-            "#.into(),
+                return { next, remaining: budget.remaining(), snapshot: await budgetSnapshot() };
+            "#
+            .into(),
             args: Value::Null,
             budget: Some(budget.clone()),
         }),
-    ).await.expect("start");
+    )
+    .await
+    .expect("start");
     wait_for_terminal(&state, started.id).await;
 
     let run = storage.get_workflow_run(started.id).await.unwrap().unwrap();
     assert_eq!(run.state, "completed", "{:?}", run.error_message);
     let output = run.final_output.unwrap();
-    assert!(
-        output["refusal"]
-            .as_str()
-            .unwrap()
-            .contains("BudgetUsageUnavailableError")
-    );
+    assert_eq!(output["next"], "same route");
     assert_eq!(output["remaining"], 97);
     let routed = &output["snapshot"]["per_route"]["primary-route"];
-    assert_eq!(routed["spent"], 4);
-    assert_eq!(routed["remaining"], Value::Null);
-    assert_eq!(routed["closing_remaining"], Value::Null);
-    assert_eq!(routed["usage_unavailable_calls"], 1);
+    assert_eq!(routed["spent"], 5);
+    assert_eq!(routed["remaining"], 15);
+    assert_eq!(routed["closing_remaining"], 5);
+    assert_eq!(routed["usage_unavailable_calls"], 0);
     let journal = storage.list_workflow_journal(started.id).await.unwrap();
     assert_eq!(
         journal
@@ -5146,5 +5172,5 @@ async fn failed_route_spend_is_partial_and_stops_only_its_ledger_on_run_and_repl
         terminal_budget_reading(&accounting, &budget)["per_route"]["primary-route"],
         *routed
     );
-    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+    assert_eq!(provider.requests.lock().unwrap().len(), 3);
 }

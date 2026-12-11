@@ -71,14 +71,14 @@ with [rustup](https://rustup.rs/) (the version is pinned by
 `rust-toolchain.toml`) and **Node 24 with npm**. The frontend dependencies
 support Node 22 from **22.13.0**, or **24 and later**; Node 24 is recommended.
 
-Building needs a C toolchain, `pkg-config`, and OpenSSL development headers.
+Building needs a C toolchain and `pkg-config`.
 The per-turn sandbox needs
 [bubblewrap](https://github.com/containers/bubblewrap). On Debian/Ubuntu,
 install these packages, plus Git for cloning the repository and curl for fetching V8:
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y build-essential pkg-config libssl-dev bubblewrap git curl ca-certificates
+sudo apt-get install -y build-essential pkg-config bubblewrap git curl ca-certificates
 ```
 
 Clone the repository, build the binary, and add its directory to this
@@ -134,11 +134,12 @@ Open `http://localhost:5173`, then **Settings → Providers**:
    and stored credential indicator. Settings stores an encrypted governed
    secret and writes `api_key_secret_ref`; no key export is needed.
 3. Once the provider is saved, Swage reads its model listing and offers
-   every model it names, each with an **Offered** switch; an install with
-   no default model takes the first of them by ID. Choose **Read listing**
-   to read it again.
+   every chat model it names, each with an **Offered** switch. Until you
+   choose a default, Swage uses the first offered model by key and Settings
+   says so. Choose **Read listing** to read the listing again.
    Where the provider serves no listing, enter a model ID it serves beside
-   **Add model**. Choose **Use** on a model's row to make it the default
+   **Add model**. Choose **Use** on a model's row to make it the default,
+   or pick the model under **Default model** to keep the one Swage chose,
    and wait for autosave confirmation.
 
 Provider and model changes saved here apply to new turns without a gateway
@@ -189,7 +190,16 @@ The CLI finds the running gateway through a metadata file: under
 the same environment you started with. When
 the gateway is the main process of a systemd service, `gateway restart`
 restarts that service and waits for the new process to answer its health
-endpoint. `swage generate-completion bash` (or `zsh`/`fish`) prints a shell
+endpoint. Where it can read the service's data root, it first checks that
+this build opens the store there, and leaves the service running if not;
+and it waits longer while the restarted gateway carries its store forward.
+
+When the store was made by an earlier release this build carries forward
+from and needs rebuilding (see [Where things live](#where-things-live)),
+`gateway start` says on its error output that it is carrying the store
+forward, rebuilds it, says when it has, and only then starts the gateway.
+
+`swage generate-completion bash` (or `zsh`/`fish`) prints a shell
 completion script.
 
 ### Credentials
@@ -207,8 +217,9 @@ Per-turn sandboxing is on by default. Sandbox-eligible tool calls run under
 bubblewrap, with Landlock restrictions on kernels that support it. Tools
 that need live gateway state run in the gateway process for local sessions.
 Sessions targeting a remote device use that device's execution path. If
-sandbox setup fails, an attended turn asks whether to continue without the
-sandbox. An unattended turn fails and reports the cause. `sandbox.allow_degraded_execution = true`
+sandbox setup fails, an attended turn under the Workspace preset asks
+whether to continue without the sandbox. Any other turn fails and reports
+the cause. `sandbox.allow_degraded_execution = true`
 skips that approval.
 
 To run a topic without the sandbox, set this in its `config.toml`; its turns
@@ -279,9 +290,9 @@ order. The data root contains:
   build's form with all its rows: the new store is built beside the
   release's, which is only read, and then replaces its rows in one
   transaction, so a rebuild that fails or is cut off leaves the release's
-  rows as they were. Any other store is refused before anything under the data root
-  is written, and the refusal says whose schema the store has, as far as
-  this build knows, and what to do. One gateway, or one start, holds a data
+  rows as they were. Any other store is refused and left as it was, with
+  the gateway's log and any running gateway, and the refusal says whose
+  schema the store has, as far as this build knows, and what to do. One gateway, or one start, holds a data
   root at a time.
 
 Configuration cascades Global → Topic → Agent; the more specific level
@@ -309,6 +320,67 @@ network such as a LAN or a tailnet. The host firewall must also allow the port
 before other machines can connect. [Pairing beyond
 loopback](docs/interfaces-and-tooling.md#pairing-beyond-loopback) covers each
 client and how the gate can be relaxed.
+
+### Running in a container
+
+The per-turn sandbox is what keeps an agent's commands away from the
+gateway's own data root, where its secret key, store and configuration
+live: inside the sandbox the data root reads as empty. A container does not
+take its place. A container shields the host, but an agent's commands run
+as the gateway's user inside it, beside the mounted data root.
+
+The sandbox starts bubblewrap with every namespace unshared, which a
+container commonly does not permit; the gateway then reports at start that
+the machine cannot sandbox. Prefer giving the container what bubblewrap
+needs, chiefly permission to create user namespaces, which a container
+runtime's default security profile commonly withholds; the report at start
+says whether the sandbox can run.
+
+Where it cannot, `enabled = false` under `[sandbox]` switches it off, and
+each turn's record then says so (`sandbox_disabled`). Commands an agent runs
+can then read and change everything in the data root, and under the default
+grants nothing asks before they run, so content an agent reads, such as a
+web page or a repository, could steer those commands. Close that path in
+one of three ways:
+
+- make the install's default preset read-only (`permission_preset =
+  "read_only"` at the top level of `config.toml`), which refuses every
+  command;
+- deny the code tools, `shell` and `python_execute`, under
+  `[tools]`;
+- or put them under review there, as in the example below. A review
+  pauses a call only in a session someone attends, though: a turn nobody
+  attends, or one that skips questions, runs the call without asking.
+
+The rest of the setup:
+
+- **One data root on a volume.** Point `SWAGE_HOME` at a directory on a
+  mounted volume. The store, `config.toml`, the log and, with `SWAGE_HOME`
+  set, the runtime metadata under `run/` all live there.
+- **Bound inside, published to loopback.** Bind the gateway to every
+  address inside the container and publish its port to the host's loopback
+  alone, for example `-p 127.0.0.1:3000:3000`.
+- **The access gate relaxed.** The gate exempts only a request from
+  loopback or from the one address the gateway is bound to, and bound to
+  `0.0.0.0` there is no such address. A request through a published port
+  arrives from the container network, typically its gateway address, so
+  the gate treats it as coming from another machine. With the port
+  published to the host's loopback alone, set `access = "off"` under
+  `[server]`; otherwise pair each client as for any network gateway.
+
+```toml
+[server]
+host = "0.0.0.0"
+port = 3000
+access = "off"
+
+# Only where the container cannot host the sandbox:
+[sandbox]
+enabled = false
+
+[tools]
+require_approval = ["shell", "python_execute"]
+```
 
 ### A second, isolated instance
 

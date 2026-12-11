@@ -19,7 +19,7 @@ use swage_storage::model::{WorkflowCutShortSettlement, WorkflowRunFinalisation};
 use swage_storage::{NewAuditEvent, Storage, WorkflowJournalRecord};
 use uuid::Uuid;
 
-use super::budget::{terminal_budget_intent, terminal_reading_with_settlements};
+use super::budget::{AttemptAdmission, terminal_budget_intent, terminal_reading_with_settlements};
 
 use super::cancellation::recorded_cancellation;
 use super::journal::{
@@ -283,7 +283,8 @@ pub(super) async fn finalise_workflow_run(
     let mut metadata = HashMap::new();
     if termination.is_some() {
         for entry in journal.iter().filter(|entry| entry.status == "started") {
-            if let Some(details) = cut_short_worker_metadata(storage, entry).await {
+            if let Some(details) = cut_short_worker_metadata(storage, entry, &journal, budget).await
+            {
                 metadata.insert(entry.id, details);
             }
         }
@@ -374,16 +375,19 @@ pub(super) async fn account_for_interrupted_run(
 pub(super) async fn cut_short_worker_metadata(
     storage: &dyn Storage,
     entry: &WorkflowJournalRecord,
+    journal: &[WorkflowJournalRecord],
+    budget: &WorkflowBudget,
 ) -> Option<serde_json::Value> {
     if entry.kind != "agent_call" {
         return None;
     }
-    let spend = super::journal::failed_worker_spend(storage, entry).await;
+    let legacy = AttemptAdmission::legacy(entry, journal, budget);
+    let spend = super::journal::worker_call_spend(storage, entry, &legacy).await;
     let mut metadata = entry
         .terminal_metadata
         .clone()
         .unwrap_or_else(|| serde_json::json!({}));
-    metadata["failed_call_spend"] = serde_json::json!(spend);
+    super::journal::record_worker_spend(&mut metadata, &spend);
     Some(metadata)
 }
 

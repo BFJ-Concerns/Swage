@@ -234,6 +234,7 @@ export interface StreamingStoreOptions {
       queued: import("../protocol/QueuedMessageView").QueuedMessageView,
       conversationId: string,
     ): void;
+    restoreQueuedMessages?: ConversationStore["restoreQueuedMessages"];
     /** The held messages became the next turn's input. */
     clearQueuedMessages?(conversationId: string, queuedIds: string[]): void;
   };
@@ -878,6 +879,10 @@ export function createStreamingStore(
           if (event.queued.client_id && stream.pendingRequest?.message.client_id === event.queued.client_id) {
             stream.pendingRequest.queued = true;
           }
+          break;
+
+        case "queue_restored":
+          options?.conversationStore?.restoreQueuedMessages?.(event.inputs, event.session_id);
           break;
 
         case "queue_drained":

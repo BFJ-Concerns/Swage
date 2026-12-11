@@ -421,10 +421,10 @@ async fn blocked_inbound_hook_marks_turn_failed_and_clears_active_turn() {
 }
 
 #[tokio::test]
-async fn terminal_state_write_failure_still_clears_active_turn() {
+async fn terminal_write_failure_retains_ownership_until_settlement() {
     let storage = Arc::new(MockStorage::new());
     storage.fail_turn_state_writes();
-    let (mut state, session_id) = make_state_with_storage(vec![], storage).await;
+    let (mut state, session_id) = make_state_with_storage(vec![], storage.clone()).await;
     let mut hook_registry = HookRegistry::new();
     hook_registry.register(HookRegistration::new(Arc::new(BlockInboundHook)));
     state.hook_registry = Some(Arc::new(hook_registry));
@@ -447,9 +447,32 @@ async fn terminal_state_write_failure_still_clears_active_turn() {
             .to_string()
             .contains("injected turn state write failure")
     );
+    assert!(state.session_is_occupied(session_id).await);
+    storage.allow_turn_state_writes();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while state.session_is_occupied(session_id).await {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("settlement should release the restored store's turn");
+    let thread = state
+        .storage
+        .list_by_session(session_id)
+        .await
+        .unwrap()
+        .remove(0);
+    let turn = state
+        .storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(turn.state, TurnState::Failed);
     assert!(
-        !state.session_is_occupied(session_id).await,
-        "terminal-state persistence failure must release the turn guard"
+        turn.failure_message
+            .unwrap()
+            .contains("BeforeInbound hook blocked")
     );
 }
 
@@ -656,6 +679,69 @@ async fn session_variable_read_failure_clears_active_turn() {
     let turns = state.storage.list_turns_by_thread(thread.id).await.unwrap();
     assert_eq!(turns[0].state, TurnState::Failed);
     assert_subsequent_turn_is_not_blocked(&state, session_id).await;
+}
+
+#[tokio::test]
+async fn failed_construction_is_only_announced_after_storage_recovers() {
+    let storage = Arc::new(MockStorage::new());
+    storage.fail_turn_state_writes();
+    let (state, session_id) = make_state_with_storage(Vec::new(), Arc::clone(&storage)).await;
+    let thread = crate::thread_selection::resolve_thread_for_session(
+        state.storage.as_ref(),
+        session_id,
+        None,
+    )
+    .await
+    .unwrap();
+    let (listener, mut events) = mpsc::unbounded_channel();
+    state.listen_to_session(session_id, listener).await;
+    let input = TurnInput::text("invalid configuration");
+    let Ok((turn, owner)) =
+        crate::turn::claim_person_turn(&state, session_id, Some(thread.id), &input).await
+    else {
+        panic!("the submitted turn should be admitted")
+    };
+    let id = turn.id;
+    let relay = crate::turn_queue::deliver_turn_to_session(&state, session_id, id).await;
+    let result = crate::turn::process_turn_with_existing_turn(
+        &state,
+        session_id,
+        Some(thread.id),
+        input,
+        relay,
+        Arc::new(Mutex::new(SubscriptionState::for_session_relay())),
+        Some(serde_json::json!({"type":17})),
+        None,
+        None,
+        crate::turn::TurnAuthority::Owned(owner),
+        TurnAttendance::Attended,
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(
+        storage.get_turn(id).await.unwrap().unwrap().state,
+        TurnState::Pending
+    );
+    assert!(
+        !std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+            event,
+            ServerEvent::Error { .. } | ServerEvent::TurnFailed { .. }
+        ))
+    );
+    storage.allow_turn_state_writes();
+    tokio::time::timeout(crate::test_support::HANG_BOUND, async {
+        loop {
+            if let ServerEvent::TurnFailed { message, .. } = events.recv().await.unwrap() {
+                let recorded = storage.get_turn(id).await.unwrap().unwrap();
+                assert_eq!(recorded.state, TurnState::Failed);
+                assert_eq!(recorded.failure_message.as_deref(), Some(message.as_str()));
+                assert!(!message.contains("injected"));
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the view sees the failure after recovery");
 }
 
 #[tokio::test]

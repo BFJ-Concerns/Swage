@@ -91,6 +91,9 @@ pub struct AppState {
     /// Resolved configuration (server, provider, workspace, etc.).
     pub config: ResolvedConfig,
     /// Drained-turn relays keyed by turn, settled before releasing their session.
+    /// Orders queue writes and their announcements against the durable take.
+    pub(crate) queue_arrivals: Arc<AsyncMutex<()>>,
+    pub(crate) turn_followers: Arc<crate::websocket::turn_follow::TurnFollowers>,
     pub(crate) turn_event_deliveries: Arc<AsyncMutex<crate::turn_queue::TurnEventDeliveries>>,
     /// The session claim held from the pending turn's creation through terminal delivery.
     pub(crate) turn_ownership: Arc<crate::turn::ownership::TurnOwnership>,
@@ -143,6 +146,9 @@ pub struct AppState {
     /// Whether graceful shutdown has begun cancelling active turns. Process
     /// signals reach that cleanup without signalling the HTTP shutdown token.
     pub(crate) turn_shutdown_started: Arc<AtomicBool>,
+
+    /// Workspace operations that finish after a dropped HTTP request.
+    pub(crate) workspace_changes: tokio_util::task::TaskTracker,
 
     /// Waiting gates retain their slot while a decision is being recorded.
     /// The sender is claimed under the map lock; an empty slot means another
@@ -229,6 +235,12 @@ pub struct PairingCodeRecord {
 }
 
 impl AppState {
+    /// Drain admitted workspace changes after HTTP handlers have exited.
+    pub(crate) async fn drain_workspace_changes(&self) {
+        self.workspace_changes.close();
+        self.workspace_changes.wait().await;
+    }
+
     /// Worktrees that must survive startup recovery for replay or integration.
     pub(crate) async fn worktree_recovery_claims(
         &self,
@@ -378,6 +390,8 @@ impl AppState {
                 "voice is unavailable for the configured runtime",
             )))),
             config: config.clone(),
+            queue_arrivals: Arc::default(),
+            turn_followers: Arc::default(),
             turn_event_deliveries: Arc::new(AsyncMutex::new(HashMap::new())),
             turn_ownership: Arc::default(),
             child_turn_ends: Arc::default(),
@@ -392,6 +406,7 @@ impl AppState {
             broadcast,
             shutdown_signal: CancellationToken::new(),
             turn_shutdown_started: Arc::new(AtomicBool::new(false)),
+            workspace_changes: tokio_util::task::TaskTracker::new(),
             approval_channels: Arc::new(Mutex::new(HashMap::new())),
             hook_registry,
             plugin_invocations: Default::default(),
