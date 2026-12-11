@@ -636,16 +636,6 @@ impl DelegationExecutor {
             }
         };
 
-        if let Some(observe_end) = observe_end {
-            match self.storage.get_turn(turn_id).await {
-                Ok(Some(turn)) => observe_end(turn.state).await,
-                Ok(None) => tracing::warn!(%turn_id, "delegated turn missing at its ending"),
-                Err(error) => {
-                    tracing::warn!(%turn_id, %error, "could not read delegated turn ending")
-                }
-            }
-        }
-
         // 6. Create Result or failure message — only the payload differs.
         //    Both name the child that produced them, so the delegating side
         //    can come back to this child later and the record says which
@@ -670,6 +660,10 @@ impl DelegationExecutor {
             },
         };
 
+        // The Result is written before the child's `turn_end` hooks are told,
+        // so the child's ending reaches its parent as soon as its turn is
+        // recorded ended, however long those hooks take.
+        let settled = async {
         match result {
             Ok(outbound) => {
                 // The child's agent kept its structured output before it
@@ -770,6 +764,19 @@ impl DelegationExecutor {
                 Ok(result_msg)
             }
         }
+        }
+        .await;
+
+        if let Some(observe_end) = observe_end {
+            match self.storage.get_turn(turn_id).await {
+                Ok(Some(turn)) => observe_end(turn.state).await,
+                Ok(None) => tracing::warn!(%turn_id, "delegated turn missing at its ending"),
+                Err(error) => {
+                    tracing::warn!(%turn_id, %error, "could not read delegated turn ending")
+                }
+            }
+        }
+        settled
     }
 }
 
