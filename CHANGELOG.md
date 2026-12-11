@@ -261,6 +261,24 @@ All notable changes to Swage are documented in this file.
 
 ### Changed
 
+- Every outbound TLS connection the gateway and the command line make —
+  provider calls, model listings, fetches, channels, deliveries, and the
+  command line's and a device's link to a gateway — offers post-quantum
+  key exchange first (X25519MLKEM768, then the other ML-KEM groups), P-384
+  and P-521 next, then X25519 and P-256. It asks the server to sign with
+  ML-DSA first and ECDSA on P-384 or P-521 next, verifies a certificate
+  chain signed with ML-DSA-44, -65 or -87, and offers cipher suites hashed
+  with SHA-384 before those hashed with SHA-256. A server that offers only
+  post-quantum cryptography now connects, and nothing that connected
+  before is refused; a server with no post-quantum key exchange takes one
+  more round trip to agree one. The command line's and a device's
+  WebSocket links use rustls instead of the system's OpenSSL, against the
+  same system roots, and building Swage no longer needs OpenSSL's headers.
+  Excepted from the contract's lines on cryptography: the desktop shell's
+  own connection to a gateway, which Electron's Chromium secures with key
+  exchange, suites and certificate verification Electron gives no way to
+  set.
+
 - A data root made by release 0.0.2 or 0.0.3, which shipped the same
   schema, opens under this release with its stored data and configuration.
   Its store is rebuilt in this release's form with every row, rows a
@@ -270,17 +288,20 @@ All notable changes to Swage are documented in this file.
   the release's store, and a replacement that fails or is cut off leaves
   every row the release committed, its log included. A store whose schema
   is 0.0.1's, or one no release shipped, as a build of main between
-  releases or a later build may write, is still refused, now before
-  anything under the data root is written: `swage gateway start` and
-  `swage gateway restart` write no log there, clear no runtime metadata
-  and leave a running gateway running, and the store and its files keep
-  their bytes. The refusal names the release whose schema the store has
-  where it is a past release's, and says what to do.
+  releases or a later build may write, is refused. The schema check may
+  use a temporary reading copy beside the database. It leaves the original
+  store files intact. On a schema refusal, `swage gateway start` and
+  `swage gateway restart` leave the log, runtime metadata and any running
+  gateway as they found them. The refusal names the schema where it can and
+  says what to do.
 - On upgrade from 0.0.2 or 0.0.3, a conversation's saved model alias is
   kept as the catalogue key it names in its own scope, read from the
-  configuration the release left. If the alias cannot be matched to one
-  model, the conversation asks for an explicit choice before sending
-  another turn.
+  saved configuration. A known withdrawn listing key stays with its own
+  model. Workflow workers use the catalogue scope saved by their run.
+  A conversation whose choice cannot be matched asks for an explicit choice
+  before sending another turn. If the carry cannot read the configuration,
+  listings it needs or the existing managed-secret key, the start refuses
+  and leaves the store available for another attempt.
 - A conversation whose model has left the catalogue, because its
   provider's listing dropped it or it was switched off, is no longer sent
   on to the default model. The composer says the model is no longer
@@ -288,17 +309,14 @@ All notable changes to Swage are documented in this file.
   one is refused in words that name the model. An agent whose definition
   chooses a model no longer offered is refused the same way, where a
   conversation has no model of its own and when it is delegated to.
-- A default model Swage chooses from a listing, on an install whose owner
-  has chosen none, is kept in `model-listings.json` rather than written to
-  `config.toml`, and is chosen again from what is still offered when the
-  listing drops it, and as the gateway starts where none is saved. Settings
-  says when the default is Swage's, and picking a model there, the one in
-  force included, makes it the owner's. A default the owner chose stays
-  offered whatever its listing says of it, so a root starts though
-  `model-listings.json` is lost or a listing calls the model one that
-  answers no chat; the start's log names the default and whose it is. A
-  save no longer writes the default model's provider as the default
-  provider unless the owner picked the default.
+- Swage keeps its automatic default in `model-listings.json` while the
+  model remains offered and chooses again when the listing drops it.
+  Settings identifies the automatic choice. Picking a model in Settings
+  makes it the owner's and writes the default and its model row to
+  `config.toml`. That choice stays offered if the listing omits it, says
+  it answers no chat or is unavailable. An older `config.toml` that still
+  names a default is read as the owner's choice. The startup log names
+  the default and where it came from.
 - The composer's model menu shows each model by the name its listing
   gives it, as Settings does, and still chooses it by its catalogue key.
 - One start holds a data root at a time: `swage gateway start` holds it from
@@ -385,6 +403,41 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
+- A workflow run's Stop always ends the run. A Stop that arrives while the
+  run is parking ends it rather than leaving it parked to wake later; one
+  that arrives after the script returned, while its workers finish, is
+  accepted and halts them; and an interrupted run can be stopped before it
+  resumes. A parent's Stop ends a composed child that is parked, and a
+  parent now waits for a parked child instead of failing. A composed child
+  whose parent has ended is never woken or resumed, even where stopping it
+  could not be written.
+- A workflow run's ending, its terminal account, its last budget reading
+  and the audit event of what ended it are written together or not at all.
+  An ending that fails to write is written again until it succeeds, keeping
+  the result or error the script reached, and open views are told while it
+  waits; the outcome is also recorded on its own, so a gateway that stops
+  before the ending is written writes that same ending at its next start
+  rather than running the script again. A Stop
+  that reached a run after its script returned is recorded apart from a
+  cancellation, so such a run keeps the result it returned. A composed child
+  whose parent was stopped, during its drain or before, is ended rather
+  than resumed even before the parent's own ending is written, a parked child is ended once its parent
+  ends whether or not its wake is due, and a child stopped by its parent
+  names the parent in its account even where recording the Stop failed.
+- A workflow run whose caller goes away while it is starting, or while it
+  is being cancelled, still starts or is still cancelled in full. A launch
+  that fails before its engine starts ends the run as failed rather than
+  leaving it running; a resume that fails that way returns the run to
+  interrupted for the next attempt, without writing an account for it, and
+  keeps trying that return while it fails to write.
+- A workflow script that failed on its own keeps its failure when the
+  gateway begins stopping at that moment, rather than being run again at
+  the next start.
+- Work a workflow run's script left behind — a composed child, a gate's
+  evaluation, a wait on an event or a decision — finishes before the run's
+  ending is written, so it can no longer discard that ending.
+- A workflow that throws after a budget snapshot began its wind-down is
+  recorded as wound down, as one whose wind-down a refused call began is.
 - A read of a provider's listing no longer rewrites `config.toml`: a
   comment, or an edit made by hand and not yet restarted into, is kept.
   A save that changes nothing the file holds leaves it as it is.
@@ -935,10 +988,10 @@ All notable changes to Swage are documented in this file.
   the store needs rebuilding, `swage gateway start` reports the rebuild and
   completes it before starting the gateway. The original store is read-only
   until the rebuild succeeds, so a failure or interruption leaves it intact.
-- **Unsupported data roots:** Swage refuses data roots made by 0.0.1 or by a
-  build of main between releases before writing anything under them. The
-  files, log and any running gateway are left untouched. The refusal
-  identifies the release that made the store and tells you what to do.
+- **Unsupported store schemas:** Swage refuses the 0.0.1 schema and any
+  schema this version does not recognise. It keeps the original store,
+  log and any running gateway intact. The refusal identifies the schema
+  where it can and tells you what to do.
 - **One gateway per data root:** only one start can hold a data root at a
   time. `swage gateway restart` checks the store before restarting a systemd
   service and waits for a gateway that is still rebuilding its store.

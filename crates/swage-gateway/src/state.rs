@@ -123,12 +123,13 @@ pub struct AppState {
     pub(crate) child_turn_ends: Arc<crate::turn::ChildTurnEnds>,
     pub(crate) session_authority: Arc<crate::session_authority::SessionAuthority>,
     /// Detached workflow runs addressable by run id for cancellation.
-    pub active_workflow_runs: Arc<AsyncMutex<HashMap<Uuid, CancellationToken>>>,
+    pub(crate) active_workflow_runs:
+        Arc<AsyncMutex<HashMap<Uuid, crate::workflow::ActiveWorkflowRun>>>,
     /// Fired once when graceful shutdown begins. Every run's engine halt is
     /// a child of it, so the gateway stopping halts each engine at once and
     /// leaves the run, and the journal entries it caught in flight, for the
-    /// next start to resume, as a hard stop does. A person's Stop cancels a
-    /// run through its own token in `active_workflow_runs` instead.
+    /// next start to resume, as a hard stop does. A person's Stop reaches a
+    /// run through its generation in `active_workflow_runs` instead.
     pub(crate) workflow_shutdown: CancellationToken,
     /// In-memory liveness evidence for workflow workers which have not yet
     /// written their terminal journal result.
