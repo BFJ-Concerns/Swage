@@ -963,6 +963,42 @@ mod tests {
         assert_eq!(stream_call_count.load(Ordering::SeqCst), 3);
     }
 
+    #[tokio::test]
+    async fn a_dropped_half_open_stream_releases_its_probe() {
+        let provider = MockStreamProvider::new(vec![
+            vec![StreamChunk::Error {
+                message: "lost".into(),
+            }],
+            vec![StreamChunk::Delta {
+                content: "partial".into(),
+            }],
+            vec![StreamChunk::Done {
+                finish_reason: Some(FinishReason::Stop),
+            }],
+        ]);
+        let breaker = CircuitBreakerProvider::new(Box::new(provider), tight_config(1));
+        let request = test_request();
+        assert!(matches!(
+            breaker.stream(request.clone()).next().await,
+            Some(StreamChunk::Error { .. })
+        ));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let mut probe = breaker.stream(request.clone());
+        assert!(matches!(
+            probe.next().await,
+            Some(StreamChunk::Delta { .. })
+        ));
+        assert!(matches!(
+            breaker.stream(request.clone()).next().await,
+            Some(StreamChunk::Error { .. })
+        ));
+        drop(probe);
+        assert!(matches!(
+            breaker.stream(request).next().await,
+            Some(StreamChunk::Done { .. })
+        ));
+    }
+
     // -----------------------------------------------------------------------
     // Tests: model_id delegation
     // -----------------------------------------------------------------------
