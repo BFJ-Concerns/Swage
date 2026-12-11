@@ -272,6 +272,7 @@ mod tests {
         let storage = SqliteStorage::in_memory().unwrap();
         storage.registered_secret_values().replace(vec![
             "a password/value".into(),
+            "private-token".into(),
             r#"{"key":"private"}"#.into(),
         ]);
         storage
@@ -284,6 +285,7 @@ mod tests {
                 summary: r#"Sent { "key": "private" } to the example service"#.into(),
                 metadata: serde_json::json!({
                     "detail": "Open https://example.test/?key=a%252Bpassword%252Fvalue",
+                    "encoded_json": "%7B%22token%22%3A%22%5Cu0070rivate-token%22%7D",
                     "count": 3,
                 }),
             })
@@ -299,6 +301,7 @@ mod tests {
             events[0].metadata,
             serde_json::json!({
                 "detail": REDACTED_SECRET,
+                "encoded_json": REDACTED_SECRET,
                 "count": 3,
             })
         );
