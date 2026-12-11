@@ -1,4 +1,5 @@
 <script lang="ts">
+  import "./settings/catalogue.css";
   import { listSkills } from "../api/skills";
   import type { SkillItem } from "../protocol/SkillItem";
 
@@ -36,7 +37,7 @@
       })
       .catch((err: unknown) => {
         if (generation !== loadGeneration) return;
-        error = err instanceof Error ? err.message : `Failed to load ${resourceName}.`;
+        error = err instanceof Error ? err.message : `The ${resourceName} could not be read.`;
       })
       .finally(() => {
         if (generation === loadGeneration) loading = false;
@@ -44,7 +45,7 @@
   });
 
   function scopeLabel(skill: SkillItem): string {
-    return skill.level === "topic" ? "This topic" : skill.level === "agent" ? "This agent" : "Global";
+    return skill.level === "topic" ? "This topic" : skill.level === "agent" ? "This agent" : "Every topic";
   }
 
   function itemLabel(skill: SkillItem): string {
@@ -58,24 +59,22 @@
 
 <section class="catalogue" aria-label={listLabel}>
   {#if loading}
-    <p class="loading">Loading {resourceName}…</p>
+    <p class="catalogue-state" role="status">Loading {resourceName}…</p>
   {:else if error}
-    <p class="error" role="alert">{error}</p>
+    <p class="catalogue-state error" role="alert">{error}</p>
   {:else if skills.length === 0}
-    <p class="empty">No {resourceName} are available for this {topicId ? "topic" : "scope"}.</p>
+    <p class="catalogue-state">No {resourceName} are available for {topicId ? "this topic" : "sessions without a topic"}.</p>
   {:else}
     <div class="catalogue-list" role="list" aria-label={listLabel}>
       {#each skills as skill (skill.name)}
         <button
           type="button"
-          class:selected={skill.name === selectedName}
           aria-pressed={skill.name === selectedName}
           onclick={() => (selectedName = skill.name)}
         >
-          <span class="item-name">{itemLabel(skill)}</span>
-          <span class="source">{scopeLabel(skill)}</span>
-          {#if skill.shipped}<span class="shipped">Shipped</span>{/if}
-          {#if skill.description}<span class="description">{skill.description}</span>{/if}
+          <span class="catalogue-name">{itemLabel(skill)}</span>
+          <span class="catalogue-meta">{scopeLabel(skill)}{#if skill.shipped} · Shipped with Swage{/if}</span>
+          {#if skill.description}<span class="catalogue-about">{skill.description}</span>{/if}
         </button>
       {/each}
     </div>
@@ -84,43 +83,20 @@
       <article class="catalogue-detail" aria-label={detailLabel(selected)}>
         <header>
           <div>
-            <p class="source">{scopeLabel(selected)}</p>
             <h2>{itemLabel(selected)}</h2>
+            <p>{scopeLabel(selected)}</p>
           </div>
-          {#if selected.shipped}<span class="shipped">Shipped</span>{/if}
+          {#if selected.shipped}<span class="tag">Shipped</span>{/if}
         </header>
-        <dl>
+        <dl class="facts">
           <div><dt>{isCommands ? "Command" : "Name"}</dt><dd><code>{isCommands ? `/${selected.name}` : selected.name}</code></dd></div>
-          <div><dt>Description</dt><dd>{selected.description || "Not provided"}</dd></div>
-          <div><dt>Resolved scope</dt><dd>{scopeLabel(selected)}</dd></div>
+          <div><dt>What it is for</dt><dd>{selected.description || "No description"}</dd></div>
+          <div><dt>Applies to</dt><dd>{scopeLabel(selected)}</dd></div>
           <div><dt>Tools</dt><dd>{selected.tools.length ? selected.tools.join(", ") : "None"}</dd></div>
-          <div><dt>Activation</dt><dd>{selected.always_active ? "Always active" : "Available on invocation"}</dd></div>
-          <div><dt>Source</dt><dd>{selected.shipped ? "Shipped with Swage" : "Operator-defined"}</dd></div>
+          <div><dt>When it loads</dt><dd>{selected.always_active ? "In every turn" : isCommands ? "When the command is typed" : "When a task calls for it"}</dd></div>
+          <div><dt>Where it comes from</dt><dd>{selected.shipped ? "Shipped with Swage" : "Added on this install"}</dd></div>
         </dl>
       </article>
     {/if}
   {/if}
 </section>
-
-<style>
-  .catalogue { display: grid; grid-template-columns: minmax(14rem, 1fr) minmax(20rem, 2fr); gap: 18px; align-items: start; }
-  .catalogue-list { display: flex; flex-direction: column; border: 2px solid var(--ink); }
-  .catalogue-list button { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 14px; border: 0; border-bottom: 1px solid var(--ink); background: var(--paper); color: var(--ink); text-align: left; cursor: pointer; }
-  .catalogue-list button:last-child { border-bottom: 0; }
-  .catalogue-list button.selected { background: var(--ink); color: var(--paper); }
-  .item-name { font-family: var(--font-display); font-size: 18px; letter-spacing: .04em; text-transform: uppercase; }
-  .source, .shipped { font-family: var(--font-mono); font-size: 10px; letter-spacing: .12em; text-transform: uppercase; }
-  .shipped { border: 1px solid currentColor; padding: 1px 4px; }
-  .description { font-size: 12px; opacity: .75; }
-  .catalogue-detail { min-width: 0; border: 2px solid var(--ink); padding: 18px; }
-  .catalogue-detail header { display: flex; justify-content: space-between; gap: 16px; align-items: start; border-bottom: 1px solid var(--ink); padding-bottom: 12px; }
-  .catalogue-detail h2 { margin: 4px 0 0; font-family: var(--font-display); font-weight: 400; text-transform: uppercase; }
-  dl { margin: 0; }
-  dl div { display: grid; grid-template-columns: minmax(8rem, 1fr) minmax(0, 2fr); gap: 12px; padding: 12px 0; border-bottom: 1px solid color-mix(in srgb, var(--ink) 25%, transparent); }
-  dl div:last-child { border-bottom: 0; padding-bottom: 0; }
-  dt { font-family: var(--font-mono); font-size: 10px; letter-spacing: .12em; text-transform: uppercase; }
-  dd, code { margin: 0; overflow-wrap: anywhere; }
-  .loading, .empty, .error { grid-column: 1 / -1; margin: 0; padding: 16px; border: 2px solid var(--ink); }
-  .error { background: var(--ink); color: var(--paper); border-color: var(--accent); }
-  @media (max-width: 760px) { .catalogue { grid-template-columns: 1fr; } }
-</style>

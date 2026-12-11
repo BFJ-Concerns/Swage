@@ -6,6 +6,7 @@
   what became of each against the serving revision.
 -->
 <script lang="ts">
+  import "./settings/catalogue.css";
   import { activateTurnGraphRevision, diffTurnGraph, getTurnGraph } from "../api/turnGraph";
   import type { DeclaredPlacement } from "../protocol/DeclaredPlacement";
   import type { HookAttachment } from "../protocol/HookAttachment";
@@ -140,42 +141,43 @@
 
 <section class="turn-graph" aria-label="Turn graph">
   {#if error}
-    <p class="error" role="alert">{error}</p>
+    <p class="notice error" role="alert"><span>{error}</span></p>
   {/if}
   {#if loading && revisions.length === 0}
-    <p class="loading">Loading the turn graph…</p>
+    <p class="catalogue-state" role="status">Loading the turn graph…</p>
   {:else}
-    <section class="placements" aria-label="Placed by plugins">
-      <h2>Placed by plugins</h2>
+    <section class="settings-group" aria-label="Placed by plugins">
+      <div class="settings-group-head"><h2>Placed by plugins</h2></div>
       {#if placements.length === 0}
-        <p class="description">No installed plugin places a step or hook of its own.</p>
+        <p class="settings-group-lead">No installed plugin places a step or hook of its own.</p>
       {:else}
-        <p class="description">A placed one serves beside revision {active}, in a turn wherever its plugin is enabled; each other says why it does not.</p>
+        <p class="settings-group-lead">A step or hook that is placed serves beside revision {active}, in a turn wherever its plugin is enabled. Each other one says why it does not.</p>
         <ul class="plain">
           {#each placements as placement, index (index)}
             <li>
               <code>{placement.source.plugin}</code> revision {placement.source.revision}: {placementLabel(placement)}
-              <span class="meta" class:warn={placement.outcome.status === "refused"}>{outcomeLabel(placement)} · since {placement.since}</span>
+              <span class="catalogue-meta" class:warn={placement.outcome.status === "refused"}>{outcomeLabel(placement)} · since {placement.since}</span>
             </li>
           {/each}
         </ul>
       {/if}
     </section>
+    <section class="settings-group" aria-label="Revisions">
+    <div class="settings-group-head"><h2>Revisions</h2></div>
     <div class="catalogue">
       <div class="catalogue-list" role="list" aria-label="Turn graph revisions">
         {#each revisions as revision (revision.revision)}
           <button
             type="button"
-            class:selected={revision.revision === selected}
             aria-pressed={revision.revision === selected}
             onclick={() => (selected = revision.revision)}
           >
-            <span class="item-name">Revision {revision.revision}</span>
-            <span class="meta" class:warn={revision.activation === "failed"}>{activationLabel(revision)}</span>
+            <span class="catalogue-name">Revision {revision.revision}</span>
+            <span class="catalogue-meta" class:warn={revision.activation === "failed"}>{activationLabel(revision)}</span>
             {#if revision.revision > 0 && diffs[revision.revision]}
-              <span class="description">{changeSummary(diffs[revision.revision])}</span>
+              <span class="catalogue-about">{changeSummary(diffs[revision.revision])}</span>
             {:else if revision.revision === 0}
-              <span class="description">The graph the gateway ships with.</span>
+              <span class="catalogue-about">The graph the gateway ships with.</span>
             {/if}
           </button>
         {/each}
@@ -184,13 +186,13 @@
         <article class="catalogue-detail" aria-label={`Revision ${selectedRevision.revision} details`}>
           <header>
             <div>
-              <p class="meta">{activationLabel(selectedRevision)} · {selectedRevision.created_at}</p>
-              <h2>Revision {selectedRevision.revision}</h2>
+              <h3>Revision {selectedRevision.revision}</h3>
+              <p>{activationLabel(selectedRevision)} · {selectedRevision.created_at}</p>
             </div>
             {#if selectedRevision.activation !== "active" && selectedRevision.revision !== active}
               <button
                 type="button"
-                class="btn"
+                class="btn small"
                 disabled={activating !== null}
                 onclick={() => void activate(selectedRevision.revision)}
               >
@@ -198,7 +200,7 @@
               </button>
             {/if}
           </header>
-          <dl>
+          <dl class="facts">
             <div>
               <dt>Steps</dt>
               <dd>
@@ -247,36 +249,27 @@
         </article>
       {/if}
     </div>
+    </section>
   {/if}
 </section>
 
 <style>
-  .turn-graph { display: flex; flex-direction: column; gap: 18px; }
-  .meta { font-family: var(--font-mono); font-size: 10px; letter-spacing: .12em; text-transform: uppercase; }
-  .meta.warn { color: var(--accent); }
-  .btn { font-family: var(--font-mono); font-size: 11px; letter-spacing: .12em; text-transform: uppercase; padding: 9px 14px; border: 2px solid var(--ink); background: var(--ink); color: var(--paper); cursor: pointer; }
-  .btn:disabled { opacity: .5; cursor: default; }
-  .catalogue { display: grid; grid-template-columns: minmax(14rem, 1fr) minmax(20rem, 2fr); gap: 18px; align-items: start; }
-  .catalogue-list { display: flex; flex-direction: column; border: 2px solid var(--ink); }
-  .catalogue-list button { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 14px; border: 0; border-bottom: 1px solid var(--ink); background: var(--paper); color: var(--ink); text-align: left; cursor: pointer; }
-  .catalogue-list button:last-child { border-bottom: 0; }
-  .catalogue-list button.selected { background: var(--ink); color: var(--paper); }
-  .item-name { font-family: var(--font-display); font-size: 18px; letter-spacing: .04em; text-transform: uppercase; }
-  .description { font-size: 12px; opacity: .75; }
-  .catalogue-detail { min-width: 0; border: 2px solid var(--ink); padding: 18px; }
-  .catalogue-detail header { display: flex; justify-content: space-between; gap: 16px; align-items: start; border-bottom: 1px solid var(--ink); padding-bottom: 12px; }
-  .catalogue-detail h2 { margin: 4px 0 0; font-family: var(--font-display); font-weight: 400; text-transform: uppercase; }
-  dl { margin: 0; }
-  dl div { display: grid; grid-template-columns: minmax(8rem, 1fr) minmax(0, 2fr); gap: 12px; padding: 12px 0; border-bottom: 1px solid color-mix(in srgb, var(--ink) 25%, transparent); }
-  dl div:last-child { border-bottom: 0; padding-bottom: 0; }
-  dt { font-family: var(--font-mono); font-size: 10px; letter-spacing: .12em; text-transform: uppercase; }
-  dd, code { margin: 0; overflow-wrap: anywhere; }
-  .plain { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
-  .placements { border: 2px solid var(--ink); padding: 18px; display: flex; flex-direction: column; gap: 10px; }
-  .placements h2 { margin: 0; font-family: var(--font-display); font-weight: 400; text-transform: uppercase; }
-  .placements p { margin: 0; }
-  .placements li { display: flex; flex-direction: column; gap: 2px; }
-  .loading, .error { margin: 0; padding: 16px; border: 2px solid var(--ink); }
-  .error { background: var(--ink); color: var(--paper); border-color: var(--accent); }
-  @media (max-width: 760px) { .catalogue { grid-template-columns: 1fr; } }
+  .warn {
+    color: var(--warning);
+  }
+
+  .plain {
+    display: grid;
+    gap: 0.35rem;
+    list-style: none;
+  }
+
+  .plain li > .catalogue-meta {
+    display: block;
+  }
+
+  code {
+    font-family: var(--font-mono);
+    font-size: 0.92em;
+  }
 </style>

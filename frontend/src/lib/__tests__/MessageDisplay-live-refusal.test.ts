@@ -13,6 +13,10 @@ vi.mock("../api/gateway-socket", () => import("./fixtures/gateway-socket"));
 
 vi.mock("../api/conversations", () => ({ getConversation: vi.fn(), listBranches: vi.fn() }));
 vi.mock("../api/turns", () => ({ fetchTurnContext: vi.fn() }));
+vi.mock("../api/plugins", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../api/plugins")>(),
+  listReplyControls: vi.fn(async () => []),
+}));
 
 let component: ReturnType<typeof mount> | undefined;
 let connection: ReturnType<typeof createConnectionStore> | undefined;
@@ -24,7 +28,9 @@ afterEach(async () => {
   vi.resetAllMocks();
 });
 
-it("installs a socket refusal account and renders its usable Retry control without refetching", async () => {
+it("shows a live socket refusal and lets the user resend the original request without refetching", async () => {
+  const getResendButton = () => Array.from(document.querySelectorAll("button"))
+    .find((button) => button.textContent?.trim() === "Send the request again");
   installMockWebSocket();
   vi.mocked(getConversation).mockResolvedValue({
     id: "conv-1", agent_id: "gateway",
@@ -45,7 +51,7 @@ it("installs a socket refusal account and renders its usable Retry control witho
   component = mount(MessageDisplay, { target: document.body, props: { store: conversations, streamingStore: streaming } });
   await tick();
   expect(document.body.textContent).not.toContain("The model refused this request.");
-  expect(document.querySelector("button.branch-link")).toBeNull();
+  expect(getResendButton()).toBeUndefined();
 
   socket.simulateMessage({
     type: "message_appended", session_id: "conv-1",
@@ -55,9 +61,8 @@ it("installs a socket refusal account and renders its usable Retry control witho
   });
   await tick();
   expect(document.body.textContent, "the carried account must appear in the already open view").toContain("The model refused this request.");
-  const retry = Array.from(document.querySelectorAll<HTMLButtonElement>("button"))
-    .find((button) => button.textContent?.includes("Retry"));
-  expect(retry, "the live account offers Retry before any reload").toBeDefined();
+  const retry = getResendButton();
+  expect(retry, "the live account offers to resend the request before any reload").toBeDefined();
   expect(retry!.disabled).toBe(false);
   retry!.click();
   expect(socket.sentMessages.map((frame) => JSON.parse(frame))).toContainEqual({ type: "send_message", client_id: expect.any(String), content: "Read a harmless file." });

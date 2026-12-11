@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mount, unmount } from "svelte";
+import { mount, tick, unmount } from "svelte";
 import { fromStore, writable } from "svelte/store";
 
 import TopicSettingsPage from "../components/TopicSettingsPage.svelte";
@@ -49,6 +49,39 @@ async function flushUi(): Promise<void> {
   }
 }
 
+function buttonNamed(name: string, within: ParentNode = document): HTMLButtonElement {
+  const button = Array.from(within.querySelectorAll("button")).find(
+    (candidate) => candidate.textContent?.trim() === name,
+  );
+  if (!button) throw new Error(`Button not found: ${name}`);
+  return button;
+}
+
+function inputLabelled(label: string): HTMLInputElement {
+  const control = Array.from(document.querySelectorAll("label")).find(
+    (candidate) => candidate.textContent?.trim().replace(/\s+/g, " ") === label,
+  )?.control;
+  if (!(control instanceof HTMLInputElement)) throw new Error(`Input not found: ${label}`);
+  return control;
+}
+
+function listItemNamed(name: string): HTMLLIElement {
+  const item = Array.from(document.querySelectorAll("li")).find(
+    (candidate) => candidate.querySelector("strong")?.textContent?.trim() === name,
+  );
+  if (!item) throw new Error(`List item not found: ${name}`);
+  return item;
+}
+
+function overviewValue(term: string): string | undefined {
+  return Array.from(document.querySelectorAll("dt"))
+    .find((label) => label.textContent === term)
+    ?.nextElementSibling?.textContent?.trim();
+}
+
+const folderLabel = "Folder The full path to the folder on the machine the gateway runs on.";
+const writeAccessLabel = "Agents may change files in it";
+
 const topic: Topic = {
   id: "topic-1",
   name: "Research",
@@ -61,6 +94,7 @@ describe("TopicSettingsPage", () => {
   let component: MountedComponent | undefined;
 
   beforeEach(() => {
+    vi.resetAllMocks();
     vi.mocked(topicsApi.listTopicWorkspaces).mockResolvedValue([
       {
         id: "workspace-1",
@@ -91,7 +125,6 @@ describe("TopicSettingsPage", () => {
     if (component) unmount(component);
     component = undefined;
     document.body.innerHTML = "";
-    vi.clearAllMocks();
   });
 
   it("submits the topic name from the About form without replacing its description", async () => {
@@ -99,12 +132,12 @@ describe("TopicSettingsPage", () => {
     vi.mocked(topicsApi.updateTopic).mockResolvedValue({ ...topic, name: "Field Research" });
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, onTopicsChanged } });
     await flushUi();
-    const form = document.querySelector<HTMLFormElement>(".about-form")!;
-    const name = form.querySelector<HTMLInputElement>("input")!;
+    const name = inputLabelled("Topic name");
     expect(name.value).toBe("Research");
     name.value = "Field Research";
     name.dispatchEvent(new Event("input", { bubbles: true }));
-    form.requestSubmit();
+    await tick();
+    buttonNamed("Save").click();
     await vi.waitFor(() => expect(onTopicsChanged).toHaveBeenCalledOnce());
     expect(topicsApi.updateTopic).toHaveBeenCalledWith("topic-1", { name: "Field Research" });
   });
@@ -117,26 +150,42 @@ describe("TopicSettingsPage", () => {
     ]);
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "sessions" } });
     await flushUi();
-    const rows = Array.from(document.querySelectorAll('.record-row'));
     for (const [preview, label, opposite] of [
       ["Failed reply", "Last response failed", "Interrupted"],
       ["Interrupted reply", "Interrupted", "Last response failed"],
     ]) {
-      const row = rows.find(row => row.querySelector('strong')?.textContent?.trim() === preview);
-      expect(row).toBeDefined();
-      const marker = row!.querySelector(`[aria-label="${label}"]`) ?? Array.from(row!.querySelectorAll("span")).find(span => span.textContent?.replace("⚠", "").trim() === label);
-      expect(marker?.textContent?.replace("⚠", "").trim()).toBe(label);
-      expect(marker?.querySelector('[aria-hidden="true"]')?.textContent).toBe("⚠");
+      const row = listItemNamed(preview);
+      const marker = Array.from(row.querySelectorAll("span")).find(
+        (span) => span.textContent?.trim() === label,
+      );
+      expect(marker).toBeDefined();
+      expect(marker?.closest('[aria-hidden="true"]')).toBeNull();
       expect(marker?.hasAttribute("aria-label")).toBe(false);
-      expect(row!.querySelector(`[aria-label="${opposite}"]`)).toBeNull();
+      expect(row.textContent).not.toContain(opposite);
     }
-    const recovered = rows.find(row => row.querySelector('strong')?.textContent?.trim() === "Recovered reply");
-    expect(recovered).toBeDefined();
-    expect(Array.from(recovered!.querySelectorAll('[aria-hidden="true"]'))
-      .filter(marker => marker.textContent === "⚠")).toHaveLength(0);
-    expect(recovered!.textContent).not.toContain("⚠");
-    expect(recovered!.textContent).not.toContain("Last response failed");
-    expect(recovered!.textContent).not.toContain("Interrupted");
+    const recovered = listItemNamed("Recovered reply");
+    expect(recovered.textContent).not.toContain("Last response failed");
+    expect(recovered.textContent).not.toContain("Interrupted");
+  });
+
+  it("shows a plain-text preview of a formatted session reply", async () => {
+    vi.mocked(topicsApi.listTopicSessions).mockResolvedValue([
+      {
+        id: "session-1",
+        agent_id: "gateway",
+        created_at: "2026-05-26T10:00:00Z",
+        last_activity: "2026-05-26T10:05:00Z",
+        message_preview: "Review **the release** and [read the notes](https://example.com/notes).",
+        has_interrupted_turn: false,
+      },
+    ]);
+    component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "sessions" } });
+    await flushUi();
+
+    const preview = "Review the release and read the notes.";
+    const row = listItemNamed(preview);
+    expect(row.querySelector("strong")?.childElementCount).toBe(0);
+    expect(row.querySelector("a")).toBeNull();
   });
 
   it("refreshes outcomes when opening and while viewing the Sessions tab", async () => {
@@ -150,8 +199,8 @@ describe("TopicSettingsPage", () => {
     ]);
     tab.set("sessions");
     await flushUi();
-    const row = document.querySelector(".record-row");
-    expect(row?.textContent).toContain("Last response failed");
+    const row = listItemNamed("Review the release");
+    expect(row.textContent).toContain("Last response failed");
     expect(topicsApi.listTopicSessions).toHaveBeenCalledTimes(2);
 
     vi.mocked(topicsApi.listTopicSessions).mockResolvedValue([
@@ -160,9 +209,9 @@ describe("TopicSettingsPage", () => {
     expect(onSessionSignal).toBeDefined();
     onSessionSignal?.({ type: "session_updated", session_id: "session-1" });
     await flushUi();
-    expect(document.querySelector(".record-row")).toBe(row);
-    expect(row?.textContent).toContain("Review the release");
-    expect(row?.textContent).not.toContain("Last response failed");
+    expect(listItemNamed("Review the release")).toBe(row);
+    expect(row.textContent).toContain("Review the release");
+    expect(row.textContent).not.toContain("Last response failed");
 
     tab.set("overview");
     await flushUi();
@@ -188,11 +237,11 @@ describe("TopicSettingsPage", () => {
     vi.mocked(topicsApi.listTopicWorkspaces).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "workspaces" } });
     await flushUi();
-    expect(document.body.textContent).toContain("Loading topic settings");
-    expect(document.body.textContent).not.toContain("No workspace folders");
+    expect(document.body.textContent).toContain("Reading the topic’s settings…");
+    expect(document.body.textContent).not.toContain("No folder is attached to this topic.");
     finish([]);
     await flushUi();
-    expect(document.body.textContent).toContain("No workspace folders");
+    expect(document.body.textContent).toContain("No folder is attached to this topic.");
   });
 
   it("hides the empty workspace message while an attachment reload is pending", async () => {
@@ -207,20 +256,21 @@ describe("TopicSettingsPage", () => {
     vi.mocked(topicsApi.attachTopicWorkspace).mockResolvedValueOnce(attached);
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "workspaces" } });
     await flushUi();
-    expect(document.body.textContent).toContain("No workspace folders");
-    const path = document.querySelector("input") as HTMLInputElement;
+    expect(document.body.textContent).toContain("No folder is attached to this topic.");
+    const path = inputLabelled(folderLabel);
     path.value = attached.path;
     path.dispatchEvent(new Event("input", { bubbles: true }));
-    document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await tick();
+    buttonNamed("Attach the folder").click();
     await flushUi();
     expect(topicsApi.attachTopicWorkspace).toHaveBeenCalledOnce();
     expect(topicsApi.listTopicWorkspaces).toHaveBeenCalledTimes(2);
-    expect(document.body.textContent).toContain("Loading topic settings");
-    expect(document.body.textContent).not.toContain("No workspace folders");
+    expect(document.body.textContent).toContain("Reading the topic’s settings…");
+    expect(document.body.textContent).not.toContain("No folder is attached to this topic.");
     finish([attached]);
     await flushUi();
-    expect(document.querySelector(".record-row")?.textContent).toContain(attached.path);
-    expect(document.body.textContent).not.toContain("No workspace folders");
+    expect(listItemNamed(attached.label).textContent).toContain(attached.path);
+    expect(document.body.textContent).not.toContain("No folder is attached to this topic.");
   });
 
   it("retries a failed load and shows the current working folder", async () => {
@@ -228,24 +278,24 @@ describe("TopicSettingsPage", () => {
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "workspaces" } });
     await flushUi();
     expect(document.body.textContent).toContain("Workspace load failed");
-    const retry = Array.from(document.querySelectorAll("button")).find((button) => button.textContent === "Retry");
-    expect(retry).toBeDefined();
+    const retry = buttonNamed("Read it again", document.querySelector('[role="alert"]')!);
     let finish!: (value: Awaited<ReturnType<typeof topicsApi.listTopicWorkspaces>>) => void;
     vi.mocked(topicsApi.listTopicWorkspaces).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
-    retry!.click();
+    retry.click();
     await flushUi();
     expect(document.querySelector('[role="alert"]')).toBeNull();
-    expect(document.body.textContent).toContain("Loading topic settings");
+    expect(document.body.textContent).toContain("Reading the topic’s settings…");
     finish([{
       id: "workspace-1", topic_id: topic.id, label: "Moved source", path: "/work/moved",
       canonical_path: "/work/moved", is_missing: false, permissions: ["read"], is_trusted: true,
       is_default: true, created_at: "2026-05-26T10:00:00Z",
     }]);
     await flushUi();
-    const row = document.querySelector(".record-row");
-    expect(row?.textContent).toContain("/work/moved");
-    expect(row?.textContent).toContain("working folder");
-    expect(row?.textContent).toContain("trusted · read");
+    const row = listItemNamed("Moved source");
+    expect(row.textContent).toContain("/work/moved");
+    expect(row.textContent?.replace(/\s+/g, " ")).toContain(
+      "Trusted · agents may only read · the working folder",
+    );
     expect(document.body.textContent).not.toContain("/work/source");
     expect(topicsApi.listTopicSessions).toHaveBeenCalledTimes(2);
     expect(document.querySelector('[role="alert"]')).toBeNull();
@@ -257,18 +307,17 @@ describe("TopicSettingsPage", () => {
     await flushUi();
     expect(document.body.textContent).toContain("/work/source");
     vi.mocked(topicsApi.listTopicWorkspaces).mockRejectedValueOnce(new Error("Refresh failed"));
-    Array.from(document.querySelectorAll("button")).find(button => button.textContent?.trim() === "Detach")!.click();
+    buttonNamed("Detach", listItemNamed("Source")).click();
     await flushUi();
     expect(topicsApi.listTopicWorkspaces).toHaveBeenCalledTimes(2);
     expect(document.body.textContent).toContain("Refresh failed");
-    const retry = Array.from(document.querySelectorAll("button")).find(button => button.textContent?.trim() === "Retry");
-    expect(retry, "failed refresh offers Retry").toBeDefined();
+    const retry = buttonNamed("Read it again", document.querySelector('[role="alert"]')!);
     vi.mocked(topicsApi.listTopicWorkspaces).mockResolvedValueOnce([]);
-    retry!.click();
+    retry.click();
     await flushUi();
     expect(topicsApi.listTopicWorkspaces).toHaveBeenCalledTimes(3);
     expect(topicsApi.listTopicSessions).toHaveBeenCalledTimes(3);
-    expect(document.body.textContent).toContain("No workspace folders");
+    expect(document.body.textContent).toContain("No folder is attached to this topic.");
     expect(document.body.textContent).not.toContain("/work/source");
     expect(document.querySelector('[role="alert"]')).toBeNull();
   });
@@ -278,9 +327,7 @@ describe("TopicSettingsPage", () => {
       topic: { ...topic, effective_default_model: "local:topic-model" }, tab: "overview",
     } });
     await flushUi();
-    const rows = Array.from(document.querySelectorAll(".shell-row"));
-    const model = rows.find((row) => row.querySelector(".shell-label")?.textContent === "Default model");
-    expect(model?.querySelector(".shell-value")?.textContent).toBe("local:topic-model");
+    expect(overviewValue("Model")).toBe("local:topic-model");
   });
 
   it("loads topic-scoped data for the overview", async () => {
@@ -292,9 +339,9 @@ describe("TopicSettingsPage", () => {
 
     expect(topicsApi.listTopicWorkspaces).toHaveBeenCalledWith("topic-1");
     expect(topicsApi.listTopicSessions).toHaveBeenCalledWith("topic-1");
-    expect(document.body.textContent).toContain("Research");
-    expect(document.body.textContent).toContain("Workspaces 1");
-    expect(document.body.textContent).toContain("Sessions 1");
+    expect(document.querySelector("h1")?.textContent).toBe("Research");
+    expect(overviewValue("Folders")).toBe("1");
+    expect(overviewValue("Sessions")).toBe("1");
   });
 
   it("shows the topic's security checks with what stands relaxed and saves its own overrides", async () => {
@@ -389,9 +436,10 @@ describe("TopicSettingsPage", () => {
     expect(document.body.textContent).toContain("Source");
     expect(document.body.textContent).toContain("/work/source");
     expect(document.body.textContent).toContain("Attaching a folder trusts it");
-    expect(document.body.textContent).toContain("Revoking trust takes the folder away from them, files and instructions both");
-    expect(document.body.textContent).toContain("Revoke trust");
-    expect(document.body.textContent).toContain("Detach");
+    expect(document.body.textContent).toContain("Taking trust away takes the folder from them, files and instructions both");
+    const row = listItemNamed("Source");
+    expect(buttonNamed("Stop trusting", row).disabled).toBe(false);
+    expect(buttonNamed("Detach", row).disabled).toBe(false);
     expect(document.body.textContent).not.toContain("Providers");
   });
 
@@ -401,10 +449,11 @@ describe("TopicSettingsPage", () => {
     });
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "workspaces" } });
     await flushUi();
-    const inputs = document.querySelectorAll("input");
-    (inputs[0] as HTMLInputElement).value = "/work/new";
-    inputs[0].dispatchEvent(new Event("input", { bubbles: true }));
-    document.querySelector("form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    const path = inputLabelled(folderLabel);
+    path.value = "/work/new";
+    path.dispatchEvent(new Event("input", { bubbles: true }));
+    await tick();
+    buttonNamed("Attach the folder").click();
     await flushUi();
     expect(topicsApi.attachTopicWorkspace).toHaveBeenCalledWith("topic-1", { path: "/work/new", label: undefined, permissions: ["read", "write"], set_as_default: false });
     expect(topicsApi.listTopicWorkspaces).toHaveBeenCalledTimes(2);
@@ -414,14 +463,16 @@ describe("TopicSettingsPage", () => {
     vi.mocked(topicsApi.listTopicWorkspaces).mockResolvedValue([]);
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "workspaces" } });
     await flushUi();
-    const path = document.querySelector("input") as HTMLInputElement;
+    const path = inputLabelled(folderLabel);
     path.value = "/work/first";
     path.dispatchEvent(new Event("input", { bubbles: true }));
     const checkboxes = document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
     expect(checkboxes).toHaveLength(1);
-    expect(checkboxes[0].checked).toBe(true);
-    checkboxes[0].click();
-    document.querySelector("form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    const writeAccess = inputLabelled(writeAccessLabel);
+    expect(writeAccess.checked).toBe(true);
+    writeAccess.click();
+    await tick();
+    buttonNamed("Attach the folder").click();
     await flushUi();
     expect(topicsApi.attachTopicWorkspace).toHaveBeenCalledWith("topic-1", {
       path: "/work/first", label: undefined, permissions: ["read"], set_as_default: true,
@@ -433,13 +484,13 @@ describe("TopicSettingsPage", () => {
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "workspaces" } });
     await flushUi();
     expect(document.body.textContent).toContain("workspace list unavailable");
-    const path = document.querySelector("input") as HTMLInputElement;
+    const path = inputLabelled(folderLabel);
     path.value = "/work/orphan";
     path.dispatchEvent(new Event("input", { bubbles: true }));
     await flushUi();
-    const attach = document.querySelector('button[type="submit"]') as HTMLButtonElement;
+    const attach = buttonNamed("Attach the folder");
     expect(attach.disabled).toBe(true);
-    document.querySelector("form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    attach.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     await flushUi();
     expect(topicsApi.attachTopicWorkspace).not.toHaveBeenCalled();
   });
@@ -450,16 +501,15 @@ describe("TopicSettingsPage", () => {
     });
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "workspaces" } });
     await flushUi();
-    const path = document.querySelector("input") as HTMLInputElement;
+    const path = inputLabelled(folderLabel);
     path.value = "/work/second";
     path.dispatchEvent(new Event("input", { bubbles: true }));
-    const checkboxes = document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
-    checkboxes[0].click();
-    document.querySelector("form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    inputLabelled(writeAccessLabel).click();
+    await tick();
+    buttonNamed("Attach the folder").click();
     await flushUi();
     expect(topicsApi.attachTopicWorkspace).toHaveBeenCalledWith("topic-1", expect.objectContaining({ permissions: ["read"] }));
-    const after = document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
-    expect(after[0].checked).toBe(true);
+    expect(inputLabelled(writeAccessLabel).checked).toBe(true);
   });
 
   it("revokes trust through the workspace mutation API and reloads", async () => {
@@ -468,7 +518,7 @@ describe("TopicSettingsPage", () => {
     });
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "workspaces" } });
     await flushUi();
-    Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.includes("Revoke trust"))?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    buttonNamed("Stop trusting", listItemNamed("Source")).click();
     await flushUi();
     expect(topicsApi.updateTopicWorkspaceTrust).toHaveBeenCalledWith("topic-1", "workspace-1", { is_trusted: false });
     expect(topicsApi.listTopicWorkspaces).toHaveBeenCalledTimes(2);
@@ -478,7 +528,7 @@ describe("TopicSettingsPage", () => {
     vi.mocked(topicsApi.detachTopicWorkspace).mockResolvedValue();
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "workspaces" } });
     await flushUi();
-    Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.includes("Detach"))?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    buttonNamed("Detach", listItemNamed("Source")).click();
     await flushUi();
     expect(topicsApi.detachTopicWorkspace).toHaveBeenCalledWith("topic-1", "workspace-1");
     expect(topicsApi.listTopicWorkspaces).toHaveBeenCalledTimes(2);
@@ -500,8 +550,8 @@ describe("TopicSettingsPage", () => {
     input.value = "/work/absent";
     input.dispatchEvent(new Event("input", { bubbles: true }));
     await flushUi();
-    const relink = Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.trim() === "Relink")!;
-    relink.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    const relink = buttonNamed("Use this path", listItemNamed("Source"));
+    relink.click();
     await flushUi();
     expect(topicsApi.relinkTopicWorkspace).toHaveBeenCalledWith("topic-1", "workspace-1", "/work/absent");
     expect(document.body.textContent).toContain("folder does not exist");
@@ -511,12 +561,12 @@ describe("TopicSettingsPage", () => {
     input.value = "/work/moved";
     input.dispatchEvent(new Event("input", { bubbles: true }));
     await flushUi();
-    relink.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    relink.click();
     await flushUi();
     expect(topicsApi.relinkTopicWorkspace).toHaveBeenCalledWith("topic-1", "workspace-1", "/work/moved");
     expect(topicsApi.listTopicWorkspaces).toHaveBeenCalledTimes(2);
-    expect(document.querySelector(".workspace-details")?.textContent).toContain("/work/moved");
-    expect(document.querySelector(".workspace-details")?.textContent).not.toContain("/work/source");
+    expect(listItemNamed("Source").textContent).toContain("/work/moved");
+    expect(listItemNamed("Source").textContent).not.toContain("/work/source");
     expect(document.querySelector('[aria-label="Replacement path for Source"]')).toBeNull();
     expect(relink.isConnected).toBe(false);
     expect(topicsApi.detachTopicWorkspace).not.toHaveBeenCalled();
@@ -536,12 +586,29 @@ describe("TopicSettingsPage", () => {
     expect(surfacesApi.listLibrary).toHaveBeenCalledOnce();
     expect(document.querySelectorAll('[role="alert"]')).toHaveLength(1);
     expect(document.querySelector('[role="alert"]')?.textContent).toContain("Library unavailable");
-    Array.from(document.querySelectorAll("button")).find((button) => button.textContent === "Retry")!.click();
+    buttonNamed("Read it again", document.querySelector('[role="alert"]')!).click();
     await flushUi();
     expect(surfacesApi.listLibrary).toHaveBeenCalledTimes(2);
-    expect(document.querySelector('[aria-label="Surface library"] .record-row')?.textContent).toContain(entry.name);
+    expect(document.querySelector('ul[aria-label="Surface library"] > li')?.textContent).toContain(entry.name);
     expect(document.querySelector('[role="alert"]')).toBeNull();
     expect(topicsApi.listTopicWorkspaces).toHaveBeenCalledOnce();
+  });
+
+  it("distinguishes a library that is still loading from an empty one", async () => {
+    let finish!: (value: Awaited<ReturnType<typeof surfacesApi.listLibrary>>) => void;
+    vi.mocked(surfacesApi.listLibrary).mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    vi.mocked(surfacesApi.listTopicDefaultSurfaces).mockResolvedValue({ entries: [] });
+    component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "surfaces" } });
+    await flushUi();
+
+    const library = document.querySelector('ul[aria-label="Surface library"]');
+    expect(library?.textContent?.trim()).toBe("Reading the library…");
+    finish({ entries: [] });
+    await flushUi();
+
+    expect(library?.textContent?.trim()).toBe(
+      "The library is empty. Save a surface from a session and it appears here.",
+    );
   });
 
   it("designates a library surface as a topic default and saves the topic's tags", async () => {
@@ -564,26 +631,29 @@ describe("TopicSettingsPage", () => {
     });
     await flushUi();
 
-    expect(document.body.textContent).toContain("No default surfaces are designated.");
-    const libraryRow = document.querySelector('[aria-label="Surface library"] .record-row');
+    expect(document.body.textContent).toContain("New sessions in this topic start with no surfaces.");
+    const libraryRow = document.querySelector('ul[aria-label="Surface library"] > li');
     expect(libraryRow?.textContent).toContain("use at the start of a working day");
-    (libraryRow?.querySelector("button") as HTMLButtonElement).click();
+    buttonNamed("Open in every new session", libraryRow!).click();
     await flushUi();
 
     expect(surfacesApi.addTopicDefaultSurface).toHaveBeenCalledWith("topic-1", "entry-1");
     expect(document.querySelector('[aria-label="Default surfaces"]')?.textContent).toContain("Standup");
-    expect(document.querySelector('[aria-label="Surface library"]')?.textContent).not.toContain("Make default");
+    const library = document.querySelector('ul[aria-label="Surface library"]');
+    expect(library?.textContent?.trim()).toBe("Every surface in the library already opens in this topic’s new sessions.");
+    expect(library?.querySelector("button")).toBeNull();
 
     const tags = document.querySelector<HTMLInputElement>('input[aria-label="Topic tags"]');
     if (!tags) throw new Error("tags input missing");
     tags.value = "ops, daily";
     tags.dispatchEvent(new Event("input", { bubbles: true }));
-    document.querySelector("form.tags-form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    buttonNamed("Save tags").click();
     await flushUi();
 
     expect(topicsApi.updateTopic).toHaveBeenCalledWith("topic-1", { tags: ["ops", "daily"] });
-    expect(document.body.textContent).toContain("Saved.");
+    expect(document.querySelector('[role="status"]')?.textContent).toBe("Saved.");
   });
+
   it("distinguishes same-name defaults and choices by save time and origin", async () => {
     const times = ["2026-10-01T10:00:00Z", "2026-10-02T10:00:00Z"];
     const entries = times.map((updated_at, i) => ({ id: String(i), name: "Plan", description: "Plan", tags: [], updated_at, origin_topic_deleted: false }));
@@ -592,13 +662,17 @@ describe("TopicSettingsPage", () => {
     component = mount(TopicSettingsPage, { target: document.body, props: { topic, tab: "surfaces" } });
     await flushUi();
     for (const [label, savedAt] of [["Default surfaces", times[0]], ["Surface library", times[1]]]) {
-      const rows = document.querySelectorAll(`[aria-label="${label}"] .record-row`);
+      const rows = document.querySelectorAll(`ul[aria-label="${label}"] > li`);
       expect(rows).toHaveLength(1);
       const timestamp = rows[0].querySelector("time");
       expect(timestamp?.dateTime, `${label} row save time`).toBe(savedAt);
-      expect(timestamp?.textContent).toContain(savedAt);
+      const displayedTime = new Intl.DateTimeFormat(undefined, {
+        dateStyle: "medium", timeStyle: "short",
+      }).format(new Date(savedAt));
+      expect(timestamp?.textContent).toBe(displayedTime);
+      expect(rows[0].querySelector("strong")?.textContent).toBe("Plan");
+      expect(rows[0].textContent).toContain(`Saved ${displayedTime} from a session without a topic`);
     }
-    expect(document.body.textContent?.match(/General/g)).toHaveLength(2);
   });
 
 });

@@ -1,6 +1,9 @@
 <!--
-  Message history display — renders the active conversation's messages.
-  Handles markdown rendering, syntax highlighting, auto-scroll, and streaming.
+  The thread of a session: its recorded messages, the reply being written,
+  and the messages held for the next turn. A reply is drawn in the order it
+  happened — passages, and between them each run of tool calls folded into
+  one line — with whatever a call left to open (a surface, a workflow run)
+  standing under its run, in view.
 -->
 <script module lang="ts">
   import { marked, Tokenizer } from "marked";
@@ -118,16 +121,19 @@
   } from "../display-preferences";
   import type { MessageView } from "../types";
   import { callsOf, drawingOf, endingOnPassage, nestCalls, type DrawnPart } from "../message-parts";
+  import { openableByRun, openableResults, type OpenableKind, type OpenableResult } from "../tool-result-links";
+  import { stirField } from "../motion/hatching-field";
+  import type { SurfaceSummary } from "../protocol/SurfaceSummary";
+  import Icon from "./Icon.svelte";
   import StreamedPassage from "./StreamedPassage.svelte";
-  import ToolCallDisplay, {
-    TOOL_CALL_OPEN_CONTEXT,
-    type ToolCallOpenState,
-  } from "./ToolCallDisplay.svelte";
+  import { TOOL_CALL_OPEN_CONTEXT, type ToolCallOpenState } from "./ToolCallDisplay.svelte";
+  import ToolCallGroup, { TOOL_GROUP_OPEN_CONTEXT } from "./ToolCallGroup.svelte";
   import ReplyControls from "./ReplyControls.svelte";
 
-  // Keep tool-card details open across the live-to-recorded settlement
-  // transition when the component remounts in the history list.
+  // What the person opened stays open when a reply's record replaces the
+  // running reply and its calls are drawn again from the record.
   setContext(TOOL_CALL_OPEN_CONTEXT, new Map<string, ToolCallOpenState>());
+  setContext(TOOL_GROUP_OPEN_CONTEXT, new Map<string, boolean>());
   import { listReplyControls, type AvailableReplyControl } from "../api/plugins";
   import type { StartedReply } from "../protocol/StartedReply";
   import TurnContextInspectorTrigger from "./TurnContextInspectorTrigger.svelte";
@@ -149,6 +155,8 @@
     streamingStore?: StreamingStore;
     displayPreferences?: DisplayPreferences;
     threadAbandoned?: boolean;
+    /** The session's surfaces, so a card that opens one can name it. */
+    surfaces?: SurfaceSummary[];
     onNavigate?: (path: string) => void;
     sendRequest?: (content: string, attachments?: MessageAttachment[]) => void | Promise<string | null>;
   }
@@ -157,7 +165,30 @@
     store, streamingStore, onNavigate, sendRequest,
     displayPreferences = DEFAULT_DISPLAY_PREFERENCES,
     threadAbandoned = false,
+    surfaces = [],
   }: Props = $props();
+
+  // ---- What a call left to open ---------------------------------------------
+
+  const OPENABLE_KINDS: Record<OpenableKind, string> = {
+    surface: "Surface",
+    workflow_run: "Workflow run",
+    page: "Result",
+  };
+
+  // A surface is named by its title as it now stands; anything else by the
+  // headline of the call that made it.
+  function openableTitle(result: OpenableResult): string {
+    const surface = result.surfaceId ? surfaces.find((candidate) => candidate.id === result.surfaceId) : undefined;
+    return surface?.title ?? result.headline ?? (result.kind === "surface" ? "Open the surface" : "Open the result");
+  }
+
+  /** The time a message was sent, with the day where that was not today. */
+  function clockTime(sent: Date): string {
+    const time = sent.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    if (sent.toDateString() === new Date().toDateString()) return time;
+    return `${sent.toLocaleDateString([], { day: "numeric", month: "short" })} ${time}`;
+  }
 
   function messageLinks(node: HTMLElement) {
     return {
@@ -275,8 +306,7 @@
       });
   });
 
-  // ---- Derived display state ------------------------------------------------
-  // These will become fully reactive once the stores are converted to $state.
+  // ---- What is in view ------------------------------------------------------
 
   const messages = $derived(store?.activeConversation?.messages ?? []);
   const threadInView = $derived(store?.activeThreadId ?? store?.activeConversation?.root_thread_id);
@@ -367,10 +397,10 @@
 
   // How a reply's turn ended, where that is said on the reply.
   const TURN_ENDINGS: Record<string, string> = {
-    cancelled: "Response cancelled",
-    interrupted: "↩ Response interrupted",
-    incomplete: "⚠ Response incomplete",
-    failed: "⚠ Response failed",
+    cancelled: "Stopped before the reply was finished.",
+    interrupted: "Interrupted before the reply was finished.",
+    incomplete: "The reply is incomplete.",
+    failed: "The reply failed before it was finished.",
   };
 
   function turnEnding(message: (typeof messages)[number]): string | undefined {
@@ -555,36 +585,45 @@
     );
   }
 
-  // ---- Assistive status announcement ----------------------------------------
-  // The message history itself is NOT a live region: the streaming renderer
-  // rewrites the in-progress assistant message's innerHTML on every token, and
-  // a live region on that container would queue each token for announcement —
-  // an unusable wall of noise for screen-reader users (UI audit f-1).
-  // Instead we derive a single coarse status string from the streaming store's
-  // coarse flags. These flags only change on turn boundaries, so the dedicated
-  // live region below updates a handful of times per turn, not per token.
+  // ---- What is announced ----------------------------------------------------
+  // The thread is not a live region: a reply's passage is redrawn as each
+  // token arrives, and announcing that would read the reply out a fragment at
+  // a time. One line is announced instead, and it changes only where a turn
+  // changes state — a handful of times a turn.
   const streamingStatus = $derived(
     stopping
-      ? "Stopping response"
+      ? "Stopping the reply"
       : awaitingApproval
-        ? "Waiting for your approval"
+        ? "Waiting for your answer"
         : turnError
           ? errorSummary(turnError.message, undefined, liveInterruption)
           : providerRetry
-            ? `Retrying provider: attempt ${providerRetry.attempt} of ${providerRetry.max_retries}`
+            ? `Asking the provider again: attempt ${providerRetry.attempt} of ${providerRetry.max_retries}`
             : isStreaming
-              ? "Generating response"
+              ? "Writing a reply"
               : liveParts.some((part) => part.type === "text")
-                ? "Response complete"
+                ? "Reply finished"
                 : "",
   );
+
+  // ---- The background answers the turn --------------------------------------
+  // A call starting and a turn ending each stir the field once; nothing
+  // moves while a reply is only being written.
+  let stirredFor = { calls: 0, streaming: false };
+  $effect(() => {
+    const calls = liveParts.reduce((count, part) => count + (part.type === "tool_call" ? 1 : 0), 0);
+    const streaming = isStreaming;
+    if (calls > stirredFor.calls) stirField(0.3);
+    else if (stirredFor.streaming && !streaming) stirField(0.45);
+    stirredFor = { calls, streaming };
+  });
 </script>
 
 <!--
-  The history container uses role="region", NOT role="log". role="log" carries
-  an implicit aria-live="polite", which would re-announce every streamed token
-  (UI audit f-1). A neutral region lets sighted users read the stream while a
-  dedicated sr-only live region below announces only coarse status.
+  The thread is a plain region, not a log: a log is announced as it changes,
+  and a reply that streams would be read out token by token. The line below
+  announces only what a listener needs: that a reply started, is waiting on
+  them, failed or finished.
 -->
 <svelte:window onhashchange={() => { fragment = window.location.hash; }} />
 
@@ -596,154 +635,164 @@
   use:messageLinks
   aria-label="Conversation messages"
 >
-  <!-- Dedicated, throttled assistive status — see streamingStatus above. -->
   <div class="sr-only" aria-live="polite" aria-atomic="true">{streamingStatus}</div>
   {#if !hasConversation}
-    <!-- No active conversation — first-time user, or every conversation
-         deleted. The help copy points at the channel's own session controls,
-         which travel with it onto every surface, rather than at a sidebar
-         list that only one surface has.
-         Three registers, not one: Bebas display for the headline (caps are
-         fine in display type), sentence-case body for the help copy, and
-         uppercase mono reserved for the small category label. UI audit f-10. -->
+    <!-- A session that has not started: the page says what starts it. -->
     <div class="empty-state">
-      <p class="empty-headline">Nothing here yet</p>
-      <p class="empty-help">Pick up a conversation from the selector above, or start a new one there.</p>
-      <p class="empty-label">Empty · Conversation</p>
+      <p class="empty-headline">New session</p>
+      <p class="empty-help">Write the first message below. It starts a session in the topic chosen above.</p>
     </div>
   {:else if messages.length === 0 && !isStreaming && !store?.historyRecoveryIncomplete
     && queued.length === 0 && waiting.length === 0}
-    <!-- Conversation created but no messages exchanged yet. -->
     <div class="empty-state">
-      <p class="empty-headline">No messages</p>
-      {#if !threadAbandoned}<p class="empty-help">Send a message below to start the conversation.</p>{/if}
+      <p class="empty-headline">No messages yet</p>
+      {#if !threadAbandoned}<p class="empty-help">Write a message below to begin.</p>{/if}
     </div>
   {:else}
-    <!-- ---- Committed messages from conversation history ---- -->
-    {#each messages as message (message.id ?? message.timestamp)}
+    <div class="column">
+    <!-- ---- The recorded messages ---- -->
+    {#each messages as message, row (message.id ?? message.timestamp)}
       {@const isReply = message.role === "assistant"}
       {@const anchor = message.position == null ? undefined : messageAnchor(message.position, store?.activeThreadId)}
-      <div
+      <article
         class="message"
         id={anchor}
         class:source-target={anchor !== undefined && fragment === `#${anchor}`}
         class:user={isPersonsMessage(message)}
         class:assistant={!isPersonsMessage(message)}
         class:platform={!isPersonsMessage(message) && message.role === "user"}
+        class:latest={row === messages.length - 1}
         aria-label={isPersonsMessage(message) ? "Your message" : `${authorLabel(message)} message`}
       >
-        <!-- The author label is real DOM text, not a CSS ::before — so it
-             reaches the accessibility tree reliably across screen-reader/browser
-             combos (UI audit f-14). It names who wrote the message — the person,
-             the assistant, or the platform path (a schedule, a delegation) that
-             composed it — never the provider-facing role, so a brief the
-             platform wrote is not shown as the person's words. The person's
-             messages sit on the right with mirrored borders so the sides read
-             at a glance even with colour off (UI audit f-23). -->
-        <span class="role-label" class:user-label={isPersonsMessage(message)}>
-          {authorLabel(message)}
-        </span>
+        <!-- Who wrote the message and when, in the margin. The author is the
+             person, the assistant, or the part of the platform that composed
+             it (a schedule, a delegation), never the role the model was shown,
+             so a brief the platform wrote is not shown as the person's words. -->
+        <header class="margin">
+          <span class="role-label">{authorLabel(message)}</span>
+          {@render sentAt(message.timestamp)}
+        </header>
+        <div class="body" class:route={!isPersonsMessage(message)}>
         {#if isPersonsMessage(message)}
           {#if edit && edit.id === message.id}
             <form class="edit-message" onsubmit={(event) => {
               event.preventDefault();
               submitEdit(message.attachments);
             }}>
-              <textarea aria-label="Edit message" rows="3" bind:this={editField} bind:value={edit.content}
+              <textarea class="input" aria-label="Edit message" rows="3" bind:this={editField} bind:value={edit.content}
                 onkeydown={(event) => editKeydown(event, message.attachments)}></textarea>
               {@render attachedImages(message.attachments)}
-              <div class="message-actions">
-                <button type="button" class="branch-link" onclick={cancelEdit}>Cancel</button>
-                <button type="submit" class="branch-link"
+              <div class="edit-actions">
+                <button type="submit" class="btn small primary reactive"
                   disabled={!canContinueOnBranch || !(edit.content.trim() || message.attachments?.length)}
                 >Send edited message</button>
+                <button type="button" class="btn small quiet" onclick={cancelEdit}>Cancel</button>
               </div>
             </form>
           {:else}
-            <div class="message-content user-content">
+            <div class="message-content user-content slip">
               {message.content}
               {@render attachedImages(message.attachments)}
             </div>
           {/if}
         {:else}
-          <!-- A reply is drawn as it happened: each passage, and the calls
-               made between passages where they were made. Passages render
-               as markdown. -->
+          <!-- A reply is drawn as it happened: each passage, and between
+               passages the calls made there, folded into one line. What a
+               call left to open stands under its run, never inside it. -->
           {@const drawn = recordedDrawing(message)}
+          {@const opened = openableByRun(drawn)}
           {#each drawn as part, index (index)}
             {#if part.type === "tool_calls"}
-              <div class="tool-calls-history">
-                {#each part.calls as toolCall, call (`${call}:${toolCall.call_id}`)}
-                  <ToolCallDisplay {toolCall} isLive={false} awaitsRecord={message.id === undefined} />
-                {/each}
-              </div>
+              <ToolCallGroup calls={part.calls} awaitsRecord={message.id === undefined} />
+              {@render openable(opened.get(index))}
             {:else}
               <div
-                class="message-content assistant-content markdown-body riso-tables"
+                class="message-content assistant-content markdown-body prose-tables"
                 class:interrupted={turnEnding(message) !== undefined}
               >
                 {#if shouldRenderMarkdown}
-                  <!-- marked output is trusted (server-generated content only). -->
+                  <!-- The rendered passage is sanitised by renderMarkdown. -->
                   <!-- eslint-disable-next-line svelte/no-at-html-tags -->
                   {@html renderMarkdown(part.text)}
                 {:else}
                   <div class="plain-body">{part.text}</div>
                 {/if}
-
-                <!-- How the turn ended is said on its reply, after all of it.
-                     A platform account of the same turn says it in its own
-                     words. -->
-                {#if index === drawn.length - 1 && turnEnding(message)}
-                  <p class="interrupted-notice">{turnEnding(message)}</p>
-                {/if}
               </div>
+              <!-- How the turn ended is said on its reply, after all of it.
+                   A platform account of the same turn says it in its own
+                   words. -->
+              {#if index === drawn.length - 1 && turnEnding(message)}
+                <p class="turn-note">{turnEnding(message)}</p>
+              {/if}
             {/if}
           {/each}
         {/if}
         {#if message.origin === "platform" && message.turn_state === "refused" && streamingStore && !threadAbandoned}
           {@const input = turnRequest(message)}
           {#if input !== null}
-            <button class="branch-link" disabled={isStreaming} onclick={() => retry(input)}>Retry request</button>
+            <button class="text-btn" disabled={isStreaming} onclick={() => retry(input)}>Send the request again</button>
           {/if}
         {/if}
         {#if endedWithoutReply(message)}
           {@const calls = nestCalls(callsOf(message.parts ?? []))}
           {#if calls.length > 0}
-            <div class="tool-calls-history">
-              {#each calls as toolCall, index (`${index}:${toolCall.call_id}`)}
-                <ToolCallDisplay {toolCall} isLive={false} />
-              {/each}
+            <div class="route unanswered">
+              <ToolCallGroup {calls} />
+              {@render openable(openableResults(calls))}
             </div>
           {/if}
           {#if message.turn_state !== "failed" || !message.failure_message}
-            <p class="interrupted-notice">
-              {message.turn_state === "cancelled" ? "Cancelled before a reply" : message.turn_state === "interrupted" ? "↩ Interrupted before a reply" : "⚠ No reply — the turn failed"}
+            <p class="turn-note">
+              {message.turn_state === "cancelled" ? "Stopped before a reply." : message.turn_state === "interrupted" ? "Interrupted before a reply." : "The turn failed before a reply."}
             </p>
           {/if}
         {/if}
         {#each message.step_failure_notices ?? [] as notice}
           {#if notice !== message.failure_message}
-            <p class="interrupted-notice">{notice}</p>
+            <p class="turn-note">{notice}</p>
           {/if}
         {/each}
         {#if message.failure_message && isLastTurnMessage(message)}
           {@render failureNotice(message.failure_message, message.model, retryRequest(message), message.turn_state === "interrupted")}
         {/if}
         {#if !message.failure_message && retryRequest(message) !== null && !isStreaming}
-          <button class="branch-link" onclick={() => retry(retryRequest(message)!)}>Retry</button>
+          <button class="text-btn" onclick={() => retry(retryRequest(message)!)}>Try again</button>
         {/if}
-        {#if shouldShowModel(message.role) && message.model}
-          <div class="message-model">{message.model}</div>
-        {/if}
-        {#if message.turn_id && opensTurnRecord(message)}
-          <!-- Inspectability affordance: every agent turn's assembled
-               context is one click away, per the platform's
-               reconstructable-afterwards claim. -->
-          <TurnContextInspectorTrigger
-            turnId={message.turn_id}
-            presentation="message"
-            {inspectorTarget}
-          />
+        <!-- ---- What can be done with this message, and what it ran on ---- -->
+        {#if !edit || edit.id !== message.id}
+          {@const id = message.id}
+          {@const askFrom = store?.branchFrom && isReply && streamingStore && lastReplyOfTurn(message) ? turnInputs(message)[0]?.id : undefined}
+          {@const request = askFrom ? turnRequest(message) : null}
+          {@const showsModel = shouldShowModel(message.role) && !!message.model}
+          {@const opensRecord = !!message.turn_id && opensTurnRecord(message)}
+          {#if showsModel || opensRecord || (store?.branchFrom && (id || request))}
+            <div class="colophon message-actions">
+              {#if showsModel}<span class="tag message-model">{message.model}</span>{/if}
+              {#if message.turn_id && opensRecord}
+                <!-- Everything the model was given for this turn is one click away. -->
+                <TurnContextInspectorTrigger
+                  turnId={message.turn_id}
+                  label="Turn context"
+                  presentation="message"
+                  {inspectorTarget}
+                />
+              {/if}
+              {#if store?.branchFrom}
+                {#if id && streamingStore && isPersonsMessage(message)}
+                  <button class="text-btn" disabled={!canContinueOnBranch}
+                    onclick={() => openEdit(id, message.submitted_content ?? message.content)}>Edit message</button>
+                {/if}
+                {#if askFrom && request}
+                  <button class="text-btn" disabled={!canContinueOnBranch}
+                    onclick={() => branchAt(askFrom, request, id ?? message.timestamp)}>Ask again</button>
+                {/if}
+                {#if id}
+                  <button class="text-btn" disabled={branching} aria-label="Branch from this message"
+                    onclick={() => branchAt(id)}>Branch from here</button>
+                {/if}
+              {/if}
+            </div>
+          {/if}
         {/if}
         {#if isReply && (message.id !== undefined || message.turn_id) && conversationInView !== null}
           {#key replyControlScope}
@@ -757,48 +806,29 @@
             />
           {/key}
         {/if}
-        {#if store?.branchFrom && (!edit || edit.id !== message.id)}
-          {@const id = message.id}
-          {@const anchor = isReply && streamingStore && lastReplyOfTurn(message) ? turnInputs(message)[0]?.id : undefined}
-          {@const request = anchor ? turnRequest(message) : null}
-          {#if id || request}
-            <div class="message-actions">
-              {#if id && streamingStore && isPersonsMessage(message)}
-                <button class="branch-link" disabled={!canContinueOnBranch}
-                  onclick={() => openEdit(id, message.submitted_content ?? message.content)}>Edit message</button>
-              {/if}
-              {#if anchor && request}
-                <button class="branch-link" disabled={!canContinueOnBranch}
-                  onclick={() => branchAt(anchor, request, id ?? message.timestamp)}>Ask again</button>
-              {/if}
-              {#if id}
-                <button class="branch-link" disabled={branching} aria-label="Branch from this message"
-                  onclick={() => branchAt(id)}>Branch from here</button>
-              {/if}
-            </div>
-          {/if}
-        {/if}
         {#if branchError && branchError.messageId === (message.id ?? message.timestamp)}
           <p class="thread-action-error" role="alert">{branchError.detail}</p>
         {/if}
-      </div>
+        </div>
+      </article>
     {/each}
 
-    <!-- ---- The running reply: drawn as its frames arrive, each passage
-         and each call where it happened, as its record will be drawn ---- -->
+    <!-- ---- The running reply, drawn as its frames arrive: each passage and
+         each run of calls where it happened, as its record will be drawn ---- -->
     {#if liveDrawing.length > 0}
-      <div class="message assistant streaming" aria-label="Assistant message">
-        <span class="role-label">Assistant</span>
+      {@const opened = openableByRun(liveDrawing)}
+      <article class="message assistant streaming" class:generating={isGenerating} aria-label="Assistant message">
+        <header class="margin">
+          <span class="role-label">Assistant</span>
+          {#if isGenerating}<span class="margin-note live">writing</span>{/if}
+        </header>
+        <div class="body route">
         {#each liveDrawing as part, index (index)}
           {#if part.type === "tool_calls"}
-            <!-- isLive is true for calls still running (no result yet), false once done. -->
-            <div class="tool-calls-live">
-              {#each part.calls as toolCall, call (`${call}:${toolCall.call_id}`)}
-                <ToolCallDisplay {toolCall} isLive={toolCall.status === null} awaitsRecord />
-              {/each}
-            </div>
+            <ToolCallGroup calls={part.calls} live awaitsRecord />
+            {@render openable(opened.get(index))}
           {:else}
-            <div class="message-content assistant-content markdown-body riso-tables">
+            <div class="message-content assistant-content markdown-body prose-tables">
               {#if shouldRenderMarkdown}
                 <StreamedPassage text={part.text} render={renderMarkdown} />
               {:else}
@@ -806,74 +836,90 @@
               {/if}
 
               {#if isGenerating && index === liveDrawing.length - 1}
-                <!-- Blinking cursor to signal active generation. Decoration only —
-                     muted ink so it stops competing with status/error colour
-                     (UI audit f-17). -->
-                <span class="cursor" aria-hidden="true">▌</span>
+                <!-- Where the reply is being written. Decoration only. -->
+                <span class="cursor" aria-hidden="true"></span>
               {/if}
             </div>
           {/if}
         {/each}
-      </div>
+        </div>
+      </article>
     {/if}
 
     {#if providerRetry}
-      <div class="inline-retry" role="status">
-        <span class="retry-mark">
+      <p class="notice warning inline-retry" role="status">
+        <span>
           {providerRetry.status === "waiting"
-            ? `WAIT ${retryWaitSeconds}s`
+            ? `Waiting ${retryWaitSeconds}s before asking ${providerRetry.provider} again.`
             : providerRetry.status === "resuming"
-              ? "RESUME"
-              : "FAILED"}
+              ? `Asking ${providerRetry.provider} again.`
+              : `${providerRetry.provider} did not answer.`}
+          Attempt {providerRetry.attempt} of {providerRetry.max_retries}.
         </span>
-        <span class="retry-label">
-          retry {providerRetry.attempt} of {providerRetry.max_retries} · provider · {providerRetry.provider}
-        </span>
-      </div>
+      </p>
     {/if}
 
     {#if store?.historyRecoveryIncomplete}
-      <p class="interrupted-notice" role="status">Could not recover the complete conversation. The messages and queue shown may be incomplete.</p>
-      {#if store.selectThread}
-        <button type="button" class="branch-link" onclick={() => store?.selectThread?.(store.activeThreadId ?? null)}>Retry reading thread</button>
-      {/if}
+      <div class="notice warning" role="status">
+        <span>Some of this session could not be read, so the messages and queued messages shown may be incomplete.</span>
+        {#if store.selectThread}
+          <button type="button" class="text-btn" onclick={() => store?.selectThread?.(store.activeThreadId ?? null)}>Read it again</button>
+        {/if}
+      </div>
     {/if}
 
-    <!-- ---- Turn error: shown inline after any partial response ---- -->
+    <!-- ---- A failure of the running turn, after whatever it wrote ---- -->
     {#if turnError && !recordedFailure}
       {@render failureNotice(turnError.message, undefined, null, liveInterruption)}
     {/if}
 
     <!-- ---- Messages held for the next turn ---- -->
     {#each queued as held (held.id)}
-      <div class="message queued" class:user={held.origin === "user"} aria-label="Queued message">
-        <span class="role-label" class:user-label={held.origin === "user"}>
-          {authorLabel({ role: "user", origin: held.origin })} · queued
-        </span>
-        <div class="message-content user-content queued-content">{held.content}{@render attachedImages(held.attachments)}</div>
-      </div>
+      <article class="message queued" class:user={held.origin === "user"} aria-label="Queued message">
+        <header class="margin">
+          <span class="role-label">{authorLabel({ role: "user", origin: held.origin })}</span>
+          <span class="margin-note">held for the next turn</span>
+        </header>
+        <div class="body">
+          <div class="message-content user-content slip queued-content">{held.content}{@render attachedImages(held.attachments)}</div>
+        </div>
+      </article>
     {/each}
-    <!-- Sent while the turn runs, not yet held or run by the gateway. -->
+    <!-- Sent while the turn runs, and not yet held or run by the gateway. -->
     {#each waiting as send (send.client_id)}
-      <div class="message queued user" aria-label="Waiting message">
-        <span class="role-label user-label">You · {send.unconfirmed ? "not confirmed" : "waiting"}</span>
-        <div class="message-content user-content queued-content">{send.content}{@render attachedImages(send.attachments)}</div>
-        {#if send.unconfirmed}
-          <p class="waiting-note" role="status">{send.unconfirmed}</p>
-          <div class="error-actions">
-            {#if !threadAbandoned}
-              <button type="button" class="branch-link" onclick={() => {
-                if (streamingStore?.clearUnconfirmedSend?.(send.client_id)) retry(send);
-              }}>Send again</button>
-            {/if}
-            <button type="button" class="branch-link"
-              onclick={() => streamingStore?.clearUnconfirmedSend?.(send.client_id)}>Clear</button>
-          </div>
-        {/if}
-      </div>
+      <article class="message queued user" aria-label="Waiting message">
+        <header class="margin">
+          <span class="role-label">You</span>
+          <span class="margin-note">{send.unconfirmed ? "not confirmed" : "sending"}</span>
+        </header>
+        <div class="body">
+          <div class="message-content user-content slip queued-content">{send.content}{@render attachedImages(send.attachments)}</div>
+          {#if send.unconfirmed}
+            <p class="waiting-note" role="status">{send.unconfirmed}</p>
+            <div class="error-actions">
+              {#if !threadAbandoned}
+                <button type="button" class="text-btn" onclick={() => {
+                  if (streamingStore?.clearUnconfirmedSend?.(send.client_id)) retry(send);
+                }}>Send again</button>
+              {/if}
+              <button type="button" class="text-btn"
+                onclick={() => streamingStore?.clearUnconfirmedSend?.(send.client_id)}>Clear</button>
+            </div>
+          {/if}
+        </div>
+      </article>
     {/each}
+    </div>
   {/if}
 </div>
+
+<!-- When a message was sent: the time, and the day where it was not today. -->
+{#snippet sentAt(timestamp: string)}
+  {@const sent = new Date(timestamp)}
+  {#if !Number.isNaN(sent.getTime())}
+    <time datetime={timestamp} title={sent.toLocaleString()}>{clockTime(sent)}</time>
+  {/if}
+{/snippet}
 
 <!-- Images the person sent with a message, shown as they sent them. -->
 {#snippet attachedImages(attachments: MessageAttachment[] | null | undefined)}
@@ -888,444 +934,511 @@
   {/if}
 {/snippet}
 
+<!-- What a run of calls left to open: a surface, a workflow run, a page. -->
+{#snippet openable(results: OpenableResult[] | undefined)}
+  {#each results ?? [] as result (result.href)}
+    <a class="plate reactive" href={result.href}>
+      <span class="plate-mark" aria-hidden="true">
+        <Icon name={result.kind === "surface" ? "surfaces" : result.kind === "workflow_run" ? "activity" : "link"} size={1.1} />
+      </span>
+      <span class="plate-text">
+        <span class="plate-title">{openableTitle(result)}</span>
+        <span class="plate-kind">{OPENABLE_KINDS[result.kind]}</span>
+      </span>
+      <span class="plate-open" aria-hidden="true"><Icon name="external" size={0.85} /></span>
+    </a>
+  {/each}
+{/snippet}
+
 {#snippet failureNotice(detail: string, model: string | null | undefined, request: ReturnType<typeof turnRequest>, interrupted = false)}
   <div class="turn-error" role="alert">
-    <span class="error-icon" aria-hidden="true">⚠</span>
+    <span class="error-icon" aria-hidden="true"><Icon name="alert" /></span>
     <div class="error-message">
       <p>{errorSummary(detail, model, interrupted)}</p>
       <div class="error-actions">
         {#if request !== null}
-          <button class="branch-link" disabled={isStreaming} onclick={() => retry(request)}>Retry</button>
+          <button class="text-btn" disabled={isStreaming} onclick={() => retry(request)}>Try again</button>
         {/if}
-        <a href={providerSettingsLink(detail)}>Provider settings</a>
+        <a class="text-btn" href={providerSettingsLink(detail)}>Provider settings</a>
       </div>
-      <details><summary>Technical details</summary><pre>{detail}</pre></details>
+      <details><summary>Full error</summary><pre>{detail}</pre></details>
     </div>
   </div>
 {/snippet}
 
 <div class="turn-context-inspector-outlet" bind:this={inspectorTarget}></div>
 
-
 <style>
-  .attached-images {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-top: 6px;
-  }
-
-  .attached-image {
-    max-width: 160px;
-    max-height: 120px;
-    object-fit: contain;
-    border: 1px solid var(--rule-soft);
-  }
-
-  /* The branch action reads like the context link beside it: a dotted
-     underline in soft ink, no button chrome, so it never competes with the
-     message. */
-  .branch-link {
-    border: none;
-    background: none;
-    padding: 0;
-    margin-top: 4px;
-    align-self: flex-start;
-    font-size: 0.75rem;
-    color: var(--ink-soft);
-    cursor: pointer;
-    text-decoration: underline dotted;
-  }
-  .branch-link:hover { color: var(--ink); }
-  .message-actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px 12px;
-  }
-
-  .message.user .message-actions { justify-content: flex-end; }
-
-  .branch-link:disabled {
-    cursor: default;
-    opacity: 0.55;
-  }
-
-  .edit-message {
-    width: min(32rem, 100%);
-  }
-
-  .edit-message textarea {
-    box-sizing: border-box;
-    width: 100%;
-    padding: 8px;
-    resize: vertical;
-    font: inherit;
-    color: var(--ink);
-    background: var(--paper);
-    border: 1px solid var(--rule-soft);
-  }
-
-  .thread-action-error {
-    margin: 4px 0 0;
-    color: var(--error);
-    font-size: 0.75rem;
-  }
-
-  /*
-    Riso conversation surface. Messages are not bubbles in the design — they
-    are short ink-coloured passages prefixed by an uppercased "WHO" label,
-    bordered with a single coloured rule:
-      ASSISTANT  → left ink rule + faint ink wash, left-aligned
-      USER       → right ink-orange rule + faint orange wash, right-aligned
-    Roles sit on opposite sides with mirrored borders so they read at a glance
-    even with colour off (UI audit f-23).
-  */
-
+  /* The thread scrolls inside the page; the column in it holds a reading
+     measure and is centred, so the margin labels sit beside it. */
   .message-display {
+    container-type: inline-size;
     flex: 1;
-    overflow-y: auto;
-    padding: 18px 22px;
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
     min-height: 0;
-    background: var(--paper);
+    overflow-y: auto;
+    padding: var(--space-6) var(--space-5) calc(var(--space-7) + var(--question-height, 0px));
+    scrollbar-gutter: stable;
   }
 
-  /* ---- Empty state -------------------------------------------------------- */
-  /* Three registers (UI audit f-10): display headline carries the caps burden,
-     sentence-case body delivers the help, uppercase mono is reserved for the
-     small category label. The old all-caps-mono help copy hurt word-shape
-     recognition and was indistinguishable from a metadata label. */
+  .column {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-6);
+    max-width: calc(var(--measure) + 5.75rem);
+    margin: 0 auto;
+  }
+
+  :global(body.density-compact) .column {
+    gap: var(--space-5);
+  }
+
+  /* ---- Nothing to show yet --------------------------------------------- */
 
   .empty-state {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
+    display: grid;
+    place-content: center;
+    justify-items: center;
+    gap: var(--space-2);
+    min-height: 100%;
     text-align: center;
-    color: var(--ink);
-    padding: 24px;
   }
 
   .empty-headline {
-    margin: 0;
-    font-family: var(--font-display);
-    font-weight: 400;
-    font-size: var(--font-display-2);
-    line-height: 1;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-    color: var(--ink);
+    font-size: var(--font-title-3);
+    font-weight: 500;
+    letter-spacing: -0.01em;
   }
 
   .empty-help {
-    margin: 0;
-    font-family: var(--font-body);
-    font-size: var(--font-body-sm);
+    max-width: 36ch;
+    color: var(--ink-mute);
+    font-size: var(--font-body-md);
     line-height: 1.55;
-    color: var(--ink-soft);
-    max-width: 34ch;
   }
 
-  .empty-label {
-    margin: 6px 0 0;
-    font-family: var(--font-mono);
-    font-weight: 500;
-    font-size: var(--font-meta);
-    line-height: 1;
-    letter-spacing: 0.18em;
-    text-transform: uppercase;
-    color: var(--ink-soft);
-  }
-
-  /* ---- Message rows ------------------------------------------------------- */
+  /* ---- A message: who and when in the margin, the words beside it ------ */
 
   .message {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
+    display: grid;
+    grid-template-columns: 4.5rem minmax(0, 1fr);
+    gap: 0 1.25rem;
+    align-items: start;
   }
 
   .message.source-target {
-    outline: 1px solid var(--ink);
-    outline-offset: 4px;
-    scroll-margin-block-start: 8px;
+    outline: 1px solid var(--rule-strong);
+    outline-offset: 0.5rem;
+    scroll-margin-block-start: 1rem;
   }
 
-  /* User messages sit on the right; assistant messages on the left. The role
-     label and content both follow the side, so the border side mirrors too. */
-  .message.user {
-    align-items: flex-end;
+  .margin {
+    display: grid;
+    justify-items: end;
+    gap: 0.3rem;
+    padding-top: 0.2rem;
+    text-align: right;
   }
 
-  /* The "WHO" label is real DOM text (UI audit f-14) — not a CSS ::before,
-     which screen readers expose inconsistently. */
   .role-label {
-    font-family: var(--font-mono);
-    font-weight: 500;
-    font-size: var(--font-meta);
-    line-height: 1;
-    letter-spacing: 0.2em;
-    text-transform: uppercase;
     color: var(--ink-soft);
-  }
-
-  .role-label.user-label {
-    color: var(--ink-orange);
-  }
-
-  /* A message the platform wrote — a schedule's brief, a delegation's
-     notice — reads on the assistant's side with a softer rule, so it is
-     neither the person's words nor the model's reply at a glance. */
-  .message.platform .message-content {
-    border-left-color: var(--ink-soft);
-  }
-
-  /* A message held for the next turn: the person's words, not yet taken up,
-     so it reads muted until the running turn ends. */
-  .message.queued .queued-content {
-    opacity: 0.7;
-    border-style: dashed;
-  }
-
-  .waiting-note {
-    margin: 4px 0 0;
-    font-size: var(--font-meta);
-    color: var(--ink-soft);
-  }
-
-  /* ---- Message content ---------------------------------------------------- */
-
-  .message-content {
-    padding: 10px 14px;
-    border-left: 3px solid var(--ink);
-    background: color-mix(in srgb, var(--ink) 6%, transparent);
-    font-family: var(--font-body);
-    font-size: var(--font-body-sm);
-    line-height: 1.55;
-    color: var(--ink);
-    word-break: break-word;
-    max-width: 80ch;
-  }
-
-  /* An assistant reply spans the conversation column, as tool blocks do, so
-     tables and code blocks have room; the readable line-length cap sits on
-     its prose elements instead (see the reply rules after the markdown body).
-     Platform-written messages keep the bubble cap. */
-  .message:not(.platform) .assistant-content {
-    max-width: none;
-  }
-
-  :global(body.display-density-comfortable) .message-display {
-    gap: 18px;
-  }
-
-  :global(body.display-density-comfortable) .message-content {
-    padding: 14px 18px;
-    font-size: var(--font-body-md);
-    line-height: 1.7;
-  }
-
-  /* Assistant: left rule, left-aligned (default above). */
-  .user-content {
-    /* Mirror to the right side so user and assistant read as distinct roles
-       even with colour off (UI audit f-23). */
-    border-left: none;
-    border-right: 3px solid var(--ink-orange);
-    background: color-mix(in srgb, var(--accent) 8%, transparent);
-    /* User-written text preserves manual line breaks. */
-    white-space: pre-wrap;
-  }
-
-  .plain-body {
-    max-width: 80ch;
-    white-space: pre-wrap;
-  }
-
-  .message-model {
-    width: fit-content;
-    margin-top: 2px;
-    padding: 3px 6px;
-    border: 1px solid var(--rule-soft);
-    color: var(--ink-soft);
-    font-family: var(--font-mono);
-    font-size: var(--font-meta);
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
-  }
-
-  .assistant-content.interrupted {
-    /* Dashed error-coloured rule replaces the solid ink rule when a turn was
-       cut. Uses --error so an interrupted turn reads as trouble, not "another
-       orange thing" (UI audit f-17). */
-    border-left-style: dashed;
-    border-left-color: var(--error);
-  }
-
-  /* ---- Streaming cursor --------------------------------------------------- */
-
-  .cursor {
-    display: inline-block;
-    animation: blink 1s step-start infinite;
-    /* Decoration drops to muted ink so it stops competing with status and
-       error colour (UI audit f-17). */
-    color: var(--ink-soft);
-    font-family: var(--font-mono);
-  }
-
-  @keyframes blink {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0; }
-  }
-
-  /* ---- Interrupted turn notice -------------------------------------------- */
-
-  .interrupted-notice {
-    margin: 8px 0 0;
-    font-family: var(--font-mono);
-    font-weight: 500;
-    font-size: var(--font-meta);
-    letter-spacing: 0.16em;
-    text-transform: uppercase;
-    color: var(--error);
-  }
-
-  /* ---- Inline retry chip -------------------------------------------------- */
-
-  .inline-retry {
-    align-self: flex-start;
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 10px;
-    background: var(--paper);
-    border: 1px solid var(--error);
-    font-family: var(--font-mono);
-    font-weight: 500;
-    font-size: var(--font-label-sm);
-    line-height: 1;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
-    color: var(--ink);
-    max-width: 80ch;
-  }
-
-  .retry-mark {
-    padding: 2px 6px;
-    background: var(--error);
-    color: var(--paper);
-    font-size: var(--font-meta);
-    letter-spacing: 0.18em;
-  }
-
-  .retry-label {
-    color: var(--ink-soft);
-    text-transform: none;
-    font-family: var(--font-body);
-    font-weight: 400;
     font-size: var(--font-label-md);
-    letter-spacing: 0;
+    font-weight: 500;
+    line-height: 1.2;
   }
 
-  /* ---- Inline turn error -------------------------------------------------- */
+  .message.user .role-label {
+    color: var(--ink);
+  }
 
-  .turn-error {
-    align-self: flex-start;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 8px 12px;
-    background: color-mix(in srgb, var(--error) 10%, transparent);
-    border-left: 3px solid var(--error);
+  .margin time,
+  .margin-note {
+    color: var(--ink-mute);
     font-family: var(--font-mono);
-    font-weight: 500;
     font-size: var(--font-label-sm);
-    letter-spacing: 0.08em;
-    text-transform: none;
-    color: var(--error);
-    max-width: min(100%, 80ch);
-    box-sizing: border-box;
+    line-height: 1.3;
+  }
+
+  .margin-note {
+    color: var(--warning);
+  }
+
+  .margin-note.live {
+    color: var(--accent-text);
+  }
+
+  .body {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.8rem;
     min-width: 0;
+  }
+
+  /* A reply is a route: a line down its side, a mark on it at each run of calls. */
+  .route {
+    --rail-offset: 1.25rem;
+    padding-left: var(--rail-offset);
+    border-left: 1px solid var(--rule-soft);
+  }
+
+  .route.unanswered {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.8rem;
+  }
+
+  /* While the reply is written its line ends in a mark that breathes. */
+  .streaming.generating .route {
+    border-image: linear-gradient(var(--rule-soft) calc(100% - 2.75rem), var(--accent)) 1;
+  }
+
+  /* On a narrow page the margin lies over the message instead of beside it. */
+  @container (max-width: 38rem) {
+    .message {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 0.4rem;
+    }
+
+    .margin {
+      display: flex;
+      align-items: baseline;
+      justify-items: start;
+      gap: 0.6rem;
+      padding-top: 0;
+      text-align: left;
+    }
+  }
+
+  /* ---- The person's message: a slip ------------------------------------ */
+
+  .slip {
+    justify-self: start;
+    max-width: min(100%, 38rem);
+    padding: 0.65rem 0.9rem;
+    border: var(--border);
+    border-left: 2px solid var(--ink-soft);
+    border-radius: 0 var(--radius) var(--radius) 0;
+    background: var(--surface-2);
+    font-size: var(--font-reading);
+    line-height: 1.55;
+    /* What the person typed keeps its line breaks. */
+    white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
 
-  .error-message { min-width: 0; }
-  .error-message p { margin: 0 0 8px; }
-  .error-message pre { white-space: pre-wrap; overflow-wrap: anywhere; }
-  .error-actions { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; margin-bottom: 8px; }
-  .error-icon {
-    flex-shrink: 0;
+  /* Held for the next turn: the person's words, not yet taken up. */
+  .queued .slip {
+    border-style: dashed;
+    background: none;
+    color: var(--ink-soft);
   }
 
-  /* ---- Markdown body ------------------------------------------------------ */
-  /* Scoped via :global() to reach into {@html} output. */
+  .waiting-note {
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+  }
+
+  .attached-images {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    margin-top: 0.5rem;
+  }
+
+  .attached-image {
+    max-width: 10rem;
+    max-height: 7.5rem;
+    object-fit: contain;
+    border: var(--border);
+  }
+
+  .edit-message {
+    display: grid;
+    gap: 0.5rem;
+    max-width: 38rem;
+  }
+
+  .edit-message textarea {
+    resize: vertical;
+    font-size: var(--font-reading);
+    line-height: 1.55;
+  }
+
+  .edit-actions {
+    display: flex;
+    gap: 0.5rem;
+  }
+
+  /* ---- A reply's passages ---------------------------------------------- */
+
+  .assistant-content {
+    min-width: 0;
+    color: var(--ink);
+    font-size: var(--font-reading);
+    line-height: 1.65;
+    overflow-wrap: anywhere;
+  }
+
+  /* What the platform wrote reads a step back from the assistant's reply. */
+  .message.platform .assistant-content {
+    color: var(--ink-soft);
+  }
+
+  .plain-body {
+    max-width: var(--measure);
+    white-space: pre-wrap;
+  }
+
+  /* Where the reply is being written. */
+  .cursor {
+    display: inline-block;
+    width: 2px;
+    height: 1.05em;
+    margin-left: 2px;
+    vertical-align: -0.16em;
+    background: var(--accent);
+    animation: nib 1s steps(2, jump-none) infinite;
+  }
+
+  @keyframes nib {
+    50% { opacity: 0.15; }
+  }
+
+  .turn-note {
+    color: var(--error);
+    font-size: var(--font-body-sm);
+  }
+
+  /* ---- What a run left to open ----------------------------------------- */
+
+  .plate {
+    justify-self: start;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0.75rem;
+    min-width: min(100%, 18rem);
+    max-width: min(100%, 30rem);
+    padding: 0.55rem 0.75rem;
+    border: var(--border-strong);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--ink);
+    text-decoration: none;
+    transition: border-color 0.15s, translate 0.2s var(--ease-spring);
+  }
+
+  .plate:hover {
+    border-color: var(--accent);
+  }
+
+  .plate:active {
+    translate: 0 1px;
+  }
+
+  .plate-mark {
+    display: grid;
+    place-items: center;
+    width: 2rem;
+    height: 2rem;
+    border: var(--border);
+    background: var(--hatch);
+    color: var(--ink-soft);
+  }
+
+  .plate-text {
+    display: grid;
+    gap: 0.15rem;
+    min-width: 0;
+  }
+
+  .plate-title {
+    overflow: hidden;
+    font-size: var(--font-body-md);
+    font-weight: 500;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .plate-kind {
+    color: var(--ink-mute);
+    font-family: var(--font-mono);
+    font-size: var(--font-label-sm);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+
+  .plate-open {
+    display: inline-flex;
+    color: var(--ink-mute);
+  }
+
+  .plate:hover .plate-open {
+    color: var(--accent-text);
+  }
+
+  /* ---- What can be done with a message --------------------------------- */
+
+  .colophon {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.3rem 1rem;
+    min-height: 1.375rem;
+    transition: opacity 0.15s;
+  }
+
+  .colophon :global(.context-link) {
+    color: var(--ink-soft);
+    font-size: var(--font-label-md);
+  }
+
+  /* With a pointer that hovers, the actions of earlier messages wait until
+     the message is pointed at or holds the focus; they keep their place, so
+     nothing moves when they show. */
+  @media (hover: hover) {
+    .message:not(.latest):not(:hover):not(:focus-within) .colophon {
+      opacity: 0;
+    }
+
+    :global(body.contrast-more) .message .colophon {
+      opacity: 1;
+    }
+  }
+
+  .thread-action-error {
+    color: var(--error);
+    font-size: var(--font-label-md);
+  }
+
+  /* ---- A turn that failed ---------------------------------------------- */
+
+  .turn-error {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.6rem;
+    max-width: var(--measure);
+    padding: 0.65rem 0.85rem;
+    border-left: 2px solid var(--error);
+    background: var(--surface);
+    font-size: var(--font-body-sm);
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+
+  .error-icon {
+    flex: none;
+    display: inline-flex;
+    padding-top: 0.15rem;
+    color: var(--error);
+  }
+
+  .error-message {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.45rem;
+    min-width: 0;
+  }
+
+  .error-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.3rem 1rem;
+  }
+
+  .error-message summary {
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+    cursor: pointer;
+  }
+
+  .error-message pre {
+    margin-top: 0.4rem;
+    color: var(--ink-soft);
+    font-family: var(--font-mono);
+    font-size: var(--font-label-md);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .inline-retry {
+    justify-self: start;
+  }
+
+  /* ---- Rendered Markdown ------------------------------------------------ */
+  /* These reach into rendered output, which carries no scoping class. */
 
   .markdown-body :global(p) {
-    margin: 0 0 0.75em;
+    margin: 0 0 0.8em;
   }
 
-  .markdown-body :global(p:last-child) {
+  .markdown-body :global(> :last-child) {
     margin-bottom: 0;
+  }
+
+  .markdown-body :global(> :first-child) {
+    margin-top: 0;
   }
 
   .markdown-body :global(h1),
   .markdown-body :global(h2),
   .markdown-body :global(h3),
   .markdown-body :global(h4) {
-    margin: 0.75em 0 0.25em;
-    font-family: var(--font-display);
-    font-weight: 400;
-    line-height: 1.1;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-    color: var(--ink-orange);
+    margin: 1.3em 0 0.45em;
+    color: var(--ink);
+    font-weight: 600;
+    line-height: 1.25;
+    letter-spacing: -0.01em;
   }
 
-  .markdown-body :global(h1) { font-size: 22px; }
-  .markdown-body :global(h2) { font-size: 19px; }
-  .markdown-body :global(h3) { font-size: 17px; }
-  .markdown-body :global(h4) { font-size: 15px; }
+  .markdown-body :global(h1) { font-size: 1.3em; }
+  .markdown-body :global(h2) { font-size: 1.16em; }
+  .markdown-body :global(h3) { font-size: 1.05em; }
+  .markdown-body :global(h4) { font-size: 1em; color: var(--ink-soft); }
+
+  .markdown-body :global(strong) {
+    font-weight: 600;
+  }
 
   .markdown-body :global(ul),
   .markdown-body :global(ol) {
-    margin: 0.5em 0;
-    padding-left: 1.5em;
+    margin: 0.5em 0 0.8em;
+    padding-left: 1.4em;
   }
 
   .markdown-body :global(li) {
-    margin: 0.2em 0;
+    margin: 0.25em 0;
+  }
+
+  .markdown-body :global(li::marker) {
+    color: var(--ink-mute);
   }
 
   .markdown-body :global(code) {
-    /* Inline code is decoration, not status — drop off the orange family so it
-       stops competing with primary action and error colour (UI audit f-17). */
+    padding: 0.08em 0.35em;
+    border: var(--border);
+    border-radius: var(--radius);
+    background: var(--surface-2);
     font-family: var(--font-mono);
-    font-size: 0.85em;
-    background: var(--paper-deep);
-    border: 1px solid var(--rule-faint);
-    padding: 0.05em 0.35em;
-    color: var(--ink);
+    font-size: 0.86em;
   }
 
   .markdown-body :global(pre) {
-    background: var(--paper-deep);
-    color: var(--ink);
-    border-left: 3px solid var(--ink);
-    padding: 12px 16px;
+    margin: 0.8em 0;
+    padding: 0.75rem 1rem;
     overflow-x: auto;
-    margin: 0.6em 0;
+    border-left: 2px solid var(--ink-faint);
+    background: var(--surface);
     font-family: var(--font-mono);
+    line-height: 1.6;
   }
 
   .markdown-body :global(pre code) {
-    background: none;
-    border: none;
     padding: 0;
-    color: inherit;
-    font-size: 0.85em;
+    border: none;
+    background: none;
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
   }
 
   .markdown-body :global(pre) :global(.hljs-keyword),
@@ -1349,44 +1462,54 @@
   }
 
   .markdown-body :global(blockquote) {
-    border-left: 3px dashed var(--rule-soft);
-    margin: 0.5em 0;
+    margin: 0.8em 0;
     padding-left: 1em;
+    border-left: 2px solid var(--rule-strong);
     color: var(--ink-soft);
   }
 
   .markdown-body :global(a) {
-    color: var(--ink-orange);
+    color: var(--accent-text);
     text-decoration: underline;
+    text-decoration-color: color-mix(in srgb, var(--accent-text) 45%, transparent);
     text-decoration-thickness: 1px;
-    text-underline-offset: 2px;
+    text-underline-offset: 0.18em;
   }
 
-  /* An assistant reply spans the column, so its prose carries the readable
-     line-length cap while tables and code blocks use the full width. A table
-     wider than the column scrolls inside itself, as pre does, rather than
-     wrapping its cells mid-word or widening the reply. Platform-written
-     messages keep the bubble cap and the markdown rules above unchanged. */
-  .message:not(.platform) .markdown-body :global(p),
-  .message:not(.platform) .markdown-body :global(ul),
-  .message:not(.platform) .markdown-body :global(ol),
-  .message:not(.platform) .markdown-body :global(h1),
-  .message:not(.platform) .markdown-body :global(h2),
-  .message:not(.platform) .markdown-body :global(h3),
-  .message:not(.platform) .markdown-body :global(h4),
-  .message:not(.platform) .markdown-body :global(blockquote) {
-    max-width: 80ch;
+  .markdown-body :global(a:hover) {
+    text-decoration-color: currentColor;
   }
 
-  .message:not(.platform) .markdown-body :global(table) {
+  .markdown-body :global(hr) {
+    margin: 1.2em 0;
+    border: none;
+    border-top: var(--border);
+  }
+
+  /* Prose holds a reading measure; tables and code take the column's width.
+     A table wider than the column scrolls inside itself, as code does,
+     so it neither breaks its cells mid-word nor widens the reply. */
+  .markdown-body :global(p),
+  .markdown-body :global(ul),
+  .markdown-body :global(ol),
+  .markdown-body :global(h1),
+  .markdown-body :global(h2),
+  .markdown-body :global(h3),
+  .markdown-body :global(h4),
+  .markdown-body :global(blockquote) {
+    max-width: var(--measure);
+  }
+
+  .markdown-body :global(table) {
     display: block;
     overflow-x: auto;
     width: max-content;
     max-width: 100%;
   }
 
-  .message:not(.platform) .markdown-body :global(th),
-  .message:not(.platform) .markdown-body :global(td) {
+  .markdown-body :global(th),
+  .markdown-body :global(td) {
     word-break: normal;
+    overflow-wrap: normal;
   }
 </style>

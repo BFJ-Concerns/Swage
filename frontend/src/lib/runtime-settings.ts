@@ -73,6 +73,20 @@ export const searchProviders = settingsControls
   .filter((control): control is Extract<typeof control, { section: "tools" }> => control.section === "tools")
   .flatMap(({ fields }) => fields.search.properties.provider_type.enum);
 
+// What a choice of a declared setting is called on the page. A choice with
+// no words here is shown as it is declared.
+const CHOICE_WORDS: Record<string, Record<string, string>> = {
+  "hitl.timeout_policy": {
+    reject: "Refuse the request and carry on",
+    interrupt: "Stop the turn",
+  },
+};
+
+export function choiceWords(path: string, choice: string | null): string {
+  if (choice === null) return "Not set";
+  return CHOICE_WORDS[path]?.[choice] ?? choice;
+}
+
 export type RuntimeFieldPath = `${keyof RuntimeSettings}.${string}`;
 export type RuntimeRefusals = Partial<Record<RuntimeFieldPath, string>>;
 

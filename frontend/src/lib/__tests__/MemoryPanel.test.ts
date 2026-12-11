@@ -8,6 +8,7 @@ import type { Topic } from "../types";
 
 type MountedComponent = ReturnType<typeof mount>;
 
+const EMPTY_MEMORY = "Nothing is remembered yet. The curator writes memory pages from what you say in sessions.";
 const TOPIC_ID = "7d0c6f3e-1111-4a2b-9c3d-000000000001";
 const SECOND_TOPIC_ID = "7d0c6f3e-1111-4a2b-9c3d-000000000002";
 const topics = [
@@ -69,6 +70,25 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+function memoryPage(reference: string) {
+  return document.querySelector(`article[aria-label="Memory page ${reference}"]`);
+}
+
+function memoryPageBody(reference: string) {
+  return memoryPage(reference)?.querySelector("pre");
+}
+
+function paragraphWithText(text: string) {
+  return Array.from(document.querySelectorAll("p")).find((paragraph) => paragraph.textContent === text);
+}
+
+function curatorSubmitButton() {
+  const button = Array.from(document.querySelectorAll<HTMLButtonElement>('button[type="submit"]'))
+    .find((button) => button.textContent?.trim() === "Send to the curator");
+  if (!button) throw new Error('Missing "Send to the curator" button');
+  return button;
+}
+
 function enterInstruction(text: string, topicId?: string) {
   flushSync(() => {
     if (topicId !== undefined) {
@@ -80,7 +100,7 @@ function enterInstruction(text: string, topicId?: string) {
     input.value = text;
     input.dispatchEvent(new Event("input"));
   });
-  flushSync(() => findButtonContaining("Send to curator")!.click());
+  flushSync(() => curatorSubmitButton().click());
 }
 
 describe("MemoryPanel", () => {
@@ -91,6 +111,19 @@ describe("MemoryPanel", () => {
     component = undefined;
     document.body.replaceChildren();
     vi.restoreAllMocks();
+  });
+
+  it("announces loading memory until the page listing arrives", async () => {
+    const listing = deferred<Response>();
+    vi.spyOn(globalThis, "fetch").mockReturnValue(listing.promise);
+    component = mount(MemoryPanel, { target: document.body, props: { topics: [], page: null } });
+
+    await vi.waitFor(() =>
+      expect(document.querySelector('[role="status"]')?.textContent).toBe("Loading memory…"),
+    );
+    listing.resolve(json({ scope: { kind: "general" }, pages: [] }));
+    await vi.waitFor(() => expect(paragraphWithText(EMPTY_MEMORY)).toBeDefined());
+    expect(document.querySelector('[role="status"]')).toBeNull();
   });
 
   it("links a recorded citation and preserves the rest of the memory page as text", async () => {
@@ -107,10 +140,10 @@ describe("MemoryPanel", () => {
     component = mount(MemoryPanel, {
       target: document.body, props: { topics, page: { scope: "general", reference: "general/profile" } },
     });
-    await vi.waitFor(() => expect(document.querySelector("pre")?.textContent)
+    await vi.waitFor(() => expect(memoryPageBody("general/profile")?.textContent)
       .toBe(text.replace(citation, "I label beds north to south.")));
     expect(requests.mock.calls.filter(([url]) => String(url).includes("/api/conversations/"))).toHaveLength(1);
-    const links = document.querySelectorAll("pre a");
+    const links = memoryPageBody("general/profile")!.querySelectorAll("a");
     expect(links).toHaveLength(1);
     expect(links[0]?.textContent).toBe("I label beds north to south.");
     expect(links[0]?.getAttribute("href")).toBe("/conversations/594632a2-1afb-4e1f-a7ab-5d7975ea1677#message-12");
@@ -138,7 +171,7 @@ describe("MemoryPanel", () => {
     component = mount(MemoryPanel, {
       target: document.body, props: { topics, page: { scope: "general", reference } },
     });
-    const links = () => Array.from(document.querySelectorAll("pre a"));
+    const links = () => Array.from(memoryPageBody(reference)?.querySelectorAll("a") ?? []);
     await vi.waitFor(() => expect(links().map(link => link.textContent)).toEqual([
       "I take Fridays off.", "I take Mondays off.",
     ]));
@@ -174,10 +207,10 @@ describe("MemoryPanel", () => {
 
     flushSync(() => findButtonContaining("topic/conventions")?.click());
     await vi.waitFor(() =>
-      expect(document.querySelector('[aria-label="Memory page topic/conventions"]')?.textContent)
+      expect(memoryPage("topic/conventions")?.textContent)
         .toContain("Beds are labelled north to south."),
     );
-    const page = document.querySelector('[aria-label="Memory page topic/conventions"]');
+    const page = memoryPage("topic/conventions");
     expect(page?.querySelector("input, textarea, [contenteditable]")).toBeNull();
   });
 
@@ -199,7 +232,7 @@ describe("MemoryPanel", () => {
     });
 
     await vi.waitFor(() =>
-      expect(document.querySelector('[aria-label="Memory page general/people/alice"]')?.textContent)
+      expect(memoryPage("general/people/alice")?.textContent)
         .toContain("Alice is the operator's sister"),
     );
     expect(document.body.textContent).not.toContain("Ben works in Leeds.");
@@ -221,7 +254,7 @@ describe("MemoryPanel", () => {
     });
 
     await vi.waitFor(() =>
-      expect(document.querySelector('[aria-label="Memory page topic/conventions"]')?.textContent)
+      expect(memoryPage("topic/conventions")?.textContent)
         .toContain("Jars are labelled with the date opened."),
     );
     expect(document.body.textContent).not.toContain("Beds are labelled north to south.");
@@ -253,7 +286,7 @@ describe("MemoryPanel", () => {
     await vi.waitFor(() => expect(listings).toBe(1));
     if (changedTarget) {
       listing.resolve(json({ pages: [] }));
-      await vi.waitFor(() => expect(document.body.textContent).toContain("No memory pages yet"));
+      await vi.waitFor(() => expect(paragraphWithText(EMPTY_MEMORY)).toBeDefined());
     }
     enterInstruction("Check my profile");
     await vi.waitFor(() => expect(fetch.mock.calls.some(([input]) => String(input).includes("/instructions"))).toBe(true));
@@ -275,7 +308,7 @@ describe("MemoryPanel", () => {
     (refreshFirst ? refreshed : pending).resolve(json({ pages }));
     await new Promise((resolve) => setTimeout(resolve, 0));
     (refreshFirst ? pending : refreshed).resolve(json({ pages }));
-    await vi.waitFor(() => expect(document.querySelector(".detail > article pre")?.textContent).toBe("Notice target body"));
+    await vi.waitFor(() => expect(memoryPageBody("general/profile")?.textContent).toBe("Notice target body"));
   });
 
   it("sends an instruction to the curator for the chosen scope and shows its reply and the changed page", async () => {
@@ -302,19 +335,9 @@ describe("MemoryPanel", () => {
     component = mount(MemoryPanel, { target: document.body, props: { topics, page: null } });
     await vi.waitFor(() => expect(document.body.textContent).toContain("topic/conventions"));
 
-    const scope = document.querySelector<HTMLSelectElement>('select[aria-label="Memory to instruct about"]');
-    const input = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Instruction to the curator"]');
-    expect(scope).not.toBeNull();
-    expect(input).not.toBeNull();
-    flushSync(() => {
-      scope!.value = TOPIC_ID;
-      scope!.dispatchEvent(new Event("change"));
-      input!.value = "Beds run south to north now";
-      input!.dispatchEvent(new Event("input"));
-    });
-    flushSync(() => findButtonContaining("Send to curator")?.click());
+    enterInstruction("Beds run south to north now", TOPIC_ID);
 
-    await vi.waitFor(() => expect(document.body.textContent).toContain("Removed the note about Fridays."));
+    await vi.waitFor(() => expect(paragraphWithText("Removed the note about Fridays.")).toBeDefined());
     expect(sent).toEqual({
       scope: { kind: "topic", topic_id: TOPIC_ID },
       instruction: "Beds run south to north now",
@@ -325,7 +348,7 @@ describe("MemoryPanel", () => {
     expect(changed?.textContent).toContain("Beans are picked in August.");
     // Each changed page is shown under its own reference.
     const articles = Array.from(changed?.querySelectorAll("article") ?? []).map((article) => [
-      article.querySelector("code")?.textContent,
+      article.querySelector("h3")?.textContent,
       article.querySelector("pre")?.textContent,
     ]);
     expect(articles).toEqual([
@@ -352,22 +375,13 @@ describe("MemoryPanel", () => {
       },
     });
     component = mount(MemoryPanel, { target: document.body, props: { topics: [], page: null } });
-    await vi.waitFor(() => expect(document.body.textContent).toContain("No memory pages yet"));
+    await vi.waitFor(() => expect(paragraphWithText(EMPTY_MEMORY)).toBeDefined());
 
-    const input = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Instruction to the curator"]')!;
-    flushSync(() => {
-      input.value = "forget my birthday";
-      input.dispatchEvent(new Event("input"));
-    });
-    flushSync(() => findButtonContaining("Send to curator")?.click());
-    await vi.waitFor(() => expect(document.body.textContent).toContain("Nothing matched."));
-    expect(document.body.textContent).toContain("No page changed.");
+    enterInstruction("forget my birthday");
+    await vi.waitFor(() => expect(paragraphWithText("Nothing matched.")).toBeDefined());
+    expect(paragraphWithText("No page changed.")).toBeDefined();
 
-    flushSync(() => {
-      input.value = "forget my birthday";
-      input.dispatchEvent(new Event("input"));
-    });
-    flushSync(() => findButtonContaining("Send to curator")?.click());
+    enterInstruction("forget my birthday");
     await vi.waitFor(() => expect(document.querySelector('[role="alert"]')).not.toBeNull());
     expect(document.querySelector('[role="alert"]')?.textContent).toMatch(/curator pass failed|502/);
   });
@@ -388,14 +402,15 @@ describe("MemoryPanel", () => {
     await vi.waitFor(() => expect(findButtonContaining("general/profile")).toBeDefined());
     flushSync(() => findButtonContaining("general/profile")!.click());
     flushSync(() => findButtonContaining("topic/conventions")!.click());
-    await vi.waitFor(() => expect(document.querySelector(".detail pre")?.textContent).toBe("Current selection"));
+    await vi.waitFor(() => expect(memoryPageBody("topic/conventions")?.textContent).toBe("Current selection"));
     late.resolve(json(status === 200
       ? { reference: "general/profile", body: "Obsolete selection" }
       : { error: "Obsolete read failed" }, status));
     await late.promise;
     await new Promise((resolve) => setTimeout(resolve, 20));
     flushSync();
-    expect(document.querySelector(".detail pre")?.textContent).toBe("Current selection");
+    expect(memoryPageBody("topic/conventions")?.textContent).toBe("Current selection");
+    expect(memoryPage("general/profile")).toBeNull();
     expect(document.querySelector('[role="alert"]')).toBeNull();
   });
 
@@ -417,12 +432,13 @@ describe("MemoryPanel", () => {
     });
     await vi.waitFor(() => expect(fetch.mock.calls.some(([input]) => String(input).includes("general%2Fprofile"))).toBe(true));
     flushSync(() => { targetStore.set({ scope: TOPIC_ID, reference: "topic/conventions" }); });
-    await vi.waitFor(() => expect(document.querySelector(".detail pre")?.textContent).toBe("Notice target"));
+    await vi.waitFor(() => expect(memoryPageBody("topic/conventions")?.textContent).toBe("Notice target"));
     late.resolve(json({ reference: "general/profile", body: "Obsolete notice" }));
     await late.promise;
     await new Promise((resolve) => setTimeout(resolve, 20));
     flushSync();
-    expect(document.querySelector(".detail pre")?.textContent).toBe("Notice target");
+    expect(memoryPageBody("topic/conventions")?.textContent).toBe("Notice target");
+    expect(memoryPage("general/profile")).toBeNull();
   });
 
   it("keeps successful curation and its open page when the following listing fails", async () => {
@@ -439,11 +455,11 @@ describe("MemoryPanel", () => {
     fetch.mockImplementation((input, init) => curated && new URL(String(input), "http://swage.test").pathname === "/api/memory/pages"
       ? Promise.resolve(json({ error: "Listing unavailable" }, 503)) : serve(input, init));
     component = mount(MemoryPanel, { target: document.body, props: { topics: [], page: { scope: "general", reference: "general/profile" } } });
-    await vi.waitFor(() => expect(document.querySelector(".detail > article pre")?.textContent).toBe("Old profile"));
+    await vi.waitFor(() => expect(memoryPageBody("general/profile")?.textContent).toBe("Old profile"));
     enterInstruction("Update my profile");
     await vi.waitFor(() => expect(document.body.textContent).toContain("Listing unavailable"));
-    expect(document.querySelector(".reply")?.textContent).toBe("Updated successfully");
-    expect(document.querySelector(".detail > article pre")?.textContent).toBe("Current profile");
+    expect(paragraphWithText("Updated successfully")).toBeDefined();
+    expect(memoryPageBody("general/profile")?.textContent).toBe("Current profile");
     expect(document.querySelector('[role="alert"]')?.textContent).toContain("General");
   });
 
@@ -458,11 +474,11 @@ describe("MemoryPanel", () => {
       },
     });
     component = mount(MemoryPanel, { target: document.body, props: { topics, page: { scope: "general", reference: "general/profile" } } });
-    await vi.waitFor(() => expect(document.querySelector(".detail > article pre")?.textContent).toBe("Old profile"));
+    await vi.waitFor(() => expect(memoryPageBody("general/profile")?.textContent).toBe("Old profile"));
     enterInstruction("Update my profile", TOPIC_ID);
-    await vi.waitFor(() => expect(document.querySelector(".reply")?.textContent).toBe("Updated"));
+    await vi.waitFor(() => expect(paragraphWithText("Updated")).toBeDefined());
     expect(sent).toEqual({ scope: { kind: "topic", topic_id: TOPIC_ID }, instruction: "Update my profile" });
-    await vi.waitFor(() => expect(document.querySelector(".detail > article pre")?.textContent).toBe("Current profile"));
+    await vi.waitFor(() => expect(memoryPageBody("general/profile")?.textContent).toBe("Current profile"));
   });
 
   it("shows healthy scope listings when another scope fails", async () => {
@@ -477,7 +493,7 @@ describe("MemoryPanel", () => {
     await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain("Garden unavailable"));
     expect(document.querySelector('[aria-label="General memory pages"]')?.textContent ?? "").toContain("general/profile");
     expect(document.querySelector('[aria-label="Kitchen memory pages"]')?.textContent ?? "").toContain("topic/stock");
-    expect(document.body.textContent).not.toContain("No memory pages yet");
+    expect(paragraphWithText(EMPTY_MEMORY)).toBeUndefined();
   });
 
   it.each([false, true])("targets the opened page's scope for instructions (notice: %s)", async (notice) => {
@@ -490,7 +506,7 @@ describe("MemoryPanel", () => {
     component = mount(MemoryPanel, { target: document.body, props: { topics, page: notice ? { scope: TOPIC_ID, reference: "topic/conventions" } : null } });
     await vi.waitFor(() => expect(findButtonContaining("topic/conventions")).toBeDefined());
     if (!notice) flushSync(() => findButtonContaining("topic/conventions")!.click());
-    await vi.waitFor(() => expect(document.querySelector(".detail > article pre")?.textContent).toBe("Topic page"));
+    await vi.waitFor(() => expect(memoryPageBody("topic/conventions")?.textContent).toBe("Topic page"));
     enterInstruction("Change this convention");
     await vi.waitFor(() => expect(sent).toBeDefined());
     expect(sent).toEqual({ scope: { kind: "topic", topic_id: TOPIC_ID }, instruction: "Change this convention" });
@@ -509,12 +525,12 @@ describe("MemoryPanel", () => {
     await vi.waitFor(() => expect(findButtonContaining("general/profile")).toBeDefined());
     flushSync(() => findButtonContaining("general/profile")!.click());
     enterInstruction("Update my profile");
-    await vi.waitFor(() => expect(document.querySelector(".reply")?.textContent).toBe("Updated"));
+    await vi.waitFor(() => expect(paragraphWithText("Updated")).toBeDefined());
     late.resolve(json({ reference: "general/profile", body: "Before the edit" }));
     await late.promise;
     await new Promise((resolve) => setTimeout(resolve, 20));
     flushSync();
-    expect(document.querySelector(".detail > article pre")?.textContent).toBe("Current profile");
+    expect(memoryPageBody("general/profile")?.textContent).toBe("Current profile");
   });
 
   it("returns instruction targeting to general memory when a general page is selected", async () => {
@@ -534,7 +550,7 @@ describe("MemoryPanel", () => {
       scope.dispatchEvent(new Event("change"));
       findButtonContaining("general/profile")!.click();
     });
-    await vi.waitFor(() => expect(document.querySelector(".detail > article pre")?.textContent).toBe("General page"));
+    await vi.waitFor(() => expect(memoryPageBody("general/profile")?.textContent).toBe("General page"));
     enterInstruction("Update this profile");
     await vi.waitFor(() => expect(sent).toBeDefined());
     expect(sent).toEqual({ scope: { kind: "general" }, instruction: "Update this profile" });

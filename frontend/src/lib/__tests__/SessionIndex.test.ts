@@ -1,15 +1,13 @@
 // @vitest-environment jsdom
 /**
- * The recent-sessions list: order, grouping beneath a source, the topic
+ * The session index: order, grouping beneath a source, the topic
  * filter as a membership change, the archived view, and the disclosure
  * that collapses a group's automated sessions.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, tick, unmount } from "svelte";
 
-import { compile } from "svelte/compiler";
-import recentSessionsSource from "../components/RecentSessions.svelte?raw";
-import RecentSessions from "../components/RecentSessions.svelte";
+import SessionIndex from "../components/SessionIndex.svelte";
 import * as sessionsApi from "../api/sessions";
 import type { RecentSession } from "../protocol/RecentSession";
 import type { RecentSessionsEntry } from "../protocol/RecentSessionsEntry";
@@ -49,20 +47,6 @@ vi.mock("../api/sessions", () => ({
 
 type MountedComponent = ReturnType<typeof mount>;
 
-function installRecentSessionsStyles(): HTMLStyleElement {
-  // Match Vite's scope on the mounted DOM when installing the external CSS.
-  const scope = Array.from(document.querySelector(".recent-sessions")!.classList).find(name => name.startsWith("svelte-"))!;
-  const compiled = compile(recentSessionsSource, {
-    cssHash: () => scope,
-    filename: decodeURIComponent(new URL("../components/RecentSessions.svelte", import.meta.url).pathname),
-    generate: "client",
-  });
-  const style = document.createElement("style");
-  style.textContent = compiled.css?.code ?? "";
-  document.head.append(style);
-  return style;
-}
-
 function makeSession(overrides: Partial<RecentSession> = {}): RecentSession {
   return {
     id: "conv-1",
@@ -98,16 +82,29 @@ async function settle(): Promise<void> {
   flushSync();
 }
 
-function buttonNamed(text: string): HTMLButtonElement {
-  const button = Array.from(document.querySelectorAll("button")).find(
-    (candidate) => candidate.textContent?.trim() === text,
+function buttonNamed(name: string, within: ParentNode = document): HTMLButtonElement {
+  const button = Array.from(within.querySelectorAll("button")).find(
+    (candidate) => candidate.textContent?.replace(/\s+/g, " ").trim() === name,
   );
-  if (!button) throw new Error(`Button not found: ${text}\n${document.body.textContent ?? ""}`);
-  return button as HTMLButtonElement;
+  if (!button) throw new Error(`Button not found: ${name}`);
+  return button;
+}
+
+// Session buttons also include metadata in their name. Use the preview text
+// to identify a row independently of the status or time being tested.
+function sessionButton(preview: string, within: ParentNode = document): HTMLButtonElement {
+  for (const button of within.querySelectorAll("button")) {
+    if (button.querySelector(".preview")?.textContent === preview) return button;
+  }
+  throw new Error(`Session button not found: ${preview}`);
+}
+
+function automatedSessions(): HTMLUListElement | null {
+  return document.querySelector('ul[aria-label="Automated sessions"]');
 }
 
 function topicFilter(): HTMLSelectElement {
-  return document.querySelector<HTMLSelectElement>('select[aria-label="Topic filter"]')!;
+  return document.querySelector<HTMLSelectElement>('select[aria-label="Show sessions from"]')!;
 }
 
 function filterByTopic(topicId: string): void {
@@ -118,7 +115,7 @@ function filterByTopic(topicId: string): void {
   });
 }
 
-describe("RecentSessions", () => {
+describe("SessionIndex", () => {
   let component: MountedComponent | undefined;
 
   beforeEach(() => {
@@ -134,18 +131,50 @@ describe("RecentSessions", () => {
     document.body.replaceChildren();
   });
 
+  it("starts a new session from the index", async () => {
+    vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue([]);
+    const onNewSession = vi.fn();
+    const onSelectSession = vi.fn();
+    component = mount(SessionIndex, { target: document.body, props: { onNewSession, onSelectSession } });
+    await settle();
+
+    flushSync(() => buttonNamed("New session").click());
+    expect(onNewSession).toHaveBeenCalledExactlyOnceWith();
+    expect(onSelectSession).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["parent", "Parent session", "Child session"],
+    ["child", "Child session", "Parent session"],
+  ])("marks the %s session as current", async (activeSessionId, current, other) => {
+    const parent = makeSession({ id: "parent", message_preview: "Parent session" });
+    const child = makeSession({
+      id: "child",
+      message_preview: "Child session",
+      origin: { kind: "delegation", parent_session_id: parent.id },
+      has_running_turn: true,
+    });
+    vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue([conversationEntry(parent, [child])]);
+    component = mount(SessionIndex, { target: document.body, props: { activeSessionId } });
+    await settle();
+
+    expect(sessionButton(current).getAttribute("aria-current")).toBe("true");
+    expect(sessionButton(other).hasAttribute("aria-current")).toBe(false);
+  });
+
   it("reads a session held on the person's approval as waiting on them, not running", async () => {
     vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue([
       conversationEntry(makeSession({ id: "held", message_preview: "Held reply", has_running_turn: true, awaiting_approval: true, latest_turn_state: "awaiting_approval" })),
       conversationEntry(makeSession({ id: "busy", message_preview: "Busy reply", has_running_turn: true, latest_turn_state: "processing" })),
     ]);
-    component = mount(RecentSessions, { target: document.body });
+    component = mount(SessionIndex, { target: document.body });
     await settle();
-    const [held, busy] = Array.from(document.querySelectorAll<HTMLButtonElement>(".row.source"));
-    expect(held.querySelector(".waiting")?.textContent).toBe("waiting on you");
-    expect(held.querySelector(".running")).toBeNull();
-    expect(busy.querySelector(".running")?.textContent).toBe("running");
-    expect(busy.querySelector(".waiting")).toBeNull();
+    const held = sessionButton("Held reply");
+    const busy = sessionButton("Busy reply");
+    expect(held.querySelector(".state-words")?.textContent).toBe("Waiting for your answer");
+    expect(held.textContent).not.toContain("Running");
+    expect(busy.querySelector(".state-words")?.textContent).toBe("Running");
+    expect(busy.textContent).not.toContain("Waiting for your answer");
   });
 
   it("labels the latest failed and interrupted responses and clears markers after recovery", async () => {
@@ -156,29 +185,20 @@ describe("RecentSessions", () => {
       { source: { kind: "schedule", id: "schedule", message: "Nightly" }, last_activity: "2026-10-01T00:00:00Z",
         automated: [makeSession({ id: "scheduled-failure", message_preview: "Failed scheduled reply", latest_turn_state: "failed", origin: { kind: "schedule_run", schedule_id: "schedule" } })] },
     ]);
-    component = mount(RecentSessions, { target: document.body });
+    component = mount(SessionIndex, { target: document.body });
     await settle();
-    const rows = Array.from(document.querySelectorAll<HTMLButtonElement>('.row.source'));
     for (const [preview, label, opposite] of [
       ["Failed direct reply", "Last response failed", "Interrupted"],
       ["Interrupted direct reply", "Interrupted", "Last response failed"],
     ]) {
-      const row = rows.find(row => row.querySelector('.preview')?.textContent?.trim() === preview);
-      expect(row).toBeDefined();
-      const marker = row!.querySelector<HTMLElement>(".interrupted");
-      expect(marker?.textContent?.replace("⚠", "").trim()).toBe(label);
-      expect(marker?.textContent).not.toContain(opposite);
+      const row = sessionButton(preview);
+      expect(row.querySelector(".state-words")?.textContent).toBe(label);
+      expect(row.textContent).not.toContain(opposite);
     }
-    const recovered = rows.find(row => row.querySelector('.preview')?.textContent?.trim() === "Recovered direct reply");
-    expect(recovered).toBeDefined();
-    expect(recovered!.querySelector(".interrupted")).toBeNull();
-    const schedule = rows.find(row => row.querySelector('.preview')?.textContent?.trim() === "Nightly");
-    expect(schedule).toBeDefined();
-    schedule!.click();
-    flushSync();
-    const scheduled = Array.from(document.querySelectorAll('.row.nested')).find(row => row.querySelector('.preview')?.textContent?.trim() === "Failed scheduled reply");
-    expect(scheduled).toBeDefined();
-    expect(scheduled!.querySelector(".interrupted")?.textContent?.replace("⚠", "").trim()).toBe("Last response failed");
+    expect(sessionButton("Recovered direct reply").querySelector(".state-words")).toBeNull();
+    flushSync(() => sessionButton("Nightly").click());
+    const scheduled = sessionButton("Failed scheduled reply", automatedSessions()!);
+    expect(scheduled.querySelector(".state-words")?.textContent).toBe("Last response failed");
   });
 
   it("updates the mounted list through failure, visibility restore and reconnect", async () => {
@@ -190,11 +210,11 @@ describe("RecentSessions", () => {
       const load = vi.mocked(sessionsApi.listRecentSessions);
       const preview = "Plan the release";
       const session = makeSession({ id: "conv-1", message_preview: preview, has_running_turn: true });
-      const worker = makeSession({ id: "worker-1", origin: { kind: "delegation", parent_session_id: session.id } });
+      const worker = makeSession({ id: "worker-1", origin: { kind: "delegation", parent_session_id: session.id }, has_running_turn: true });
       const entry = (changes: Partial<RecentSession>) => [conversationEntry({ ...session, ...changes }, [worker])];
       load.mockResolvedValue(entry({ latest_turn_state: "pending" }));
 
-      component = mount(RecentSessions, {
+      component = mount(SessionIndex, {
         target: document.body,
         props: {
           channelFactory: () => channel,
@@ -202,11 +222,12 @@ describe("RecentSessions", () => {
         },
       });
       await vi.runOnlyPendingTimersAsync();
-      expect(document.querySelector(".row.source")?.textContent).toContain("running");
-      expect(document.querySelector(".row.source .interrupted")).toBeNull();
+      expect(sessionButton(preview).querySelector(".state-words")?.textContent).toBe("Running");
+      expect(sessionButton(preview).textContent).not.toContain("Last response failed");
       filterByTopic("research");
       await vi.runOnlyPendingTimersAsync();
-      const disclosure = document.querySelector<HTMLButtonElement>(".group-summary")!;
+      const disclosure = buttonNamed("1 automated session · Running");
+      expect(disclosure.getAttribute("aria-expanded")).toBe("true");
       flushSync(() => disclosure.click());
       expect(disclosure.getAttribute("aria-expanded")).toBe("false");
 
@@ -218,8 +239,8 @@ describe("RecentSessions", () => {
       await vi.runOnlyPendingTimersAsync();
       expect(load).toHaveBeenCalledTimes(before + 1);
       expect(load).toHaveBeenLastCalledWith("research", false);
-      expect(document.querySelector(".row.source .interrupted")?.textContent).toContain("Last response failed");
-      expect(document.querySelector(".group-summary")).toBe(disclosure);
+      expect(sessionButton(preview).querySelector(".state-words")?.textContent).toBe("Last response failed");
+      expect(buttonNamed("1 automated session · Running")).toBe(disclosure);
       expect(disclosure.getAttribute("aria-expanded")).toBe("false");
 
       hidden = true;
@@ -231,14 +252,13 @@ describe("RecentSessions", () => {
       hidden = false;
       document.dispatchEvent(new Event("visibilitychange"));
       await vi.runOnlyPendingTimersAsync();
-      expect(document.querySelector(".row.source .preview")?.textContent).toBe(preview);
-      expect(document.querySelector(".row.source .topic-label")?.textContent).toBe("Fieldwork");
-      expect(document.querySelector(".row.source .interrupted")).toBeNull();
+      expect(sessionButton(preview).querySelector(".topic-label")?.textContent).toBe("Fieldwork");
+      expect(sessionButton(preview).querySelector(".state-words")).toBeNull();
 
       load.mockResolvedValue(entry({ latest_turn_state: "interrupted", has_running_turn: false }));
       channel.reconnect();
       await vi.runOnlyPendingTimersAsync();
-      expect(document.querySelector(".row.source .interrupted")?.textContent).toContain("Interrupted");
+      expect(sessionButton(preview).querySelector(".state-words")?.textContent).toBe("Interrupted");
 
       channel.emit(signal);
       unmount(component);
@@ -271,49 +291,36 @@ describe("RecentSessions", () => {
     ]);
     const onSelectSession = vi.fn();
 
-    component = mount(RecentSessions, {
+    component = mount(SessionIndex, {
       target: document.body,
       props: { topics: [{ id: "topic-research", name: "Research", description: "", slug: "research", created_at: "" }], onSelectSession },
     });
     await settle();
 
     expect(sessionsApi.listRecentSessions).toHaveBeenCalledWith(null, false);
-    const previews = Array.from(document.querySelectorAll(".row.source .preview")).map((el) => el.textContent?.trim());
+    const previews = Array.from(document.querySelectorAll(".entries > li > button .preview")).map((el) => el.textContent?.trim());
     expect(previews).toEqual(["Ship it", "Quiet chat"]);
-    const nested = document.querySelector('[aria-label="Automated sessions"]');
-    expect(nested?.textContent).toContain("workflow worker");
-    expect(nested?.textContent).toContain("builder");
+    expect(automatedSessions()).toBeNull();
+    const disclosure = document.querySelector<HTMLButtonElement>(".group-summary")!;
+    flushSync(() => disclosure.click());
+    const nested = automatedSessions()!;
+    expect(sessionButton("Ship it").closest("li")).toBe(nested.parentElement);
+    const workerButton = sessionButton("Workflow worker", nested);
+    expect(workerButton.textContent).toContain("Workflow worker · builder");
 
-    flushSync(() => (nested?.querySelector("button") as HTMLButtonElement).click());
+    flushSync(() => workerButton.click());
     expect(onSelectSession).toHaveBeenCalledWith("worker-1");
   });
 
-  it("searches sixty filter topics and preserves All sessions", async () => {
-    vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue([]);
-    const topics = Array.from({ length: 60 }, (_, i) => ({ id: `t-${i}`, name: `Topic ${i}`, slug: `t-${i}`, description: "", created_at: "" }));
-    component = mount(RecentSessions, { target: document.body, props: { topics } });
-    await settle();
-    const search = document.querySelector<HTMLInputElement>('input[aria-label="Search topic filters"]');
-    expect(search).not.toBeNull();
-    flushSync(() => { search!.value = "59"; search!.dispatchEvent(new Event("input", { bubbles: true })); });
-    expect(Array.from(topicFilter().options, (option) => option.text)).toEqual(["All sessions", "Topic 59"]);
-    filterByTopic("t-59");
-    await settle();
-    expect(sessionsApi.listRecentSessions).toHaveBeenLastCalledWith("t-59", false);
-    filterByTopic("");
-    await settle();
-    expect(sessionsApi.listRecentSessions).toHaveBeenLastCalledWith(null, false);
-    flushSync(() => { search!.value = ""; search!.dispatchEvent(new Event("input", { bubbles: true })); });
-    expect(topicFilter().options).toHaveLength(61);
-  });
-
   it("narrows to a topic with the filter and returns to all sessions", async () => {
+    const general = conversationEntry(makeSession({ id: "a", message_preview: "General conversation" }));
+    const ops = conversationEntry(makeSession({ id: "b", topic_id: "topic-ops", topic_name: "Ops", message_preview: "Ops conversation" }));
     vi.mocked(sessionsApi.listRecentSessions)
-      .mockResolvedValueOnce([conversationEntry(makeSession({ id: "a" })), conversationEntry(makeSession({ id: "b", topic_id: "topic-ops", topic_name: "Ops" }))])
-      .mockResolvedValueOnce([conversationEntry(makeSession({ id: "b", topic_id: "topic-ops", topic_name: "Ops" }))])
-      .mockResolvedValueOnce([conversationEntry(makeSession({ id: "a" })), conversationEntry(makeSession({ id: "b", topic_id: "topic-ops", topic_name: "Ops" }))]);
+      .mockResolvedValueOnce([general, ops])
+      .mockResolvedValueOnce([ops])
+      .mockResolvedValueOnce([general, ops]);
 
-    component = mount(RecentSessions, {
+    component = mount(SessionIndex, {
       target: document.body,
       props: { topics: [{ id: "topic-ops", name: "Ops", description: "", slug: "ops", created_at: "" }] },
     });
@@ -324,12 +331,41 @@ describe("RecentSessions", () => {
     await settle();
     expect(sessionsApi.listRecentSessions).toHaveBeenLastCalledWith("topic-ops", false);
     expect(document.querySelectorAll(".entry")).toHaveLength(1);
+    expect(sessionButton("Ops conversation")).toBeDefined();
     expect(topicFilter().selectedOptions[0]?.text).toBe("Ops");
 
     filterByTopic("");
     await settle();
     expect(sessionsApi.listRecentSessions).toHaveBeenLastCalledWith(null, false);
     expect(document.querySelectorAll(".entry")).toHaveLength(2);
+    expect(topicFilter().selectedOptions[0]?.text).toBe("All topics");
+  });
+
+  it("distinguishes an empty topic from an empty index", async () => {
+    vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue([]);
+    component = mount(SessionIndex, {
+      target: document.body,
+      props: { topics: [{ id: "ops", name: "Ops", description: "", slug: "ops", created_at: "" }] },
+    });
+    await settle();
+
+    filterByTopic("ops");
+    await settle();
+    expect(sessionsApi.listRecentSessions).toHaveBeenLastCalledWith("ops", false);
+    expect(document.querySelector('section[aria-label="Sessions"] p')?.textContent?.trim()).toBe("No sessions in this topic yet.");
+  });
+
+  it("announces loading and clears the status once sessions arrive", async () => {
+    const response = Promise.withResolvers<RecentSessionsEntry[]>();
+    vi.mocked(sessionsApi.listRecentSessions).mockReturnValue(response.promise);
+    component = mount(SessionIndex, { target: document.body });
+    flushSync();
+    expect(document.querySelector('[role="status"]')?.textContent).toBe("Loading sessions…");
+
+    response.resolve([conversationEntry(makeSession())]);
+    await settle();
+    expect(document.querySelector('[role="status"]')).toBeNull();
+    expect(sessionButton("Plan the release")).toBeDefined();
   });
 
   it("shows the archived sessions on request and lets one be resumed from there", async () => {
@@ -340,16 +376,19 @@ describe("RecentSessions", () => {
       ]);
     const onSelectSession = vi.fn();
 
-    component = mount(RecentSessions, { target: document.body, props: { onSelectSession } });
+    component = mount(SessionIndex, { target: document.body, props: { onSelectSession } });
     await settle();
-    expect(document.body.textContent).toContain("No sessions yet.");
+    expect(document.querySelector("section p")?.textContent?.trim()).toBe("No sessions yet. Your first message starts one.");
 
-    flushSync(() => buttonNamed("Archived").click());
+    flushSync(() => buttonNamed("Show archived").click());
     await settle();
     expect(sessionsApi.listRecentSessions).toHaveBeenLastCalledWith(null, true);
-    expect(document.querySelector(".entry.archived")).not.toBeNull();
+    expect(document.querySelector('section[aria-label="Archived sessions"] h2')?.textContent).toBe("Archived");
+    expect(buttonNamed("Show current").getAttribute("aria-pressed")).toBe("true");
+    const archived = sessionButton("From last month");
+    expect(archived.closest("li")?.classList.contains("archived")).toBe(true);
 
-    flushSync(() => (document.querySelector(".row.source") as HTMLButtonElement).click());
+    flushSync(() => archived.click());
     expect(onSelectSession).toHaveBeenCalledWith("old");
   });
 
@@ -360,15 +399,14 @@ describe("RecentSessions", () => {
     ]);
     const onSelectSession = vi.fn();
 
-    component = mount(RecentSessions, { target: document.body, props: { onSelectSession } });
+    component = mount(SessionIndex, { target: document.body, props: { onSelectSession } });
     await settle();
 
-    const source = document.querySelector(".row.source") as HTMLButtonElement;
-    expect(source.textContent).toContain("Summarise the inbox");
-    expect(document.querySelector('[aria-label="Automated sessions"]')).toBeNull();
+    const source = sessionButton("Summarise the inbox");
+    expect(automatedSessions()).toBeNull();
     flushSync(() => source.click());
     expect(onSelectSession).not.toHaveBeenCalled();
-    expect(document.querySelector('[aria-label="Automated sessions"]')?.textContent).toContain("scheduled run");
+    expect(automatedSessions()?.textContent).toContain("Scheduled run");
   });
 });
 
@@ -393,7 +431,7 @@ function scheduleEntry(latest: Partial<RecentSession> = {}): RecentSessionsEntry
 
 async function render(entries: RecentSessionsEntry[]): Promise<MountedComponent> {
   vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue(entries);
-  const component = mount(RecentSessions, { target: document.body, props: {} });
+  const component = mount(SessionIndex, { target: document.body, props: {} });
   await tick();
   await Promise.resolve();
   flushSync();
@@ -407,16 +445,16 @@ function summaryText(): string {
 }
 
 function childRows(): number {
-  return document.querySelectorAll(".automated li").length;
+  return automatedSessions()?.querySelectorAll("li").length ?? 0;
 }
 
 function scheduleHeading(): HTMLButtonElement {
-  const heading = document.querySelector<HTMLButtonElement>(".row.source.schedule");
+  const heading = document.querySelector<HTMLButtonElement>("button[title][aria-expanded]");
   expect(heading).not.toBeNull();
   return heading!;
 }
 
-describe("RecentSessions schedule groups", () => {
+describe("SessionIndex schedule groups", () => {
   let component: MountedComponent | undefined;
 
   beforeEach(() => {
@@ -430,27 +468,27 @@ describe("RecentSessions schedule groups", () => {
     document.body.replaceChildren();
   });
 
-  it("starts collapsed with a count and the latest run's state, and toggles its runs from the heading", async () => {
+  it("opens while a run is active and lets the heading fold and reopen the runs", async () => {
     component = await render([scheduleEntry({ has_running_turn: true })]);
 
-    expect(childRows()).toBe(0);
-    expect(summaryText()).toBe("▸ 11 runs · Running");
+    expect(childRows()).toBe(11);
+    expect(summaryText()).toBe("11 runs · Running");
 
     const heading = scheduleHeading();
     expect(heading.disabled).toBe(false);
-    heading.click();
-    flushSync();
+    expect(heading.getAttribute("aria-expanded")).toBe("true");
+    flushSync(() => heading.click());
+    expect(childRows()).toBe(0);
+    expect(heading.getAttribute("aria-expanded")).toBe("false");
+
+    flushSync(() => heading.click());
     expect(childRows()).toBe(11);
     expect(heading.getAttribute("aria-expanded")).toBe("true");
-
-    heading.click();
-    flushSync();
-    expect(childRows()).toBe(0);
   });
 
   it("summarises a schedule whose latest run waits on the person as waiting on them", async () => {
     component = await render([scheduleEntry({ has_running_turn: true, awaiting_approval: true })]);
-    expect(summaryText()).toBe("▸ 11 runs · Waiting on you");
+    expect(summaryText()).toBe("11 runs · Waiting for your answer");
   });
 
   it("labels the group by the brief's first line cut at a word boundary, keeping the full brief as its title", async () => {
@@ -464,12 +502,12 @@ describe("RecentSessions schedule groups", () => {
 
   it("reports a run with neither flag as ended, not completed", async () => {
     component = await render([scheduleEntry({ has_interrupted_turn: true, latest_turn_state: "interrupted" })]);
-    expect(summaryText()).toBe("▸ 11 runs · Interrupted");
+    expect(summaryText()).toBe("11 runs · Interrupted");
     unmount(component);
     document.body.replaceChildren();
 
     component = await render([scheduleEntry()]);
-    expect(summaryText()).toMatch(/^▸ 11 runs · Last run ended \S.*$/);
+    expect(summaryText()).toMatch(/^11 runs · Last run ended \S.*$/);
     expect(summaryText()).not.toMatch(/complete|finished/i);
   });
 
@@ -477,12 +515,11 @@ describe("RecentSessions schedule groups", () => {
     const conversation: RecentSessionsEntry = {
       source: { kind: "conversation", session: makeSession({ id: "conv-1" }) },
       last_activity: "2026-10-05T08:00:00Z",
-      automated: [makeSession({ id: "run-100", origin: { kind: "schedule_run", schedule_id: "sched-1" } })],
+      automated: [makeSession({ id: "run-100", origin: { kind: "delegation", parent_session_id: "conv-1" }, has_running_turn: true })],
     };
     component = await render([conversation]);
     expect(childRows()).toBe(1);
-    document.querySelector<HTMLButtonElement>(".group-summary")?.click();
-    flushSync();
+    flushSync(() => buttonNamed("1 automated session · Running").click());
     expect(childRows()).toBe(0);
     unmount(component);
     document.body.replaceChildren();
@@ -505,7 +542,7 @@ describe("RecentSessions schedule groups", () => {
   });
 });
 
-describe("RecentSessions message previews", () => {
+describe("SessionIndex message previews", () => {
   let component: MountedComponent | undefined;
 
   beforeEach(() => {
@@ -522,24 +559,34 @@ describe("RecentSessions message previews", () => {
     vi.mocked(sessionsApi.listRecentSessions).mockResolvedValueOnce([
       conversationEntry(makeSession({ message_preview: "**Amber Cabinet** - **Size:** `120 × 60 cm`" })),
     ]);
-    component = mount(RecentSessions, { target: document.body, props: { onSelectSession: vi.fn() } });
+    component = mount(SessionIndex, { target: document.body, props: { onSelectSession: vi.fn() } });
     await settle();
-    expect(document.querySelector(".row.source .preview")?.textContent).toBe("Amber Cabinet - Size: 120 × 60 cm");
+    expect(document.querySelector(".entries > li > button .preview")?.textContent).toBe("Amber Cabinet - Size: 120 × 60 cm");
+  });
+
+  it("uses the opening message to identify a session when the latest message differs", async () => {
+    vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue([
+      conversationEntry(makeSession({ opening_message: "**Start the build**", message_preview: "Build completed" })),
+    ]);
+    component = mount(SessionIndex, { target: document.body });
+    await settle();
+
+    expect(document.querySelector(".entries > li > button .preview")?.textContent).toBe("Start the build");
   });
 
   it("renders a nested session's link label without its destination", async () => {
     vi.mocked(sessionsApi.listRecentSessions).mockResolvedValueOnce([
       conversationEntry(makeSession(), [makeSession({ id: "child", origin: { kind: "delegation", parent_session_id: "conv-1" }, message_preview: "[Open child](swage://session/child-id)" })]),
     ]);
-    component = mount(RecentSessions, { target: document.body, props: { onSelectSession: vi.fn() } });
+    component = mount(SessionIndex, { target: document.body, props: { onSelectSession: vi.fn() } });
     await settle();
-    expect(document.querySelector(".row.nested .preview")?.textContent).toBe("Open child");
+    flushSync(() => document.querySelector<HTMLButtonElement>(".group-summary")!.click());
+    expect(automatedSessions()?.querySelector(".preview")?.textContent).toBe("Open child");
   });
 });
 
-describe("RecentSessions outcome history and empty schedules", () => {
+describe("SessionIndex outcome history and empty schedules", () => {
   let component: MountedComponent | undefined;
-  let stylesheet: HTMLStyleElement | undefined;
 
   async function flushRender(): Promise<void> {
     await tick();
@@ -555,8 +602,6 @@ describe("RecentSessions outcome history and empty schedules", () => {
   afterEach(() => {
     if (component) unmount(component);
     component = undefined;
-    stylesheet?.remove();
-    stylesheet = undefined;
     document.body.replaceChildren();
   });
 
@@ -566,10 +611,9 @@ describe("RecentSessions outcome history and empty schedules", () => {
       last_activity: "2026-10-01T00:00:00Z",
       automated: [makeSession({ latest_turn_state: "completed", has_interrupted_turn: true })],
     }]);
-    component = mount(RecentSessions, { target: document.body });
+    component = mount(SessionIndex, { target: document.body });
     await flushRender();
-    expect(document.querySelector('.group-summary')?.textContent).toContain("Completed");
-    expect(document.querySelector('.group-summary')?.textContent).toContain("Previous response interrupted");
+    expect(summaryText()).toBe("1 run · Completed · an earlier one was interrupted");
   });
 
   it("keeps an empty schedule disabled and collapsed even with a saved expansion", async () => {
@@ -578,16 +622,14 @@ describe("RecentSessions outcome history and empty schedules", () => {
       source: { kind: "schedule", id: "empty", message: "No runs yet" },
       last_activity: "2026-10-01T00:00:00Z", automated: [],
     }]);
-    component = mount(RecentSessions, { target: document.body });
+    component = mount(SessionIndex, { target: document.body });
     await flushRender();
-    stylesheet = installRecentSessionsStyles();
-    const heading = document.querySelector<HTMLButtonElement>('.row.source')!;
+    const heading = sessionButton("No runs yet");
     expect(heading.disabled).toBe(true);
-    expect(getComputedStyle(heading).opacity).toBe("0.6");
     expect(heading.getAttribute("aria-expanded")).toBe("false");
     heading.click();
     flushSync();
     expect(document.querySelector('.group-summary')).toBeNull();
-    expect(document.querySelector('.automated')).toBeNull();
+    expect(automatedSessions()).toBeNull();
   });
 });

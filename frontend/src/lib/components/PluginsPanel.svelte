@@ -6,6 +6,7 @@
   declares.
 -->
 <script lang="ts">
+  import "./settings/catalogue.css";
   import { ApiError } from "../api/error";
   import { installPlugin, listPlugins, setPluginEnablement, setPluginSecretBinding } from "../api/plugins";
   import type { PluginInstallEnablement } from "../protocol/PluginInstallEnablement";
@@ -234,62 +235,30 @@
 </script>
 
 <section class="plugins" aria-label="Installed plugins">
-  <form
-    class="install"
-    aria-label="Install a plugin"
-    onsubmit={(event) => {
-      event.preventDefault();
-      void install();
-    }}
-  >
-    <label class="field">
-      <span class="key">Package directory on the gateway's host</span>
-      <input
-        type="text"
-        bind:value={sourcePath}
-        placeholder="/path/to/plugin"
-        autocomplete="off"
-        spellcheck="false"
-      />
-    </label>
-    <label class="field scope">
-      <span class="key">Enable it for</span>
-      <select bind:value={enableIn}>
-        <option value="install">The whole install</option>
-        {#if topicId}<option value="topic">This topic</option>{/if}
-        <option value="unchanged">Leave enablement as it is</option>
-      </select>
-    </label>
-    <button type="submit" class="btn" disabled={installing || changing !== null || !sourcePath.trim()}>
-      {installing ? "Installing…" : "Install"}
-    </button>
-  </form>
-
   {#if error}
-    <p class="error" role="alert">{error}</p>
+    <p class="notice error" role="alert"><span>{error}</span></p>
   {/if}
   {#if refreshError}
-    <p class="error" role="alert">{refreshError}</p>
+    <p class="notice error" role="alert"><span>{refreshError}</span></p>
   {/if}
 
   {#if loading}
-    <p class="loading">Loading plugins…</p>
+    <p class="catalogue-state" role="status">Loading plugins…</p>
   {:else if plugins.length === 0}
-    <p class="empty">No plugins are installed. Install a package directory holding a <code>plugin.toml</code>.</p>
+    <p class="catalogue-state">No plugins are installed.</p>
   {:else}
     <div class="catalogue">
       <div class="catalogue-list" role="list" aria-label="Installed plugins">
         {#each plugins as plugin (plugin.name)}
           <button
             type="button"
-            class:selected={plugin.name === selectedName}
             aria-pressed={plugin.name === selectedName}
             onclick={() => (selectedName = plugin.name)}
           >
-            <span class="item-name">{plugin.name}</span>
-            <span class="meta">{revisionLabel(plugin)} · {provenanceLabel(plugin)}</span>
-            <span class="meta" class:warn={plugin.service.state !== "serving"}>{serviceLabel(plugin)}</span>
-            {#if plugin.description}<span class="description">{plugin.description}</span>{/if}
+            <span class="catalogue-name">{plugin.name}</span>
+            <span class="catalogue-meta">{revisionLabel(plugin)} · {provenanceLabel(plugin)}</span>
+            <span class="catalogue-meta" class:warn={plugin.service.state !== "serving"}>{serviceLabel(plugin)}</span>
+            {#if plugin.description}<span class="catalogue-about">{plugin.description}</span>{/if}
           </button>
         {/each}
       </div>
@@ -298,13 +267,13 @@
         <article class="catalogue-detail" aria-label={`${selected.name} details`}>
           <header>
             <div>
-              <p class="meta">{revisionLabel(selected)}</p>
               <h2>{selected.name}</h2>
+              <p>{revisionLabel(selected)}</p>
             </div>
           </header>
 
           <div class="enablement" aria-label="Where the plugin is enabled">
-            <label class="opt">
+            <label class="check">
               <input
                 type="checkbox"
                 checked={selected.enabled_for_install}
@@ -314,15 +283,17 @@
               <span>Enabled for the install</span>
             </label>
             {#if topicId}
-              <label class="opt">
+              <label class="check">
                 <input
                   type="checkbox"
                   checked={enabledInTopic(selected, topicId)}
                   disabled={installing || changing !== null}
                   onchange={(event) => void setEnabled(selected, topicId, event.currentTarget as HTMLInputElement)}
                 />
-                <span>Enabled in this topic <em class="meta">({topicAnswer(selected, topicId)})</em></span>
+                <span>Enabled in this topic <em class="catalogue-meta">({topicAnswer(selected, topicId)})</em></span>
               </label>
+            {:else}
+              <p class="catalogue-meta">A topic can switch this plugin on or off for itself. Choose the topic under “Showing” above and its switch appears here.</p>
             {/if}
           </div>
 
@@ -334,9 +305,9 @@
             {/if}
           {/each}
 
-          <dl>
-            <div><dt>Description</dt><dd>{selected.description || "Not provided"}</dd></div>
-            <div><dt>Provenance</dt><dd>{provenanceLabel(selected)}</dd></div>
+          <dl class="facts">
+            <div><dt>What it is for</dt><dd>{selected.description || "No description"}</dd></div>
+            <div><dt>Where it comes from</dt><dd>{provenanceLabel(selected)}</dd></div>
             {#if selected.profile}<div><dt>Runs as</dt><dd>{runsAs(selected)}</dd></div>{/if}
             <div><dt>Service</dt><dd>{serviceLabel(selected)}</dd></div>
             <div>
@@ -390,7 +361,7 @@
                       <li><code>{wrapper}</code></li>
                     {/each}
                   </ul>
-                  <span class="meta">Stands around provider calls only where provider-calls.toml in the data root places it.</span>
+                  <span class="catalogue-meta">Stands around provider calls only where provider-calls.toml in the data root places it.</span>
                 </dd>
               </div>
             {/if}
@@ -404,7 +375,7 @@
                     {#each selected.placements as placement, index (index)}
                       <li>
                         <code>{placementLabel(placement)}</code>
-                        <span class="meta" class:warn={placement.outcome?.status === "refused"}>{placementOutcome(selected, placement)}</span>
+                        <span class="catalogue-meta" class:warn={placement.outcome?.status === "refused"}>{placementOutcome(selected, placement)}</span>
                       </li>
                     {/each}
                   </ul>
@@ -419,7 +390,7 @@
                 {:else}
                   <ul class="plain">
                     {#each selected.provides.reply_controls as control (control.name)}
-                      <li>{control.label}{#if control.text_label}<span class="meta">&nbsp;· text field: {control.text_label}</span>{/if}</li>
+                      <li>{control.label}{#if control.text_label}<span class="catalogue-meta">&nbsp;· text field: {control.text_label}</span>{/if}</li>
                     {/each}
                   </ul>
                 {/if}
@@ -430,7 +401,7 @@
               <dt>Secrets</dt>
               <dd>
                 {#if bindingError?.plugin === selected.name}
-                  <p class="binding-error" role="alert">{bindingError.message}</p>
+                  <p class="notice error" role="alert">{bindingError.message}</p>
                 {/if}
                 {#if selected.secrets.length === 0}
                   None
@@ -453,8 +424,8 @@
                   {#each selected.revisions as revision (revision.revision)}
                     <li>
                       revision {revision.revision} · v{revision.version} · {revision.installed_at}
-                      {#if revision.active}<span class="active">Active</span>{/if}
-                      <span class="meta">{revision.provenance === "shipped" ? "shipped with the gateway" : `from ${revision.installed_from}`}</span>
+                      {#if revision.active}<span class="tag">Active</span>{/if}
+                      <span class="catalogue-meta">{revision.provenance === "shipped" ? "shipped with the gateway" : `from ${revision.installed_from}`}</span>
                     </li>
                   {/each}
                 </ul>
@@ -465,41 +436,82 @@
       {/if}
     </div>
   {/if}
+
+  <form
+    class="settings-group install"
+    aria-label="Install a plugin"
+    onsubmit={(event) => {
+      event.preventDefault();
+      void install();
+    }}
+  >
+    <div class="settings-group-head"><h2>Install a plugin</h2></div>
+    <p class="settings-group-lead">A plugin is a package directory on the machine the gateway runs on, holding a <code>plugin.toml</code>. Installing the same package again installs a new revision of it.</p>
+    <div class="setting">
+      <label class="setting-text" for="plugin-source">Package directory</label>
+      <div class="setting-control">
+        <input
+          id="plugin-source"
+          class="input mono"
+          type="text"
+          bind:value={sourcePath}
+          placeholder="/path/to/plugin"
+          autocomplete="off"
+          spellcheck="false"
+        />
+      </div>
+    </div>
+    <div class="setting">
+      <label class="setting-text" for="plugin-enable">Enable it for</label>
+      <div class="setting-control">
+        <select id="plugin-enable" class="input" bind:value={enableIn}>
+          <option value="install">The whole install</option>
+          {#if topicId}<option value="topic">This topic</option>{/if}
+          <option value="unchanged">Leave it as it is</option>
+        </select>
+      </div>
+    </div>
+    <button type="submit" class="btn primary reactive" disabled={installing || changing !== null || !sourcePath.trim()}>
+      {installing ? "Installing…" : "Install"}
+    </button>
+  </form>
 </section>
 
 <style>
-  .plugins { display: flex; flex-direction: column; gap: 18px; }
-  .install { display: flex; gap: 12px; align-items: flex-end; border: 2px solid var(--ink); padding: 14px; }
-  .field { display: flex; flex-direction: column; gap: 6px; flex: 1; }
-  .key, .meta, .active { font-family: var(--font-mono); font-size: 10px; letter-spacing: .12em; text-transform: uppercase; }
-  .field.scope { flex: 0 0 auto; }
-  .field select { font: inherit; padding: 8px 10px; border: 1px solid var(--ink); background: var(--paper); color: var(--ink); }
-  .field input { font: inherit; padding: 8px 10px; border: 1px solid var(--ink); background: var(--paper); color: var(--ink); }
-  .btn { font-family: var(--font-mono); font-size: 11px; letter-spacing: .12em; text-transform: uppercase; padding: 9px 14px; border: 2px solid var(--ink); background: var(--ink); color: var(--paper); cursor: pointer; }
-  .btn:disabled { opacity: .5; cursor: default; }
-  .catalogue { display: grid; grid-template-columns: minmax(14rem, 1fr) minmax(20rem, 2fr); gap: 18px; align-items: start; }
-  .catalogue-list { display: flex; flex-direction: column; border: 2px solid var(--ink); }
-  .catalogue-list button { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 14px; border: 0; border-bottom: 1px solid var(--ink); background: var(--paper); color: var(--ink); text-align: left; cursor: pointer; }
-  .catalogue-list button:last-child { border-bottom: 0; }
-  .catalogue-list button.selected { background: var(--ink); color: var(--paper); }
-  .item-name { font-family: var(--font-display); font-size: 18px; letter-spacing: .04em; text-transform: uppercase; }
-  .meta.warn { color: var(--accent); }
-  .description { font-size: 12px; opacity: .75; }
-  .catalogue-detail { min-width: 0; border: 2px solid var(--ink); padding: 18px; }
-  .catalogue-detail header { display: flex; justify-content: space-between; gap: 16px; align-items: start; border-bottom: 1px solid var(--ink); padding-bottom: 12px; }
-  .catalogue-detail h2 { margin: 4px 0 0; font-family: var(--font-display); font-weight: 400; text-transform: uppercase; }
-  .enablement { display: flex; flex-direction: column; gap: 8px; padding: 12px 0; border-bottom: 1px solid var(--ink); }
-  .opt { display: flex; gap: 8px; align-items: center; font-size: 13px; }
-  .opt em { font-style: normal; opacity: .7; }
-  dl { margin: 0; }
-  dl div { display: grid; grid-template-columns: minmax(8rem, 1fr) minmax(0, 2fr); gap: 12px; padding: 12px 0; border-bottom: 1px solid color-mix(in srgb, var(--ink) 25%, transparent); }
-  dl div:last-child { border-bottom: 0; padding-bottom: 0; }
-  dt { font-family: var(--font-mono); font-size: 10px; letter-spacing: .12em; text-transform: uppercase; }
-  dd, code { margin: 0; overflow-wrap: anywhere; }
-  .binding-error { margin: 0 0 8px; border-left: 2px solid var(--accent); padding-left: 8px; }
-  .plain { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
-  .active { border: 1px solid currentColor; padding: 1px 4px; margin: 0 6px; }
-  .loading, .empty, .error { margin: 0; padding: 16px; border: 2px solid var(--ink); }
-  .error { background: var(--ink); color: var(--paper); border-color: var(--accent); }
-  @media (max-width: 760px) { .catalogue { grid-template-columns: 1fr; } .install { flex-direction: column; align-items: stretch; } }
+  .plugins {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-4);
+  }
+
+  .enablement {
+    display: grid;
+    gap: var(--space-2);
+    padding: var(--space-3) 0;
+    border-bottom: var(--rule);
+  }
+
+  .enablement em {
+    font-style: normal;
+  }
+
+  .warn {
+    color: var(--warning);
+  }
+
+  .plain {
+    display: grid;
+    gap: 0.35rem;
+    list-style: none;
+  }
+
+  .install .btn {
+    justify-self: start;
+    margin-top: var(--space-3);
+  }
+
+  .install code {
+    font-family: var(--font-mono);
+    font-size: 0.92em;
+  }
 </style>

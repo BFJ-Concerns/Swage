@@ -1,62 +1,39 @@
 <!--
-  Settings body pane.
-
-  Renders the inner pane of the settings window. The window chrome (topbar
-  with Settings label + × CLOSE, and the parked nav with the page list) lives
-  in AppLayout; this component only owns the .settings-pane content.
-
-  Sub-pages are driven by the route. AppLayout renders the working page list;
-  this component just reads the tab and shows the matching field set.
+  One page of Settings: its heading, whether its changes are saved, and its
+  fields. The route names the page; the shell draws the index of pages beside
+  it. Pages that edit the gateway's settings share one working copy here,
+  saved a moment after each change, so a field never needs a Save button.
 -->
 <script lang="ts">
   import "./settings/controls.css";
   import { onDestroy, onMount, untrack } from "svelte";
   import { fetchSettings, restartGateway, saveSettings } from "../api/settings";
   import SecuritySettingsPanel from "./settings/SecuritySettingsPanel.svelte";
-  import ScheduleAutomationPanel from "./ScheduleAutomationPanel.svelte";
   import AutomationSettingsPanel, { type RefusedField } from "./settings/AutomationSettingsPanel.svelte";
   import { runtimeFieldRefusals, runtimeSettingsForSave } from "../runtime-settings";
   import AgentDefinitionsPanel from "./AgentDefinitionsPanel.svelte";
   import ChannelsPanel from "./ChannelsPanel.svelte";
   import CommandsPanel from "./CommandsPanel.svelte";
-  import DisplayPreferencesSettingsPanel from "./settings/DisplayPreferencesSettingsPanel.svelte";
+  import AccessibilitySettingsPanel from "./settings/AccessibilitySettingsPanel.svelte";
+  import AppearanceSettingsPanel from "./settings/AppearanceSettingsPanel.svelte";
+  import DevicesPanel from "./DevicesPanel.svelte";
   import GenerationSettingsPanel from "./settings/GenerationSettingsPanel.svelte";
-  import InformationalSettingsPanel from "./settings/InformationalSettingsPanel.svelte";
   import ProviderSettingsPanel from "./settings/ProviderSettingsPanel.svelte";
   import RecoverySettingsPanel from "./settings/RecoverySettingsPanel.svelte";
   import MemoryPanel from "./MemoryPanel.svelte";
   import PluginsPanel from "./PluginsPanel.svelte";
   import TurnGraphPanel from "./TurnGraphPanel.svelte";
-  import type { MemoryPageAddress } from "../router";
+  import type { MemoryPageAddress, SettingsTab } from "../router";
+  import { settingsPage } from "../settings-pages";
   import SkillsPanel from "./SkillsPanel.svelte";
   import VoiceSettingsPanel from "./settings/VoiceSettingsPanel.svelte";
   import type { GenerationPresetConfig, SettingsPayload, SettingsResponse, Topic } from "../types";
-
-  // Every page works except devices and account, each an informational page
-  // marked where it is rendered below.
-  type SettingsTabId =
-    | "providers"
-    | "agents"
-    | "commands"
-    | "skills"
-    | "generation"
-    | "security"
-    | "automation"
-    | "plugins"
-    | "turn-graph"
-    | "channels"
-    | "devices"
-    | "voice"
-    | "memory"
-    | "recovery"
-    | "display"
-    | "account";
 
   interface Props {
     active?: boolean;
     // Keep the save and its draft mounted when the Settings route leaves.
     retainDraft?: boolean;
-    tab?: SettingsTabId;
+    tab?: SettingsTab;
     topicId?: string | null;
     topics?: Topic[];
     // The memory page a notice link names, opened on the memory tab.
@@ -468,97 +445,24 @@
     }
   }
 
-  const TAB_TITLES: Record<SettingsTabId, { title: string; sub: string }> = {
-    providers: {
-      title: "Providers",
-      sub: "Configure providers, credentials and models. Stored credentials stay on the server; environment credentials come from the gateway’s environment.",
-    },
-    agents: {
-      title: "Agent definitions",
-      sub: "The effective agent definitions available when starting a conversation in the selected topic.",
-    },
-    commands: {
-      title: "Commands",
-      sub: "The slash commands available in the selected topic.",
-    },
-    skills: {
-      title: "Skills",
-      sub: "The resolved skills available in the selected topic.",
-    },
-    generation: {
-      title: "Generation",
-      sub: "Reusable parameter sets for sampling — temperature, max tokens, stop sequences. Each model can pick a preset or fall back to the provider default.",
-    },
-    security: { title: "Security", sub: "Security checks for the install. Saved changes apply to the next turn." },
-    automation: {
-      title: "Automation",
-      sub: "Schedules become active when created, without a gateway restart. Manage scheduled work and runtime settings here.",
-    },
-    plugins: {
-      title: "Plugins",
-      sub: "Installed plugins: what each provides, the grants and secrets it holds, its revisions, and where it is enabled — for the install, or for the selected topic.",
-    },
-    "turn-graph": {
-      title: "Turn graph",
-      sub: "The versioned declaration of the turn's steps: which revision serves, what each revision changed, what fills each step, the hooks attached and the branches that shadow it.",
-    },
-    channels: {
-      title: "Channels",
-      sub: "External delivery integrations the gateway can route conversations through.",
-    },
-    devices: {
-      title: "Devices",
-      sub: "Attached devices that the gateway can dispatch sandboxed work to.",
-    },
-    voice: {
-      title: "Voice",
-      sub: "The models the default provider uses for speech transcription and synthesis.",
-    },
-    memory: {
-      title: "Memory",
-      sub: "What the curator remembers from your conversations, in general and for each topic. To change a page, tell the curator.",
-    },
-    recovery: {
-      title: "Recovery",
-      sub: "Operator-managed export bundles capturing topics, conversations, and configuration for restore.",
-    },
-    display: {
-      title: "Display",
-      sub: "How Swage looks. Settings here are platform-level — they apply across all topics.",
-    },
-    account: {
-      title: "Account",
-      sub: "Identity and billing. Sign-in is local-first today; remote identity arrives with the multi-host era.",
-    },
+  const heading = $derived(settingsPage(tab));
+  // The pages whose fields are the gateway's settings, saved from here.
+  const GATEWAY_SETTINGS_TABS: ReadonlySet<SettingsTab> = new Set(["providers", "generation", "tools", "voice"]);
+  const editsGatewaySettings = $derived(GATEWAY_SETTINGS_TABS.has(tab));
+
+  // Agents, skills, commands, plugins and channels are resolved for a topic,
+  // or for sessions that have none. The page opens on the topic of the
+  // session in view and says so, and any other can be chosen.
+  const TOPIC_SCOPED_TABS: ReadonlySet<SettingsTab> = new Set(["agents", "skills", "commands", "plugins", "channels"]);
+  const variesByTopic = $derived(TOPIC_SCOPED_TABS.has(tab));
+  let chosenScope = $state<string | undefined>(undefined);
+  const scopeChoice = {
+    get value() { return chosenScope ?? topicId ?? ""; },
+    set value(next: string) { chosenScope = next; },
   };
-
-  // Pages rendered in the compact settings-shell layout. Some are fully wired
-  // frontend surfaces; the non-functional subset gets an explicit banner.
-  const SHELL_LAYOUT_TABS: ReadonlySet<SettingsTabId> = new Set([
-    "security",
-    "agents",
-    "commands",
-    "skills",
-    "plugins",
-    "turn-graph",
-    "channels",
-    "devices",
-    "voice",
-    "memory",
-    "recovery",
-    "display",
-    "account",
-  ]);
-  const NON_FUNCTIONAL_TABS: ReadonlySet<SettingsTabId> = new Set([
-    "devices",
-    "account",
-  ]);
-
-  const isShellTab = $derived(SHELL_LAYOUT_TABS.has(tab));
-  const isNonFunctionalTab = $derived(NON_FUNCTIONAL_TABS.has(tab));
-  // The pages whose fields this page saves.
-  const SAVE_STATE_TABS: ReadonlySet<SettingsTabId> = new Set(["providers", "generation", "automation", "voice"]);
-  const showsSaveState = $derived(SAVE_STATE_TABS.has(tab));
+  const scopeTopicId = $derived(
+    topics.some((topic) => topic.id === scopeChoice.value) ? scopeChoice.value : null,
+  );
 
   $effect(() => {
     if (active) retainDraft = true;
@@ -585,378 +489,224 @@
 <svelte:window onbeforeunload={warnBeforeUnload} />
 
 {#snippet saveStatus()}
-<span class="autosave-state" class:saving={isPersisting}>
-            {isPersisting ? "Saving…" : saveFailed ? "Save failed" : editsPending || refusedEditsShown ? "Changes not saved" : "Saved"}
-          </span>
+  {@const unsaved = editsPending || refusedEditsShown}
+  <span class="save-state" class:saving={isPersisting} class:failed={saveFailed} class:unsaved={!isPersisting && !saveFailed && unsaved} role="status">
+    {isPersisting ? "Saving…" : saveFailed ? "Not saved" : unsaved ? "Changes not saved yet" : "All changes saved"}
+  </span>
 {/snippet}
 
 {#snippet errorNotice()}
   {#if failedSave || (active && error)}
     <div class="notice error" role="alert">
       {#if failedSave}
-        <span>{active ? "" : "Settings changes could not be saved. "}{failedSave.message}</span>
-        <button type="button" class="notice-action" onclick={() => persist()}>Retry</button>
+        <span>{active ? "" : "Your settings changes were not saved. "}{failedSave.message}</span>
+        <button type="button" class="btn small" onclick={() => persist()}>Try again</button>
       {:else}
         <span>{error}</span>
-        <button type="button" class="notice-dismiss" onclick={() => (error = null)} aria-label="Dismiss">×</button>
+        <button type="button" class="icon-btn" onclick={() => (error = null)} aria-label="Dismiss">×</button>
       {/if}
     </div>
   {/if}
 {/snippet}
 
 {#if !active}
-  {@render errorNotice()}
+  <div class="detached">{@render errorNotice()}</div>
 {:else}
 <div class="settings-pane" aria-label="Settings">
-  {#if isShellTab}
-    {@const heading = TAB_TITLES[tab]}
-    <!--
-      Shell pages that do not yet have a working backend. Each page renders the
-      heading and any partial functionality the gateway already exposes
-      (read-only operator data where it exists), with an explicit
-      non-functional banner so the operator knows nothing is going to be
-      persisted.
-    -->
-    <div class="head">
-      <div class="head-text">
-        <p class="eyebrow">Settings</p>
-        <h1 class="title">{heading.title}</h1>
-        <p class="sub">{heading.sub}</p>
-      </div>
-      {#if showsSaveState}
-        <div class="head-actions">{@render saveStatus()}</div>
-      {/if}
+  <header class="settings-head">
+    <div class="head-text">
+      <h1>{heading.title}</h1>
+      <p class="summary">{heading.summary}</p>
     </div>
-
-    {#if isNonFunctionalTab}
-      <div class="shell-banner" role="note">
-        <span class="shell-flag">Non-functional</span>
-        <span class="shell-body">
-          This page is a placeholder: nothing here can be set from the web UI
-          yet.
-        </span>
-      </div>
+    {#if editsGatewaySettings && settings}
+      {@render saveStatus()}
     {/if}
+  </header>
 
-    {@render errorNotice()}
+  {@render errorNotice()}
 
-    {#if status}
-      <div class="notice" class:success={saveSucceeded} role={saveSucceeded ? "status" : undefined}>
-        <span>{status}</span>
-      </div>
-    {/if}
+  {#if variesByTopic}
+    <!-- These pages read differently for each topic, so the page says whose it is showing. -->
+    <label class="scope">
+      <span>Showing</span>
+      <select class="input" bind:value={scopeChoice.value} aria-label="Whose settings are shown">
+        <option value="">Sessions without a topic</option>
+        {#each topics as topic (topic.id)}
+          <option value={topic.id}>The topic {topic.name}</option>
+        {/each}
+      </select>
+    </label>
+  {/if}
 
-    <div class="settings-content">
-      {#if tab === "security"}
-        <SecuritySettingsPanel onSaved={securitySaved} />
-      {:else if tab === "agents"}
-        <AgentDefinitionsPanel {topicId} />
-      {:else if tab === "commands"}
-        <CommandsPanel {topicId} />
-      {:else if tab === "skills"}
-        <SkillsPanel {topicId} />
-      {:else if tab === "memory"}
-        <MemoryPanel {topics} page={memoryPage} />
-      {:else if tab === "plugins"}
-        <PluginsPanel {topicId} models={saved?.models} />
-      {:else if tab === "turn-graph"}
-        <TurnGraphPanel />
-      {:else if tab === "channels"}
-        <ChannelsPanel {topicId} {topics} />
-      {:else if tab === "devices"}
-        <!--
-          Devices register and pair through the API; this page has no view of them
-          yet.
-        -->
-        <InformationalSettingsPanel {tab} />
-      {:else if tab === "voice"}
-        {#if settings}
-          <VoiceSettingsPanel bind:settings onsave={() => persist()} saving={isPersisting} {refusals} />
-        {/if}
-      {:else if tab === "recovery"}
-        <RecoverySettingsPanel />
-      {:else if tab === "display"}
-        <DisplayPreferencesSettingsPanel />
-      {:else if tab === "account"}
-        <!--
-          Swage is single-operator and has no identity model, so there is no
-          account to manage; the page keeps the settings route resolving.
-        -->
-        <InformationalSettingsPanel {tab} />
-      {/if}
-    </div>
-  {:else if !settings}
-    <p class="loading">Loading settings…</p>
-  {:else}
-    {@const heading = TAB_TITLES[tab]}
-    <div class="head">
-      <div class="head-text">
-        <p class="eyebrow">Settings</p>
-        <h1 class="title">{heading.title}</h1>
-        <p class="sub">{heading.sub}</p>
-      </div>
-      <div class="head-actions">
-        {#if tab !== "automation"}
-          {@render saveStatus()}
-        {/if}
-      </div>
-    </div>
-
-    {@render errorNotice()}
-
+  {#if editsGatewaySettings && settings}
     {#if status}
       <div class="notice" class:success={saveSucceeded} role={saveSucceeded ? "status" : undefined}>
         <span>{status}</span>
         {#if settings.can_restart && !saveSucceeded}
-          <button type="button" class="notice-action" onclick={restart}>Restart</button>
+          <button type="button" class="btn small" onclick={restart}>Restart the gateway</button>
         {/if}
       </div>
     {:else if settings.restart_required}
-      <div class="notice">
-        <span>Saved provider/model settings require a gateway restart before new turns can use them.</span>
+      <div class="notice warning">
+        <span>The saved provider and model changes take effect when the gateway restarts.</span>
         {#if settings.can_restart}
-          <button type="button" class="notice-action" onclick={restart}>Restart</button>
+          <button type="button" class="btn small" onclick={restart}>Restart the gateway</button>
         {/if}
       </div>
     {/if}
-
-    <div class="settings-content">
-      {#if tab === "providers"}
-        <ProviderSettingsPanel
-          bind:settings
-          savedProviders={saved?.providers ?? {}}
-          modelEffortChoices={saved?.model_effort_choices ?? {}}
-          {providerCredentialRevisions}
-          focusProvider={provider}
-          {isPersisting}
-          bind:error
-          bind:baseUrlDrafts
-        />
-      {:else if tab === "generation"}
-        <GenerationSettingsPanel bind:settings bind:metadataDrafts refusal={refusals.generation_presets} />
-      {:else if tab === "automation"}
-        <ScheduleAutomationPanel {topicId} {topics} sessionId={null} />
-        <section aria-label="Automation settings">
-          <div class="head">
-            <h3>Automation settings</h3>
-            {@render saveStatus()}
-          </div>
-          <AutomationSettingsPanel bind:settings bind:bundlesDraft {onNavigate} {refusals} />
-        </section>
-      {/if}
-    </div>
+  {:else if status}
+    <div class="notice" class:success={saveSucceeded} role={saveSucceeded ? "status" : undefined}><span>{status}</span></div>
   {/if}
+
+  <div class="settings-content">
+    {#if editsGatewaySettings && !settings}
+      <p class="settings-empty">{error ? "" : "Loading settings…"}</p>
+    {:else if tab === "providers" && settings}
+      <ProviderSettingsPanel
+        bind:settings
+        savedProviders={saved?.providers ?? {}}
+        modelEffortChoices={saved?.model_effort_choices ?? {}}
+        {providerCredentialRevisions}
+        focusProvider={provider}
+        {isPersisting}
+        bind:error
+        bind:baseUrlDrafts
+      />
+    {:else if tab === "generation" && settings}
+      <GenerationSettingsPanel bind:settings bind:metadataDrafts refusal={refusals.generation_presets} />
+    {:else if tab === "voice" && settings}
+      <VoiceSettingsPanel bind:settings onsave={() => persist()} saving={isPersisting} {refusals} />
+    {:else if tab === "tools" && settings}
+      <AutomationSettingsPanel bind:settings bind:bundlesDraft {onNavigate} {refusals} />
+    {:else if tab === "security"}
+      <SecuritySettingsPanel onSaved={securitySaved} />
+    {:else if tab === "agents"}
+      <AgentDefinitionsPanel topicId={scopeTopicId} />
+    {:else if tab === "commands"}
+      <CommandsPanel topicId={scopeTopicId} />
+    {:else if tab === "skills"}
+      <SkillsPanel topicId={scopeTopicId} />
+    {:else if tab === "memory"}
+      <MemoryPanel {topics} page={memoryPage} />
+    {:else if tab === "plugins"}
+      <PluginsPanel topicId={scopeTopicId} models={saved?.models} />
+    {:else if tab === "turn-graph"}
+      <TurnGraphPanel />
+    {:else if tab === "channels"}
+      <ChannelsPanel topicId={scopeTopicId} {topics} />
+    {:else if tab === "devices"}
+      <DevicesPanel />
+    {:else if tab === "recovery"}
+      <RecoverySettingsPanel />
+    {:else if tab === "appearance"}
+      <AppearanceSettingsPanel />
+    {:else if tab === "accessibility"}
+      <AccessibilitySettingsPanel />
+    {/if}
+  </div>
 </div>
 {/if}
 
 <style>
-  /* ---------------------------------------------------------------------------
-     Settings pane — body content for the riso settings shell.
-     --------------------------------------------------------------------------- */
-
   .settings-pane {
-    flex: 1;
-    min-height: 0;
-    padding: 28px 36px;
-    display: flex;
-    flex-direction: column;
-    gap: 18px;
-    background: var(--paper);
-    color: var(--ink);
-    font-family: var(--font-body);
-    overflow: hidden;
-    isolation: isolate;
+    max-width: 60rem;
+    margin: 0 auto;
+    padding: var(--space-6) var(--space-6) var(--space-7);
   }
 
-  .settings-content {
-    min-height: 0;
-    overflow: auto;
+  .detached {
+    padding: var(--space-3) var(--space-5) 0;
   }
 
-  .settings-pane > .head,
-  .settings-pane > .notice,
-  .settings-pane > .shell-banner {
-    flex-shrink: 0;
-  }
-
-  /* ---------------------------------------------------------------------------
-     Non-functional page shell — used by settings pages without a backend.
-     --------------------------------------------------------------------------- */
-
-  .shell-banner {
-    display: flex;
-    align-items: stretch;
-    gap: 0;
-    border: 2px solid var(--ink);
-    background: var(--paper);
-  }
-
-  .shell-flag {
+  .scope {
     display: flex;
     align-items: center;
-    padding: 10px 14px;
-    background: var(--accent);
-    color: var(--paper);
-    font-family: var(--font-mono);
-    font-weight: 500;
-    font-size: 11px;
-    line-height: 1;
-    letter-spacing: 0.16em;
-    text-transform: uppercase;
-    flex-shrink: 0;
+    gap: var(--space-2);
+    margin-bottom: var(--space-4);
+    color: var(--ink-mute);
+    font-size: var(--font-body-sm);
   }
 
-  .shell-body {
-    padding: 10px 14px;
-    color: var(--ink);
-    font-size: 13px;
-    line-height: 1.5;
+  .scope select {
+    width: auto;
+    min-width: 14rem;
+    max-width: 100%;
   }
 
-  .loading {
-    margin: auto;
-    font-family: var(--font-mono);
-    font-weight: 500;
-    font-size: 11px;
-    letter-spacing: 0.18em;
-    text-transform: uppercase;
-    color: var(--ink-soft);
-  }
-
-  /* Page heading + Save action — display title sits next to the primary CTA. */
-  .head {
+  .settings-head {
     display: flex;
-    justify-content: space-between;
-    align-items: flex-end;
-    gap: 24px;
-    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: var(--space-4);
+    padding-bottom: var(--space-4);
   }
 
   .head-text {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    max-width: 60ch;
+    flex: 1;
+    min-width: 0;
   }
 
-  .eyebrow {
-    margin: 0;
-    font-family: var(--font-mono);
-    font-weight: 500;
-    font-size: 11px;
-    line-height: 1;
-    letter-spacing: 0.18em;
-    text-transform: uppercase;
+  h1 {
+    font-size: var(--font-title-1);
+  }
+
+  .summary {
+    margin-top: var(--space-2);
+    max-width: var(--measure);
     color: var(--ink-soft);
   }
 
-  .title {
-    margin: 0;
-    font-family: var(--font-display);
-    font-weight: 400;
-    font-size: 36px;
-    line-height: 1;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-    color: var(--ink);
-  }
-
-  .sub {
-    margin: 0;
-    font-size: 13px;
-    color: var(--ink-soft);
-  }
-
-  .head-actions {
-    display: flex;
-    gap: 8px;
-  }
-
-  .autosave-state {
+  /* Whether the page's changes have reached the gateway: said in words, with a mark that changes shape as well as colour. */
+  .save-state {
+    flex: none;
     display: inline-flex;
     align-items: center;
-    min-height: 32px;
-    padding: 0 12px;
-    border: 1px solid var(--ink);
-    color: var(--ink-soft);
-    background: var(--paper);
-    font-family: var(--font-mono);
-    font-weight: 500;
-    font-size: 10px;
-    line-height: 1;
-    letter-spacing: 0.16em;
-    text-transform: uppercase;
+    gap: var(--space-2);
+    margin-top: 0.6rem;
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+    white-space: nowrap;
   }
 
-  .autosave-state.saving {
-    color: var(--accent);
-    border-color: var(--accent);
+  .save-state::before {
+    content: "";
+    width: 0.45rem;
+    height: 0.45rem;
+    border-radius: 50%;
+    background: var(--success);
   }
 
-  /* Notices — flat orange band with cream text, matches the not-found banner
-     in App.svelte so platform-level messages share one visual register. */
-  .notice {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 12px;
-    padding: 10px 14px;
-    background: var(--accent);
-    color: var(--paper);
-    border: 2px solid var(--ink);
-    font-family: var(--font-mono);
-    font-weight: 500;
-    font-size: 11px;
-    line-height: 1.4;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
+  .save-state.unsaved::before,
+  .save-state.saving::before {
+    background: transparent;
+    box-shadow: inset 0 0 0 1.5px var(--warning);
   }
 
-  .notice.success {
-    background: var(--paper);
-    color: var(--ink-soft);
-    border: 1px solid var(--rule-soft);
-    font-family: var(--font-body);
-    font-weight: 400;
-    font-size: 13px;
-    letter-spacing: normal;
-    text-transform: none;
+  .save-state.failed {
+    color: var(--error);
   }
 
-  .notice.error {
-    /* Same band, but tagged as an alert by the role attribute. The riso
-       palette only carries one accent — staying on it keeps the print
-       conceit honest rather than introducing a third ink for errors. */
-    background: var(--ink);
-    color: var(--paper);
-    border-color: var(--accent);
+  .save-state.failed::before {
+    border-radius: 0;
+    background: var(--error);
+    rotate: 45deg;
   }
 
-  .notice-action,
-  .notice-dismiss {
-    background: var(--paper);
-    color: var(--ink);
-    border: 1px solid var(--paper);
-    padding: 4px 10px;
-    font-family: var(--font-display);
-    font-size: 12px;
-    line-height: 1;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    cursor: pointer;
+  .settings-pane > :global(.notice) {
+    margin-bottom: var(--space-4);
   }
 
-  .notice-dismiss {
-    padding: 0 8px;
-    font-family: var(--font-mono);
-    font-size: 14px;
-  }
-
-
-  @media (max-width: 760px) {
+  @media (max-width: 640px) {
     .settings-pane {
-      padding: 20px 18px;
+      padding: var(--space-4) var(--space-3) var(--space-6);
     }
 
+    .settings-head {
+      flex-direction: column;
+      gap: var(--space-1);
+    }
+
+    .save-state {
+      margin-top: 0;
+    }
   }
 </style>

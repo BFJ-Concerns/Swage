@@ -1,0 +1,501 @@
+/*
+  Shared pieces every screen is built from. A component reaches for these by
+  class before it writes its own: a control that looks the same everywhere is
+  one a person learns once.
+
+    .btn                  a button; with .primary, .quiet, .danger, .small
+    .icon-btn             a square button holding one glyph or icon
+    .text-btn             an action that reads as a link
+    .input                a text input, textarea or select
+    .check                a checkbox with its label
+    [role="switch"]       an on/off switch (a button with aria-checked)
+    .segmented            a row of exclusive choices (buttons with aria-pressed)
+    .eyebrow              the small capital label over a group
+    .tag                  a small boxed fact: an id, a count, a state
+    .notice               a message in the flow of the page; .error, .warning, .success
+    .float                something that floats over the page: a menu, a dialog, a card that waits on the person
+    .reactive             a surface that shows hatching under the pointer
+    .reading-band         the solid ground under a page's column of text
+    .ruled-list           rows separated by hairlines
+    .prose-tables         the tables inside rendered Markdown
+*/
+
+/* ---- Buttons ---------------------------------------------------------------- */
+
+.btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  min-height: 2rem;
+  padding: 0 0.8rem;
+  border: var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  color: var(--ink);
+  font-size: var(--font-body-sm);
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  text-decoration: none;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--surface-3);
+  border-color: var(--ink-mute);
+  text-decoration: none;
+}
+
+.btn:disabled,
+.btn[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+
+.btn.primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 86%, var(--ink));
+  border-color: color-mix(in srgb, var(--accent) 86%, var(--ink));
+}
+
+/* A second outline sits a little off the primary's block, and leans away from the pointer. */
+.btn.primary::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  pointer-events: none;
+  border: 1px solid var(--accent);
+  border-radius: inherit;
+  opacity: 0.55;
+  translate:
+    calc(3px + (0.5 - var(--ux, 0.5)) * 6px * var(--near, 0))
+    calc(3px + (0.5 - var(--uy, 0.5)) * 6px * var(--near, 0));
+}
+
+.btn.primary:disabled::before {
+  display: none;
+}
+
+.btn.quiet {
+  border-color: transparent;
+  background: none;
+  color: var(--ink-soft);
+  font-weight: 450;
+}
+
+.btn.quiet:hover:not(:disabled) {
+  background: var(--surface-3);
+  border-color: transparent;
+  color: var(--ink);
+}
+
+.btn.danger {
+  background: none;
+  border-color: color-mix(in srgb, var(--error) 55%, transparent);
+  color: var(--error);
+}
+
+.btn.danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--error) 12%, transparent);
+  border-color: var(--error);
+}
+
+.btn.small {
+  min-height: 1.625rem;
+  padding: 0 0.55rem;
+  font-size: var(--font-label-md);
+}
+
+.icon-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: var(--radius);
+  color: var(--ink-mute);
+  transition: background 0.15s, color 0.15s;
+}
+
+.icon-btn:hover:not(:disabled) {
+  background: var(--surface-3);
+  color: var(--ink);
+}
+
+.icon-btn:disabled {
+  opacity: 0.4;
+}
+
+.text-btn {
+  color: var(--ink-soft);
+  font-size: var(--font-label-md);
+  border-bottom: 1px solid var(--rule-soft);
+  transition: color 0.15s, border-color 0.15s;
+}
+
+.text-btn:hover:not(:disabled) {
+  color: var(--accent-text);
+  border-color: var(--accent-text);
+}
+
+.text-btn:disabled {
+  opacity: 0.45;
+}
+
+/* ---- Fields ----------------------------------------------------------------- */
+
+.input {
+  width: 100%;
+  min-height: 2rem;
+  padding: 0.35rem 0.6rem;
+  border: var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: var(--font-body-sm);
+  line-height: 1.4;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.input::placeholder {
+  color: var(--ink-mute);
+  opacity: 1;
+}
+
+.input:hover:not(:disabled) {
+  border-color: var(--rule-strong);
+}
+
+.input:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 0;
+  border-color: transparent;
+}
+
+.input:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.input[aria-invalid="true"] {
+  border-color: var(--error);
+}
+
+textarea.input {
+  resize: vertical;
+  min-height: 4.5rem;
+}
+
+select.input {
+  appearance: none;
+  padding-right: 1.8rem;
+  cursor: pointer;
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--ink-mute) 50%),
+    linear-gradient(135deg, var(--ink-mute) 50%, transparent 50%);
+  background-position:
+    calc(100% - 0.95rem) 50%,
+    calc(100% - 0.65rem) 50%;
+  background-size: 0.3rem 0.3rem;
+  background-repeat: no-repeat;
+}
+
+select.input option {
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.input.mono {
+  font-family: var(--font-mono);
+  font-size: var(--font-label-md);
+}
+
+.check {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: var(--font-body-sm);
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+
+.check input,
+input[type="checkbox"],
+input[type="radio"] {
+  width: 1rem;
+  height: 1rem;
+  flex: none;
+  accent-color: var(--accent);
+}
+
+[role="switch"] {
+  position: relative;
+  width: 2.25rem;
+  height: 1.25rem;
+  flex: none;
+  border: var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+  transition: border-color 0.15s;
+}
+
+[role="switch"]::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 0.95rem;
+  height: calc(100% - 4px);
+  border-radius: 1px;
+  background: var(--ink-faint);
+  transition: translate 0.45s var(--ease-spring), background 0.2s;
+}
+
+[role="switch"][aria-checked="true"] {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+
+[role="switch"][aria-checked="true"]::after {
+  translate: calc(2.25rem - 0.95rem - 6px) 0;
+  background: var(--accent);
+}
+
+[role="switch"]:disabled {
+  opacity: 0.45;
+}
+
+.segmented {
+  display: inline-flex;
+  flex-wrap: wrap;
+  border: var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.segmented button {
+  min-height: 1.75rem;
+  padding: 0 0.7rem;
+  font-size: var(--font-label-md);
+  color: var(--ink-soft);
+  white-space: nowrap;
+  transition: color 0.15s, background 0.15s;
+}
+
+.segmented button + button {
+  border-left: var(--border);
+}
+
+.segmented button:hover:not([aria-pressed="true"]) {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+.segmented button[aria-pressed="true"] {
+  background: var(--ink);
+  color: var(--ground);
+  font-weight: 550;
+}
+
+/* ---- Small type ------------------------------------------------------------- */
+
+.eyebrow {
+  font-family: var(--font-mono);
+  font-weight: 500;
+  font-size: var(--font-label-sm);
+  line-height: 1.2;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--ink-mute);
+}
+
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-height: 1.375rem;
+  padding: 0 0.4rem;
+  border: var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  font-family: var(--font-mono);
+  font-size: var(--font-label-sm);
+  line-height: 1;
+  color: var(--ink-soft);
+  white-space: nowrap;
+}
+
+kbd {
+  padding: 0.15rem 0.35rem;
+  border: var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  font-size: var(--font-label-sm);
+  color: var(--ink-soft);
+}
+
+/* ---- Messages in the flow of a page ----------------------------------------- */
+
+.notice {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+  padding: 0.55rem 0.75rem;
+  border-left: 2px solid var(--rule-strong);
+  background: var(--surface);
+  color: var(--ink-soft);
+  font-size: var(--font-body-sm);
+}
+
+.notice > span:first-child {
+  flex: 1;
+  min-width: 0;
+}
+
+.notice.error {
+  border-left-color: var(--error);
+  color: var(--ink);
+}
+
+.notice.warning {
+  border-left-color: var(--warning);
+  color: var(--ink);
+}
+
+.notice.success {
+  border-left-color: var(--success);
+}
+
+/* ---- Floating things are boxed ---------------------------------------------- */
+
+.float {
+  border: var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow-float);
+}
+
+/* ---- Text sits on solid ground ---------------------------------------------- */
+/*
+  A page's column of text lies on a band of solid ground, so nothing read has
+  the background field behind it. `--band` is the width of that column; a page
+  narrower than its band is solid across. The field shows either side of the
+  band and thins out to nothing before it reaches it (the element marks the
+  band a clearing with `fieldClearing`), so the band has no edge to see.
+  Text in a pane, a header or a card has that box's own ground under it, and
+  the field runs up to the box.
+*/
+
+@property --band {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 880px;
+}
+
+.reading-band {
+  --band: calc(var(--measure) + 9rem);
+  background: linear-gradient(
+    90deg,
+    transparent calc(50% - var(--band) / 2),
+    var(--ground) 0 calc(50% + var(--band) / 2),
+    transparent 0
+  );
+}
+
+/* ---- A surface the pointer presses shows hatching --------------------------- */
+
+.reactive {
+  position: relative;
+}
+
+.reactive::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: var(--hatch);
+  opacity: var(--near, 0);
+  transition: opacity 0.5s;
+  -webkit-mask-image: radial-gradient(130px circle at var(--mx, 50%) var(--my, 50%), #000, transparent 72%);
+  mask-image: radial-gradient(130px circle at var(--mx, 50%) var(--my, 50%), #000, transparent 72%);
+}
+
+.btn.primary.reactive::after {
+  background: repeating-linear-gradient(-45deg, color-mix(in srgb, var(--on-accent) 40%, transparent) 0 1px, transparent 1px 5px);
+}
+
+/* ---- A page that spans every session ----------------------------------------- */
+
+.page-column {
+  max-width: 64rem;
+  margin: 0 auto;
+  padding: var(--space-6) var(--space-6) var(--space-7);
+}
+
+.page-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--space-3) var(--space-5);
+  padding-bottom: var(--space-5);
+}
+
+.page-head h1 {
+  font-size: var(--font-title-1);
+}
+
+.page-head p {
+  margin-top: var(--space-2);
+  max-width: var(--measure);
+  color: var(--ink-soft);
+}
+
+/* ---- Rows separated by hairlines -------------------------------------------- */
+
+.ruled-list {
+  list-style: none;
+}
+
+.ruled-list > * {
+  border-top: var(--rule);
+}
+
+.ruled-list > *:last-child {
+  border-bottom: var(--rule);
+}
+
+/* ---- Tables inside rendered Markdown ---------------------------------------- */
+
+.prose-tables table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 0.75em 0;
+  font-size: 0.92em;
+  font-variant-numeric: tabular-nums;
+}
+
+.prose-tables th,
+.prose-tables td {
+  padding: 0.4rem 0.75rem 0.4rem 0;
+  border-bottom: var(--rule);
+  text-align: left;
+  vertical-align: top;
+}
+
+.prose-tables th {
+  border-bottom: var(--border);
+  font-family: var(--font-mono);
+  font-weight: 500;
+  font-size: var(--font-label-sm);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-mute);
+}

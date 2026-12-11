@@ -35,15 +35,15 @@
     <form class="pairing-dialog" onsubmit={pair}>
       <h2 id="pairing-title">Pair this device</h2>
       <p>
-        This gateway is reachable over the network and admits paired devices only.
-        On the machine the gateway runs on, run <code>swage gateway pair</code> and
-        enter the code it prints here within ten minutes. Pairing is remembered: you
-        will not be asked again on this device.
+        This gateway can be reached over the network, so it only lets in devices
+        it has been paired with. On the machine the gateway runs on, run
+        <code>swage gateway pair</code> and type the code it prints here within ten
+        minutes. This device is then remembered and is not asked again.
       </p>
       <label>
         Pairing code
         <input
-          class="text"
+          class="input mono"
           aria-label="Pairing code"
           bind:value={code}
           placeholder="0000-0000"
@@ -51,8 +51,8 @@
           disabled={busy}
         />
       </label>
-      {#if error}<p class="pairing-error" role="alert">{error}</p>{/if}
-      <button type="submit" disabled={busy || !code.trim()}>Pair</button>
+      {#if error}<p class="notice error pairing-error" role="alert"><span>{error}</span></p>{/if}
+      <button type="submit" class="btn primary" disabled={busy || !code.trim()}>{busy ? "Pairing…" : "Pair this device"}</button>
     </form>
   </div>
 {/if}
@@ -61,25 +61,49 @@
   .pairing-backdrop {
     position: fixed;
     inset: 0;
+    z-index: 50;
     display: grid;
     place-items: center;
-    background: color-mix(in srgb, var(--ink) 70%, transparent);
-    z-index: 50;
+    padding: var(--space-4);
+    background: color-mix(in srgb, var(--ground) 82%, transparent);
   }
+
   .pairing-dialog {
     display: grid;
-    gap: 0.75rem;
+    gap: var(--space-3);
     max-width: 28rem;
-    padding: 1.5rem;
-    background: var(--paper);
+    padding: var(--space-5);
+    border: var(--border-strong);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
+    line-height: 1.55;
+  }
+
+  h2 {
     color: var(--ink);
-    border-radius: 0.5rem;
+    font-size: var(--font-title-2);
   }
-  .pairing-dialog label {
+
+  code {
+    color: var(--ink);
+    font-family: var(--font-mono);
+  }
+
+  label {
     display: grid;
-    gap: 0.25rem;
+    gap: var(--space-1);
+    color: var(--ink);
+    font-weight: 500;
   }
-  .pairing-error {
-    color: var(--error);
+
+  .input {
+    font-size: var(--font-body-lg);
+    letter-spacing: 0.08em;
+  }
+
+  .btn {
+    justify-self: start;
   }
 </style>

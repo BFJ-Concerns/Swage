@@ -119,9 +119,10 @@
   }
 </script>
 
-<label class="preset">
-  <span class="preset-label">Preset</span>
+<label class="preset" title="What this session may read and change without asking you first">
+  <span class="preset-label">Permissions</span>
   <select
+    class="input"
     aria-label="Permission preset"
     value={preset ?? "workspace"}
     disabled={preset === null || pending !== null}
@@ -157,37 +158,35 @@
   .preset {
     display: flex;
     align-items: center;
-    gap: 6px;
-    color: var(--ink-soft);
-    font-family: var(--font-mono);
-    font-size: .72rem;
+    gap: var(--space-2);
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
   }
 
   select {
-    background: var(--paper);
-    border: 1px solid var(--rule-soft);
-    color: var(--ink);
-    font-family: var(--font-mono);
-    font-weight: 500;
-    font-size: 11px;
-    line-height: 1.4;
-    letter-spacing: 0.08em;
-    padding: 3px 6px;
+    width: auto;
+    min-height: 1.75rem;
+    padding-block: 0.15rem;
+    font-size: var(--font-label-md);
   }
 
   .preset-error {
-    margin: 0;
     color: var(--error);
-    font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: var(--font-label-md);
   }
 
+  /* The question a switch to unrestricted waits on hangs below the header. */
   .preset-question {
     position: absolute;
-    z-index: 2;
+    z-index: 15;
     left: 0;
     right: 0;
     top: 100%;
-    background: var(--paper);
+  }
+
+  @media (max-width: 640px) {
+    .preset-label {
+      display: none;
+    }
   }
 </style>

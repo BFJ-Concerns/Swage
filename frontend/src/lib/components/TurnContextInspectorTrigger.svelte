@@ -72,8 +72,19 @@
 </div>
 
 <style>
-  .context-link { border: none; background: none; color: var(--ink-soft); cursor: pointer; text-decoration: underline dotted; }
-  .context-link.message { padding: 0; font-size: 0.75rem; }
-  .context-link.history { padding: 8px 0 0; }
-  .context-link:hover { color: var(--ink); }
+  .context-link {
+    border-bottom: 1px solid var(--rule-soft);
+    color: var(--ink-soft);
+    font-size: var(--font-label-md);
+    transition: color 0.15s, border-color 0.15s;
+  }
+
+  .context-link.history {
+    margin-top: 0.5rem;
+  }
+
+  .context-link:hover {
+    border-color: var(--accent-text);
+    color: var(--accent-text);
+  }
 </style>

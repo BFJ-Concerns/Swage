@@ -15,6 +15,10 @@ import * as workSurface from "../api/work-surface";
 import type { ServerEvent } from "../types";
 import App from "../../App.svelte";
 import { abandonThread, createConversation, getConversation, getThread, listBranches, listConversations } from "../api/conversations";
+import { listRecentSessions } from "../api/sessions";
+import { DISPLAY_PREFERENCES_KEY } from "../display-preferences";
+import type { RecentSession } from "../protocol/RecentSession";
+import type { RecentSessionsEntry } from "../protocol/RecentSessionsEntry";
 import { listTopics } from "../api/topics";
 import { fetchSettings } from "../api/settings";
 import { createMaterial } from "../api/materials";
@@ -55,6 +59,25 @@ const summaries = [
   },
 ];
 
+function indexEntry(
+  summary: (typeof summaries)[number],
+  overrides: Partial<RecentSession> = {},
+): RecentSessionsEntry {
+  return {
+    source: { kind: "conversation", session: {
+      ...summary,
+      topic_id: topic.id,
+      topic_name: topic.name,
+      origin: { kind: "direct" },
+      has_running_turn: false,
+      awaiting_approval: false,
+      ...overrides,
+    } },
+    automated: [],
+    last_activity: summary.last_activity,
+  };
+}
+
 function detail(id: string) {
   return {
     id,
@@ -87,6 +110,8 @@ const wsClient = {
 vi.mock("../protocol/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../protocol/client")>()),
   hostSandbox: vi.fn(async () => ({ sandbox_enabled: true })),
+  getPermissionPreset: vi.fn(async () => ({ status: "current", preset: "workspace" })),
+  listReplyControls: vi.fn(async () => ({ controls: [] })),
 }));
 vi.mock("../api/websocket", () => ({
   createWebSocketClient: () => wsClient,
@@ -122,11 +147,11 @@ vi.mock("../api/materials", () => ({
 }));
 
 vi.mock("../api/sessions", () => ({
-  listRecentSessions: vi.fn(async () => []),
+  listRecentSessions: vi.fn(),
 }));
 
 vi.mock("../api/settings", () => ({
-  fetchSettings: vi.fn(async () => ({ models: { "test-model": {} }, default_model: "test-model" })),
+  fetchSettings: vi.fn(),
 }));
 
 vi.mock("../api/agent-definitions", () => ({
@@ -144,15 +169,42 @@ vi.mock("../api/surfaces", () => ({
 
 type MountedComponent = ReturnType<typeof mount>;
 
-function surfaceButton(label: string): HTMLButtonElement {
-  const navigation = document.querySelector('nav[aria-label="Surface"]');
-  const button = Array.from(navigation?.querySelectorAll("button") ?? []).find(
+const places = 'nav[aria-label="Places"]';
+const sessionIndex = 'section[aria-label="Sessions"]';
+const sessionRegion = 'main section[aria-label="Session"]';
+const surfacesPane = 'aside[aria-label="Surfaces"]';
+const composer = 'textarea[aria-label="Message"]';
+const toolCalls = 'button[aria-label^="Tool calls."]';
+
+function textControl<T extends HTMLButtonElement | HTMLAnchorElement>(
+  selector: string,
+  label: string,
+): T | undefined {
+  return Array.from(document.querySelectorAll<T>(selector)).find(
     (candidate) => candidate.textContent?.trim() === label,
   );
-  if (!(button instanceof HTMLButtonElement)) {
-    throw new Error(`Surface control "${label}" was not rendered`);
-  }
-  return button;
+}
+
+function button(label: string, scope?: string): HTMLButtonElement | undefined {
+  return textControl<HTMLButtonElement>(scope ? `${scope} button` : "button", label);
+}
+
+function sessionRow(preview: string): HTMLButtonElement | undefined {
+  return Array.from(document.querySelectorAll<HTMLButtonElement>(`${sessionIndex} li button`))
+    .find((row) => Array.from(row.querySelectorAll("span")).some(
+      (span) => span.textContent?.trim() === preview,
+    ));
+}
+
+function selectSession(preview: string): void {
+  const row = sessionRow(preview);
+  expect(row, `Session index row for "${preview}"`).toBeDefined();
+  row!.click();
+}
+
+function changeSelection(selector: HTMLSelectElement, value: string): void {
+  selector.value = value;
+  selector.dispatchEvent(new Event("change", { bubbles: true }));
 }
 
 describe("ambient channel control path", () => {
@@ -162,15 +214,21 @@ describe("ambient channel control path", () => {
     window.history.replaceState({}, "", "/conversations/conv-1");
     component = mount(App, { target: document.body });
     await vi.waitFor(() => {
-      expect(document.querySelector('nav[aria-label="Surface"]')).not.toBeNull();
+      expect(document.querySelector(places)).not.toBeNull();
       expect(document.body.textContent).toContain("History of conv-1");
     });
   }
 
   beforeEach(() => {
-    vi.mocked(listTopics).mockResolvedValue([topic]);
+    vi.mocked(listTopics).mockReset().mockResolvedValue([topic]);
+    vi.mocked(listRecentSessions).mockReset().mockResolvedValue(summaries.map((summary) => indexEntry(summary)));
+    vi.mocked(fetchSettings).mockReset().mockResolvedValue({
+      ...emptySettings(),
+      models: { "test-model": { provider_id: "local", model_id: "test-model", aliases: [] } },
+      default_model: "test-model",
+    });
     window.localStorage.clear();
-    window.localStorage.setItem("swage:active-topic", JSON.stringify(topic.id));
+    window.localStorage.setItem(DISPLAY_PREFERENCES_KEY, JSON.stringify({ background_field: "off" }));
     vi.clearAllMocks();
     installMockWebSocket();
   });
@@ -199,22 +257,28 @@ describe("ambient channel control path", () => {
     });
   });
 
-  it("keeps the conversation socket when the user moves to the work surface", async () => {
+  it("keeps the conversation socket when the user opens and closes the surfaces pane", async () => {
     await mountAppOnConversation();
     wsClient.connect.mockClear();
     vi.mocked(getConversation).mockClear();
 
-    surfaceButton("Surfaces").click();
+    button("Surfaces", sessionRegion)!.click();
     await vi.waitFor(() => {
-      expect(surfaceButton("Surfaces").getAttribute("aria-pressed")).toBe("true");
+      expect(button("Surfaces", sessionRegion)?.getAttribute("aria-pressed")).toBe("true");
+      expect(document.querySelector(surfacesPane)).not.toBeNull();
+      expect(document.querySelector(sessionRegion)?.textContent).toContain("History of conv-1");
     });
 
-    // The socket is the conversation's: the work surface must not cost it.
+    document.querySelector<HTMLButtonElement>(`${surfacesPane} button[aria-label="Hide surfaces"]`)!.click();
+    await vi.waitFor(() => {
+      expect(button("Surfaces", sessionRegion)?.getAttribute("aria-pressed")).toBe("false");
+      expect(document.querySelector(surfacesPane)).toBeNull();
+      expect(document.querySelector(sessionRegion)?.textContent).toContain("History of conv-1");
+    });
+    expect(window.location.pathname).toBe("/conversations/conv-1");
     expect(wsClient.disconnect).not.toHaveBeenCalled();
     expect(wsClient.connect).not.toHaveBeenCalled();
     expect(getConversation).not.toHaveBeenCalled();
-    expect(document.querySelector('main.surfaces-surface [aria-label="Conversation"]')?.textContent)
-      .toContain("History of conv-1");
   });
 
   it("refreshes the scoped conversation labels and outcomes on gateway updates", async () => {
@@ -225,95 +289,108 @@ describe("ambient channel control path", () => {
       close: () => {},
     }));
     const initial = { ...summaries[0], opening_message: "Check the launch", latest_turn_state: "failed" as const };
-    const list = vi.mocked(listConversations);
-    list.mockResolvedValueOnce([initial]);
+    const list = vi.mocked(listRecentSessions);
+    const scopedList = vi.mocked(listConversations);
+    list.mockResolvedValue([indexEntry(initial)]);
+    scopedList.mockResolvedValueOnce([initial]);
 
     await mountAppOnConversation();
-    expect(document.querySelector("aside .conversation-item")?.textContent).toContain("Last response failed");
-
-    surfaceButton("Surfaces").click();
-    list.mockResolvedValueOnce([{ ...initial, opening_message: "Read the launch plan", latest_turn_state: "completed" }]);
-    for (const listener of listeners) listener({ type: "session_updated", session_id: initial.id });
-    await vi.waitFor(() => expect(document.querySelector('select[aria-label="Active conversation"] option:checked')
-      ?.textContent).toBe("Read the launch plan"));
-    expect(list).toHaveBeenLastCalledWith(topic.id);
-
-    surfaceButton("Conversation").click();
+    changeSelection(document.querySelector<HTMLSelectElement>('select[aria-label="Show sessions from"]')!, topic.id);
+    await tick();
     await vi.waitFor(() => {
-      const row = document.querySelector("aside .conversation-item");
-      expect(row?.textContent).toContain("Read the launch plan");
-      expect(row?.textContent).not.toContain("Last response failed");
+      const row = sessionRow("Check the launch");
+      expect(row?.textContent).toContain("Last response failed");
+      expect(row?.getAttribute("aria-current")).toBe("true");
+      expect(document.querySelector(`${sessionRegion} h1`)?.textContent).toBe("Check the launch");
     });
+
+    button("Surfaces", sessionRegion)!.click();
+    await vi.waitFor(() => expect(document.querySelector(surfacesPane)).not.toBeNull());
+    list.mockClear();
+    const updated = { ...initial, opening_message: "Read the launch plan", latest_turn_state: "completed" as const };
+    list.mockResolvedValue([indexEntry(updated)]);
+    scopedList.mockResolvedValueOnce([updated]);
+    for (const listener of listeners) listener({ type: "session_updated", session_id: summaries[0].id });
+    await vi.waitFor(() => {
+      const row = sessionRow("Read the launch plan");
+      expect(row?.getAttribute("aria-current")).toBe("true");
+      expect(row?.textContent).not.toContain("Last response failed");
+      expect(sessionRow("Check the launch")).toBeUndefined();
+      expect(document.querySelector(`${sessionRegion} h1`)?.textContent).toBe("Read the launch plan");
+    });
+    expect(list).toHaveBeenCalledExactlyOnceWith(topic.id, false);
+    expect(scopedList).toHaveBeenLastCalledWith(topic.id);
+    expect(document.querySelector(surfacesPane)).not.toBeNull();
   });
 
-  it("keeps the selected conversation socket while the operator surface opens", async () => {
+  it("keeps the selected conversation socket while Activity opens", async () => {
+    vi.spyOn(operatorApi, "fetchOperatorOverview").mockRejectedValue(new Error("operator service unavailable"));
     await mountAppOnConversation();
     wsClient.connect.mockClear();
     wsClient.disconnect.mockClear();
 
-    surfaceButton("Operator").click();
+    button("Activity", places)!.click();
     await vi.waitFor(() => {
-      expect(surfaceButton("Operator").getAttribute("aria-pressed")).toBe("true");
+      expect(button("Activity", places)?.getAttribute("aria-current")).toBe("page");
+      expect(document.querySelector("main h1")?.textContent).toBe("Activity");
     });
 
     expect(wsClient.disconnect).not.toHaveBeenCalled();
     expect(wsClient.connect).not.toHaveBeenCalled();
   });
 
-  it.each(["Surfaces", "Conversation"])("shows the recovered conversation on %s after reconnecting in Operator", async (destination) => {
+  it.each([true, false])("shows the recovered conversation after reconnecting in Activity (surfaces open: %s)", async (openSurfaces) => {
     vi.spyOn(operatorApi, "fetchOperatorOverview").mockRejectedValue(new Error("operator service unavailable"));
     await mountAppOnConversation();
     const setStatus = wsClient.onStatusChange.mock.lastCall![0];
     setStatus("connected");
+    if (openSurfaces) button("Surfaces", sessionRegion)!.click();
 
-    surfaceButton("Operator").click();
+    button("Activity", places)!.click();
     await vi.waitFor(() => {
-      expect(surfaceButton("Operator").getAttribute("aria-pressed")).toBe("true");
+      expect(button("Activity", places)?.getAttribute("aria-current")).toBe("page");
+      expect(document.querySelector(sessionRegion)).toBeNull();
+      expect(document.querySelector(surfacesPane)).toBeNull();
     });
     wsClient.connect.mockClear();
     vi.mocked(getConversation).mockClear();
 
     const recovered = detail("conv-1");
-    recovered.messages[0].content = "History updated while Operator was open";
+    recovered.messages[0].content = "History updated while Activity was open";
     vi.mocked(getConversation).mockResolvedValueOnce(recovered);
     setStatus("reconnecting");
     setStatus("connected");
     expect(getConversation).toHaveBeenCalledExactlyOnceWith("conv-1");
 
-    surfaceButton(destination).click();
+    button("Sessions", places)!.click();
     await vi.waitFor(() => {
-      expect(surfaceButton(destination).getAttribute("aria-pressed")).toBe("true");
-      expect(document.querySelector('main [aria-label="Conversation"]')?.textContent)
-        .toContain("History updated while Operator was open");
+      expect(button("Sessions", places)?.getAttribute("aria-current")).toBe("page");
+      expect(document.querySelector(sessionRegion)?.textContent).toContain("History updated while Activity was open");
+      expect(button("Surfaces", sessionRegion)?.getAttribute("aria-pressed")).toBe(String(openSurfaces));
+      expect(Boolean(document.querySelector(surfacesPane))).toBe(openSurfaces);
     });
     expect(wsClient.connect).not.toHaveBeenCalled();
     expect(wsClient.disconnect).not.toHaveBeenCalled();
   });
 
-  it("cycles sessions in place, leaving the user on the work surface", async () => {
+  it("cycles sessions in place, leaving the surfaces pane open", async () => {
     await mountAppOnConversation();
-    surfaceButton("Surfaces").click();
-    await vi.waitFor(() => {
-      expect(surfaceButton("Surfaces").getAttribute("aria-pressed")).toBe("true");
-    });
+    button("Surfaces", sessionRegion)!.click();
+    await vi.waitFor(() => expect(document.querySelector(surfacesPane)).not.toBeNull());
 
-    const selector = document.querySelector(
-      'main.surfaces-surface select[aria-label="Active conversation"]',
-    ) as HTMLSelectElement;
-    selector.value = "conv-2";
-    selector.dispatchEvent(new Event("change", { bubbles: true }));
+    selectSession("Ledger migration");
 
     await vi.waitFor(() => {
-      expect(document.body.textContent).toContain("History of conv-2");
+      expect(document.querySelector(sessionRegion)?.textContent).toContain("History of conv-2");
+      expect(sessionRow("Ledger migration")?.getAttribute("aria-current")).toBe("true");
     });
-    // Picking up the other conversation did not move the user off their work.
-    expect(surfaceButton("Surfaces").getAttribute("aria-pressed")).toBe("true");
-    expect(document.querySelector("main.surfaces-surface")).not.toBeNull();
+    expect(button("Surfaces", sessionRegion)?.getAttribute("aria-pressed")).toBe("true");
+    expect(document.querySelector(surfacesPane)).not.toBeNull();
     expect(wsClient.connect).toHaveBeenLastCalledWith("conv-2");
   });
 
   function fillDraft(text: string): HTMLTextAreaElement {
-    const draft = document.querySelector<HTMLTextAreaElement>("textarea")!;
+    const draft = document.querySelector<HTMLTextAreaElement>(composer)!;
     flushSync(() => {
       draft.value = text;
       draft.dispatchEvent(new Event("input", { bubbles: true }));
@@ -324,7 +401,7 @@ describe("ambient channel control path", () => {
   async function sendDraft(): Promise<void> {
     await tick();
     fillDraft("First message");
-    flushSync(() => document.querySelector<HTMLButtonElement>(".action.send")!.click());
+    flushSync(() => button("Send", sessionRegion)!.click());
   }
 
   it.each(["completed", "processing"] as const)(
@@ -346,13 +423,7 @@ describe("ambient channel control path", () => {
       await tick();
       expect(document.querySelector('[aria-label="Assistant message"]')?.textContent).toContain(reply);
 
-      function select(id: string): void {
-        const selector = document.querySelector<HTMLSelectElement>('select[aria-label="Active conversation"]')!;
-        selector.value = id;
-        selector.dispatchEvent(new Event("change", { bubbles: true }));
-      }
-
-      select("conv-2");
+      selectSession("Ledger migration");
       await vi.waitFor(() => expect(document.body.textContent).toContain("History of conv-2"));
 
       const request = {
@@ -377,14 +448,14 @@ describe("ambient channel control path", () => {
           }] : []),
         ],
       });
-      select("conv-1");
+      selectSession("Release checklist review");
       await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-1"));
       await tick();
       const replies = () => document.querySelectorAll('[aria-label="Assistant message"]');
       expect(replies()).toHaveLength(1);
       expect(replies()[0].textContent).toContain(reply);
       expect(replies()[0].classList.contains("streaming")).toBe(turnState === "processing");
-      expect(Boolean(document.querySelector(".action.send"))).toBe(turnState === "completed");
+      expect(Boolean(button("Send", sessionRegion))).toBe(turnState === "completed");
 
       if (turnState === "completed") {
         receive({ type: "token", content: "A late token from the finished reply." });
@@ -394,14 +465,14 @@ describe("ambient channel control path", () => {
         const toolStart = { type: "tool_start", call_id: "call-1", tool: "test_tool", arguments: {} } as const;
         receive(toolStart);
         await tick();
-        expect(document.querySelector(".tool-calls-live")).toBeNull();
+        expect(document.querySelector(toolCalls)).toBeNull();
 
         receive({
           type: "tool_end", call_id: "call-1", tool: "test_tool", result: "done",
           status: "success", duration_ms: 1, truncated: false,
         });
         await tick();
-        expect(document.querySelector(".tool-calls-live")).toBeNull();
+        expect(document.querySelector(toolCalls)).toBeNull();
         receive({ type: "turn_complete", turn_id: "turn-1" });
 
         await sendDraft();
@@ -412,7 +483,7 @@ describe("ambient channel control path", () => {
         await tick();
         expect(replies()).toHaveLength(2);
         expect(replies()[1].textContent).toContain("A reply to the next request.");
-        expect(document.querySelector(".tool-calls-live")).not.toBeNull();
+        expect(document.querySelector(toolCalls)).not.toBeNull();
       }
     },
   );
@@ -433,10 +504,9 @@ describe("ambient channel control path", () => {
     read.mockRejectedValueOnce(new Error("gateway unavailable"));
     setStatus("reconnecting");
     setStatus("connected");
-    const retry = () => Array.from(document.querySelectorAll("button"))
-      .find((button) => button.textContent?.trim() === "Retry reading thread");
+    const retry = () => button("Read it again", sessionRegion);
     await vi.waitFor(() => expect(retry()).toBeDefined());
-    expect(document.querySelector(".action.stop")).not.toBeNull();
+    expect(button("Stop", sessionRegion)).not.toBeUndefined();
 
     const turn = { thread_id: "root-1", turn_id: "turn-1", turn_state: "completed" as const };
     read.mockResolvedValueOnce({
@@ -448,12 +518,12 @@ describe("ambient channel control path", () => {
     });
     retry()!.click();
 
-    await vi.waitFor(() => expect(document.querySelector(".action.stop")).toBeNull());
+    await vi.waitFor(() => expect(button("Stop", sessionRegion)).toBeUndefined());
     expect(retry()).toBeUndefined();
     const replies = document.querySelectorAll('[aria-label="Assistant message"]');
     expect(replies).toHaveLength(1);
     expect(replies[0].textContent).toContain("Complete reply");
-    expect(document.querySelector(".action.send")).not.toBeNull();
+    expect(button("Send", sessionRegion)).not.toBeUndefined();
   });
 
   it.each(["socket announcement", "queue read", "transcript read", "delivery failure"])(
@@ -469,7 +539,7 @@ describe("ambient channel control path", () => {
       receive({ type: "token", content: "Working on it." });
       await tick();
 
-      const draft = document.querySelector<HTMLTextAreaElement>("textarea")!;
+      const draft = document.querySelector<HTMLTextAreaElement>(composer)!;
       flushSync(() => {
         draft.value = "A follow-up";
         draft.dispatchEvent(new Event("input", { bubbles: true }));
@@ -480,7 +550,7 @@ describe("ambient channel control path", () => {
       expect(followUp).toMatchObject({ type: "send_message", content: "A follow-up" });
       const waiting = () => document.querySelector('[aria-label="Waiting message"]');
       expect(waiting()?.textContent).toContain("A follow-up");
-      expect(waiting()?.textContent).toContain("waiting");
+      expect(waiting()?.querySelector("header .margin-note")?.textContent).toBe("sending");
 
       if (source === "delivery failure") {
         const message = "Not connected to the conversation — the message was not sent.";
@@ -517,14 +587,9 @@ describe("ambient channel control path", () => {
           };
         });
         onTestFinished(() => { getDetail.mockImplementation(async (id: string) => detail(id)); });
-        function select(id: string): void {
-          const selector = document.querySelector<HTMLSelectElement>('select[aria-label="Active conversation"]')!;
-          selector.value = id;
-          selector.dispatchEvent(new Event("change", { bubbles: true }));
-        }
-        select("conv-2");
+        selectSession("Ledger migration");
         await vi.waitFor(() => expect(document.body.textContent).toContain("History of conv-2"));
-        select("conv-1");
+        selectSession("Release checklist review");
       }
       await vi.waitFor(() => {
         const confirmed = document.querySelectorAll(source === "transcript read"
@@ -617,7 +682,7 @@ describe("ambient channel control path", () => {
       expect(document.querySelector(".source-target")).toBeNull();
       expect(window.history.length).toBe(historyLength);
 
-      const currentSession = document.querySelector<HTMLButtonElement>(".conversation-item.active .conversation-select-btn");
+      const currentSession = document.querySelector<HTMLButtonElement>(`${sessionIndex} button[aria-current="true"]`);
       expect(currentSession).not.toBeNull();
       currentSession!.click();
       await vi.waitFor(() => expect(document.getElementById("message-12")?.textContent)
@@ -664,12 +729,7 @@ describe("ambient channel control path", () => {
     receive({ type: "token", content: reply });
     await tick();
 
-    function select(id: string): void {
-      const selector = document.querySelector<HTMLSelectElement>('select[aria-label="Active conversation"]')!;
-      selector.value = id;
-      selector.dispatchEvent(new Event("change", { bubbles: true }));
-    }
-    select("conv-2");
+    selectSession("Ledger migration");
     await vi.waitFor(() => expect(document.body.textContent).toContain("History of conv-2"));
 
     const request = {
@@ -693,9 +753,9 @@ describe("ambient channel control path", () => {
         },
       ],
     } as never);
-    select("conv-1");
+    selectSession("Release checklist review");
     await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-1"));
-    await vi.waitFor(() => expect(document.querySelector(".action.send")).not.toBeNull());
+    await vi.waitFor(() => expect(button("Send", sessionRegion)).not.toBeUndefined());
 
     receive({ type: "token", content: "A late token from the finished reply." });
     await vi.waitFor(() => expect(threads()).not.toBeNull());
@@ -707,7 +767,7 @@ describe("ambient channel control path", () => {
     expect(replies()).toHaveLength(1);
     expect(replies()[0].textContent).toContain(reply);
     expect(replies()[0].classList.contains("streaming")).toBe(false);
-    expect(document.querySelector(".action.send")).not.toBeNull();
+    expect(button("Send", sessionRegion)).not.toBeUndefined();
   });
 
   it.each(["failed", "processing"] as const)(
@@ -747,8 +807,6 @@ describe("ambient channel control path", () => {
         selector.value = threadId;
         selector.dispatchEvent(new Event("change", { bubbles: true }));
       }
-      const button = (label: string) => Array.from(document.querySelectorAll("button"))
-        .find((candidate) => candidate.textContent?.trim() === label);
       const waiting = () => Array.from(document.querySelectorAll('[aria-label="Waiting message"]'));
       function sendFollowUp(text: string) {
         const draft = fillDraft(text);
@@ -758,7 +816,7 @@ describe("ambient channel control path", () => {
       await vi.waitFor(() => expect(document.querySelector('[aria-label="Queued message"]')?.textContent).toContain(held.content));
       sendFollowUp("Waiting on this branch");
       expect(waiting()[0]?.textContent).toContain("Waiting on this branch");
-      expect(waiting()[0]?.textContent).toContain("You · waiting");
+      expect(waiting()[0]?.querySelector("header .margin-note")?.textContent).toBe("sending");
 
       if (firstRead === "failed") readBranch.mockRejectedValue(new Error("gateway unavailable"));
       else readBranch.mockResolvedValue({ ...empty, state: "processing" });
@@ -767,15 +825,15 @@ describe("ambient channel control path", () => {
       setStatus("connected", undefined, false);
       await vi.waitFor(() => expect(readBranch).toHaveBeenCalledOnce());
       await tick();
-      expect(waiting()[0]?.textContent).toContain("You · waiting");
+      expect(waiting()[0]?.querySelector("header .margin-note")?.textContent).toBe("sending");
       expect(button("Send again")).toBeUndefined();
 
       sendFollowUp("Sent after reconnect");
       readBranch.mockResolvedValue(empty);
       if (firstRead === "failed") {
-        expect(document.body.textContent).toContain("Could not recover the complete conversation");
-        expect(button("Retry reading thread")).toBeDefined();
-        button("Retry reading thread")!.click();
+        expect(document.body.textContent).toContain("Some of this session could not be read, so the messages and queued messages shown may be incomplete.");
+        expect(button("Read it again")).toBeDefined();
+        button("Read it again")!.click();
       } else {
         selectThread("");
         await vi.waitFor(() => expect(waiting()).toHaveLength(0));
@@ -785,8 +843,8 @@ describe("ambient channel control path", () => {
       expect(button("Send again")).toBeDefined();
       expect(button("Clear")).toBeDefined();
       expect(waiting()[1]?.textContent).toContain("Sent after reconnect");
-      expect(waiting()[1]?.textContent).toContain("You · waiting");
-      expect(button("Retry reading thread")).toBeUndefined();
+      expect(waiting()[1]?.querySelector("header .margin-note")?.textContent).toBe("sending");
+      expect(button("Read it again")).toBeUndefined();
     },
   );
 
@@ -890,9 +948,9 @@ describe("ambient channel control path", () => {
       default_model: "test-model",
     });
     await mountAppOnConversation();
-    surfaceButton("Surfaces").click();
+    button("Surfaces", sessionRegion)!.click();
     await vi.waitFor(() => {
-      expect(surfaceButton("Surfaces").getAttribute("aria-pressed")).toBe("true");
+      expect(button("Surfaces", sessionRegion)?.getAttribute("aria-pressed")).toBe("true");
     });
 
     vi.mocked(createConversation).mockResolvedValueOnce({ permission_preset: "workspace",
@@ -905,10 +963,8 @@ describe("ambient channel control path", () => {
       last_activity: "2026-08-29T10:10:00Z",
     });
 
-    (document.querySelector(
-      'main.surfaces-surface button.new-session',
-    ) as HTMLButtonElement).click();
-    const picker = () => document.querySelector<HTMLSelectElement>('main.surfaces-surface select[aria-label="Model"]');
+    button("New session", sessionIndex)!.click();
+    const picker = () => document.querySelector<HTMLSelectElement>(`${sessionRegion} select[aria-label="Model"]`);
     await vi.waitFor(() => expect(picker()?.value).toBe("test-model"));
     if (choice) {
       flushSync(() => {
@@ -922,64 +978,96 @@ describe("ambient channel control path", () => {
       expect(window.location.pathname).toBe("/conversations/conv-new");
     });
     expect(createConversation).toHaveBeenCalledWith(topic.id, choice, null, null);
-    expect((document.querySelector(
-      'main.surfaces-surface select[aria-label="Active conversation"]',
-    ) as HTMLSelectElement).value).toBe("conv-new");
+    expect(wsClient.connect).toHaveBeenLastCalledWith("conv-new");
+    expect(document.querySelector(surfacesPane)).not.toBeNull();
     expect(document.body.textContent).not.toContain("History of conv-1");
-    expect(surfaceButton("Surfaces").getAttribute("aria-pressed")).toBe("true");
+    expect(button("Surfaces", sessionRegion)?.getAttribute("aria-pressed")).toBe("true");
   });
 
-  it.each([
-    { id: "empty-topic", name: "Empty" },
-    { id: null, name: "General" },
-  ])("never renders previous rows beneath the newly selected $name scope header", async (choice) => {
+  it("filters the session index by topic without changing the open session or its socket", async () => {
     const empty = { ...topic, id: "empty-topic", name: "Empty", slug: "empty" };
     vi.mocked(listTopics).mockResolvedValue([topic, empty]);
     await mountAppOnConversation();
-    (document.querySelector('button.sessions-btn') as HTMLButtonElement).click();
-    await vi.waitFor(() => expect(document.querySelector('.topic-choice select')).not.toBeNull());
-    const select = document.querySelector<HTMLSelectElement>('.topic-choice select')!;
-    select.value = choice.id ?? "";
-    select.dispatchEvent(new Event("change", { bubbles: true }));
-    let release: ((rows: typeof summaries) => void) | undefined;
-    vi.mocked(listConversations).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
-    const frames: string[] = [];
-    const observer = new MutationObserver(() => {
-      if (document.querySelector('.scope-name')?.textContent === choice.name) {
-        frames.push(document.querySelector('.conversation-list')?.textContent ?? "");
-      }
+    expect(sessionRow("Release checklist review")?.getAttribute("aria-current")).toBe("true");
+    wsClient.connect.mockClear();
+    wsClient.disconnect.mockClear();
+    vi.mocked(getConversation).mockClear();
+
+    const pendingRead = Promise.withResolvers<RecentSessionsEntry[]>();
+    vi.mocked(listRecentSessions).mockReturnValueOnce(pendingRead.promise);
+    changeSelection(document.querySelector<HTMLSelectElement>('select[aria-label="Show sessions from"]')!, empty.id);
+    await vi.waitFor(() => {
+      expect(listRecentSessions).toHaveBeenLastCalledWith(empty.id, false);
+      expect(document.querySelector(`${sessionIndex} [role="status"]`)?.textContent).toBe("Loading sessions…");
+      expect(sessionRow("Release checklist review")).toBeUndefined();
     });
-    observer.observe(document.body, { childList: true, subtree: true, characterData: true });
-    try {
-      (document.querySelector('button.start-btn') as HTMLButtonElement).click();
-      await vi.waitFor(() => expect(listConversations).toHaveBeenLastCalledWith(choice.id));
-      await vi.waitFor(() => expect(frames.length).toBeGreaterThan(0));
-      for (const rows of frames) expect(rows).not.toContain("Release checklist review");
-    } finally {
-      observer.disconnect();
-      release?.([]);
-    }
+    pendingRead.resolve([]);
+    await vi.waitFor(() => {
+      expect(document.querySelector(sessionIndex)?.textContent).toContain("No sessions in this topic yet.");
+    });
+
+    expect(document.querySelector(sessionRegion)?.textContent).toContain("History of conv-1");
+    expect(button("Default", sessionRegion)).toBeDefined();
+    expect(window.location.pathname).toBe("/conversations/conv-1");
+    expect(wsClient.disconnect).not.toHaveBeenCalled();
+    expect(wsClient.connect).not.toHaveBeenCalled();
+    expect(getConversation).not.toHaveBeenCalled();
+  });
+
+  it("starts a session in the topic chosen in the draft when the first message is sent", async () => {
+    const research = { ...topic, id: "topic-research", name: "Research", slug: "research" };
+    vi.mocked(listTopics).mockResolvedValue([topic, research]);
+    await mountAppOnConversation();
+    button("New session", sessionIndex)!.click();
+
+    const draftTopic = () => document.querySelector<HTMLSelectElement>("select#draft-topic");
+    await vi.waitFor(() => expect(draftTopic()?.value).toBe(topic.id));
+    changeSelection(draftTopic()!, research.id);
+    await vi.waitFor(() => {
+      expect(draftTopic()?.selectedOptions[0]?.textContent).toBe("Research");
+      expect(window.location.pathname).toBe("/");
+    });
+    expect(createConversation).not.toHaveBeenCalled();
+    expect(sessionRow("Release checklist review")).toBeDefined();
+    expect(document.querySelector<HTMLSelectElement>('select[aria-label="Show sessions from"]')?.value).toBe("");
+
+    vi.mocked(createConversation).mockResolvedValueOnce({
+      ...detail("conv-research"),
+      topic_id: research.id,
+      permission_preset: "workspace",
+    });
+    await sendDraft();
+
+    await vi.waitFor(() => {
+      expect(window.location.pathname).toBe("/conversations/conv-research");
+      expect(button("Research", sessionRegion)).toBeDefined();
+    });
+    expect(createConversation).toHaveBeenCalledExactlyOnceWith(research.id, null, null, null);
+    expect(wsClient.connect).toHaveBeenLastCalledWith("conv-research");
   });
 
   it("does not install a delayed creation after selecting a session in another topic", async () => {
     const other = { ...topic, id: "topic-2", name: "Other", slug: "other" };
     vi.mocked(listTopics).mockResolvedValue([topic, other]);
+    vi.mocked(listRecentSessions).mockResolvedValue([
+      indexEntry(summaries[0]),
+      indexEntry(summaries[1], { topic_id: other.id, topic_name: other.name }),
+    ]);
     await mountAppOnConversation();
     let release!: (value: Awaited<ReturnType<typeof createConversation>>) => void;
     vi.mocked(createConversation).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
-    (document.querySelector('button.new-session') as HTMLButtonElement).click();
+    button("New session", sessionIndex)!.click();
     await sendDraft();
     await vi.waitFor(() => expect(createConversation).toHaveBeenCalled());
     vi.mocked(getConversation).mockResolvedValueOnce({ ...detail("conv-2"), agent_id: "gateway", agent_display_name: "Swage default", topic_id: other.id });
-    const selector = document.querySelector<HTMLSelectElement>('select[aria-label="Active conversation"]')!;
-    selector.value = "conv-2";
-    selector.dispatchEvent(new Event("change", { bubbles: true }));
+    selectSession("Ledger migration");
     await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-2"));
     release({ permission_preset: "workspace",  id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, created_at: "", last_activity: "" });
     await new Promise(resolve => setTimeout(resolve, 20));
     expect(window.location.pathname).toBe("/conversations/conv-2");
     expect(document.body.textContent).toContain("History of conv-2");
-    expect(document.querySelector<HTMLSelectElement>('select[aria-label="Active conversation"]')?.value).toBe("conv-2");
+    expect(button("Other", sessionRegion)).toBeDefined();
+    expect(sessionRow("Ledger migration")?.getAttribute("aria-current")).toBe("true");
     expect(wsClient.connect).not.toHaveBeenCalledWith("late");
   });
 
@@ -987,18 +1075,16 @@ describe("ambient channel control path", () => {
     await mountAppOnConversation();
     let release!: (value: Awaited<ReturnType<typeof createConversation>>) => void;
     vi.mocked(createConversation).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
-    (document.querySelector('button.new-session') as HTMLButtonElement).click();
+    button("New session", sessionIndex)!.click();
     await sendDraft();
     await vi.waitFor(() => expect(createConversation).toHaveBeenCalled());
-    const selector = document.querySelector<HTMLSelectElement>('select[aria-label="Active conversation"]')!;
-    selector.value = "conv-2";
-    selector.dispatchEvent(new Event("change", { bubbles: true }));
+    selectSession("Ledger migration");
     await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-2"));
     release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, permission_preset: "workspace", created_at: "", last_activity: "" });
     await new Promise(resolve => setTimeout(resolve, 20));
     expect(window.location.pathname).toBe("/conversations/conv-2");
     expect(document.body.textContent).toContain("History of conv-2");
-    expect(document.querySelector<HTMLSelectElement>('select[aria-label="Active conversation"]')?.value).toBe("conv-2");
+    expect(sessionRow("Ledger migration")?.getAttribute("aria-current")).toBe("true");
     expect(wsClient.connect).not.toHaveBeenCalledWith("late");
   });
 
@@ -1006,15 +1092,13 @@ describe("ambient channel control path", () => {
     await mountAppOnConversation();
     let release!: (value: Awaited<ReturnType<typeof createConversation>>) => void;
     vi.mocked(createConversation).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
-    (document.querySelector('button.new-session') as HTMLButtonElement).click();
+    button("New session", sessionIndex)!.click();
     await tick();
     const input = document.querySelector<HTMLInputElement>('input[type="file"][aria-label="Attach images or files"]')!;
     Object.defineProperty(input, "files", { configurable: true, value: [new File(["notes"], "notes.txt", { type: "text/plain" })] });
     flushSync(() => input.dispatchEvent(new Event("change", { bubbles: true })));
     await vi.waitFor(() => expect(createConversation).toHaveBeenCalled());
-    const selector = document.querySelector<HTMLSelectElement>('select[aria-label="Active conversation"]')!;
-    selector.value = "conv-2";
-    selector.dispatchEvent(new Event("change", { bubbles: true }));
+    selectSession("Ledger migration");
     await vi.waitFor(() => expect(window.location.pathname).toBe("/conversations/conv-2"));
     release({ id: "late", topic_id: topic.id, agent_id: "gateway", agent_display_name: "Swage default", selected_model_id: null, permission_preset: "workspace", created_at: "", last_activity: "" });
     await new Promise(resolve => setTimeout(resolve, 20));
@@ -1027,27 +1111,27 @@ describe("ambient channel control path", () => {
   it("shows a structured creation error while keeping the conversation usable", async () => {
     await mountAppOnConversation();
     vi.mocked(createConversation).mockRejectedValueOnce(new ApiError(422, "validation_error", "Choose an available agent"));
-    (document.querySelector('button.new-session') as HTMLButtonElement).click();
+    button("New session", sessionIndex)!.click();
     await sendDraft();
     await vi.waitFor(() => {
       expect(document.querySelector('[role="alert"]')?.textContent ?? "").toContain("validation_error: Choose an available agent");
     });
-    expect(document.querySelector<HTMLTextAreaElement>("textarea")?.value).toBe("First message");
+    expect(document.querySelector<HTMLTextAreaElement>(composer)?.value).toBe("First message");
     expect(window.location.pathname).toBe("/");
   });
 
   it("reports a failed selection locally and retains the existing conversation", async () => {
     await mountAppOnConversation();
     vi.mocked(getConversation).mockRejectedValueOnce(new ApiError(404, "not_found", "Conversation missing"));
-    const selector = document.querySelector<HTMLSelectElement>('select[aria-label="Active conversation"]')!;
-    selector.value = "conv-2";
-    selector.dispatchEvent(new Event("change", { bubbles: true }));
+    selectSession("Ledger migration");
     await vi.waitFor(() => {
       expect(document.querySelector('[role="alert"]')?.textContent ?? "").toContain("not_found: Conversation missing");
     });
-    expect(document.body.textContent).toContain("History of conv-1");
-    expect(document.body.textContent).not.toContain("Could not connect to the gateway");
-    expect(document.querySelector('textarea')).not.toBeNull();
+    expect(document.querySelector(sessionRegion)?.textContent).toContain("History of conv-1");
+    expect(sessionRow("Release checklist review")?.getAttribute("aria-current")).toBe("true");
+    expect(window.location.pathname).toBe("/conversations/conv-1");
+    expect(document.body.textContent).not.toContain("The gateway did not answer");
+    expect(document.querySelector(composer)).not.toBeNull();
   });
 
   it("keeps a deep-link server error local instead of declaring the gateway unreachable", async () => {
@@ -1057,8 +1141,10 @@ describe("ambient channel control path", () => {
     await vi.waitFor(() => {
       expect(document.querySelector('[role="alert"]')?.textContent ?? "").toContain("internal_error: Conversation temporarily unavailable");
     });
-    expect(document.body.textContent).not.toContain("Could not connect to the gateway");
-    expect(document.body.textContent).toContain("New session");
+    expect(document.body.textContent).not.toContain("The gateway did not answer");
+    expect(document.querySelector(`${sessionRegion} h1`)?.textContent).toBe("New session");
+    expect(document.querySelector(composer)).not.toBeNull();
+    expect(window.location.pathname).toBe("/");
   });
 
   it("routes a workflow run URL into the run view and requests that run", async () => {
@@ -1066,7 +1152,7 @@ describe("ambient channel control path", () => {
     const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(
         JSON.stringify({
-          run: { id: "run-route", state: "running", interruptions: [] },
+          run: { id: "run-route", script_name: "Nightly ledger review", state: "running", interruptions: [] },
           journal: [],
         }),
         { status: 200 },
@@ -1075,9 +1161,9 @@ describe("ambient channel control path", () => {
     component = mount(App, { target: document.body });
 
     await vi.waitFor(() => {
-      expect(fetch).toHaveBeenCalledOnce();
+      expect(document.querySelector("main h2")?.textContent).toBe("Nightly ledger review");
     });
-    expect(fetch).toHaveBeenCalledWith("/api/workflow-runs/run-route", { method: "GET" });
+    expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/workflow-runs/run-route", { method: "GET" });
   });
   function runResponse(id: string, state = "running") {
     const ended = ["completed", "failed", "cancelled"].includes(state);
@@ -1206,11 +1292,11 @@ describe("ambient channel control path", () => {
   });
 
   it.each([
-    ["launching conversation", ".run header a", "parent-session"],
-    ["terminal worker", ".workers .worker a", "worker-session"],
-    ["worker detail", ".call > a", "worker-session"],
-    ["earlier attempt", ".attempts li:first-child a", "earlier-session"],
-  ])("opens the %s from a run page as its conversation", async (_label, selector, sessionId) => {
+    ["launching conversation", "The session that started it", "parent-session"],
+    ["terminal worker", "Recorded worker", "worker-session"],
+    ["worker detail", "Worker session", "worker-session"],
+    ["earlier attempt", "Attempt 1 session", "earlier-session"],
+  ])("opens the %s from a run page as its conversation", async (_label, linkLabel, sessionId) => {
     window.history.replaceState({}, "", "/workflow-runs/linked-run");
     const returned = JSON.parse(await runResponse("linked-run", "completed").text());
     returned.run.dispatching_session_id = "parent-session";
@@ -1225,20 +1311,22 @@ describe("ambient channel control path", () => {
     } }];
     vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify(returned), { status: 200 }));
     component = mount(App, { target: document.body });
-    await vi.waitFor(() => expect(document.querySelector(selector)).not.toBeNull());
-    (document.querySelector(selector) as HTMLAnchorElement).click();
-    await vi.waitFor(() => expect(document.querySelector('main.conversation [aria-label="Conversation"]')?.textContent ?? "").toContain(`History of ${sessionId}`));
+    const link = () => textControl<HTMLAnchorElement>("main a[href]", linkLabel);
+    await vi.waitFor(() => expect(link()?.getAttribute("href")).toBe(`/conversations/${sessionId}`));
+    link()!.click();
+    await vi.waitFor(() => expect(document.querySelector(sessionRegion)?.textContent).toContain(`History of ${sessionId}`));
     expect(window.location.pathname).toBe(`/conversations/${sessionId}`);
     expect(getConversation).toHaveBeenCalledWith(sessionId);
     expect(wsClient.connect).toHaveBeenCalledWith(sessionId);
-    expect(document.querySelector("main.landing")).toBeNull();
+    expect(document.querySelector(".workflow-run")).toBeNull();
   });
 
-  it("returns to an already selected launching conversation from the operator surface", async () => {
+  it("returns to an already selected launching conversation from Activity", async () => {
     await mountAppOnConversation();
-    // The destination selection must work even if the operator read fails.
+    // The destination selection must work even if the Activity read fails.
     vi.spyOn(operatorApi, "fetchOperatorOverview").mockRejectedValue(new Error("operator service unavailable"));
-    surfaceButton("Operator").click();
+    button("Activity", places)!.click();
+    await vi.waitFor(() => expect(button("Activity", places)?.getAttribute("aria-current")).toBe("page"));
     window.history.pushState({}, "", "/workflow-runs/existing-parent");
     vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
       const returned = JSON.parse(await runResponse("existing-parent", "completed").text());
@@ -1246,11 +1334,12 @@ describe("ambient channel control path", () => {
       return new Response(JSON.stringify(returned), { status: 200 });
     });
     window.dispatchEvent(new PopStateEvent("popstate"));
-    await vi.waitFor(() => expect(document.querySelector(".run header a")).not.toBeNull());
-    (document.querySelector(".run header a") as HTMLAnchorElement).click();
-    await vi.waitFor(() => expect(document.querySelector('main.conversation [aria-label="Conversation"]')?.textContent ?? "").toContain("History of conv-1"));
+    const link = () => textControl<HTMLAnchorElement>("main a[href]", "The session that started it");
+    await vi.waitFor(() => expect(link()?.getAttribute("href")).toBe("/conversations/conv-1"));
+    link()!.click();
+    await vi.waitFor(() => expect(document.querySelector(sessionRegion)?.textContent).toContain("History of conv-1"));
     expect(window.location.pathname).toBe("/conversations/conv-1");
-    expect(document.querySelector("main.operator")).toBeNull();
+    expect(button("Sessions", places)?.getAttribute("aria-current")).toBe("page");
   });
 
 });

@@ -1,0 +1,209 @@
+/*
+  Design tokens.
+
+  The interface is drawn in hairline rules on a cool, near-neutral ground, with
+  one warm accent. Structure comes from rules; only things that float over the
+  page (a waiting question, the composer, a menu, a dialog) are boxed. Corners
+  are 2px.
+
+  Themes:
+    .theme-dark   light ink on a dark ground (the default)
+    .theme-light  dark ink on a light ground
+
+  Both themes define the same custom-property names, so component styles never
+  ask which theme is active. `.contrast-more` raises secondary text and rules
+  in either theme.
+
+  Colour roles:
+    --ground          the page
+    --surface         a raised area: a floating box, a field, a menu
+    --surface-2       hover and pressed fills on a surface
+    --surface-3       the strongest fill: a selected row, a track
+    --ink             primary text
+    --ink-soft        secondary text
+    --ink-mute        labels and metadata
+    --ink-faint       decoration only: never text that must be read
+    --rule-faint      the hairline that separates rows
+    --rule-soft       the rule that separates regions, and field borders
+    --rule-strong     the border of a floating box, and a focused field
+    --accent          the one warm colour: the primary action, the active
+                      mark, a running turn. Never the fill behind long text.
+    --accent-text     the accent where it is text on the ground (AA contrast)
+    --on-accent       text on an accent fill
+    --error           failure and refusal. Rose, kept clear of the accent so a
+                      failure never reads as another orange thing.
+    --warning         something the person should check before going on
+    --success         confirmation
+    --focus           the keyboard focus ring
+
+  Wide soft light stays in cool hues; the accent is kept to thin bright marks,
+  because dim orange over a dark ground reads as brown.
+*/
+
+:root {
+  --font-body: "Geist", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  /* Spacing scale. */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.375rem;
+  --space-6: 1.75rem;
+  --space-7: 2.25rem;
+
+  --radius: 2px;
+
+  /* Text on an accent fill: the same dark ink in both themes. */
+  --on-accent: #1c0a04;
+
+  /*
+    Type scale, in rem so the text-size preference scales every step together.
+    Nothing a person must read is set below --font-label-sm.
+  */
+  --font-title-1: 1.5rem;      /* a page's title */
+  --font-title-2: 1.125rem;    /* a section's title */
+  --font-title-3: 0.9375rem;   /* a group's title */
+  --font-reading: 0.9375rem;   /* replies and long prose */
+  --font-body-lg: 1rem;
+  --font-body-md: 0.875rem;    /* the default */
+  --font-body-sm: 0.8125rem;   /* dense rows */
+  --font-label-md: 0.75rem;    /* labels and button text */
+  --font-label-sm: 0.6875rem;  /* the floor for text */
+
+  /* The line a reading column is held to. */
+  --measure: 46rem;
+
+  /* Borders, by what they separate. */
+  --border: 1px solid var(--rule-soft);
+  --border-strong: 1px solid var(--rule-strong);
+  --rule: 1px solid var(--rule-faint);
+
+  /* A spring's settle, for the few transitions that are not driven per frame. */
+  --ease-spring: linear(0, 0.36 9%, 0.72 20%, 0.93 31%, 1.03 42%, 1.05 52%, 1.02 68%, 1 100%);
+  --ease-out: cubic-bezier(0.2, 0.7, 0.2, 1);
+
+  /* The hatching a reactive surface shows under the pointer. */
+  --hatch: repeating-linear-gradient(-45deg, var(--hatch-ink) 0 1px, transparent 1px 5px);
+}
+
+/* ---------------------------------------------------------------------------
+   Dark theme
+   --------------------------------------------------------------------------- */
+:root,
+.theme-dark {
+  color-scheme: dark;
+  --ground: #0d0f12;
+  --surface: #12151a;
+  --surface-2: #181c22;
+  --surface-3: #20252d;
+  --ink: #e9ecf1;
+  --ink-soft: #b1b8c4;
+  --ink-mute: #858d9b;
+  --ink-faint: #535a66;
+  --rule-faint: rgba(214, 224, 240, 0.09);
+  --rule-soft: rgba(214, 224, 240, 0.17);
+  --rule-strong: rgba(214, 224, 240, 0.32);
+  --accent: #ff6a3d;
+  --accent-text: #ff7f57;
+  --error: #ff5d7a;
+  --warning: #efc457;
+  --success: #8ad884;
+  --focus: #8fb8ff;
+  --hatch-ink: rgba(214, 224, 240, 0.22);
+  --scrim: rgba(5, 6, 8, 0.62);
+  --shadow-float: 0 18px 48px rgba(0, 0, 0, 0.5), 0 2px 6px rgba(0, 0, 0, 0.35);
+
+  /* The background field's ink and its warm mark under the pointer. */
+  --field-ink: #d0daee;
+  --field-accent: #ff6a3d;
+
+  --code-keyword: #ff9d7a;
+  --code-literal: #8fdca6;
+  --code-comment: #7d8593;
+
+  /* ---- Status registers ---------------------------------------------------
+     Six registers name what state a thing is in, and the status badge maps a
+     domain state to a register; nothing maps straight to a colour. These hues
+     are read only by StatusBadge.svelte. Their contrast on the ground and
+     their distance from the accent and the error colour are measured by
+     scripts/verify-status-hues.mjs, which is the arbiter of these values.
+     Colour is never the only cue: a badge keeps its label and its treatment. */
+  --status-calm-hue: var(--ink);
+  --status-in-motion-hue: #6ea8ff;
+  --status-wants-human-hue: #c9a6f5;
+  --status-not-yet-hue: #9aa4b5;
+  --status-elsewhere-hue: #45cdb2;
+  --status-trouble-hue: var(--error);
+}
+
+/* ---------------------------------------------------------------------------
+   Light theme
+   --------------------------------------------------------------------------- */
+.theme-light {
+  color-scheme: light;
+  --ground: #f2f4f7;
+  --surface: #fbfcfd;
+  --surface-2: #eceff3;
+  --surface-3: #e0e4ea;
+  --ink: #14171c;
+  --ink-soft: #3b424d;
+  --ink-mute: #5a626e;
+  --ink-faint: #9aa1ac;
+  --rule-faint: rgba(20, 28, 42, 0.1);
+  --rule-soft: rgba(20, 28, 42, 0.2);
+  --rule-strong: rgba(20, 28, 42, 0.42);
+  --accent: #e8501f;
+  --accent-text: #b8380c;
+  --error: #b81f45;
+  --warning: #7a5600;
+  --success: #17703a;
+  --focus: #1c5fd0;
+  --hatch-ink: rgba(20, 28, 42, 0.2);
+  --scrim: rgba(20, 24, 32, 0.36);
+  --shadow-float: 0 18px 48px rgba(20, 28, 42, 0.16), 0 2px 6px rgba(20, 28, 42, 0.1);
+
+  --field-ink: #2a3446;
+  --field-accent: #e8501f;
+
+  --code-keyword: #a33c12;
+  --code-literal: #17703a;
+  --code-comment: #5a626e;
+
+  --status-calm-hue: var(--ink);
+  --status-in-motion-hue: #1c5fd0;
+  --status-wants-human-hue: #6d3c9c;
+  --status-not-yet-hue: #505a6a;
+  --status-elsewhere-hue: #0f6f66;
+  --status-trouble-hue: var(--error);
+}
+
+/* ---------------------------------------------------------------------------
+   More contrast, in either theme: secondary text and rules move towards the
+   ink, and nothing that must be read stays faint.
+   --------------------------------------------------------------------------- */
+.theme-dark.contrast-more {
+  --ground: #08090b;
+  --ink: #ffffff;
+  --ink-soft: #dfe4ec;
+  --ink-mute: #c0c7d2;
+  --ink-faint: #8f97a4;
+  --rule-faint: rgba(230, 236, 248, 0.26);
+  --rule-soft: rgba(230, 236, 248, 0.42);
+  --rule-strong: rgba(230, 236, 248, 0.7);
+  --accent-text: #ff936f;
+}
+
+.theme-light.contrast-more {
+  --ground: #ffffff;
+  --surface: #ffffff;
+  --ink: #000000;
+  --ink-soft: #1c2129;
+  --ink-mute: #333a45;
+  --ink-faint: #5a626e;
+  --rule-faint: rgba(10, 14, 22, 0.3);
+  --rule-soft: rgba(10, 14, 22, 0.5);
+  --rule-strong: rgba(10, 14, 22, 0.8);
+  --accent-text: #9a2c05;
+}
