@@ -84,11 +84,16 @@ the display name must not be blank. Skill names must be non-empty and unique,
 permission overlays must be valid, and output contracts must be valid JSON
 Schemas. Saving an unknown model id is refused with the configured ids.
 At run time, a definition model the catalogue no longer offers refuses the
-turn (`unavailable_definition_model`, `turn/configuration.rs`), naming the
-agent, the model and why, where neither the request nor the session selects
-a model (interactive admission, sessions with no `task_definition_id`) and
-where a delegation has no fixed selection and its task names no model; it
-never falls back to the default model. Tool grants can only narrow the configuration's
+turn (`ensure_model_offered`, through `conversation_model_config` in
+`turn/configuration.rs`), naming the agent, the model and why
+(`switched off in Settings` or `no longer offered`), where neither the
+request nor the session selects a model and no task definition names one,
+and where a delegation has no fixed selection and its task names no model;
+it never falls back to the default model. A task definition's `model_id`
+replaces the agent's (`apply_task_definition`) and is refused the same way,
+naming the task, when the catalogue no longer offers it. A workflow call
+that inherits the agent's model falls back to its declared `fallbackModel`
+instead (see [Agent model fallback](workflow-engine.md#agent-model-fallback)). Tool grants can only narrow the configuration's
 grants; `require_approval` is refused even
 as an empty list. Set approval requirements in configuration files. The shipped
 **Swage default** (`gateway`) and **Memory curator** (`memory-curator`) cannot
@@ -149,14 +154,15 @@ Each configurable domain is one tool whose name is also its grant and the
 | `security_settings` | `read`, `save` with `scope` (`install` or `topic`, `topic_id` defaulting to the session's topic) | `sandbox_enabled`, `sandbox_network`, `require_approval`, `access_gate` (install only), `permission_preset`; `null` clears a scope's setting |
 | `session_permission_preset` | `read`; `switch` with `preset` | The calling session's preset, with no confirmation question |
 | `plugin_settings` (not in the bundle) | `list`; `read` with `plugin`, `section` and optional `key`; `save` additionally takes `revision` and `values` | A plugin section's defaults or one catalogue key's values. Save all fields or pass null to clear an override. See [Reply controls and plugin settings](interfaces-and-tooling.md#reply-controls-and-plugin-settings) |
-| `plugin_package` (not in the bundle) | `list`; `install` with `source_path`; `enable`, `disable` with `plugin`; each change with `scope` (`topic`, `install`, `none` for install only) and `topic_id`, defaulting to the session's topic or, in the general scope, the install | Installed plugins and their enablement, through `plugin::installation`; recorded as `plugin_installed`, `plugin_enabled` and `plugin_disabled` audit events against the session, not as `configuration_change`. See [Plugins](interfaces-and-tooling.md#plugins) |
+| `plugin_package` (not in the bundle) | `list`; `install` with `source_path`; `enable`, `disable` with `plugin`; each change with `scope` (`topic`, `install`, `none` for install only) and `topic_id`, defaulting to the session's topic or, in the general scope, the install | Installed plugins and their enablement, through `plugin::installation`; recorded as `plugin_installed`, `plugin_enabled` and `plugin_disabled` audit events against the session, not as `configuration_change`. See [Plugin packages](interfaces-and-tooling.md#plugin-packages) |
 
 `list` and `read` are observations (`Tool::effect` returns `Observe`): with
 the tool granted they run in a `read_only` session, where every other action
 is refused. On `model_provider`, `topic`, `security_settings`,
 `session_permission_preset` and `plugin_settings`, the arguments the tool's
 `IGNORED` table names for the call's `list` or `read` action are discarded
-before any check (`Tool::normalise_call`, `without_ignored_arguments` in
+after the call hook has seen the call as raised and before any check
+(`Tool::normalise_call`, `without_ignored_arguments` in
 `swage-tool/src/normalisation.rs`), and on `plugin_package` those it names
 for each action. Only the named arguments go: every other argument is
 validated as sent, so an argument the tool does not declare is still
@@ -223,16 +229,20 @@ row has its own `default_effort`. The options are those levels
 (`served_effort(protocol).choices()`), with **On** beside `off` where
 `switch_on` is set (a switch, saved as `switch_on` or kept as the level
 already saved), a first option that clears the row's value (labelled
-`From listing (<level>)` when a listed default is available among the
-effective choices, Off or On for a switch, or `No effort` when no listing
-default applies), and the row's own value
-as a disabled `(unavailable)` option when it is not among the levels. It
-sets the row's `default_effort`.
+`From listing (<level>)` when a listed default applies to the effective
+choices, with Off or On for a switch, else `No effort`), and the row's own value
+as a disabled `(unavailable)` option when it is not among the levels and
+the control is not a switch (on a switch, a saved level other than `off`
+is the **On** option). It sets the row's `default_effort`.
 
 A listing's switch that names no field for it (one that says only that
-the model reasons) is the model's control only where the protocol
-documents no levels for the model's id (`declared_effort`); a listing's
-levels, mandatory reasoning, or a named switch field still decide.
+the model reasons: `listed.effort` is `Switch`, the row has no
+`capabilities.effort`, and neither the row's nor the listing's
+`effort_parameters` names a `switch`) gives way to the control the
+protocol documents for the model's id (`documented_effort_capability`,
+named levels or a thinking budget) where there is one
+(`declared_effort`), and is the model's control where there is none. A
+switch field named by the row or the listing keeps the listing's switch.
 
 A default effort is sent only where the model is served a control; over
 `None` it is sent as none and the turn's record says so. Load validation
@@ -1013,12 +1023,14 @@ answered or the turn is cancelled.
 A question its turn was stopped before it was answered is settled
 `Expired` with a reason saying who stopped it. The person's Stop
 (`turn::cancel_turn`) cancels the turn's token and then, still holding the
-session's turn slot, writes "stopped by the person" to each question the
-turn is waiting on (`record_questions_stopped`). A reason already written
-is kept: `update_approval_state` changes only a pending row. Where nothing
-else wrote one (a delegation's cancel, shutdown), the agent's approval gate
-writes `TURN_STOPPED_REASON` ("its turn was stopped before it was
-answered"). The question about running without the sandbox
+session's turn slot, writes "stopped by the person" to each pending
+question owned by that turn (`record_questions_stopped`, owner
+`QuestionOwner::Turn(turn_id)`). A reason already written is kept:
+`update_approval_state` changes only a pending row. Where nothing else
+wrote one (a delegation's cancel, shutdown, or a Stop whose listing or
+write of the questions failed, which is logged and not retried), the
+agent's approval gate writes `TURN_STOPPED_REASON` ("its turn was stopped
+before it was answered"). The question about running without the sandbox
 (`turn/sandbox_approval.rs`) is settled by its own gate, which reads
 `cancellation_reason` under the same slot lock: "stopped by the person"
 when the person's Stop is on that running turn, otherwise "turn
@@ -1028,6 +1040,7 @@ Per-tool overrides use an object entry in `require_approval` instead of a
 plain string:
 
 ```toml
+[tools]
 require_approval = ["file_write", { tool = "shell", timeout = 600 }]
 ```
 
@@ -1317,13 +1330,15 @@ the older part of the conversation history is replaced by a summary, the newer
 part is kept verbatim, and every other context element — orientation, norms,
 prompts, briefings, skills — is rendered afresh from its sources.
 
-Kept history always opens on a message from the person
+Kept history opens on a message from the person
 (`ChatMessage::is_from_person`: a user-role message that is not a replayed
-tool result):
+tool result and not marked `delivered`) wherever the history holds one:
 
 - Succession moves its split forward to the next such message, falling back
-  to the nearest earlier one (`swage-context/src/succession.rs`); a split
-  recorded by an earlier pass that does not open on one is refused. The
+  to the nearest earlier one (`retained_boundary`,
+  `swage-context/src/succession.rs`; with neither it fails `TooShort` and
+  there is no successor); a split recorded by an earlier pass that does not
+  open on one is refused. The
   wall-diagnosis readers' slices are exempt.
 - Budget truncation (`swage-context/src/compaction.rs`) drops the oldest
   rounds until the kept part opens on one, and the protected latest
@@ -1331,7 +1346,16 @@ tool result):
 - The agent's summarising and truncating tiers
   (`swage-agent/src/compaction.rs`) carry the message that began a tool
   loop ahead of the kept rounds; the last-resort tier keeps the latest such
-  message alone.
+  message alone. Each truncating tier tries its cut keeping the message a
+  summary left (`staying`) and, where that cut does not fit, the same cut
+  without it, and `truncate` keeps `staying` only where the cut also keeps
+  the turn's latest request; it never keeps fewer than the latest request,
+  so no cut leaves the system messages alone. Where no user-role message
+  `is_from_person` (every one is delivered material), the kept messages
+  open on a user-role message that carries no tool result
+  (`opens_conversation`): a cut already starting on one keeps it, and
+  later ones, as they are; otherwise `opening_person` reaches back to the
+  latest one before the cut.
 
 ### Wall-triggered succession
 

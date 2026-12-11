@@ -87,6 +87,42 @@ the socket peer address from `ConnectInfo<SocketAddr>`. A proxy that connects
 from loopback or the gateway's bound address is exempt from pairing on every
 forwarded request. Enforce downstream access at that proxy.
 
+## Outbound TLS
+
+`outbound_tls::install()` (`crates/swage-gateway/src/outbound_tls.rs`) runs
+first in `main` and makes one rustls crypto provider, built on aws-lc-rs,
+the process default. Where a provider is already installed, it accepts
+that provider if its key-exchange groups have the same names in the same
+order, comparing nothing else (cipher suites, signature algorithms and
+group implementations are not checked), and otherwise returns
+`OtherProviderInstalled`. Every client in the `swage` binary builds
+from that default: reqwest 0.13 on its `rustls` feature, with
+rustls-platform-verifier for roots, and tokio-tungstenite on
+`rustls-tls-native-roots` in `swage-client` and `swage-device`. That covers
+provider calls, model listings, fetches, channels, deliveries, the command
+line's link to a gateway and a device's. OpenSSL is not in the build.
+
+`outbound_tls::provider()` keeps everything aws-lc-rs offers and reorders it:
+
+| What | Order |
+|---|---|
+| Key exchange groups | X25519MLKEM768, SECP256R1MLKEM768, MLKEM1024, MLKEM768, P-384, P-521, X25519, P-256 |
+| First key share | X25519MLKEM768 alone, without its X25519 share; a TLS 1.3 peer without ML-KEM answers with a HelloRetryRequest, one extra round trip; a TLS 1.2 peer (the `tls12` feature is on) picks from `supported_groups` with none |
+| Signature verification | rustls-webpki's ML-DSA-44, -65 and -87 added; schemes asked for in the order ML-DSA, ECDSA P-384 and P-521, then the rest |
+| Cipher suites | SHA-384 suites before SHA-256 ones; ciphers as aws-lc-rs ships them |
+
+P-521 is a group of the module's own (`SECP521R1`), built on aws-lc-rs's
+agreement API.
+
+Outside the provider:
+
+- The desktop shell's connection to a gateway is Chromium's, inside
+  Electron.
+- Processes Swage spawns use their own TLS: git (including clones and
+  pushes through the credential helper), the Codex app server
+  (`swage-codex`), the Chromium that chromiumoxide drives for browser
+  tools, shell and Python commands, and plugin processes.
+
 ## Settings memory view
 
 Settings has a **Memory** tab that lists every memory page — general and
@@ -675,6 +711,31 @@ the selected entry's provider and that provider's saved URL, protocol and
 credential, including when another entry shares the upstream model ID. `[providers] default` does not select the
 provider for a model's turn. A failed selected route surfaces an error naming
 the provider and endpoint instead of silently using another configured route.
+
+A conversation's model is the catalogue key in `selected_model_id`
+(`ConversationSummary`, `ConversationDetail`). One created without a key
+takes its scope's default when its first turn starts, by a write that
+leaves a key chosen meanwhile in place. The composer's choices for a scope
+are `model_catalogue` (`ConversationModelCatalogue`: `offered`, key to
+display name; `switched_off`; `default_model`; `configuration_error`) on
+each entry of `GET /api/agent-definitions` and
+`GET /api/topics/{topic_id}/agent-definitions`. Every turn checks the key
+against the session's scope (`conversation_model_config`,
+`turn/configuration.rs`) and is refused, never moved to the default:
+
+- a key the scope no longer offers: "This conversation's model '<key>' is
+  switched off in Settings." or "… is no longer offered.", then "Choose
+  another model for the conversation and send the message again.";
+- a scope whose topic or agent configuration switches off every model it
+  has: "No model is offered for this conversation: every model it could
+  run on is switched off in Settings. Switch one on and send the message
+  again.";
+- `unmatched_model_choice` set: a model choice stored by release 0.0.2 or
+  0.0.3 that the upgrade could not match to one model, kept as given:
+  "The conversation's previous model choice '<choice>' could not be
+  matched during upgrade. Choose an offered model and try again." The same
+  refusal meets an attachment and a reply control. Choosing a model for
+  the conversation clears it.
 
 For file configuration, register a governed secret first (below), then use
 the returned `reference` verbatim. The IDs below are placeholders:
@@ -1504,8 +1565,8 @@ message ID. A request that turn refuses ends it `failed`, with
   kept on the failed turn, and `request_recorded` carries it; read it from
   the thread `queue_drained.thread_id` names: `GET /api/threads/{id}`
   (`ConversationThreadDetail`). `GET /api/conversations/<id>`
-  (`ConversationDetail.messages`) reads the root thread alone, so it holds
-  a request refused on a branch only when that branch is the root.
+  (`ConversationDetail.messages`) reads the root thread alone, so it does
+  not hold a request refused on a branch.
 - Vetoed by a plugin hook the turn's revision attaches at `message_inbound`
   (`InboundRefusal::Vetoed`): the message is deleted
   (`messages_removed` names its `id`), and a platform-origin message saying
@@ -1522,22 +1583,45 @@ channels, completion includes the turn ID and carries `incomplete_reason`
 or validated `structured_output` when available. Handle failure and
 cancellation events as well. For recorded state and results, poll
 `GET /api/turns/<turn_id>`. The socket delivers live events and may miss
-events sent while it is disconnected.
+events sent while it is disconnected. A Stop that cuts off inbound
+admission puts the untouched inputs back at the front of the queue under
+their queue IDs and sends `queue_restored` (`session_id`, `inputs`).
 
-### `swage run` and approvals
+`GET /api/turns/<turn_id>` (`TurnPollResponse`) gives `serving_models` once
+the turn has ended: the distinct `{model_id, provider, provider_id?}`
+pairs that supplied its reply or part of it, in order of first
+contribution, read from the turn's snapshot (`handlers::turns`): each
+provider attempt that succeeded or contributed output, then the models a
+runtime that owns its own calls (Codex) reported. `[]` means the record
+holds no such evidence; the field is absent while the turn runs, and where
+the snapshot could not be read.
 
-`swage run` streams one turn's reply to stdout. When the gateway sends
-`ApprovalRequired`, it stops and exits `1` with this on stderr
-(`cli/run.rs`); reply text already printed stays on stdout:
+### Follow one submission
 
-```text
-Error: Approval required: <prompt>
-  Call: <tool_name> <arguments as compact JSON>
-Open <gateway URL>/conversations/<conversation id> in Swage to review and answer.
-```
+Each client can follow its own submission on a WebSocket while a browser
+views the same conversation. The client contract defines
+`TurnFollowRequest` and `TurnFollowEvent`.
 
-The `Call:` line is absent without a tool name, and carries the name alone
-without arguments. The turn waits in that conversation for the answer.
+1. Open `ws://<gateway>/api/turns/follow` (`wss://` over TLS), using the
+   gateway's usual WebSocket admission.
+2. Read `ready` and keep its `turn_id`. Send one JSON text frame with
+   `type: "submit"` and a `request` in the shape of `SubmitTurnRequest`.
+   The submission uses the same unattended policy as `POST /api/turns`.
+3. Read `accepted` with the thread and submission state, or `not_accepted`
+   with the API error. After acceptance, `started` marks execution and
+   `requeued` reports a return to the queue during admission. A submission
+   discarded before execution receives no `started` frame.
+4. Read masked `token` frames and any `incomplete` reason. The stream ends
+   with `ended` and its settled `TurnPollResponse`, or `record_lost` and
+   an audit error.
+
+If the stream drops before its terminal frame, poll
+`GET /api/turns/{turn_id}` using the ID from `ready`. Closing the stream
+leaves any accepted submission queued or running.
+
+`swage run` uses this stream. A known slash command at the start of the
+prompt activates its skill. On an incomplete reply, the command keeps the
+partial reply on stdout and reports the failure on stderr.
 
 ## Build and test commands
 
@@ -1590,8 +1674,10 @@ successfully:
 - A call that ran but whose result could not be recorded: `"tool call ran,
   but its result could not be recorded"` with status `"result_unavailable"`.
 
-Long completed results replay as a preview with `bytes`, `sha256` and an
-optional `full_result_ref`. When the reference is present and the current
+Long completed results replay as a preview with `bytes`, `sha384` and an
+optional `full_result_ref`. The SHA-384 digest is of the whole model-facing
+result, and a stored result replaces the preview only where its digest is
+that one. When the reference is present and the current
 turn offers `tool_result_read`, the replay note gives the retrieval call.
 Pass the exact `full_result_ref` as its `reference` argument. Otherwise the
 note says the preview is the extent available in the turn. The replay note
@@ -2261,6 +2347,8 @@ does not create files or directories in an attached workspace.
 Paired-device execution still stores artefacts in its working directory at
 `.swage/tool-output/` and reports relative paths.
 
+### Plugin packages
+
 Plugin tools come from installed plugins (`crates/swage-plugin`, the kernel;
 `crates/swage-gateway/src/plugin/`, the install records, enablement and the
 `PluginTool` wrapper). A plugin is a package directory with a `plugin.toml`
@@ -2277,8 +2365,18 @@ both `installed_from` and the `install_dir` the revision runs from. The
 install then enables the plugin as the
 request's `enable` says (`PluginInstallEnablement`: `install`, the HTTP
 default; `topic` with `topic_id`; `unchanged`). A topic that does not exist
-refuses the request before the install; an enabling that fails after the
-install is `PluginServiceError::Incomplete`, the install standing.
+refuses the request (`PluginServiceError::TopicNotFound`) before the
+install. The revision with its `plugin_installed` event and the requested
+enablement with its `plugin_enabled` event commit in one transaction
+(`install_from`), so a failed write leaves the earlier revision and
+enablement in force.
+At start, `PluginService::install_shipped` installs each shipped package
+(provenance `shipped`) whose version has no shipped revision yet, enabled
+for the install where the install scope has no saved decision. A package
+already installed at its shipped version with no saved install-scope
+decision is enabled for the install alone (`enable_shipped`: a
+`plugin_enabled` event, no revision, no `plugin_installed`); a saved
+decision stands. A failure is logged and the next start tries again.
 
 `GET /api/plugins` includes plugins with only inactive revisions. For those
 plugins, `service.state` is `inactive`, the top-level revision metadata
@@ -2295,10 +2393,13 @@ where any saved revision's provenance is `shipped`. One storage transaction
 active revision, marks the newest revision `removed`, deletes the name's
 rows in `plugin_enablement`, `plugin_secret_grants` and `plugin_settings`,
 and writes a `plugin_removed` audit event (no session; metadata `revision`,
-`source: "operator_http"`, `prior_state` `{enablement, settings,
-secret_bindings}` as they stood, `new_state` with each list empty;
-registered secret values masked, refreshed first so a file-backed secret's
-current value is masked). The gateway then drops the plugin from the
+`source: "operator_http"`, `enablement_changes` (each cleared decision with
+a null new one), `prior_state` `{settings, secret_bindings}` as they stood,
+`new_state` `{settings: [], secret_bindings: []}`; registered secret values
+masked, refreshed first so a file-backed secret's current value is
+masked). A `plugin_removed` event release 0.0.2 wrote, kept in a store
+carried from it, has no `enablement_changes`: its cleared decisions are
+`prior_state.enablement`, beside `new_state.enablement: []`. The gateway then drops the plugin from the
 installed set and stops its active and retired executions: an isolate is
 stopped, a process plugin's processes with reason `removed`. Revision
 history, the package copies under `<data root>/plugins/<name>/`, the
@@ -2493,7 +2594,10 @@ A request passes the wrappers in file order and its reply in reverse
 (`WrappedCallState`). Handlers get the `plugin-provider-call` schema's
 `ProviderCallRequest` and `ProviderCallReply` (head, body parts, then
 `end`, or `unfinished` for a call that ended any other way, under one
-`call_id`) and answer `continue`, `rewrite` or `veto`; bytes are
+`call_id`; `unfinished` goes only to readers still open, from
+`WrappedCallState`'s drop through `tell_unfinished`, and not to one that
+stopped the reply, whose program has ended, or once the gateway is
+shutting down) and answer `continue`, `rewrite` or `veto`; bytes are
 `{ text }` or `{ base64 }`; `provider` is the configured id; a repeated
 header's values are joined with `, `. The URL carries the endpoint origin
 alone. Credential headers and sensitive values are withheld. Other
@@ -2527,8 +2631,11 @@ unchanged `provider_call_admitted`, each request rewrite
 wrapper's reply rewrites one `provider_call_reply_rewritten` (`parts`:
 `part`, `handed`, `passed`); a call that ended with none of these saying
 how — its caller went away, the request could not be sent, the reply
-failed — records `provider_call_abandoned` (`stopped_at`) for each wrapper
-it reached. All are against the plugin, with `call_id`, `wrapper`,
+failed, or `call_wrapper::send` refused what the wrappers answered (a
+protected header set, masked bytes changed, a body not held in memory) —
+records `provider_call_abandoned` (`stopped_at`) for each wrapper it
+reached, its reason only in the caller's `ProviderError::CallStopped`.
+`provider_call_rewritten` is written before `send` checks the rewrite. All are against the plugin, with `call_id`, `wrapper`,
 `revision`, `provider`, `url`, `turn_id` and the session, and a call's
 records are written in order on a task holding the gateway's drain open
 (`CallRecord::spawn_write`). Recorded bytes are masked as one run after
@@ -2541,7 +2648,9 @@ is read through the wrappers within a two-second deadline
 a stream whose failure is already known. A successful wrapped stream waits
 for EOF, including after `[DONE]`, and a stop while draining replaces the
 outcome. `GET /api/plugins` carries `provider_calls` (file path, each
-placed wrapper with `problem`) for Settings → Providers, read-only.
+placed wrapper with `problem`) for Settings → Providers, which shows it,
+read-only, only while at least one wrapper is placed
+(`ProviderCallWrappers.svelte`).
 `require_runtime_read_only` refuses file-tool writes to the file's path
 under any grant, whether or not it exists, and to the same file under
 another name. The sandbox binds it read-only where a write grant reaches

@@ -142,6 +142,12 @@ pub trait DataRoot {
         scope: &ScopeLocation,
         agent: &str,
     ) -> Result<ResolvedConfig, String>;
+
+    /// The key the release encrypted its managed secrets with, as the
+    /// base64 text it read: the process's `SWAGE_MANAGED_SECRET_KEY` where
+    /// set, which the store reads first, and otherwise the data root's key
+    /// file. `None` where neither holds one.
+    fn managed_secret_key(&self) -> Result<Option<String>, String>;
 }
 
 /// The answer for a store opened on its own
@@ -153,6 +159,13 @@ impl DataRoot for NoDataRoot {
     fn catalogue_config(&self, _: &ScopeLocation, _: &str) -> Result<ResolvedConfig, String> {
         Err(
             "carrying it asks which models the data root's configuration offered, and the store was opened on its own, with no data root to read: start the gateway on its data root, which carries it"
+                .into(),
+        )
+    }
+
+    fn managed_secret_key(&self) -> Result<Option<String>, String> {
+        Err(
+            "carrying it asks which key the data root's managed secrets were encrypted with, and the store was opened on its own, with no data root to read: start the gateway on its data root, which carries it"
                 .into(),
         )
     }

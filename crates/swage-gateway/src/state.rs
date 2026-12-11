@@ -535,6 +535,11 @@ impl AppState {
         let mut listeners = self.session_listeners.lock().await;
         let session = listeners.entry(session_id).or_default();
         match event {
+            ServerEvent::QueueRestored { inputs, .. } => {
+                for input in inputs {
+                    self.turn_followers.requeued(input.id);
+                }
+            }
             ServerEvent::QueueDrained { .. } | ServerEvent::TurnStarted { .. } => {
                 session.turn_started = Some(event.clone());
             }
