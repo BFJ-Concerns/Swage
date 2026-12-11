@@ -353,6 +353,7 @@ async fn invoke_control(
         action: Arc::clone(&action),
         conversation_position,
         session_tools: tokio::sync::Mutex::new(None),
+        model_refused: std::sync::atomic::AtomicBool::new(false),
     });
     let input = ReplyControlInput {
         message_id: message.id,
@@ -550,7 +551,10 @@ async fn invoke_control(
             Err(PluginError::Terminated(termination)) => Err(ReplyControlError::Failed(
                 super::call_interruption::terminated(termination),
             )),
-            Err(error) => Err(ReplyControlError::Failed(error.to_string())),
+            Err(error) => Err(match host.model_refusal() {
+                Some(refusal) => ReplyControlError::Refused(refusal.to_owned()),
+                None => ReplyControlError::Failed(error.to_string()),
+            }),
         }
     })
     .await
@@ -714,18 +718,33 @@ struct ReplyControlHost {
     /// sees as well.
     conversation_position: Option<swage_protocol::plugin::ConversationPosition>,
     session_tools: tokio::sync::Mutex<Option<SessionTools>>,
+    /// Set when a call on the conversation's model was refused, so a
+    /// handler that fails on that refusal is answered as a refusal the
+    /// person can mend rather than as the control's fault.
+    model_refused: std::sync::atomic::AtomicBool,
 }
 
 impl ReplyControlHost {
+    /// Why the control's call on the conversation's model was refused, when
+    /// it made one that was.
+    fn model_refusal(&self) -> Option<&str> {
+        self.model_refused
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then_some(self.scope.model_refusal.as_deref())
+            .flatten()
+    }
+
     /// Refuse a call on the conversation's model when the model has gone.
     fn conversation_model_offered(&self) -> Result<(), HostCallFailure> {
-        match &self.scope.model_refusal {
-            Some(refusal) => Err(HostCallFailure {
-                name: "HostUnavailableError".into(),
-                message: refusal.clone(),
-            }),
-            None => Ok(()),
-        }
+        let Some(refusal) = &self.scope.model_refusal else {
+            return Ok(());
+        };
+        self.model_refused
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Err(HostCallFailure {
+            name: "HostUnavailableError".into(),
+            message: refusal.clone(),
+        })
     }
 
     /// Build the session's dispatcher as a turn of the session would have
