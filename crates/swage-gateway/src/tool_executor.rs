@@ -96,6 +96,13 @@ pub struct GatewayToolContext {
     /// A context built around another call's context starts without one,
     /// so a wrapper never reports for the call it wraps.
     call_admission: Option<swage_tool::admission::Admission>,
+    /// The stop of the call this context serves (`swage_tool::call_stop`),
+    /// set where an execution strategy builds the context for the call it
+    /// was handed, so the strategy or the tool it runs the call with can
+    /// answer the turn's stop. A context built around another call's
+    /// context starts without one: a nested call ends when the call that
+    /// made it does, and never answers that call's stop.
+    call_stop: Option<swage_tool::call_stop::CallStop>,
     /// The values of registered secrets this call's parameters named by
     /// reference, as resolved for it: a tool that shows its work, as a
     /// browser does in screenshots, keeps them out of what it records.
@@ -136,6 +143,7 @@ impl GatewayToolContext {
             process_placement: None,
             plugin_completion_config: None,
             call_admission: None,
+            call_stop: None,
             resolved_secrets: Vec::new(),
             on_session_behalf: false,
             call_progress: ctx.call_progress().cloned(),
@@ -331,6 +339,10 @@ impl ToolContext for GatewayToolContext {
     fn call_progress(&self) -> Option<&swage_tool::context::CallProgress> {
         self.call_progress.as_ref()
     }
+
+    fn call_stop(&self) -> Option<&swage_tool::call_stop::CallStop> {
+        self.call_stop.as_ref()
+    }
 }
 
 /// Routes tool execution through a bubblewrap sandbox.
@@ -357,9 +369,13 @@ impl ToolExecutionStrategy for SandboxedExecutor {
         _tool: &dyn Tool,
         tool_name: &str,
         params: &Value,
-        _ctx: &dyn ToolContext,
+        ctx: &dyn ToolContext,
     ) -> Result<Value, ToolError> {
-        match self.sandbox.execute_tool(tool_name, params.clone()).await {
+        match self
+            .sandbox
+            .execute_tool_with_stop(tool_name, params.clone(), ctx.call_stop())
+            .await
+        {
             Ok(result) => match result.error {
                 // The sandboxed tool itself reported a failure.
                 Some(message) => Err(ToolError::ExecutionFailed {
@@ -506,6 +522,7 @@ impl GatewayExecutionStrategy {
                 .with_call_policy(self.call_policy);
         gateway_ctx.can_read_topic_security = self.can_read_topic_security;
         gateway_ctx.admission = self.admission.clone();
+        gateway_ctx.call_stop = ctx.call_stop().cloned();
         gateway_ctx.python_execution = self.python_execution.clone();
         gateway_ctx.plugin_completion_config = self.plugin_completion_config.clone();
         gateway_ctx
@@ -580,7 +597,12 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
 
     /// Save an image a step after the call added to its result as one the
     /// tool returned is saved, read with the same file access.
-    async fn settle_hooked_result(&self, result: &mut Value, ctx: &dyn ToolContext) {
+    async fn settle_hooked_result(
+        &self,
+        result: &mut Value,
+        ctx: &dyn ToolContext,
+        step: Option<uuid::Uuid>,
+    ) {
         if result
             .get(swage_tool::result_images::RESULT_IMAGES_FIELD)
             .is_none_or(|images| !images.is_array())
@@ -592,7 +614,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             result,
             &gateway_ctx,
             self.call_place(),
-            crate::tool::result_images::SavedBy::StepAfterCall,
+            crate::tool::result_images::SavedBy::Hook(step),
         )
         .await;
     }
@@ -816,10 +838,11 @@ mod tests {
             Ok(())
         }
 
-        async fn execute_tool(
+        async fn execute_tool_with_stop(
             &self,
             tool_name: &str,
             params: Value,
+            _stop: Option<&swage_tool::call_stop::CallStop>,
         ) -> Result<ToolCallResult, SandboxError> {
             *self.last_call.lock().await = Some((tool_name.to_owned(), params.clone()));
 
@@ -1345,6 +1368,7 @@ mod tests {
             _tool_name: &str,
             mut output: swage_tool::output::ToolOutput,
             _ctx: &dyn ToolContext,
+            _strategy: Option<&dyn ToolExecutionStrategy>,
         ) -> swage_tool::output::ToolOutput {
             let images = output.result["images"].as_array_mut().unwrap();
             images.extend(self.0.as_array().unwrap().iter().cloned());

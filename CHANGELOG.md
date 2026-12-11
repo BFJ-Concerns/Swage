@@ -4,6 +4,13 @@ All notable changes to Swage are documented in this file.
 
 ## Unreleased
 
+### Before upgrading
+
+- Tool-result images saved by delegated sessions in a shared output
+  directory on 0.0.2, 0.0.3 or a 0.0.4 release that uses shared output
+  are replayed as text references. The files stay on disk. Swage cannot
+  tell which session owns each file in the shared directory.
+
 ### Added
 
 - A client can submit a turn and follow it on its own WebSocket at

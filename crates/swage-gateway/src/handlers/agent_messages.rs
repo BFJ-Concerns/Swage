@@ -260,6 +260,15 @@ async fn execute_external_delegate_message(
         active_workspace_attachment_id,
     )
     .await;
+    let mut session_metadata = serde_json::json!({});
+    session_metadata[crate::turn::TOOL_OUTPUT_DIRECTORY_METADATA_KEY] =
+        serde_json::Value::String(crate::turn::delegated_tool_output_name(delegate_msg.id));
+    target_agent_config.tool_output_directory = Some(crate::turn::session_tool_output_directory(
+        &state.config_root,
+        &topic.location(),
+        delegate_msg.id,
+        Some(&session_metadata),
+    ));
     target_agent_config.approval_prompts_enabled = false;
     let target_context_transfer_config = target_resolved
         .runtime
@@ -362,7 +371,7 @@ async fn execute_external_delegate_message(
         target_agent_config,
         target_context_transfer_config,
         None,
-        serde_json::json!({}),
+        session_metadata,
         swage_storage::SessionRuntime {
             dispatch_bounds: bounds,
             ..Default::default()

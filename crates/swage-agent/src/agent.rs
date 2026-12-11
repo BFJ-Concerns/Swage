@@ -2181,14 +2181,6 @@ impl Agent {
                 for call in &round_tool_calls {
                     // Re-check cancellation before each tool execution.
                     if cancel_token.is_cancelled() {
-                        let _ = self
-                            .storage
-                            .update_turn_state(turn.id, TurnState::Cancelled)
-                            .await;
-                        let _ = self
-                            .storage
-                            .update_state(thread_id, ThreadState::Idle)
-                            .await;
                         return Err(AgentError::Cancelled);
                     }
 
@@ -2496,6 +2488,11 @@ impl Agent {
                     });
                     tool_position += 1;
                     total_tool_calls += 1;
+                    // The call's own result is saved even if it answered a Stop.
+                    // Settle the partial reply before processing any further work.
+                    if cancel_token.is_cancelled() {
+                        return Err(AgentError::Cancelled);
+                    }
                     if let Some(error) = interruption.or_else(|| self.required_step_error()) {
                         return Err(error);
                     }
@@ -3718,7 +3715,7 @@ impl Agent {
         let mut ctx = ctx.clone();
         ctx.questions = (!approval_scope.unattended && !approval_scope.bypasses_permissions)
             .then_some(questions);
-        {
+        let stopped = {
             let dispatch = async {
                 if reviewed {
                     dispatcher
@@ -3753,9 +3750,17 @@ impl Agent {
                     }
                 }
             }
-            // The dispatch is dropped here, before the call is settled, so
-            // whatever the tool reports as it unwinds is in the account below.
-        }
+            // Whatever is running the call hears the stop and may still answer
+            // it (`crate::stopped_call`). An answered call is the caller's to
+            // record, as any call's answer is; only a cut-off call is settled
+            // here. Dropping `dispatch` at the end of this block lets whatever
+            // the tool reports as it unwinds land in `ctx.progress` below.
+            crate::stopped_call::stop_call(&ctx, dispatch).await
+        };
+        let execution_outcome = match stopped {
+            crate::stopped_call::StoppedCall::Answered(result) => return Ok(result),
+            crate::stopped_call::StoppedCall::CutOff(execution) => execution,
+        };
         // Calls it ran on the session's behalf settle their own records,
         // each with what it had done, possibly on another task: they are
         // given a moment to, so the turn is not told ended before them.
@@ -3772,10 +3777,6 @@ impl Agent {
         }
         // The turn's ending is recorded by whoever holds its partial reply,
         // once that reply is saved (`process_turn_streaming`'s stop arm).
-        let execution_outcome = swage_protocol::client::conversation::ToolExecution::cancelled(
-            ctx.execution_started
-                .load(std::sync::atomic::Ordering::SeqCst),
-        );
         let duration_ms = dispatch_started_at.elapsed().as_millis() as u64;
         let admitted_as = self.mask_admitted_invocation(ctx.admission.admitted_as(
             &call.name,

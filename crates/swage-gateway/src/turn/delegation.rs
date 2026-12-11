@@ -451,6 +451,7 @@ impl GatewayDelegatedContextAssembler {
         }));
         // What the steps after the child's model calls change of the calls,
         // read where the calls are dispatched.
+        let step_failures = Arc::new(crate::turn_graph::steps::StepFailurePolicy::default());
         let model_choices = crate::turn_graph::model_call::ModelChoices::default();
         let dispatcher = match &self.delegated_tools {
             Some(tools) => {
@@ -469,7 +470,7 @@ impl GatewayDelegatedContextAssembler {
                         graph_revision: active_graph.revision,
                         provider: &provider,
                         stop: Some(cancel_token),
-                        failures: None,
+                        failures: Some(&step_failures),
                     }),
                     &model_choices,
                 );
@@ -629,7 +630,7 @@ impl GatewayDelegatedContextAssembler {
                 graph_revision: active_graph.revision,
                 provider: &provider,
                 stop: Some(cancel_token),
-                failures: None,
+                failures: Some(&step_failures),
             },
         );
         let output = context_program
@@ -654,7 +655,7 @@ impl GatewayDelegatedContextAssembler {
                 variables: &session_variables,
                 tokeniser: &tokeniser,
                 stop: Some(cancel_token),
-                failures: None,
+                failures: Some(&step_failures),
             },
             elements,
             output,
@@ -707,9 +708,15 @@ impl GatewayDelegatedContextAssembler {
                 graph_revision: active_graph.revision,
                 provider: &provider,
                 stop: Some(cancel_token),
-                failures: None,
+                failures: Some(&step_failures),
             },
             &model_choices,
+            &super::configuration::session_tool_output_directory(
+                &self.state.config_root,
+                &self.topic.location(),
+                session.id,
+                session.metadata.as_ref(),
+            ),
         );
         Ok(DelegatedAssembly {
             tool_dispatcher: dispatcher,
@@ -717,6 +724,7 @@ impl GatewayDelegatedContextAssembler {
             report,
             compaction_summariser,
             model_call_steps,
+            required_step_failure: Some(step_failures.stop_reason()),
             observe_end: observe_end.take(),
         })
     }
@@ -1623,6 +1631,9 @@ impl DelegationHandler for GatewayDelegationHandler {
         if let Some(existing) = existing_named_child.as_ref() {
             session_metadata = existing.metadata.clone();
         }
+        let output_owner = existing_named_child
+            .as_ref()
+            .map_or_else(Uuid::new_v4, |child| child.session.id);
         let (mut target_agent_config, mut tool_root) = build_agent_config_for_topic_workspace(
             &self.state,
             target_agent_id.to_string(),
@@ -1639,16 +1650,18 @@ impl DelegationHandler for GatewayDelegationHandler {
             child_provider.as_ref(),
             &mut target_agent_config,
         );
-        // The child's tool output is saved where its configuration puts it,
-        // made before the child's session exists; recorded with the session,
-        // a later turn in the child's conversation reads the images its tools
-        // saved from there.
-        if existing_named_child.is_none()
-            && let Some(directory) = &target_agent_config.tool_output_directory
-        {
-            session_metadata[TOOL_OUTPUT_DIRECTORY_METADATA_KEY] =
-                serde_json::Value::String(directory.to_string_lossy().into_owned());
+        if existing_named_child.is_none() {
+            session_metadata[TOOL_OUTPUT_DIRECTORY_METADATA_KEY] = serde_json::Value::String(
+                super::configuration::delegated_tool_output_name(output_owner),
+            );
         }
+        target_agent_config.tool_output_directory =
+            Some(super::configuration::session_tool_output_directory(
+                &self.state.config_root,
+                &topic.location(),
+                output_owner,
+                Some(&session_metadata),
+            ));
         let mut worktree_owner_id = None;
         let placement = if existing_named_child.is_some() {
             reauthorise_named_child_placement(

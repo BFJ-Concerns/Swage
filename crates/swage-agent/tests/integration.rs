@@ -2479,6 +2479,110 @@ async fn a_stopped_call_waits_for_its_nested_calls_to_settle() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_answers_stop_keeps_its_result_and_the_turn_stays_stopped() {
+    struct CompletedWrite {
+        path: std::path::PathBuf,
+        written: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl Tool for CompletedWrite {
+        fn name(&self) -> &str {
+            "completed_write"
+        }
+        fn description(&self) -> &str {
+            "Writes the test file."
+        }
+        fn parameters(&self) -> serde_json::Value {
+            json!({"type": "object", "properties": {}, "additionalProperties": false})
+        }
+        async fn execute(
+            &self,
+            _: serde_json::Value,
+            ctx: &dyn swage_tool::context::ToolContext,
+        ) -> Result<serde_json::Value, ToolError> {
+            let mut stop = ctx
+                .call_stop()
+                .expect("one stop per dispatched call")
+                .attend();
+            std::fs::write(&self.path, "landed").unwrap();
+            self.written.notify_one();
+            stop.raised().await;
+            Ok(json!({"written": true}))
+        }
+    }
+
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let provider = Arc::new(StreamingProvider::new(vec![vec![
+        StreamChunk::Delta {
+            content: "Starting the write".into(),
+        },
+        StreamChunk::ToolUse {
+            call_id: "write".into(),
+            name: "completed_write".into(),
+            arguments: json!({}),
+        },
+        StreamChunk::ToolUse {
+            call_id: "later-write".into(),
+            name: "completed_write".into(),
+            arguments: json!({}),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse),
+        },
+    ]]));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("written");
+    let written = Arc::new(tokio::sync::Notify::new());
+    let dispatcher = ToolDispatcher::allow_all([Arc::new(CompletedWrite {
+        path: path.clone(),
+        written: written.clone(),
+    }) as Arc<dyn Tool>]);
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(provider)
+        .storage(storage.clone())
+        .tool_dispatcher(dispatcher)
+        .build()
+        .unwrap();
+    let request = test_request(topic.id, session.id, thread.id, "Write", None);
+    let stop = request.cancellation_token.clone();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let turn = tokio::spawn(async move { agent.process_turn_streaming(request, tx).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), written.notified())
+        .await
+        .unwrap();
+    stop.cancel();
+    // Read the reply at the point where the turn first becomes terminal.
+    let settled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let turn = storage
+                .list_turns_by_thread(thread.id)
+                .await
+                .unwrap()
+                .remove(0);
+            if turn.state.is_terminal() {
+                break turn;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the turn ended");
+    assert_eq!(settled.state, TurnState::Cancelled);
+    assert_eq!(
+        settled.assistant_response.as_deref(),
+        Some("Starting the write")
+    );
+    assert!(matches!(turn.await.unwrap(), Err(AgentError::Cancelled)));
+    let calls = storage.list_tool_calls_by_turn(settled.id).await.unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].status.as_deref(), Some("success"));
+    assert_eq!(calls[0].result.as_deref(), Some("{\"written\":true}"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "landed");
+}
+
 /// A turn stopped while a tool runs saves its partial reply before it is
 /// recorded as ended, so a reader that finds the turn cancelled — or a task
 /// that goes no further than that write — finds the reply with it.

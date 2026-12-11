@@ -55,14 +55,22 @@ impl AgentConnection {
         duration_ms: u64,
         error: Option<String>,
     ) -> Result<(), SandboxError> {
-        self.transport
-            .send(&IpcMessage::ToolCallResult {
-                request_id,
-                output,
-                duration_ms,
-                error,
-            })
+        let reply = IpcMessage::ToolCallResult {
+            request_id: request_id.clone(),
+            output,
+            duration_ms,
+            error,
+        };
+        if self.transport.queue(&reply)? {
+            self.transport.flush_frame().await
+        } else {
+            self.send_error(
+                Some(request_id),
+                ErrorCategory::ToolExecution,
+                crate::ipc::transport::frame_too_large().to_string(),
+            )
             .await
+        }
     }
 
     /// Acknowledge a `Shutdown` signal from the host.
@@ -105,6 +113,31 @@ mod tests {
     use super::AgentConnection;
     use crate::ipc::message::{ErrorCategory, IpcMessage};
     use crate::ipc::transport::IpcTransport;
+
+    #[tokio::test]
+    async fn an_oversized_result_reports_a_correlated_error_and_the_socket_survives() {
+        let (host, agent) = UnixStream::pair().unwrap();
+        let mut host = IpcTransport::new(host);
+        let mut agent = AgentConnection::new(IpcTransport::new(agent));
+        agent
+            .send_tool_result("large".into(), json!("x".repeat(1_100_000)), 1, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            host.receive().await.unwrap(),
+            IpcMessage::ErrorMessage { request_id: Some(id), description, .. }
+                if id == "large" && description.contains("byte limit")
+        ));
+        agent
+            .send_tool_result("next".into(), json!("ok"), 1, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            host.receive().await.unwrap(),
+            IpcMessage::ToolCallResult { request_id, output, error: None, .. }
+                if request_id == "next" && output == "ok"
+        ));
+    }
 
     #[tokio::test]
     async fn cancelled_receive_keeps_partial_frame_for_agent_connection() {

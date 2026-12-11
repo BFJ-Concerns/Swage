@@ -57,12 +57,14 @@ pub trait ToolCallHook: Send + Sync {
 
     /// Sees what a tool that ran returned, after leak detection, and answers
     /// the output the caller receives. A call refused before its tool ran
-    /// never reaches this. The default hands the output on unchanged.
+    /// never reaches this. A hook taking in images between steps uses the
+    /// same strategy that ran the call. The default returns the output as given.
     async fn after_dispatch(
         &self,
         _tool_name: &str,
         output: ToolOutput,
         _ctx: &dyn ToolContext,
+        _strategy: Option<&dyn ToolExecutionStrategy>,
     ) -> ToolOutput {
         output
     }
@@ -103,9 +105,16 @@ pub trait ToolExecutionStrategy: Send + Sync {
     ) -> Result<Value, ToolError>;
 
     /// Take in the images the call hook's after-dispatch step added to a
-    /// result (`crate::result_images`), as `execute` takes in those the tool
-    /// returned. The default leaves the result as it is.
-    async fn settle_hooked_result(&self, _result: &mut Value, _ctx: &dyn ToolContext) {}
+    /// result (`crate::result_images`), with the same file access as the call.
+    /// A step supplies a fresh ID so its copy remains available to its record.
+    /// The default leaves the result as it is.
+    async fn settle_hooked_result(
+        &self,
+        _result: &mut Value,
+        _ctx: &dyn ToolContext,
+        _step: Option<uuid::Uuid>,
+    ) {
+    }
 }
 
 /// Calls `tool.execute(params, ctx)` directly — the baseline behaviour.
@@ -713,9 +722,13 @@ impl ToolDispatcher {
         let Some(hook) = &self.call_hook else {
             return output;
         };
-        let mut output = hook.after_dispatch(tool_name, output, ctx).await;
+        let mut output = hook
+            .after_dispatch(tool_name, output, ctx, self.execution_strategy.as_deref())
+            .await;
         if let Some(strategy) = &self.execution_strategy {
-            strategy.settle_hooked_result(&mut output.result, ctx).await;
+            strategy
+                .settle_hooked_result(&mut output.result, ctx, None)
+                .await;
         }
         output
     }
@@ -2048,6 +2061,7 @@ mod tests {
             tool_name: &str,
             mut output: crate::output::ToolOutput,
             _: &dyn ToolContext,
+            _: Option<&dyn super::ToolExecutionStrategy>,
         ) -> crate::output::ToolOutput {
             output.result = json!({ "seen_after": tool_name, "was": output.result });
             output
