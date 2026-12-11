@@ -283,8 +283,8 @@ All notable changes to Swage are documented in this file.
   chain signed with ML-DSA-44, -65 or -87, and offers cipher suites hashed
   with SHA-384 before those hashed with SHA-256. A server that offers only
   post-quantum cryptography now connects, and nothing that connected
-  before is refused; a server with no post-quantum key exchange takes one
-  more round trip to agree one. The command line's and a device's
+  before is refused; a TLS 1.3 server with no post-quantum key exchange
+  takes one more round trip to agree one. The command line's and a device's
   WebSocket links use rustls instead of the system's OpenSSL, against the
   same system roots, and building Swage no longer needs OpenSSL's headers.
   Two kinds of connection keep their own TLS and are not covered: the

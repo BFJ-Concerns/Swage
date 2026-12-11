@@ -149,8 +149,10 @@ They prefer post-quantum cryptography wherever the server allows it:
 - Cipher suites built on SHA-384 come before those built on SHA-256.
 
 Nothing older is dropped, so a server that offers only classical
-algorithms still connects. It takes one extra round trip to agree, because
-Swage's first offer holds only the post-quantum key.
+algorithms still connects, over TLS 1.3 or TLS 1.2. A TLS 1.3 server
+without post-quantum key exchange takes one extra round trip to agree,
+because Swage's first offer holds only the post-quantum key; a TLS 1.2
+server picks from the list Swage offers, with no extra round trip.
 
 Two kinds of connection keep their own TLS and are not covered:
 

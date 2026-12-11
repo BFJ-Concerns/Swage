@@ -914,6 +914,7 @@ A tool's own entry in `require_approval` can set a timer for its calls
 alone, with an object in place of a plain string:
 
 ```toml
+[tools]
 require_approval = ["file_write", { tool = "shell", timeout = 600 }]
 ```
 
@@ -1230,8 +1231,9 @@ its own way, and each says below what it does where it cannot:
   cut also has room for the turn's own latest request; otherwise the
   latest request is kept. A cut never leaves the system messages alone,
   and in a conversation where every user message is delivered material,
-  such as a delegated agent's result, the cut opens on the latest of
-  those.
+  such as a delegated agent's result, the cut opens on one of those
+  messages: where it does not already start on one, it reaches back to the
+  latest one before it.
 
 ### Wall-triggered succession
 

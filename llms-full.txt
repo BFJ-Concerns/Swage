@@ -155,7 +155,7 @@ Each configurable domain is one tool whose name is also its grant and the
 | `security_settings` | `read`, `save` with `scope` (`install` or `topic`, `topic_id` defaulting to the session's topic) | `sandbox_enabled`, `sandbox_network`, `require_approval`, `access_gate` (install only), `permission_preset`; `null` clears a scope's setting |
 | `session_permission_preset` | `read`; `switch` with `preset` | The calling session's preset, with no confirmation question |
 | `plugin_settings` (not in the bundle) | `list`; `read` with `plugin`, `section` and optional `key`; `save` additionally takes `revision` and `values` | A plugin section's defaults or one catalogue key's values. Save all fields or pass null to clear an override. See [Reply controls and plugin settings](interfaces-and-tooling.md#reply-controls-and-plugin-settings) |
-| `plugin_package` (not in the bundle) | `list`; `install` with `source_path`; `enable`, `disable` with `plugin`; each change with `scope` (`topic`, `install`, `none` for install only) and `topic_id`, defaulting to the session's topic or, in the general scope, the install | Installed plugins and their enablement, through `plugin::installation`; recorded as `plugin_installed`, `plugin_enabled` and `plugin_disabled` audit events against the session, not as `configuration_change`. See [Plugins](interfaces-and-tooling.md#plugins) |
+| `plugin_package` (not in the bundle) | `list`; `install` with `source_path`; `enable`, `disable` with `plugin`; each change with `scope` (`topic`, `install`, `none` for install only) and `topic_id`, defaulting to the session's topic or, in the general scope, the install | Installed plugins and their enablement, through `plugin::installation`; recorded as `plugin_installed`, `plugin_enabled` and `plugin_disabled` audit events against the session, not as `configuration_change`. See [Plugin packages](interfaces-and-tooling.md#plugin-packages) |
 
 `list` and `read` are observations (`Tool::effect` returns `Observe`): with
 the tool granted they run in a `read_only` session, where every other action
@@ -1041,6 +1041,7 @@ Per-tool overrides use an object entry in `require_approval` instead of a
 plain string:
 
 ```toml
+[tools]
 require_approval = ["file_write", { tool = "shell", timeout = 600 }]
 ```
 
@@ -1351,9 +1352,11 @@ tool result and not marked `delivered`) wherever the history holds one:
   without it, and `truncate` keeps `staying` only where the cut also keeps
   the turn's latest request; it never keeps fewer than the latest request,
   so no cut leaves the system messages alone. Where no user-role message
-  `is_from_person` (every one is delivered material), the cut opens on the
-  latest user-role message that carries no tool result
-  (`opens_conversation`).
+  `is_from_person` (every one is delivered material), the kept messages
+  open on a user-role message that carries no tool result
+  (`opens_conversation`): a cut already starting on one keeps it, and
+  later ones, as they are; otherwise `opening_person` reaches back to the
+  latest one before the cut.
 
 ### Wall-triggered succession
 
@@ -1608,8 +1611,11 @@ forwarded request. Enforce downstream access at that proxy.
 
 `outbound_tls::install()` (`crates/swage-gateway/src/outbound_tls.rs`) runs
 first in `main` and makes one rustls crypto provider, built on aws-lc-rs,
-the process default. It returns `OtherProviderInstalled` where another
-provider was installed first. Every client in the `swage` binary builds
+the process default. Where a provider is already installed, it accepts
+that provider if its key-exchange groups have the same names in the same
+order, comparing nothing else (cipher suites, signature algorithms and
+group implementations are not checked), and otherwise returns
+`OtherProviderInstalled`. Every client in the `swage` binary builds
 from that default: reqwest 0.13 on its `rustls` feature, with
 rustls-platform-verifier for roots, and tokio-tungstenite on
 `rustls-tls-native-roots` in `swage-client` and `swage-device`. That covers
@@ -1621,7 +1627,7 @@ line's link to a gateway and a device's. OpenSSL is not in the build.
 | What | Order |
 |---|---|
 | Key exchange groups | X25519MLKEM768, SECP256R1MLKEM768, MLKEM1024, MLKEM768, P-384, P-521, X25519, P-256 |
-| First key share | X25519MLKEM768 alone, without its X25519 share; a classical-only peer answers with a HelloRetryRequest, one extra round trip |
+| First key share | X25519MLKEM768 alone, without its X25519 share; a TLS 1.3 peer without ML-KEM answers with a HelloRetryRequest, one extra round trip; a TLS 1.2 peer (the `tls12` feature is on) picks from `supported_groups` with none |
 | Signature verification | rustls-webpki's ML-DSA-44, -65 and -87 added; schemes asked for in the order ML-DSA, ECDSA P-384 and P-521, then the rest |
 | Cipher suites | SHA-384 suites before SHA-256 ones; ciphers as aws-lc-rs ships them |
 
@@ -3885,6 +3891,8 @@ does not create files or directories in an attached workspace.
 Paired-device execution still stores artefacts in its working directory at
 `.swage/tool-output/` and reports relative paths.
 
+### Plugin packages
+
 Plugin tools come from installed plugins (`crates/swage-plugin`, the kernel;
 `crates/swage-gateway/src/plugin/`, the install records, enablement and the
 `PluginTool` wrapper). A plugin is a package directory with a `plugin.toml`
@@ -3901,8 +3909,11 @@ both `installed_from` and the `install_dir` the revision runs from. The
 install then enables the plugin as the
 request's `enable` says (`PluginInstallEnablement`: `install`, the HTTP
 default; `topic` with `topic_id`; `unchanged`). A topic that does not exist
-refuses the request before the install; an enabling that fails after the
-install is `PluginServiceError::Incomplete`, the install standing.
+refuses the request (`PluginServiceError::TopicNotFound`) before the
+install. The revision with its `plugin_installed` event and the requested
+enablement with its `plugin_enabled` event commit in one transaction
+(`install_from`), so a failed write leaves the earlier revision and
+enablement in force.
 At start, `PluginService::install_shipped` installs each shipped package
 (provenance `shipped`) whose version has no shipped revision yet, enabled
 for the install where the install scope has no saved decision. A package

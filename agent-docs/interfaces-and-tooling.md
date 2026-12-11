@@ -91,8 +91,11 @@ forwarded request. Enforce downstream access at that proxy.
 
 `outbound_tls::install()` (`crates/swage-gateway/src/outbound_tls.rs`) runs
 first in `main` and makes one rustls crypto provider, built on aws-lc-rs,
-the process default. It returns `OtherProviderInstalled` where another
-provider was installed first. Every client in the `swage` binary builds
+the process default. Where a provider is already installed, it accepts
+that provider if its key-exchange groups have the same names in the same
+order, comparing nothing else (cipher suites, signature algorithms and
+group implementations are not checked), and otherwise returns
+`OtherProviderInstalled`. Every client in the `swage` binary builds
 from that default: reqwest 0.13 on its `rustls` feature, with
 rustls-platform-verifier for roots, and tokio-tungstenite on
 `rustls-tls-native-roots` in `swage-client` and `swage-device`. That covers
@@ -104,7 +107,7 @@ line's link to a gateway and a device's. OpenSSL is not in the build.
 | What | Order |
 |---|---|
 | Key exchange groups | X25519MLKEM768, SECP256R1MLKEM768, MLKEM1024, MLKEM768, P-384, P-521, X25519, P-256 |
-| First key share | X25519MLKEM768 alone, without its X25519 share; a classical-only peer answers with a HelloRetryRequest, one extra round trip |
+| First key share | X25519MLKEM768 alone, without its X25519 share; a TLS 1.3 peer without ML-KEM answers with a HelloRetryRequest, one extra round trip; a TLS 1.2 peer (the `tls12` feature is on) picks from `supported_groups` with none |
 | Signature verification | rustls-webpki's ML-DSA-44, -65 and -87 added; schemes asked for in the order ML-DSA, ECDSA P-384 and P-521, then the rest |
 | Cipher suites | SHA-384 suites before SHA-256 ones; ciphers as aws-lc-rs ships them |
 
@@ -2368,6 +2371,8 @@ does not create files or directories in an attached workspace.
 Paired-device execution still stores artefacts in its working directory at
 `.swage/tool-output/` and reports relative paths.
 
+### Plugin packages
+
 Plugin tools come from installed plugins (`crates/swage-plugin`, the kernel;
 `crates/swage-gateway/src/plugin/`, the install records, enablement and the
 `PluginTool` wrapper). A plugin is a package directory with a `plugin.toml`
@@ -2384,8 +2389,11 @@ both `installed_from` and the `install_dir` the revision runs from. The
 install then enables the plugin as the
 request's `enable` says (`PluginInstallEnablement`: `install`, the HTTP
 default; `topic` with `topic_id`; `unchanged`). A topic that does not exist
-refuses the request before the install; an enabling that fails after the
-install is `PluginServiceError::Incomplete`, the install standing.
+refuses the request (`PluginServiceError::TopicNotFound`) before the
+install. The revision with its `plugin_installed` event and the requested
+enablement with its `plugin_enabled` event commit in one transaction
+(`install_from`), so a failed write leaves the earlier revision and
+enablement in force.
 At start, `PluginService::install_shipped` installs each shipped package
 (provenance `shipped`) whose version has no shipped revision yet, enabled
 for the install where the install scope has no saved decision. A package

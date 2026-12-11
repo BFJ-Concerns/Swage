@@ -283,17 +283,13 @@ order. The data root contains:
 - `general/` and `scratch/` — memory for sessions without a topic, and scratch
   directories for sessions without a workspace.
 - `swage.db` — the SQLite store: conversations, turns, the audit trail, the
-  knowledge base and workflow runs. A fresh store is built from the build's
-  one schema definition in a single transaction. A store whose schema is
-  that of a release this build carries forward from is opened as it is
-  where that schema is still this build's, and otherwise rebuilt in this
-  build's form with all its rows: the new store is built beside the
-  release's, which is only read, and then replaces its rows in one
-  transaction, so a rebuild that fails or is cut off leaves the release's
-  rows as they were. Any other store is refused and left as it was, with
-  the gateway's log and any running gateway, and the refusal says whose
-  schema the store has, as far as this build knows, and what to do. One gateway, or one start, holds a data
-  root at a time.
+  knowledge base and workflow runs. A store made by a release this build
+  upgrades from, as `CHANGELOG.md` lists them, opens with all its data,
+  converted to this build's form where it needs to be. A conversion that
+  fails or is cut off leaves the store as it was, so the next start tries
+  again. Any other store is refused and left untouched, and the refusal
+  says which release the store comes from, as far as this build knows, and
+  what to do. One gateway, or one start, holds a data root at a time.
 
 Configuration cascades Global → Topic → Agent; the more specific level
 extends or shadows the more general one.
