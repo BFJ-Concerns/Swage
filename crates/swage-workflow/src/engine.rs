@@ -309,11 +309,21 @@ pub struct WorkflowEngine {
 }
 
 /// Parse a workflow through the same header extraction and async-function body
-/// grammar that execution uses, without evaluating its body.
+/// grammar that execution uses, without evaluating the defaults or body.
 pub fn parse_workflow(source: &str) -> Result<(), String> {
-    let (_, source) = extract_defaults(source)?;
+    let (defaults, source) = extract_defaults(source)?;
     let mut program = Program::new(EngineLimits::default().isolate(), None, None)
         .map_err(|error| error.to_string())?;
+    if let Some(defaults) = defaults {
+        let assignment = format!("globalThis.__defaults = {defaults};");
+        let assignment = serde_json::to_string(&assignment).expect("workflow defaults serialise");
+        program
+            .execute(
+                "swage:workflow-parse-defaults",
+                format!("Function({assignment});"),
+            )
+            .map_err(|error| error.to_string())?;
+    }
     let source = serde_json::to_string(source).expect("workflow source serialises");
     program
         .execute(
@@ -2120,6 +2130,18 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn parse_workflow_rejects_a_syntax_error_in_the_defaults_literal() {
+        let source = "export const defaults = { model: }; return true;";
+        assert!(parse_workflow(source).unwrap_err().contains("SyntaxError"));
+    }
+
+    #[test]
+    fn parse_workflow_checks_defaults_without_evaluating_them() {
+        let source = "export const defaults = { model: unavailableAtParseTime() }; return true;";
+        parse_workflow(source).expect("a valid defaults expression must only be compiled");
     }
 
     #[test]

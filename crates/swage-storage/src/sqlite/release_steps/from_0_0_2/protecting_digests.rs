@@ -320,7 +320,7 @@ fn record(
 #[cfg(test)]
 mod tests {
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-    use swage_config::ModelCatalogConfig;
+    use swage_config::ResolvedConfig;
     use swage_core::ScopeLocation;
 
     use super::super::super::super::SqliteStorage;
@@ -337,8 +337,8 @@ mod tests {
     struct KeepsKey;
 
     impl DataRoot for KeepsKey {
-        fn models(&self, _: &ScopeLocation, _: &str) -> Result<ModelCatalogConfig, String> {
-            Ok(ModelCatalogConfig::default())
+        fn catalogue_config(&self, _: &ScopeLocation, _: &str) -> Result<ResolvedConfig, String> {
+            Ok(ResolvedConfig::default())
         }
 
         fn managed_secret_key(&self) -> Result<Option<String>, String> {
@@ -487,8 +487,8 @@ mod tests {
     struct HoldsNoKey;
 
     impl DataRoot for HoldsNoKey {
-        fn models(&self, _: &ScopeLocation, _: &str) -> Result<ModelCatalogConfig, String> {
-            Ok(ModelCatalogConfig::default())
+        fn catalogue_config(&self, _: &ScopeLocation, _: &str) -> Result<ResolvedConfig, String> {
+            Ok(ResolvedConfig::default())
         }
 
         fn managed_secret_key(&self) -> Result<Option<String>, String> {
