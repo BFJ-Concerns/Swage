@@ -494,9 +494,10 @@ pub(crate) fn load_session_config(
 /// ([`load_session_config`]) with its durable agent definition, when one
 /// exists, applied on top — instructions appended, its model preference
 /// filling an unselected default, its permission overlay narrowing grants.
-/// Every entry point that runs an agent by id reads it here, so a session, a
-/// delegation from a conversation and one sent through the messages API
-/// select the same model and provider for the same agent.
+/// A session's turn, a delegation from a conversation and a message sent
+/// through the messages API read it here, so they select the same model and
+/// provider for the same agent. A workflow's agent call resolves its own
+/// configuration from the file layers and the call's catalogue instead.
 ///
 /// A definition that fails to resolve or a scope file that fails to load
 /// prevents the agent from running.
@@ -952,6 +953,22 @@ pub(crate) fn effective_session_config(
     config
 }
 
+/// Refuse a catalogue whose scope switches off every model it had: it
+/// leaves no default, and a turn with none would run on the installation's
+/// provider instead.
+pub(crate) fn ensure_some_model_offered(
+    models: &swage_config::ModelCatalogConfig,
+    subject: &str,
+    remedy: &str,
+) -> Result<(), GatewayError> {
+    if models.default.is_empty() && !models.withheld.is_empty() {
+        return Err(GatewayError::ValidationError(format!(
+            "No model is offered for {subject}: every model it could run on is switched off in Settings. {remedy}"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn ensure_model_offered(
     models: &swage_config::ModelCatalogConfig,
     key: &str,
@@ -1029,14 +1046,11 @@ pub(crate) fn conversation_model_config(
         .as_deref()
         .filter(|key| !key.trim().is_empty());
     let config = effective_session_config(config, selected);
-    // A scope that switches off every model it had leaves no default, and a
-    // turn with none would run on the installation's provider instead.
-    if config.models.default.is_empty() && !config.models.withheld.is_empty() {
-        return Err(GatewayError::ValidationError(format!(
-            "No model is offered for this conversation: every model it could run on is switched off in Settings. Switch one on and {}.",
-            model_use.retry()
-        )));
-    }
+    ensure_some_model_offered(
+        &config.models,
+        "this conversation",
+        &format!("Switch one on and {}.", model_use.retry()),
+    )?;
     if !config.models.default.is_empty() {
         let subject = if selected.is_some() {
             "This conversation's model".to_owned()

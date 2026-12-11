@@ -1481,6 +1481,12 @@ impl DelegationHandler for GatewayDelegationHandler {
                 selection
             }
             None => {
+                super::ensure_some_model_offered(
+                    &target_resolved.models,
+                    &format!("delegated agent '{target_agent_id}'"),
+                    "Switch one on and try again.",
+                )
+                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
                 if !target_resolved.models.default.is_empty() {
                     super::ensure_model_offered(
                         &target_resolved.models,

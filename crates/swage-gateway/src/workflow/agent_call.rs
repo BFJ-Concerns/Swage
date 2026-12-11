@@ -1086,6 +1086,12 @@ pub(super) async fn resolve_agent_admission(
         Ok(Some(key.to_owned()))
     } else if let Some(model) = request.model.as_deref() {
         resolve_call_model(&config, model, request.worker.is_some()).map(Some)
+    } else if let Err(error) = crate::turn::ensure_some_model_offered(
+        &config.models,
+        "the workflow call",
+        "Switch one on or name an offered model on the call.",
+    ) {
+        Err(error)
     } else if !config.models.default.is_empty() && config.models.default_model().is_none() {
         let model = &config.models.default;
         let reason = crate::turn::model_unavailable_reason(&config.models, model);
