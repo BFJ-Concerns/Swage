@@ -322,10 +322,10 @@ impl WrapperServing {
         scope: &CallScope,
     ) -> Result<ServingWrapper, String> {
         use crate::experimentation::{
-            record_selection_in, select_stored_session_variant, select_variant,
+            SelectionContext, record_selection_in, select_stored_session_variant, select_variant,
         };
 
-        let Some(location) = group[0].function.as_deref() else {
+        let Some(location) = group[0].function.clone() else {
             return Ok(group
                 .into_iter()
                 .next()
@@ -372,26 +372,67 @@ impl WrapperServing {
             .map(|wrapper| wrapper.placed.plugin.as_str())
             .collect();
         let default = candidates[0];
+        // The caller is told the selection failed, never which variants it
+        // was choosing between; the log keeps that.
+        let unavailable = |error: &dyn std::fmt::Display| {
+            tracing::warn!(%error, %location, "provider wrapper selection refused");
+            format!("the selection for the wrapper placed around provider calls at '{location}' is unavailable")
+        };
         let decision = if let Some(session_id) = session_id {
             let _selection = self.plugins.function_selection.lock().await;
-            select_stored_session_variant(
+            let stored = select_stored_session_variant(
                 self.storage.as_ref(),
                 &config,
-                location,
+                &location,
                 &candidates,
                 default,
                 session_id,
                 scope.turn_id,
             )
             .await
-            .map_err(|error| error.to_string())?
+            .map_err(|error| unavailable(&error))?;
+            // A special case of the stored choice, which elsewhere outlives
+            // a change of candidates: a wrapper whose placement entry was
+            // removed has nothing left to serve the conversation with, so
+            // its choice is drawn again from what is placed, as a first use
+            // is, and the new draw is what the conversation keeps.
+            if candidates.contains(&stored.variant.as_str()) {
+                stored
+            } else {
+                let drawn = select_variant(&config, &location, &candidates, default, session_id)
+                    .map_err(|error| unavailable(&error))?;
+                let context = SelectionContext {
+                    session_id: Some(session_id),
+                    turn_id: scope.turn_id,
+                    call_id: None,
+                };
+                match record_selection_in(self.storage.as_ref(), &location, &drawn, context).await
+                {
+                    Ok(()) => drawn,
+                    Err(error) => {
+                        tracing::error!(%error, %location, "provider wrapper redraw could not be recorded; serving the default");
+                        return Ok(group
+                            .into_iter()
+                            .next()
+                            .expect("a placed group has a member"));
+                    }
+                }
+            }
         } else {
-            let decision = select_variant(&config, location, &candidates, default, scope.call_id)
-                .map_err(|error| error.to_string())?;
-            if record_selection_in(self.storage.as_ref(), location, &decision, None, None)
-                .await
-                .is_err()
-            {
+            let decision = select_variant(&config, &location, &candidates, default, scope.call_id)
+                .map_err(|error| unavailable(&error))?;
+            let recorded = record_selection_in(
+                self.storage.as_ref(),
+                &location,
+                &decision,
+                SelectionContext {
+                    call_id: Some(scope.call_id),
+                    ..SelectionContext::default()
+                },
+            )
+            .await;
+            if let Err(error) = recorded {
+                tracing::error!(%error, %location, call_id = %scope.call_id, "provider wrapper draw could not be recorded; serving the default");
                 return Ok(group
                     .into_iter()
                     .next()
@@ -402,9 +443,7 @@ impl WrapperServing {
         group
             .into_iter()
             .find(|wrapper| wrapper.placed.plugin == decision.variant)
-            .ok_or_else(|| {
-                "the recorded variant of the placed provider wrapper is unavailable".to_owned()
-            })
+            .ok_or_else(|| unavailable(&"the variant drawn is not placed"))
     }
 }
 

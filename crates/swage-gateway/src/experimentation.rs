@@ -301,9 +301,12 @@ pub(crate) async fn select_stored_session_variant(
         Err(RecordUnavailable) => return Ok(fallback()),
     }
     let decision = select_variant(config, location_id, registered, default, session_id)?;
-    if let Err(error) =
-        record_selection_in(storage, location_id, &decision, Some(session_id), turn_id).await
-    {
+    let context = SelectionContext {
+        session_id: Some(session_id),
+        turn_id,
+        call_id: None,
+    };
+    if let Err(error) = record_selection_in(storage, location_id, &decision, context).await {
         tracing::error!(%error, location_id, "session variant record unavailable; serving the default");
         return Ok(fallback());
     }
@@ -381,19 +384,35 @@ pub async fn record_selection(
         state.storage.as_ref(),
         location_id,
         decision,
-        session_id,
-        turn_id,
+        SelectionContext {
+            session_id,
+            turn_id,
+            call_id: None,
+        },
     )
     .await
+}
+
+/// What a draw was made for, as its record keeps it: the conversation and
+/// turn it serves, or the single call drawn for outside one.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SelectionContext {
+    pub(crate) session_id: Option<Uuid>,
+    pub(crate) turn_id: Option<Uuid>,
+    pub(crate) call_id: Option<Uuid>,
 }
 
 pub(crate) async fn record_selection_in(
     storage: &dyn swage_storage::store::Storage,
     location_id: &str,
     decision: &VariantDecision,
-    session_id: Option<Uuid>,
-    turn_id: Option<Uuid>,
+    context: SelectionContext,
 ) -> Result<(), swage_core::StorageError> {
+    let SelectionContext {
+        session_id,
+        turn_id,
+        call_id,
+    } = context;
     storage
         .create_audit_event(swage_storage::NewAuditEvent {
             id: Uuid::new_v4().to_string(),
@@ -409,6 +428,7 @@ pub(crate) async fn record_selection_in(
                 "variant": decision.variant,
                 "reason": decision.reason,
                 "turn_id": turn_id,
+                "call_id": call_id,
             }),
         })
         .await
