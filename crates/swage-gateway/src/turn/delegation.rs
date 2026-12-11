@@ -188,6 +188,9 @@ pub(super) async fn reauthorise_named_child_placement(
     }))
 }
 
+/// The owner of the worktree a delegated call works in, the same for each
+/// attempt at the call. The SHA-256 digest is an identifier and guards
+/// nothing, so it stays SHA-256.
 pub(crate) fn delegate_worktree_owner(sender_turn_id: Uuid, delegate_call_id: &str) -> Uuid {
     let mut digest = Sha256::new();
     digest.update(sender_turn_id.as_bytes());
