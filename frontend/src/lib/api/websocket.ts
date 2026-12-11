@@ -299,6 +299,7 @@ export function createWebSocketClient(
           socket.send(JSON.stringify({ type: "heartbeat" } satisfies ClientEvent));
           return;
         }
+        if (parsed.type === "attached") watchSilence(socket, parsed.silence_limit_ms);
         if (!ownershipConfirmed) {
           // A refused connection sends only already_connected and closes.
           // Any other frame comes from an admitted one, whose first is
@@ -306,7 +307,6 @@ export function createWebSocketClient(
           ownershipConfirmed = true;
           refusedRedialDelay = REFUSED_FIRST_REDIAL_MS;
           const sentMessages = takePendingFrames().some((frame) => frame.type === "send_message");
-          if (parsed.type === "attached") watchSilence(socket, parsed.silence_limit_ms);
           emitStatus("connected", undefined, sentMessages);
           if (ws !== socket) return;
         }

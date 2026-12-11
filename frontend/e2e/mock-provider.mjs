@@ -104,9 +104,32 @@ function hasToolResult(messages, id) {
 }
 
 // A turn of three rounds, text and a call in each of the first two: the
-// order they arrive in is the order a view must show.
-async function narratedRounds(response, messages, pause) {
+// order they arrive in is the order a view must show. When `gateId` is given,
+// round three writes `narrate-<gateId>-ready` and waits for `narrate-<gateId>`
+// before sending the closing passage so a test can verify the live replay of
+// rounds one and two before the turn completes.
+async function narratedRounds(response, messages, pause, gateId) {
   if (hasToolResult(messages, "narrated-second")) {
+    if (gateId && process.env.SWAGE_E2E_PROVIDER_REQUESTS) {
+      const dir = dirname(process.env.SWAGE_E2E_PROVIDER_REQUESTS);
+      const ready = join(dir, `narrate-${gateId}-ready`);
+      const gate = join(dir, `narrate-${gateId}`);
+      await appendFile(ready, "ready\n");
+      const deadline = performance.now() + 25_000;
+      while (!response.destroyed) {
+        try {
+          await access(gate);
+          break;
+        } catch (error) {
+          if (error.code !== "ENOENT" || performance.now() >= deadline) {
+            response.destroy();
+            console.error("Could not open the narrate fixture gate", error);
+            return;
+          }
+          await delay(25);
+        }
+      }
+    }
     await textResponse(response, ["Third passage, ", "after both calls."], pause);
   } else if (hasToolResult(messages, "narrated-first")) {
     await narratedToolResponse(
@@ -190,10 +213,10 @@ async function handle(request, response) {
   const asked = body.messages.findLastIndex((message) => message.role === "user"
     && (typeof message.content === "string" || message.content.some((block) => block.type === "text")));
   const askedText = JSON.stringify(body.messages[asked]?.content ?? "");
-  const narrated = /narrate (\d+)ms between calls/.exec(askedText);
+  const narrated = /narrate (\d+)ms between calls(?: gate ([a-z0-9-]+))?/.exec(askedText);
   const long = /write (\d+) sections(?: (\d+)ms apart)?/.exec(askedText);
   if (narrated) {
-    await narratedRounds(response, body.messages.slice(asked + 1), Number(narrated[1]));
+    await narratedRounds(response, body.messages.slice(asked + 1), Number(narrated[1]), narrated[2]);
   } else if (long) {
     await textResponse(response, sections(Number(long[1])), Number(long[2] ?? "1"));
   } else if (lastText === "accepted before disconnect") {

@@ -196,4 +196,32 @@ describe("a running turn sent again from its start", () => {
     expect(stream().isStreaming).toBe(false);
     expect(stream().parts).toEqual([]);
   });
+
+  it("adopts a new replayed turn instead of installing its output under a previous local turn", () => {
+    const { store, send, stream, messages } = openStore();
+    store.startTurn("First question");
+    send(attached(), { type: "turn_started", turn_id: "turn-1", thread_id: "thread-1", client_id: "local-1" });
+    send(token("Old turn."));
+
+    // Socket dropped; turn-1 finished and another tab started turn-2 on thread-2.
+    send(
+      attached("turn-2"),
+      { type: "turn_replay_started", turn_id: "turn-2" },
+      { type: "turn_started", turn_id: "turn-2", thread_id: "thread-2", client_id: "other-tab-2" },
+      token("New turn output."),
+      { type: "turn_replay_ended", turn_id: "turn-2" },
+    );
+
+    expect(stream().isStreaming).toBe(true);
+    expect(listed(stream().parts)).toEqual(["New turn output."]);
+
+    send({ type: "turn_complete", turn_id: "turn-2" });
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatchObject({
+      turn_id: "turn-2",
+      thread_id: "thread-2",
+      content: "New turn output.",
+      turn_state: "completed",
+    });
+  });
 });

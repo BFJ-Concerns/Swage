@@ -305,7 +305,7 @@ export function createStreamingStore(
      * its start: built here, beside what is drawn, and drawn in its place
      * once it is whole. Null outside a replay.
      */
-    replay: MessagePart[] | null;
+    replay: { turnId: string; parts: MessagePart[] } | null;
     pendingRequest?: {
       message: Parameters<ConversationStore["appendOptimisticUserMessage"]>[0] & { client_id: string };
       queued?: boolean;
@@ -453,7 +453,7 @@ export function createStreamingStore(
   function clearLiveOutput(stream: InternalStreamState): void {
     stream.stopRequestedStore.set(false);
     stream.partsStore.set([]);
-    if (stream.replay) stream.replay = [];
+    if (stream.replay) stream.replay = { turnId: stream.replay.turnId, parts: [] };
     stream.turnStartedAtStore.set(null);
     stream.providerRetryStore.set(null);
     dropTurnQuestions(stream, stream.runningTurnId);
@@ -462,7 +462,7 @@ export function createStreamingStore(
   // A turn's output goes to what is drawn, or, while the gateway sends the
   // turn again from its start, to the copy that will be drawn in its place.
   function writeOutput(stream: InternalStreamState, change: (parts: MessagePart[]) => MessagePart[]): void {
-    if (stream.replay) stream.replay = change(stream.replay);
+    if (stream.replay) stream.replay = { turnId: stream.replay.turnId, parts: change(stream.replay.parts) };
     else stream.partsStore.update(change);
   }
 
@@ -638,7 +638,7 @@ export function createStreamingStore(
       // A replay is whole at its closing frame, or at the frame that ends
       // its turn where the turn ended first: the output it built is drawn.
       if (stream.replay && endsReplay.has(event.type)) {
-        stream.partsStore.set(stream.replay);
+        stream.partsStore.set(stream.replay.parts);
         stream.replay = null;
       }
       switch (event.type) {
@@ -662,7 +662,12 @@ export function createStreamingStore(
         case "turn_replay_started":
           // The frames that follow are the running turn from its start.
           // What is drawn of it stays until all of them are read.
-          stream.replay = [];
+          stream.replay = { turnId: event.turn_id, parts: [] };
+          // If the replayed turn is a different turn from one whose record was
+          // already recovered, stop suppressing its tokens and tool frames.
+          if (stream.recoveredTurnId && stream.recoveredTurnId !== event.turn_id) {
+            stream.recoveredTurnId = undefined;
+          }
           break;
 
         case "turn_replay_ended":
@@ -946,7 +951,16 @@ export function createStreamingStore(
               options?.conversationStore?.appendOptimisticUserMessage(message, ownerId);
             }
           }
-          if (stream.pendingRequest && stream.pendingRequest.message.client_id !== event.client_id) break;
+          if (stream.pendingRequest && stream.pendingRequest.message.client_id !== event.client_id) {
+            // During a replay, the gateway authoritatively names the turn that
+            // is running now: a stale local pending request for an earlier turn
+            // must yield so the new turn's output is not installed under it.
+            if (stream.replay?.turnId === event.turn_id) {
+              stream.pendingRequest = undefined;
+            } else {
+              break;
+            }
+          }
           stream.recoveredTurnId = undefined;
           if (stream.runningTurnId !== event.turn_id) {
             clearLiveOutput(stream);

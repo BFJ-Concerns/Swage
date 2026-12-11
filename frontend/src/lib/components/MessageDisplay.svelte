@@ -106,7 +106,7 @@
 </script>
 
 <script lang="ts">
-  import { tick } from "svelte";
+  import { setContext, tick } from "svelte";
   import { on } from "svelte/events";
 
   import type { ConversationStore } from "../stores/conversations";
@@ -119,8 +119,15 @@
   import type { MessageView } from "../types";
   import { callsOf, drawingOf, endingOnPassage, nestCalls, type DrawnPart } from "../message-parts";
   import StreamedPassage from "./StreamedPassage.svelte";
-  import ToolCallDisplay from "./ToolCallDisplay.svelte";
+  import ToolCallDisplay, {
+    TOOL_CALL_OPEN_CONTEXT,
+    type ToolCallOpenState,
+  } from "./ToolCallDisplay.svelte";
   import ReplyControls from "./ReplyControls.svelte";
+
+  // Keep tool-card details open across the live-to-recorded settlement
+  // transition when the component remounts in the history list.
+  setContext(TOOL_CALL_OPEN_CONTEXT, new Map<string, ToolCallOpenState>());
   import { listReplyControls, type AvailableReplyControl } from "../api/plugins";
   import type { StartedReply } from "../protocol/StartedReply";
   import TurnContextInspectorTrigger from "./TurnContextInspectorTrigger.svelte";

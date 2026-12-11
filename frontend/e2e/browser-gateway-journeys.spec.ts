@@ -392,38 +392,65 @@ test("draws a running turn so far on a page refreshed part-way through it, which
 });
 
 test("catches up a turn whose connection dropped part-way through it", async ({ page }) => {
+  const gateId = `drop-${Date.now()}`;
+  const readyFile = join(process.env.SWAGE_E2E_INVOCATION_DIR!, `narrate-${gateId}-ready`);
+  const gateFile = join(process.env.SWAGE_E2E_INVOCATION_DIR!, `narrate-${gateId}`);
   let openingSocket: WebSocketRoute | undefined;
   const reconnect = await holdReconnect(page, (socket, gateway) => {
     openingSocket = socket;
     socket.onMessage((message) => gateway.send(message));
   });
-  await send(page, "narrate 1200ms between calls");
+  await send(page, `narrate 150ms between calls gate ${gateId}`);
   await expect(page.getByText("First passage, before any call.")).toBeVisible();
 
-  // The second passage and its call arrive while no socket is open.
+  // Drop the socket and wait until the gateway has completed the second round
+  // while no socket is open, holding the third round behind `gateFile`.
   await openingSocket!.close({ code: 4000, reason: "E2E connection interruption" });
+  await expect.poll(async () => {
+    try { await access(readyFile); return true; } catch { return false; }
+  }, { timeout: 15_000 }).toBe(true);
+
   await reconnect();
   await expect(page.getByText("Reconnecting")).not.toBeVisible();
 
+  // The replayed parts must appear in the live running reply (Stop still
+  // visible) before the closing passage is released.
+  await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
+  await expect.poll(async () => drawnReply(page)).toEqual(narrated.slice(0, 4));
+  await expect(page.locator(".message.assistant.streaming")).toBeVisible();
+
+  await writeFile(gateFile, "release");
   const seen = await watchReply(page);
-  // What was drawn before the drop stayed, and nothing was drawn twice.
   for (const drawn of seen) expect(isStartOf(drawn, narrated), JSON.stringify(drawn)).toBe(true);
   expect(seen.every((drawn) => drawn.length > 0)).toBe(true);
   expect(seen.at(-1)).toEqual(narrated);
 });
 
 test("opens a running conversation in a second tab once the tab holding it closes", async ({ page, context }) => {
-  await send(page, "narrate 1500ms between calls");
+  const gateId = `second-${Date.now()}`;
+  const readyFile = join(process.env.SWAGE_E2E_INVOCATION_DIR!, `narrate-${gateId}-ready`);
+  const gateFile = join(process.env.SWAGE_E2E_INVOCATION_DIR!, `narrate-${gateId}`);
+  await send(page, `narrate 150ms between calls gate ${gateId}`);
   await expect(page.getByText("First passage,")).toBeVisible();
 
   const second = await context.newPage();
   await second.goto(new URL(page.url()).pathname);
   await expect(second.getByText("This conversation is open in another tab. It opens here once that tab closes.")).toBeVisible();
 
+  // Hold the closing passage so the second tab must catch up via live replay
+  // rather than reading a completed record.
+  await expect.poll(async () => {
+    try { await access(readyFile); return true; } catch { return false; }
+  }, { timeout: 15_000 }).toBe(true);
+
   await page.close();
   // The second tab is admitted without being asked, and is sent the turn
   // from its start while it still runs.
-  await expect.poll(async () => (await drawnReply(second)).slice(0, 2), { timeout: 15_000 }).toEqual(narrated.slice(0, 2));
+  await expect.poll(async () => drawnReply(second), { timeout: 15_000 }).toEqual(narrated.slice(0, 4));
+  await expect(second.locator(".message.assistant.streaming")).toBeVisible();
+  await expect(second.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
+
+  await writeFile(gateFile, "release");
   const seen = await watchReply(second);
   for (const drawn of seen) expect(isStartOf(drawn, narrated), JSON.stringify(drawn)).toBe(true);
   expect(seen.at(-1)).toEqual(narrated);

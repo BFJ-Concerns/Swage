@@ -1355,6 +1355,58 @@ describe("a reply drawn in the order it happened", () => {
     expect(lines(".message.assistant")).toEqual([]);
   });
 
+  it("keeps a tool call's opened details open when the reply settles", async () => {
+    const { tick } = await import("svelte");
+    const { writable } = await import("svelte/store");
+    const callPart = call("call-keep-open", { status: "success" });
+    const partsStore = writable<MessagePart[]>([passage("Reading."), callPart]);
+    const isStreamingStore = writable(true);
+    const messages = writable<MessageView[]>([]);
+    const conv = {
+      get activeConversation() {
+        let current: MessageView[] = [];
+        messages.subscribe((v) => { current = v; })();
+        return {
+          id: "conv-1", topic_id: "t-1", agent_id: "a-1", agent_display_name: "Agent",
+          root_thread_id: "thread-1", active_thread_id: "thread-1",
+          messages: current, queued: [], branches: [],
+        };
+      },
+      subscribe: messages.subscribe,
+    };
+    const stream = {
+      ...makeStreamingStore([], true, null, "", [passage("Reading."), callPart]),
+      partsStore,
+      isStreamingStore,
+    };
+    // Mount with reactive store so settlement happens in-place inside one MessageDisplay.
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const mounted = mount(MessageDisplay, {
+      target: host,
+      props: {
+        store: conv as never,
+        streamingStore: stream as never,
+      },
+    });
+    const details = host.querySelector<HTMLDetailsElement>(".message.streaming details.tool-arguments")!;
+    expect(details).not.toBeNull();
+    details.open = true;
+    details.dispatchEvent(new Event("toggle"));
+
+    // Settle the reply: move parts to history and clear live parts.
+    messages.set([{ ...makeAssistantMessage("Reading."), id: "recorded-1", parts: [passage("Reading."), callPart] }]);
+    partsStore.set([]);
+    isStreamingStore.set(false);
+    await tick();
+
+    const settledDetails = host.querySelector<HTMLDetailsElement>(".message.assistant details.tool-arguments")!;
+    expect(settledDetails).not.toBeNull();
+    expect(settledDetails.open).toBe(true);
+    unmount(mounted);
+    host.remove();
+  });
+
   it("says how a reply's turn ended after its last call", () => {
     mountWith(
       [{
