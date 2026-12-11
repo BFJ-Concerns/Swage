@@ -1142,6 +1142,19 @@ pub const CANCELLED_TOOL_STATUS: &str = "cancelled";
 /// dropping a future does not establish that external effects stopped.
 pub const CANCELLED_TOOL_RESULT: &str = "tool call was cancelled when its turn was stopped";
 
+/// The result a call cut short before it returned settles with: `settlement`,
+/// which says why it has no result of its own, then what the call had
+/// reported doing by then, where it reported anything.
+pub fn cut_short_result(settlement: &str, progress: Option<&str>) -> String {
+    match progress
+        .map(str::trim)
+        .filter(|account| !account.is_empty())
+    {
+        Some(account) => format!("{settlement}. What it had done by then: {account}"),
+        None => settlement.to_owned(),
+    }
+}
+
 /// Status for a call that ran but whose result could not be recorded.
 pub const TOOL_RESULT_UNAVAILABLE_STATUS: &str = "result_unavailable";
 

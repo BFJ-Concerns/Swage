@@ -583,10 +583,12 @@ async fn a_cancelled_browser_call_keeps_the_action_that_landed_on_the_page() {
         .iter()
         .find(|tool| tool.name() == "browser_act")
         .unwrap();
-    let mut base = swage_tool::context::MockToolContext::new("agent", session.id.to_string());
-    base.working_directory = temp.path().to_owned();
-    base.call_id = Some("submit-form".into());
-    base.turn_id = Some(uuid::Uuid::new_v4());
+    // The agent's context for the call, which the agent settles a call
+    // cut short from.
+    let base =
+        swage_agent::context::AgentToolContext::new("agent", session.id.to_string(), temp.path())
+            .with_call_id("submit-form")
+            .with_turn_id(uuid::Uuid::new_v4());
     let (ws, _) = tokio::sync::mpsc::unbounded_channel();
     let ctx = swage_gateway::tool_executor::GatewayToolContext::new(&base, ws, storage.clone());
 
@@ -645,6 +647,20 @@ async fn a_cancelled_browser_call_keeps_the_action_that_landed_on_the_page() {
     );
     assert!(event.metadata["artifacts"]["full_snapshot"].is_null());
     assert_eq!(fixture.landed(), 1);
+    // The call's own account of what it did, which its cut-short result
+    // carries into the conversation, names the target and the landing.
+    let account = base
+        .progress
+        .account()
+        .expect("the cut-short click reports");
+    assert!(
+        account.starts_with(&format!(
+            "clicked button \"Send\" on {}; the browser then reached ",
+            fixture.url("/form")
+        )),
+        "{account}"
+    );
+    assert!(account.contains("localhost"), "{account}");
 
     let navigate = tools
         .iter()
@@ -1447,6 +1463,13 @@ async fn browser_act_clicks_selects_and_submits_typed_text() {
             .as_str()
             .is_some_and(|path| temp.path().join(path).is_file()),
         "click should return a screenshot artefact: {clicked}"
+    );
+    assert!(
+        clicked["output"]
+            .as_str()
+            .unwrap()
+            .starts_with("clicked button \"Show title\"\n"),
+        "the result names what was clicked: {clicked}"
     );
     let menu = extract_ref_for_name(clicked["output"].as_str().unwrap(), "Title")
         .expect("click revealed the title menu");

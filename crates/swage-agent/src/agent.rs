@@ -3699,39 +3699,43 @@ impl Agent {
         let mut ctx = ctx.clone();
         ctx.questions = (!approval_scope.unattended && !approval_scope.bypasses_permissions)
             .then_some(questions);
-        let dispatch = async {
-            if reviewed {
-                dispatcher
-                    .dispatch_approved(
-                        &action.name,
-                        action.arguments.clone(),
-                        &ctx,
-                        &self.config.agent_id,
-                    )
-                    .await
-            } else {
-                dispatcher
-                    .dispatch(
-                        &action.name,
-                        action.arguments.clone(),
-                        &ctx,
-                        &self.config.agent_id,
-                    )
-                    .await
-            }
-        };
-        tokio::pin!(dispatch);
-        loop {
-            tokio::select! {
-                result = &mut dispatch => return Ok(result),
-                _ = cancel_token.cancelled() => break,
-                Some(request) = requests.recv() => {
-                    match self.answer_tool_question(request, execution, event_tx, cancel_token, approval_scope).await {
-                        Err(AgentError::Cancelled) if cancel_token.is_cancelled() => break,
-                        result => result?,
+        {
+            let dispatch = async {
+                if reviewed {
+                    dispatcher
+                        .dispatch_approved(
+                            &action.name,
+                            action.arguments.clone(),
+                            &ctx,
+                            &self.config.agent_id,
+                        )
+                        .await
+                } else {
+                    dispatcher
+                        .dispatch(
+                            &action.name,
+                            action.arguments.clone(),
+                            &ctx,
+                            &self.config.agent_id,
+                        )
+                        .await
+                }
+            };
+            tokio::pin!(dispatch);
+            loop {
+                tokio::select! {
+                    result = &mut dispatch => return Ok(result),
+                    _ = cancel_token.cancelled() => break,
+                    Some(request) = requests.recv() => {
+                        match self.answer_tool_question(request, execution, event_tx, cancel_token, approval_scope).await {
+                            Err(AgentError::Cancelled) if cancel_token.is_cancelled() => break,
+                            result => result?,
+                        }
                     }
                 }
             }
+            // The dispatch is dropped here, before the call is settled, so
+            // whatever the tool reports as it unwinds is in the account below.
         }
         // The turn's ending is recorded by whoever holds its partial reply,
         // once that reply is saved (`process_turn_streaming`'s stop arm).
@@ -3745,7 +3749,9 @@ impl Agent {
             &call.arguments,
             &execution_outcome,
         ));
-        let (result, status) = self.stopped_call_settlement(execution.turn_id).await;
+        let (settlement, status) = self.stopped_call_settlement(execution.turn_id).await;
+        let result =
+            &swage_storage::store::cut_short_result(settlement, ctx.progress.account().as_deref());
         if let Some(record_id) = ctx.tool_call_record_id {
             let model_result = swage_core::compact_tool_result_for_model_with_reference(
                 result,

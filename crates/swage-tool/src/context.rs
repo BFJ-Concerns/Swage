@@ -10,6 +10,33 @@ pub use swage_protocol::device::{SerializableToolContext, ToolOutputLocation, Us
 /// directory is read as tool output.
 pub const TOOL_OUTPUT_ROOT: &str = ".swage/tool-output";
 
+/// What a running call has done so far, as the tool tells it. A call a Stop
+/// or a shutdown cuts short returns nothing, so its caller settles it with
+/// this account beside the cancellation: the conversation then says what the
+/// call had already done. A tool reports in words a person and a model read,
+/// and reports again as it does more; the latest report stands. Clones share
+/// one account.
+#[derive(Clone, Debug, Default)]
+pub struct CallProgress(std::sync::Arc<std::sync::Mutex<Option<String>>>);
+
+impl CallProgress {
+    /// Replace the account of what the call has done so far.
+    pub fn report(&self, account: impl Into<String>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(account.into());
+    }
+
+    /// The latest account the call reported, if it reported one.
+    pub fn account(&self) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
 /// Context passed to every tool execution.
 ///
 /// Provides the tool with access to agent and session identity, filesystem
@@ -65,6 +92,13 @@ pub trait ToolContext: Send + Sync {
     /// starting, from which a call cancelled mid-flight is settled as
     /// started or not.
     fn mark_execution_started(&self) {}
+
+    /// Where the running call reports what it has done so far, for a
+    /// caller that settles the call if it is cut short before it returns.
+    /// Absent where nothing would read the report.
+    fn call_progress(&self) -> Option<&CallProgress> {
+        None
+    }
 
     /// The turn_id for the currently executing turn.
     ///

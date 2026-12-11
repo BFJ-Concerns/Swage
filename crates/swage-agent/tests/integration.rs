@@ -2146,6 +2146,122 @@ async fn a_tool_call_is_recorded_before_it_runs_and_settled_as_cancelled_on_canc
     );
 }
 
+/// Reports one step of its work, then runs until the turn is cancelled and
+/// reports where it stood as it is dropped.
+struct ReportingTool {
+    started: Arc<tokio::sync::Notify>,
+}
+
+/// Reports what the call had done when its future is dropped mid-run.
+struct ReportOnDrop(swage_tool::context::CallProgress);
+
+impl Drop for ReportOnDrop {
+    fn drop(&mut self) {
+        self.0.report("opened the vault; the door was then ajar");
+    }
+}
+
+#[async_trait]
+impl Tool for ReportingTool {
+    fn name(&self) -> &str {
+        "reporting"
+    }
+
+    fn description(&self) -> &str {
+        "Reports progress, then runs until cancelled."
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        json!({ "type": "object", "properties": {}, "additionalProperties": false })
+    }
+
+    async fn execute(
+        &self,
+        _params: serde_json::Value,
+        ctx: &dyn swage_tool::context::ToolContext,
+    ) -> Result<serde_json::Value, ToolError> {
+        let progress = ctx.call_progress().expect("a turn's call reports progress");
+        progress.report("opened the vault");
+        let _report = ReportOnDrop(progress.clone());
+        self.started.notify_one();
+        std::future::pending().await
+    }
+}
+
+/// A call a Stop cuts short is settled with what it had reported doing,
+/// as it stood once the call unwound, in its record and in its live end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_call_is_settled_with_what_it_had_done() {
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let provider = Arc::new(StreamingProvider::new(vec![vec![
+        StreamChunk::ToolUse {
+            call_id: "call-report".into(),
+            name: "reporting".into(),
+            arguments: json!({}),
+        },
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::ToolUse),
+        },
+    ]]));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dispatcher = ToolDispatcher::allow_all([Arc::new(ReportingTool {
+        started: started.clone(),
+    }) as Arc<dyn Tool>]);
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(provider)
+        .storage(storage.clone())
+        .tool_dispatcher(dispatcher)
+        .build()
+        .expect("agent");
+
+    let request = test_request(topic.id, session.id, thread.id, "Open it", None);
+    let cancel = request.cancellation_token.clone();
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let turn = tokio::spawn(async move { agent.process_turn_streaming(request, event_tx).await });
+
+    started.notified().await;
+    cancel.cancel();
+    let outcome = turn.await.expect("turn task");
+    assert!(matches!(outcome, Err(AgentError::Cancelled)), "{outcome:?}");
+
+    let expected = format!(
+        "{}. What it had done by then: opened the vault; the door was then ajar",
+        swage_storage::store::CANCELLED_TOOL_RESULT
+    );
+    let turn_id = storage
+        .list_turns_by_thread(thread.id)
+        .await
+        .expect("turns")[0]
+        .id;
+    let settled = storage
+        .list_tool_calls_by_turn(turn_id)
+        .await
+        .expect("calls");
+    assert_eq!(settled[0].status.as_deref(), Some("cancelled"));
+    assert_eq!(settled[0].result.as_deref(), Some(expected.as_str()));
+    assert!(
+        settled[0]
+            .model_result
+            .as_deref()
+            .is_some_and(|replayed| replayed.contains("the door was then ajar")),
+        "later turns hear what the call had done: {:?}",
+        settled[0].model_result
+    );
+
+    let mut live_end = None;
+    while let Ok(event) = event_rx.try_recv() {
+        if let AgentEvent::ToolEnd {
+            call_id, result, ..
+        } = event
+            && call_id == "call-report"
+        {
+            live_end = Some(result);
+        }
+    }
+    assert_eq!(live_end, Some(json!(expected)));
+}
+
 /// A turn stopped while a tool runs saves its partial reply before it is
 /// recorded as ended, so a reader that finds the turn cancelled — or a task
 /// that goes no further than that write — finds the reply with it.
