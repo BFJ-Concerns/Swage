@@ -32,11 +32,11 @@ pub(crate) fn child_of_current() -> CancellationToken {
 }
 
 /// The token of the call running on this task, if any.
-pub(crate) fn current() -> Option<CancellationToken> {
+pub fn current() -> Option<CancellationToken> {
     WITHDRAWN.try_with(Clone::clone).ok()
 }
 
 /// Run `future` as the call `token` withdraws.
-pub(crate) async fn within<F: Future>(token: CancellationToken, future: F) -> F::Output {
+pub async fn within<F: Future>(token: CancellationToken, future: F) -> F::Output {
     WITHDRAWN.scope(token, future).await
 }

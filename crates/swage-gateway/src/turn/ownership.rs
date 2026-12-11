@@ -336,13 +336,22 @@ impl TurnClaim {
         self.session.id
     }
 
-    pub fn start(mut self, turn_id: Uuid, token: CancellationToken) -> OwnedTurn {
+    pub fn start(self, turn_id: Uuid, token: CancellationToken) -> OwnedTurn {
+        let withdrawal = token.child_token();
+        self.start_with_withdrawal(turn_id, token, withdrawal)
+    }
+
+    pub fn start_with_withdrawal(
+        mut self,
+        turn_id: Uuid,
+        token: CancellationToken,
+        withdrawal: CancellationToken,
+    ) -> OwnedTurn {
         self.session
             .stopped
             .lock()
             .expect("stopped sessions poisoned")
             .remove(&self.session.id);
-        let withdrawal = token.child_token();
         *self.slot = Slot::Running {
             turn_id,
             token: token.clone(),

@@ -1883,8 +1883,18 @@ impl Agent {
             session_id: request.execution.session_id,
             turn_id: request.existing_turn_id,
         };
+        let withdrawal = request
+            .provider_withdrawal
+            .clone()
+            .unwrap_or_else(|| request.cancellation_token.clone());
         swage_provider::attribution::COMPLETION_ATTRIBUTION
-            .scope(attribution, self.run_turn_streaming(request, event_tx))
+            .scope(
+                attribution,
+                swage_provider::withdrawal::within(
+                    withdrawal,
+                    self.run_turn_streaming(request, event_tx),
+                ),
+            )
             .await
     }
 

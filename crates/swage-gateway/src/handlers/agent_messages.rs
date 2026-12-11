@@ -353,29 +353,39 @@ async fn execute_external_delegate_message(
     };
 
     let cancel = tokio_util::sync::CancellationToken::new();
+    let withdrawal = cancel.child_token();
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-    let execution = executor.execute_delegation(
-        &delegate_msg,
-        sender_turn_id,
-        None,
-        topic_id,
-        target_agent_config,
-        target_context_transfer_config,
-        None,
-        serde_json::json!({}),
-        swage_storage::SessionRuntime {
-            dispatch_bounds: bounds,
-            ..Default::default()
-        },
-        cancel.clone(),
-        Some(started_tx),
-        None,
-        None,
-        effort,
+    let execution = swage_provider::withdrawal::within(
+        withdrawal.clone(),
+        executor.execute_delegation(
+            &delegate_msg,
+            sender_turn_id,
+            None,
+            topic_id,
+            target_agent_config,
+            target_context_transfer_config,
+            None,
+            serde_json::json!({}),
+            swage_storage::SessionRuntime {
+                dispatch_bounds: bounds,
+                ..Default::default()
+            },
+            cancel.clone(),
+            Some(started_tx),
+            None,
+            None,
+            effort,
+        ),
     );
-    let result =
-        crate::turn::track_delegated_session(&state, cancel, started_rx, None, Box::pin(execution))
-            .await;
+    let result = crate::turn::track_delegated_session(
+        &state,
+        cancel,
+        withdrawal,
+        started_rx,
+        None,
+        Box::pin(execution),
+    )
+    .await;
 
     crate::turn::shutdown_sandbox_guard(
         &dispatcher_build.sandbox_guard,

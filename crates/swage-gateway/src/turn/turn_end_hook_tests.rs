@@ -446,6 +446,7 @@ async fn drop_registered_child(
             super::delegation::track_delegated_session(
                 &state,
                 tokio_util::sync::CancellationToken::new(),
+                tokio_util::sync::CancellationToken::new(),
                 started_rx,
                 None,
                 execution,
