@@ -255,13 +255,30 @@ fn is_quoteless_document(value: &serde_json::Value) -> bool {
 }
 
 /// Whether any proper descendant of `value` equals one of `secrets` (or, when
-/// a quoteless document secret is registered, whether a string descendant
-/// contains `{` or `[` and could hold one raw).
+/// a quoteless document secret is registered, whether a string or object-key
+/// descendant contains `{` or `[` and could hold one raw).
 fn has_nested_document_match(
     value: &serde_json::Value,
     secrets: &[serde_json::Value],
     may_embed_in_string: bool,
 ) -> bool {
+    fn has_child_match(
+        node: &serde_json::Value,
+        secrets: &[serde_json::Value],
+        may_embed_in_string: bool,
+    ) -> bool {
+        match node {
+            serde_json::Value::Array(items) => items
+                .iter()
+                .any(|item| visit(item, secrets, may_embed_in_string)),
+            serde_json::Value::Object(map) => map.iter().any(|(key, item)| {
+                (may_embed_in_string && key.contains(['{', '[']))
+                    || visit(item, secrets, may_embed_in_string)
+            }),
+            _ => false,
+        }
+    }
+
     fn visit(
         node: &serde_json::Value,
         secrets: &[serde_json::Value],
@@ -271,26 +288,12 @@ fn has_nested_document_match(
             return true;
         }
         match node {
-            serde_json::Value::Array(items) => items
-                .iter()
-                .any(|item| visit(item, secrets, may_embed_in_string)),
-            serde_json::Value::Object(map) => map
-                .values()
-                .any(|item| visit(item, secrets, may_embed_in_string)),
             serde_json::Value::String(text) if may_embed_in_string => text.contains(['{', '[']),
-            _ => false,
+            _ => has_child_match(node, secrets, may_embed_in_string),
         }
     }
 
-    match value {
-        serde_json::Value::Array(items) => items
-            .iter()
-            .any(|item| visit(item, secrets, may_embed_in_string)),
-        serde_json::Value::Object(map) => map
-            .values()
-            .any(|item| visit(item, secrets, may_embed_in_string)),
-        _ => false,
-    }
+    has_child_match(value, secrets, may_embed_in_string)
 }
 
 /// One decoding pass, with the byte offsets that the pass changed. A
@@ -1278,5 +1281,16 @@ mod tests {
         let mut in_string = r#"outer {"s": "val [1, 2, 3] end"}"#.to_string();
         assert!(mask_record_text(&mut in_string, &values));
         assert_eq!(in_string, r#"outer {"s": "val [REDACTED_SECRET] end"}"#);
+
+        let mut in_key = r#"prefix {"[1, 2, 3]":true}"#.to_string();
+        assert!(mask_record_text(&mut in_key, &values));
+        assert_eq!(in_key, r#"prefix {"[REDACTED_SECRET]":true}"#);
+
+        let mut in_nested_key = r#"prefix {"outer": {"[1, 2, 3]": true}}"#.to_string();
+        assert!(mask_record_text(&mut in_nested_key, &values));
+        assert_eq!(
+            in_nested_key,
+            r#"prefix {"outer": {"[REDACTED_SECRET]": true}}"#
+        );
     }
 }
