@@ -160,9 +160,10 @@ impl RunningTurn {
         if let (Some(ServerEvent::Token { content: kept }), ServerEvent::Token { content }) =
             (self.frames.last_mut(), event)
         {
+            let prev_len = kept.len();
             kept.push_str(content);
             if !secrets.is_empty() {
-                swage_core::secret_masking::mask_record_text(kept, secrets);
+                mask_joined_token(kept, prev_len, secrets);
             }
             return;
         }
@@ -217,6 +218,34 @@ impl RunningTurn {
             | ServerEvent::Cancelled { turn_id } => *turn_id == self.turn_id,
             _ => false,
         }
+    }
+}
+
+fn mask_joined_token(kept: &mut String, prev_len: usize, secrets: &[String]) {
+    // Both `kept[..prev_len]` and the incoming delta `kept[prev_len..]` have
+    // already been masked individually; only a match spanning `prev_len` can
+    // be newly formed. Scan a bounded overlap window for ordinary prose so
+    // streaming a long reply stays O(token + max_secret) instead of O(N^2).
+    let max_overlap = secrets
+        .iter()
+        .map(|secret| secret.len().saturating_mul(6))
+        .max()
+        .unwrap_or(0);
+    let window_start = kept.floor_char_boundary(prev_len.saturating_sub(max_overlap));
+    let delta = &kept[prev_len..];
+    let has_json_secret = secrets
+        .iter()
+        .any(|secret| secret.trim_start().starts_with(['{', '[']));
+    let needs_full = kept.trim_start().starts_with(['{', '['])
+        || (has_json_secret && delta.contains(['}', ']']))
+        || (window_start > 0 && kept[window_start..].contains(['%', '+']));
+    if needs_full {
+        swage_core::secret_masking::mask_record_text(kept, secrets);
+        return;
+    }
+    let mut tail = kept[window_start..].to_owned();
+    if swage_core::secret_masking::mask_record_text(&mut tail, secrets) {
+        kept.replace_range(window_start.., &tail);
     }
 }
 
@@ -1360,6 +1389,40 @@ mod tests {
             &turn.frames[4],
             ServerEvent::Token { content } if content == "After."
         ));
+    }
+
+    #[test]
+    fn running_turn_masks_split_secrets_without_quadratic_rescanning() {
+        let mut turn = RunningTurn::new(Uuid::new_v4());
+        let secrets = vec!["secret-canary-42".to_string()];
+
+        for _ in 0..200 {
+            turn.keep(
+                &ServerEvent::Token {
+                    content: "ordinary prose token ".into(),
+                },
+                &secrets,
+            );
+        }
+        turn.keep(
+            &ServerEvent::Token {
+                content: "before secret-".into(),
+            },
+            &secrets,
+        );
+        turn.keep(
+            &ServerEvent::Token {
+                content: "canary-42 after".into(),
+            },
+            &secrets,
+        );
+
+        assert_eq!(turn.frames.len(), 1);
+        let ServerEvent::Token { content } = &turn.frames[0] else {
+            panic!("expected coalesced token frame");
+        };
+        assert!(!content.contains("secret-canary-42"));
+        assert!(content.ends_with("before [REDACTED_SECRET] after"));
     }
 }
 

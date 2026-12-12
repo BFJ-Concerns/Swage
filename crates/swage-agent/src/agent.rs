@@ -3040,6 +3040,22 @@ impl Agent {
                 });
             }
         };
+        // Plain reasoning deltas arrive token-by-token from streaming providers;
+        // coalesce them into one event per round (or attempt) so downstream
+        // snapshot persistence does not rewrite the context record per token.
+        let mut pending_reasoning = String::new();
+        let flush_reasoning = |pending: &mut String| {
+            if !pending.is_empty() {
+                let _ = event_tx.send(AgentEvent::ProviderReasoningCaptured {
+                    turn_id: execution.turn_id,
+                    round,
+                    content: std::mem::take(pending),
+                    details: None,
+                });
+            }
+        };
+        let mut tokens_dirty = false;
+        let mut last_tokens_flush: Option<std::time::Instant> = None;
         let mut active_attempt: Option<swage_core::ProviderAttemptRecord> = None;
         // Whether the open attempt's request has left, where its adapter
         // says: `Some(false)` from when it is ready until it leaves.
@@ -3055,7 +3071,18 @@ impl Agent {
                     let settled_attempt = active_attempt.take()
                         .map(|record| settle_attempt_on_stop(&mut stream, record, attempt_departure.take()));
                     drop(stream);
+                    flush_reasoning(&mut pending_reasoning);
                     record_witness(&mut latest_witness);
+                    if tokens_dirty {
+                        let _ = self
+                            .storage
+                            .update_tokens(
+                                execution.turn_id,
+                                (*total_input_tokens).into(),
+                                (*total_output_tokens).into(),
+                            )
+                            .await;
+                    }
                     if let Some(record) = settled_attempt {
                         let _ = event_tx.send(AgentEvent::ProviderAttempt { turn_id: execution.turn_id, record });
                     }
@@ -3082,7 +3109,17 @@ impl Agent {
                     }
                     match chunk {
                         Some(StreamChunk::Done { finish_reason: Some(swage_core::FinishReason::Refusal) }) => {
+                            flush_reasoning(&mut pending_reasoning);
                             record_witness(&mut latest_witness);
+                            if tokens_dirty {
+                                self.storage
+                                    .update_tokens(
+                                        execution.turn_id,
+                                        (*total_input_tokens).into(),
+                                        (*total_output_tokens).into(),
+                                    )
+                                    .await?;
+                            }
                             self.persist_terminal_response(execution, &format!("{accumulated_prefix}{text}"), reply_events).await?;
                             let reason = provider_stop_reason.as_deref().map_or_else(
                                 || "The model refused this request.".to_owned(),
@@ -3124,25 +3161,41 @@ impl Agent {
                         // for a Stop.
                         Some(StreamChunk::HeldReplyText { .. }) => {}
                         Some(StreamChunk::Reasoning { content, details }) => {
-                            let _ = event_tx.send(AgentEvent::ProviderReasoningCaptured {
-                                turn_id: execution.turn_id,
-                                round,
-                                content: content.clone(),
-                                details: details.clone(),
-                            });
+                            if details.is_none() {
+                                pending_reasoning.push_str(&content);
+                            } else {
+                                flush_reasoning(&mut pending_reasoning);
+                                let _ = event_tx.send(AgentEvent::ProviderReasoningCaptured {
+                                    turn_id: execution.turn_id,
+                                    round,
+                                    content,
+                                    details,
+                                });
+                            }
                         }
                         Some(StreamChunk::NativeReasoning(kept)) => native_reasoning.push(kept),
                         Some(StreamChunk::Usage(usage)) => {
                             *usage_reported = true;
                             *total_input_tokens += usage.input_tokens;
                             *total_output_tokens += usage.output_tokens;
-                            // Stored as reported, so a turn that ends on Stop or
-                            // a failed round keeps what it has already spent.
-                            self.storage.update_tokens(
-                                execution.turn_id,
-                                (*total_input_tokens).into(),
-                                (*total_output_tokens).into(),
-                            ).await?;
+                            // Persist the first report immediately and coalesce
+                            // rapid per-chunk updates from streaming-usage
+                            // providers (flushing any remainder on round exit).
+                            if last_tokens_flush
+                                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(500))
+                            {
+                                self.storage
+                                    .update_tokens(
+                                        execution.turn_id,
+                                        (*total_input_tokens).into(),
+                                        (*total_output_tokens).into(),
+                                    )
+                                    .await?;
+                                last_tokens_flush = Some(std::time::Instant::now());
+                                tokens_dirty = false;
+                            } else {
+                                tokens_dirty = true;
+                            }
                         }
                         Some(StreamChunk::ProviderResponseWitness(witness)) => {
                             provider_stop_reason = witness.stop_reason.clone();
@@ -3152,6 +3205,7 @@ impl Agent {
                             record.round = round;
                             active_attempt = if record.ended_at_ms.is_none() {
                                 if active_attempt.as_ref().is_none_or(|previous| previous.id != record.id) {
+                                    flush_reasoning(&mut pending_reasoning);
                                     record_witness(&mut latest_witness);
                                     provider_stop_reason = None;
                                     attempt_departure = None;
@@ -3198,7 +3252,18 @@ impl Agent {
                             | StreamChunk::ProviderRedirected { message }
                             | StreamChunk::ProviderCallStopped { message, .. },
                         ) => {
+                            flush_reasoning(&mut pending_reasoning);
                             record_witness(&mut latest_witness);
+                            if tokens_dirty {
+                                let _ = self
+                                    .storage
+                                    .update_tokens(
+                                        execution.turn_id,
+                                        (*total_input_tokens).into(),
+                                        (*total_output_tokens).into(),
+                                    )
+                                    .await;
+                            }
                             let persisted = self.persist_terminal_response(
                                 execution,
                                 &format!("{accumulated_prefix}{text}"),
@@ -3229,7 +3294,17 @@ impl Agent {
                             return Err(failure);
                         }
                         Some(StreamChunk::ProviderAnomaly { message }) => {
+                            flush_reasoning(&mut pending_reasoning);
                             record_witness(&mut latest_witness);
+                            if tokens_dirty {
+                                self.storage
+                                    .update_tokens(
+                                        execution.turn_id,
+                                        (*total_input_tokens).into(),
+                                        (*total_output_tokens).into(),
+                                    )
+                                    .await?;
+                            }
                             self.persist_terminal_response(execution, &format!("{accumulated_prefix}{text}"), reply_events).await?;
                             let failure = AgentError::ProviderFailed(
                                 swage_core::ProviderError::ProviderAnomaly(message.clone()),
@@ -3258,7 +3333,17 @@ impl Agent {
             }
         }
 
+        flush_reasoning(&mut pending_reasoning);
         record_witness(&mut latest_witness);
+        if tokens_dirty {
+            self.storage
+                .update_tokens(
+                    execution.turn_id,
+                    (*total_input_tokens).into(),
+                    (*total_output_tokens).into(),
+                )
+                .await?;
+        }
         let _ = event_tx.send(AgentEvent::ProviderRoundSettled {
             turn_id: execution.turn_id,
             round,

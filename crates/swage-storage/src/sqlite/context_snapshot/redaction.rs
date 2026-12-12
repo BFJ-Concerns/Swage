@@ -14,21 +14,39 @@ struct Snapshot {
 }
 
 pub(in crate::sqlite) fn mask(report_json: &mut String, secrets: &[String]) {
+    let _ = prepare_for_store(report_json, secrets);
+}
+
+/// Mask `report_json` in place without rewriting unchanged JSON (so SQLite's
+/// `IS NOT` trigger comparison does not fire a redundant second pass on key
+/// reordering), and return `Some(history_compacted)` when `report_json` parsed
+/// as a typed [`Snapshot`].
+pub(in crate::sqlite) fn prepare_for_store(
+    report_json: &mut String,
+    secrets: &[String],
+) -> Option<bool> {
     if secrets.is_empty() {
-        return;
+        return None;
     }
     let Ok(mut snapshot) = serde_json::from_str::<Snapshot>(report_json) else {
         mask_record_text(report_json, secrets);
-        return;
+        return None;
     };
-    crate::mask_context_report(&mut snapshot.assembly, secrets);
+    let history_compacted = snapshot.assembly.compaction_applied.iter().any(|record| {
+        matches!(record.element.as_str(), "history" | "agent_history")
+            && record.messages_removed > 0
+    });
+    let mut changed = crate::mask_context_report_changed(&mut snapshot.assembly, secrets);
     if let Some(selection) = &mut snapshot.selection {
-        selection.mask_content(secrets);
+        changed |= selection.mask_content(secrets);
     }
     let mut extra = Value::Object(std::mem::take(&mut snapshot.extra));
-    mask_json_strings(&mut extra, secrets);
+    changed |= mask_json_strings(&mut extra, secrets);
     if let Value::Object(extra) = extra {
         snapshot.extra = extra;
     }
-    *report_json = serde_json::to_string(&snapshot).expect("masked snapshot serialises");
+    if changed {
+        *report_json = serde_json::to_string(&snapshot).expect("masked snapshot serialises");
+    }
+    Some(history_compacted)
 }

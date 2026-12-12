@@ -310,7 +310,20 @@ pub(crate) fn append_provider_visible_reasoning(
     content: String,
     details: Option<serde_json::Value>,
 ) {
-    captures(report_json, "reasoning").push(capture_value(ProviderReasoningCapture {
+    let entries = captures(report_json, "reasoning");
+    if details.is_none()
+        && let Some(last) = entries.last_mut()
+        && last["round"].as_u64() == Some(round as u64)
+        && last["details"].is_null()
+        && let Some(existing) = last["content"].as_str()
+    {
+        let mut combined = String::with_capacity(existing.len() + content.len());
+        combined.push_str(existing);
+        combined.push_str(&content);
+        last["content"] = serde_json::Value::String(combined);
+        return;
+    }
+    entries.push(capture_value(ProviderReasoningCapture {
         round,
         content,
         details,

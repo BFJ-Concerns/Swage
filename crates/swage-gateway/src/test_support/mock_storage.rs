@@ -51,6 +51,8 @@ pub(crate) struct MockStorage {
     pub(crate) fail_audit_reads: AtomicBool,
     fail_audit_writes_of_kind: std::sync::Mutex<Option<&'static str>>,
     fail_snapshot_writes: AtomicBool,
+    snapshot_write_count: AtomicUsize,
+    update_tokens_count: AtomicUsize,
     fail_tool_call_settlement: AtomicBool,
     fail_tool_call_creates: AtomicBool,
     fail_provider_round_writes: AtomicBool,
@@ -985,6 +987,8 @@ impl MockStorage {
             fail_audit_reads: AtomicBool::new(false),
             fail_audit_writes_of_kind: std::sync::Mutex::new(None),
             fail_snapshot_writes: AtomicBool::new(false),
+            snapshot_write_count: AtomicUsize::new(0),
+            update_tokens_count: AtomicUsize::new(0),
             fail_tool_call_settlement: AtomicBool::new(false),
             fail_tool_call_creates: AtomicBool::new(false),
             fail_provider_round_writes: AtomicBool::new(false),
@@ -1095,6 +1099,14 @@ impl MockStorage {
 
     pub(crate) fn fail_snapshot_writes(&self) {
         self.fail_snapshot_writes.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn snapshot_write_count(&self) -> usize {
+        self.snapshot_write_count.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn update_tokens_count(&self) -> usize {
+        self.update_tokens_count.load(Ordering::SeqCst)
     }
 
     /// Refuse every tool-call row creation from now on.
@@ -3354,6 +3366,7 @@ impl TurnStore for MockStorage {
     }
 
     async fn update_tokens(&self, id: Uuid, input: i64, output: i64) -> Result<(), StorageError> {
+        self.update_tokens_count.fetch_add(1, Ordering::SeqCst);
         if let Some(t) = self.db.lock().await.turns.get_mut(&id) {
             t.input_tokens = Some(input);
             t.output_tokens = Some(output);
@@ -3440,6 +3453,7 @@ impl TurnStore for MockStorage {
 #[async_trait]
 impl ContextSnapshotStore for MockStorage {
     async fn store_snapshot(&self, turn_id: Uuid, report_json: &str) -> Result<(), StorageError> {
+        self.snapshot_write_count.fetch_add(1, Ordering::SeqCst);
         if self.fail_snapshot_writes.load(Ordering::SeqCst) {
             return Err(StorageError::QueryFailed(
                 "injected snapshot write failure".into(),

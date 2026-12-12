@@ -788,6 +788,80 @@ async fn streaming_turn_ignores_reasoning_chunks_in_visible_response() {
     )));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn streaming_turn_coalesces_plain_reasoning_deltas_and_batches_usage_per_round() {
+    let (storage, topic, session, thread) = setup_conversation("agent-a").await;
+    let provider = Arc::new(StreamingProvider::new(vec![vec![
+        StreamChunk::Reasoning {
+            content: "Step ".into(),
+            details: None,
+        },
+        StreamChunk::Reasoning {
+            content: "one, ".into(),
+            details: None,
+        },
+        StreamChunk::Reasoning {
+            content: "step two.".into(),
+            details: None,
+        },
+        StreamChunk::Usage(swage_core::TokenUsage {
+            input_tokens: 10,
+            output_tokens: 3,
+        }),
+        StreamChunk::Delta {
+            content: "answer".into(),
+        },
+        StreamChunk::Usage(swage_core::TokenUsage {
+            input_tokens: 0,
+            output_tokens: 5,
+        }),
+        StreamChunk::Done {
+            finish_reason: Some(FinishReason::Stop),
+        },
+    ]]));
+    let agent = AgentBuilder::new()
+        .config(resolved_config("agent-a"))
+        .provider(provider)
+        .storage(storage.clone())
+        .build()
+        .expect("agent");
+
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let outbound = agent
+        .process_turn_streaming(
+            test_request(topic.id, session.id, thread.id, "Think", None),
+            event_tx,
+        )
+        .await
+        .expect("streaming turn should succeed");
+
+    let events = drain_events(event_rx);
+    let reasoning: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ProviderReasoningCaptured {
+                content,
+                details: None,
+                ..
+            } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reasoning,
+        vec!["Step one, step two."],
+        "plain reasoning deltas should coalesce into one event per round"
+    );
+
+    let turn = storage
+        .get_turn(outbound.turn_id)
+        .await
+        .expect("load turn")
+        .expect("turn exists");
+    assert_eq!(turn.input_tokens, Some(10));
+    assert_eq!(turn.output_tokens, Some(8));
+}
+
 struct RecordPostToolUse {
     result: Mutex<Option<serde_json::Value>>,
 }
