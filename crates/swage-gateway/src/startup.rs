@@ -500,9 +500,11 @@ pub async fn run_gateway_holding(
     {
         state.replace_provider(create_state_provider(&state, &config, &startup_keys).await);
     }
-    // A provider whose key could not be read is built without it; the next
-    // listing sweep builds the providers again once it reads.
-    state.note_provider_keys_unread(startup_keys.any_failed().await);
+    // A provider whose key could not be read refuses every request; the
+    // first listing sweep to read the key builds it again.
+    let built = startup_keys.built().await;
+    state.note_chat_keys_built(built.chat);
+    state.note_voice_key_built(built.voice);
     if let Err(error) = crate::shipped_skill_projection::regenerate(&state.config_root).await {
         warn!(%error, "failed to regenerate shipped skill resources");
     }
@@ -681,6 +683,8 @@ pub async fn run_gateway_holding(
     state.plugins.shutdown().await;
     state.browser_runtime.shutdown().await;
     state.worktree_host.shutdown().await;
+    // A completion that ended as the gateway stopped keeps its record.
+    crate::completion_record::completion_records_written(std::time::Duration::from_secs(5)).await;
 
     // Step 12c: Remove runtime metadata now that the gateway has stopped.
     if let Err(e) = RuntimeMetadata::remove() {
@@ -714,14 +718,15 @@ pub(crate) async fn create_voice_provider(
             "voice needs an OpenAI-protocol default provider; no default provider/model pair is configured",
         ));
     };
-    let provider_config = match resolve_provider_config(provider_endpoint, model_endpoint, keys)
+    let provider_config = match keys
+        .voice_key(&model_endpoint.provider_id, provider_endpoint)
         .await
     {
-        Ok(config) => config,
-        Err(_) => {
-            return Arc::new(swage_provider::UnsupportedVoiceProvider::new(
-                "voice is unavailable because the default provider's credentials are unavailable",
-            ));
+        Ok(api_key) => model_provider_config(provider_endpoint, model_endpoint, api_key),
+        Err(error) => {
+            return Arc::new(swage_provider::UnsupportedVoiceProvider::new(format!(
+                "voice is unavailable because the default provider's key cannot be read: {error}"
+            )));
         }
     };
     if let Err(reason) = crate::provider_credential_exposure::judge(
@@ -1576,7 +1581,31 @@ fn swage_database_path() -> Result<PathBuf, swage_config::ConfigProblem> {
 /// included, match the turn's configuration. A different route, or a model
 /// absent from the runtime chain, needs a provider built from the turn's
 /// configuration, where the selected entry leads.
+///
+/// The handle follows a provider key's change: its first call after the
+/// running providers were built again for a key is served by the provider
+/// resolved afresh in the same way, so a turn under way stops sending a
+/// revoked or rotated key from its next model call.
 pub(crate) async fn selected_model_provider(
+    state: &crate::state::AppState,
+    config: &swage_config::ResolvedConfig,
+) -> Arc<dyn swage_provider::LlmProvider> {
+    let resolved_at = state.provider_key_changes();
+    let provider = selected_model_provider_now(state, config).await;
+    let (state_for_resolve, config) = (state.clone(), Arc::new(config.clone()));
+    Arc::new(crate::provider_keys::KeyFollowingProvider::new(
+        state,
+        resolved_at,
+        provider,
+        Arc::new(move || {
+            let (state, config) = (state_for_resolve.clone(), Arc::clone(&config));
+            Box::pin(async move { selected_model_provider_now(&state, &config).await })
+        }),
+    ))
+}
+
+/// [`selected_model_provider`] as the running providers and keys stand now.
+async fn selected_model_provider_now(
     state: &crate::state::AppState,
     config: &swage_config::ResolvedConfig,
 ) -> Arc<dyn swage_provider::LlmProvider> {
@@ -1681,9 +1710,15 @@ pub(crate) async fn pinned_completion_provider(
         &crate::provider_keys::ProviderKeys::new(&state.secret_manager),
     )
     .await?;
+    let judgement = crate::provider_credential_exposure::judge(
+        state.storage.as_ref(),
+        route.provider_id,
+        provider_config.plaintext_credential_verdict(route.endpoint.plaintext_credentials),
+    )
+    .await;
     let provider = recorded_completion_adapter(
         route,
-        provider_config.with_call_wrapper(state.provider_call_wrapper()),
+        judgement.map(|()| provider_config.with_call_wrapper(state.provider_call_wrapper())),
         &state.secret_manager,
         &state.storage,
         Some((state, false)),
@@ -1694,6 +1729,8 @@ pub(crate) async fn pinned_completion_provider(
     Ok(build_provider_chain(
         vec![provider],
         swage_provider::retry::RetryConfig::default(),
+        &state.storage,
+        &state.secret_manager,
     ))
 }
 
@@ -1912,9 +1949,12 @@ async fn create_provider_with_retry(
     let mut providers = Vec::new();
     // Warned about once each, however many of their models are built.
     let mut warned_providers = BTreeSet::new();
-    // Each provider's key as this build read it.
-    let mut build_keys: std::collections::HashMap<String, Option<String>> =
+    // Each provider's key as this build read it, or why it could not be.
+    let mut build_keys: std::collections::HashMap<String, Result<Option<String>, String>> =
         std::collections::HashMap::new();
+    // Each provider's plaintext-credential judgement, made once for all of
+    // its models: they share its endpoint and key.
+    let mut judged = std::collections::HashMap::new();
     for model_id in ordered_runtime_model_ids(config) {
         let Some(model_endpoint) = config.models.entries.get(&model_id) else {
             continue;
@@ -1951,36 +1991,72 @@ async fn create_provider_with_retry(
         }
         // Read once for the build however many of the provider's models are
         // built, so every one of them carries the same key: a key that
-        // reads again partway through is left to the rebuild the failure
-        // schedules (`ProviderKeys::any_failed`).
+        // reads again partway through is left to the next sweep, which
+        // finds it reads otherwise than this build recorded.
         let api_key = match build_keys.get(&model_endpoint.provider_id) {
             Some(api_key) => api_key.clone(),
             None => {
-                let api_key = keys.key(provider_endpoint).await.unwrap_or_else(|e| {
-                    if first_of_provider {
+                let api_key = keys
+                    .chat_key(&model_endpoint.provider_id, provider_endpoint)
+                    .await
+                    .map_err(|e| {
                         tracing::warn!(
                             provider_id = %model_endpoint.provider_id,
                             "Provider not fully configured: {e}. \
                              The server will start, but this provider's models \
-                             will fail until its API key is set."
+                             will refuse every request until its API key can be read."
                         );
-                    }
-                    None
-                });
+                        e.to_string()
+                    });
                 build_keys.insert(model_endpoint.provider_id.clone(), api_key.clone());
                 api_key
             }
         };
-        let provider_config = model_provider_config(provider_endpoint, model_endpoint, api_key);
-        providers.push(
-            recorded_completion_adapter(
-                swage_config::ProviderRoute {
-                    model_key: &model_id,
-                    provider_id: &model_endpoint.provider_id,
-                    endpoint: provider_endpoint,
-                    model: model_endpoint,
-                },
-                provider_config.with_call_wrapper(call_wrapper.clone()),
+        let route = swage_config::ProviderRoute {
+            model_key: &model_id,
+            provider_id: &model_endpoint.provider_id,
+            endpoint: provider_endpoint,
+            model: model_endpoint,
+        };
+        providers.push(match api_key {
+            Ok(api_key) => {
+                let provider_config =
+                    model_provider_config(provider_endpoint, model_endpoint, api_key);
+                let judgement = match judged.get(&model_endpoint.provider_id) {
+                    Some(judgement) => Clone::clone(judgement),
+                    None => {
+                        let judgement = crate::provider_credential_exposure::judge(
+                            storage.as_ref(),
+                            &model_endpoint.provider_id,
+                            provider_config.plaintext_credential_verdict(
+                                provider_endpoint.plaintext_credentials,
+                            ),
+                        )
+                        .await;
+                        judged.insert(model_endpoint.provider_id.clone(), judgement.clone());
+                        judgement
+                    }
+                };
+                recorded_completion_adapter(
+                    route,
+                    judgement.map(|()| provider_config.with_call_wrapper(call_wrapper.clone())),
+                    keys.secret_manager(),
+                    storage,
+                    plugin_host,
+                    config,
+                    limits.as_deref(),
+                )
+                .await
+            }
+            // A provider configured with a key that cannot be read sends
+            // nothing in its name: it is not the keyless endpoint a
+            // provider configured with no key is.
+            Err(reason) => recorded_completion_adapter(
+                route,
+                Err(format!(
+                    "provider '{}' cannot send this request: its API key cannot be read ({reason})",
+                    model_endpoint.provider_id
+                )),
                 keys.secret_manager(),
                 storage,
                 plugin_host,
@@ -1988,7 +2064,7 @@ async fn create_provider_with_retry(
                 limits.as_deref(),
             )
             .await,
-        );
+        });
     }
 
     if providers.is_empty() {
@@ -1997,12 +2073,17 @@ async fn create_provider_with_retry(
         ));
     }
 
-    build_provider_chain(providers, retry)
+    build_provider_chain(providers, retry, storage, keys.secret_manager())
 }
 
+/// The recorded adapter for `route`, built from `provider_config`, or
+/// answering every request with the reason it may not send where there is
+/// none to send with: a key that cannot be read, or one the
+/// plaintext-credential policy refuses
+/// ([`crate::provider_credential_exposure::judge`]).
 async fn recorded_completion_adapter(
     route: swage_config::ProviderRoute<'_>,
-    provider_config: swage_provider::ProviderConfig,
+    provider_config: Result<swage_provider::ProviderConfig, String>,
     secret_manager: &crate::secret::SecretManager,
     storage: &Arc<dyn swage_storage::store::Storage>,
     plugin_host: Option<(&crate::state::AppState, bool)>,
@@ -2016,14 +2097,8 @@ async fn recorded_completion_adapter(
         model,
     } = route;
     let serving = EntryServing::of(model_key, model, endpoint);
-    let provider = match crate::provider_credential_exposure::judge(
-        storage.as_ref(),
-        provider_id,
-        provider_config.plaintext_credential_verdict(endpoint.plaintext_credentials),
-    )
-    .await
-    {
-        Ok(()) => concrete_provider(
+    let provider = match provider_config {
+        Ok(provider_config) => concrete_provider(
             model_key,
             endpoint,
             provider_config
@@ -2150,10 +2225,13 @@ fn concrete_provider(
 /// retried on its own. A request is answered by the adapter for the model
 /// it names, or by the lead where it names none, and by no other: there is
 /// no fallback to a model the request did not name, and a request naming a
-/// model no adapter serves is refused.
+/// model no adapter serves is refused, the refusal recorded through
+/// `storage` as any completion is (`completion_record`).
 pub(crate) fn build_provider_chain(
     providers: Vec<Box<dyn swage_provider::LlmProvider>>,
     retry: swage_provider::retry::RetryConfig,
+    storage: &Arc<dyn swage_storage::store::Storage>,
+    secret_manager: &crate::secret::SecretManager,
 ) -> Arc<dyn swage_provider::LlmProvider> {
     use swage_provider::builder::ProviderChainBuilder;
 
@@ -2168,9 +2246,20 @@ pub(crate) fn build_provider_chain(
     let lead = retried
         .next()
         .expect("provider chain is non-empty after default provider validation");
-    Arc::new(swage_provider::model_router::ModelRouterProvider::new(
-        lead, retried,
-    ))
+    let (storage, secret_manager) = (Arc::clone(storage), secret_manager.clone());
+    Arc::new(
+        swage_provider::model_router::ModelRouterProvider::new(lead, retried).with_refusal(
+            Arc::new(move |model, reason| {
+                Arc::new(crate::completion_record::RecordingProvider::new(
+                    Arc::new(swage_provider::UnsupportedLlmProvider::for_model(
+                        reason, model,
+                    )),
+                    Arc::clone(&storage),
+                    secret_manager.clone(),
+                ))
+            }),
+        ),
+    )
 }
 
 // ---------------------------------------------------------------------------

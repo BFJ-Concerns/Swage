@@ -201,10 +201,13 @@ pub(crate) async fn follow_listing(
 
 /// Read every provider's listing, and follow each one that could be read,
 /// reading each provider's key once through `keys` for the listing request
-/// and the rebuild alike; then build the running providers again where they
-/// were built while a key could not be read. `shutdown` abandons a listing still being read,
-/// and the providers not yet reached; a listing already being written is
-/// finished and recorded first.
+/// and the rebuild alike, and again before a provider's listing is read
+/// where its secret has changed since; then build again the running
+/// providers whose key now reads otherwise than they were built with
+/// ([`crate::provider_keys::follow_key_changes`]). `shutdown` abandons a
+/// listing still being read, the providers not yet reached, and that
+/// closing rebuild; a listing already being written is finished and
+/// recorded first.
 pub(crate) async fn refresh_every_listing(
     state: &AppState,
     keys: &ProviderKeys,
@@ -220,6 +223,7 @@ pub(crate) async fn refresh_every_listing(
         .collect();
     provider_ids.sort();
     for provider_id in provider_ids {
+        keys.forget_changed().await;
         let read = tokio::select! {
             () = shutdown.cancelled() => return,
             read = fetch_listing(state, keys, provider_id) => read,
@@ -239,7 +243,7 @@ pub(crate) async fn refresh_every_listing(
             );
         }
     }
-    crate::provider_keys::rebuild_if_a_key_was_unread(state).await;
+    crate::provider_keys::follow_key_changes(state, keys, shutdown).await;
 }
 
 async fn fetch_listing(

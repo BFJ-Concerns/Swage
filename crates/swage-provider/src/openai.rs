@@ -1619,6 +1619,15 @@ impl LlmProvider for OpenAiProvider {
         let body = self.build_request(&request, true);
         let client = self.make_http_client(true);
         let origin = self.config.reasoning_origin(ADAPTER, &body.model);
+        // The endpoint's words are kept as the stream's reason; any echo of
+        // the key it was sent is taken out of them.
+        let api_key = self.config.api_key.clone();
+        let without_key = move |chunk: StreamChunk| match chunk {
+            StreamChunk::Error { message } => StreamChunk::Error {
+                message: crate::provider::without_key(&message, api_key.as_deref()),
+            },
+            chunk => chunk,
+        };
 
         let document = Self::request_document(&body, true);
 
@@ -1641,7 +1650,7 @@ impl LlmProvider for OpenAiProvider {
                 .await
             {
                 Ok(s) => s,
-                Err(e) => return departure.fail(&tx, crate::http::failure_chunk(e)),
+                Err(e) => return departure.fail(&tx, without_key(crate::http::failure_chunk(e))),
             };
 
             tokio::pin!(sse_stream);
@@ -1773,7 +1782,7 @@ impl LlmProvider for OpenAiProvider {
                 .end(
                     &tx,
                     sse_stream.as_mut(),
-                    terminal,
+                    without_key(terminal),
                     metadata.wrapped.as_ref(),
                 )
                 .await;
@@ -1793,6 +1802,34 @@ mod tests {
     use swage_config::effort_control::openai_effort_capability;
     use swage_core::{ChatMessage, Role, ToolCall};
     use swage_core::{Effort, ReasoningReplay};
+
+    /// An endpoint that echoes the key it was sent in an error frame has
+    /// its words kept as the stream's reason, without the key: a key
+    /// rotated while the request was outstanding is no longer among the
+    /// values the gateway masks out of what it records.
+    #[tokio::test]
+    async fn an_error_frame_echoing_the_key_sent_is_kept_without_it() {
+        let frame = serde_json::json!({
+            "error": {"message": "key sk-echoed-1234 is not permitted for this model"}
+        });
+        let server = crate::test_support::serve_sse_once(format!("data: {frame}\n\n"));
+        let provider = OpenAiProvider::from_config(ProviderConfig::new(
+            "sk-echoed-1234",
+            "model",
+            server.base_url(),
+        ));
+        let chunks: Vec<_> = provider.stream(empty_completion_request()).collect().await;
+        drop(server);
+        let [
+            StreamChunk::ProviderRequestHeld(_),
+            StreamChunk::Error { message },
+        ] = chunks.as_slice()
+        else {
+            panic!("the error frame should end the stream: {chunks:?}");
+        };
+        assert!(message.contains("is not permitted"), "{message}");
+        assert!(!message.contains("sk-echoed-1234"), "{message}");
+    }
 
     #[tokio::test]
     async fn captured_proxy_stream_preserves_usage_before_completion() {

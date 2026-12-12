@@ -893,8 +893,11 @@ pub(super) async fn change_catalogue_on_publish(
     published: impl FnOnce() + Send + 'static,
 ) -> Result<SettingsResponse, ApiError> {
     // Serialise with every other writer of the configuration: settings
-    // saves, security saves and permanent approvals.
-    let config_update = state.config_updates.clone().lock_owned().await;
+    // saves, security saves and permanent approvals. Owned, so the task
+    // that installs the change holds it however this caller ends.
+    let config_update = std::sync::Arc::clone(&state.config_updates)
+        .lock_owned()
+        .await;
     let prior_settings = load_settings(state).await?;
     let mut request = saved_document(&prior_settings);
     let mut listings = state.active_config().models.listings;
@@ -1230,155 +1233,173 @@ pub(super) async fn change_catalogue_on_publish(
         SettingsEntity::ModelProvider(id) => Some(id.to_owned()),
     };
     let write_settings = toml_value(&partial)? != unchanged;
+    let voice_route_unchanged = crate::startup::voice_route(&runtime_config)
+        == crate::startup::voice_route(&previous_config);
     let (source, session_id) = caller.audit_fields();
     let source = source.to_owned();
+    use tracing::Instrument;
     use tracing::instrument::WithSubscriber;
     // Once a write begins, finish publishing and recording it even if its
     // caller disconnects. Hold the writer lock until publication is settled.
-    tokio::spawn(async move {
-        let _config_update = config_update;
-        let state = &state;
-        let keys = &keys;
-        let entity = entity_id
-            .as_deref()
-            .map_or(SettingsEntity::Document, SettingsEntity::ModelProvider);
-        // Settle any earlier cleanup failure before admitting a key again.
-        let previous_keys = previous_config.models.keys_with_settings();
-        if runtime_config
-            .models
-            .keys_with_settings()
-            .iter()
-            .any(|key| !previous_keys.contains(key))
-        {
-            state
-                .plugins
-                .prune_model_settings(&previous_config.models)
-                .await
-                .map_err(|error| {
-                    ApiError::internal(format!(
-                        "Could not discard settings for removed models: {error}"
-                    ))
-                })?;
-        }
-        #[cfg(test)]
-        if write_settings {
-            config_write_pause::wait(&path).await;
-        }
-        let refused = scope_files::refusals(&state.config_root, &previous_config, &runtime_config);
-        if !refused.is_empty() {
-            return Err(ApiError::validation(format!(
-                "invalid settings: {}",
-                scope_files::describe(&refused)
-            )));
-        }
-
-        // A listing belongs to the endpoint that supplied it. Publish the
-        // configuration before discarding the old endpoint's listing, so either
-        // configuration can still start if the save is interrupted.
-        if write_settings {
-            write_config_atomically(&path, &body).await?;
-        }
-        let mut listing_write_error = None;
-        if listings_changed
-            && let Err(error) = write_config_atomically(
-                &swage_config::ModelListings::path(&state.config_root),
-                &runtime_config.models.listings.to_json(),
-            )
-            .await
-        {
-            if !write_settings {
-                return Err(error);
+    tokio::spawn(
+        async move {
+            let _config_update = config_update;
+            let state = &state;
+            let keys = &keys;
+            let entity = entity_id
+                .as_deref()
+                .map_or(SettingsEntity::Document, SettingsEntity::ModelProvider);
+            // Settle any earlier cleanup failure before admitting a key again.
+            let previous_keys = previous_config.models.keys_with_settings();
+            if runtime_config
+                .models
+                .keys_with_settings()
+                .iter()
+                .any(|key| !previous_keys.contains(key))
+            {
+                state
+                    .plugins
+                    .prune_model_settings(&previous_config.models)
+                    .await
+                    .map_err(|error| {
+                        ApiError::internal(format!(
+                            "Could not discard settings for removed models: {error}"
+                        ))
+                    })?;
             }
-            // The file now names the new settings. Publish them and their
-            // credentials even if the derived cache could not be replaced.
-            listing_write_error = Some(error);
-        }
-        let cleanup = if previous_keys
-            .iter()
-            .any(|key| !runtime_config.models.keys_with_settings().contains(key))
-        {
-            state
-                .plugins
-                .prune_model_settings(&runtime_config.models)
+            #[cfg(test)]
+            if write_settings {
+                config_write_pause::wait(&path).await;
+            }
+            let refused =
+                scope_files::refusals(&state.config_root, &previous_config, &runtime_config);
+            if !refused.is_empty() {
+                return Err(ApiError::validation(format!(
+                    "invalid settings: {}",
+                    scope_files::describe(&refused)
+                )));
+            }
+
+            // A listing belongs to the endpoint that supplied it. Publish the
+            // configuration before discarding the old endpoint's listing, so either
+            // configuration can still start if the save is interrupted.
+            if write_settings {
+                write_config_atomically(&path, &body).await?;
+            }
+            let mut listing_write_error = None;
+            if listings_changed
+                && let Err(error) = write_config_atomically(
+                    &swage_config::ModelListings::path(&state.config_root),
+                    &runtime_config.models.listings.to_json(),
+                )
                 .await
-        } else {
-            Ok(())
-        };
-        // An existing credential is rotated only once the configuration naming
-        // it is written; a failed write leaves it as it was.
-        let mut failed_credentials = Vec::new();
-        let mut rotations = HashMap::new();
-        for (provider_id, write) in credentials {
-            match write.apply(state).await {
-                Ok(Some(rotation)) => {
-                    rotations.insert(provider_id, rotation);
+            {
+                if !write_settings {
+                    return Err(error);
                 }
-                Ok(None) => {}
-                Err(error) => failed_credentials.push(format!(
-                    "{provider_id} ({})",
-                    ApiError::from(error).message()
-                )),
+                // The file now names the new settings. Publish them and their
+                // credentials even if the derived cache could not be replaced.
+                listing_write_error = Some(error);
             }
-        }
-        // Keys read before this change waited for the lock, or before the
-        // credentials above were written, are read again where their secret has
-        // changed since, here or anywhere else; the rest are reused, by this
-        // change and by the operation that holds them.
-        keys.forget_changed().await;
-        let provider = crate::startup::create_state_provider(state, &runtime_config, keys).await;
-        let tool_dispatcher =
-            crate::startup::build_tool_dispatcher(&runtime_config, state.storage.clone());
-        // Keep observed speech failures until the voice configuration changes or a
-        // speech retry succeeds; an unrelated settings save is not a voice check.
-        // A voice provider built while a key could not be read is built again,
-        // since installing this change clears the mark that would rebuild it.
-        let voice_provider = if !state.provider_keys_unread()
-            && crate::startup::voice_route(&runtime_config)
-                == crate::startup::voice_route(&previous_config)
-            && requested_providers
-                .values()
-                .all(|provider| provider.api_key.as_deref().is_none_or(str::is_empty))
-        {
-            state.active_voice_provider()
-        } else {
-            crate::startup::create_voice_provider(
-                &runtime_config,
-                keys,
-                state.storage.as_ref(),
-                state.provider_call_wrapper(),
-            )
-            .await
-        };
-        state
-            .browser_runtime
-            .apply_launch(crate::browser::BrowserConfig::from_tool_config(
-                &runtime_config.runtime.tools.browser,
-                &state.config_root,
-            ))
-            .await;
-        state.replace_runtime(runtime_config, provider, tool_dispatcher);
-        published();
-        state.replace_voice_provider(voice_provider);
-        state.note_provider_keys_unread(keys.any_failed().await);
+            let cleanup = if previous_keys
+                .iter()
+                .any(|key| !runtime_config.models.keys_with_settings().contains(key))
+            {
+                state
+                    .plugins
+                    .prune_model_settings(&runtime_config.models)
+                    .await
+            } else {
+                Ok(())
+            };
+            // An existing credential is rotated only once the configuration naming
+            // it is written; a failed write leaves it as it was.
+            let mut failed_credentials = Vec::new();
+            let mut rotations = HashMap::new();
+            let wrote_credentials = !credentials.is_empty();
+            for (provider_id, write) in credentials {
+                match write.apply(state).await {
+                    Ok(Some(rotation)) => {
+                        rotations.insert(provider_id, rotation);
+                    }
+                    Ok(None) => {}
+                    Err(error) => failed_credentials.push(format!(
+                        "{provider_id} ({})",
+                        ApiError::from(error).message()
+                    )),
+                }
+            }
+            // Keys read before this change waited for the lock, or before the
+            // credentials above were written, are read again where their secret has
+            // changed since, here or anywhere else; the rest are reused, by this
+            // change and by the operation that holds them.
+            keys.forget_changed().await;
+            let provider =
+                crate::startup::create_state_provider(state, &runtime_config, keys).await;
+            let tool_dispatcher =
+                crate::startup::build_tool_dispatcher(&runtime_config, state.storage.clone());
+            // Keep observed speech failures until the voice route changes, its
+            // key reads otherwise than it was built with, or a speech retry
+            // succeeds; an unrelated settings save is not a voice check.
+            let voice_provider = if voice_route_unchanged
+                && crate::provider_keys::voice_key_unchanged(state, keys, &runtime_config).await
+            {
+                None
+            } else {
+                Some(
+                    crate::startup::create_voice_provider(
+                        &runtime_config,
+                        keys,
+                        state.storage.as_ref(),
+                        state.provider_call_wrapper(),
+                    )
+                    .await,
+                )
+            };
+            let built = keys.built().await;
+            let before = state.keys_built();
+            state
+                .browser_runtime
+                .apply_launch(crate::browser::BrowserConfig::from_tool_config(
+                    &runtime_config.runtime.tools.browser,
+                    &state.config_root,
+                ))
+                .await;
+            // A turn under way follows a key this build found changed, whether
+            // the change wrote it or it changed where the gateway did not see.
+            let key_changed = wrote_credentials
+                || built.chat.iter().any(|(provider_id, key)| {
+                    before.chat.get(provider_id).is_some_and(|was| was != key)
+                });
+            state.replace_runtime(runtime_config, provider, tool_dispatcher);
+            published();
+            state.note_chat_keys_built(built.chat);
+            if let Some(voice_provider) = voice_provider {
+                state.replace_voice_provider(voice_provider);
+                state.note_voice_key_built(built.voice);
+            }
+            if key_changed {
+                state.note_provider_keys_changed();
+            }
 
-        let audit = SettingsAudit {
-            before: &prior_settings,
-            after: &response,
-            action,
-            summary: &summary,
-            source: &source,
-            session_id,
-            rotations: &rotations,
-        };
-        let mut changed = audit.record(state, entity).await?;
-        // Every other provider the edit changed has its own record too: a
-        // page save can touch any of them, and moving the default model from
-        // one provider to another changes the provider that lost it.
-        let addressed = match entity {
-            SettingsEntity::Document => None,
-            SettingsEntity::ModelProvider(id) => Some(id),
-        };
-        let providers: std::collections::BTreeSet<_> = [&prior_settings, &response]
+            let audit = SettingsAudit {
+                before: &prior_settings,
+                after: &response,
+                action,
+                summary: &summary,
+                source: &source,
+                session_id,
+                rotations: &rotations,
+            };
+            let mut changed = audit.record(state, entity).await?;
+            // Every other provider the edit changed has its own record too: a
+            // page save can touch any of them, and moving the default model from
+            // one provider to another changes the provider that lost it.
+            let addressed = match entity {
+                SettingsEntity::Document => None,
+                SettingsEntity::ModelProvider(id) => Some(id),
+            };
+            let providers: std::collections::BTreeSet<_> = [&prior_settings, &response]
             .into_iter()
             .flat_map(|settings| {
                 settings
@@ -1398,26 +1419,29 @@ pub(super) async fn change_catalogue_on_publish(
                 .broadcast
                 .send(swage_protocol::client::websocket::ServerEvent::SettingsChanged);
         }
-        cleanup.map_err(|error| ApiError::internal(format!(
-            "Settings saved, but overrides for removed models could not be discarded from storage: {error}"
-        )))?;
-        if !failed_credentials.is_empty() {
-            return Err(ApiError::new(
-                swage_protocol::client::error::ErrorCode::InternalError,
-                format!(
-                    "Settings saved, but the API key for {} was not stored. Paste it again to retry.",
-                    failed_credentials.join(", ")
-                ),
-            ));
+            cleanup.map_err(|error| ApiError::internal(format!(
+                "Settings saved, but overrides for removed models could not be discarded from storage: {error}"
+            )))?;
+            if !failed_credentials.is_empty() {
+                return Err(ApiError::new(
+                    swage_protocol::client::error::ErrorCode::InternalError,
+                    format!(
+                        "Settings saved, but the API key for {} was not stored. Paste it again to retry.",
+                        failed_credentials.join(", ")
+                    ),
+                ));
+            }
+            if let Some(error) = listing_write_error {
+                return Err(ApiError::internal(format!(
+                    "Settings saved and applied, but the model listing cache could not be written: {}",
+                    error.message()
+                )));
+            }
+            Ok(response)
         }
-        if let Some(error) = listing_write_error {
-            return Err(ApiError::internal(format!(
-                "Settings saved and applied, but the model listing cache could not be written: {}",
-                error.message()
-            )));
-        }
-        Ok(response)
-    }.with_current_subscriber())
+        .in_current_span()
+        .with_current_subscriber(),
+    )
     .await
     .map_err(|error| ApiError::internal(format!("Settings publication failed: {error}")))?
 }
