@@ -84,14 +84,25 @@ pub(crate) async fn save(
             .map_err(GatewayError::from)?,
     };
     let id = match id {
-        Some(id) => {
-            let id = agent_selector(state.storage.as_ref(), topic.id, &id, None).await?;
-            let agent = admit_named_agent(state.storage.as_ref(), &id, topic.id).await?;
-            if topic.is_general && agent.definition.topic_id.is_some() {
+        Some(id) if topic.is_general => {
+            let globals = state
+                .storage
+                .list_agent_definitions(None)
+                .await
+                .map_err(GatewayError::from)?;
+            if globals.iter().any(|agent| agent.id == id) {
+                Some(id)
+            } else if matches!(id.as_str(), BUILTIN_ASSISTANT_ID | "assistant" | "default") {
+                Some(BUILTIN_ASSISTANT_ID.to_owned())
+            } else {
                 return Err(ApiError::validation(
                     "Choose a global agent for the installation.".into(),
                 ));
             }
+        }
+        Some(id) => {
+            let id = agent_selector(state.storage.as_ref(), topic.id, &id, None).await?;
+            admit_named_agent(state.storage.as_ref(), &id, topic.id).await?;
             Some(id)
         }
         None => None,

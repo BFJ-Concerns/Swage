@@ -1,6 +1,6 @@
 <script lang="ts">
   import "./settings/catalogue.css";
-  import { agentCatalogue } from "../api/agent-definitions";
+  import { agentCatalogue, globalAgentDefinitions } from "../api/agent-definitions";
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
 
   import { setDefaultAgent } from "../protocol/client";
@@ -13,6 +13,7 @@
 
   let { topicId }: Props = $props();
   let definitions = $state<EffectiveAgentDefinitionResponse[]>([]);
+  let defaultOptions = $state<Pick<EffectiveAgentDefinitionResponse, "id" | "display_name">[]>([]);
   let defaultAgent = $state<string | null>(null);
   const installationAssistant = $derived(!topicId && definitions.some((agent) => agent.id === defaultAgent && agent.is_builtin));
   let saving = $state(false);
@@ -33,11 +34,15 @@
     loading = true;
     saving = false;
     saveError = "";
-    void agentCatalogue(currentTopicId)
-      .then((loaded) => {
+    void Promise.all([
+      agentCatalogue(currentTopicId),
+      currentTopicId ? null : globalAgentDefinitions(),
+    ])
+      .then(([loaded, global]) => {
         if (generation !== loadGeneration) return;
         defaultAgent = loaded.default_agent ?? null;
         definitions = loaded.definitions.filter((definition) => definition.selectable || definition.is_builtin);
+        defaultOptions = global?.definitions ?? definitions.filter((agent) => agent.selectable);
         selectedId = definitions[0]?.id ?? "";
       })
       .catch((err: unknown) => {
@@ -90,10 +95,10 @@
       <span>Default agent for new chats</span>
       <select class="input" value={installationAssistant ? "" : defaultAgent ?? ""} disabled={saving} onchange={(event) => void changeDefault(event.currentTarget)}>
         <option value="">{topicId ? "Use installation default" : "Assistant (built in)"}</option>
-        {#each definitions.filter((agent) => agent.selectable && (topicId || !agent.is_builtin)) as agent (agent.id)}
+        {#each defaultOptions as agent (agent.id)}
           <option value={agent.id}>{agent.display_name}</option>
         {/each}
-        {#if defaultAgent && !definitions.some((agent) => agent.selectable && agent.id === defaultAgent)}
+        {#if defaultAgent && !installationAssistant && !defaultOptions.some((agent) => agent.id === defaultAgent)}
           <option value={defaultAgent}>Unavailable ({defaultAgent})</option>
         {/if}
       </select>

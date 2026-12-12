@@ -55,6 +55,7 @@ vi.mock("../api/settings", () => ({
 
 vi.mock("../api/agent-definitions", () => ({
   agentCatalogue: vi.fn(),
+  globalAgentDefinitions: vi.fn(),
 }));
 
 vi.mock("../api/skills", () => ({
@@ -234,6 +235,7 @@ describe("SettingsPage", () => {
       provider_id: "openai",
       models: [{ id: "gpt-4.1-mini", name: "gpt-4.1-mini" }],
     });
+    vi.mocked(agentDefinitionsApi.globalAgentDefinitions).mockResolvedValue({ definitions: [] });
     vi.mocked(agentDefinitionsApi.agentCatalogue).mockResolvedValue({ definitions: [], default_agent: null });
     vi.mocked(skillsApi.listSkills).mockResolvedValue([]);
     vi.mocked(workflowApi.listRecoveryExports).mockResolvedValue({ exports: [] });

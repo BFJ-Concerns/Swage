@@ -123,9 +123,7 @@ describe("AgentDefinitionsPanel", () => {
     { topicId: "topic-1", scope: "this topic" },
     { topicId: null, scope: "sessions without a topic" },
   ])("explains an empty agent inventory for $scope", async ({ topicId, scope }) => {
-    vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      new Response(JSON.stringify({ definitions: [] }), { status: 200 }),
-    );
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ definitions: [] }));
     component = mount(AgentDefinitionsPanel, { target: document.body, props: { topicId } });
     await tick();
 
@@ -134,14 +132,25 @@ describe("AgentDefinitionsPanel", () => {
     expect(region?.querySelector("button, article, [role='status'], [role='alert']")).toBeNull();
   });
 
-  it("lists the general scope's definitions when no topic is selected", async () => {
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(JSON.stringify({
-      definitions: [makeAgentDefinition("gateway", "built_in", { display_name: "Swage default", is_builtin: true })],
-    }), { status: 200 }));
+  it("offers global defaults while listing the definitions that General runs", async () => {
+    const general = [
+      makeAgentDefinition("shared", "topic", { display_name: "General researcher" }),
+      makeAgentDefinition("local", "topic", { display_name: "General helper" }),
+    ];
+    const global = [makeAgentDefinition("shared", "global", { display_name: "Global researcher" })];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      if (url === "/api/agent-definitions") return Response.json({ definitions: general, default_agent: "shared" });
+      if (url === "/api/operator/agent-definitions") return Response.json({ definitions: global });
+      throw new Error(`Unexpected URL ${url}`);
+    });
     component = mount(AgentDefinitionsPanel, { target: document.body, props: { topicId: null } });
 
-    await vi.waitFor(() => expect(document.body.textContent).toContain("Swage default"));
-    expect(fetchSpy).toHaveBeenCalledWith("/api/agent-definitions", { method: "GET" });
+    await vi.waitFor(() => expect(document.querySelector("select")).not.toBeNull());
+    const picker = document.querySelector("select")!;
+    expect(Array.from(picker.options, (option) => option.text)).toEqual(["Assistant (built in)", "Global researcher"]);
+    expect(picker.value).toBe("shared");
+    expect(document.querySelector('[role="list"]')).toHaveTextContent("General researcher");
+    expect(document.querySelector('[role="list"]')).toHaveTextContent("General helper");
   });
 
   it("requests and renders the inventory for a newly selected topic", async () => {
