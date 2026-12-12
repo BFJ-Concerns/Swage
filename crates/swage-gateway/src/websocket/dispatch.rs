@@ -123,13 +123,16 @@ async fn submit_person_turn(
     state: &AppState,
     session_id: Uuid,
     thread_id: Option<Uuid>,
-    input: turn::TurnInput,
+    mut input: turn::TurnInput,
     tx: mpsc::UnboundedSender<ServerEvent>,
 ) {
     // A send that fails before it has a turn is that send's failure: it
-    // goes to the client that sent it, and any running turn carries on.
+    // goes to the client that sent it, which keeps what was typed, and any
+    // running turn carries on.
+    let client_id = input.client_id;
     let send_failed = |error: GatewayError| {
-        let _ = tx.send(ServerEvent::Error {
+        let _ = tx.send(ServerEvent::MessageRefused {
+            client_id,
             code: error_codes::REQUEST_FAILED.to_string(),
             message: error.to_string(),
         });
@@ -166,6 +169,15 @@ async fn submit_person_turn(
         Ok(thread) => thread,
         Err(error) => return send_failed(error),
     };
+    // A message that waits takes its choice of model now, as the
+    // conversation's, and waits holding the key it was sent for, so a later
+    // message's choice does not move it.
+    if let Some(choice) = input.model_choice.take() {
+        match select_conversation_model(state, session_id, &choice).await {
+            Ok(key) => input.model_choice = Some(key),
+            Err(error) => return send_failed(error),
+        }
+    }
     if let Err(error) =
         crate::turn_queue::queue_input(state, session_id, thread.id, input, found_holding).await
     {
@@ -246,20 +258,7 @@ pub(crate) async fn dispatch_client_message(
             thread_id,
             selected_model_id,
         } => {
-            if let Some(model) = normalise_selected_model_id(selected_model_id)
-                && let Err(error) = select_conversation_model(state, session_id, &model).await
-            {
-                let code = if matches!(error, GatewayError::ValidationError(_)) {
-                    error_codes::REQUEST_FAILED
-                } else {
-                    error_codes::INTERNAL_ERROR
-                };
-                let _ = tx.send(ServerEvent::Error {
-                    code: code.to_owned(),
-                    message: error.to_string(),
-                });
-                return;
-            }
+            let model_choice = normalise_selected_model_id(selected_model_id);
 
             let content = match activate_message_skill(state, session_id, &content).await {
                 Ok(Some((activation, skill_name, remaining))) => {
@@ -292,7 +291,9 @@ pub(crate) async fn dispatch_client_message(
                 state,
                 session_id,
                 thread_id,
-                turn::TurnInput::with_attachments(content, attachments).with_client_id(client_id),
+                turn::TurnInput::with_attachments(content, attachments)
+                    .with_client_id(client_id)
+                    .with_model_choice(model_choice),
                 tx.clone(),
             )
             .await;
@@ -508,11 +509,13 @@ pub(crate) fn classify_gateway_error(err: &swage_core::GatewayError) -> (String,
     }
 }
 
+/// Make `model` the conversation's model, as the catalogue its next turn
+/// is admitted under offers it by that key.
 async fn select_conversation_model(
     state: &AppState,
     session_id: Uuid,
     model: &str,
-) -> Result<(), GatewayError> {
+) -> Result<String, GatewayError> {
     let session = state
         .storage
         .get_session(session_id)
@@ -527,13 +530,15 @@ async fn select_conversation_model(
                 id: session.topic_id,
             })?;
     let _settings = state.config_updates.lock().await;
-    let config = turn::load_session_config(state, &topic.location(), &session.agent_id)?;
-    let key = turn::resolve_requested_turn_model(&config, model)?;
+    let (config, _) =
+        turn::resolve_turn_admission_config(state, &topic.location(), &session, None).await?;
+    let key = turn::resolve_offered_model_key(&config, model)?;
     state
         .storage
-        .set_session_selected_model(session_id, Some(key))
+        .set_session_selected_model(session_id, Some(key.clone()))
         .await?;
-    Ok(())
+    crate::service::announce_session_updated(&state.broadcast, session_id);
+    Ok(key)
 }
 
 pub(super) fn normalise_selected_model_id(selected_model_id: Option<String>) -> Option<String> {

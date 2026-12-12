@@ -276,12 +276,6 @@ pub trait SessionStore: Send + Sync {
         id: Uuid,
         selected_model_id: Option<String>,
     ) -> Result<Session, StorageError>;
-    /// Pin the model used by a first turn only if the session still has no model.
-    async fn initialise_session_selected_model(
-        &self,
-        id: Uuid,
-        model_key: String,
-    ) -> Result<bool, StorageError>;
     /// Find a session whose metadata records the given external channel origin.
     async fn find_session_by_channel_origin(
         &self,
@@ -1248,6 +1242,17 @@ pub fn started_call_settlement(state: &TurnState) -> (&'static str, &'static str
 pub trait ContextSnapshotStore: Send + Sync {
     /// Persist an assembly report for `turn_id`. Replaces any existing entry.
     async fn store_snapshot(&self, turn_id: Uuid, report_json: &str) -> Result<(), StorageError>;
+    /// Persist a first turn's assembly report and, where its session still
+    /// has no model, make `model_key` the session's model: both are written
+    /// or neither, so a conversation's model is never set without the
+    /// record of the turn that chose it. Answers whether the model was set.
+    async fn store_snapshot_pinning_model(
+        &self,
+        turn_id: Uuid,
+        report_json: &str,
+        session_id: Uuid,
+        model_key: String,
+    ) -> Result<bool, StorageError>;
     /// Fetch the raw report JSON for `turn_id`. Returns `None` if no snapshot
     /// was stored for that turn.
     async fn get_snapshot(&self, turn_id: Uuid) -> Result<Option<String>, StorageError>;
@@ -2562,13 +2567,6 @@ mod tests {
         ) -> Result<Session, StorageError> {
             unimplemented!()
         }
-        async fn initialise_session_selected_model(
-            &self,
-            _: Uuid,
-            _: String,
-        ) -> Result<bool, StorageError> {
-            unimplemented!()
-        }
         async fn find_session_by_channel_origin(
             &self,
             _: &str,
@@ -3523,6 +3521,15 @@ mod tests {
             _turn_id: Uuid,
             _report_json: &str,
         ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn store_snapshot_pinning_model(
+            &self,
+            _turn_id: Uuid,
+            _report_json: &str,
+            _session_id: Uuid,
+            _model_key: String,
+        ) -> Result<bool, StorageError> {
             unimplemented!()
         }
         async fn get_snapshot(&self, _turn_id: Uuid) -> Result<Option<String>, StorageError> {

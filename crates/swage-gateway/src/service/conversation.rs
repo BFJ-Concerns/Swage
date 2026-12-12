@@ -513,22 +513,6 @@ impl ConversationService {
         }
     }
 
-    fn resolved_effort(
-        config: Option<&swage_config::ResolvedConfig>,
-        selected_model_id: Option<&str>,
-        requested: Option<swage_protocol::client::settings::Effort>,
-    ) -> Option<swage_protocol::client::settings::Effort> {
-        requested.or_else(|| {
-            let config = config?;
-            config
-                .models
-                .entries
-                .get(selected_model_id?)
-                .and_then(|model| config.model_default_effort(model))
-                .map(|default| default.value)
-        })
-    }
-
     fn effort_metadata(
         effort: Option<swage_protocol::client::settings::Effort>,
     ) -> Option<JsonValue> {
@@ -567,11 +551,10 @@ impl ConversationService {
             .resolved_config(topic.id, &topic.location(), &agent_id)
             .await?;
         let selected_model_id = Self::resolve_model_choice(config.as_ref(), selected_model_id)?;
-        let effort = Self::resolved_effort(
-            config.as_ref(),
-            selected_model_id.as_deref(),
-            request.effort,
-        );
+        // Only an effort the person chose is kept with the conversation; a
+        // model's default effort is read from whichever model serves each
+        // turn, so replacing the model never keeps the old one's default.
+        let effort = request.effort;
         let active_workspace_attachment_id = self.default_workspace_for_topic(topic.id).await?;
         let session = self
             .storage
@@ -589,9 +572,9 @@ impl ConversationService {
         let default = config
             .map(|config| config.permission_preset)
             .unwrap_or_default();
-        let permission_preset =
-            crate::permission_preset::settle(self.storage.as_ref(), &session, default).await?;
-        self.open_default_surfaces(session.id).await?;
+        let permission_preset = self
+            .finish_created_conversation(&session, default, true)
+            .await?;
         super::announce_session_updated(&self.broadcast, session.id);
 
         Ok(ConversationResponse {
@@ -827,11 +810,6 @@ impl ConversationService {
             config.as_ref(),
             normalise_selected_model_id(selected_model_id),
         )?;
-        let effort = if person_opened {
-            Self::resolved_effort(config.as_ref(), selected_model_id.as_deref(), effort)
-        } else {
-            effort
-        };
         let active_workspace_attachment_id = self.default_workspace_for_topic(topic_id).await?;
 
         let session = self
@@ -850,11 +828,9 @@ impl ConversationService {
         let default = config
             .map(|config| config.permission_preset)
             .unwrap_or_default();
-        let permission_preset =
-            crate::permission_preset::settle(self.storage.as_ref(), &session, default).await?;
-        if person_opened {
-            self.open_default_surfaces(session.id).await?;
-        }
+        let permission_preset = self
+            .finish_created_conversation(&session, default, person_opened)
+            .await?;
         super::announce_session_updated(&self.broadcast, session.id);
 
         Ok(ConversationResponse {
@@ -1104,6 +1080,39 @@ impl ConversationService {
 
     /// A new session opens with its topic's default surfaces; the rule is
     /// the surface module's, shared with every other add.
+    /// Settle a conversation the store has just created: its permission
+    /// preset and, when `open_surfaces`, its scope's default surfaces. A
+    /// step that fails removes the conversation again, so a caller that
+    /// retries its request makes one conversation, not two.
+    async fn finish_created_conversation(
+        &self,
+        session: &swage_storage::model::Session,
+        default_preset: swage_protocol::client::permission::PermissionPreset,
+        open_surfaces: bool,
+    ) -> Result<swage_protocol::client::permission::PermissionPreset, GatewayError> {
+        let finished = async {
+            let preset =
+                crate::permission_preset::settle(self.storage.as_ref(), session, default_preset)
+                    .await?;
+            if open_surfaces {
+                self.open_default_surfaces(session.id).await?;
+            }
+            Ok(preset)
+        }
+        .await;
+        if let Err(error) = &finished
+            && let Err(removal) = self.storage.delete_session(session.id).await
+        {
+            tracing::error!(
+                session_id = %session.id,
+                %error,
+                %removal,
+                "a conversation whose creation failed could not be removed"
+            );
+        }
+        finished
+    }
+
     async fn open_default_surfaces(&self, session_id: Uuid) -> Result<(), GatewayError> {
         crate::surface::open_default_surfaces(self.storage.as_ref(), &self.broadcast, session_id)
             .await

@@ -65,9 +65,12 @@
     modelOptions?: string[];
     /** The name each model's listing gives it, by catalogue key. */
     modelNames?: Record<string, string>;
+    /** Catalogue keys switched off in Settings. */
     switchedOffModels?: string[];
     modelCatalogueReady?: boolean;
     topicConfigurationError?: string | null;
+    scopedCatalogueError?: string | null;
+    onRefreshModels?: () => Promise<void>;
     defaultModelId?: string | null;
     route?: Route;
     onNavigate?: (path: string) => void;
@@ -96,6 +99,8 @@
     switchedOffModels = [],
     modelCatalogueReady = false,
     topicConfigurationError = null,
+    scopedCatalogueError = null,
+    onRefreshModels,
     defaultModelId = null,
     route,
     onNavigate,
@@ -432,6 +437,8 @@
             {switchedOffModels}
             {modelCatalogueReady}
             {topicConfigurationError}
+            {scopedCatalogueError}
+            {onRefreshModels}
             {defaultModelId}
             {agentDefinitions}
             bind:selectedAgentId

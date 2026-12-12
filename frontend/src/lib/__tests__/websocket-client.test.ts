@@ -839,6 +839,21 @@ describe("connection failure classification", () => {
 });
 
 describe("queued input transport", () => {
+  it("delivers a refused send frame with its client id", () => {
+    const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
+    const receive = vi.fn();
+    client.onEvent(receive);
+    client.connect("conv-1");
+    latestWs().simulateOpen();
+    const refusal = {
+      type: "message_refused", client_id: "attempted-send", code: "request_failed",
+      message: "That model is no longer offered.",
+    };
+    latestWs().simulateMessage(refusal);
+    expect(receive).toHaveBeenCalledWith(refusal);
+    client.disconnect();
+  });
+
   it("updates queue, recorded rows and stream state from raw WebSocket frames", async () => {
     vi.spyOn(conversationsApi, "createConversation").mockResolvedValue({
       permission_preset: "workspace",

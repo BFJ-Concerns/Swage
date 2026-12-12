@@ -126,6 +126,7 @@ fn mask_event_content(event: &mut ServerEvent, secrets: &[String]) {
             workflow::mask_entry(&mut event.entry, secrets)
         }
         ServerEvent::Error { message, .. }
+        | ServerEvent::MessageRefused { message, .. }
         | ServerEvent::TurnFailed { message, .. }
         | ServerEvent::TurnInterrupted { message, .. }
         | ServerEvent::Shutdown { reason: message }

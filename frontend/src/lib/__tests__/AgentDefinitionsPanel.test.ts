@@ -59,6 +59,7 @@ describe("AgentDefinitionsPanel", () => {
       makeAgentDefinition("gateway", "built_in", { display_name: "Standard assistant" }),
       topicWinner,
       makeAgentDefinition("global-only", "global", { display_name: "Shared helper" }),
+      makeAgentDefinition("deleted", "topic", { selectable: false, display_name: "Deleted agent" }),
     ];
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(JSON.stringify({ definitions }), { status: 200 }),
@@ -70,6 +71,7 @@ describe("AgentDefinitionsPanel", () => {
       '[role="list"][aria-label="Effective agent definitions"] button',
     );
     expect(buttons).toHaveLength(3);
+    expect(document.body.textContent).not.toContain("Deleted agent");
     const [standardAssistant, topicResearcher, sharedHelper] = buttons;
     expect(standardAssistant).toHaveAccessibleName("Standard assistant Built in");
     expect(topicResearcher).toHaveAccessibleName("Primary researcher This topic Researches historical claims.");

@@ -124,6 +124,7 @@ export interface ConversationStore {
    */
   adoptRecordedRequest?(message: WireMessageView, conversationId: string): void;
   /** Drop messages the conversation no longer holds, by id. */
+  discardOptimisticRequest?(clientId: string, conversationId: string): void;
   removeMessages?(messageIds: string[], conversationId: string): void;
   /** Install a fetched snapshot only when its owner is still selected. */
   replaceActiveConversationIfCurrent?(conversation: ConversationDetail): void;
@@ -769,6 +770,14 @@ export function createConversationStore(
       };
       messages[index] = settledMessage;
       activeConversationStore.set({ ...activeConversation, messages });
+    },
+
+    discardOptimisticRequest(clientId, conversationId) {
+      const active = get(activeConversationStore);
+      if (active?.id !== conversationId) return;
+      const messages = active.messages.filter((message) =>
+        message.id !== undefined || message.client_id !== clientId || !isPersonsMessage(message));
+      if (messages.length !== active.messages.length) activeConversationStore.set({ ...active, messages });
     },
 
     removeMessages(messageIds, conversationId) {

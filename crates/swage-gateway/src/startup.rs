@@ -2716,12 +2716,6 @@ mod tests {
                     key.is_none().then_some(choice)
                 );
                 if key.is_none() {
-                    assert!(
-                        !storage
-                            .initialise_session_selected_model(id, "general-model".into())
-                            .await
-                            .unwrap()
-                    );
                     let updated = storage
                         .set_session_selected_model(id, Some("general-model".into()))
                         .await

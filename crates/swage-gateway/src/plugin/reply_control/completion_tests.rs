@@ -375,3 +375,198 @@ async fn a_reply_control_reads_the_conversation_s_model() {
     .unwrap();
     assert_eq!(result.message, "session true");
 }
+
+/// A control on a conversation whose model has gone asks no other model in
+/// its place: a completion naming no model is refused in words that say
+/// what to do, and nothing reaches a provider.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_completion_on_a_gone_model_is_refused_not_redirected() {
+    let (install_url, install_seen) = endpoint("installation").await;
+    let mut config = ResolvedConfig::default();
+    config.models.default = "install".into();
+    config.providers.entries.insert(
+        "install".into(),
+        swage_config::ProviderEndpointConfig {
+            protocol: swage_config::Protocol::OpenAi,
+            base_url: Some(install_url),
+            ..Default::default()
+        },
+    );
+    config.models.entries.insert(
+        "install".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: "install".into(),
+            model_id: "shared-upstream".into(),
+            aliases: vec!["writer".into()],
+            ..Default::default()
+        },
+    );
+    let fixture = fixture(config.clone()).await;
+    let state = &fixture.state;
+    state.replace_provider(
+        crate::startup::create_state_provider(
+            state,
+            &config,
+            &crate::provider_keys::ProviderKeys::new(&state.secret_manager),
+        )
+        .await,
+    );
+    fixture
+        .storage
+        .set_session_selected_model(fixture.session_id, Some("gone".into()))
+        .await
+        .unwrap();
+
+    let offer = list_offered(state, fixture.session_id)
+        .await
+        .unwrap()
+        .controls
+        .remove(0);
+    let error = invoke_offered(
+        state,
+        fixture.session_id,
+        fixture.reply_id,
+        &offer.function,
+        InvokeOfferedReplyControlRequest {
+            binding: offer.binding,
+            text: None,
+        },
+    )
+    .await
+    .expect_err("the completion is refused");
+    assert!(matches!(error, ReplyControlError::Refused(_)), "{error:?}");
+    assert!(
+        error.to_string().contains("then use the control again"),
+        "{error}"
+    );
+    assert!(install_seen.lock().unwrap().is_empty());
+}
+
+/// A control whose call on the conversation's model fails because that
+/// model has gone, or because every model is switched off, is refused with
+/// the reason, a thing the person can mend, not failed as the control's
+/// fault: whether it asks for a completion or reads the model, and whether
+/// the conversation kept a model, lost its choice in an upgrade or made none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_control_failing_on_a_gone_model_is_refused_with_the_reason() {
+    let mut offered = ResolvedConfig::default();
+    offered.models.default = "install".into();
+    offered.providers.entries.insert(
+        "install".into(),
+        swage_config::ProviderEndpointConfig {
+            protocol: swage_config::Protocol::OpenAi,
+            ..Default::default()
+        },
+    );
+    offered.models.entries.insert(
+        "install".into(),
+        swage_config::ModelEndpointConfig {
+            provider_id: "install".into(),
+            model_id: "install-model".into(),
+            ..Default::default()
+        },
+    );
+    let mut switched_off = offered.clone();
+    let mut install = switched_off.models.entries.remove("install").unwrap();
+    install.offered = false;
+    switched_off
+        .models
+        .withheld
+        .insert("install".into(), install);
+
+    // (catalogue, kept model, unmatched choice, words the refusal carries)
+    let cases = [
+        (
+            &offered,
+            Some("gone"),
+            None,
+            "Send a message with another model",
+        ),
+        (&switched_off, Some("install"), None, "Switch one on"),
+        (&switched_off, None, Some("legacy"), "Switch one on"),
+        (&switched_off, None, None, "Switch one on"),
+    ];
+    for (config, kept, unmatched, expected) in cases {
+        let fixture = fixture_with_package(
+            FIXTURE_AGENT_ID,
+            config.clone(),
+            Package {
+                name: "model-user",
+                manifest: r#"
+                    name = "model-user"
+                    version = "1"
+                    description = "Uses the conversation's model."
+                    script = "plugin.js"
+                    grants = ["model"]
+                    [[provides.reply_controls]]
+                    name = "ask"
+                    label = "Ask"
+                    [[provides.reply_controls]]
+                    name = "read"
+                    label = "Read model"
+                "#,
+                script: r#"
+                    swage.provide.replyControl("ask", async () => {
+                        const reply = await swage.complete({ messages: [{ role: "user", content: "check" }] });
+                        return { message: reply.content };
+                    });
+                    swage.provide.replyControl("read", async () => {
+                        const model = await swage.model();
+                        return { message: model.model };
+                    });
+                "#,
+                tools: Vec::new(),
+            },
+            |_| async {},
+        )
+        .await;
+        let state = &fixture.state;
+        if let Some(kept) = kept {
+            fixture
+                .storage
+                .set_session_selected_model(fixture.session_id, Some(kept.into()))
+                .await
+                .unwrap();
+        }
+        if let Some(unmatched) = unmatched {
+            let id = fixture.session_id.to_string();
+            fixture
+                .storage
+                .with_conn(move |conn| {
+                    conn.execute(
+                        "UPDATE sessions SET unmatched_model_choice = ?1 WHERE id = ?2",
+                        [unmatched.to_owned(), id],
+                    )
+                })
+                .await
+                .unwrap();
+        }
+        let offers = list_offered(state, fixture.session_id)
+            .await
+            .unwrap()
+            .controls;
+        assert_eq!(offers.len(), 2);
+        for offer in offers {
+            let function = offer.function.clone();
+            let error = invoke_offered(
+                state,
+                fixture.session_id,
+                fixture.reply_id,
+                &offer.function,
+                InvokeOfferedReplyControlRequest {
+                    binding: offer.binding,
+                    text: None,
+                },
+            )
+            .await
+            .expect_err("the control is refused");
+            let ReplyControlError::Refused(message) = &error else {
+                panic!("{function} {kept:?} {unmatched:?}: {error:?}");
+            };
+            assert!(
+                message.contains(expected) && message.contains("use the control again"),
+                "{function} {kept:?} {unmatched:?}: {message}"
+            );
+        }
+    }
+}

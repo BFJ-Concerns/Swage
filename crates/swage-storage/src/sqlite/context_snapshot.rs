@@ -23,32 +23,64 @@ fn parse_dt(s: &str) -> rusqlite::Result<DateTime<Utc>> {
 // ContextSnapshotStore
 // ---------------------------------------------------------------------------
 
+/// Write `turn_id`'s report, replacing any earlier one, with the turn's
+/// compaction fact beside it.
+fn write_snapshot(
+    tx: &rusqlite::Transaction<'_>,
+    turn_id: Uuid,
+    report_json: &str,
+) -> rusqlite::Result<()> {
+    // INSERT OR REPLACE: one snapshot per turn; newer report wins.
+    tx.execute(
+        "INSERT OR REPLACE INTO context_snapshots (turn_id, report_json, created_at)
+         VALUES (?1, ?2, ?3)",
+        params![turn_id.to_string(), report_json, Utc::now().to_rfc3339()],
+    )?;
+    // Keep the small compaction fact with the turn for branch copies
+    // and position queries, without reading context report bodies.
+    tx.execute(
+        "UPDATE turns SET history_compacted = EXISTS (
+            SELECT 1 FROM json_each(?2, '$.compaction_applied') AS record
+            WHERE record.value ->> 'element' IN ('history', 'agent_history')
+              AND CAST(record.value ->> 'messages_removed' AS INTEGER) > 0
+         ) WHERE id = ?1",
+        params![turn_id.to_string(), report_json],
+    )?;
+    Ok(())
+}
+
 #[async_trait]
 impl ContextSnapshotStore for SqliteStorage {
     async fn store_snapshot(&self, turn_id: Uuid, report_json: &str) -> Result<(), StorageError> {
         let report_json = report_json.to_owned();
-        let now = Utc::now().to_rfc3339();
-
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
-            // INSERT OR REPLACE: one snapshot per turn; newer report wins.
-            tx.execute(
-                "INSERT OR REPLACE INTO context_snapshots (turn_id, report_json, created_at)
-                 VALUES (?1, ?2, ?3)",
-                params![turn_id.to_string(), &report_json, &now],
-            )?;
-            // Keep the small compaction fact with the turn for branch copies
-            // and position queries, without reading context report bodies.
-            tx.execute(
-                "UPDATE turns SET history_compacted = EXISTS (
-                    SELECT 1 FROM json_each(?2, '$.compaction_applied') AS record
-                    WHERE record.value ->> 'element' IN ('history', 'agent_history')
-                      AND CAST(record.value ->> 'messages_removed' AS INTEGER) > 0
-                 ) WHERE id = ?1",
-                params![turn_id.to_string(), &report_json],
-            )?;
+            write_snapshot(&tx, turn_id, &report_json)?;
             tx.commit()?;
             Ok(())
+        })
+        .await
+    }
+
+    async fn store_snapshot_pinning_model(
+        &self,
+        turn_id: Uuid,
+        report_json: &str,
+        session_id: Uuid,
+        model_key: String,
+    ) -> Result<bool, StorageError> {
+        let report_json = report_json.to_owned();
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            write_snapshot(&tx, turn_id, &report_json)?;
+            let pinned = tx.execute(
+                "UPDATE sessions SET selected_model_id = ?2, updated_at = ?3
+                 WHERE id = ?1 AND unmatched_model_choice IS NULL
+                   AND (selected_model_id IS NULL OR trim(selected_model_id) = '')",
+                params![session_id.to_string(), model_key, Utc::now().to_rfc3339()],
+            )? != 0;
+            tx.commit()?;
+            Ok(pinned)
         })
         .await
     }
@@ -128,6 +160,11 @@ mod tests {
 
     /// Create a topic → session → thread → turn chain, returning storage + turn_id.
     async fn make_turn() -> (SqliteStorage, Uuid) {
+        let (storage, turn_id, _) = make_session_turn().await;
+        (storage, turn_id)
+    }
+
+    async fn make_session_turn() -> (SqliteStorage, Uuid, Uuid) {
         let storage = SqliteStorage::in_memory().unwrap();
         let topic = storage
             .create(NewTopic {
@@ -170,7 +207,90 @@ mod tests {
             .await
             .unwrap();
 
-        (storage, turn.id)
+        (storage, turn.id, session.id)
+    }
+
+    async fn selected_model(storage: &SqliteStorage, session_id: Uuid) -> Option<String> {
+        storage
+            .get_session(session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .selected_model_id
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_snapshot_pins_the_model_of_a_session_with_none() {
+        let (storage, turn_id, session_id) = make_session_turn().await;
+
+        assert!(
+            storage
+                .store_snapshot_pinning_model(turn_id, "{}", session_id, "first".into())
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            selected_model(&storage, session_id).await.as_deref(),
+            Some("first")
+        );
+        assert_eq!(
+            storage.get_snapshot(turn_id).await.unwrap().as_deref(),
+            Some("{}")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_snapshot_keeps_a_newer_choice_and_an_unmatched_one() {
+        let (storage, turn_id, session_id) = make_session_turn().await;
+        storage
+            .set_session_selected_model(session_id, Some("newer".into()))
+            .await
+            .unwrap();
+        assert!(
+            !storage
+                .store_snapshot_pinning_model(turn_id, "{}", session_id, "first".into())
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            selected_model(&storage, session_id).await.as_deref(),
+            Some("newer")
+        );
+        assert_eq!(
+            storage.get_snapshot(turn_id).await.unwrap().as_deref(),
+            Some("{}")
+        );
+
+        storage
+            .with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE sessions SET selected_model_id = NULL,
+                     unmatched_model_choice = 'gone' WHERE id = ?1",
+                    rusqlite::params![session_id.to_string()],
+                )
+            })
+            .await
+            .unwrap();
+        assert!(
+            !storage
+                .store_snapshot_pinning_model(turn_id, "{}", session_id, "first".into())
+                .await
+                .unwrap()
+        );
+        assert_eq!(selected_model(&storage, session_id).await, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_snapshot_that_cannot_be_written_pins_no_model() {
+        let (storage, _, session_id) = make_session_turn().await;
+
+        assert!(
+            storage
+                .store_snapshot_pinning_model(Uuid::new_v4(), "{}", session_id, "first".into())
+                .await
+                .is_err()
+        );
+        assert_eq!(selected_model(&storage, session_id).await, None);
     }
 
     #[tokio::test(flavor = "multi_thread")]
