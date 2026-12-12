@@ -497,6 +497,32 @@ All notable changes to Swage are documented in this file.
 
 ### Fixed
 
+- A conversation whose model has gone can still be used: choosing another
+  model in the composer and sending keeps what was typed, a message the
+  gateway refuses before it becomes a turn is given back to the composer
+  (the new `message_refused` WebSocket event), reference files and text
+  attachments are accepted, and a reply control that calls no model runs.
+  A model refusal says what to do in words that fit what was tried, and a
+  reply control's configuration problem is no longer a server error.
+- A model chosen with a message becomes the conversation's model only once
+  the message's turn holds the conversation, so Stop reaches the message
+  while the choice waits. A chosen model, and the model of an API request
+  that waits in the queue, is held to the catalogue key it named: when that
+  model leaves and another answers to the key as an alias, the message is
+  refused rather than sent to the other model. An API request's model name
+  is resolved to its key once, when it is submitted.
+- A conversation created without an effort no longer keeps its model's
+  default effort as its own, so a replacement model serves at its own
+  default.
+- A first turn's model becomes the conversation's in the same write as the
+  turn's context record; a write that fails leaves neither and no longer
+  marks a refused or incomplete turn as failed.
+- A turn stopped by switching its conversation to Read-only while it was
+  being admitted is recorded as stopped, not failed.
+- A conversation whose creation fails after it was stored is removed, so a
+  retried request makes one conversation.
+- A delegated agent or workflow call whose scope switches off every model
+  is refused instead of being sent to the installation's model.
 - A turn that composes its context with a named JavaScript assembly no
   longer risks aborting the gateway with `Check failed: IsOnCentralStack()`.
   The script runs on a thread of its own, so the JavaScript engine has its

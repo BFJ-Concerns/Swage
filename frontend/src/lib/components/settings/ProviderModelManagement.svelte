@@ -191,7 +191,7 @@
       title={listingReadOnItsOwn ? "Ask the provider for its list of models now. Swage also asks when the gateway starts and every hour." : "Ask the provider for its list of models now. For this provider Swage asks only when you do."}
     ><Icon name="retry" /><span>Read listing</span></button>
   </div>
-  <p class="models-lead">Every model the provider lists is offered wherever a model is chosen. Switch one off to stop offering it; anything set on it is kept.</p>
+  <p class="models-lead">Models listed for chat are offered wherever a model is chosen. Switch one off to stop offering it; anything set on it is kept.</p>
   {#if !codexUsable}<p class="sign-in-guidance warning">These models cannot be used until the ChatGPT account is signed in.</p>{/if}
   {#if listingNote}<p class="listing-note" role="status">{listingNote}</p>
   {:else if selected && listedCount !== null}<p class="listing-note" role="status">The provider's listing names {listedCount} {listedCount === 1 ? "model" : "models"}.</p>{/if}

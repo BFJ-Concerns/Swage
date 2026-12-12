@@ -171,7 +171,9 @@ function saidAlone(content) {
 // A message's content as recorded for a journey to read: text as it was
 // said, blocks as they were sent.
 function asSaid(content) {
-  return typeof content === "string" ? saidAlone(content) : content;
+  return typeof content === "string" || content?.every((block) => block.type === "text")
+    ? saidAlone(content)
+    : content;
 }
 
 async function handle(request, response) {

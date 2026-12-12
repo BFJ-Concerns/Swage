@@ -1494,7 +1494,7 @@ describe("App", () => {
     expect(conversationsApi.createConversation).toHaveBeenCalledWith(selectedTopic.id, null, null, null);
   });
 
-  const NO_MODEL_GUIDANCE = "No model is set up yet, so a message has nowhere to go.";
+  const NO_MODEL_GUIDANCE = "No chat models are available.";
 
   /** Chooses the default model on the Providers settings page. */
   function chooseDefaultModel(modelId: string) {
@@ -2923,8 +2923,8 @@ describe("App", () => {
     await settleUi();
     expect(window.location.pathname).toBe("/conversations/conv-settings-model");
     const composerModel = () =>
-      document.querySelector<HTMLSelectElement>('select[aria-label="Model"]')?.value;
-    expect(composerModel()).toBe("local/new-model");
+      document.querySelector<HTMLSelectElement>('select[aria-label="Model"]')?.selectedOptions[0]?.textContent?.trim();
+    expect(composerModel()).toBe("Default · local/new-model");
 
     const textarea = document.querySelector<HTMLTextAreaElement>("textarea");
     flushSync(() => {
@@ -2965,7 +2965,7 @@ describe("App", () => {
 
     flushSync(() => placeButton("Sessions")!.click());
     await settleUi();
-    expect(composerModel()).toBe("local/new-model");
+    expect(composerModel()).toBe("Default · local/new-model");
 
     const retainedTextarea =
       document.querySelector<HTMLTextAreaElement>("textarea");

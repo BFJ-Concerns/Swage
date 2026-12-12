@@ -3003,3 +3003,8 @@ describe("SettingsPage", () => {
   });
 
 });
+
+it("explains that model listings automatically offer chat models", () => {
+  expect(modelManagementSource).toContain("Models listed for chat");
+  expect(modelManagementSource).not.toContain("Every model the provider's listing names is offered");
+});

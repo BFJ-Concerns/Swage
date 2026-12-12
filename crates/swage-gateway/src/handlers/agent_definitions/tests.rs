@@ -1,6 +1,10 @@
+use swage_storage::fixtures::new_session;
 use uuid::Uuid;
 
-use super::{EffectiveAgentDefinitionSourceScope, effective_agent_definition_response};
+use super::{
+    EffectiveAgentDefinitionSourceScope, Json, effective_agent_definition_response,
+    effective_agent_definitions_for_scope,
+};
 
 #[test]
 fn effective_agent_response_maps_each_source_scope() {
@@ -39,4 +43,36 @@ fn effective_agent_response_maps_each_source_scope() {
             .source_scope,
         EffectiveAgentDefinitionSourceScope::Topic
     );
+}
+
+#[tokio::test]
+async fn offers_catalogues_for_existing_workers_and_deleted_agents() {
+    let config = crate::test_support::codex_turn_config();
+    let (state, _) = crate::test_support::make_state_with_config(vec![], config).await;
+    let scope = state.topic_store.general_scope().await.unwrap();
+    for id in [swage_config::RESERVED_WORKFLOW_AGENT_ID, "deleted-agent"] {
+        state
+            .storage
+            .create_session(swage_storage::NewSession {
+                agent_id: id.into(),
+                ..new_session(scope.id)
+            })
+            .await
+            .unwrap();
+    }
+
+    let Json(response) = effective_agent_definitions_for_scope(&state, scope.id)
+        .await
+        .unwrap();
+    for id in [swage_config::RESERVED_WORKFLOW_AGENT_ID, "deleted-agent"] {
+        let agent = response
+            .definitions
+            .iter()
+            .find(|agent| agent.id == id)
+            .unwrap();
+        assert!(!agent.selectable);
+        let catalogue = agent.model_catalogue.as_ref().unwrap();
+        assert_eq!(catalogue.default_model.as_deref(), Some("codex"));
+        assert!(catalogue.offered.contains_key("codex"));
+    }
 }
