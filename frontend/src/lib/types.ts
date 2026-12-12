@@ -265,6 +265,7 @@ const serverEventKinds = {
   approval_expired: true,
   approval_decision_error: true,
   message_queued: true,
+  message_refused: true,
   queue_drained: true,
   queue_restored: true,
   queued_message_sent: true,

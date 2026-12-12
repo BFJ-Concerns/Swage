@@ -60,7 +60,7 @@ async function setup(fresh = false) {
     createConversation,
   });
   const input = createClassComponent({ component: MessageInput, target: document.body, props: {
-    store: stream, sessionId: fresh ? null : "session-one", modelOptions: ["vision-model"],
+    store: stream, sessionId: fresh ? null : "session-one", modelOptions: ["vision-model"], unavailableModel: null as string | null, modelCatalogueReady: false,
   } });
   mounted.push(() => input.$destroy());
   flushSync();
@@ -347,4 +347,42 @@ describe("images in the conversation", () => {
     flushSync(() => retry!.click());
     expect(sendMessage.mock.calls.at(-1)?.[3]).toEqual([image]);
   });
+});
+
+it("registers a Markdown reference on a conversation whose model has gone", async () => {
+  const { input, created, createConversation } = await setup();
+  input.$set({ unavailableModel: "withdrawn", modelCatalogueReady: true });
+  flushSync();
+  choose([new File(["# Notes"], "notes.md", { type: "text/markdown" })]);
+  await vi.waitFor(() => expect(created).toEqual([
+    expect.objectContaining({ session_id: "session-one", mime_type: "text/markdown", content_text: "# Notes" }),
+  ]));
+  expect(createConversation).not.toHaveBeenCalled();
+});
+
+it("restores images from a refused send without overwriting a newer draft", async () => {
+  const { stream, sendMessage } = await setup();
+  paste();
+  await vi.waitFor(() => expect(document.querySelector(".attached-image")).not.toBeNull());
+  send("The first draft");
+  const [session, , , attachments, , clientId] = sendMessage.mock.lastCall!;
+  const textarea = document.querySelector("textarea")!;
+  function type(text: string) {
+    flushSync(() => {
+      textarea.value = text;
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  }
+  type("My newer draft");
+  flushSync(() => stream.handleServerEvent({
+    type: "message_refused", client_id: clientId, code: "request_failed", message: "Image refused by the gateway.",
+  }, session));
+  expect(textarea.value).toBe("My newer draft");
+  expect(document.body.textContent).toContain("Image refused by the gateway.");
+  const restore = [...document.querySelectorAll("button")].find((button) => button.textContent === "Add to draft")!;
+  flushSync(() => restore.click());
+  expect(textarea.value).toBe("My newer draft\n\nThe first draft");
+  expect(document.querySelector(".attached-image img")?.getAttribute("src")).toBe(attachments[0].url);
+  send(textarea.value);
+  expect(sendMessage.mock.lastCall?.[3]).toEqual(attachments);
 });

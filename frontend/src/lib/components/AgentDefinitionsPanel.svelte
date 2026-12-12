@@ -28,8 +28,8 @@
     void listEffectiveAgentDefinitions(currentTopicId)
       .then((loaded) => {
         if (generation !== loadGeneration) return;
-        definitions = loaded;
-        selectedId = loaded[0]?.id ?? "";
+        definitions = loaded.filter((definition) => definition.selectable || definition.is_builtin);
+        selectedId = definitions[0]?.id ?? "";
       })
       .catch((err: unknown) => {
         if (generation !== loadGeneration) return;

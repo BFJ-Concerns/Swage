@@ -3978,6 +3978,74 @@ async fn assert_named_call_replays_after_definition_deletion(source: &str) {
 
 mod refusals;
 
+/// A workflow call in a scope that switches off every model it had is
+/// refused, not sent to the installation's provider in their place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_in_a_scope_with_every_model_switched_off_reaches_no_provider() {
+    let storage = Arc::new(SqliteStorage::in_memory().expect("storage"));
+    let topic = storage.general_scope().await.expect("topic");
+    let mut config = fallback_test_config();
+    for (key, model) in std::mem::take(&mut config.models.entries) {
+        config.models.withheld.insert(
+            key,
+            swage_config::ModelEndpointConfig {
+                offered: false,
+                ..model
+            },
+        );
+    }
+    config.models.default = String::new();
+    let provider = Arc::new(ScriptedRecordingProvider {
+        outputs: std::sync::Mutex::new(vec![scripted_text_output("answer")].into()),
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn Storage>,
+        Arc::clone(&storage) as Arc<dyn TopicStore>,
+        Arc::clone(&provider) as Arc<dyn swage_provider::LlmProvider>,
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+
+    for source in [
+        r#"return await agent("answer");"#,
+        r#"const worker = await session({}); return await send(worker, "answer");"#,
+    ] {
+        let Json(started) = start_inline_run(
+            State(state.clone()),
+            Path(topic.id),
+            Json(StartInlineWorkflowRunRequest {
+                source: source.into(),
+                args: Value::Null,
+                budget: None,
+            }),
+        )
+        .await
+        .unwrap();
+        wait_for_terminal(&state, started.id).await;
+
+        let run = storage.get_workflow_run(started.id).await.unwrap().unwrap();
+        assert_eq!(run.state, "failed", "{source}");
+        assert!(
+            run.error_message
+                .as_deref()
+                .is_some_and(|message| message.contains("No model is offered")),
+            "{source}: {:?}",
+            run.error_message
+        );
+    }
+    assert!(provider.requests.lock().unwrap().is_empty());
+    assert!(
+        storage
+            .list_sessions_by_agent_id(BARE_WORKFLOW_AGENT_ID)
+            .await
+            .unwrap()
+            .is_empty(),
+        "no worker is opened for a call that cannot run"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fallback_uses_its_own_closing_allowance_and_preserves_a_refused_calls_failure() {
     let failed = |tokens, message: &str| {

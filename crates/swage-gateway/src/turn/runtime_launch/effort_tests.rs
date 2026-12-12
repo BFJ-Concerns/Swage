@@ -169,7 +169,7 @@ async fn process_turn_uses_selected_model_default_effort_without_session_metadat
 }
 
 #[tokio::test]
-async fn process_turn_uses_the_default_effort_of_an_explicit_alias() {
+async fn process_turn_uses_the_default_effort_of_a_requested_model() {
     let mut config = swage_config::ResolvedConfig::default();
     config.models.default = "model-a".to_string();
     config.models.entries.insert(
@@ -192,7 +192,8 @@ async fn process_turn_uses_the_default_effort_of_an_explicit_alias() {
         Box::pin(capture_provider_effort_for_model(
             None,
             Some("model-a".to_string()),
-            Some("friendly-b".to_string()),
+            // A request reaches the turn by the key its name resolved to.
+            Some("model-b".to_string()),
             config,
         ))
         .await,

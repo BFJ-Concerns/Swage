@@ -198,12 +198,12 @@ describe("MessageInput", () => {
       onNavigate,
     });
 
-    const addProvider = button("Add a provider in Settings")!;
-    expect(addProvider.closest("p")?.textContent?.trim()).toBe(
-      "No model is set up yet, so a message has nowhere to go. Add a provider in Settings",
+    const settingsLink = button("Check the model catalogue in Settings")!;
+    expect(settingsLink.closest("p")?.textContent?.trim()).toBe(
+      "No chat models are available. Check the model catalogue in Settings.",
     );
 
-    flushSync(() => addProvider.click());
+    flushSync(() => settingsLink.click());
 
     expect(onNavigate).toHaveBeenCalledWith("/settings/providers");
   });
@@ -281,6 +281,42 @@ describe("MessageInput", () => {
       button("Send")!.click();
     });
     expect(store.startTurn).toHaveBeenCalledWith("Use the named model", "other/coder", null, null);
+  });
+
+  it("keeps an explicit choice of the displayed default after the default changes", () => {
+    const store = makeStreamingStore();
+    const input = createClassComponent({
+      component: MessageInput, target: document.body, props: {
+        store, modelOptions: ["default", "other"], selectedModelId: "default",
+        followDefault: true, sessionId: "conversation",
+      },
+    });
+    try {
+      flushSync();
+      const picker = document.querySelector<HTMLSelectElement>('[aria-label="Model"]')!;
+      expect(picker.selectedOptions[0]?.textContent).toContain("Default · default");
+      setTextareaValue("Use this exact model");
+      flushSync(() => {
+        picker.value = "default";
+        picker.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      input.$set({ selectedModelId: "other" });
+      flushSync();
+      flushSync(() => document.querySelector<HTMLButtonElement>(".action.send")!.click());
+      expect(store.startTurn).toHaveBeenCalledWith("Use this exact model", "default", null, null);
+    } finally {
+      input.$destroy();
+    }
+  });
+
+  it("offers files and folders on an existing conversation whose model has gone", () => {
+    mountComponent(undefined, {
+      unavailableModel: "withdrawn",
+      sessionId: "conversation",
+      modelOptions: ["replacement"],
+    });
+    expect(document.querySelector<HTMLButtonElement>('button[aria-label="Attach files"]')?.disabled).toBe(false);
+    expect(document.querySelector<HTMLButtonElement>('button[aria-label="Attach folder"]')?.disabled).toBe(false);
   });
 
   it("asks for another model when the conversation's own has gone, and sends only once one is chosen", () => {

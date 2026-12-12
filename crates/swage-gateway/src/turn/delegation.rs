@@ -1390,19 +1390,6 @@ impl DelegationHandler for GatewayDelegationHandler {
             sender_session_id,
         )
         .await?;
-        let fixed_selection = existing_named_child
-            .as_ref()
-            .map(|child| {
-                if let Some(choice) = &child.session.unmatched_model_choice {
-                    return Err(AgentError::InvalidConfig(format!(
-                        "The named child's previous model choice '{choice}' could not be matched during upgrade. Start a new child under a different name with an offered model."
-                    )));
-                }
-                child.session.delegated_selection.clone().ok_or_else(|| {
-                    AgentError::InvalidConfig("named child has no creation selection".into())
-                })
-            })
-            .transpose()?;
         let read_child_option = |key: &str| -> Result<Option<serde_json::Value>, AgentError> {
             existing_named_child
                 .as_ref()
@@ -1467,6 +1454,27 @@ impl DelegationHandler for GatewayDelegationHandler {
                 .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
             (target_resolved, browser)
         };
+        // Nobody can choose another model while every model is switched
+        // off, so that is said before any remedy that asks for one.
+        super::ensure_any_model_offered(
+            &target_resolved.models,
+            &format!("delegated agent '{target_agent_id}'"),
+            "Switch one on and try again.",
+        )
+        .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
+        let fixed_selection = existing_named_child
+            .as_ref()
+            .map(|child| {
+                if let Some(choice) = &child.session.unmatched_model_choice {
+                    return Err(AgentError::InvalidConfig(format!(
+                        "The named child's previous model choice '{choice}' could not be matched during upgrade. Start a new child under a different name with an offered model."
+                    )));
+                }
+                child.session.delegated_selection.clone().ok_or_else(|| {
+                    AgentError::InvalidConfig("named child has no creation selection".into())
+                })
+            })
+            .transpose()?;
         let mut prompt_decision = None;
         let mut target_resolved = match task_definition.as_deref() {
             Some(id) => {
@@ -1531,6 +1539,12 @@ impl DelegationHandler for GatewayDelegationHandler {
                 selection
             }
             None => {
+                super::ensure_some_model_offered(
+                    &target_resolved.models,
+                    &format!("delegated agent '{target_agent_id}'"),
+                    "Switch one on and try again.",
+                )
+                .map_err(|error| AgentError::InvalidConfig(error.to_string()))?;
                 if !target_resolved.models.default.is_empty() {
                     super::ensure_model_offered(
                         &target_resolved.models,

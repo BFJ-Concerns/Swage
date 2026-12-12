@@ -1229,3 +1229,75 @@ async fn delegated_turn_uses_its_own_catalogue_key_for_plugin_settings() {
         requests[1].messages
     );
 }
+
+/// A delegation in a scope that switches off every model it had is refused,
+/// not sent to the installation's provider in their place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delegation_in_a_scope_with_every_model_switched_off_reaches_no_provider() {
+    let _swage_home = SwageHomeGuard::isolate();
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session = storage.create_session(new_session(topic.id)).await.unwrap();
+    let thread = ThreadStore::create(
+        &*storage,
+        NewThread {
+            session_id: session.id,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let parent_turn = storage
+        .create_turn(NewTurn {
+            thread_id: thread.id,
+            agent_id: "gateway".into(),
+            state: TurnState::Processing,
+            user_input: Some("delegate".into()),
+            parent_turn_id: None,
+        })
+        .await
+        .unwrap();
+    let (provider, captured) = CapturingMultiRoundProvider::new(vec![vec![StreamChunk::Done {
+        finish_reason: None,
+    }]]);
+    let mut config = swage_config::ResolvedConfig::default();
+    config.models.withheld.insert(
+        "switched-off".into(),
+        swage_config::ModelEndpointConfig {
+            model_id: "switched-off-wire".into(),
+            offered: false,
+            ..Default::default()
+        },
+    );
+    let state = AppState::for_test(
+        storage.clone() as Arc<dyn swage_storage::store::Storage>,
+        storage.clone() as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(provider),
+        config,
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let error = GatewayDelegationHandler::new(state)
+        .handle_delegation(
+            "gateway",
+            "answer",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            DispatchContextComposition::default(),
+            "call",
+            "gateway",
+            parent_turn.id,
+            topic.id,
+            CancellationToken::new(),
+            DelegateCompletionMode::Wait,
+        )
+        .await
+        .err()
+        .expect("the delegation is refused");
+    assert!(error.to_string().contains("No model is offered"), "{error}");
+    assert!(captured.lock().unwrap().is_empty());
+}

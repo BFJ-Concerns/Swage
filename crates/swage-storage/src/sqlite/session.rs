@@ -672,23 +672,6 @@ impl SessionStore for SqliteStorage {
             })
     }
 
-    async fn initialise_session_selected_model(
-        &self,
-        id: Uuid,
-        model_key: String,
-    ) -> Result<bool, StorageError> {
-        self.with_conn(move |conn| {
-            conn.execute(
-                "UPDATE sessions SET selected_model_id = ?2, updated_at = ?3
-                 WHERE id = ?1 AND unmatched_model_choice IS NULL
-                   AND (selected_model_id IS NULL OR trim(selected_model_id) = '')",
-                params![id.to_string(), model_key, Utc::now().to_rfc3339()],
-            )
-            .map(|affected| affected != 0)
-        })
-        .await
-    }
-
     async fn set_session_permission_preset(
         &self,
         id: Uuid,
@@ -808,33 +791,6 @@ mod tests {
                 .is_err()
         );
         assert!(storage.list_by_topic(topic_id).await.unwrap().is_empty());
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn initialising_the_first_model_preserves_a_newer_choice() {
-        let (storage, topic_id) = make_storage_with_topic().await;
-        let session = storage.create_session(new_session(topic_id)).await.unwrap();
-        storage
-            .set_session_selected_model(session.id, Some("newer".into()))
-            .await
-            .unwrap();
-
-        assert!(
-            !storage
-                .initialise_session_selected_model(session.id, "first-turn".into())
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            storage
-                .get_session(session.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .selected_model_id
-                .as_deref(),
-            Some("newer")
-        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

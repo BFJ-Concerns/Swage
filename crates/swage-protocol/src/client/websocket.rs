@@ -552,6 +552,17 @@ pub enum ServerEvent {
     },
     /// A request or connection error. Carries no turn settlement.
     Error { code: String, message: String },
+    /// A message this client sent neither started a turn nor joined the
+    /// queue, and nothing of it was recorded: the view gives its text and
+    /// attachments back to the composer and shows why. Any running turn
+    /// carries on.
+    MessageRefused {
+        /// The client id the message was sent with, when it carried one.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        client_id: Option<Uuid>,
+        code: String,
+        message: String,
+    },
     /// The identified turn ended on this error. Its recorded requests name
     /// the same turn, including requests announced after a view reconnects.
     TurnFailed {

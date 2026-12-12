@@ -1601,28 +1601,6 @@ impl SessionStore for MockStorage {
         Ok(session.clone())
     }
 
-    async fn initialise_session_selected_model(
-        &self,
-        id: Uuid,
-        model_key: String,
-    ) -> Result<bool, StorageError> {
-        let mut db = self.db.lock().await;
-        let Some(session) = db.sessions.get_mut(&id) else {
-            return Ok(false);
-        };
-        if session.unmatched_model_choice.is_some()
-            || session
-                .selected_model_id
-                .as_deref()
-                .is_some_and(|key| !key.trim().is_empty())
-        {
-            return Ok(false);
-        }
-        session.selected_model_id = Some(model_key);
-        session.updated_at = chrono::Utc::now();
-        Ok(true)
-    }
-
     async fn set_session_permission_preset(
         &self,
         id: Uuid,
@@ -3468,6 +3446,31 @@ impl ContextSnapshotStore for MockStorage {
             db.history_compacted.remove(&turn_id);
         }
         Ok(())
+    }
+
+    async fn store_snapshot_pinning_model(
+        &self,
+        turn_id: Uuid,
+        report_json: &str,
+        session_id: Uuid,
+        model_key: String,
+    ) -> Result<bool, StorageError> {
+        self.store_snapshot(turn_id, report_json).await?;
+        let mut db = self.db.lock().await;
+        let Some(session) = db.sessions.get_mut(&session_id) else {
+            return Ok(false);
+        };
+        if session.unmatched_model_choice.is_some()
+            || session
+                .selected_model_id
+                .as_deref()
+                .is_some_and(|key| !key.trim().is_empty())
+        {
+            return Ok(false);
+        }
+        session.selected_model_id = Some(model_key);
+        session.updated_at = chrono::Utc::now();
+        Ok(true)
     }
 
     async fn get_snapshot(&self, turn_id: Uuid) -> Result<Option<String>, StorageError> {

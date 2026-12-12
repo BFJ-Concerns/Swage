@@ -29,14 +29,17 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
-async function openConversation(messages: ReturnType<typeof makeConversationDetail>["messages"] = []) {
+async function openConversation(
+  messages: ReturnType<typeof makeConversationDetail>["messages"] = [],
+  sendBlockedReason?: () => string | null,
+) {
   vi.mocked(api.getConversation).mockResolvedValue(makeConversationDetail({ root_thread_id: "root-1", messages }));
   vi.mocked(api.listBranches).mockResolvedValue([]);
   const conversation = createConversationStore();
   await conversation.selectConversation("conv-1");
   const connection = { sendMessage: vi.fn() };
   const streaming = createStreamingStore({ conversationStore: conversation, connectionStore: connection });
-  component = mount(MessageDisplay, { target: document.body, props: { store: conversation, streamingStore: streaming } });
+  component = mount(MessageDisplay, { target: document.body, props: { store: conversation, streamingStore: streaming, sendBlockedReason } });
   flushSync();
   return { conversation, streaming, connection };
 }
@@ -137,6 +140,32 @@ describe("queued input display", () => {
     expect(messageRows("Queued message")).toHaveLength(1);
     expect(held?.querySelector(".message-content")?.textContent?.trim()).toBe("ping");
     expect(messageHeading(held)).toBe("You held for the next turn");
+  });
+
+  it("keeps an unconfirmed send available when its model blocks a resend", async () => {
+    const { streaming, connection } = await openConversation([], () => "Choose another model.");
+    flushSync(() => {
+      streaming.startTurn("First request");
+      streaming.startTurn("Unconfirmed follow-up");
+      streaming.handleServerEvent({
+        type: "error", code: "not_connected", message: "Connection lost.",
+        deliveryClientId: connection.sendMessage.mock.lastCall![5],
+      });
+    });
+    const retry = [...document.querySelectorAll("button")].find((button) => button.textContent === "Send again")!;
+    expect(retry.disabled).toBe(true);
+    retry.click();
+    expect(connection.sendMessage).toHaveBeenCalledTimes(2);
+    expect(document.querySelector('[aria-label="Waiting message"]')?.textContent).toContain("Unconfirmed follow-up");
+  });
+
+  it("shows an image refusal in the turn summary", async () => {
+    const reason = "the selected model does not read images";
+    await openConversation([{
+      id: "refused", role: "user", content: "See this image", timestamp: "2026-10-04T20:25:00Z",
+      turn_state: "failed", failure_message: `validation error: ${reason}`,
+    }]);
+    expect(document.querySelector(".turn-error p")?.textContent).toBe(reason);
   });
 
   it("gives a request that failed before any reply its recorded identity and cause", async () => {

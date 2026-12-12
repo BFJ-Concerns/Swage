@@ -9595,6 +9595,35 @@
             "type": "object"
           },
           {
+            "description": "A message this client sent neither started a turn nor joined the\nqueue, and nothing of it was recorded: the view gives its text and\nattachments back to the composer and shows why. Any running turn\ncarries on.",
+            "properties": {
+              "client_id": {
+                "description": "The client id the message was sent with, when it carried one.",
+                "format": "uuid",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "type": {
+                "const": "message_refused",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "code",
+              "message"
+            ],
+            "type": "object"
+          },
+          {
             "description": "The identified turn ended on this error. Its recorded requests name\nthe same turn, including requests announced after a view reconnects.",
             "properties": {
               "code": {
@@ -10237,7 +10266,7 @@
               "minimum": 0,
               "type": "integer"
             },
-            "description": "How many models each provider's saved listing names as last read,\nthose that answer no chat and so are never offered included. A\nprovider whose listing has not been read from its endpoint has none.",
+            "description": "How many models each provider's saved listing names as last read,\nincluding those it says answer no chat, which the listing alone\ndoes not offer: one is offered only as the default or by a row the\nowner keeps for it. A provider whose listing has not been read from\nits endpoint has none.",
             "type": "object"
           },
           "memory": {

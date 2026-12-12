@@ -906,8 +906,10 @@ pub use super::runtime_settings::{
 pub struct SettingsResponse {
     pub providers: BTreeMap<String, ProviderSettings>,
     /// How many models each provider's saved listing names as last read,
-    /// those that answer no chat and so are never offered included. A
-    /// provider whose listing has not been read from its endpoint has none.
+    /// including those it says answer no chat, which the listing alone
+    /// does not offer: one is offered only as the default or by a row the
+    /// owner keeps for it. A provider whose listing has not been read from
+    /// its endpoint has none.
     pub listed_model_counts: BTreeMap<String, u32>,
     pub default_provider: String,
     pub models: BTreeMap<String, ModelSettings>,

@@ -806,63 +806,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_explicit_model_takes_its_effort_from_the_retained_config_root() {
-        // A topicless conversation resolves under the general scope, whose
-        // cascade is Global → Agent: the agent overlay beneath general/ is the
-        // layer that can override the global model's effort.
-        let retained_root = tempfile::tempdir().expect("retained config root");
-        let agent_dir =
-            swage_core::ScopeLocation::General.agent_dir(retained_root.path(), "gateway");
-        std::fs::create_dir_all(&agent_dir).expect("create agent overlay directory");
-        std::fs::write(
-            retained_root.path().join("config.toml"),
-            r#"
-[providers]
-default = "test"
-
-[providers.entries.test]
-protocol = "openai"
-
-[models]
-default = "model-a"
-
-[models.entries.model-a]
-provider_id = "test"
-model_id = "global-model"
-default_effort = "low"
-capabilities.effort = { control = "levels", levels = ["low", "high"], can_disable = false }
-"#,
-        )
-        .expect("write global config");
-        std::fs::write(
-            agent_dir.join("config.toml"),
-            r#"
-[models.entries.model-a]
-provider_id = "test"
-model_id = "agent-model"
-default_effort = "high"
-capabilities.effort = { control = "levels", levels = ["low", "high"], can_disable = false }
-"#,
-        )
-        .expect("write agent config");
-
-        let (svc, storage) = make_definition_service();
-        let response = svc
-            .with_config(
-                swage_config::load_running_config_from(retained_root.path())
-                    .expect("load running global configuration"),
-                retained_root.path().to_path_buf(),
-            )
-            .create_conversation_with_model(Some("model-a".into()))
-            .await
-            .unwrap();
-
-        let session = storage.get_session(response.id).await.unwrap().unwrap();
-        assert_eq!(session.metadata.unwrap()["effort"], "high");
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn conversation_inherits_selected_model_default_effort() {
+    async fn a_replaced_model_serves_at_its_own_default_effort() {
         let config_root = tempfile::tempdir().expect("config root");
         let (svc, storage) = make_definition_service();
         let mut config = swage_config::ResolvedConfig::default();
@@ -882,6 +826,7 @@ capabilities.effort = { control = "levels", levels = ["low", "high"], can_disabl
             },
         );
 
+        let turn_config = config.clone();
         let response = svc
             .with_config(config, config_root.path().to_path_buf())
             .create_conversation_from_request(CreateConversationRequest {
@@ -893,11 +838,47 @@ capabilities.effort = { control = "levels", levels = ["low", "high"], can_disabl
             .unwrap();
 
         let session = storage.get_session(response.id).await.unwrap().unwrap();
-        assert_eq!(session.metadata.unwrap()["effort"], "high");
+        // The conversation keeps no effort of its own, so once its model
+        // is replaced the replacement's default serves, not model-b's.
+        assert!(session.metadata.is_none());
+        let replaced = crate::turn::requested_effort(
+            None,
+            session.metadata.as_ref(),
+            Some("model-a"),
+            &turn_config,
+        )
+        .unwrap();
+        assert_eq!(
+            replaced,
+            Some(swage_protocol::client::settings::Effort::Low)
+        );
+    }
+
+    /// A conversation whose creation fails after the store recorded it is
+    /// removed again, so a retried request makes exactly one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_creation_that_fails_after_it_is_recorded_leaves_no_conversation() {
+        let (svc, storage) = make_definition_service();
+        let topic = storage.general_scope().await.unwrap();
+        storage
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "ALTER TABLE surface_library_entries RENAME TO unavailable_entries",
+                )
+            })
+            .await
+            .unwrap();
+
+        assert!(svc.create_conversation().await.is_err());
+        assert!(
+            svc.create_session_in_topic(topic.id).await.is_err(),
+            "a conversation opened in a topic fails the same way"
+        );
+        assert!(storage.list_by_topic(topic.id).await.unwrap().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn conversation_inherits_aliased_model_default_effort() {
+    async fn an_aliased_choice_is_kept_by_its_key_without_an_effort() {
         let config_root = tempfile::tempdir().expect("config root");
         let (svc, storage) = make_definition_service();
         let mut config = swage_config::ResolvedConfig::default();
@@ -927,7 +908,7 @@ capabilities.effort = { control = "levels", levels = ["low", "high"], can_disabl
         let session = storage.get_session(response.id).await.unwrap().unwrap();
         assert_eq!(response.selected_model_id.as_deref(), Some("model-a"));
         assert_eq!(session.selected_model_id.as_deref(), Some("model-a"));
-        assert_eq!(session.metadata.unwrap()["effort"], "medium");
+        assert!(session.metadata.is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]

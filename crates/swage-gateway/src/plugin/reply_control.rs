@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use swage_core::Role;
+use swage_core::{GatewayError, Role};
 use swage_plugin::{HostCallFailure, InvocationContext, PluginError, PluginHost};
 use swage_protocol::client::plugin::{
     InvokeOfferedReplyControlRequest, InvokeReplyControlRequest, OfferedReplyControl,
@@ -155,7 +155,7 @@ pub async fn list_offered(
     if candidates.is_empty() {
         return Ok(ReplyControlOffers { controls });
     }
-    let (_, config) = session_config(state, &session).await?;
+    let SessionConfig { config, .. } = session_config(state, &session).await?;
     for function in &candidates {
         if let Ok(Some(binding)) = functions
             .select(
@@ -253,8 +253,8 @@ async fn invoke_control(
             "a reply control acts on an assistant reply".to_owned(),
         ));
     }
-    let (topic, config, browser) = session_config_with_browser(state, &session).await?;
-    let scope = SessionScope::build(state, &session, topic, config, browser).await;
+    let (settled, browser) = session_config_with_browser(state, &session).await?;
+    let scope = SessionScope::build(state, &session, settled, browser).await;
     let (plugin, target) = match admission {
         ControlAdmission::Private {
             plugin,
@@ -353,6 +353,7 @@ async fn invoke_control(
         action: Arc::clone(&action),
         conversation_position,
         session_tools: tokio::sync::Mutex::new(None),
+        model_refused: std::sync::atomic::AtomicBool::new(false),
     });
     let input = ReplyControlInput {
         message_id: message.id,
@@ -550,7 +551,10 @@ async fn invoke_control(
             Err(PluginError::Terminated(termination)) => Err(ReplyControlError::Failed(
                 super::call_interruption::terminated(termination),
             )),
-            Err(error) => Err(ReplyControlError::Failed(error.to_string())),
+            Err(error) => Err(match host.model_refusal() {
+                Some(refusal) => ReplyControlError::Refused(refusal.to_owned()),
+                None => ReplyControlError::Failed(error.to_string()),
+            }),
         }
     })
     .await
@@ -572,13 +576,35 @@ struct SessionScope {
     browser: Arc<crate::browser::BrowserTurn>,
     topic: swage_storage::model::Topic,
     config: swage_config::ResolvedConfig,
+    /// Why the conversation has no model to answer a completion, when its
+    /// model has gone: a control that calls none still runs.
+    model_refusal: Option<String>,
     agent_config: swage_agent::AgentConfig,
+}
+
+/// The configuration a turn of the session runs under, and why its model
+/// cannot serve a completion when it cannot.
+struct SessionConfig {
+    topic: swage_storage::Topic,
+    config: swage_config::ResolvedConfig,
+    model_refusal: Option<String>,
+}
+
+/// A failure to settle the session's configuration as the caller sees it:
+/// a configuration the person can mend is a refusal, not a server fault.
+fn configuration_error(error: GatewayError) -> ReplyControlError {
+    match error {
+        GatewayError::ValidationError(message) | GatewayError::ConfigError(message) => {
+            ReplyControlError::Refused(message)
+        }
+        other => ReplyControlError::Internal(other.to_string()),
+    }
 }
 
 async fn session_config(
     state: &AppState,
     session: &swage_storage::Session,
-) -> Result<(swage_storage::Topic, swage_config::ResolvedConfig), ReplyControlError> {
+) -> Result<SessionConfig, ReplyControlError> {
     let topic = state
         .topic_store
         .get(session.topic_id)
@@ -592,31 +618,41 @@ async fn session_config(
     let (config, _) =
         crate::turn::resolve_turn_admission_config(state, &topic.location(), session, None)
             .await
-            .map_err(|error| ReplyControlError::Internal(error.to_string()))?;
-    let config = crate::turn::conversation_model_config(config, session)
-        .map_err(|error| ReplyControlError::Internal(error.to_string()))?;
-    Ok((topic, config))
+            .map_err(configuration_error)?;
+    // A conversation whose model has gone keeps that model as its default,
+    // so nothing the control does falls back to another model; only a
+    // completion it asks for is refused.
+    let (config, model_refusal) = match crate::turn::conversation_model_config(
+        config.clone(),
+        session,
+        crate::turn::ModelUse::ReplyControl,
+    ) {
+        Ok(config) => (config, None),
+        Err(GatewayError::ValidationError(refusal)) => (
+            crate::turn::effective_session_config(config, session.selected_model_id.as_deref()),
+            Some(refusal),
+        ),
+        Err(error) => return Err(configuration_error(error)),
+    };
+    Ok(SessionConfig {
+        topic,
+        config,
+        model_refusal,
+    })
 }
 
 async fn session_config_with_browser(
     state: &AppState,
     session: &swage_storage::Session,
-) -> Result<
-    (
-        swage_storage::Topic,
-        swage_config::ResolvedConfig,
-        Arc<crate::browser::BrowserTurn>,
-    ),
-    ReplyControlError,
-> {
+) -> Result<(SessionConfig, Arc<crate::browser::BrowserTurn>), ReplyControlError> {
     let _settings = state.config_updates.lock().await;
-    let (topic, config) = session_config(state, session).await?;
+    let settled = session_config(state, session).await?;
     let browser = state
         .browser_runtime
-        .for_turn(session.id.to_string(), &config)
+        .for_turn(session.id.to_string(), &settled.config)
         .await
         .map_err(|error| ReplyControlError::Internal(error.to_string()))?;
-    Ok((topic, config, Arc::new(browser)))
+    Ok((settled, Arc::new(browser)))
 }
 
 impl SessionScope {
@@ -625,17 +661,21 @@ impl SessionScope {
         state: &AppState,
         session: &swage_storage::Session,
     ) -> Result<Self, ReplyControlError> {
-        let (topic, config, browser) = session_config_with_browser(state, session).await?;
-        Ok(Self::build(state, session, topic, config, browser).await)
+        let (settled, browser) = session_config_with_browser(state, session).await?;
+        Ok(Self::build(state, session, settled, browser).await)
     }
 
     async fn build(
         state: &AppState,
         session: &swage_storage::Session,
-        topic: swage_storage::Topic,
-        config: swage_config::ResolvedConfig,
+        settled: SessionConfig,
         browser: Arc<crate::browser::BrowserTurn>,
     ) -> Self {
+        let SessionConfig {
+            topic,
+            config,
+            model_refusal,
+        } = settled;
         let (mut agent_config, _) = crate::turn::build_agent_config_for_topic_workspace(
             state,
             session.agent_id.clone(),
@@ -656,6 +696,7 @@ impl SessionScope {
             browser,
             topic,
             config,
+            model_refusal,
             agent_config,
         }
     }
@@ -683,9 +724,35 @@ struct ReplyControlHost {
     /// sees as well.
     conversation_position: Option<swage_protocol::plugin::ConversationPosition>,
     session_tools: tokio::sync::Mutex<Option<SessionTools>>,
+    /// Set when a call on the conversation's model was refused, so a
+    /// handler that fails on that refusal is answered as a refusal the
+    /// person can mend rather than as the control's fault.
+    model_refused: std::sync::atomic::AtomicBool,
 }
 
 impl ReplyControlHost {
+    /// Why the control's call on the conversation's model was refused, when
+    /// it made one that was.
+    fn model_refusal(&self) -> Option<&str> {
+        self.model_refused
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then_some(self.scope.model_refusal.as_deref())
+            .flatten()
+    }
+
+    /// Refuse a call on the conversation's model when the model has gone.
+    fn conversation_model_offered(&self) -> Result<(), HostCallFailure> {
+        let Some(refusal) = &self.scope.model_refusal else {
+            return Ok(());
+        };
+        self.model_refused
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Err(HostCallFailure {
+            name: "HostUnavailableError".into(),
+            message: refusal.clone(),
+        })
+    }
+
     /// Build the session's dispatcher as a turn of the session would have
     /// it, under the session's own topic, agent and workspace.
     async fn session_tools(&self) -> Result<SessionTools, String> {
@@ -695,6 +762,7 @@ impl ReplyControlHost {
             topic,
             config,
             agent_config,
+            ..
         } = &self.scope;
         // Model-turn tool events have no place in the reply's finished stream.
         let (ws_tx, _) = tokio::sync::mpsc::unbounded_channel();
@@ -845,6 +913,11 @@ impl PluginHost for ReplyControlHost {
     }
 
     async fn complete(&self, request: Value) -> Result<Value, HostCallFailure> {
+        // A completion that names its own model needs none of the
+        // conversation's.
+        if request.get("model").is_none_or(Value::is_null) {
+            self.conversation_model_offered()?;
+        }
         super::completion::complete(
             &self.state,
             Arc::new(self.scope.config.clone()),
@@ -859,6 +932,7 @@ impl PluginHost for ReplyControlHost {
     async fn model(
         &self,
     ) -> Result<swage_protocol::plugin::isolate::SessionModel, HostCallFailure> {
+        self.conversation_model_offered()?;
         self.scope
             .config
             .session_model()
@@ -1770,6 +1844,46 @@ mod tests {
         .await
         .expect("runs");
         assert_eq!(counted.message, "12");
+    }
+
+    /// A conversation whose model has gone still offers and runs a control
+    /// that calls no model.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_control_that_calls_no_model_runs_after_the_model_has_gone() {
+        let fixture = fixture().await;
+        fixture
+            .storage
+            .set_session_selected_model(fixture.session_id, Some("gone".into()))
+            .await
+            .unwrap();
+
+        let offered = list_offered(&fixture.state, fixture.session_id)
+            .await
+            .expect("controls are offered");
+        assert!(!offered.controls.is_empty());
+        let counted = invoke(
+            &fixture.state,
+            call(&fixture, fixture.reply_id, "count", 1, None),
+        )
+        .await
+        .expect("runs without the model");
+        assert_eq!(counted.message, "12");
+    }
+
+    #[test]
+    fn a_configuration_the_person_can_mend_is_a_refusal() {
+        assert!(matches!(
+            configuration_error(GatewayError::ValidationError("model".into())),
+            ReplyControlError::Refused(_)
+        ));
+        assert!(matches!(
+            configuration_error(GatewayError::ConfigError("scope file".into())),
+            ReplyControlError::Refused(_)
+        ));
+        assert!(matches!(
+            configuration_error(GatewayError::RuntimeError("store".into())),
+            ReplyControlError::Internal(_)
+        ));
     }
 }
 

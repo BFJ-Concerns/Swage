@@ -14,7 +14,9 @@ import { flushSync, mount, tick, unmount } from "svelte";
 import * as workSurface from "../api/work-surface";
 import type { ServerEvent } from "../types";
 import App from "../../App.svelte";
-import { abandonThread, createConversation, getConversation, getThread, listBranches, listConversations } from "../api/conversations";
+import { abandonThread, createBranch, createConversation, getConversation, getThread, listBranches, listConversations } from "../api/conversations";
+import { listEffectiveAgentDefinitions } from "../api/agent-definitions";
+import { makeAgentDefinition } from "./fixtures/agent-definitions";
 import { listRecentSessions } from "../api/sessions";
 import { DISPLAY_PREFERENCES_KEY } from "../display-preferences";
 import type { RecentSession } from "../protocol/RecentSession";
@@ -253,7 +255,162 @@ describe("ambient channel control path", () => {
     await mountAppOnConversation();
     await vi.waitFor(() => {
       const menu = document.querySelector<HTMLSelectElement>('select[aria-label="Model"]');
-      expect(Array.from(menu?.options ?? [], (option) => option.value).sort()).toEqual(["listed/model", "test-model"]);
+      expect(Array.from(menu?.options ?? [], (option) => option.value).filter(Boolean).sort()).toEqual(["listed/model", "test-model"]);
+    });
+  });
+
+  function scopedModels(agent: string, id: string, selectable = true) {
+    return [makeAgentDefinition(agent, "topic", {
+      selectable, model_catalogue: { offered: { [id]: id }, switched_off: [], default_model: id },
+    })];
+  }
+
+  function modelOptions() {
+    return Array.from(document.querySelector<HTMLSelectElement>('select[aria-label="Model"]')?.options ?? [])
+      .filter((option) => option.value).map((option) => option.value);
+  }
+
+  it("replaces the scoped models even when the global settings refresh fails", async () => {
+    const signal = mockSessionSignal();
+    const definitions = vi.mocked(listEffectiveAgentDefinitions);
+    definitions.mockResolvedValueOnce(scopedModels("gateway", "withdrawn"));
+    await mountAppOnConversation();
+    await vi.waitFor(() => expect(modelOptions()).toEqual(["withdrawn"]));
+    definitions.mockResolvedValueOnce(scopedModels("gateway", "replacement"));
+    vi.mocked(fetchSettings).mockRejectedValueOnce(new Error("Settings unavailable"));
+    signal({ type: "settings_changed" });
+    await vi.waitFor(() => expect(modelOptions()).toEqual(["replacement"]));
+  });
+
+  it("clears stale scoped options after a failed read and lets the composer refresh them", async () => {
+    const signal = mockSessionSignal();
+    const definitions = vi.mocked(listEffectiveAgentDefinitions);
+    definitions.mockResolvedValueOnce(scopedModels("gateway", "withdrawn"));
+    await mountAppOnConversation();
+    await vi.waitFor(() => expect(modelOptions()).toEqual(["withdrawn"]));
+    definitions.mockRejectedValueOnce(new Error("Catalogue unavailable"));
+    signal({ type: "settings_changed" });
+    await vi.waitFor(() => expect(modelOptions()).toEqual([]));
+    const refresh = [...document.querySelectorAll("button")].find((button) => button.textContent === "Refresh models")!;
+    definitions.mockResolvedValueOnce(scopedModels("gateway", "replacement"));
+    refresh.click();
+    await vi.waitFor(() => expect(modelOptions()).toEqual(["replacement"]));
+  });
+
+  it("reloads scoped models when opening another conversation in the same scope", async () => {
+    const definitions = vi.mocked(listEffectiveAgentDefinitions);
+    definitions.mockResolvedValueOnce(scopedModels("gateway", "before-edit"));
+    await mountAppOnConversation();
+    await vi.waitFor(() => expect(modelOptions()).toEqual(["before-edit"]));
+    definitions.mockResolvedValueOnce(scopedModels("gateway", "after-edit"));
+    selectSession("Ledger migration");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("History of conv-2"));
+    await vi.waitFor(() => expect(modelOptions()).toEqual(["after-edit"]));
+  });
+
+  it("keeps an edit in place when its model is unavailable", async () => {
+    vi.mocked(listConversations).mockResolvedValueOnce([
+      { ...summaries[0], selected_model_id: "withdrawn" }, summaries[1],
+    ]);
+    vi.mocked(getConversation).mockResolvedValue({
+      ...detail("conv-1"), selected_model_id: "withdrawn", root_thread_id: "root",
+      messages: [{ ...detail("conv-1").messages[0], id: "original" } as ReturnType<typeof detail>["messages"][number]],
+    });
+    vi.mocked(listEffectiveAgentDefinitions).mockResolvedValue(scopedModels("gateway", "replacement"));
+    vi.mocked(createBranch).mockRejectedValue(new Error("Unexpected branch creation"));
+    onTestFinished(() => {
+      vi.mocked(createBranch).mockReset();
+      vi.mocked(getConversation).mockImplementation(async (id) => detail(id));
+      vi.mocked(listEffectiveAgentDefinitions).mockResolvedValue([]);
+    });
+    await mountAppOnConversation();
+    await vi.waitFor(() => expect(modelOptions()).toEqual(["replacement"]));
+    const button = (label: string) => [...document.querySelectorAll("button")].find((item) => item.textContent?.trim() === label)!;
+    button("Edit message").click();
+    await tick();
+    const edit = document.querySelector<HTMLTextAreaElement>('[aria-label="Edit message"]')!;
+    flushSync(() => {
+      edit.value = "A revised request";
+      edit.dispatchEvent(new Event("input", { bubbles: true }));
+      button("Send edited message").click();
+    });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Choose another model in the composer, then send again."));
+    expect(createBranch).not.toHaveBeenCalled();
+    expect(edit.value).toBe("A revised request");
+    const branch = {
+      child_thread_id: "edit-branch",
+      parent_thread_id: "root",
+      branched_from_message_id: "original",
+      state: "idle",
+      created_at: "2026-12-10T12:00:00Z",
+    };
+    vi.mocked(createBranch).mockResolvedValueOnce(branch);
+    vi.mocked(getThread).mockResolvedValueOnce({
+      id: branch.child_thread_id, session_id: "conv-1", agent_id: "gateway", state: "idle", messages: [],
+    });
+    wsClient.onStatusChange.mock.lastCall![0]("connected");
+    const picker = document.querySelector<HTMLSelectElement>('[aria-label="Model"]')!;
+    flushSync(() => {
+      picker.value = "replacement";
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    button("Send edited message").click();
+    await vi.waitFor(() => expect(wsClient.send.mock.lastCall?.[0]).toMatchObject({
+      type: "send_message", content: "A revised request", selected_model_id: "replacement",
+      thread_id: branch.child_thread_id,
+    }));
+    expect(createBranch).toHaveBeenCalledOnce();
+
+  });
+
+  it.each(["__workflow_ephemeral__", "deleted-agent"])("offers the scoped model for an existing %s session", async (agent) => {
+    vi.mocked(getConversation).mockResolvedValue({
+      ...detail("conv-1"), agent_id: agent, selected_model_id: "scoped",
+    });
+    onTestFinished(() => { vi.mocked(getConversation).mockImplementation(async (id) => detail(id)); });
+    vi.mocked(listConversations).mockResolvedValueOnce([
+      { ...summaries[0], agent_id: agent, selected_model_id: "scoped" }, summaries[1],
+    ]);
+    vi.mocked(listEffectiveAgentDefinitions).mockResolvedValueOnce([
+      ...scopedModels("gateway", "gateway-model"),
+      ...scopedModels(agent, "scoped", false),
+    ]);
+    await mountAppOnConversation();
+    await vi.waitFor(() => expect(modelOptions()).toEqual(["scoped"]));
+    wsClient.onStatusChange.mock.lastCall![0]("connected");
+    const draft = fillDraft("Continue on the scoped model");
+    flushSync(() => draft.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    expect(wsClient.send.mock.lastCall?.[0]).toMatchObject({
+      type: "send_message", content: "Continue on the scoped model",
+    });
+  });
+
+  it.each([true, false])("restores a refused send and unlocks model selection with a client id present = %s", async (withId) => {
+    await mountAppOnConversation();
+    wsClient.onStatusChange.mock.lastCall![0]("connected");
+    const draft = fillDraft("Keep this draft");
+    flushSync(() => draft.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    const sent = wsClient.send.mock.calls.map(([frame]) => frame).find((frame) => frame.type === "send_message");
+    expect(sent?.type).toBe("send_message");
+    const receive = wsClient.onEvent.mock.lastCall![0];
+    flushSync(() => receive({
+      type: "message_refused",
+      client_id: withId && sent?.type === "send_message" ? sent.client_id : null,
+      code: "request_failed",
+      message: "That model is no longer offered.",
+    }));
+    expect(draft.value).toBe("Keep this draft");
+    expect(document.querySelector<HTMLSelectElement>('[aria-label="Model"]')?.disabled).toBe(false);
+    expect(document.body.textContent).toContain("That model is no longer offered.");
+    expect([...document.querySelectorAll('[aria-label="Your message"]')].some((row) => row.textContent?.includes("Keep this draft"))).toBe(false);
+    const picker = document.querySelector<HTMLSelectElement>('[aria-label="Model"]')!;
+    flushSync(() => {
+      picker.value = "test-model";
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    flushSync(() => document.querySelector<HTMLButtonElement>(".action.send")!.click());
+    expect(wsClient.send.mock.lastCall?.[0]).toMatchObject({
+      type: "send_message", content: "Keep this draft", selected_model_id: "test-model",
     });
   });
 
@@ -855,8 +1012,8 @@ describe("ambient channel control path", () => {
       onReconnect: () => {},
       close: () => {},
     });
-    return () => listeners.forEach((listener) =>
-      listener({ type: "session_updated", session_id: "conv-1" }),
+    return (event: ServerEvent = { type: "session_updated", session_id: "conv-1" }) => listeners.forEach((listener) =>
+      listener(event),
     );
   }
 

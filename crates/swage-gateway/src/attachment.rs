@@ -52,7 +52,14 @@ pub async fn create_attachment(
                 .get_session(session_id)
                 .await?
                 .ok_or(GatewayError::ConversationNotFound { id: session_id })?;
-            session_turn_capabilities(state, &session).await?
+            // Every adapter carries a document as text, so only an image
+            // waits on the model the conversation's next turn would use: a
+            // conversation whose model has gone still takes a document.
+            if is_image_mime_type(&request.mime_type) {
+                session_turn_capabilities(state, &session).await?
+            } else {
+                crate::capabilities::WorkflowCapabilities::default()
+            }
         }
         AttachmentScopeKind::Topic => {
             let topic_id = request.topic_id.ok_or_else(|| {
@@ -207,7 +214,7 @@ pub fn spawn_ingestion_loop_until_cancelled(
 
 /// What the next turn in `session` can be given: the model it would use —
 /// the one the conversation selected, or its scope's default — as the
-/// running configuration serves it now.
+/// running configuration serves it now. Asked only of an image.
 async fn session_turn_capabilities(
     state: &AppState,
     session: &swage_storage::Session,
@@ -222,10 +229,15 @@ async fn session_turn_capabilities(
         .location();
     let (config, _) =
         crate::turn::resolve_turn_admission_config(state, &scope, session, None).await?;
-    let config = crate::turn::conversation_model_config(config, session)?;
+    let config =
+        crate::turn::conversation_model_config(config, session, crate::turn::ModelUse::Image)?;
     Ok(crate::capabilities::WorkflowCapabilities::for_config(
         &config,
     ))
+}
+
+fn is_image_mime_type(mime_type: &str) -> bool {
+    matches!(mime_type, "image/png" | "image/jpeg")
 }
 
 fn classify_attachment_kind(
@@ -241,7 +253,7 @@ fn classify_attachment_kind(
             }
             Ok(AttachmentKind::Document)
         }
-        "image/png" | "image/jpeg" => {
+        mime_type if is_image_mime_type(mime_type) => {
             if !capabilities.vision() {
                 return Err(GatewayError::ValidationError(
                     "vision ingestion is unavailable: the model this attachment would be given to reads no images".into(),
