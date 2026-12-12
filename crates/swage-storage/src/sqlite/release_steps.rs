@@ -256,10 +256,16 @@ pub(super) struct SchemaUnchanged {
 
 /// The releases that shipped the schema of a carried release unchanged,
 /// oldest first.
-pub(super) const SCHEMA_UNCHANGED: &[SchemaUnchanged] = &[SchemaUnchanged {
-    version: "0.0.3",
-    schema_of: "0.0.2",
-}];
+pub(super) const SCHEMA_UNCHANGED: &[SchemaUnchanged] = &[
+    SchemaUnchanged {
+        version: "0.0.3",
+        schema_of: "0.0.2",
+    },
+    SchemaUnchanged {
+        version: "0.0.6",
+        schema_of: "0.0.5",
+    },
+];
 
 /// A release whose stores this build knows by their schema and does not
 /// carry forward.

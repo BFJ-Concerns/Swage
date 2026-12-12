@@ -4,6 +4,8 @@ All notable changes to Swage are documented in this file.
 
 ## Unreleased
 
+## 0.0.6
+
 ### Before upgrading
 
 - Agents can no longer switch a running session’s permission preset. Operators can choose Unrestricted as the default in Settings. To let an agent edit security settings, grant `security_settings` by name or through a named bundle. A wildcard alone excludes it.
@@ -12,7 +14,6 @@ All notable changes to Swage are documented in this file.
 
 - New chats start with **Assistant**. Choose another starting agent in Settings → Agents or override it under a topic’s Agents tab. The chat picker still offers Assistant. If the chosen agent becomes unavailable, new chats use Assistant.
 - Browse folders on the gateway when attaching or relinking a topic workspace or selecting a local plugin package.
-
 - **Switch on** and **Switch off** above a provider's models in Settings
   switch its models together: all of them, or with a search typed, the ones
   the search found. A provider listing hundreds of models can be cut down
