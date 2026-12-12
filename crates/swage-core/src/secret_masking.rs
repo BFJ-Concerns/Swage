@@ -214,25 +214,24 @@ impl Iterator for DocumentSpans<'_> {
             };
             let start = self.cursor + rel;
             let mut values = serde_json::Deserializer::from_str(&self.text[start..])
-                .into_iter::<serde_json::Value>();
-            if let Some(Ok(value)) = values.next() {
+                .into_iter::<ParsedDocument>();
+            if let Some(Ok(parsed)) = values.next() {
                 let end = start + values.byte_offset();
-                if self.secrets.contains(&value) {
-                    self.cursor = if has_nested_document_match(
-                        &value,
-                        self.secrets,
-                        self.may_embed_in_string,
-                    ) {
-                        start + 1
-                    } else {
-                        end
-                    };
+                let has_nested = has_nested_document_match(
+                    &parsed.value,
+                    &parsed.overwritten,
+                    self.secrets,
+                    self.may_embed_in_string,
+                );
+                if self.secrets.contains(&parsed.value) {
+                    self.cursor = if has_nested { start + 1 } else { end };
                     return Some(start..end);
                 }
-                // None of the inner objects/arrays matched any registered JSON
-                // secret, so skip the entire parsed value instead of reparsing
-                // every nested `{` or `[` inside it.
-                if !has_nested_document_match(&value, self.secrets, self.may_embed_in_string) {
+                // None of the inner objects/arrays (including overwritten
+                // duplicate-key members) matched any registered JSON secret, so
+                // skip the entire parsed value instead of reparsing every
+                // nested `{` or `[` inside it.
+                if !has_nested {
                     self.cursor = end;
                     continue;
                 }
@@ -240,6 +239,123 @@ impl Iterator for DocumentSpans<'_> {
             self.cursor = start + 1;
         }
         None
+    }
+}
+
+/// A parsed JSON document together with any object-member values overwritten by
+/// duplicate keys so `DocumentSpans` never skips a secret hidden in a discarded
+/// member.
+struct ParsedDocument {
+    value: serde_json::Value,
+    overwritten: Vec<serde_json::Value>,
+}
+
+impl ParsedDocument {
+    fn leaf(value: serde_json::Value) -> Self {
+        Self {
+            value,
+            overwritten: Vec::new(),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ParsedDocument {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ParsedDocumentVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ParsedDocumentVisitor {
+            type Value = ParsedDocument;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any valid JSON value")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(ParsedDocument::leaf(serde_json::Value::Bool(value)))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(ParsedDocument::leaf(serde_json::Value::Number(
+                    value.into(),
+                )))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(ParsedDocument::leaf(serde_json::Value::Number(
+                    value.into(),
+                )))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+                let number = serde_json::Number::from_f64(value)
+                    .map_or(serde_json::Value::Null, serde_json::Value::Number);
+                Ok(ParsedDocument::leaf(number))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(ParsedDocument::leaf(serde_json::Value::String(
+                    value.to_owned(),
+                )))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(ParsedDocument::leaf(serde_json::Value::String(value)))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ParsedDocument::leaf(serde_json::Value::Null))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ParsedDocument::leaf(serde_json::Value::Null))
+            }
+
+            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                serde::Deserialize::deserialize(deserializer)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut items = Vec::new();
+                let mut overwritten = Vec::new();
+                while let Some(item) = seq.next_element::<ParsedDocument>()? {
+                    overwritten.extend(item.overwritten);
+                    items.push(item.value);
+                }
+                Ok(ParsedDocument {
+                    value: serde_json::Value::Array(items),
+                    overwritten,
+                })
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut entries = serde_json::Map::new();
+                let mut overwritten = Vec::new();
+                while let Some((key, item)) = map.next_entry::<String, ParsedDocument>()? {
+                    overwritten.extend(item.overwritten);
+                    if let Some(previous) = entries.insert(key, item.value) {
+                        overwritten.push(previous);
+                    }
+                }
+                Ok(ParsedDocument {
+                    value: serde_json::Value::Object(entries),
+                    overwritten,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(ParsedDocumentVisitor)
     }
 }
 
@@ -254,11 +370,13 @@ fn is_quoteless_document(value: &serde_json::Value) -> bool {
     }
 }
 
-/// Whether any proper descendant of `value` equals one of `secrets` (or, when
-/// a quoteless document secret is registered, whether a string or object-key
-/// descendant contains `{` or `[` and could hold one raw).
+/// Whether any proper descendant of `value` or any overwritten duplicate-key
+/// member equals one of `secrets` (or, when a quoteless document secret is
+/// registered, whether a string or object-key descendant contains `{` or `[`
+/// and could hold one raw).
 fn has_nested_document_match(
     value: &serde_json::Value,
+    overwritten: &[serde_json::Value],
     secrets: &[serde_json::Value],
     may_embed_in_string: bool,
 ) -> bool {
@@ -294,6 +412,9 @@ fn has_nested_document_match(
     }
 
     has_child_match(value, secrets, may_embed_in_string)
+        || overwritten
+            .iter()
+            .any(|item| visit(item, secrets, may_embed_in_string))
 }
 
 /// One decoding pass, with the byte offsets that the pass changed. A
@@ -1291,6 +1412,32 @@ mod tests {
         assert_eq!(
             in_nested_key,
             r#"prefix {"outer": {"[REDACTED_SECRET]": true}}"#
+        );
+
+        let mut dup_key_arr = r#"prefix {"x":[1, 2, 3],"x":false}"#.to_string();
+        assert!(mask_record_text(&mut dup_key_arr, &values));
+        assert_eq!(dup_key_arr, r#"prefix {"x":[REDACTED_SECRET],"x":false}"#);
+
+        let mut dup_key_obj =
+            r#"prefix {"outer":{"x":{"token": "nested-secret"},"x":false}}"#.to_string();
+        assert!(mask_record_text(&mut dup_key_obj, &values));
+        assert_eq!(
+            dup_key_obj,
+            r#"prefix {"outer":{"x":[REDACTED_SECRET],"x":false}}"#
+        );
+
+        let mut dup_key_str = r#"prefix {"x":"val [1, 2, 3]","x":false}"#.to_string();
+        assert!(mask_record_text(&mut dup_key_str, &values));
+        assert_eq!(
+            dup_key_str,
+            r#"prefix {"x":"val [REDACTED_SECRET]","x":false}"#
+        );
+
+        let mut dup_key_nested_key = r#"prefix {"x":{"[1, 2, 3]":true},"x":false}"#.to_string();
+        assert!(mask_record_text(&mut dup_key_nested_key, &values));
+        assert_eq!(
+            dup_key_nested_key,
+            r#"prefix {"x":{"[REDACTED_SECRET]":true},"x":false}"#
         );
     }
 }
