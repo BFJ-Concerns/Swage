@@ -62,7 +62,7 @@ Definitions can be created and edited through two surfaces:
 **Conversation.** Ask an agent with the `agent_definition` tool granted to
 create or edit an agent for future sessions. The shipped
 `definition-authoring` bundle contains `agent_definition` and `task_definition`.
-Under **Settings → Automation**, add `definition-authoring` to **Tool allow
+Under **Settings → Tools**, add `definition-authoring` to **Tool allow
 rules** if the rules are restricted; the default `*` already allows it.
 **Tool bundles** must map that name to `["agent_definition", "task_definition"]`
 if the shipped mapping has been overridden. Denies and narrower agent or
@@ -103,9 +103,9 @@ After creating or editing, reload the page. **Settings → Agents** shows the
 definition's instructions, model preference, tool permissions, skills and output
 contract; **Agent** in the new-session picker offers selectable definitions
 visible in that scope. Creating a definition does not switch the current session
-to it. In the operator view, choose **View history**, then **Configuration
-changes**. Each create, update and delete records the whole prior and new state;
-expand **Whole prior and new state** to read them.
+to it. In **Activity**, choose **Record**, then **Setting changes**. Each create,
+update and delete records the whole prior and new state; expand **The whole
+state before and after** to read them.
 
 **API.** `POST /api/operator/agent-definitions` creates a definition;
 `PUT /api/operator/agent-definitions/{agent_id}` replaces one. A complete
@@ -1000,7 +1000,7 @@ Every question is in the audit trail from the moment it is asked: inserting
 its `approval_requests` row writes a `question_asked` event carrying the
 subject, the offered scopes, the call's tool and arguments, the prompt and
 any timer; its settlement follows as a `state_transition`. The conversation
-card and the Operator view's pending decisions both show the call's
+card and **Waiting on you** in **Activity** both show the call's
 arguments and offer exactly the question's scopes, and the conversation's
 composer and Stop stay usable while a question waits.
 
@@ -1309,9 +1309,9 @@ snapshot with accessibility page content exceeds `max_snapshot_bytes` (the
 flat DOM fallback returns before it), and there an invalid pin fails the
 snapshot call with "the browser snapshot settings are invalid".
 
-### How the effect shows in operator history
+### Where selections are shown
 
-Operator history lists recorded selections with the location, variant,
+**Activity → Record → Variants chosen** lists recorded selections with the location, variant,
 reason, session and turn that made the selection. Later turns reuse the
 session's recorded selection without adding another event. If the gateway
 cannot read or write a selection record, it uses the default. A missing

@@ -39,20 +39,37 @@ async function listConcurrentSuite(): Promise<void> {
   if (code !== 0) throw new Error(`Concurrent suite listing failed (${code}):\n${output}`);
 }
 
-/**
- * From the front door, start a session in the general scope: the composer
- * opens and the first message creates the conversation. A page already in
- * a session (the composer visible) is left where it is.
- */
+function sessionRow(page: Page, opening: string): Locator {
+  return page.getByRole("region", { name: "Sessions", exact: true })
+    .getByRole("list").getByRole("button").filter({ hasText: opening });
+}
+
+function place(page: Page, name: string): Locator {
+  return page.getByRole("navigation", { name: "Places", exact: true })
+    .getByRole("button", { name, exact: true });
+}
+
+async function chooseTheme(page: Page, theme: string): Promise<void> {
+  await place(page, "Settings").click();
+  await page.getByRole("navigation", { name: "Settings pages" })
+    .getByRole("link", { name: "Appearance", exact: true }).click();
+  await page.getByRole("group", { name: /^Theme / }).getByRole("button", { name: theme, exact: true }).click();
+  await place(page, "Sessions").click();
+}
+
+function showSurfaces(page: Page): Locator {
+  const session = page.getByRole("region", { name: "Session", exact: true });
+  return session.getByRole("button", { name: /^(?:Surfaces|(?:Show|Hide) this session's surfaces)$/ });
+}
+
+async function expandToolCalls(scope: Page | Locator): Promise<void> {
+  const group = scope.getByRole("button", { name: /^Tool calls\./ });
+  await expect(group).toBeVisible();
+  if (await group.getAttribute("aria-expanded") === "false") await group.click();
+}
+
 async function openComposer(page: Page): Promise<void> {
-  const composer = page.getByRole("textbox", { name: "Message" });
-  if (!(await composer.isVisible())) {
-    await page
-      .getByRole("region", { name: "Start a session" })
-      .getByRole("button", { name: "Start", exact: true })
-      .click();
-  }
-  await expect(composer).toBeVisible();
+  await expect(page.getByRole("textbox", { name: "Message", exact: true })).toBeVisible();
 }
 
 async function send(page: Page, prompt: string): Promise<void> {
@@ -91,7 +108,6 @@ async function sendNewConversation(page: Page, prompt: string, effort?: "high"):
 
 test("colours code tokens and follows message links with native fragment behaviour", async ({ page }) => {
   await page.goto("/");
-  await openComposer(page);
   await sendNewConversation(page, "render code and links");
 
   const code = page.locator("pre code").filter({ hasText: 'const answer = "green";' });
@@ -100,7 +116,8 @@ test("colours code tokens and follows message links with native fragment behavio
     ...Array.from(block.querySelectorAll("span"), (span) => getComputedStyle(span).color),
   ]);
   for (const theme of ["Light", "Dark"]) {
-    await page.getByRole("button", { name: `${theme} theme` }).click();
+    await chooseTheme(page, theme);
+    await expect(code).toBeVisible();
     const colours = await tokenColours();
     expect(new Set(colours).size).toBeGreaterThanOrEqual(3);
   }
@@ -124,7 +141,6 @@ test("refreshes open agent pickers and uses the preferred model on the first tur
   const frontAgent = pickerPage.getByRole("combobox", { name: "Agent" });
   await expect(frontAgent).toBeVisible();
   await page.goto("/");
-  await openComposer(page);
   await sendNewConversation(page, "Create a preferred agent");
   await expect(page.getByLabel("Assistant message").getByText("Definition tool returned to the provider.")).toBeVisible();
   await expect(page.getByLabel("Session agent")).toBeVisible();
@@ -143,7 +159,6 @@ test("refreshes open agent pickers and uses the preferred model on the first tur
   async function sendWithAgent(prompt: string, override?: string) {
     await pickerPage.goto("/");
     await frontAgent.selectOption("preferred-agent");
-    await openComposer(pickerPage);
     await expect(frontAgent).toHaveValue("preferred-agent");
     const model = pickerPage.getByRole("combobox", { name: "Model" });
     await expect(model).toHaveValue("preferred-model");
@@ -179,15 +194,14 @@ test("hides the old conversation while opening a destination and ignores an over
   const slowRead = new Promise<void>((resolve) => { releaseSlowRead = resolve; });
   const slowReadStarted = new Promise<void>((resolve) => { markSlowReadStarted = resolve; });
   const slowEndpoint = `/api${paths[1]}`;
-  // Use the session switcher to make consecutive history entries in the SPA.
-  const switcher = page.getByRole("combobox", { name: "Active conversation" });
+  // Use the session list to make consecutive history entries in the app.
   // The setup navigated between documents. First select the two destinations
   // in this document, then exercise Back twice through those entries.
-  await switcher.selectOption(paths[0].split("/").at(-1)!);
+  await sessionRow(page, prompts[0]).click();
   await expect(page.getByLabel("Your message").getByText(prompts[0], { exact: true })).toBeVisible();
-  await switcher.selectOption(paths[1].split("/").at(-1)!);
+  await sessionRow(page, prompts[1]).click();
   await expect(page.getByLabel("Your message").getByText(prompts[1], { exact: true })).toBeVisible();
-  await switcher.selectOption(paths[2].split("/").at(-1)!);
+  await sessionRow(page, prompts[2]).click();
   await expect(page.getByLabel("Your message").getByText(prompts[2], { exact: true })).toBeVisible();
   await page.route((url) => url.pathname === slowEndpoint, async (route) => {
     const response = await route.fetch();
@@ -199,7 +213,7 @@ test("hides the old conversation while opening a destination and ignores an over
   try {
     await page.goBack();
     await slowReadStarted;
-    await expect(page.getByText("Opening conversation…")).toBeVisible();
+    await expect(page.getByText("Opening the conversation…")).toBeVisible();
     await expect(page.getByRole("textbox", { name: "Message" })).toBeHidden();
     await expect(page.getByLabel("Your message")).toHaveCount(0);
 
@@ -216,40 +230,42 @@ test("hides the old conversation while opening a destination and ignores an over
   }
 });
 
-test("opens the remaining session and then the front door when deleting active conversations", async ({ page }) => {
+test("opens the remaining session and then a draft when deleting active conversations", async ({ page }) => {
   const response = await page.request.post("/api/topics", { data: { name: "Delete active conversation" } });
   expect(response.ok()).toBe(true);
   const topic = await response.json();
   await page.goto("/");
   await page.getByRole("combobox", { name: "Topic", exact: true }).selectOption(topic.id);
-  await openComposer(page);
   const first = "First session in the deletion topic";
   await sendNewConversation(page, first);
   const firstPath = new URL(page.url()).pathname;
-  await page.getByRole("button", { name: "+ New conversation", exact: true }).click();
+  await page.getByRole("button", { name: "New session", exact: true }).click();
   const second = "Second session in the deletion topic";
   await sendNewConversation(page, second);
 
-  async function deleteFromSidebar(label: string) {
-    await page.getByRole("button", { name: `Delete conversation: ${label}`, exact: true }).click();
-    await page.getByRole("button", { name: "Delete", exact: true }).click();
+  async function deleteActiveSession(label: string) {
+    await expect(page.getByRole("heading", { name: label, exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Session actions", exact: true }).click();
+    await page.getByRole("button", { name: "Delete session…", exact: true }).click();
+    await page.getByRole("button", { name: "Delete session", exact: true }).click();
   }
 
-  await deleteFromSidebar(second);
+  await deleteActiveSession(second);
   await expect(page).toHaveURL(firstPath);
   await expect(page.getByLabel("Your message").getByText(first, { exact: true })).toBeVisible();
   await sendNewConversation(page, "Still able to reply after deleting the other session");
 
-  await deleteFromSidebar(first);
+  await deleteActiveSession(first);
   await expect(page).toHaveURL("/");
-  await expect(page.getByRole("region", { name: "Start a session" })).toBeVisible();
-  await expect(page.getByRole("textbox", { name: "Message" })).toBeHidden();
+  await expect(page.getByRole("heading", { name: "New session", exact: true })).toBeVisible();
+  await expect(page.getByRole("textbox", { name: "Message" })).toBeVisible();
+  await expect(page.getByLabel("Your message")).toHaveCount(0);
 });
 
-test("restores the front door on Back from the first message of a new conversation", async ({ page }) => {
+test("restores the draft on Back from the first message of a new conversation", async ({ page }) => {
   await send(page, "Session before starting a draft");
   await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "+ New conversation", exact: true }).click();
+  await page.getByRole("button", { name: "New session", exact: true }).click();
   await expect(page).toHaveURL("/");
   const first = "First message sent from the draft";
   await sendNewConversation(page, first);
@@ -257,29 +273,28 @@ test("restores the front door on Back from the first message of a new conversati
 
   await page.goBack();
   await expect(page).toHaveURL("/");
-  await expect(page.getByRole("region", { name: "Start a session" })).toBeVisible();
-  await expect(page.getByRole("textbox", { name: "Message" })).toBeHidden();
+  await expect(page.getByRole("heading", { name: "New session", exact: true })).toBeVisible();
+  await expect(page.getByRole("textbox", { name: "Message" })).toBeVisible();
+  await expect(page.getByLabel("Your message")).toHaveCount(0);
 
   await page.goForward();
   await expect(page).toHaveURL(sessionPath);
   await expect(page.getByLabel("Your message").getByText(first, { exact: true })).toBeVisible();
 });
 
-test("keeps the opening message as a switcher label for a session begun on Surfaces", async ({ page }) => {
+test("keeps the opening message in the session list when starting a draft from an open surface pane", async ({ page }) => {
   await send(page, "Session before working on Surfaces");
   await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
-  const previousId = new URL(page.url()).pathname.split("/").at(-1)!;
-  await page.getByRole("button", { name: "Surfaces", exact: true }).click();
-  await page.getByRole("button", { name: "New conversation", exact: true }).click();
+  await showSurfaces(page).click();
+  await expect(page.getByRole("complementary", { name: "Surfaces", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "New session", exact: true }).click();
   const first = "First message sent on Surfaces";
   await sendNewConversation(page, first);
-  const newId = new URL(page.url()).pathname.split("/").at(-1)!;
-  const switcher = page.getByRole("combobox", { name: "Active conversation" });
-  await expect(switcher.locator("option:checked")).toHaveText(first);
+  await expect(sessionRow(page, first)).toHaveAttribute("aria-current", "true");
 
-  await switcher.selectOption(previousId);
+  await sessionRow(page, "Session before working on Surfaces").click();
   await expect(page.getByLabel("Your message").getByText("Session before working on Surfaces")).toBeVisible();
-  await expect(switcher.locator(`option[value="${newId}"]`)).toHaveText(first);
+  await expect(sessionRow(page, first)).toBeVisible();
 });
 
 test("follows a long reply to its end as it streams and leaves a reader who scrolled up where they are", async ({ page }) => {
@@ -311,9 +326,9 @@ async function drawnReply(page: Page): Promise<DrawnReply> {
   if (await reply.count() === 0) return [];
   return reply.evaluate((bubble) => {
     const shown: (string | string[])[] = [];
-    for (const child of bubble.children) {
-      if (child.matches(".tool-calls-live, .tool-calls-history")) {
-        shown.push([...child.querySelectorAll(":scope > .tool-call .tool-name")].map((name) => name.textContent ?? ""));
+    for (const child of bubble.querySelectorAll(":scope > .body > *")) {
+      if (child.matches(".tool-run")) {
+        shown.push([...child.querySelectorAll(":scope > button .tool")].map((name) => name.textContent ?? ""));
       } else if (child.matches(".message-content")) {
         const passage = child.cloneNode(true) as Element;
         passage.querySelector(".cursor")?.remove();
@@ -347,22 +362,29 @@ function isStartOf(drawn: DrawnReply, whole: DrawnReply): boolean {
 }
 
 /** Watches the reply until the turn ends, returning each distinct drawing of it seen on the way. */
-async function watchReply(page: Page): Promise<DrawnReply[]> {
+async function watchReply(page: Page, onDrawing?: (drawn: DrawnReply) => Promise<void>): Promise<DrawnReply[]> {
   const seen: DrawnReply[] = [];
   const sendButton = page.getByRole("button", { name: "Send", exact: true });
   for (;;) {
     const ended = await sendButton.isVisible();
     const drawn = await drawnReply(page);
-    if (JSON.stringify(seen.at(-1)) !== JSON.stringify(drawn)) seen.push(drawn);
+    if (JSON.stringify(seen.at(-1)) !== JSON.stringify(drawn)) {
+      seen.push(drawn);
+      await onDrawing?.(drawn);
+    }
     if (ended) return seen;
     await page.waitForTimeout(40);
   }
 }
 
 test("draws a reply's text and tool calls where each arrived, and the same once settled and reloaded", async ({ page }) => {
-  await send(page, "narrate 300ms between calls");
+  const gateId = randomUUID();
+  const gateFile = join(process.env.SWAGE_E2E_INVOCATION_DIR!, `narrate-${gateId}`);
+  await send(page, `narrate 300ms between calls gate ${gateId}`);
 
-  const seen = await watchReply(page);
+  const seen = await watchReply(page, async (drawn) => {
+    if (drawn.length === 4) await writeFile(gateFile, "release");
+  });
   // Every drawing on the way was the finished reply so far, in its order.
   for (const drawn of seen) expect(isStartOf(drawn, narrated), JSON.stringify(drawn)).toBe(true);
   // It was drawn as it came: after the first call and before the second,
@@ -465,10 +487,10 @@ test("keeps the first question as the label and follows a send from earlier in t
     await sendNewConversation(page, `Follow-up ${index}. ${"Further reading. ".repeat(90).trim()}`);
   }
   await page.reload();
-  const channel = page.getByRole("region", { name: "Conversation" });
+  const channel = page.getByRole("region", { name: "Session", exact: true });
   const messages = channel.getByRole("region", { name: "Conversation messages" });
-  await expect(channel.getByRole("combobox", { name: "Active conversation" }).locator("option:checked")).toHaveText(opening);
-  await expect(page.getByRole("complementary").getByRole("button", { name: /^Where should we start/ })).toBeVisible();
+  await expect(channel.getByRole("heading", { name: opening, exact: true })).toBeVisible();
+  await expect(sessionRow(page, opening)).toHaveAttribute("aria-current", "true");
   await expect.poll(() => messages.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThan(50);
   await messages.hover();
   await page.mouse.wheel(0, -1600);
@@ -481,8 +503,8 @@ test("keeps the first question as the label and follows a send from earlier in t
   await page.getByRole("button", { name: "Send", exact: true }).click();
   const approval = page.getByRole("dialog", { name: "Approval required" });
   await expect(approval.getByRole("button", { name: "Allow once", exact: true })).toBeInViewport();
-  await expect(messages.getByText("Waiting for your approval", { exact: true })).toHaveAttribute("aria-live", "polite");
-  await page.getByRole("button", { name: "Surfaces", exact: true }).click();
+  await expect(messages.getByText("Waiting for your answer", { exact: true })).toHaveAttribute("aria-live", "polite");
+  await showSurfaces(page).click();
   await expect(approval.getByRole("button", { name: "Allow once", exact: true })).toBeInViewport();
   await approval.getByRole("button", { name: "Allow once", exact: true }).click();
   await expect(page.getByLabel("Assistant message").getByText("Approval completed through the gateway.")).toBeVisible();
@@ -500,8 +522,8 @@ test("searches a provider's listed models without asking the gateway again as yo
   await expect(models.filter({ hasText: /^preferred-model$/ })).toBeVisible();
   await expect(models.filter({ hasText: /^claude-opus-4-6$/ })).toBeVisible();
 
-  // Entering the field may read the listing; typing in it reads nothing.
-  const search = page.getByPlaceholder("Search models");
+  // The list filters locally as the search term changes.
+  const search = page.getByRole("searchbox", { name: /Search .+'s models/ });
   const entered = page.waitForResponse((response) =>
     /\/api\/settings\/providers\/[^/]+\/models/.test(new URL(response.url()).pathname));
   await search.focus();
@@ -516,7 +538,7 @@ test("searches a provider's listed models without asking the gateway again as yo
   expect(listingReads.filter((url) => new URL(url).searchParams.has("q"))).toEqual([]);
 });
 
-test("resolves light-theme tokens before runtime theme application", async ({ page }) => {
+test("resolves default theme tokens before runtime theme application", async ({ page }) => {
   await page.addInitScript(() => {
     const add = DOMTokenList.prototype.add;
     DOMTokenList.prototype.add = function (...tokens: string[]) {
@@ -525,14 +547,14 @@ test("resolves light-theme tokens before runtime theme application", async ({ pa
   });
 
   await page.goto("/");
-  await expect(page.locator("body")).not.toHaveClass(/theme-(riso|cyanotype)/);
+  await expect(page.locator("body")).not.toHaveClass(/theme-(light|dark)/);
   await expect.poll(() => page.evaluate(() => {
     const styles = getComputedStyle(document.body);
     return {
       ink: styles.getPropertyValue("--ink").trim(),
-      paperDeep: styles.getPropertyValue("--paper-deep").trim(),
+      ground: styles.getPropertyValue("--ground").trim(),
     };
-  })).toEqual({ ink: "#0e3b66", paperDeep: "#ececea" });
+  })).toEqual({ ink: "#e9ecf1", ground: "#0d0f12" });
 });
 
 test("renders an early streamed response before the delayed remainder", async ({ page }) => {
@@ -621,7 +643,7 @@ test("cancels an edited send while its branch is opening", async ({ page }) => {
   const branch = threads.getByRole("option", { name: /Branch from/ });
   await expect(branch).toHaveCount(1);
   await threads.selectOption(await branch.getAttribute("value") ?? "");
-  await expect(page.getByText("No messages", { exact: true })).toBeVisible();
+  await expect(page.getByText("No messages yet", { exact: true })).toBeVisible();
 });
 
 test("shows a failed branched send beside its request", async ({ page }) => {
@@ -645,7 +667,7 @@ test("shows a failed branched send beside its request", async ({ page }) => {
   const request = page.getByLabel("Your message").filter({ hasText: edited });
   const error = request.getByRole("alert");
   await expect(error).toBeVisible();
-  await error.getByText("Technical details").click();
+  await error.getByText("Full error").click();
   await expect(error).toContainText("The gateway rejected this send.");
 });
 
@@ -752,10 +774,10 @@ swage.provide.hook("message_inbound", (event) =>
   await expect(askAgain).toBeEnabled();
   expect((await recordedPrompt(editOriginal)).at(-1)).toBe(`${editOriginal} with a correction [rewritten]`);
 
-  // The provider rejects this prompt with a terminal error, exposing Retry.
+  // The provider rejects this prompt with a terminal error, which offers another try.
   const failed = `${original}: failed batch second`;
   await sendRewritten(failed);
-  const retry = page.getByRole("button", { name: "Retry", exact: true });
+  const retry = page.getByRole("button", { name: "Try again", exact: true });
   await expect(retry).toBeEnabled();
   await retry.click();
   await expect(retry).toHaveCount(2);
@@ -779,7 +801,8 @@ test("opens a memory citation at its source message", async ({ page }) => {
   await writeFile(file, `Fixture fact ${citation}.\n`);
   try {
     await page.goto(`/settings/memory?reference=general%2F${reference}`);
-    await page.getByRole("link", { name: citation, exact: true }).click();
+    await page.getByRole("region", { name: "Memory", exact: true })
+      .getByRole("link", { name: "render code and links", exact: true }).click();
     await expect(page).toHaveURL(new RegExp(`/${conversation}#message-0$`));
     await expect(source).toContainText("render code and links");
     await expect(source).toBeInViewport();
@@ -795,15 +818,15 @@ test("cancels an active turn from the rendered conversation", async ({ page }) =
     "Partial response before cancellation.",
   );
   await page.getByRole("button", { name: "Stop" }).click();
-  await expect(page.getByText("Response cancelled")).toBeVisible();
-  await expect(page.getByText("Generating response", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("Stopped before the reply was finished.")).toBeVisible();
+  await expect(page.getByText("Writing a reply", { exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Send" })).toBeVisible();
   await page.waitForTimeout(8_100);
   await expect(page.locator("body")).not.toContainText(
     "This tail must never render.",
   );
   await page.reload();
-  await expect(page.getByText("Response cancelled")).toBeVisible();
+  await expect(page.getByText("Stopped before the reply was finished.")).toBeVisible();
   await expect(page.locator("body")).not.toContainText(
     "This tail must never render.",
   );
@@ -824,10 +847,10 @@ test("recovers a stopped turn when the conversation socket misses its ending", a
   const reply = page.getByLabel("Assistant message");
   await expect(reply).toContainText("Partial response before cancellation.");
   await page.getByRole("button", { name: "Stop", exact: true }).click();
-  await expect(reply).toContainText("Response cancelled");
-  await expect(page.getByText("Stopping response", { exact: true })).toHaveCount(0);
+  await expect(reply).toContainText("Stopped before the reply was finished.");
+  await expect(page.getByText("Stopping the reply", { exact: true })).toHaveCount(0);
   await page.reload();
-  await expect(reply).toContainText("Response cancelled");
+  await expect(reply).toContainText("Stopped before the reply was finished.");
   await expect(page.getByRole("button", { name: "Stop", exact: true })).toHaveCount(0);
 });
 
@@ -846,8 +869,8 @@ test("keeps concurrent browser-suite stacks isolated during teardown", async ({ 
 
     await firstPage.goto(first.baseUrl);
     await secondPage.goto(second.baseUrl);
-    await openComposer(firstPage);
-    await openComposer(secondPage);
+    await expect(firstPage.getByRole("textbox", { name: "Message" })).toBeVisible();
+    await expect(secondPage.getByRole("textbox", { name: "Message" })).toBeVisible();
     await access(join(first.root, "state"));
     await access(join(second.root, "state"));
 
@@ -859,7 +882,7 @@ test("keeps concurrent browser-suite stacks isolated during teardown", async ({ 
     await waitForHealth(second.baseUrl);
     await access(join(second.root, "state"));
     await secondPage.reload();
-    await openComposer(secondPage);
+    await expect(secondPage.getByRole("textbox", { name: "Message" })).toBeVisible();
   } finally {
     if (first) await first.stop();
     if (second) await second.stop();
@@ -896,7 +919,7 @@ test("a branch at a failed request keeps the request and its address", async ({ 
   expect(branch.messages[0]?.failure_message).toBeUndefined();
 
   await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await page.getByRole("button", { name: "Close settings" }).click();
+  await place(page, "Sessions").click();
   await expect(page).toHaveURL(branchAddress);
   await expect(threads).toHaveValue(branchId);
   await page.reload();
@@ -920,11 +943,12 @@ test("keeps the selected thread in surface addresses", async ({ page, context })
   await expect(threads).not.toHaveValue("");
   const branchId = await threads.inputValue();
   const branchQuery = `?branch=${branchId}`;
-  const navigation = page.getByRole("navigation", { name: "Surface" });
-  await navigation.getByRole("button", { name: "Surfaces", exact: true }).click();
+  await showSurfaces(page).click();
   const surfaces = page.getByRole("complementary", { name: "Surfaces" });
 
   async function createSurface(title: string): Promise<string> {
+    const add = surfaces.getByRole("button", { name: "New", exact: true });
+    if (await add.isVisible()) await add.click();
     await surfaces.getByLabel("New surface title").fill(title);
     await surfaces.getByRole("button", { name: "Create", exact: true }).click();
     await expect(page.getByRole("heading", { name: title, exact: true })).toBeVisible();
@@ -969,31 +993,31 @@ test("keeps the selected thread in surface addresses", async ({ page, context })
   await expect(threads).toHaveValue(branchId);
   await expect(page.getByLabel("Assistant message")).toHaveCount(0);
 
-  await navigation.getByRole("button", { name: "Conversation", exact: true }).click();
+  await surfaces.getByRole("button", { name: "Hide surfaces", exact: true }).click();
   await expect(surfaces).toBeHidden();
-  await expect(page).toHaveURL(second);
+  await expect(page).toHaveURL(conversationAddress + branchQuery);
   await expect(threads).toHaveValue(branchId);
   await threads.selectOption({ label: "Main thread" });
-  await expect(page).toHaveURL(second.replace(branchQuery, ""));
+  await expect(page).toHaveURL(conversationAddress);
   await expect(surfaces).toBeHidden();
   await expect(page.getByLabel("Assistant message")).toBeVisible();
   await threads.selectOption(branchId);
-  await expect(page).toHaveURL(second);
+  await expect(page).toHaveURL(conversationAddress + branchQuery);
   await expect(surfaces).toBeHidden();
-  await navigation.getByRole("button", { name: "Surfaces", exact: true }).click();
+  await showSurfaces(page).click();
+  await surfaces.getByRole("button", { name: "Branch draft", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Branch draft", exact: true })).toBeVisible();
   await expect(page).toHaveURL(second);
   await page.reload();
   await expect(page.getByRole("heading", { name: "Branch draft", exact: true })).toBeVisible();
   await expect(threads).toHaveValue(branchId);
-  await navigation.getByRole("button", { name: "Conversation", exact: true }).click();
-  await navigation.getByRole("button", { name: "Library", exact: true }).click();
+  await surfaces.getByRole("button", { name: "Library", exact: true }).click();
   await page.getByRole("button", { name: "Close library" }).click();
   await expect(page).toHaveURL(conversationAddress + branchQuery);
   await expect(threads).toHaveValue(branchId);
 
   await threads.selectOption({ label: "Main thread" });
-  await navigation.getByRole("button", { name: "Surfaces", exact: true }).click();
+  await expect(surfaces).toBeVisible();
   await surfaces.getByRole("button", { name: "Branch notes", exact: true }).click();
   await expect(page).toHaveURL(first.replace(branchQuery, ""));
   await page.goBack();
@@ -1027,9 +1051,9 @@ test("branches from a running request without inheriting its activity", async ({
   await expect(branchPage.getByRole("button", { name: "Send", exact: true })).toBeVisible();
 
   await page.getByRole("button", { name: "Stop", exact: true }).click();
-  await expect(page.getByText("Response cancelled")).toBeVisible();
+  await expect(page.getByText("Stopped before the reply was finished.")).toBeVisible();
   await threads.selectOption({ label: "Main thread" });
-  await expect(branchPage.getByText("Response cancelled")).toBeVisible();
+  await expect(branchPage.getByText("Stopped before the reply was finished.")).toBeVisible();
   await threads.selectOption(branch);
   await expect(branchPage.getByRole("button", { name: "Abandon branch" })).toBeVisible();
   await expect(branchPage.getByLabel("Assistant message")).toHaveCount(0);
@@ -1063,7 +1087,7 @@ test("queues a message on a sibling thread and lets Stop reach the running turn"
   await threads.selectOption({ label: "Main thread" });
   await expect(mainReply).toBeVisible();
   await page.getByRole("button", { name: "Stop", exact: true }).click();
-  await expect(mainReply).toContainText("Response cancelled");
+  await expect(mainReply).toContainText("Stopped before the reply was finished.");
 
   await threads.selectOption(branch);
   await expect(queued).toBeVisible();
@@ -1182,7 +1206,7 @@ test("orders queued messages and recovers unconfirmed sends on another thread", 
 
   await threads.selectOption({ label: "Main thread" });
   await page.getByRole("button", { name: "Stop", exact: true }).click();
-  await expect(page.getByText("Response cancelled")).toBeVisible();
+  await expect(page.getByText("Stopped before the reply was finished.")).toBeVisible();
 });
 
 test("reconnects mid-stream and restores the completed conversation", async ({ page }) => {
@@ -1248,7 +1272,7 @@ test("keeps an accepted message sent across a disconnect before the first server
   await expect.poll(async () => (await providerRequests()).some((request) => request.prompt === prompt)).toBe(true);
   await openingSocket!.close({ code: 4000 });
   await reconnect();
-  await expect(page.getByRole("button", { name: "Retry", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Try again", exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
   await expect(page.getByLabel("Assistant message")).toContainText("The accepted request finished.");
 });
@@ -1272,7 +1296,7 @@ test("restores an unrecorded message and lets the person retry after reconnect",
   await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
   expect((await providerRequests()).filter((request) => request.prompt === prompt)).toHaveLength(0);
 
-  await page.getByRole("button", { name: "Retry", exact: true }).click();
+  await page.getByRole("button", { name: "Try again", exact: true }).click();
   await expect(page.getByLabel("Assistant message")).toContainText("Streamed response reached the browser.");
   await expect.poll(async () => (await providerRequests()).filter((request) => request.prompt === prompt)).toHaveLength(1);
 });
@@ -1296,7 +1320,7 @@ test("keeps a follow-up the gateway never received in view as not confirmed", as
 
   const waiting = page.getByLabel("Waiting message");
   await expect(waiting).toContainText(followUp);
-  await expect(waiting).toContainText("waiting");
+  await expect(waiting).toContainText("sending");
   await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible({ timeout: 15_000 });
   await expect(waiting).toContainText(followUp);
 
@@ -1324,7 +1348,7 @@ test("stops generating when reconnect recovers an output-limited reply", async (
   await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
   const reply = page.getByLabel("Assistant message");
   await expect(reply).toContainText("Partial response at the output limit.");
-  await expect(reply).toContainText("Response incomplete");
+  await expect(reply).toContainText("The reply is incomplete.");
 });
 
 for (const ending of ["reply", "failure"] as const) {
@@ -1358,7 +1382,7 @@ for (const ending of ["reply", "failure"] as const) {
     if (ending === "reply") {
       await expect(page.getByLabel("Assistant message").getByText("Streamed response reached the browser.")).toBeVisible();
     } else {
-      await expect(page.getByRole("button", { name: "Retry", exact: true })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Try again", exact: true })).toBeVisible();
     }
     await expect(page.getByRole("button", { name: "Stop", exact: true })).toBeHidden();
     const snapshot = await (await page.request.get(`/api${new URL(page.url()).pathname}`)).json();
@@ -1376,8 +1400,7 @@ test("shows once a reply whose ending arrived while another conversation was ope
   await send(page, "finish an off-screen turn");
   const running = new URL(page.url()).pathname;
   await expect(page.getByLabel("Assistant message")).toContainText("The turn began.");
-  const switcher = page.getByRole("combobox", { name: "Active conversation" });
-  await switcher.selectOption(other.split("/").at(-1)!);
+  await sessionRow(page, "Which conversation stays in view?").click();
   await expect(page).toHaveURL(other);
 
   // The running conversation's socket stays open and delivers the ending off-screen.
@@ -1389,7 +1412,7 @@ test("shows once a reply whose ending arrived while another conversation was ope
     expect.objectContaining({ role: "assistant", content: reply, turn_state: "completed" }),
   ]));
 
-  await switcher.selectOption(running.split("/").at(-1)!);
+  await sessionRow(page, "finish an off-screen turn").click();
   await expect(page).toHaveURL(running);
   const shown = page.getByLabel("Assistant message");
   await expect(shown).toHaveCount(1);
@@ -1398,7 +1421,7 @@ test("shows once a reply whose ending arrived while another conversation was ope
 });
 
 test("settles a reconnected turn while another conversation is open", async ({ page }) => {
-  await send(page, "Which conversation stays in view?");
+  await send(page, "Which session stays in view during reconnect?");
   await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
   const other = new URL(page.url()).pathname;
   const gateId = randomUUID();
@@ -1430,10 +1453,9 @@ test("settles a reconnected turn while another conversation is open", async ({ p
   await send(page, prompt);
   const running = new URL(page.url()).pathname;
   await expect(page.getByLabel("Assistant message")).toContainText("First half before disconnect.");
-  const switcher = page.getByRole("combobox", { name: "Active conversation" });
-  await switcher.selectOption(other.split("/").at(-1)!);
+  await sessionRow(page, "Which session stays in view during reconnect?").click();
   await expect(page).toHaveURL(other);
-  await expect(page.getByLabel("Your message").getByText("Which conversation stays in view?", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Your message").getByText("Which session stays in view during reconnect?", { exact: true })).toBeVisible();
 
   const detailPath = `/api${running}`;
   const recovery = page.waitForResponse((response) =>
@@ -1455,7 +1477,7 @@ test("settles a reconnected turn while another conversation is open", async ({ p
     expect.objectContaining({ role: "assistant", content: reply, turn_state: "completed" }),
   ]));
 
-  await switcher.selectOption(running.split("/").at(-1)!);
+  await page.goBack();
   await expect(page).toHaveURL(running);
   const shown = page.getByLabel("Assistant message");
   await expect(shown).toHaveCount(1);
@@ -1468,9 +1490,11 @@ test("reports that a denied tool call did not run before and after reload", asyn
   const approval = page.getByRole("dialog", { name: "Approval required" });
   await approval.getByRole("button", { name: "Deny", exact: true }).click();
   const outcome = page.getByText("Approval denied. The call did not run.", { exact: true });
+  await expandToolCalls(page);
   await expect(outcome).toBeVisible();
   await expect(page.getByText("Approval did not execute the tool.")).toBeVisible();
   await page.reload();
+  await expandToolCalls(page);
   await expect(outcome).toBeVisible();
   await expect(page.getByText("The operation may have run", { exact: false })).toHaveCount(0);
 });
@@ -1515,6 +1539,8 @@ swage.provide.hook("tool_call", (event) =>
   const argumentsUsed = card.getByText("Arguments sent for execution", { exact: true });
   const original = card.getByText("Original request for shell", { exact: true });
   const checkCard = async () => {
+    await expandToolCalls(page);
+    await card.getByRole("button", { name: /shell.*printf approval-ok/ }).click();
     await expect(card.locator(".args-summary")).toHaveText("command=printf approval-ok");
     await argumentsUsed.click();
     await expect(card.locator(".tool-arguments pre")).toContainText("printf approval-ok");
@@ -1529,6 +1555,7 @@ swage.provide.hook("tool_call", (event) =>
   await send(page, "approve a rewritten tool");
   await expect(approval).toContainText("printf approval-ok");
   await approval.getByRole("button", { name: "Deny", exact: true }).click();
+  await expandToolCalls(page);
   await expect(card).toContainText("Approval denied. The call did not run.");
   await expect(argumentsUsed).toHaveCount(0);
 });
@@ -1544,11 +1571,13 @@ test("clears a stopped approval and keeps the tool under its partial reply", asy
     await other.getByRole("button", { name: "Stop", exact: true }).click();
     await expect(approval).toBeHidden();
     const reply = page.getByLabel("Assistant message").filter({ hasText: "Partial response before approval." });
-    await expect(reply).toContainText("Response cancelled");
+    await expect(reply).toContainText("Stopped before the reply was finished.");
+    await expandToolCalls(reply);
     await expect(reply).toContainText("tool call was cancelled when its turn was stopped");
     await expect(page.getByRole("textbox", { name: "Message" })).toBeVisible();
     await page.reload();
-    await expect(reply).toContainText("Response cancelled");
+    await expect(reply).toContainText("Stopped before the reply was finished.");
+    await expandToolCalls(reply);
     await expect(reply).toContainText("tool call was cancelled when its turn was stopped");
   } finally {
     await other.close();
@@ -1572,23 +1601,23 @@ test("clears the approval when reconnect recovers a stopped request with no repl
     await expect(stop).toBeVisible();
     await openingSocket!.close({ code: 4000 });
     await stop.click();
-    await expect(page.getByText("Cancelled before a reply")).toBeVisible();
+    await expect(page.getByText("Stopped before a reply.")).toBeVisible();
     await expect(approval).toBeHidden();
   } finally {
     await other.close();
   }
 });
 
-test("offers one Retry when the provider fails before sending a reply", async ({ page }) => {
+test("offers one way to retry when the provider fails before sending a reply", async ({ page }) => {
   await send(page, "controlled provider failure");
   await expect(page.getByRole("alert")).toContainText("Controlled provider failure");
-  await expect(page.getByRole("button", { name: "Retry", exact: true })).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "Try again", exact: true })).toHaveCount(1);
 });
 
-test("offers one Retry on the recorded refusal account", async ({ page }) => {
+test("offers one way to retry on the recorded refusal account", async ({ page }) => {
   await send(page, "refuse this turn");
-  await expect(page.getByRole("button", { name: "Retry request", exact: true })).toBeEnabled();
-  await expect(page.getByRole("button", { name: /^Retry(?: request)?$/ })).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "Send the request again", exact: true })).toBeEnabled();
+  await expect(page.getByRole("button", { name: /^(?:Try again|Send the request again)$/ })).toHaveCount(1);
 });
 
 test("retries the complete failed batch before and after reload", async ({ page }) => {
@@ -1602,7 +1631,7 @@ test("retries the complete failed batch before and after reload", async ({ page 
     await expect(page.getByLabel("Queued message").getByText(input, { exact: true })).toBeVisible();
   }
 
-  const retry = page.getByRole("button", { name: "Retry", exact: true });
+  const retry = page.getByRole("button", { name: "Try again", exact: true });
   await expect(retry).toHaveCount(1);
   await page.reload();
   await expect(retry).toHaveCount(1);
@@ -1612,10 +1641,12 @@ test("retries the complete failed batch before and after reload", async ({ page 
 
 test("reports the waited child's incomplete reply live and after reload", async ({ page }) => {
   await send(page, "wait for an incomplete child");
-  await expect(page.getByText("Child response incomplete", { exact: true })).toBeVisible();
+  await expandToolCalls(page);
+  await expect(page.getByText("The delegated agent's answer is incomplete.", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Send", exact: true })).toBeVisible();
   await page.reload();
-  await expect(page.getByText("Child response incomplete", { exact: true })).toBeVisible();
+  await expandToolCalls(page);
+  await expect(page.getByText("The delegated agent's answer is incomplete.", { exact: true })).toBeVisible();
 });
 
 test("approves a pending tool call through the rendered UI", async ({ page }) => {
@@ -1631,15 +1662,13 @@ test("approves a pending tool call through the rendered UI", async ({ page }) =>
 
 test("clears effort after switching conversations before the following new-conversation send", async ({ page }) => {
   await page.goto("/");
-  await openComposer(page);
   await sendNewConversation(page, effortJourneyPrompts[0], "high");
-  const firstId = new URL(page.url()).pathname.split("/").at(-1)!;
-  await page.getByRole("button", { name: "+ New conversation" }).click();
+  await page.getByRole("button", { name: "New session" }).click();
   await sendNewConversation(page, effortJourneyPrompts[1], "high");
 
-  await page.getByRole("combobox", { name: "Active conversation" }).selectOption(firstId);
+  await sessionRow(page, effortJourneyPrompts[0]).click();
   await expect(page.getByLabel("Your message").getByText(effortJourneyPrompts[0], { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "+ New conversation" }).click();
+  await page.getByRole("button", { name: "New session" }).click();
   await expect(page.getByRole("combobox", { name: "Effort" })).toHaveValue("");
   await sendNewConversation(page, effortJourneyPrompts[2]);
 
@@ -1655,30 +1684,29 @@ test("clears effort after switching conversations before the following new-conve
 });
 
 test("renders the dark-theme status badge and controlled provider error", async ({ page }) => {
-  await send(page, "Keep a session connected while viewing the fleet");
-  await page.getByRole("button", { name: "Dark theme" }).click();
-  await expect(page.locator("body")).toHaveClass(/theme-cyanotype/);
-
-  await page.getByRole("button", { name: "Operator" }).click();
-  const connectedBadge = page.getByText("connected", { exact: true });
-  await expect(connectedBadge).toBeVisible();
-  await expect(connectedBadge).toHaveCSS("background-color", "rgb(255, 248, 238)");
-
-  await page.getByRole("button", { name: "Conversation", exact: true }).click();
-  await send(page, "controlled provider failure");
+  const prompt = "controlled provider failure";
+  await send(page, prompt);
   const error = page.getByRole("alert");
   await expect(error).toContainText("Controlled provider failure");
-  await expect(error).toHaveCSS("border-left-color", "rgb(248, 93, 120)");
+  await chooseTheme(page, "Dark");
+  await expect(page.locator("body")).toHaveClass(/theme-dark/);
+  await expect(error).toHaveCSS("border-left-color", "rgb(255, 93, 122)");
+
+  await place(page, "Activity").click();
+  // Other journeys leave failed sessions with the same prompt; this one is the latest.
+  const failedBadge = page.getByRole("listitem").filter({ hasText: prompt }).getByText("Failed", { exact: true }).first();
+  await expect(failedBadge).toBeVisible();
+  await expect(failedBadge).toHaveCSS("background-color", "rgb(255, 93, 122)");
 });
 
 test("separates the cells of a multi-column table in a surface document module", async ({ page }, testInfo) => {
   await send(page, "plan the volunteer rota");
-  await page.getByRole("navigation", { name: "Surface" }).getByRole("button", { name: "Surfaces" }).click();
-  await page.getByPlaceholder("New surface title").fill("Planning");
-  await page.getByPlaceholder("New surface title").press("Enter");
+  await showSurfaces(page).click();
+  await page.getByRole("textbox", { name: "New surface title" }).fill("Planning");
+  await page.getByRole("textbox", { name: "New surface title" }).press("Enter");
   await page.getByRole("button", { name: "Add module" }).click();
   await page.getByRole("button", { name: "Edit", exact: true }).click();
-  await page.locator("article.module textarea").fill(
+  await page.getByRole("textbox", { name: "Module source, in Markdown" }).fill(
     "| Priya | Tom | Ellis |\n| --- | --- | --- |\n| 280 | Confirmed | Likely |",
   );
   await page.getByRole("button", { name: "Save", exact: true }).click();
@@ -1697,7 +1725,7 @@ test("separates the cells of a multi-column table in a surface document module",
     );
     expect(cells).toHaveLength(3);
     for (let index = 1; index < cells.length; index += 1) {
-      // The gap between one cell's text and the next is visible space, not touching glyphs.
+      // Check the visible gap between the glyphs in adjacent cells.
       expect(cells[index].left - cells[index - 1].right).toBeGreaterThanOrEqual(8);
     }
   }
@@ -1730,98 +1758,104 @@ test("keeps a long topic heading compact and all workspace controls visible", as
   const bounds = await heading.boundingBox();
   expect(bounds!.height).toBeLessThanOrEqual(80);
   for (const control of [
-    page.getByRole("textbox", { name: "Repository folder" }),
-    page.getByRole("textbox", { name: "Label (optional)" }),
-    page.getByRole("checkbox", { name: "Allow file changes" }),
-    page.getByRole("button", { name: "Attach workspace", exact: true }),
+    page.getByRole("textbox", { name: /^Folder / }),
+    page.getByRole("textbox", { name: /^Name / }),
+    page.getByRole("checkbox", { name: "Agents may change files in it" }),
+    page.getByRole("button", { name: "Attach the folder", exact: true }),
   ]) {
     await expect(control).toBeInViewport({ ratio: 1 });
   }
-  const rows = page.locator(".record-row");
+  const rows = page.getByRole("listitem").filter({ hasText: /Folder [1-3]/ });
   await expect(rows).toHaveCount(3);
   for (const row of await rows.all()) {
-    await expect(row.getByText(/trusted · read/)).toBeInViewport({ ratio: 1 });
-    await expect(row.getByRole("button", { name: "Revoke trust" })).toBeInViewport({ ratio: 1 });
+    await expect(row.getByText(/Trusted\s*·\s*agents may only read/)).toBeInViewport({ ratio: 1 });
+    await expect(row.getByRole("button", { name: "Stop trusting" })).toBeInViewport({ ratio: 1 });
     await expect(row.getByRole("button", { name: "Detach", exact: true })).toBeInViewport({ ratio: 1 });
   }
 });
 
 for (const width of [1280, 1600]) {
-  test(`gives a long surface bordered controls, room and direct module navigation at ${width}x800`, async ({ page }, testInfo) => {
+  test(`gives a long surface room, reachable controls and direct module navigation at ${width}x800`, async ({ page }, testInfo) => {
     test.setTimeout(120_000);
     await page.setViewportSize({ width, height: 800 });
     await send(page, `plan Harbour at ${width}`);
-    await page.getByRole("navigation", { name: "Surface" }).getByRole("button", { name: "Surfaces" }).click();
-    await page.getByPlaceholder("New surface title").fill("Harbour");
-    await page.getByPlaceholder("New surface title").press("Enter");
-    const articles = page.locator("article.module");
+    await showSurfaces(page).click();
+    const pane = page.getByRole("complementary", { name: "Surfaces", exact: true });
+    await pane.getByRole("textbox", { name: "New surface title" }).fill("Harbour");
+    await pane.getByRole("textbox", { name: "New surface title" }).press("Enter");
+    const articles = pane.locator("article.module");
     for (let index = 0; index < 7; index += 1) {
-      await page.getByRole("button", { name: "Add module", exact: true }).click();
+      await pane.getByRole("button", { name: "Add module", exact: true }).click();
       await expect(articles).toHaveCount(index + 1);
       const article = articles.nth(index);
       await article.getByRole("button", { name: "Edit", exact: true }).click();
-      await article.locator("textarea").fill(
+      await article.getByRole("textbox", { name: "Module source, in Markdown" }).fill(
         `# Harbour ${index + 1}\n\n` + Array.from({ length: 12 }, (_, line) =>
           `Harbour planning detail ${line + 1}: keep the shared work in view.`,
         ).join("\n\n"),
       );
       await article.getByRole("button", { name: "Save", exact: true }).click();
-      await expect(article.locator("textarea")).toHaveCount(0);
+      await expect(article.getByRole("textbox")).toHaveCount(0);
     }
     await articles.first().getByRole("button", { name: "Add note", exact: true }).click();
-    await page.getByPlaceholder("Note on this module").fill(
+    await pane.getByRole("textbox", { name: "Note on this module" }).fill(
       "Check the harbour entrance before allocating the next shift. ".repeat(8),
     );
-    await page.getByRole("button", { name: "Save note", exact: true }).click();
+    await pane.getByRole("button", { name: "Save note", exact: true }).click();
     await expect(articles.first().getByRole("button", { name: "Remove", exact: true })).toBeVisible();
 
-    // Saving through the real form also makes the creation library selector available.
-    await page.getByRole("button", { name: "Save to library", exact: true }).click();
-    await page.getByRole("textbox", { name: "Library description", exact: true }).fill("Harbour planning modules");
-    await page.getByRole("form", { name: "Save to the library" }).getByRole("button", { name: "Save", exact: true }).click();
-    await expect(page.getByRole("combobox", { name: "From the library" })).toBeVisible();
+    // Saving through the form also offers the entry when the next surface is made.
+    await pane.getByRole("button", { name: "Save to library", exact: true }).click();
+    await pane.getByRole("textbox", { name: "Library description", exact: true }).fill("Harbour planning modules");
+    await pane.getByRole("form", { name: "Save to the library" }).getByRole("button", { name: "Save", exact: true }).click();
+    await pane.getByRole("button", { name: "New", exact: true }).click();
+    await expect(pane.getByRole("combobox", { name: "From the library" })).toBeVisible();
 
-    const pane = page.locator(".surfaces");
-    const work = page.locator(".surfaces-surface .work");
-    await pane.evaluate((element) => { element.scrollTop = 0; });
+    const surface = pane.getByRole("region", { name: "Surface", exact: true });
+    await surface.evaluate((element) => { element.scrollTop = 0; });
     await page.screenshot({ path: testInfo.outputPath("surface-controls.png") });
-    const divider = await work.evaluate((element) => element.getBoundingClientRect().right);
+    const edges = await pane.evaluate((element) => {
+      const rect = element.getBoundingClientRect();
+      return { left: rect.left, right: rect.right };
+    });
     const controls = pane.locator('button, input:not([type="checkbox"]), select, textarea');
     const measurements = await controls.evaluateAll((elements) => elements.map((element) => {
-      const style = getComputedStyle(element);
       const rect = element.getBoundingClientRect();
       return {
         name: element.getAttribute("aria-label") ?? element.textContent?.trim() ?? element.tagName,
         left: rect.left,
         right: rect.right,
-        border: parseFloat(style.borderTopWidth),
-        borderStyle: style.borderTopStyle,
-        paddingX: parseFloat(style.paddingLeft),
-        paddingY: parseFloat(style.paddingTop),
+        width: rect.width,
+        height: rect.height,
       };
     }));
+    expect(measurements.length).toBeGreaterThan(30);
     for (const control of measurements) {
-      expect.soft(control.border, `${control.name}: visible border`).toBeGreaterThanOrEqual(1);
-      expect.soft(control.borderStyle, `${control.name}: solid border`).toBe("solid");
-      expect.soft(control.paddingX, `${control.name}: horizontal padding`).toBeGreaterThanOrEqual(6);
-      expect.soft(control.paddingY, `${control.name}: vertical padding`).toBeGreaterThanOrEqual(4);
-      expect.soft(control.left, `${control.name}: window inset`).toBeGreaterThanOrEqual(12);
-      expect.soft(divider - control.right, `${control.name}: divider inset`).toBeGreaterThanOrEqual(12);
+      // Large enough to hit with a pointer, and clear of the pane's edges.
+      expect.soft(control.width, `${control.name}: width`).toBeGreaterThanOrEqual(24);
+      expect.soft(control.height, `${control.name}: height`).toBeGreaterThanOrEqual(24);
+      expect.soft(control.left - edges.left, `${control.name}: left inset`).toBeGreaterThanOrEqual(12);
+      expect.soft(edges.right - control.right, `${control.name}: right inset`).toBeGreaterThanOrEqual(12);
     }
+    // The surface keeps a column a paragraph reads well in, and the
+    // conversation beside it keeps room to be read and written in.
     const moduleWidth = await articles.first().evaluate((element) => element.getBoundingClientRect().width);
-    console.log(JSON.stringify({ viewport: width, moduleWidth, divider, controls: measurements }));
-    expect.soft(moduleWidth, "module column exceeds the captured 720px").toBeGreaterThan(720);
-    const list = page.getByRole("complementary", { name: "Surfaces", exact: true });
-    const existing = list.getByRole("button", { name: "Harbour", exact: true });
-    const title = page.getByPlaceholder("New surface title");
+    const composerWidth = await page.getByRole("textbox", { name: "Message", exact: true })
+      .evaluate((element) => element.getBoundingClientRect().width);
+    console.log(JSON.stringify({ viewport: width, moduleWidth, composerWidth }));
+    expect.soft(moduleWidth, "module column").toBeGreaterThanOrEqual(480);
+    expect.soft(composerWidth, "composer beside the surface").toBeGreaterThanOrEqual(320);
+    const existing = pane.getByRole("navigation", { name: "This session's surfaces" }).getByRole("button", { name: "Harbour", exact: true });
+    const title = pane.getByRole("textbox", { name: "New surface title" });
     const listBox = await existing.boundingBox();
     const titleBox = await title.boundingBox();
     expect.soft(listBox!.y + listBox!.height, "existing surfaces precede creation").toBeLessThanOrEqual(titleBox!.y);
+    await pane.getByRole("form", { name: "New surface" }).getByRole("button", { name: "Cancel", exact: true }).click();
 
     await articles.first().getByRole("button", { name: "Remove", exact: true }).scrollIntoViewIfNeeded();
     await page.screenshot({ path: testInfo.outputPath("surface-module-actions.png") });
-    await pane.evaluate((element) => { element.scrollTop = 0; });
-    const navigation = page.getByRole("navigation", { name: "Modules", exact: true });
+    await surface.evaluate((element) => { element.scrollTop = 0; });
+    const navigation = pane.getByRole("navigation", { name: "Modules", exact: true });
     await expect(navigation.getByRole("link")).toHaveCount(7);
     for (let index = 0; index < 7; index += 1) {
       const link = navigation.getByRole("link").nth(index);
@@ -1832,7 +1866,7 @@ for (const width of [1280, 1600]) {
       expect(await target.getAttribute("id")).toBe((await link.getAttribute("href"))?.slice(1));
     }
     // Reach seven from the start without stepping through earlier modules.
-    await pane.evaluate((element) => { element.scrollTop = 0; });
+    await surface.evaluate((element) => { element.scrollTop = 0; });
     await expect(articles.nth(6)).not.toBeInViewport();
     await navigation.getByRole("link").nth(6).click();
     await expect(articles.nth(6)).toBeInViewport();
@@ -1846,24 +1880,23 @@ test("asks for another model after Settings removes the session’s selected mod
   const stack = await startIsolatedStack();
   try {
     await page.goto(stack.baseUrl);
-    await openComposer(page);
     await sendNewConversation(page, "Which model remains after removing the selected one?");
     const model = page.getByRole("combobox", { name: "Model", exact: true });
     await expect(model).toHaveValue("e2e-model");
     await page.getByRole("button", { name: "Settings", exact: true }).click();
     const configuredModels = page.locator(".model-row");
     const replacement = configuredModels.filter({ hasText: "preferred-model" });
-    await replacement.getByRole("button", { name: "Use", exact: true }).click();
+    await replacement.getByRole("button", { name: "Make default", exact: true }).click();
     const saved = page.waitForResponse(async (response) => {
       if (response.request().method() !== "PUT" || !response.url().endsWith("/api/settings") || !response.ok()) return false;
       const settings = await response.json();
       return settings.default_model === "preferred-model" && !settings.models["e2e-model"];
     });
+    await page.getByRole("button", { name: "Settings for e2e-model", exact: true }).click();
     await configuredModels.filter({ hasText: "e2e-model" }).getByRole("button", { name: "Remove", exact: true }).click();
     await saved;
-    await page.getByRole("button", { name: "Close settings", exact: true }).click();
-    // The conversation's model has gone: the composer says so and waits for
-    // a choice rather than send to the new default.
+    await place(page, "Sessions").click();
+    // The composer requires an explicit replacement for the session’s model.
     await expect(page.getByRole("alert").filter({ hasText: "e2e-model is no longer offered" })).toBeVisible();
     await expect(model).toHaveValue("");
     const send = page.getByRole("button", { name: "Send", exact: true });

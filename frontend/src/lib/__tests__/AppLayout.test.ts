@@ -1,9 +1,8 @@
 // @vitest-environment jsdom
-/** Behavioural coverage for the shell's conversation, operator, and settings surfaces. */
+/** Behavioural coverage for the shell: its places, sessions, surfaces, and settings. */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import { createClassComponent } from "svelte/legacy";
-import SessionStart from "../components/SessionStart.svelte";
 import AppLayout from "../components/AppLayout.svelte";
 import { parseRoute } from "../router";
 import type { ConversationStore } from "../stores/conversations";
@@ -11,13 +10,17 @@ import type { ConnectionStore } from "../stores/connection";
 import type { TopicStore } from "../stores/topics";
 import type { StreamingStore } from "../stores/streaming";
 import type { SurfacesStore } from "../stores/surfaces";
-import type { MessageView } from "../types";
+import type { MessageView, Topic } from "../types";
+import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
+import type { RecentSession } from "../protocol/RecentSession";
+import type { RecentSessionsEntry } from "../protocol/RecentSessionsEntry";
 import {
   makeConversationDetail,
   makeConversationSummary,
 } from "./fixtures/conversations";
 
 import * as operatorApi from "../api/operator";
+import * as sessionsApi from "../api/sessions";
 
 // The shell's host-sandbox notice reads its own route; these tests count
 // the reads their subject makes, so it answers from here.
@@ -36,8 +39,12 @@ vi.mock("../api/operator", () => ({
   fetchOperatorOverview: vi.fn(),
   approvePendingAction: vi.fn(),
   rejectPendingAction: vi.fn(),
+  listSchedules: vi.fn(async () => ({ schedules: [] })),
+  triggerSchedule: vi.fn(),
   pauseSchedule: vi.fn(),
   resumeSchedule: vi.fn(),
+  updateSchedule: vi.fn(),
+  deleteSchedule: vi.fn(),
   fetchScheduleRuns: vi.fn(),
 }));
 
@@ -246,21 +253,93 @@ function mockTopicStore(
   };
 }
 
+
+function topicNamed(id: string): Topic {
+  return { id, name: id, description: "", slug: id, created_at: "" };
+}
+
+/** A topic store listing `topics`, with `current` (or none) in scope. */
+function topicStoreWith(topics: Topic[], current: Topic | null): TopicStore {
+  return {
+    ...mockTopicStore(),
+    get topics() {
+      return topics;
+    },
+    get currentTopic() {
+      return current;
+    },
+  };
+}
+
+function agentDefinition(
+  overrides: Partial<EffectiveAgentDefinitionResponse> & { id: string; display_name: string },
+): EffectiveAgentDefinitionResponse {
+  return {
+    description: "",
+    instructions: "",
+    model_id: null,
+    tool_permissions: null,
+    skills: [],
+    output_schema: null,
+    output_max_retries: null,
+    is_builtin: false,
+    selectable: true,
+    source_scope: "global",
+    ...overrides,
+  };
+}
+
+function recentSession(overrides: Partial<RecentSession> = {}): RecentSession {
+  return {
+    id: "conv-1",
+    topic_id: "default",
+    topic_name: "default",
+    agent_id: "gateway",
+    origin: { kind: "direct" },
+    created_at: "2026-08-29T10:00:00Z",
+    last_activity: "2026-08-29T10:00:00Z",
+    opening_message: "Release checklist review",
+    has_interrupted_turn: false,
+    has_running_turn: false,
+    awaiting_approval: false,
+    ...overrides,
+  };
+}
+
+function listedSessions(sessions: RecentSession[]): RecentSessionsEntry[] {
+  return sessions.map((session) => ({
+    source: { kind: "conversation", session },
+    last_activity: session.last_activity,
+    automated: [],
+  }));
+}
+
+/** Lets the session index's read of the list settle into the page. */
+async function settle(): Promise<void> {
+  await vi.waitFor(() => {
+    expect(document.querySelector('[aria-label="Sessions"] [role="status"]')).toBeNull();
+  });
+  flushSync();
+}
+
 interface MountOptions {
-  activeSurface?: "conversation" | "operator" | "surfaces";
   hasCurrentTopic?: boolean;
-  // A session about to start: the shell is in scope with the composer open.
-  // Defaults to a pending start in the mock topic, so the shell renders.
+  topicStore?: TopicStore;
+  // A session about to start: the composer is open in this scope.
+  // Defaults to a pending start in the mock topic.
   pendingStart?: { topicId: string | null; agentId: string | null } | null;
+  onStartSession?: (choice: { topicId: string | null; agentId: string | null }) => void;
+  onCreateTopic?: (name: string) => Promise<string>;
   onNavigate?: (path: string) => void;
-  onSelectSurface?: (surface: "conversation" | "operator" | "surfaces") => void;
   routePath?: string;
-  agentDefinitions?: import("../protocol/EffectiveAgentDefinitionResponse").EffectiveAgentDefinitionResponse[];
+  agentDefinitions?: EffectiveAgentDefinitionResponse[];
   modelOptions?: string[];
   streamingStore?: StreamingStore;
   conversationStore?: ConversationStore;
   onNewConversation?: () => void;
   surfacesStore?: SurfacesStore;
+  surfacesOpen?: boolean;
+  onSetSurfacesOpen?: (open: boolean) => void;
 }
 
 function mountLayout(options: MountOptions = {}): MountedComponent {
@@ -270,7 +349,7 @@ function mountLayout(options: MountOptions = {}): MountedComponent {
       conversationStore: options.conversationStore ?? mockConversationStore(),
       connectionStore: mockConnectionStore(),
       streamingStore: options.streamingStore ?? mockStreamingStore(),
-      topicStore: mockTopicStore(options.hasCurrentTopic ?? true),
+      topicStore: options.topicStore ?? mockTopicStore(options.hasCurrentTopic ?? true),
       pendingStart:
         options.pendingStart === undefined
           ? {
@@ -278,28 +357,87 @@ function mountLayout(options: MountOptions = {}): MountedComponent {
               agentId: null,
             }
           : options.pendingStart,
+      onStartSession: options.onStartSession,
+      onCreateTopic: options.onCreateTopic,
       onRetry: () => {},
-      activeSurface: options.activeSurface ?? "conversation",
-      onSelectSurface: options.onSelectSurface ?? (() => {}),
       onNavigate: options.onNavigate,
       route: options.routePath ? parseRoute(options.routePath) : undefined,
       agentDefinitions: options.agentDefinitions ?? [],
       modelOptions: options.modelOptions,
       onNewConversation: options.onNewConversation,
       surfacesStore: options.surfacesStore,
+      surfacesOpen: options.surfacesOpen,
+      onSetSurfacesOpen: options.onSetSurfacesOpen,
     },
   });
 }
 
-function surfaceButton(label: string): HTMLButtonElement {
-  const navigation = document.querySelector('nav[aria-label="Surface"]');
-  const button = Array.from(navigation?.querySelectorAll("button") ?? []).find(
-    (candidate) => candidate.textContent?.trim() === label,
+function buttonNamed(name: string, within: ParentNode = document): HTMLButtonElement {
+  const button = Array.from(within.querySelectorAll("button")).find(
+    (candidate) =>
+      candidate.getAttribute("aria-label") === name ||
+      candidate.textContent?.trim() === name,
   );
   if (!(button instanceof HTMLButtonElement)) {
-    throw new Error(`Surface control "${label}" was not rendered`);
+    throw new Error(`Button "${name}" was not rendered`);
   }
   return button;
+}
+
+/** A place on the shell's rail: Sessions, Activity, Schedules or Settings. */
+function placeButton(label: string): HTMLButtonElement {
+  const rail = document.querySelector('nav[aria-label="Places"]');
+  if (!rail) throw new Error("The rail of places was not rendered");
+  return buttonNamed(label, rail);
+}
+
+function settingsLink(label: string): HTMLAnchorElement {
+  const index = document.querySelector('nav[aria-label="Settings pages"]');
+  const link = Array.from(index?.querySelectorAll("a") ?? []).find(
+    (candidate) => candidate.textContent?.trim() === label,
+  );
+  if (!(link instanceof HTMLAnchorElement)) {
+    throw new Error(`Settings link "${label}" was not rendered`);
+  }
+  return link;
+}
+
+/** The form control a visible label names. */
+function labelledControl<T extends HTMLElement>(label: string): T {
+  const element = Array.from(document.querySelectorAll("label")).find(
+    (candidate) => candidate.textContent?.trim() === label && candidate.htmlFor,
+  );
+  const control = element ? document.getElementById(element.htmlFor) : null;
+  if (!control) throw new Error(`No control labelled "${label}"`);
+  return control as T;
+}
+
+/** A listed session in the index, found by the words that name it. */
+function listedSession(preview: string): HTMLButtonElement {
+  const row = Array.from(sessionIndex()?.querySelectorAll("button") ?? []).find(
+    (button) => button.querySelector(".preview")?.textContent === preview,
+  );
+  if (!row) throw new Error(`Session "${preview}" is not listed`);
+  return row;
+}
+
+function sessionIndex(): Element | null {
+  return document.querySelector('section[aria-label="Sessions"]');
+}
+
+function typeMessage(text: string, within: ParentNode = document): void {
+  const message = within.querySelector(
+    'textarea[aria-label="Message"]',
+  ) as HTMLTextAreaElement;
+  message.value = text;
+  message.dispatchEvent(new Event("input", { bubbles: true }));
+  flushSync();
+}
+
+function chooseOption(select: HTMLSelectElement, value: string): void {
+  select.value = value;
+  select.dispatchEvent(new Event("change", { bubbles: true }));
+  flushSync();
 }
 
 describe("AppLayout shell navigation", () => {
@@ -307,6 +445,7 @@ describe("AppLayout shell navigation", () => {
 
   beforeEach(() => {
     window.localStorage.clear();
+    vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue([]);
     vi.mocked(operatorApi.fetchOperatorOverview).mockResolvedValue({
       gateway: {
         status: "running",
@@ -332,76 +471,57 @@ describe("AppLayout shell navigation", () => {
     }
     document.body.replaceChildren();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
-  it("shows application navigation when providers are loaded without a session", () => {
-    component = mountLayout({ conversationStore: mockConversationStore(), pendingStart: null, hasCurrentTopic: false, routePath: "/settings/providers" });
-    expect(document.querySelector('nav[aria-label="Surface"]')).not.toBeNull();
-    expect([...document.querySelectorAll("button")].some((button) => button.textContent === "All sessions")).toBe(true);
+  it("shows every place on the rail while settings are open without a session", () => {
+    component = mountLayout({ pendingStart: null, hasCurrentTopic: false, routePath: "/settings/providers" });
+
+    for (const place of ["Sessions", "Activity", "Schedules", "Settings"]) {
+      expect(placeButton(place)).toBeInstanceOf(HTMLButtonElement);
+    }
   });
 
-  it("shows the recent-sessions front door with the session-start control when nothing is in view", () => {
+  it("shows the session index beside a new session's composer when nothing is in view", () => {
     component = mountLayout({ hasCurrentTopic: false, pendingStart: null });
 
-    expect(
-      document.querySelector('[aria-label="Recent sessions"]'),
-    ).not.toBeNull();
-    expect(
-      document.querySelector('[aria-label="Start a session"]'),
-    ).not.toBeNull();
-    expect(document.querySelector('nav[aria-label="Surface"]')).toBeNull();
-    // The start control offers a session with no topic first.
+    expect(sessionIndex()).not.toBeNull();
+    expect(buttonNamed("New session", sessionIndex()!)).toBeInstanceOf(HTMLButtonElement);
+    expect(document.querySelector('textarea[aria-label="Message"]')).not.toBeNull();
+    expect(document.querySelector('nav[aria-label="Places"]')).not.toBeNull();
+    // The unstarted session offers the general scope first.
     const options = Array.from(
-      document.querySelectorAll('.topic-choice select option'),
+      labelledControl<HTMLSelectElement>("Topic").options,
     ).map((option) => option.textContent);
-    expect(options[0]).toContain("No topic");
+    expect(options[0]).toBe("General (no topic)");
   });
 
-  it("places the session-start control above the recent sessions so a growing list cannot push it down", () => {
+  it("places the new-session control above the listed sessions so a growing list cannot push it down", async () => {
+    vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue(
+      listedSessions([recentSession()]),
+    );
     component = mountLayout({ hasCurrentTopic: false, pendingStart: null });
+    await settle();
 
-    const start = document.querySelector('[aria-label="Start a session"]');
-    const recent = document.querySelector('[aria-label="Recent sessions"]');
-    expect(start).not.toBeNull();
-    expect(recent).not.toBeNull();
+    const start = buttonNamed("New session", sessionIndex()!);
+    const listed = listedSession("Release checklist review");
     expect(
-      start!.compareDocumentPosition(recent!) & Node.DOCUMENT_POSITION_FOLLOWING,
+      start.compareDocumentPosition(listed) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
   });
 
-  it("starts a session in the chosen scope without creating a conversation", () => {
+  it("moves an unstarted session into the chosen topic without creating a conversation", () => {
     const onStartSession = vi.fn();
     const conversationStore = mockConversationStore();
-    const createConversation = vi.spyOn(
+    const createConversation = vi.spyOn(conversationStore, "createConversation");
+    const general = topicNamed("default");
+    component = mountLayout({
       conversationStore,
-      "createConversation",
-    );
-    component = mount(AppLayout, {
-      target: document.body,
-      props: {
-        conversationStore,
-        connectionStore: mockConnectionStore(),
-        streamingStore: mockStreamingStore(),
-        topicStore: mockTopicStore(true, "research"),
-        pendingStart: null,
-        onStartSession,
-        onRetry: () => {},
-        activeSurface: "conversation",
-        onSelectSurface: () => {},
-      },
+      topicStore: topicStoreWith([general, topicNamed("research")], general),
+      onStartSession,
     });
-    const topic = document.querySelector(
-      '.topic-choice select',
-    ) as HTMLSelectElement;
-    topic.value = "research";
-    topic.dispatchEvent(new Event("change", { bubbles: true }));
-    flushSync();
-    const start = Array.from(
-      document.querySelectorAll('[aria-label="Start a session"] button'),
-    ).find(
-      (button) => button.textContent?.trim() === "Start",
-    ) as HTMLButtonElement;
-    flushSync(() => start.click());
+
+    chooseOption(labelledControl<HTMLSelectElement>("Topic"), "research");
 
     expect(onStartSession).toHaveBeenCalledWith({
       topicId: "research",
@@ -410,30 +530,85 @@ describe("AppLayout shell navigation", () => {
     expect(createConversation).not.toHaveBeenCalled();
   });
 
-  it("names the session's scope in the bar and links a topic to its settings", () => {
-    const onNavigate = vi.fn();
-    component = mountLayout({ onNavigate });
+  it("moves an unstarted session into a topic named for it", async () => {
+    const onStartSession = vi.fn();
+    const onCreateTopic = vi.fn(async () => "fresh-topic");
+    component = mountLayout({ onStartSession, onCreateTopic });
 
-    const scope = document.querySelector('[aria-label="Session scope"]');
-    expect(scope?.textContent).toContain("default");
-    flushSync(() =>
-      (scope?.querySelector("button") as HTMLButtonElement).click(),
-    );
+    const topic = labelledControl<HTMLSelectElement>("Topic");
+    const newTopic = Array.from(topic.options).find(
+      (option) => option.textContent === "New topic…",
+    )!;
+    chooseOption(topic, newTopic.value);
+    const name = labelledControl<HTMLInputElement>("Name the new topic");
+    name.value = "Fresh topic";
+    name.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    flushSync(() => buttonNamed("Create topic").click());
+
+    await vi.waitFor(() => {
+      expect(onStartSession).toHaveBeenCalledWith({ topicId: "fresh-topic", agentId: null });
+    });
+    expect(onCreateTopic).toHaveBeenCalledWith("Fresh topic");
+  });
+
+  it("names the session's topic in its header and links it to the topic's settings", () => {
+    const onNavigate = vi.fn();
+    component = mountLayout({
+      onNavigate,
+      conversationStore: mockConversationStoreWithMessages([]),
+    });
+
+    const header = document.querySelector('section[aria-label="Session"] header')!;
+    flushSync(() => buttonNamed("default", header).click());
     expect(onNavigate).toHaveBeenCalledWith("/settings/topic/default/overview");
   });
 
   it("names the general scope for a session without a topic", () => {
     component = mountLayout({
       hasCurrentTopic: false,
-      pendingStart: { topicId: null, agentId: null },
+      pendingStart: null,
+      conversationStore: mockConversationStoreWithMessages([]),
     });
 
-    const scope = document.querySelector('[aria-label="Session scope"]');
-    expect(scope?.textContent).toContain("General");
-    expect(scope?.querySelector("button")).toBeNull();
+    const facts = document.querySelector('section[aria-label="Session"] header .facts');
+    expect(facts?.textContent).toContain("General");
+    expect(facts?.querySelector("button")).toBeNull();
   });
 
-  it("opens the shared library from the surface controls and returns from it", () => {
+  it("shows the unstarted session's scope in its topic picker", () => {
+    const general = component = mountLayout({ hasCurrentTopic: false });
+    flushSync();
+    expect(labelledControl<HTMLSelectElement>("Topic").value).toBe("");
+    unmount(general);
+    document.body.replaceChildren();
+
+    component = mountLayout();
+    flushSync();
+    expect(labelledControl<HTMLSelectElement>("Topic").value).toBe("default");
+  });
+
+  it("offers every one of sixty topics to an unstarted session and starts in a late one", () => {
+    const topics = Array.from({ length: 60 }, (_, i) => ({
+      ...topicNamed(`t-${i}`),
+      name: `Topic ${i}`,
+    }));
+    const onStartSession = vi.fn();
+    component = mountLayout({
+      topicStore: topicStoreWith(topics, null),
+      pendingStart: { topicId: null, agentId: null },
+      onStartSession,
+    });
+
+    const topic = labelledControl<HTMLSelectElement>("Topic");
+    const names = Array.from(topic.options).map((option) => option.textContent);
+    expect(names[0]).toBe("General (no topic)");
+    expect(names).toContain("Topic 59");
+    chooseOption(topic, "t-59");
+    expect(onStartSession).toHaveBeenCalledWith({ topicId: "t-59", agentId: null });
+  });
+
+  it("opens the shared library at its address and returns to the session from it", () => {
     const onNavigate = vi.fn();
     component = mountLayout({
       onNavigate,
@@ -444,46 +619,32 @@ describe("AppLayout shell navigation", () => {
     expect(
       document.querySelector('[aria-label="Surface library"]'),
     ).not.toBeNull();
-    expect(surfaceButton("Library").getAttribute("aria-pressed")).toBe("true");
-    expect(surfaceButton("Conversation").getAttribute("aria-pressed")).toBe(
-      "false",
-    );
-    flushSync(() =>
-      (
-        document.querySelector(
-          '[aria-label="Close library"]',
-        ) as HTMLButtonElement
-      ).click(),
-    );
+    expect(placeButton("Sessions").getAttribute("aria-current")).toBe("page");
+    flushSync(() => buttonNamed("Close library").click());
     expect(onNavigate).toHaveBeenCalledWith("/");
   });
 
-  it("offers the library from the front door without a session to add to", () => {
-    const onNavigate = vi.fn();
-    component = mountLayout({
-      hasCurrentTopic: false,
-      pendingStart: null,
-      onNavigate,
-    });
-    const library = Array.from(
-      document.querySelectorAll("main.landing button"),
-    ).find(
-      (button) => button.textContent?.trim() === "Library",
-    ) as HTMLButtonElement;
-    flushSync(() => library.click());
-    expect(onNavigate).toHaveBeenCalledWith("/library");
-  });
-
-  it("renders the conversation surface with its list, messages, and composer", () => {
+  it("renders the sessions place with its index, messages, and composer", () => {
     component = mountLayout();
 
-    expect(document.querySelector(".conversation-list")).not.toBeNull();
+    expect(sessionIndex()).not.toBeNull();
     expect(
       document.querySelector('[aria-label="Conversation messages"]'),
     ).not.toBeNull();
     expect(
       document.querySelector('textarea[aria-label="Message"]'),
     ).not.toBeNull();
+  });
+
+  it("says the conversation is opening while the address names one not yet in view", () => {
+    component = mountLayout({ routePath: "/conversations/conv-9" });
+
+    expect(
+      Array.from(document.querySelectorAll('[role="status"]')).some(
+        (status) => status.textContent === "Opening the conversation…",
+      ),
+    ).toBe(true);
+    expect(document.querySelector('textarea[aria-label="Message"]')).toBeNull();
   });
 
   it("loads one shared record for the workflow run account and journal", async () => {
@@ -496,49 +657,24 @@ describe("AppLayout shell navigation", () => {
       expect(fetchSpy).toHaveBeenCalledOnce();
     });
     expect(fetchSpy).toHaveBeenCalledWith("/api/workflow-runs/run%201", { method: "GET" });
+    const page = document.querySelector("main.workflow-run")!;
     await vi.waitFor(() => {
-      expect(
-        document.querySelectorAll(
-          ".workflow-run .notice, .workflow-run .status",
-        ),
-      ).toHaveLength(2);
+      expect(page.textContent).toContain("There is no run at this address.");
+      expect(page.textContent).toContain("No run with that id was found.");
     });
-    expect(document.querySelector(".workflow-run")?.textContent).not.toContain(
-      "HTTP 404",
-    );
+    expect(page.textContent).not.toContain("HTTP 404");
   });
 
   it("offers the shipped default and effective definitions when starting a conversation", () => {
     component = mountLayout({
       agentDefinitions: [
-        {
+        agentDefinition({
           id: "gateway",
           display_name: "Built-in assistant",
-          description: "",
-          instructions: "",
-          model_id: null,
-          tool_permissions: null,
-          skills: [],
-          output_schema: null,
-          output_max_retries: null,
           is_builtin: true,
-          selectable: true,
           source_scope: "built_in",
-        },
-        {
-          id: "researcher",
-          display_name: "Researcher",
-          description: "",
-          instructions: "cite",
-          model_id: null,
-          tool_permissions: null,
-          skills: [],
-          output_schema: null,
-          output_max_retries: null,
-          is_builtin: false,
-          selectable: true,
-          source_scope: "global",
-        },
+        }),
+        agentDefinition({ id: "researcher", display_name: "Researcher", instructions: "cite" }),
       ],
     });
 
@@ -548,7 +684,7 @@ describe("AppLayout shell navigation", () => {
     expect(options).toEqual(["Built-in assistant", "Researcher"]);
   });
 
-  it("opens the creation surface without eagerly creating a conversation", () => {
+  it("starts a new session from the index without eagerly creating a conversation", () => {
     const conversationStore = mockConversationStore();
     const createConversation = vi.spyOn(
       conversationStore,
@@ -559,23 +695,10 @@ describe("AppLayout shell navigation", () => {
       conversationStore,
       onNewConversation,
       agentDefinitions: [
-        {
-          id: "researcher",
-          display_name: "Researcher",
-          description: "",
-          instructions: "cite",
-          model_id: null,
-          tool_permissions: null,
-          skills: [],
-          output_schema: null,
-          output_max_retries: null,
-          is_builtin: false,
-          selectable: true,
-          source_scope: "global",
-        },
+        agentDefinition({ id: "researcher", display_name: "Researcher", instructions: "cite" }),
       ],
     });
-    (document.querySelector("button.new-btn") as HTMLButtonElement).click();
+    flushSync(() => buttonNamed("New session", sessionIndex()!).click());
 
     expect(onNewConversation).toHaveBeenCalledOnce();
     expect(createConversation).not.toHaveBeenCalled();
@@ -597,32 +720,19 @@ describe("AppLayout shell navigation", () => {
         topicStore: mockTopicStore(),
         pendingStart: { topicId: "default", agentId: null },
         onRetry: () => {},
-        activeSurface: "conversation",
-        onSelectSurface: () => {},
         agentDefinitions: [
-          {
+          agentDefinition({
             id: "topic-one-agent",
             display_name: "Topic one agent",
-            description: "",
-            instructions: "",
-            model_id: null,
-            tool_permissions: null,
-            skills: [],
-            output_schema: null,
-            output_max_retries: null,
-            is_builtin: false,
-            selectable: true,
             source_scope: "topic",
-          },
+          }),
         ],
       },
     });
-    const picker = document.querySelector(
-      'select[aria-label="Agent"]',
-    ) as HTMLSelectElement;
-    picker.value = "topic-one-agent";
-    picker.dispatchEvent(new Event("change", { bubbles: true }));
-    flushSync();
+    chooseOption(
+      document.querySelector('select[aria-label="Agent"]') as HTMLSelectElement,
+      "topic-one-agent",
+    );
 
     layout.$set({ topicStore: mockTopicStore(true, "second-topic") });
     flushSync();
@@ -631,28 +741,18 @@ describe("AppLayout shell navigation", () => {
       'select[aria-label="Agent"]',
     ) as HTMLSelectElement;
     expect(cleared.value).toBe("");
-    (document.querySelector("button.new-btn") as HTMLButtonElement).click();
+    flushSync(() => buttonNamed("New session", sessionIndex()!).click());
     expect(createConversation).not.toHaveBeenCalled();
     layout.$destroy();
   });
 
   it("clears a selected agent when refreshed definitions remove it", () => {
     const startTurn = vi.fn();
-    const researcher: import("../protocol/EffectiveAgentDefinitionResponse").EffectiveAgentDefinitionResponse =
-      {
-        id: "researcher",
-        display_name: "Researcher",
-        description: "",
-        instructions: "cite",
-        model_id: null,
-        tool_permissions: null,
-        skills: [],
-        output_schema: null,
-        output_max_retries: null,
-        is_builtin: false,
-        selectable: true,
-        source_scope: "global",
-      };
+    const researcher = agentDefinition({
+      id: "researcher",
+      display_name: "Researcher",
+      instructions: "cite",
+    });
     const layout = createClassComponent({
       component: AppLayout,
       target: document.body,
@@ -663,17 +763,13 @@ describe("AppLayout shell navigation", () => {
         topicStore: mockTopicStore(),
         pendingStart: { topicId: "default", agentId: null },
         onRetry: () => {},
-        activeSurface: "conversation",
-        onSelectSurface: () => {},
         agentDefinitions: [researcher],
       },
     });
-    const picker = document.querySelector(
-      'select[aria-label="Agent"]',
-    ) as HTMLSelectElement;
-    picker.value = researcher.id;
-    picker.dispatchEvent(new Event("change", { bubbles: true }));
-    flushSync();
+    chooseOption(
+      document.querySelector('select[aria-label="Agent"]') as HTMLSelectElement,
+      researcher.id,
+    );
 
     layout.$set({ agentDefinitions: [] });
     flushSync();
@@ -685,13 +781,8 @@ describe("AppLayout shell navigation", () => {
         ) as HTMLSelectElement
       ).value,
     ).toBe("");
-    const message = document.querySelector(
-      'textarea[aria-label="Message"]',
-    ) as HTMLTextAreaElement;
-    message.value = "Use the refreshed definitions";
-    message.dispatchEvent(new Event("input", { bubbles: true }));
-    flushSync();
-    (document.querySelector("button.send") as HTMLButtonElement).click();
+    typeMessage("Use the refreshed definitions");
+    buttonNamed("Send").click();
     expect(startTurn).toHaveBeenCalledWith(
       "Use the refreshed definitions",
       null,
@@ -702,7 +793,13 @@ describe("AppLayout shell navigation", () => {
   });
 
   it("keeps the composer and Stop beside a question the turn waits on", () => {
-    const component = mountLayout({
+    // The waiting question measures its height via a Svelte dimension binding.
+    vi.stubGlobal("ResizeObserver", class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    });
+    component = mountLayout({
       streamingStore: {
         ...mockStreamingStore(),
         get isStreaming() {
@@ -728,12 +825,7 @@ describe("AppLayout shell navigation", () => {
 
     expect(document.querySelector('[role="dialog"][aria-label="Approval required"]')).not.toBeNull();
     expect(document.querySelector('textarea[aria-label="Message"]')).not.toBeNull();
-    expect(
-      Array.from(document.querySelectorAll("button")).some(
-        (button) => button.textContent?.trim() === "Stop",
-      ),
-    ).toBe(true);
-    unmount(component);
+    expect(buttonNamed("Stop")).toBeInstanceOf(HTMLButtonElement);
   });
 
   it("passes the selected agent when the first message creates a conversation", () => {
@@ -741,34 +833,15 @@ describe("AppLayout shell navigation", () => {
     component = mountLayout({
       streamingStore: { ...mockStreamingStore(), startTurn },
       agentDefinitions: [
-        {
-          id: "researcher",
-          display_name: "Researcher",
-          description: "",
-          instructions: "cite",
-          model_id: null,
-          tool_permissions: null,
-          skills: [],
-          output_schema: null,
-          output_max_retries: null,
-          is_builtin: false,
-          selectable: true,
-          source_scope: "global",
-        },
+        agentDefinition({ id: "researcher", display_name: "Researcher", instructions: "cite" }),
       ],
     });
-    const picker = document.querySelector(
-      'select[aria-label="Agent"]',
-    ) as HTMLSelectElement;
-    picker.value = "researcher";
-    picker.dispatchEvent(new Event("change", { bubbles: true }));
-    const message = document.querySelector(
-      'textarea[aria-label="Message"]',
-    ) as HTMLTextAreaElement;
-    message.value = "Hello";
-    message.dispatchEvent(new Event("input", { bubbles: true }));
-    flushSync();
-    (document.querySelector("button.send") as HTMLButtonElement).click();
+    chooseOption(
+      document.querySelector('select[aria-label="Agent"]') as HTMLSelectElement,
+      "researcher",
+    );
+    typeMessage("Hello");
+    buttonNamed("Send").click();
 
     expect(startTurn).toHaveBeenCalledWith("Hello", null, "researcher", null);
   });
@@ -791,7 +864,7 @@ describe("AppLayout shell navigation", () => {
       last_activity: "",
       messages: [],
     };
-    mount(AppLayout, {
+    component = mount(AppLayout, {
       target: document.body,
       props: {
         conversationStore: {
@@ -805,8 +878,6 @@ describe("AppLayout shell navigation", () => {
         topicStore: mockTopicStore(),
         pendingStart: null,
         onRetry: () => {},
-        activeSurface: "conversation",
-        onSelectSurface: () => {},
         modelOptions: ["local/e", "local/f"],
         switchedOffModels: ["writer"],
         modelCatalogueReady: true,
@@ -816,24 +887,18 @@ describe("AppLayout shell navigation", () => {
     });
     flushSync();
     const picker = document.querySelector('[aria-label="Model"]') as HTMLSelectElement;
-    const message = document.querySelector('textarea[aria-label="Message"]') as HTMLTextAreaElement;
-    message.value = "Carry on";
-    message.dispatchEvent(new Event("input", { bubbles: true }));
-    flushSync();
-    const send = document.querySelector("button.send") as HTMLButtonElement;
+    typeMessage("Carry on");
+    const send = buttonNamed("Send");
     if (asksForModel) {
       expect(picker.value).toBe("");
       expect(document.querySelector(".model-guidance")?.textContent).toContain(
-        conversation.unmatched_model_choice ? "could not be matched during upgrade" :
+        conversation.unmatched_model_choice ? "could not be matched to a model in Settings after an upgrade" :
           selected === "writer" ? "switched off in Settings" : "no longer offered",
       );
       expect(document.querySelector(".model-guidance")?.textContent).toContain(selected);
       expect(send.disabled).toBe(true);
       if (conversation.unmatched_model_choice) {
-        flushSync(() => {
-          picker.value = selected;
-          picker.dispatchEvent(new Event("change", { bubbles: true }));
-        });
+        chooseOption(picker, selected);
         expect(send.disabled).toBe(false);
         send.click();
         expect(startTurn).toHaveBeenCalledWith("Carry on", selected, null, null);
@@ -863,7 +928,7 @@ describe("AppLayout shell navigation", () => {
       ...firstConversation,
       id: "second-conversation",
     };
-    const conversationStore = {
+    const conversationStore: ConversationStore = {
       ...mockConversationStore(),
       get activeConversation() {
         return null;
@@ -879,33 +944,16 @@ describe("AppLayout shell navigation", () => {
         topicStore: mockTopicStore(),
         pendingStart: { topicId: "default", agentId: null },
         onRetry: () => {},
-        activeSurface: "conversation",
-        onSelectSurface: () => {},
         modelOptions: ["e2e-model"],
         agentDefinitions: [
-          {
-            id: "researcher",
-            display_name: "Researcher",
-            description: "",
-            instructions: "",
-            model_id: null,
-            tool_permissions: null,
-            skills: [],
-            output_schema: null,
-            output_max_retries: null,
-            is_builtin: false,
-            selectable: true,
-            source_scope: "global",
-          },
+          agentDefinition({ id: "researcher", display_name: "Researcher" }),
         ],
       },
     });
-    const effort = document.querySelector(
-      '[aria-label="Effort"]',
-    ) as HTMLSelectElement;
-    effort.value = "high";
-    effort.dispatchEvent(new Event("change", { bubbles: true }));
-    flushSync();
+    chooseOption(
+      document.querySelector('[aria-label="Effort"]') as HTMLSelectElement,
+      "high",
+    );
 
     layout.$set({
       conversationStore: {
@@ -928,13 +976,8 @@ describe("AppLayout shell navigation", () => {
     layout.$set({ conversationStore });
     flushSync();
 
-    const message = document.querySelector(
-      'textarea[aria-label="Message"]',
-    ) as HTMLTextAreaElement;
-    message.value = "Use the new conversation default";
-    message.dispatchEvent(new Event("input", { bubbles: true }));
-    flushSync();
-    (document.querySelector("button.send") as HTMLButtonElement).click();
+    typeMessage("Use the new conversation default");
+    buttonNamed("Send").click();
 
     expect(startTurn).toHaveBeenCalledWith(
       "Use the new conversation default",
@@ -945,173 +988,174 @@ describe("AppLayout shell navigation", () => {
     layout.$destroy();
   });
 
-  it("marks conversation as the selected surface", () => {
+  it("marks Sessions as the current place while a session is in view", () => {
     component = mountLayout();
 
-    expect(surfaceButton("Conversation").getAttribute("aria-pressed")).toBe(
-      "true",
-    );
-    expect(surfaceButton("Operator").getAttribute("aria-pressed")).toBe(
-      "false",
-    );
+    expect(placeButton("Sessions").getAttribute("aria-current")).toBe("page");
+    for (const other of ["Activity", "Schedules", "Settings"]) {
+      expect(placeButton(other).hasAttribute("aria-current")).toBe(false);
+    }
   });
 
-  it("requests the operator surface from its labelled control", () => {
-    const onSelectSurface = vi.fn();
-    component = mountLayout({ onSelectSurface });
-
-    flushSync(() => surfaceButton("Operator").click());
-
-    expect(onSelectSurface).toHaveBeenCalledWith("operator");
-  });
-
-  it("renders the operator dashboard when that surface is selected", () => {
-    component = mountLayout({ activeSurface: "operator" });
-
-    expect(document.querySelector("main.operator h1")?.textContent).toContain(
-      "Gateway supervision",
-    );
-    expect(surfaceButton("Operator").getAttribute("aria-pressed")).toBe("true");
-  });
-
-  it("navigates to global settings from the surface controls", () => {
+  it.each([
+    ["Activity", "/activity"],
+    ["Schedules", "/schedules"],
+    ["Settings", "/settings/providers"],
+  ])("goes to %s from its place on the rail", (label, path) => {
     const onNavigate = vi.fn();
     component = mountLayout({ onNavigate });
 
-    flushSync(() => surfaceButton("Settings").click());
+    flushSync(() => placeButton(label).click());
 
-    expect(onNavigate).toHaveBeenCalledWith("/settings/providers");
+    expect(onNavigate).toHaveBeenCalledWith(path);
   });
 
-  it.each(["conversation", "operator"] as const)(
-    "marks settings, rather than the %s surface, while settings is open",
-    (activeSurface) => {
-      const onNavigate = vi.fn();
-      component = mountLayout({
-        activeSurface,
-        onNavigate,
-        routePath: "/settings/providers",
-      });
+  it("returns to the session in view from the Sessions place", () => {
+    const onNavigate = vi.fn();
+    component = mountLayout({
+      onNavigate,
+      routePath: "/activity",
+      conversationStore: mockConversationStoreWithMessages([]),
+    });
 
-      expect(document.querySelector('[aria-label="Settings"]')).not.toBeNull();
-      expect(surfaceButton("Conversation").getAttribute("aria-pressed")).toBe(
-        "false",
-      );
-      expect(surfaceButton("Conversation").classList.contains("active")).toBe(
-        false,
-      );
-      expect(surfaceButton("Operator").getAttribute("aria-pressed")).toBe(
-        "false",
-      );
-      expect(surfaceButton("Operator").classList.contains("active")).toBe(
-        false,
-      );
-      expect(surfaceButton("Settings").getAttribute("aria-pressed")).toBe(
-        "true",
-      );
-      expect(surfaceButton("Settings").classList.contains("active")).toBe(true);
-      flushSync(() =>
-        (
-          document.querySelector(
-            '[aria-label="Close settings"]',
-          ) as HTMLButtonElement
-        ).click(),
-      );
+    flushSync(() => placeButton("Sessions").click());
+
+    expect(onNavigate).toHaveBeenCalledWith("/conversations/conv-1");
+  });
+
+  it("renders the activity page at its address and marks its place", () => {
+    component = mountLayout({ routePath: "/activity" });
+
+    expect(document.querySelector("main h1")?.textContent).toBe("Activity");
+    expect(placeButton("Activity").getAttribute("aria-current")).toBe("page");
+    expect(sessionIndex()).toBeNull();
+  });
+
+  it("renders the schedules page at its address and marks its place", () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("[]", { status: 200 }));
+    component = mountLayout({ routePath: "/schedules" });
+
+    expect(document.querySelector("main h1")?.textContent).toBe("Schedules");
+    expect(placeButton("Schedules").getAttribute("aria-current")).toBe("page");
+    expect(sessionIndex()).toBeNull();
+  });
+
+  it.each(["/settings/providers", "/settings/topic/default/overview"])(
+    "marks Settings, rather than Sessions, while %s is open and leaves it from the rail",
+    (routePath) => {
+      const onNavigate = vi.fn();
+      component = mountLayout({ onNavigate, routePath });
+
+      expect(placeButton("Settings").getAttribute("aria-current")).toBe("page");
+      expect(placeButton("Sessions").hasAttribute("aria-current")).toBe(false);
+      expect(placeButton("Activity").hasAttribute("aria-current")).toBe(false);
+      flushSync(() => placeButton("Sessions").click());
 
       expect(onNavigate).toHaveBeenCalledWith("/");
     },
   );
 
-  it.each(["providers", "generation", "agents", "commands", "skills", "security", "automation", "voice", "channels", "memory", "plugins", "turn-graph", "devices", "recovery", "display", "account"])(
-    "reaches the %s settings page from the Settings navigation", (page) => {
+  it.each(["providers", "generation", "voice", "agents", "skills", "commands", "memory", "plugins", "turn-graph", "tools", "security", "recovery", "channels", "devices", "appearance", "accessibility"])(
+    "reaches the %s settings page from the settings index", (page) => {
       const onNavigate = vi.fn();
       component = mountLayout({ onNavigate, routePath: "/settings/providers" });
-      const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>('nav[aria-label="Settings sections"] button'));
-      for (const button of buttons) flushSync(() => button.click());
+      const links = Array.from(document.querySelectorAll<HTMLAnchorElement>('nav[aria-label="Settings pages"] a'));
+      expect(links.map((link) => link.getAttribute("href"))).toContain(`/settings/${page}`);
+      for (const link of links) flushSync(() => link.click());
       expect(onNavigate).toHaveBeenCalledWith(`/settings/${page}`);
     },
   );
 
-  it("opens Channels from the Settings navigation", () => {
+  it("marks the settings page in view in the settings index", () => {
+    component = mountLayout({ routePath: "/settings/channels" });
+
+    expect(settingsLink("Channels").getAttribute("aria-current")).toBe("page");
+    expect(settingsLink("Providers").hasAttribute("aria-current")).toBe(false);
+  });
+
+  it("opens Channels from the settings index", () => {
     const onNavigate = vi.fn();
     component = mountLayout({ onNavigate, routePath: "/settings/providers" });
-    const channels = Array.from(document.querySelectorAll('nav[aria-label="Settings sections"] button'))
-      .find((button) => button.textContent?.trim() === "Channels") as HTMLButtonElement | undefined;
-    flushSync(() => channels?.click());
+    flushSync(() => settingsLink("Channels").click());
     expect(onNavigate).toHaveBeenCalledWith("/settings/channels");
   });
 
-  it("navigates to the agent definitions settings tab", () => {
+  it("navigates to the agent definitions settings page", () => {
     const onNavigate = vi.fn();
     component = mountLayout({ onNavigate, routePath: "/settings/providers" });
-    const settingsNavigation = document.querySelector(
-      'nav[aria-label="Settings sections"]',
-    );
-    const agents = Array.from(
-      settingsNavigation?.querySelectorAll("button") ?? [],
-    ).find((button) => button.textContent?.trim() === "Agents");
 
-    flushSync(() => agents?.click());
+    flushSync(() => settingsLink("Agents").click());
 
     expect(onNavigate).toHaveBeenCalledWith("/settings/agents");
   });
 
-  it("navigates to command and skill settings tabs", () => {
+  it("navigates to the command and skill settings pages", () => {
     const onNavigate = vi.fn();
     component = mountLayout({ onNavigate, routePath: "/settings/providers" });
-    const settingsNavigation = document.querySelector(
-      'nav[aria-label="Settings sections"]',
-    );
-    const command = Array.from(
-      settingsNavigation?.querySelectorAll("button") ?? [],
-    ).find((button) => button.textContent?.trim() === "Commands");
-    const skill = Array.from(
-      settingsNavigation?.querySelectorAll("button") ?? [],
-    ).find((button) => button.textContent?.trim() === "Skills");
 
-    flushSync(() => command?.click());
-    flushSync(() => skill?.click());
+    flushSync(() => settingsLink("Commands").click());
+    flushSync(() => settingsLink("Skills").click());
 
     expect(onNavigate).toHaveBeenNthCalledWith(1, "/settings/commands");
     expect(onNavigate).toHaveBeenNthCalledWith(2, "/settings/skills");
   });
 
-  it("lists every topic in the settings sections and opens its page", () => {
+  it("lists every topic in the settings index and opens its page", () => {
     const onNavigate = vi.fn();
     component = mountLayout({ onNavigate, routePath: "/settings/providers" });
-    const settingsNavigation = document.querySelector(
-      'nav[aria-label="Settings sections"]',
-    );
-    const topic = Array.from(
-      settingsNavigation?.querySelectorAll("button") ?? [],
-    ).find((button) => button.textContent?.trim() === "default");
 
-    flushSync(() => topic?.click());
+    flushSync(() => settingsLink("default").click());
 
     expect(onNavigate).toHaveBeenCalledWith("/settings/topic/default/overview");
   });
 
-  it("navigates to a topic's workspaces from its settings page tabs", () => {
+  it("opens a topic created from the settings index at its own settings", async () => {
+    const onNavigate = vi.fn();
+    const created = topicNamed("fresh");
+    const topics: Topic[] = [topicNamed("default")];
+    const onCreateTopic = vi.fn(async () => {
+      topics.push(created);
+      return created.id;
+    });
+    component = mountLayout({
+      onNavigate,
+      onCreateTopic,
+      topicStore: topicStoreWith(topics, topics[0]),
+      routePath: "/settings/providers",
+    });
+    const index = document.querySelector('nav[aria-label="Settings pages"]')!;
+
+    flushSync(() => buttonNamed("New topic", index).click());
+    const name = index.querySelector('input[aria-label="Name of the new topic"]') as HTMLInputElement;
+    name.value = "fresh";
+    name.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    flushSync(() => buttonNamed("Create topic", index).click());
+
+    await vi.waitFor(() => {
+      expect(onNavigate).toHaveBeenCalledWith("/settings/topic/fresh/overview");
+    });
+    expect(onCreateTopic).toHaveBeenCalledWith("fresh");
+  });
+
+  it("navigates to a topic's folders from its settings page tabs", () => {
     const onNavigate = vi.fn();
     component = mountLayout({
       onNavigate,
       routePath: "/settings/topic/default/overview",
     });
     const tabs = document.querySelector(
-      'nav[aria-label="Topic settings sections"]',
-    );
-    const workspaces = Array.from(tabs?.querySelectorAll("button") ?? []).find(
-      (button) => button.textContent?.trim() === "Workspaces",
-    );
+      'nav[aria-label="This topic’s settings"]',
+    )!;
 
-    flushSync(() => workspaces?.click());
+    flushSync(() => buttonNamed("Folders", tabs).click());
 
     expect(onNavigate).toHaveBeenCalledWith(
       "/settings/topic/default/workspaces",
     );
   });
 
-  it("opens global settings from the front door", () => {
+  it("opens global settings from the rail with nothing in view", () => {
     const onNavigate = vi.fn();
     component = mountLayout({
       hasCurrentTopic: false,
@@ -1119,17 +1163,12 @@ describe("AppLayout shell navigation", () => {
       onNavigate,
     });
 
-    const settingsButton = Array.from(document.querySelectorAll("button")).find(
-      (button) => button.textContent?.trim() === "Settings",
-    );
-    expect(settingsButton).toBeInstanceOf(HTMLButtonElement);
-
-    flushSync(() => settingsButton?.click());
+    flushSync(() => placeButton("Settings").click());
 
     expect(onNavigate).toHaveBeenCalledWith("/settings/providers");
   });
 
-  it("renders global settings from the front door without the sessions list beneath", () => {
+  it("renders global settings with the settings index in place of the session index", () => {
     component = mountLayout({
       hasCurrentTopic: false,
       pendingStart: null,
@@ -1137,12 +1176,17 @@ describe("AppLayout shell navigation", () => {
     });
 
     expect(document.querySelector('[aria-label="Settings"]')).not.toBeNull();
-    expect(document.querySelector('[aria-label="Recent sessions"]')).toBeNull();
+    expect(document.querySelector('nav[aria-label="Settings pages"]')).not.toBeNull();
+    expect(sessionIndex()).toBeNull();
   });
 });
 
-describe("ambient conversation channel", () => {
+describe("surfaces beside the conversation", () => {
   let component: MountedComponent | undefined;
+
+  beforeEach(() => {
+    vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue([]);
+  });
 
   afterEach(() => {
     if (component) {
@@ -1152,9 +1196,13 @@ describe("ambient conversation channel", () => {
     document.body.replaceChildren();
   });
 
-  it("carries the conversation channel beside the surfaces work surface", () => {
+  function surfacesPane(): Element | null {
+    return document.querySelector('aside[aria-label="Surfaces"]');
+  }
+
+  it("shows the session's surfaces beside its conversation", () => {
     component = mountLayout({
-      activeSurface: "surfaces",
+      surfacesOpen: true,
       surfacesStore: mockSurfacesStore(),
       conversationStore: mockConversationStoreWithMessages([
         {
@@ -1166,37 +1214,62 @@ describe("ambient conversation channel", () => {
       ]),
     });
 
-    // The work surface is genuinely on screen...
+    // The surface is genuinely on screen...
     expect(
-      document.querySelector('main.surfaces-surface [aria-label="Surface"] h2')
-        ?.textContent,
+      surfacesPane()?.querySelector('[aria-label="Surface"] h3')?.textContent,
     ).toBe("Release checklist");
-    // ...and so is the control channel, with the ongoing conversation in it.
-    const channel = document.querySelector(
-      'main.surfaces-surface [aria-label="Conversation"]',
-    );
-    expect(channel).not.toBeNull();
-    expect(channel?.textContent).toContain("Draft the checklist");
+    // ...and so is the conversation, with its composer.
+    const conversation = document.querySelector('main section[aria-label="Session"]');
+    expect(conversation?.textContent).toContain("Draft the checklist");
     expect(
-      channel?.querySelector('textarea[aria-label="Message"]'),
+      conversation?.querySelector('textarea[aria-label="Message"]'),
     ).not.toBeNull();
   });
 
-  it("sends from the channel while standing on a surface", () => {
+  it("shows and hides the surfaces from the session and the pane", () => {
+    const onSetSurfacesOpen = vi.fn();
+    const conversationStore = mockConversationStoreWithMessages([]);
+    const closed = component = mountLayout({
+      surfacesStore: mockSurfacesStore(),
+      conversationStore,
+      onSetSurfacesOpen,
+    });
+    expect(surfacesPane()).toBeNull();
+    const toggle = buttonNamed("Surfaces", document.querySelector('section[aria-label="Session"] header')!);
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    flushSync(() => toggle.click());
+    expect(onSetSurfacesOpen).toHaveBeenLastCalledWith(true);
+    unmount(closed);
+    document.body.replaceChildren();
+
+    component = mountLayout({
+      surfacesOpen: true,
+      surfacesStore: mockSurfacesStore(),
+      conversationStore,
+      onSetSurfacesOpen,
+    });
+    flushSync(() => buttonNamed("Hide surfaces", surfacesPane()!).click());
+    expect(onSetSurfacesOpen).toHaveBeenLastCalledWith(false);
+  });
+
+  it("offers no surfaces control where the session has no surfaces to show", () => {
+    component = mountLayout({ conversationStore: mockConversationStoreWithMessages([]) });
+
+    const header = document.querySelector('section[aria-label="Session"] header')!;
+    expect(() => buttonNamed("Surfaces", header)).toThrow();
+  });
+
+  it("sends from the conversation while its surfaces are open", () => {
     const startTurn = vi.fn();
     component = mountLayout({
-      activeSurface: "surfaces",
+      surfacesOpen: true,
       surfacesStore: mockSurfacesStore(),
       conversationStore: mockConversationStoreWithMessages([]),
       streamingStore: { ...mockStreamingStore(), startTurn },
     });
-    const message = document.querySelector(
-      'main.surfaces-surface [aria-label="Conversation"] textarea[aria-label="Message"]',
-    ) as HTMLTextAreaElement;
-    message.value = "Add a rollback step";
-    message.dispatchEvent(new Event("input", { bubbles: true }));
-    flushSync();
-    (document.querySelector("button.send") as HTMLButtonElement).click();
+    expect(surfacesPane()).not.toBeNull();
+    typeMessage("Add a rollback step");
+    buttonNamed("Send").click();
 
     expect(startTurn).toHaveBeenCalledWith(
       "Add a rollback step",
@@ -1206,7 +1279,7 @@ describe("ambient conversation channel", () => {
     );
   });
 
-  it("keeps the conversation and its history across a move to the work surface", () => {
+  it("keeps the conversation and its history as its surfaces open and close", () => {
     const conversationStore = mockConversationStoreWithMessages([
       {
         role: "user",
@@ -1234,40 +1307,39 @@ describe("ambient conversation channel", () => {
         topicStore: mockTopicStore(),
         pendingStart: { topicId: "default", agentId: null },
         onRetry: () => {},
-        activeSurface: "conversation",
+        surfacesOpen: false,
         surfacesStore: mockSurfacesStore(),
-        onSelectSurface: () => {},
       },
     });
-    expect(
-      document.querySelector('main.conversation [aria-label="Conversation"]')
-        ?.textContent,
-    ).toContain("What is left to ship?");
+    const conversationText = () =>
+      document.querySelector('main section[aria-label="Session"]')?.textContent;
+    expect(conversationText()).toContain("What is left to ship?");
 
-    layout.$set({ activeSurface: "surfaces" });
+    layout.$set({ surfacesOpen: true });
     flushSync();
 
-    expect(
-      document.querySelector(
-        'main.surfaces-surface [aria-label="Conversation"]',
-      )?.textContent,
-    ).toContain("What is left to ship?");
+    expect(surfacesPane()).not.toBeNull();
+    expect(conversationText()).toContain("What is left to ship?");
     expect(selectConversation).not.toHaveBeenCalled();
     expect(loadConversations).not.toHaveBeenCalled();
     expect(refreshActiveConversation).not.toHaveBeenCalled();
 
-    layout.$set({ activeSurface: "conversation" });
+    layout.$set({ surfacesOpen: false });
     flushSync();
 
-    expect(
-      document.querySelector('main.conversation [aria-label="Conversation"]')
-        ?.textContent,
-    ).toContain("What is left to ship?");
+    expect(surfacesPane()).toBeNull();
+    expect(conversationText()).toContain("What is left to ship?");
     expect(selectConversation).not.toHaveBeenCalled();
     layout.$destroy();
   });
 
-  it("cycles to another conversation from the work surface", () => {
+  it("switches to another session from the index while the surfaces stay open", async () => {
+    vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue(
+      listedSessions([
+        recentSession({ id: "conv-1", opening_message: "Release checklist review" }),
+        recentSession({ id: "conv-2", opening_message: "Ledger migration" }),
+      ]),
+    );
     const conversationStore = mockConversationStoreWithSessions(
       ["Release checklist review", "Ledger migration"],
       0,
@@ -1277,28 +1349,22 @@ describe("ambient conversation channel", () => {
       "selectConversation",
     );
     component = mountLayout({
-      activeSurface: "surfaces",
+      surfacesOpen: true,
       surfacesStore: mockSurfacesStore(),
       conversationStore,
     });
-    const selector = document.querySelector(
-      'main.surfaces-surface [aria-label="Conversation"] select[aria-label="Active conversation"]',
-    ) as HTMLSelectElement;
+    await settle();
+
     expect(
-      Array.from(selector.options).map((option) => option.textContent?.trim()),
-    ).toEqual(["Release checklist review", "Ledger migration"]);
-    expect(selector.value).toBe("conv-1");
+      listedSession("Release checklist review").getAttribute("aria-current"),
+    ).toBe("true");
+    flushSync(() => listedSession("Ledger migration").click());
 
-    selector.value = "conv-2";
-    selector.dispatchEvent(new Event("change", { bubbles: true }));
-    flushSync();
-
-    // Reached from where the user was standing: the work surface is still on
-    // screen, so cycling cost no surface.
+    // Reached from where the person was standing: the surface is still on
+    // screen, so switching cost no surface.
     expect(selectConversation).toHaveBeenCalledWith("conv-2");
     expect(
-      document.querySelector('main.surfaces-surface [aria-label="Surface"] h2')
-        ?.textContent,
+      surfacesPane()?.querySelector('[aria-label="Surface"] h3')?.textContent,
     ).toBe("Release checklist");
   });
 
@@ -1307,7 +1373,7 @@ describe("ambient conversation channel", () => {
     const surfacesStore = mockSurfacesStore();
     const openSurface = vi.spyOn(surfacesStore, "openSurface");
     component = mountLayout({
-      activeSurface: "surfaces",
+      surfacesOpen: true,
       surfacesStore,
       onNavigate,
       conversationStore: mockConversationStoreWithMessages([]),
@@ -1318,34 +1384,30 @@ describe("ambient conversation channel", () => {
     // The routed surface is already the open one, so nothing is refetched...
     expect(openSurface).not.toHaveBeenCalled();
     // ...and choosing it from the list addresses it.
-    const entry = document.querySelector(
-      'main.surfaces-surface aside[aria-label="Surfaces"] li button',
-    ) as HTMLButtonElement;
-    flushSync(() => entry.click());
+    const list = document.querySelector('nav[aria-label="This session\'s surfaces"]')!;
+    flushSync(() => buttonNamed("Release checklist", list).click());
     expect(onNavigate).toHaveBeenCalledWith(
       "/conversations/conv-1/surfaces/surface-1",
     );
   });
 
-  it("reaches the library from the work surface", () => {
+  it("reaches the library from the session's surfaces", () => {
     const onNavigate = vi.fn();
     component = mountLayout({
-      activeSurface: "surfaces",
+      surfacesOpen: true,
       surfacesStore: mockSurfacesStore(),
       onNavigate,
       conversationStore: mockConversationStoreWithMessages([]),
     });
-    const link = document.querySelector(
-      "main.surfaces-surface .library-link",
-    ) as HTMLButtonElement;
-    flushSync(() => link.click());
+
+    flushSync(() => buttonNamed("Library", surfacesPane()!).click());
     expect(onNavigate).toHaveBeenCalledWith("/library");
   });
 
-  it("starts a conversation from the work surface", () => {
+  it("starts a new session from the index while the surfaces are open", () => {
     const onNewConversation = vi.fn();
     component = mountLayout({
-      activeSurface: "surfaces",
+      surfacesOpen: true,
       surfacesStore: mockSurfacesStore(),
       conversationStore: mockConversationStoreWithSessions(
         ["Release checklist review"],
@@ -1353,52 +1415,10 @@ describe("ambient conversation channel", () => {
       ),
       onNewConversation,
     });
+    expect(surfacesPane()).not.toBeNull();
 
-    flushSync(() =>
-      (
-        document.querySelector(
-          'main.surfaces-surface [aria-label="Conversation"] button.new-session',
-        ) as HTMLButtonElement
-      ).click(),
-    );
+    flushSync(() => buttonNamed("New session", sessionIndex()!).click());
 
     expect(onNewConversation).toHaveBeenCalledOnce();
-  });
-});
-
-
-describe("scope labels and catalogue selection", () => {
-  let component: MountedComponent | undefined;
-  afterEach(async () => {
-    if (component) await unmount(component);
-    component = undefined;
-    document.body.replaceChildren();
-  });
-  it("labels general scope without Topic and keeps the topic label", async () => {
-    const general = component = mountLayout({ hasCurrentTopic: false });
-    await Promise.resolve();
-    flushSync();
-    expect(document.querySelector('[aria-label="Session scope"]')?.textContent?.trim()).toBe("General");
-    await unmount(general);
-    component = mountLayout();
-    flushSync();
-    expect(document.querySelector('[aria-label="Session scope"]')?.textContent).toContain("Topic");
-    expect(document.querySelector('[aria-label="Session scope"]')?.textContent).toContain("default");
-  });
-
-  it("searches all sixty start topics and starts with the chosen late topic", () => {
-    const topics = Array.from({ length: 60 }, (_, i) => ({ id: `t-${i}`, name: `Topic ${i}`, slug: `t-${i}`, description: "", created_at: "" }));
-    const onStart = vi.fn();
-    component = mount(SessionStart, { target: document.body, props: { topics, onStart } });
-    flushSync();
-    const search = document.querySelector<HTMLInputElement>('input[aria-label="Search start topics"]');
-    expect(search).not.toBeNull();
-    flushSync(() => { search!.value = "59"; search!.dispatchEvent(new Event("input", { bubbles: true })); });
-    const select = document.querySelector<HTMLSelectElement>('.topic-choice select')!;
-    expect(Array.from(select.options).map(option => option.textContent)).toEqual(["No topic — general assistant", "Topic 59"]);
-    flushSync(() => { select.value = "t-59"; select.dispatchEvent(new Event("change", { bubbles: true })); });
-    const button = Array.from(document.querySelectorAll("button")).find(button => button.textContent === "Start")!;
-    flushSync(() => button.click());
-    expect(onStart).toHaveBeenCalledWith({ topicId: "t-59", agentId: null });
   });
 });

@@ -674,7 +674,7 @@ fn check_frontend_design_tokens() -> Result<()> {
         Ok(())
     } else {
         Err(format!(
-            "off-palette hexadecimal or rgba() colours found in frontend component styles or app.css:\n  {}\nUse riso.css semantic tokens instead.",
+            "off-palette hexadecimal or rgba() colours found in frontend component styles or app.css:\n  {}\nUse the semantic tokens of frontend/src/lib/styles/tokens.css instead.",
             violations.join("\n  ")
         )
         .into())

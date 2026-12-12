@@ -131,7 +131,7 @@ tab changes memory by sending an instruction to the platform's curator; the
 curator's reply and every page it changed (returned whole) are shown in the
 same view.
 
-`memory.curator` (Settings → Automation → Memory curator) switches the
+`memory.curator` (Settings → Tools → Memory curator) switches the
 curator off: off, it runs no idle pass, and an instruction from the Memory
 tab still runs. The curator slot's named plugin switched off for a scope
 stops both there (`curator_switched_off_in`); the built-in does not stand
@@ -174,9 +174,9 @@ states as `(settings instruction, YYYY-MM-DD)`, the UTC date the pass was
 given; `MemoryPanel.svelte` matches conversation citations only, so that
 one stays text.
 
-## Operator history
+## The record
 
-The operator history pane reads `GET /api/operator/history`
+The **Record** view of the Activity page reads `GET /api/operator/history`
 (`OperatorHistoryResponse`) and the filterable audit record
 (`GET /api/operator/audit-events`). The audit API returns complete JSON
 metadata, including inline data URLs. Every Rust audit writer goes through
@@ -1704,7 +1704,7 @@ to a conversation behaves as follows:
 The not-found notice appears for back/forward navigation and for an initial
 surface link alike. When a scope was in view, it keeps a pending start (the
 composer stays open; the next message creates a session there); otherwise
-the front door serves.
+a new session is made ready at the root.
 
 A session requested before a scope change remains in the requested scope;
 it does not become active in the newly selected scope.

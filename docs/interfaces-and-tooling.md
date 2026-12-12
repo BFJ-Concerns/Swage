@@ -195,7 +195,7 @@ citation is plain text, not a link.
 Memory is the only way the operator reads and edits pages from Settings; there
 is no direct page-editing interface — every change runs through the curator.
 
-**Settings → Automation → Memory curator** switches the curator off. Off, it
+**Settings → Tools → Memory curator** switches the curator off. Off, it
 runs no pass over a quiet conversation; an instruction given in the Memory
 tab still runs, because the operator asked for it. Switching off the plugin
 that fills the curator slot (shipped as `memory-curator`), for the install
@@ -208,16 +208,16 @@ handed it over finishes. Beside the switch,
 **Memory curation** sets how many minutes a conversation must be quiet
 before a pass.
 
-## Operator history
+## The record
 
-The operator history pane shows the local **Audit record** first, with
+**Activity → Record** shows the local audit record under **Events**, with
 filters for session, entity and event kind. Recorded tool calls
 (`tool_call`) show their arguments and result. Recorded model completions
 (`completion`) show the model, stop reason, token usage and returned content,
 including responses that hit the output limit. Both name the session they
 ran in. An entry with returned content shows it under **What it returned**.
-The configuration, variant selection and assembly sections follow the audit
-record.
+**Setting changes**, **Variants chosen** and **Turn context** are the
+record's other views.
 
 The local audit store can keep a single copy of each base64 data URL
 payload of at least 4 KiB, measured before base64 encoding, across events
@@ -298,12 +298,15 @@ message first. It omits memory-curation sessions with no attended session.
 Each preview shows the latest user or assistant message. Automated sessions
 are grouped by their source conversation, schedule or workflow run.
 
-Use the searchable topic filter to narrow **All sessions**, or switch to
-**Archived** to find sessions hidden after inactivity. Select an entry to
-reopen it with its surfaces. **All sessions** in the top bar returns here.
+The list is the **Sessions** place, at the top of the bar on the left; it
+stays beside the open session. Narrow it to one topic with the **All
+topics** filter, or choose **Show archived** to find sessions hidden after
+inactivity. Select an entry to reopen it with its surfaces. Automated
+sessions are folded under their source until you open the group, or while
+one of them is running or waiting on you.
 
 Sessions nobody has spoken in for seven days leave the recent list. The
-delay is set under **Settings → Automation → Session archiving**. Only a
+delay is set under **Settings → Tools → Session archiving**. Only a
 session with a turn executing stays regardless of age; a new turn on an
 archived session brings it back, and archiving cancels nothing and blocks no
 scheduled continuation.
@@ -1119,7 +1122,7 @@ which entry it was seeded from (`seeded_from_name`) persists even after that
 entry is deleted from the library.
 
 The web UI shows the catalogue on the **Library** page, reachable from the
-top bar of any session, from the front door, and from the surfaces pane.
+surfaces pane of any session and at `/library`.
 From a session the page adds an entry as one of that session's surfaces and
 opens it. The front-door library can also remove entries. Open a session
 to add an entry as a surface. A save or removal — from any session, by the
@@ -1615,8 +1618,8 @@ See [Build and test commands](#build-and-test-commands) for prerequisites.
 ## Client-side route handling
 
 The web UI keeps the active conversation stable across browser navigation
-between the front door, conversations and their surfaces, the surface
-library, workflow runs and settings.
+between a new session, conversations and their surfaces, the surface
+library, workflow runs, Activity, Schedules and settings.
 
 When the browser navigates to a conversation URL that is already the active
 conversation — the common case for back/forward navigation — the router skips
@@ -1628,10 +1631,10 @@ conversation in place rather than evicting working state.
 
 For a conversation URL that is not the currently active one, the router loads
 it normally. A missing conversation reached through a stale link opens
-the front door with a notice. If an in-page selection returns 404 while a
+a new session with a notice. If an in-page selection returns 404 while a
 conversation is open, the UI displays the error and restores the open
 conversation's URL. Other load errors also display a message and restore
-the open conversation's URL, or the front door if none was open.
+the open conversation's URL, or a new session if none was open.
 
 ## Hosted documentation
 

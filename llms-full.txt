@@ -63,7 +63,7 @@ Definitions can be created and edited through two surfaces:
 **Conversation.** Ask an agent with the `agent_definition` tool granted to
 create or edit an agent for future sessions. The shipped
 `definition-authoring` bundle contains `agent_definition` and `task_definition`.
-Under **Settings → Automation**, add `definition-authoring` to **Tool allow
+Under **Settings → Tools**, add `definition-authoring` to **Tool allow
 rules** if the rules are restricted; the default `*` already allows it.
 **Tool bundles** must map that name to `["agent_definition", "task_definition"]`
 if the shipped mapping has been overridden. Denies and narrower agent or
@@ -104,9 +104,9 @@ After creating or editing, reload the page. **Settings → Agents** shows the
 definition's instructions, model preference, tool permissions, skills and output
 contract; **Agent** in the new-session picker offers selectable definitions
 visible in that scope. Creating a definition does not switch the current session
-to it. In the operator view, choose **View history**, then **Configuration
-changes**. Each create, update and delete records the whole prior and new state;
-expand **Whole prior and new state** to read them.
+to it. In **Activity**, choose **Record**, then **Setting changes**. Each create,
+update and delete records the whole prior and new state; expand **The whole
+state before and after** to read them.
 
 **API.** `POST /api/operator/agent-definitions` creates a definition;
 `PUT /api/operator/agent-definitions/{agent_id}` replaces one. A complete
@@ -1001,7 +1001,7 @@ Every question is in the audit trail from the moment it is asked: inserting
 its `approval_requests` row writes a `question_asked` event carrying the
 subject, the offered scopes, the call's tool and arguments, the prompt and
 any timer; its settlement follows as a `state_transition`. The conversation
-card and the Operator view's pending decisions both show the call's
+card and **Waiting on you** in **Activity** both show the call's
 arguments and offer exactly the question's scopes, and the conversation's
 composer and Stop stay usable while a question waits.
 
@@ -1310,9 +1310,9 @@ snapshot with accessibility page content exceeds `max_snapshot_bytes` (the
 flat DOM fallback returns before it), and there an invalid pin fails the
 snapshot call with "the browser snapshot settings are invalid".
 
-### How the effect shows in operator history
+### Where selections are shown
 
-Operator history lists recorded selections with the location, variant,
+**Activity → Record → Variants chosen** lists recorded selections with the location, variant,
 reason, session and turn that made the selection. Later turns reuse the
 session's recorded selection without adding another event. If the gateway
 cannot read or write a selection record, it uses the default. A missing
@@ -1420,18 +1420,19 @@ message. Provider setup comes before any sandbox or tool approval. A small
 first tool request, such as asking the shell to print its working directory,
 checks that the configured route can answer and run a tool.
 
-## The front door
+## Starting a session
 
-The web UI opens to the **New session** control at the top of the page; it
-takes a topic (or none) and an agent, then **Start** opens the composer in
-that scope. The conversation is created (`POST /api/topics/{topic_id}/sessions`,
+The web UI opens on **Sessions** with a new session ready to write: a
+**Topic** list above the page takes a topic (or **General (no topic)**), and
+the composer takes the agent. The conversation is created (`POST /api/topics/{topic_id}/sessions`,
 or `POST /api/conversations` for the general scope) by whichever comes
 first: the first send, or attaching a text file or folder, whose material
 registers against a session. Images stay in the composer until the send.
 Opening the composer alone creates no session. A folder import that
 passes the file-count check creates the session before reading candidate
-files. The session can remain even if the import skips every file. **+ New topic**
-creates a topic (`POST /api/topics`) without starting a session.
+files. The session can remain even if the import skips every file. **New
+topic…** in the **Topic** list, and **New topic** under **Topics** in
+Settings, create a topic (`POST /api/topics`) without starting a session.
 
 `GET /api/sessions` lists recent sessions across scopes by their latest
 user or assistant message. It excludes `memory_curation` sessions without
@@ -1505,7 +1506,7 @@ detached has its next sandboxed command refused.
 
 ## Start a conversation with a chosen agent
 
-The front door's **New session** control and the draft composer offer the
+The composer of a new session offers the
 shipped default (`gateway`, **Swage default**) and authored definitions visible
 in the selected scope. General-scope definitions shadow global definitions
 with the same id in sessions without a topic. Choose the agent before sending
@@ -1653,7 +1654,7 @@ tab changes memory by sending an instruction to the platform's curator; the
 curator's reply and every page it changed (returned whole) are shown in the
 same view.
 
-`memory.curator` (Settings → Automation → Memory curator) switches the
+`memory.curator` (Settings → Tools → Memory curator) switches the
 curator off: off, it runs no idle pass, and an instruction from the Memory
 tab still runs. The curator slot's named plugin switched off for a scope
 stops both there (`curator_switched_off_in`); the built-in does not stand
@@ -1696,9 +1697,9 @@ states as `(settings instruction, YYYY-MM-DD)`, the UTC date the pass was
 given; `MemoryPanel.svelte` matches conversation citations only, so that
 one stays text.
 
-## Operator history
+## The record
 
-The operator history pane reads `GET /api/operator/history`
+The **Record** view of the Activity page reads `GET /api/operator/history`
 (`OperatorHistoryResponse`) and the filterable audit record
 (`GET /api/operator/audit-events`). The audit API returns complete JSON
 metadata, including inline data URLs. Every Rust audit writer goes through
@@ -3226,7 +3227,7 @@ to a conversation behaves as follows:
 The not-found notice appears for back/forward navigation and for an initial
 surface link alike. When a scope was in view, it keeps a pending start (the
 composer stays open; the next message creates a session there); otherwise
-the front door serves.
+a new session is made ready at the root.
 
 A session requested before a scope change remains in the requested scope;
 it does not become active in the newly selected scope.

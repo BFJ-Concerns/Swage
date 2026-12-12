@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mount, unmount } from "svelte";
+import { flushSync, mount, unmount } from "svelte";
 
 vi.mock("../api/operator", () => ({
   fetchAuditEvents: vi.fn(async () => ({ events: [], next_cursor: null })),
@@ -12,7 +12,7 @@ vi.mock("../api/turns", () => ({
 
 import { fetchAuditEvents, fetchOperatorHistory } from "../api/operator";
 import { fetchTurnContext } from "../api/turns";
-import OperatorHistoryPane from "../components/OperatorHistoryPane.svelte";
+import ActivityRecord from "../components/ActivityRecord.svelte";
 
 let component: ReturnType<typeof mount> | undefined;
 
@@ -23,22 +23,47 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
-describe("OperatorHistoryPane", () => {
-  it("names the whole audit record and renders configuration, tool, surface and knowledge events", async () => {
-    vi.mocked(fetchOperatorHistory).mockResolvedValue({ configuration_changes: [], variant_selections: [], assembly_reports: [] });
+const emptyHistory = () => ({ configuration_changes: [], variant_selections: [], assembly_reports: [] });
+
+function buttonNamed(name: string): HTMLButtonElement | undefined {
+  return Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.trim() === name);
+}
+
+function showView(name: string): void {
+  const button = document.querySelector<HTMLButtonElement>(`[role="group"][aria-label="Which record"] button:nth-child(${
+    ["Events", "Setting changes", "Variants chosen", "Turn context"].indexOf(name) + 1
+  })`);
+  expect(button?.textContent?.trim()).toBe(name);
+  button!.click();
+  flushSync();
+}
+
+function inputLabelled(form: HTMLFormElement, label: string): HTMLInputElement {
+  const found = Array.from(form.querySelectorAll("label")).find((entry) => entry.querySelector("span")?.textContent === label);
+  const input = found?.querySelector("input");
+  expect(input, `input labelled ${label}`).toBeTruthy();
+  return input as HTMLInputElement;
+}
+
+describe("ActivityRecord", () => {
+  it("names the whole record and renders configuration, tool, surface and knowledge events", async () => {
+    vi.mocked(fetchOperatorHistory).mockResolvedValue(emptyHistory());
     const kinds = ["configuration_change", "tool_call", "surface_module_written", "knowledge_recorded"];
     vi.mocked(fetchAuditEvents).mockResolvedValue({ events: kinds.map((kind, index) => ({
       id: `event-${index}`, session_id: "session-1", entity_kind: "example", entity_id: `entity-${index}`,
       event_kind: kind, summary: `Activity ${index}`, metadata: {}, created_at: "2026-10-04T10:00:00Z",
     })), next_cursor: null });
-    component = mount(OperatorHistoryPane, { target: document.body });
+    component = mount(ActivityRecord, { target: document.body });
     await vi.waitFor(() => expect(document.querySelectorAll(".audit-entry")).toHaveLength(4));
-    for (const kind of kinds) expect(document.querySelector(".audit-record")?.textContent).toContain(kind);
-    expect(document.querySelector(".history-pane h2")?.textContent).toBe("Audit events and saved turn context");
+    const record = document.querySelector('section[aria-label="Record"]');
+    expect(record).not.toBeNull();
+    const shown = Array.from(record!.querySelectorAll(".audit-entry .kind")).map((kind) => kind.textContent);
+    expect(shown).toEqual(kinds);
+    expect(buttonNamed("Events")?.getAttribute("aria-pressed")).toBe("true");
   });
 
   it("shows what a tool call and a completion returned as text", async () => {
-    vi.mocked(fetchOperatorHistory).mockResolvedValue({ configuration_changes: [], variant_selections: [], assembly_reports: [] });
+    vi.mocked(fetchOperatorHistory).mockResolvedValue(emptyHistory());
     const recorded = (id: string, kind: string, metadata: Record<string, unknown>) => ({
       id, session_id: "session-1", entity_kind: kind, entity_id: id, event_kind: kind,
       summary: kind, metadata, created_at: "2026-11-26T10:00:00Z",
@@ -49,20 +74,17 @@ describe("OperatorHistoryPane", () => {
       recorded("failed", "completion", { content: "the partial answer", error: "upstream stream failure" }),
       recorded("gap", "turn_record_degraded", { error: "context snapshot could not be written" }),
     ], next_cursor: null });
-    component = mount(OperatorHistoryPane, { target: document.body });
+    component = mount(ActivityRecord, { target: document.body });
     await vi.waitFor(() => expect(document.querySelectorAll(".audit-entry")).toHaveLength(4));
     const entries = [...document.querySelectorAll(".audit-entry")];
     const returned = entries.map((entry) => entry.querySelector(".returned pre")?.textContent ?? null);
     expect(returned).toEqual(['line one\nline "two"', "a summary that stops mid-", "the partial answer", null]);
-    expect(entries[2].querySelector("p:has(strong)")?.textContent).toContain("upstream stream failure");
+    expect(entries[2].querySelector(".entry-error")?.textContent).toContain("upstream stream failure");
+    expect(entries.filter((entry) => entry.querySelector(".entry-error"))).toHaveLength(1);
   });
 
-  it("reads the audit record by the filters the operator sets and pages older events", async () => {
-    vi.mocked(fetchOperatorHistory).mockResolvedValue({
-      configuration_changes: [],
-      variant_selections: [],
-      assembly_reports: [],
-    });
+  it("reads the audit record by the filters the person sets and pages older events", async () => {
+    vi.mocked(fetchOperatorHistory).mockResolvedValue(emptyHistory());
     const event = (id: string, kind: string, createdAt: string) => ({
       id,
       session_id: "session-1",
@@ -87,7 +109,7 @@ describe("OperatorHistoryPane", () => {
         next_cursor: null,
       });
 
-    component = mount(OperatorHistoryPane, { target: document.body });
+    component = mount(ActivityRecord, { target: document.body });
 
     await vi.waitFor(() => expect(document.querySelector(".audit-entry")).not.toBeNull());
     expect(fetchAuditEvents).toHaveBeenLastCalledWith({
@@ -98,29 +120,25 @@ describe("OperatorHistoryPane", () => {
       before: undefined,
       limit: 50,
     });
-    expect(document.body.textContent).toContain("surface_module_written · surface · s-1");
-    expect(document.body.textContent).toContain('"module_id": "m-1"');
+    const first = document.querySelector(".audit-entry")!;
+    expect(first.querySelector(".kind")?.textContent).toBe("surface_module_written");
+    expect(first.querySelector(".entry-meta")?.textContent).toContain("surface s-1");
+    expect(first.textContent).toContain('"module_id": "m-1"');
 
-    const older = Array.from(document.querySelectorAll("button")).find((button) =>
-      button.textContent?.includes("Load older events"),
-    );
+    const older = buttonNamed("Show older events");
     expect(older).toBeDefined();
     older?.click();
     await vi.waitFor(() => expect(document.querySelectorAll(".audit-entry")).toHaveLength(2));
     expect(fetchAuditEvents).toHaveBeenLastCalledWith(
       expect.objectContaining({ before: { created_at: "2026-10-04T10:02:00Z", id: "e2" }, limit: 50 }),
     );
-    expect(
-      Array.from(document.querySelectorAll("button")).some((button) =>
-        button.textContent?.includes("Load older events"),
-      ),
-    ).toBe(false);
+    expect(buttonNamed("Show older events")).toBeUndefined();
 
-    const form = document.querySelector('form[aria-label="Audit record filters"]') as HTMLFormElement;
-    const kindInput = form.querySelector('input[placeholder="configuration_change…"]') as HTMLInputElement;
+    const form = document.querySelector('form[aria-label="Narrow the events"]') as HTMLFormElement;
+    const kindInput = inputLabelled(form, "Kind of event");
     kindInput.value = "surface_annotation_created";
     kindInput.dispatchEvent(new Event("input", { bubbles: true }));
-    const sessionInput = form.querySelector('input[placeholder="session id"]') as HTMLInputElement;
+    const sessionInput = inputLabelled(form, "Session id");
     sessionInput.value = " session-1 ";
     sessionInput.dispatchEvent(new Event("input", { bubbles: true }));
     form.requestSubmit();
@@ -129,11 +147,45 @@ describe("OperatorHistoryPane", () => {
         expect.objectContaining({ eventKind: "surface_annotation_created", sessionId: "session-1" }),
       ),
     );
-    await vi.waitFor(() => expect(document.body.textContent).toContain("surface_annotation_created · surface"));
+    await vi.waitFor(() =>
+      expect(document.querySelector(".audit-entry .kind")?.textContent).toBe("surface_annotation_created"),
+    );
     expect(document.querySelectorAll(".audit-entry")).toHaveLength(1);
   });
 
+  it("says when no event matches", async () => {
+    vi.mocked(fetchOperatorHistory).mockResolvedValue(emptyHistory());
+    vi.mocked(fetchAuditEvents).mockResolvedValue({ events: [], next_cursor: null });
+    component = mount(ActivityRecord, { target: document.body });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("No event matches."));
+    expect(document.querySelector(".audit-entry")).toBeNull();
+  });
+
+  it("shows an events request failure as an alert", async () => {
+    vi.mocked(fetchOperatorHistory).mockResolvedValue(emptyHistory());
+    vi.mocked(fetchAuditEvents).mockRejectedValue(new Error("audit unavailable"));
+    component = mount(ActivityRecord, { target: document.body });
+    await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain("audit unavailable"));
+    expect(document.querySelector(".audit-entry")).toBeNull();
+  });
+
+  it("opens an event's session in place through the navigation it is given", async () => {
+    vi.mocked(fetchOperatorHistory).mockResolvedValue(emptyHistory());
+    vi.mocked(fetchAuditEvents).mockResolvedValue({ events: [{
+      id: "e1", session_id: "session 1", entity_kind: "turn", entity_id: "t-1",
+      event_kind: "completion", summary: "done", metadata: {}, created_at: "2026-10-04T10:00:00Z",
+    }], next_cursor: null });
+    const onNavigate = vi.fn();
+    component = mount(ActivityRecord, { target: document.body, props: { onNavigate } });
+    await vi.waitFor(() => expect(document.querySelector(".audit-entry")).not.toBeNull());
+    const link = Array.from(document.querySelectorAll("a")).find((anchor) => anchor.textContent === "Open the session");
+    expect(link?.getAttribute("href")).toBe("/conversations/session%201");
+    link!.click();
+    expect(onNavigate).toHaveBeenCalledWith("/conversations/session%201");
+  });
+
   it("shows each setting the record names with its prior and new value and keeps the whole objects collapsed", async () => {
+    vi.mocked(fetchAuditEvents).mockResolvedValue({ events: [], next_cursor: null });
     const base = {
       default_provider: "proxy-anthropic",
       context: { assembly: "default", timeout: 5 },
@@ -162,9 +214,12 @@ describe("OperatorHistoryPane", () => {
       assembly_reports: [],
     });
 
-    component = mount(OperatorHistoryPane, { target: document.body });
+    component = mount(ActivityRecord, { target: document.body });
+    showView("Setting changes");
 
     await vi.waitFor(() => expect(document.querySelector(".configuration-entry")).not.toBeNull());
+    const headers = Array.from(document.querySelectorAll(".changed-fields thead th")).map((cell) => cell.textContent);
+    expect(headers).toEqual(["Setting", "Before", "After"]);
     const rows = Array.from(document.querySelectorAll(".changed-fields tbody tr")).map((row) =>
       Array.from(row.querySelectorAll("th, td")).map((cell) => cell.textContent?.trim()),
     );
@@ -181,9 +236,12 @@ describe("OperatorHistoryPane", () => {
     expect(whole.querySelector("pre")?.textContent).toContain('"default_model": "sonnet"');
     expect(document.querySelector(".configuration-entry > .state-grid")).toBeNull();
     expect(document.body.textContent).toContain("[REDACTED]");
+    // A change made outside any session offers no session to open.
+    expect(document.querySelector(".configuration-entry a")).toBeNull();
   });
 
   it("shows a record that names no setting without field rows", async () => {
+    vi.mocked(fetchAuditEvents).mockResolvedValue({ events: [], next_cursor: null });
     vi.mocked(fetchOperatorHistory).mockResolvedValue({
       configuration_changes: [{
         id: "unchanged", resource_kind: "settings", resource_id: "global",
@@ -195,32 +253,41 @@ describe("OperatorHistoryPane", () => {
       }],
       variant_selections: [], assembly_reports: [],
     });
-    component = mount(OperatorHistoryPane, { target: document.body });
+    component = mount(ActivityRecord, { target: document.body });
+    showView("Setting changes");
     await vi.waitFor(() => expect(document.querySelector(".configuration-entry")).not.toBeNull());
     expect(document.querySelectorAll(".changed-fields tbody tr")).toHaveLength(0);
-    expect(document.querySelector(".configuration-entry .empty-copy")?.textContent)
-      .toBe("No field differs between the recorded states.");
+    expect(document.querySelector(".configuration-entry .quiet")?.textContent)
+      .toBe("Nothing differs between the two recorded states.");
   });
 
   it("shows a loading state while the history request is pending", () => {
+    vi.mocked(fetchAuditEvents).mockReturnValue(new Promise(() => {}));
     vi.mocked(fetchOperatorHistory).mockReturnValue(new Promise(() => {}));
 
-    component = mount(OperatorHistoryPane, { target: document.body });
+    component = mount(ActivityRecord, { target: document.body });
+    expect(document.body.textContent).toContain("Reading the events…");
 
-    expect(document.body.textContent).toContain("Loading recorded history");
+    showView("Setting changes");
+    expect(document.body.textContent).toContain("Reading the record…");
   });
 
   it("shows request failures without inventing history", async () => {
+    vi.mocked(fetchAuditEvents).mockResolvedValue({ events: [], next_cursor: null });
     vi.mocked(fetchOperatorHistory).mockRejectedValue(new Error("history unavailable"));
 
-    component = mount(OperatorHistoryPane, { target: document.body });
+    component = mount(ActivityRecord, { target: document.body });
 
-    await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain("history unavailable"));
-    expect(document.querySelector(".configuration-entry")).toBeNull();
+    for (const view of ["Setting changes", "Variants chosen", "Turn context"]) {
+      showView(view);
+      await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain("history unavailable"));
+      expect(document.querySelector(".configuration-entry, .variant-entry, .assembly-entry")).toBeNull();
+    }
   });
 
   it("renders recorded state and attribution, then opens assembly detail in the turn inspector", async () => {
     const secretValue = "actual-secret";
+    vi.mocked(fetchAuditEvents).mockResolvedValue({ events: [], next_cursor: null });
     vi.mocked(fetchOperatorHistory).mockResolvedValue({
       configuration_changes: [{
         id: "change-1",
@@ -274,32 +341,47 @@ describe("OperatorHistoryPane", () => {
       duration: { secs: 0, nanos: 1 },
     }, running: false, isolation: null });
 
-    component = mount(OperatorHistoryPane, { target: document.body });
+    component = mount(ActivityRecord, { target: document.body });
 
+    showView("Setting changes");
     await vi.waitFor(() => expect(document.querySelector(".configuration-entry")).not.toBeNull());
-    const text = document.body.textContent ?? "";
-    expect(text).toContain("provider · openai");
-    expect(text).toContain("settings_ui");
-    expect(text).toContain("session-1");
-    expect(text).toContain('"model": "old"');
-    expect(text).toContain('"model": "new"');
-    expect(text).toContain("[REDACTED]");
-    expect(text).not.toContain(secretValue);
-    expect(text).toContain("context_assembly · compact");
-    expect(text).toContain("balanced");
-    expect(text).not.toContain("request total:");
+    const change = document.querySelector(".configuration-entry")!;
+    expect(change.querySelector(".kind")?.textContent).toBe("updated");
+    expect(change.querySelector(".what")?.textContent).toBe("provider openai");
+    expect(change.textContent).toContain("Changed through settings_ui");
+    expect(change.querySelector("a")?.getAttribute("href")).toBe("/conversations/session-1");
+    expect(change.textContent).toContain('"model": "old"');
+    expect(change.textContent).toContain('"model": "new"');
+    expect(change.textContent).toContain("[REDACTED]");
+    expect(document.body.textContent).not.toContain(secretValue);
 
-    const inspectButton = Array.from(document.querySelectorAll("button")).find(
-      (button) => button.textContent?.includes("Inspect turn context"),
-    );
+    showView("Variants chosen");
+    await vi.waitFor(() => expect(document.querySelector(".variant-entry")).not.toBeNull());
+    const variant = document.querySelector(".variant-entry")!;
+    expect(variant.querySelector(".kind")?.textContent).toBe("compact");
+    expect(variant.querySelector(".what")?.textContent).toBe("context_assembly");
+    expect(variant.textContent).toContain("drawn");
+    expect(variant.textContent).toContain("turn turn-1");
+    expect(variant.querySelector("a")?.getAttribute("href")).toBe("/conversations/session-1");
+
+    showView("Turn context");
+    await vi.waitFor(() => expect(document.querySelector(".assembly-entry")).not.toBeNull());
+    const assembly = document.querySelector(".assembly-entry")!;
+    expect(assembly.querySelector(".kind")?.textContent).toBe("balanced");
+    expect(assembly.textContent).toContain("turn turn-1");
+    expect(document.body.textContent).not.toContain("request total:");
+
+    const inspectButton = buttonNamed("Read the turn context");
     expect(inspectButton).toBeDefined();
     inspectButton?.click();
 
     await vi.waitFor(() => expect(fetchTurnContext).toHaveBeenCalledWith("turn-1"));
+    await vi.waitFor(() => expect(document.querySelector(".summary")).not.toBeNull());
     expect(document.querySelector(".summary")?.textContent?.replace(/\s+/g, " ")).toContain(
       "request total: 321 tokens",
     );
-    expect(document.querySelector(".summary")?.closest(".history-entry")).toBeNull();
+    // The inspector opens beside the list, not inside the entry that opened it.
+    expect(document.querySelector(".summary")?.closest(".entry")).toBeNull();
     expect(document.body.textContent).toContain("[REDACTED]");
     expect(document.body.textContent).not.toContain(secretValue);
     (document.querySelector('button[aria-label="Close"]') as HTMLButtonElement).click();

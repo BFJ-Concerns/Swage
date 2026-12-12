@@ -1,0 +1,632 @@
+<!--
+  Activity: what is happening across every session. What is waiting for the
+  person comes first, then what is running, then the sessions that were last
+  active, and a line each for the schedules, channels and devices with a way
+  to where each is set up. The record of what was done is the page's other
+  view.
+-->
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { cancelWorkflowRun } from "../api/workflow-runs";
+  import { stopConversationTurn } from "../api/conversations";
+  import { openSharedWorkSurfaceChannel, type WorkSurfaceChannel } from "../api/work-surface";
+  import { approvePendingAction, fetchOperatorOverview, rejectPendingAction } from "../api/operator";
+  import { channelName } from "../channel-names";
+  import { messagePreview } from "../message-preview";
+  import { allowLabel } from "../question-words";
+  import { conversationPath } from "../router";
+  import { momentWords } from "../schedule-words";
+  import { relativeTime } from "../utils/relative-time";
+  import type { ApprovalSummary } from "../protocol/ApprovalSummary";
+  import type { OperatorSessionSummary } from "../protocol/OperatorSessionSummary";
+  import type { OperatorOverview } from "../types";
+  import ActivityRecord from "./ActivityRecord.svelte";
+  import Icon from "./Icon.svelte";
+  import QuestionArguments from "./QuestionArguments.svelte";
+  import StatusBadge, { type Register } from "./StatusBadge.svelte";
+
+  let { onNavigate, channelFactory = openSharedWorkSurfaceChannel }: {
+    onNavigate?: (path: string) => void;
+    // The page's gateway signal channel; tests supply a fake.
+    channelFactory?: () => WorkSurfaceChannel;
+  } = $props();
+
+  let view = $state<"now" | "record">("now");
+  let overview = $state<OperatorOverview | null>(null);
+  let isLoading = $state(true);
+  // Why the overview could not be read; the next read replaces it.
+  let loadError = $state<string | null>(null);
+  // Why the person's last action failed. It stays through the reloads the
+  // gateway's signals cause, until the person acts again.
+  let actionError = $state<string | null>(null);
+  let activeActionKey = $state<string | null>(null);
+  // Every run cancelled from here keeps a link to its account, newest first:
+  // a cancelled run leaves the running work once it settles.
+  let cancelledRunIds = $state<string[]>([]);
+  // Why a Stop did not reach a session, by session. The session keeps
+  // running, so the reason stays on its row until a later Stop is accepted.
+  let stopErrors = $state<Record<string, string>>({});
+
+  const running = $derived((overview?.sessions ?? []).filter((session) => session.has_running_turn));
+  const settled = $derived((overview?.sessions ?? []).filter((session) => !session.has_running_turn));
+  const runningCount = $derived(running.length + (overview?.workflow_runs.length ?? 0));
+
+  // A slow read must not overwrite a later one.
+  let loadGeneration = 0;
+
+  async function loadOverview(): Promise<void> {
+    const generation = ++loadGeneration;
+    isLoading = true;
+
+    try {
+      const next = await fetchOperatorOverview();
+      if (generation !== loadGeneration) return;
+      overview = next;
+      loadError = null;
+    } catch (error) {
+      if (generation === loadGeneration) {
+        loadError = error instanceof Error ? error.message : "The activity could not be read.";
+      }
+    } finally {
+      if (generation === loadGeneration) isLoading = false;
+    }
+  }
+
+  // The gateway signals when a session's turn begins, waits on the person or
+  // settles and when a run starts, parks or ends; signals come in bursts, so
+  // one read answers each.
+  const SIGNAL_COALESCE_MS = 100;
+  const WATCHED_SIGNALS = new Set(["session_updated", "workflow_run_updated", "settings_changed", "lagged"]);
+  let signalTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function reloadOnSignal(): void {
+    if (signalTimer !== null) return;
+    signalTimer = setTimeout(() => {
+      signalTimer = null;
+      void loadOverview();
+    }, SIGNAL_COALESCE_MS);
+  }
+
+  async function runAction(actionKey: string, task: () => Promise<void>): Promise<void> {
+    activeActionKey = actionKey;
+    actionError = null;
+
+    try {
+      await task();
+      await loadOverview();
+    } catch (error) {
+      actionError = error instanceof Error ? error.message : "That did not go through.";
+    } finally {
+      activeActionKey = null;
+    }
+  }
+
+  function actionBusy(actionKey: string): boolean {
+    return activeActionKey === actionKey;
+  }
+
+  async function cancelRun(runId: string): Promise<void> {
+    await cancelWorkflowRun(runId);
+    cancelledRunIds = [runId, ...cancelledRunIds.filter((id) => id !== runId)];
+  }
+
+  async function stopSession(sessionId: string): Promise<void> {
+    const next = { ...stopErrors };
+    delete next[sessionId];
+    try {
+      await stopConversationTurn(sessionId);
+    } catch (error) {
+      next[sessionId] = error instanceof Error ? error.message : "The gateway did not answer.";
+    }
+    stopErrors = next;
+  }
+
+  function follow(event: MouseEvent): void {
+    if (!onNavigate || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) return;
+    const path = (event.currentTarget as HTMLAnchorElement).getAttribute("href");
+    if (path) {
+      event.preventDefault();
+      onNavigate(path);
+    }
+  }
+
+  function runPath(runId: string): string {
+    return `/workflow-runs/${encodeURIComponent(runId)}`;
+  }
+
+  function count(amount: number, one: string, many = `${one}s`): string {
+    return `${amount} ${amount === 1 ? one : many}`;
+  }
+
+  // ---- Words ------------------------------------------------------------------
+
+  const HEALTH: Record<string, { register: Register; words: string }> = {
+    healthy: { register: "calm", words: "Running normally" },
+    busy: { register: "in-motion", words: "Working" },
+    degraded: { register: "wants-a-human", words: "Needs a look" },
+  };
+
+  const ENDINGS: Record<NonNullable<OperatorSessionSummary["ending"]>, { register: Register; words: string }> = {
+    cancelled: { register: "not-yet", words: "Stopped" },
+    failed: { register: "trouble", words: "Failed" },
+    interrupted: { register: "wants-a-human", words: "Cut off" },
+  };
+
+  function sessionTitle(session: OperatorSessionSummary): string {
+    return session.message_preview ? messagePreview(session.message_preview) : "No messages yet";
+  }
+
+  // What started a session that a person did not start.
+  function startedBy(session: OperatorSessionSummary): string | null {
+    if (session.workflow_run_id) return "Started by a workflow run";
+    if (session.source?.startsWith("Schedule")) return "Started by a schedule";
+    return session.parent_session_id ? "Started by another session" : null;
+  }
+
+  function approvalSessionId(approval: ApprovalSummary): string | null {
+    return "session_id" in approval ? approval.session_id : null;
+  }
+
+  // What the gateway counts against its health, each with where to mend it.
+  const troubles = $derived.by(() => {
+    if (!overview) return [];
+    const found: { words: string; href: string; link: string }[] = [];
+    const away = overview.devices.filter((device) => device.state !== "connected");
+    if (away.length > 0) {
+      found.push({
+        words: `${away.map((device) => device.label ?? device.device_id).join(", ")} ${away.length === 1 ? "is" : "are"} not connected.`,
+        href: "/settings/devices",
+        link: "Devices",
+      });
+    }
+    const failing = overview.channels.channels.filter((channel) => channel.status === "degraded");
+    if (failing.length > 0) {
+      found.push({
+        words: `${failing.map((channel) => channelName(channel.integration)).join(", ")} ${failing.length === 1 ? "is" : "are"} not delivering.`,
+        href: "/settings/channels",
+        link: "Channels",
+      });
+    }
+    return found;
+  });
+
+  const scheduleLine = $derived.by(() => {
+    const schedules = overview?.schedules.schedules ?? [];
+    if (schedules.length === 0) return "Nothing is scheduled.";
+    const active = schedules.filter((schedule) => schedule.status === "active");
+    const paused = schedules.filter((schedule) => schedule.status === "paused").length;
+    const next = active
+      .flatMap((schedule) => (schedule.next_run_at ? [schedule.next_run_at] : []))
+      .sort()[0];
+    return [
+      `${active.length} active`,
+      paused > 0 ? `${paused} paused` : null,
+      next ? `next run ${momentWords(next)}` : null,
+    ].filter(Boolean).join(" · ");
+  });
+
+  const channelLine = $derived.by(() => {
+    const channels = overview?.channels.channels ?? [];
+    if (channels.length === 0) return "No channel is set up.";
+    return channels
+      .map((channel) => `${channelName(channel.integration)} ${channel.status}, ${count(channel.route_count, "linked chat")}`)
+      .join(" · ");
+  });
+
+  const deviceLine = $derived.by(() => {
+    const devices = overview?.devices ?? [];
+    if (devices.length === 0) return "No other device is attached.";
+    const connected = devices.filter((device) => device.state === "connected").length;
+    return [`${connected} connected`, devices.length > connected ? `${devices.length - connected} away` : null]
+      .filter(Boolean)
+      .join(" · ");
+  });
+
+  onMount(() => {
+    void loadOverview();
+    const channel = channelFactory();
+    channel.onSignal((event) => {
+      if (WATCHED_SIGNALS.has(event.type)) reloadOnSignal();
+    });
+    channel.onReconnect(reloadOnSignal);
+    return () => {
+      channel.close();
+      if (signalTimer !== null) clearTimeout(signalTimer);
+    };
+  });
+</script>
+
+<div class="page-column activity">
+  <header class="page-head">
+    <div>
+      <h1>Activity</h1>
+      <p>What is waiting for you and what is running, across every session, and the record of what was done.</p>
+    </div>
+    <div class="segmented" role="group" aria-label="What to show">
+      <button type="button" aria-pressed={view === "now"} onclick={() => (view = "now")}>Now</button>
+      <button type="button" aria-pressed={view === "record"} onclick={() => (view = "record")}>Record</button>
+    </div>
+  </header>
+
+  {#if view === "record"}
+    <ActivityRecord {onNavigate} />
+  {:else}
+    {#if actionError}
+      <p class="notice error" role="alert"><span>{actionError}</span></p>
+    {/if}
+    {#if loadError}
+      <p class="notice error" role="alert">
+        <span>{loadError}</span>
+        <button type="button" class="text-btn" onclick={loadOverview} disabled={isLoading}>Read it again</button>
+      </p>
+    {/if}
+
+    {#if !overview}
+      {#if isLoading}<p class="quiet" aria-live="polite">Reading what is happening…</p>{/if}
+    {:else}
+      {@const health = HEALTH[overview.gateway.health] ?? { register: "not-yet" as Register, words: overview.gateway.health }}
+      <p class="gateway">
+        <StatusBadge register={health.register} label={health.words} />
+        <span>
+          {overview.gateway.active_turn_count === 0 ? "Nothing" : count(overview.gateway.active_turn_count, "turn")} running ·
+          {count(overview.gateway.active_connection_count, "window")} open
+        </span>
+      </p>
+      {#if overview.gateway.shutdown_requested}
+        <p class="notice warning" role="status"><span>The gateway is shutting down.</span></p>
+      {/if}
+      {#each troubles as trouble (trouble.href)}
+        <p class="notice warning">
+          <span>{trouble.words}</span>
+          <a href={trouble.href} onclick={follow}>{trouble.link}</a>
+        </p>
+      {/each}
+
+      <section class="group" aria-labelledby="activity-waiting">
+        <h2 id="activity-waiting">Waiting on you{#if overview.approvals.length > 0}<span class="tag">{overview.approvals.length}</span>{/if}</h2>
+        {#if overview.approvals.length === 0}
+          <p class="quiet">Nothing is waiting on you.</p>
+        {:else}
+          <ul class="ruled-list">
+            {#each overview.approvals as approval (approval.id)}
+              {@const sessionId = approvalSessionId(approval)}
+              <li class="question">
+                <p class="question-head">
+                  <span class="mono">{approval.tool_name ?? approval.subject.kind}</span>
+                  <span class="by">asked by {approval.agent_id}</span>
+                  {#if sessionId}<a href={conversationPath(sessionId)} onclick={follow}>Open the session</a>{/if}
+                </p>
+                <p class="question-prompt">{approval.prompt}</p>
+                <QuestionArguments args={approval.tool_arguments} />
+                <div class="actions">
+                  {#each approval.offered as scope, index (scope)}
+                    {@const key = `approve-${approval.id}-${scope}`}
+                    <button
+                      type="button"
+                      class={["btn", "small", index === 0 && "primary"]}
+                      onclick={() => runAction(key, () => approvePendingAction(approval.id, "allowed from the activity page", scope))}
+                      disabled={activeActionKey !== null}
+                    >
+                      {actionBusy(key) ? "Allowing…" : allowLabel(approval.subject, scope)}
+                    </button>
+                  {/each}
+                  <button
+                    type="button"
+                    class="btn small"
+                    onclick={() => runAction(`reject-${approval.id}`, () => rejectPendingAction(approval.id, "denied from the activity page"))}
+                    disabled={activeActionKey !== null}
+                  >
+                    {actionBusy(`reject-${approval.id}`) ? "Denying…" : "Deny"}
+                  </button>
+                </div>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </section>
+
+      <section class="group" aria-labelledby="activity-running">
+        <h2 id="activity-running">Running{#if runningCount > 0}<span class="tag">{runningCount}</span>{/if}</h2>
+        {#each cancelledRunIds as runId (runId)}
+          <p class="quiet">A run was cancelled. <a href={runPath(runId)} onclick={follow}>Read what it did</a></p>
+        {/each}
+        {#if runningCount === 0}
+          <p class="quiet">Nothing is running.</p>
+        {:else}
+          <ul class="ruled-list">
+            {#each overview.workflow_runs as run (run.id)}
+              <li class="row">
+                <div class="row-text">
+                  <a class="row-title" href={runPath(run.id)} onclick={follow}>{run.name}</a>
+                  <p class="row-meta">
+                    <span>Workflow run</span>
+                    {#if run.agent_id}<span>{run.agent_id}</span>{/if}
+                    {#if run.parent_session_id}
+                      <a href={conversationPath(run.parent_session_id)} onclick={follow}>The session that started it</a>
+                    {/if}
+                    {#if run.parent_run_id}<a href={runPath(run.parent_run_id)} onclick={follow}>The run that started it</a>{/if}
+                  </p>
+                </div>
+                <StatusBadge
+                  register={run.state === "running" ? "in-motion" : "not-yet"}
+                  label={run.state === "parked" ? "Waiting" : "Running"}
+                />
+                <button
+                  type="button"
+                  class="btn small"
+                  disabled={actionBusy(`cancel-${run.id}`)}
+                  onclick={() => runAction(`cancel-${run.id}`, () => cancelRun(run.id))}
+                >
+                  <Icon name="stop" /><span>Cancel the run</span>
+                </button>
+              </li>
+            {/each}
+            {#each running as session (session.id)}
+              {@const origin = startedBy(session)}
+              <li class="row">
+                <div class="row-text">
+                  <a class="row-title" href={conversationPath(session.id)} onclick={follow}>{sessionTitle(session)}</a>
+                  <p class="row-meta">
+                    <span>{session.topic_name}</span>
+                    <span>{session.agent_id}</span>
+                    {#if origin}<span>{origin}</span>{/if}
+                  </p>
+                  {#if stopErrors[session.id]}
+                    <p class="row-error" role="alert">Stop did not reach this session: {stopErrors[session.id]}</p>
+                  {/if}
+                </div>
+                {#if session.awaiting_approval}
+                  <StatusBadge register="wants-a-human" label="Waiting on you" />
+                {:else}
+                  <StatusBadge register="in-motion" label="Running" />
+                {/if}
+                {#if session.workflow_run_id}
+                  {@const runId = session.workflow_run_id}
+                  <button
+                    type="button"
+                    class="btn small"
+                    disabled={actionBusy(`cancel-${runId}`)}
+                    onclick={() => runAction(`cancel-${runId}`, () => cancelRun(runId))}
+                  >
+                    <Icon name="stop" /><span>Cancel the run</span>
+                  </button>
+                {:else}
+                  <button
+                    type="button"
+                    class="btn small"
+                    disabled={actionBusy(`stop-${session.id}`)}
+                    onclick={() => runAction(`stop-${session.id}`, () => stopSession(session.id))}
+                  >
+                    <Icon name="stop" /><span>Stop</span>
+                  </button>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </section>
+
+      <section class="group" aria-labelledby="activity-recent">
+        <h2 id="activity-recent">Last active</h2>
+        {#if settled.length === 0}
+          <p class="quiet">No other session has been active.</p>
+        {:else}
+          <ul class="ruled-list">
+            {#each settled as session (session.id)}
+              {@const origin = startedBy(session)}
+              {@const ending = session.ending ? ENDINGS[session.ending] : null}
+              <li class="row">
+                <div class="row-text">
+                  <a class="row-title" href={conversationPath(session.id)} onclick={follow}>{sessionTitle(session)}</a>
+                  <p class="row-meta">
+                    <span>{session.topic_name}</span>
+                    <span>{session.agent_id}</span>
+                    {#if origin}<span>{origin}</span>{/if}
+                    {#if session.has_active_connection}<span>Open in a window</span>{/if}
+                  </p>
+                </div>
+                {#if ending}<StatusBadge register={ending.register} label={ending.words} />{/if}
+                <time datetime={session.last_activity} title={momentWords(session.last_activity)}>{relativeTime(session.last_activity)}</time>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </section>
+
+      <section class="group" aria-labelledby="activity-elsewhere">
+        <h2 id="activity-elsewhere">Set up elsewhere</h2>
+        <ul class="ruled-list">
+          <li>
+            <a class="place-row reactive" href="/schedules" onclick={follow}>
+              <Icon name="schedules" /><span class="place-name">Schedules</span><span class="place-words">{scheduleLine}</span><Icon name="chevron" />
+            </a>
+          </li>
+          <li>
+            <a class="place-row reactive" href="/settings/channels" onclick={follow}>
+              <Icon name="link" /><span class="place-name">Channels</span><span class="place-words">{channelLine}</span><Icon name="chevron" />
+            </a>
+          </li>
+          <li>
+            <a class="place-row reactive" href="/settings/devices" onclick={follow}>
+              <Icon name="device" /><span class="place-name">Devices</span><span class="place-words">{deviceLine}</span><Icon name="chevron" />
+            </a>
+          </li>
+        </ul>
+      </section>
+    {/if}
+  {/if}
+</div>
+
+<style>
+  .gateway {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-3);
+    padding-bottom: var(--space-3);
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
+  }
+
+  .group {
+    padding-top: var(--space-6);
+  }
+
+  h2 {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    padding-bottom: var(--space-3);
+    font-size: var(--font-title-3);
+    font-weight: 600;
+  }
+
+  .quiet {
+    color: var(--ink-mute);
+    font-size: var(--font-body-sm);
+  }
+
+  a:not(.place-row) {
+    color: var(--accent-text);
+    text-decoration: underline;
+    text-underline-offset: 0.15em;
+  }
+
+  .notice a {
+    margin-left: auto;
+  }
+
+  .question {
+    display: grid;
+    gap: var(--space-2);
+    padding: var(--space-4) 0;
+  }
+
+  .question-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--space-1) var(--space-3);
+    font-size: var(--font-body-sm);
+  }
+
+  .mono {
+    color: var(--ink);
+    font-family: var(--font-mono);
+    font-weight: 500;
+  }
+
+  .by {
+    color: var(--ink-mute);
+  }
+
+  .question-prompt {
+    max-width: var(--measure);
+    color: var(--ink);
+    line-height: 1.5;
+  }
+
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    padding-top: var(--space-1);
+  }
+
+  .row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-4);
+    padding: var(--space-3) 0;
+  }
+
+  .row-text {
+    flex: 1;
+    min-width: 0;
+  }
+
+  a.row-title {
+    display: block;
+    overflow: hidden;
+    color: var(--ink);
+    font-weight: 500;
+    text-decoration: none;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  a.row-title:hover {
+    text-decoration: underline;
+    text-underline-offset: 0.15em;
+  }
+
+  .row-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 var(--space-3);
+    padding-top: 0.1rem;
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+  }
+
+  .row-error {
+    padding-top: var(--space-1);
+    color: var(--error);
+    font-size: var(--font-label-md);
+  }
+
+  time {
+    flex: none;
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .place-row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    padding: var(--space-3) var(--space-2);
+    color: var(--ink-mute);
+    text-decoration: none;
+    transition: background 0.15s;
+  }
+
+  .place-row:hover {
+    background: var(--surface-2);
+  }
+
+  .place-name {
+    flex: none;
+    width: 7rem;
+    color: var(--ink);
+    font-weight: 500;
+  }
+
+  .place-words {
+    flex: 1;
+    min-width: 0;
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
+  }
+
+  @media (max-width: 640px) {
+    .row {
+      flex-wrap: wrap;
+      gap: var(--space-2) var(--space-3);
+    }
+
+    .row-text {
+      flex-basis: 100%;
+    }
+
+    .place-row {
+      flex-wrap: wrap;
+    }
+
+    .place-words {
+      flex-basis: 100%;
+      order: 3;
+    }
+  }
+</style>

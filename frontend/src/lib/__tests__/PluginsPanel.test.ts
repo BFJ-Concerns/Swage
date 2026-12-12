@@ -34,6 +34,17 @@ function jsonResponse(body: unknown): Response {
   return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
 }
 
+function installForm() {
+  return document.querySelector<HTMLFormElement>('form[aria-label="Install a plugin"]')!;
+}
+
+function packageDirectory() {
+  const control = Array.from(installForm().querySelectorAll("label"))
+    .find((label) => label.textContent?.trim() === "Package directory")?.control;
+  if (!(control instanceof HTMLInputElement)) throw new Error("Missing Package directory input");
+  return control;
+}
+
 describe("PluginsPanel", () => {
   let component: MountedComponent | undefined;
 
@@ -50,7 +61,7 @@ describe("PluginsPanel", () => {
     component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
     await tick();
 
-    expect(document.body.textContent).toContain("Loading plugins");
+    expect(document.querySelector('[role="status"]')?.textContent).toBe("Loading plugins…");
     rejectRequest?.(new Error("gateway unavailable"));
     await vi.waitFor(() => expect(document.querySelector('[role="alert"]')).not.toBeNull());
     expect(document.querySelector('[role="alert"]')?.textContent).toContain("gateway unavailable");
@@ -85,19 +96,22 @@ describe("PluginsPanel", () => {
     });
     component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
     const detail = () => document.querySelector('[aria-label="echo details"]');
+    const activeRevisions = () => Array.from(detail()!.querySelectorAll("li span"))
+      .filter((label) => label.textContent?.trim() === "Active")
+      .map((label) => label.closest("li")!.textContent?.trim());
     await vi.waitFor(() => expect(detail()?.textContent).toContain("No active revision"));
     expect(detail()?.textContent).toContain("last saved revision 1");
     expect(detail()?.textContent).toContain("from /src/plugin");
-    expect(detail()?.querySelector(".active")).toBeNull();
+    expect(activeRevisions()).toEqual([]);
     expect(detail()?.textContent).not.toContain("Runs as");
 
-    const form = document.querySelector<HTMLFormElement>('form[aria-label="Install a plugin"]')!;
-    const input = form.querySelector("input")!;
+    const input = packageDirectory();
     input.value = "/src/updated-plugin";
     input.dispatchEvent(new Event("input", { bubbles: true }));
-    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await tick();
+    installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
     await vi.waitFor(() => expect(detail()?.textContent).toContain("v2.0.0 · revision 2"));
-    expect(detail()?.querySelector(".active")?.textContent).toBe("Active");
+    expect(activeRevisions()).toEqual([expect.stringContaining("revision 2 · v2.0.0")]);
     detail()?.querySelector<HTMLInputElement>('input[type="checkbox"]')?.click();
     await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledWith(
       "/api/plugins/echo/enablement",
@@ -189,22 +203,23 @@ describe("PluginsPanel", () => {
     const select = () => document.querySelector<HTMLSelectElement>('[aria-label="Held secret for catalogue"]')!;
     await vi.waitFor(() => expect(select()).toBeTruthy());
     expect(Array.from(select().options, (option) => option.textContent)).toEqual([
-      "Choose a held secret", "Held key", "Global key",
+      "Choose a secret", "Held key", "Global key",
     ]);
-    expect(document.body.textContent).toContain("No grant");
+    const grantStatus = () => select().closest("li")?.querySelector('[role="status"]')?.textContent;
+    expect(grantStatus()).toBe("Not given a secret");
 
     flushSync(() => {
       select().value = "held";
       select().dispatchEvent(new Event("change"));
     });
     document.querySelector<HTMLButtonElement>('[aria-label="Grant catalogue"]')!.click();
-    await vi.waitFor(() => expect(document.body.textContent).toContain("Granted Held key"));
+    await vi.waitFor(() => expect(grantStatus()).toBe("Granted Held key"));
     expect(fetchSpy).toHaveBeenCalledWith("/api/plugins/echo/secret-bindings", expect.objectContaining({
       method: "PUT", body: JSON.stringify({ action: "grant", name: "catalogue", revision: 1, secret_id: "held" }),
     }));
 
     document.querySelector<HTMLButtonElement>('[aria-label="Revoke catalogue"]')!.click();
-    await vi.waitFor(() => expect(document.body.textContent).toContain("No grant"));
+    await vi.waitFor(() => expect(grantStatus()).toBe("Not given a secret"));
     expect(fetchSpy).toHaveBeenCalledWith("/api/plugins/echo/secret-bindings", expect.objectContaining({
       method: "PUT", body: JSON.stringify({ action: "revoke", name: "catalogue", revision: 1 }),
     }));
@@ -258,14 +273,26 @@ describe("PluginsPanel", () => {
     const toggles = document.querySelectorAll<HTMLInputElement>('[aria-label="echo details"] input[type="checkbox"]');
     expect(toggles).toHaveLength(2);
     expect(toggles[1].checked).toBe(false);
-    expect(document.body.textContent).toContain("not enabled");
+    expect(toggles[1].labels?.[0]?.textContent?.trim()).toBe("Enabled in this topic (not enabled)");
     toggles[1].checked = true;
     toggles[1].dispatchEvent(new Event("change", { bubbles: true }));
-    await vi.waitFor(() => expect(document.body.textContent).toContain("enabled by this topic"));
+    await vi.waitFor(() => expect(toggles[1].labels?.[0]?.textContent?.trim()).toBe("Enabled in this topic (enabled by this topic)"));
 
     const put = fetchSpy.mock.calls.find(([, init]) => init?.method === "PUT");
     expect(put?.[0]).toBe("/api/plugins/echo/enablement");
     expect(JSON.parse(String(put?.[1]?.body))).toEqual({ topic_id: "topic-1", enabled: true });
+  });
+
+  it("tells the person where to choose a topic when none is selected", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResponse({ plugins: [plugin("echo")] }));
+    component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
+
+    const enablement = () => document.querySelector('[aria-label="echo details"] [aria-label="Where the plugin is enabled"]');
+    await vi.waitFor(() => expect(enablement()?.querySelector("p")?.textContent).toBe(
+      "A topic can switch this plugin on or off for itself. Choose the topic under “Showing” above and its switch appears here.",
+    ));
+    const labels = Array.from(enablement()!.querySelectorAll("label"), (label) => label.textContent?.trim());
+    expect(labels).toEqual(["Enabled for the install"]);
   });
 
   it("puts the box back when the gateway refuses the change", async () => {
@@ -298,13 +325,13 @@ describe("PluginsPanel", () => {
       return jsonResponse({ plugins: listed });
     });
     component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
-    await vi.waitFor(() => expect(document.body.textContent).toContain("No plugins are installed"));
+    await vi.waitFor(() => expect(Array.from(document.querySelectorAll("p"), (p) => p.textContent)).toContain("No plugins are installed."));
 
-    const input = document.querySelector<HTMLInputElement>('input[type="text"]')!;
+    const input = packageDirectory();
     input.value = "/home/ben/plugins/fresh";
     input.dispatchEvent(new Event("input", { bubbles: true }));
     await tick();
-    const submit = document.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    const submit = installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!;
     expect(submit.disabled).toBe(false);
     flushSync(() => submit.click());
     await vi.waitFor(() => expect(document.querySelector('[aria-label="fresh details"]')).not.toBeNull());
@@ -324,10 +351,13 @@ describe("PluginsPanel", () => {
     component = mount(PluginsPanel, { target: document.body, props: { topicId: "topic-1" } });
     await vi.waitFor(() => expect(document.body.textContent).toContain("No plugins are installed"));
 
-    const input = document.querySelector<HTMLInputElement>('input[type="text"]')!;
-    const scope = document.querySelector<HTMLSelectElement>("form select")!;
+    const input = packageDirectory();
+    const scope = installForm().querySelector<HTMLSelectElement>("select")!;
     expect(scope.value).toBe("install");
-    const submit = document.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    expect(Array.from(scope.options, (option) => option.textContent)).toEqual([
+      "The whole install", "This topic", "Leave it as it is",
+    ]);
+    const submit = installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!;
     const installWith = async (choice: string) => {
       input.value = "/plugins/fresh";
       input.dispatchEvent(new Event("input", { bubbles: true }));
@@ -447,11 +477,11 @@ describe("PluginsPanel", () => {
     component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
     await vi.waitFor(() => expect(document.querySelector('[aria-label="holder details"]')?.textContent).toContain("Placed"));
 
-    const input = document.querySelector<HTMLInputElement>('input[type="text"]')!;
+    const input = packageDirectory();
     input.value = "/plugins/rival";
     input.dispatchEvent(new Event("input", { bubbles: true }));
     await tick();
-    flushSync(() => document.querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
+    flushSync(() => installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
     await vi.waitFor(() => expect(document.querySelector('[aria-label="rival details"]')?.textContent).toContain("revision 2"));
     flushSync(() => Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.includes("holder"))!.click());
     expect(document.querySelector('[aria-label="holder details"]')?.textContent).toContain("Refused: the step clashes");
@@ -473,11 +503,11 @@ describe("PluginsPanel", () => {
     component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
     await vi.waitFor(() => expect(document.body.textContent).toContain("No plugins are installed"));
 
-    const input = document.querySelector<HTMLInputElement>('input[type="text"]')!;
+    const input = packageDirectory();
     input.value = "/plugins/fresh";
     input.dispatchEvent(new Event("input", { bubbles: true }));
     await tick();
-    flushSync(() => document.querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
+    flushSync(() => installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
     await vi.waitFor(() => expect(document.querySelector('[aria-label="fresh details"]')?.textContent).toContain("revision 2"));
     expect(document.querySelector('[role="alert"]')?.textContent).toContain("enabling it failed");
   });
@@ -518,11 +548,11 @@ describe("PluginsPanel", () => {
     component = mount(PluginsPanel, { target: document.body, props: { topicId: null } });
     await tick();
 
-    const input = document.querySelector<HTMLInputElement>('input[type="text"]')!;
+    const input = packageDirectory();
     input.value = "/plugins/fresh";
     input.dispatchEvent(new Event("input", { bubbles: true }));
     await tick();
-    flushSync(() => document.querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
+    flushSync(() => installForm().querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
     await vi.waitFor(() => expect(document.querySelector('[aria-label="fresh details"]')).not.toBeNull());
     await vi.waitFor(() => expect(document.querySelector('[aria-label="fresh details"]')?.textContent).toContain("revision 2"));
     answerFirstLoad?.(jsonResponse({ plugins: [] }));
@@ -687,8 +717,15 @@ describe("PluginsPanel", () => {
     };
 
     await vi.waitFor(() => expect(mode("quick-route")?.value).toBe("normal"));
-    expect(form("quick-route").textContent).toContain("Uses default");
-    expect(form("slow+route").textContent).toContain("Overrides default");
+    const inheritance = (label: string) => Array.from(form(label).querySelectorAll("p"), (p) => p.textContent);
+    const followDefault = (label: string) => {
+      const button = Array.from(form(label).querySelectorAll("button"))
+        .find((button) => button.textContent?.trim() === "Follow the default");
+      expect(button).toBeInstanceOf(HTMLButtonElement);
+      button!.click();
+    };
+    expect(inheritance("quick-route")).toContain("Follows the default");
+    expect(inheritance("slow+route")).toContain("Set for this one");
     expect(mode("slow+route").value).toBe("thorough");
 
     const reads = (key: string) => fetch.mock.calls.filter(([input, init]) =>
@@ -701,11 +738,11 @@ describe("PluginsPanel", () => {
     expect(mode("slow+route").value).toBe("thorough");
 
     save("quick-route", "concise");
-    await vi.waitFor(() => expect(form("quick-route").textContent).toContain("Overrides default"));
+    await vi.waitFor(() => expect(inheritance("quick-route")).toContain("Set for this one"));
     expect(mode("Default").value).toBe("balanced");
 
-    form("slow+route").querySelector<HTMLButtonElement>('button[type="button"]')!.click();
-    await vi.waitFor(() => expect(form("slow+route").textContent).toContain("Uses default"));
+    followDefault("slow+route");
+    await vi.waitFor(() => expect(inheritance("slow+route")).toContain("Follows the default"));
     expect(mode("slow+route").value).toBe("balanced");
     expect(mode("quick-route").value).toBe("concise");
     expect(fetch).toHaveBeenCalledWith("/api/plugins/tuned/settings/editing?key=slow%2Broute",
@@ -713,8 +750,8 @@ describe("PluginsPanel", () => {
 
     // The default changed elsewhere; returning to it shows what the gateway resolves.
     defaultMode = "changed-elsewhere";
-    form("quick-route").querySelector<HTMLButtonElement>('button[type="button"]')!.click();
-    await vi.waitFor(() => expect(form("quick-route").textContent).toContain("Uses default"));
+    followDefault("quick-route");
+    await vi.waitFor(() => expect(inheritance("quick-route")).toContain("Follows the default"));
     expect(mode("quick-route").value).toBe("changed-elsewhere");
   });
   it("shows a refreshed default under a model's edits and saves it with them", async () => {

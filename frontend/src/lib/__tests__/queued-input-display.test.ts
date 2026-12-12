@@ -1,16 +1,25 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import MessageDisplay from "../components/MessageDisplay.svelte";
 import { createConversationStore } from "../stores/conversations";
 import { createStreamingStore } from "../stores/streaming";
 import * as api from "../api/conversations";
+import { listReplyControls } from "../api/plugins";
 import { makeConversationDetail } from "./fixtures/conversations";
 import type { MessageView } from "../protocol/MessageView";
 import type { ToolCallView } from "../protocol/ToolCallView";
 import { callsOf } from "../message-parts";
 
 vi.mock("../api/conversations", () => ({ getConversation: vi.fn(), listBranches: vi.fn(), getThread: vi.fn() }));
+vi.mock("../api/plugins", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../api/plugins")>(),
+  listReplyControls: vi.fn(),
+}));
+
+beforeEach(() => {
+  vi.mocked(listReplyControls).mockResolvedValue([]);
+});
 
 let component: ReturnType<typeof mount> | undefined;
 afterEach(() => {
@@ -32,25 +41,42 @@ async function openConversation(messages: ReturnType<typeof makeConversationDeta
   return { conversation, streaming, connection };
 }
 
+function messageRows(label: string) {
+  return document.querySelectorAll(`article[aria-label="${label}"]`);
+}
+
+function messageHeading(row: Element | undefined) {
+  return row?.querySelector("header")?.textContent?.trim().replace(/\s+/g, " ");
+}
+
+function turnContextButtons() {
+  return Array.from(document.querySelectorAll("button")).filter((button) => button.textContent?.trim() === "Turn context");
+}
+
 describe("queued input display", () => {
   it.each([false, true])("shows a queued branch stream only on its destination while switching views (tokens: %s)", async (tokens) => {
     const { conversation, streaming } = await openConversation();
     vi.mocked(api.getThread).mockResolvedValue({ id: "branch-1", session_id: "conv-1", agent_id: "gateway", state: "idle", messages: [] });
     flushSync(() => streaming.handleServerEvent({ type: "queue_drained", thread_id: "branch-1", session_id: "conv-1", turn_id: "branch-turn", queued_ids: [] }));
-    if (!tokens) expect(document.querySelector(".message.streaming"), "Main must not show the branch's generating bubble").toBeNull();
-    flushSync(() => streaming.handleServerEvent({ type: "token", content: "branch reply" }, "conv-1"));
+    expect(messageRows("Assistant message"), "Main must not show the branch's generating bubble").toHaveLength(0);
+    const branchToken = () => streaming.handleServerEvent({ type: "token", content: "branch reply" }, "conv-1");
+    if (tokens) flushSync(branchToken);
     expect(document.body.textContent, "Main must not show branch tokens").not.toContain("branch reply");
     await conversation.selectThread!("branch-1");
     flushSync();
-    expect(document.querySelector(".message.streaming")).not.toBeNull();
+    expect(Array.from(messageRows("Assistant message"), messageHeading)).toEqual(["Assistant writing"]);
+    if (!tokens) {
+      expect(document.body.textContent).not.toContain("branch reply");
+      flushSync(branchToken);
+    }
     expect(document.body.textContent).toContain("branch reply");
     await conversation.selectThread!(null);
     flushSync();
-    expect(document.querySelector(".message.streaming")).toBeNull();
+    expect(messageRows("Assistant message")).toHaveLength(0);
     expect(document.body.textContent).not.toContain("branch reply");
     flushSync(() => streaming.handleServerEvent({ type: "turn_complete", turn_id: "branch-turn" }, "conv-1"));
     flushSync(() => streaming.handleServerEvent({ type: "queue_drained", thread_id: "root-1", session_id: "conv-1", turn_id: "main-turn", queued_ids: [] }));
-    expect(document.querySelector(".message.streaming")).not.toBeNull();
+    expect(Array.from(messageRows("Assistant message"), messageHeading)).toEqual(["Assistant writing"]);
     flushSync(() => streaming.handleServerEvent({ type: "token", content: "main reply" }, "conv-1"));
     expect(document.body.textContent).toContain("main reply");
     await conversation.selectThread!("branch-1");
@@ -78,6 +104,27 @@ describe("queued input display", () => {
     expect(document.querySelectorAll('[aria-label="Assistant message"]')).toHaveLength(1);
   });
 
+  it("opens the tool call group in a reply started by draining the queue", async () => {
+    const { streaming } = await openConversation();
+    flushSync(() => {
+      streaming.handleServerEvent({ type: "queue_drained", thread_id: "root-1", session_id: "conv-1", turn_id: "queued-turn", queued_ids: [] });
+      streaming.handleServerEvent({ type: "tool_start", call_id: "call-1", tool: "shell", arguments: { command: "echo ok" } }, "conv-1");
+    });
+    const [reply] = messageRows("Assistant message");
+    const group = reply?.querySelector<HTMLButtonElement>('button[aria-label="Tool calls. running shell. Show the calls"]');
+    expect(group).toBeDefined();
+    expect(group?.getAttribute("aria-expanded")).toBe("false");
+    const callsId = group!.getAttribute("aria-controls")!;
+    expect(document.getElementById(callsId)).toBeNull();
+
+    flushSync(() => group!.click());
+    expect(group?.getAttribute("aria-expanded")).toBe("true");
+    expect(group?.getAttribute("aria-label")).toBe("Tool calls. running shell. Hide the calls");
+    const calls = document.getElementById(callsId)?.querySelectorAll("button");
+    expect(calls).toHaveLength(1);
+    expect(calls?.[0]?.textContent).toContain("shell");
+  });
+
   it("keeps the first ping visible when the second identical send queues", async () => {
     const { streaming, connection } = await openConversation();
     streaming.startTurn("ping");
@@ -85,9 +132,11 @@ describe("queued input display", () => {
     flushSync(() => streaming.handleServerEvent({ type: "message_queued", session_id: "conv-1", queued: {
       id: "second-ping", client_id: connection.sendMessage.mock.calls[1][5], content: "ping", origin: "user", attachments: [], thread_id: "root-1", queued_at: "2026-10-04T20:25:00Z",
     }}));
-    const contents = (label: string) => Array.from(document.querySelectorAll(`[aria-label="${label}"]`)).map(row => row.querySelector(".message-content")?.textContent?.trim());
-    expect({ messages: contents("Your message"), queued: contents("Queued message"), labelled: document.body.textContent?.includes("You · queued") })
-      .toEqual({ messages: ["ping"], queued: ["ping"], labelled: true });
+    expect(Array.from(messageRows("Your message"), (row) => row.querySelector(".message-content")?.textContent?.trim())).toEqual(["ping"]);
+    const [held] = messageRows("Queued message");
+    expect(messageRows("Queued message")).toHaveLength(1);
+    expect(held?.querySelector(".message-content")?.textContent?.trim()).toBe("ping");
+    expect(messageHeading(held)).toBe("You held for the next turn");
   });
 
   it("gives a request that failed before any reply its recorded identity and cause", async () => {
@@ -106,7 +155,7 @@ describe("queued input display", () => {
     const rows = Array.from(document.querySelectorAll('[aria-label="Your message"]'));
     expect(rows.map((row) => row.querySelector(".message-content")?.textContent?.trim())).toEqual(["the plan"]);
     expect(document.body.textContent).toContain("config error: unreadable agent config");
-    expect(document.querySelectorAll("button.context-link")).toHaveLength(1);
+    expect(turnContextButtons()).toHaveLength(1);
   });
 
   it("reconciles a recorded request with the row a reopened view loaded, and takes its ended turn's account", async () => {
@@ -245,7 +294,7 @@ describe("queued input display", () => {
     expect(streaming.isStreaming).toBe(false);
     expect(shown()).toEqual(["CANONICAL queued request"]);
     expect(document.body.textContent).toContain("config error: unreadable agent config");
-    expect(document.querySelectorAll("button.context-link")).toHaveLength(1);
+    expect(turnContextButtons()).toHaveLength(1);
   });
 
   it("drops a queued message an inbound hook vetoed, keeping the refusal notice", async () => {
@@ -337,7 +386,7 @@ describe("queued input display", () => {
     expect(conversation.activeConversation?.messages.filter((row) => row.content === "follow up")).toHaveLength(0);
     expect(document.querySelectorAll('[aria-label="Queued message"]')).toHaveLength(1);
     expect(document.body.textContent?.match(/follow up/g)).toHaveLength(1);
-    expect(document.body.textContent).toContain("You · queued");
+    expect(messageHeading(messageRows("Queued message")[0])).toBe("You held for the next turn");
     flushSync(() => streaming.handleServerEvent({ type: "token", content: "running reply" }, "conv-1"));
     expect(document.body.textContent).toContain("running reply");
   });
@@ -417,7 +466,7 @@ describe("recorded turn endings", () => {
       streaming.handleServerEvent({ type: "tool_start", call_id: tool.call_id, tool: tool.tool, arguments: tool.arguments }, "conv-1");
       streaming.handleServerEvent({ type: "cancelled", turn_id: "old-turn" }, "conv-1");
     });
-    expect(document.body.textContent).not.toContain("Cancelled before a reply");
+    expect(document.body.textContent).not.toContain("Stopped before a reply.");
 
     flushSync(() => {
       streaming.handleServerEvent({
@@ -437,8 +486,11 @@ describe("recorded turn endings", () => {
     expect(streaming.streamFor?.("conv-1").isStreaming).toBe(false);
     expect(streaming.streamedContent).toBe("");
     expect(streaming.activeToolCalls).toEqual([]);
-    expect(document.body.textContent).toContain("Response cancelled");
-    expect(document.body.textContent).not.toContain("Cancelled before a reply");
+    const [reply] = messageRows("Assistant message");
+    expect(messageRows("Assistant message")).toHaveLength(1);
+    expect(reply?.textContent).toContain("Partial");
+    expect(reply?.textContent).toContain("Stopped before the reply was finished.");
+    expect(document.body.textContent).not.toContain("Stopped before a reply.");
   });
 
   it("keeps a newer unacknowledged send separate from an older turn's ending", async () => {
@@ -476,9 +528,10 @@ describe("recorded turn endings", () => {
     streaming.handleServerEvent({ type: "token", content: "Partial" }, "conv-1");
     const recovered = makeConversationDetail({ root_thread_id: "root-1", messages: [
       { ...request, role: "user", turn_state: "completed", client_id: clientId },
-      { ...request, id: "recorded-reply", role: "assistant", origin: "assistant", content: "Partial reply", turn_state: "completed" },
+      { ...request, id: "recorded-reply", role: "assistant", origin: "assistant", content: "Partial reply",
+        parts: [{ type: "text", text: "Partial reply" }], turn_state: "completed" },
       { ...request, id: "next-request", turn_id: "next-turn", role: "user", content: "Queued input",
-        turn_state: "failed", failure_message: "Model not available" },
+        parts: [{ type: "text", text: "Queued input" }], turn_state: "failed", failure_message: "Model not available" },
     ] });
     flushSync(() => {
       conversation.replaceActiveConversationIfCurrent?.(recovered);
@@ -486,7 +539,8 @@ describe("recorded turn endings", () => {
     });
     expect(streaming.streamedContent).toBe("");
     expect(streaming.streamFor?.("conv-1").isStreaming).toBe(false);
-    expect(document.querySelectorAll(".assistant-content")).toHaveLength(1);
+    expect(messageRows("Assistant message")).toHaveLength(1);
+    expect(messageRows("Assistant message")[0]?.textContent).toContain("Partial reply");
     expect(document.body.textContent).toContain("Model not available");
   });
 });

@@ -1,10 +1,13 @@
 <!--
-  Tool call activity display — renders a single tool invocation inline
-  in the conversation. Shows tool name, arguments summary, result (collapsible),
-  duration, and success/error status.
+  One tool call: a line naming the tool, what it was called with and how long
+  it took, which opens to the call's result and arguments. A call that went
+  wrong says so on its line and starts open, so the reason is never a click
+  away from someone who opened the run to find it.
 -->
 <script module lang="ts">
   export interface ToolCallOpenState {
+    /** The call's result and arguments are showing; absent until the person chooses. */
+    detail?: boolean;
     result: boolean;
     raw: boolean;
     args: boolean;
@@ -16,7 +19,11 @@
 
 <script lang="ts">
   import type { ToolCallView } from "../types";
-  import { getContext, onDestroy } from "svelte";
+  import { getContext, onDestroy, untrack } from "svelte";
+  import Icon from "./Icon.svelte";
+  import { childLeftIncomplete, displayedTool as toolRunAs, toolCallOutcome } from "../tool-call-outcome";
+  import { durationWords } from "../tool-call-summary";
+  import { resultAddress } from "../tool-result-links";
   // Self-import for recursive sub-call rendering.
   import ToolCallDisplay from "./ToolCallDisplay.svelte";
 
@@ -29,30 +36,38 @@
     // The call is drawn from the turn's own frames, ahead of the record,
     // which alone says what later turns receive of its result.
     awaitsRecord?: boolean;
+    // What the card's open state is remembered under. A provider may reuse
+    // a call id within one reply, so the place a call is drawn at is part
+    // of the key wherever several are drawn together.
+    stateKey?: string;
   }
 
-  let { toolCall, isLive, awaitsRecord = false }: Props = $props();
+  let { toolCall, isLive, awaitsRecord = false, stateKey }: Props = $props();
 
   // ---- State ----------------------------------------------------------------
 
   const openStates = getContext<Map<string, ToolCallOpenState> | undefined>(TOOL_CALL_OPEN_CONTEXT);
-  const readInitialOpen = () => openStates?.get(toolCall.call_id);
+  const openKey = untrack(() => stateKey ?? toolCall.call_id);
+  const readInitialOpen = () => openStates?.get(openKey);
 
   // Whether the result block is currently expanded. Default depends on length.
   let isExpanded = $state(readInitialOpen()?.result ?? false);
   let rawOpen = $state(readInitialOpen()?.raw ?? false);
   let argsOpen = $state(readInitialOpen()?.args ?? false);
   let originalOpen = $state(readInitialOpen()?.original ?? false);
+  // Whether the call's result and arguments are showing. Until the person
+  // chooses, a call that went wrong shows them and any other does not.
+  let detailChoice = $state<boolean | undefined>(readInitialOpen()?.detail);
 
   function rememberOpen(field: keyof ToolCallOpenState, value: boolean): void {
     if (!openStates) return;
-    const prev = openStates.get(toolCall.call_id) ?? {
+    const prev: ToolCallOpenState = openStates.get(openKey) ?? {
       result: false,
       raw: false,
       args: false,
       original: false,
     };
-    openStates.set(toolCall.call_id, { ...prev, [field]: value });
+    openStates.set(openKey, { ...prev, [field]: value });
   }
 
   // Elapsed seconds displayed while the call is in-progress.
@@ -65,48 +80,19 @@
 
   // A call is in-progress when it is live and has no result yet.
   const isInProgress = $derived(isLive && toolCall.status === null);
-  const didNotRun = $derived(
-    toolCall.execution
-      ? toolCall.execution.completion === "not_run"
-      : ["blocked", "expired", "refused", "rejected"].includes(toolCall.status ?? ""),
-  );
-  const outcomeText = $derived.by(() => {
-    const execution = toolCall.execution;
-    if (toolCall.status === "expired" && didNotRun) return "Approval expired. The call did not run.";
-    if (toolCall.status === "rejected" && didNotRun) return "Approval denied. The call did not run.";
-    if (didNotRun) {
-      if (toolCall.status === "interrupted") return "Interrupted before the call ran.";
-      if (execution?.outcome === "cancelled") return "Cancelled before the call ran.";
-      if (execution?.outcome === "refused" || toolCall.status === "blocked" || toolCall.status === "refused") {
-        return "Call refused. It did not run.";
-      }
-      return "The call did not run.";
-    }
-    if (execution?.outcome === "rejected" && execution.completion === "confirmed") {
-      return "The call ran and its result was rejected.";
-    }
-    if (toolCall.status === "interrupted") return "Call interrupted. Completion unconfirmed.";
-    if (toolCall.status === "cancelled" || execution?.outcome === "cancelled") {
-      return "Call cancelled. Completion unconfirmed.";
-    }
-    if (execution?.completion === "unknown") return "Call completion unconfirmed.";
-    return toolCall.status === "error" ? "Call failed." : null;
-  });
+  const outcome = $derived(toolCallOutcome(toolCall));
+  const didNotRun = $derived(outcome.didNotRun);
+  const outcomeText = $derived(outcome.problem);
   const isFailed = $derived(outcomeText !== null);
   // A call cut short has no result of its own to hand later turns: its
   // result is the account of how it ended.
-  const isCutShort = $derived(
-    toolCall.status === "cancelled" || toolCall.status === "interrupted" ||
-    toolCall.execution?.outcome === "cancelled",
-  );
-  const displayedTool = $derived(toolCall.admitted_as?.tool ?? toolCall.tool);
+  const isCutShort = $derived(outcome.cutShort);
+  const displayedTool = $derived(toolRunAs(toolCall));
   const displayedArguments = $derived(toolCall.admitted_as ? toolCall.admitted_as.arguments : toolCall.arguments);
   const argumentSummary = $derived(argsSummary(displayedArguments, toolCall.admitted_as ? null : toolCall.summary));
-  const childIncomplete = $derived(
-    displayedTool === "delegate" && toolCall.status === "success" &&
-    toolCall.result !== null && typeof toolCall.result === "object" &&
-    "incomplete_reason" in toolCall.result && typeof toolCall.result.incomplete_reason === "string",
-  );
+  const childIncomplete = $derived(childLeftIncomplete(toolCall));
+  const detailOpen = $derived(detailChoice ?? (isFailed || childIncomplete));
+  const hasDetail = $derived(toolCall.result != null || toolCall.arguments !== null || !!toolCall.admitted_as);
   const isSuccessful = $derived(toolCall.status === "success" && !childIncomplete && !isFailed);
 
   // Accept only complete objects/arrays, even when quoted through several layers.
@@ -193,15 +179,7 @@
   const hasEnvelope = $derived(
     detail !== (typeof toolCall.result === "string" ? toolCall.result : rawResult),
   );
-  const resultLink = $derived.by(() => {
-    let result = toolCall.result;
-    if (typeof result === "string") {
-      try { result = JSON.parse(result); } catch { return null; }
-    }
-    if (!result || typeof result !== "object" || !("view_url" in result)) return null;
-    const path = result.view_url;
-    return typeof path === "string" && /^\/(?![\/\\])[^\u0000-\u0020\u007f\\]*$/u.test(path) ? path : null;
-  });
+  const resultLink = $derived(resultAddress(toolCall));
   const isLongResult = $derived(resultText.length >= 500);
 
   // Initialise expansion based on result length.
@@ -262,322 +240,319 @@
     return "";
   }
 
-  /** Format a duration in milliseconds to a compact human-readable string. */
-  function formatDuration(ms: number): string {
-    if (ms < 1_000) return `${ms}ms`;
-    const s = (ms / 1_000).toFixed(1);
-    return `${s}s`;
-  }
 </script>
 
 <div
   class="tool-call"
   class:in-progress={isInProgress}
   class:completed={isSuccessful}
-  class:error={isFailed}
+  class:error={isFailed || childIncomplete}
+  class:open={detailOpen}
 >
-  <!-- ---- Header: tool identity and inline status ---- -->
-  <div class="tool-header">
-    {#if isInProgress}
-      <!-- Animated indicator for in-flight calls. -->
-      <span class="pulse" aria-hidden="true"></span>
-    {:else if isSuccessful}
-      <span class="status-icon success" aria-hidden="true">✓</span>
-    {:else if isFailed}
-      <span class="status-icon error-icon" aria-hidden="true">✗</span>
-    {/if}
-
+  <!-- ---- The call's line: tool, what it was called with, how long ---- -->
+  <button
+    type="button"
+    class="tool-header reactive"
+    aria-expanded={hasDetail ? detailOpen : undefined}
+    disabled={!hasDetail}
+    onclick={() => {
+      detailChoice = !detailOpen;
+      rememberOpen("detail", detailChoice);
+    }}
+  >
+    <span class="mark" aria-hidden="true">
+      {#if isInProgress}<span class="pulse"></span>
+      {:else if isFailed || childIncomplete}<span class="status-icon error-icon">✗</span>
+      {:else if isSuccessful}<span class="status-icon success">✓</span>{/if}
+    </span>
     <span class="tool-name">{displayedTool}</span>
-
     {#if argumentSummary}
       <span class="args-summary">{argumentSummary}</span>
     {/if}
-
+    <span class="leader" aria-hidden="true"></span>
     {#if isInProgress}
-      <!-- Live elapsed counter — updates every second. -->
-      <span class="elapsed" aria-live="polite">{elapsedSeconds}s</span>
-    {:else if toolCall.duration_ms !== null}
-      <span class="duration">{formatDuration(toolCall.duration_ms)}</span>
+      <!-- The time so far, counted each second. -->
+      <span class="elapsed" aria-live="off">{elapsedSeconds}s</span>
+    {:else if toolCall.duration_ms != null}
+      <span class="duration">{durationWords(toolCall.duration_ms)}</span>
     {/if}
-  </div>
-
-  {#if typeof toolCall.model_replay_truncated === "boolean" && !isCutShort}
-    <p class="model-delivery">{toolCall.model_replay_truncated ? "Later turns receive a preview." : "Later turns receive the full result."}</p>
-  {:else if awaitsRecord && (toolCall.status === "success" || toolCall.status === "error")}
-    <!-- The line is held open for what the record will say, so the card
-         keeps its height when the record takes the running reply's place. -->
-    <p class="model-delivery" aria-hidden="true">&nbsp;</p>
-  {/if}
+    {#if hasDetail}<span class="chevron" aria-hidden="true"><Icon name="chevron" size={0.7} /></span>{/if}
+  </button>
 
   {#if childIncomplete}
-    <p role="status">Child response incomplete</p>
+    <p class="outcome" role="status">The delegated agent's answer is incomplete.</p>
   {:else if outcomeText}
-    <p role="status">{outcomeText}</p>
+    <p class="outcome" role="status">{outcomeText}</p>
   {/if}
 
-  <!-- ---- Result block: only shown once the call has completed ---- -->
-  {#if toolCall.result !== null}
-    {#if resultLink}<a class="result-link" href={resultLink}>Open result</a>{/if}
-    <div class="tool-result" class:collapsed={isLongResult && !isExpanded}>
-      {#if isLongResult && !isExpanded}
-        <!-- Collapsed view: preview of first ~3 lines. -->
-        <pre class="result-content result-preview">{resultText.split("\n").slice(0, 3).join("\n")}</pre>
-      {:else}
-        <pre class="result-content">{resultText}</pre>
+  {#if detailOpen}
+    <div class="detail">
+      {#if typeof toolCall.model_replay_truncated === "boolean" && !isCutShort}
+        <p class="model-delivery">{toolCall.model_replay_truncated ? "Later turns are given a preview of this result." : "Later turns are given this result in full."}</p>
+      {:else if awaitsRecord && (toolCall.status === "success" || toolCall.status === "error")}
+        <!-- The line is held open for what the record will say, so the card
+             keeps its height when the record takes the running reply's place. -->
+        <p class="model-delivery" aria-hidden="true">&nbsp;</p>
       {/if}
 
-      {#if toolCall.truncated}
-        <!-- Notify the user that the full output was larger. -->
-        <span class="truncated-notice">
-          Output truncated
-          {#if toolCall.total_bytes !== null}
-            ({(toolCall.total_bytes / 1_024).toFixed(1)} KB total)
+      <!-- ---- The result, once the call has ended ---- -->
+      {#if toolCall.result != null}
+        {#if resultLink}<a class="result-link" href={resultLink}>Open result</a>{/if}
+        <div class="tool-result" class:collapsed={isLongResult && !isExpanded}>
+          {#if isLongResult && !isExpanded}
+            <!-- Folded: the first three lines. -->
+            <pre class="result-content result-preview">{resultText.split("\n").slice(0, 3).join("\n")}</pre>
+          {:else}
+            <pre class="result-content">{resultText}</pre>
           {/if}
-        </span>
+
+          {#if toolCall.truncated}
+            <span class="truncated-notice">
+              Output cut short
+              {#if toolCall.total_bytes != null}
+                ({(toolCall.total_bytes / 1_024).toFixed(1)} KB in all)
+              {/if}
+            </span>
+          {/if}
+        </div>
+
+        {#if isLongResult}
+          <button
+            type="button"
+            class="text-btn toggle-btn"
+            onclick={() => {
+              isExpanded = !isExpanded;
+              rememberOpen("result", isExpanded);
+            }}
+            aria-expanded={isExpanded}
+          >
+            {isExpanded ? "Show less" : "Show all of the result"}
+          </button>
+        {/if}
+
+        {#if hasEnvelope}
+          <details
+            open={rawOpen}
+            ontoggle={(event) => {
+              rawOpen = event.currentTarget.open;
+              rememberOpen("raw", rawOpen);
+            }}
+          >
+            <summary>Raw result</summary>
+            <pre class="result-content">{rawResult}</pre>
+          </details>
+        {/if}
+      {/if}
+
+      {#if toolCall.admitted_as || toolCall.arguments !== null}
+        <details
+          class="tool-arguments"
+          open={argsOpen}
+          ontoggle={(event) => {
+            argsOpen = event.currentTarget.open;
+            rememberOpen("args", argsOpen);
+          }}
+        >
+          <summary>{toolCall.admitted_as ? "Arguments sent for execution" : "Arguments"}</summary>
+          <pre class="argument-content">{JSON.stringify(displayedArguments, null, 2)}</pre>
+        </details>
+      {/if}
+      {#if toolCall.admitted_as && toolCall.arguments !== null}
+        <details
+          open={originalOpen}
+          ontoggle={(event) => {
+            originalOpen = event.currentTarget.open;
+            rememberOpen("original", originalOpen);
+          }}
+        >
+          <summary>Original request for {toolCall.tool}</summary>
+          <pre class="argument-content">{JSON.stringify(toolCall.arguments, null, 2)}</pre>
+        </details>
       {/if}
     </div>
-
-    {#if hasEnvelope}
-      <details
-        open={rawOpen}
-        ontoggle={(event) => {
-          rawOpen = event.currentTarget.open;
-          rememberOpen("raw", rawOpen);
-        }}
-      >
-        <summary>Raw result</summary>
-        <pre class="result-content">{rawResult}</pre>
-      </details>
-    {/if}
-
-    {#if isLongResult}
-      <!-- Toggle sits below the result block so it doesn't shift the header. -->
-      <button
-        class="toggle-btn"
-        onclick={() => {
-          isExpanded = !isExpanded;
-          rememberOpen("result", isExpanded);
-        }}
-        aria-expanded={isExpanded}
-      >
-        {isExpanded ? "Collapse" : "Expand"}
-      </button>
-    {/if}
   {/if}
 
-  {#if toolCall.admitted_as || toolCall.arguments !== null}
-    <details
-      class="tool-arguments"
-      open={argsOpen}
-      ontoggle={(event) => {
-        argsOpen = event.currentTarget.open;
-        rememberOpen("args", argsOpen);
-      }}
-    >
-      <summary>{toolCall.admitted_as ? "Arguments sent for execution" : "Arguments"}</summary>
-      <pre class="argument-content">{JSON.stringify(displayedArguments, null, 2)}</pre>
-    </details>
-  {/if}
-  {#if toolCall.admitted_as && toolCall.arguments !== null}
-    <details
-      open={originalOpen}
-      ontoggle={(event) => {
-        originalOpen = event.currentTarget.open;
-        rememberOpen("original", originalOpen);
-      }}
-    >
-      <summary>Original request for {toolCall.tool}</summary>
-      <pre class="argument-content">{JSON.stringify(toolCall.arguments, null, 2)}</pre>
-    </details>
-  {/if}
-
-  <!-- ---- Sub-calls: tools invoked within this call (e.g. from python_execute) ---- -->
+  <!-- ---- The calls this call made (from python_execute, say) ---- -->
   {#if toolCall.sub_calls && toolCall.sub_calls.length > 0}
     <div class="sub-calls">
       {#each toolCall.sub_calls as subCall, index (`${index}:${subCall.call_id}`)}
-        <!-- Each sub-call has its own independent expand/collapse and elapsed timer. -->
-        <ToolCallDisplay toolCall={subCall} {isLive} {awaitsRecord} />
+        <ToolCallDisplay toolCall={subCall} {isLive} {awaitsRecord} stateKey={`${openKey}/${index}:${subCall.call_id}`} />
       {/each}
     </div>
   {/if}
 </div>
 
 <style>
-  /*
-    Tool calls render in the riso "tool" voice: dashed orange ink, mono type,
-    no bubble background. The dashed left rule signals "the system speaks".
-  */
-
   .tool-call {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    padding: 6px 0 6px 12px;
-    border-left: 3px dashed var(--accent);
-    font-family: var(--font-mono);
-    font-size: 12px;
-    line-height: 1.4;
-    color: var(--ink-orange);
-    max-width: 100%;
+    min-width: 0;
   }
-
-  .tool-call.completed {
-    color: var(--ink);
-    border-left-color: var(--ink);
-    border-left-style: dashed;
-  }
-
-  .tool-call.error {
-    /* Trouble uses the error token rather than the action orange. */
-    border-left-style: solid;
-    border-left-color: var(--error);
-  }
-
-  /* ---- Header row --------------------------------------------------------- */
 
   .tool-header {
     display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-    font-weight: 500;
-    letter-spacing: 0.04em;
+    align-items: baseline;
+    gap: 0.55rem;
+    width: 100%;
+    padding: 0.2rem 0.4rem 0.2rem 0;
+    border-radius: var(--radius);
+    font-family: var(--font-mono);
+    font-size: var(--font-label-md);
+    line-height: 1.6;
+    text-align: left;
+    cursor: pointer;
   }
 
-  .tool-name {
-    text-transform: uppercase;
-    letter-spacing: 0.1em;
-    font-weight: 500;
+  .tool-header:disabled {
+    cursor: default;
   }
 
-  .args-summary {
-    color: var(--ink-soft);
-    font-weight: 400;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    max-width: 48ch;
-    /* Args summary inherits the mono family from .tool-call. */
-  }
-
-  /* ---- Status icons and indicators --------------------------------------- */
-
-  .status-icon {
-    font-size: 11px;
-    flex-shrink: 0;
+  /* The call's mark: a tick, a cross or a pulse. Shape says it as well as colour. */
+  .mark {
+    flex: none;
+    width: 0.9rem;
+    text-align: center;
   }
 
   .status-icon.success {
-    color: var(--ink);
+    color: var(--ink-mute);
   }
 
   .status-icon.error-icon {
     color: var(--error);
   }
 
-  /* Pulsing pip for in-progress calls — square not round, in keeping with
-     the rest of the riso vocabulary. */
   .pulse {
     display: inline-block;
-    width: 8px;
-    height: 8px;
+    width: 0.45rem;
+    height: 0.45rem;
+    border-radius: 50%;
     background: var(--accent);
-    flex-shrink: 0;
     animation: pulse 1.4s ease-in-out infinite;
   }
 
   @keyframes pulse {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.35; }
+    50% { opacity: 0.3; }
   }
 
-  /* ---- Duration and elapsed counter -------------------------------------- */
-
-  .duration,
-  .elapsed {
-    margin-left: auto;
-    color: var(--ink-soft);
-    font-size: 10px;
-    letter-spacing: 0.08em;
-    flex-shrink: 0;
+  .tool-name {
+    flex: none;
+    color: var(--ink);
+    font-weight: 500;
   }
 
-  /* ---- Result block ------------------------------------------------------- */
+  .error .tool-name {
+    color: var(--error);
+  }
 
-  .tool-result {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
+  .args-summary {
+    min-width: 0;
+    overflow: hidden;
+    color: var(--ink-mute);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .leader {
+    flex: 1;
+    min-width: 1rem;
+    border-bottom: 1px dotted var(--rule-soft);
+    translate: 0 -0.25rem;
+  }
+
+  .elapsed,
+  .duration {
+    flex: none;
+    color: var(--ink-mute);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .in-progress .elapsed {
+    color: var(--warning);
+  }
+
+  .chevron {
+    flex: none;
+    align-self: center;
+    display: inline-flex;
+    color: var(--ink-faint);
+    transition: rotate 0.2s var(--ease-out);
+  }
+
+  .open > .tool-header .chevron {
+    rotate: 90deg;
+  }
+
+  .outcome {
+    margin: 0 0 0.2rem 1.45rem;
+    color: var(--error);
+    font-size: var(--font-label-md);
+  }
+
+  .detail {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.35rem;
+    margin: 0.1rem 0 0.5rem 1.45rem;
+  }
+
+  .model-delivery {
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
   }
 
   .result-content,
   .argument-content {
-    margin: 0;
+    max-height: 26rem;
+    padding: 0.55rem 0.75rem;
+    overflow: auto;
+    border-left: 2px solid var(--ink-faint);
+    background: var(--surface);
+    color: var(--ink-soft);
     font-family: var(--font-mono);
-    font-size: 11.5px;
-    line-height: 1.5;
+    font-size: var(--font-label-md);
+    line-height: 1.6;
     white-space: pre-wrap;
-    word-break: break-word;
-    background: var(--paper-deep);
-    color: var(--ink);
-    padding: 8px 10px;
-    border-left: 2px solid var(--ink);
-    max-height: 300px;
-    overflow-y: auto;
+    overflow-wrap: anywhere;
   }
 
-  .model-delivery {
-    margin: 0;
-    font-family: var(--font-mono);
-    font-size: 11.5px;
-    color: var(--ink-soft);
+  .error .result-content {
+    border-left-color: var(--error);
   }
 
   .result-preview {
-    max-height: none;
+    -webkit-mask-image: linear-gradient(black 40%, transparent);
+    mask-image: linear-gradient(black 40%, transparent);
   }
-
-  /* ---- Truncation notice -------------------------------------------------- */
 
   .truncated-notice {
-    font-family: var(--font-mono);
-    font-weight: 500;
-    font-size: 10px;
-    letter-spacing: 0.16em;
-    text-transform: uppercase;
-    color: var(--ink-orange);
+    display: block;
+    margin-top: 0.25rem;
+    color: var(--warning);
+    font-size: var(--font-label-md);
   }
 
-  /* ---- Sub-calls ---------------------------------------------------------- */
-
-  .sub-calls {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    padding-left: 14px;
-    border-left: 2px dotted var(--rule-soft);
-    margin-top: 4px;
+  .toggle-btn,
+  .result-link {
+    justify-self: start;
+    font-size: var(--font-label-md);
   }
 
-  /* ---- Expand / collapse toggle ------------------------------------------ */
-
-  .toggle-btn {
-    align-self: flex-start;
-    padding: 3px 10px;
-    font-family: var(--font-mono);
-    font-weight: 500;
-    font-size: 10px;
-    line-height: 1;
-    letter-spacing: 0.16em;
-    text-transform: uppercase;
-    background: transparent;
-    border: 1px solid var(--ink);
-    color: var(--ink);
+  details summary {
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
     cursor: pointer;
   }
 
-  .toggle-btn:hover {
-    background: var(--ink);
-    color: var(--paper);
+  details summary:hover {
+    color: var(--ink);
+  }
+
+  details[open] summary {
+    margin-bottom: 0.3rem;
+  }
+
+  .sub-calls {
+    margin-left: 1.45rem;
+    padding-left: 0.6rem;
+    border-left: 1px solid var(--rule-soft);
   }
 </style>

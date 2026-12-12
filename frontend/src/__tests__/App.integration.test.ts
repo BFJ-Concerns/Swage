@@ -28,6 +28,7 @@ import {
   makeConversationSummary,
 } from "../lib/__tests__/fixtures/conversations";
 import type { EffectiveAgentDefinitionResponse } from "../lib/protocol/EffectiveAgentDefinitionResponse";
+import type { RecentSessionsEntry } from "../lib/protocol/RecentSessionsEntry";
 import type {
   ClientEvent,
   ConnectionStatus,
@@ -398,30 +399,87 @@ function setPath(path: string): void {
   window.history.replaceState(null, "", path);
 }
 
-/**
- * Start a session from the front door. Swage lands on the recent-sessions
- * list; a test that needs the shell open in a topic's scope starts a session
- * there — nothing is created until the first message, so the composer is
- * open with the topic in view.
- */
-async function startSessionInTopic(topicId: string | null): Promise<void> {
-  const topicSelect = document.querySelector<HTMLSelectElement>(
-    '.topic-choice select',
+/** The form control a visible label names. */
+function labelledControl<T extends HTMLElement>(text: string): T | null {
+  const label = Array.from(document.querySelectorAll("label")).find(
+    (candidate) => candidate.textContent?.trim() === text,
   );
-  if (!topicSelect)
-    throw new Error("the session-start control is not on screen");
+  return label?.htmlFor ? (document.getElementById(label.htmlFor) as T | null) : null;
+}
+
+/**
+ * The topic of the session in view while it has not started. Swage opens on
+ * a session ready for its first message; nothing is created until it is sent.
+ */
+function draftTopicSelect(): HTMLSelectElement | null {
+  return labelledControl<HTMLSelectElement>("Topic");
+}
+
+/** Moves the unstarted session in view into a topic, or into no topic. */
+async function chooseDraftTopic(topicId: string | null): Promise<void> {
+  const topicSelect = draftTopicSelect();
+  if (!topicSelect) throw new Error("the draft's topic control is not on screen");
   flushSync(() => {
     topicSelect.value = topicId ?? "";
     topicSelect.dispatchEvent(new Event("change", { bubbles: true }));
   });
-  const start = Array.from(
-    document.querySelectorAll<HTMLButtonElement>(
-      '[aria-label="Start a session"] button',
-    ),
-  ).find((button) => button.textContent?.trim() === "Start");
-  if (!start) throw new Error("the Start button is not on screen");
-  flushSync(() => start.click());
   await settleUi();
+}
+
+/** A button in the rail of places: Sessions, Activity, Schedules, Settings. */
+function placeButton(name: string): HTMLButtonElement | undefined {
+  return Array.from(
+    document.querySelectorAll<HTMLButtonElement>('nav[aria-label="Places"] button'),
+  ).find((button) => button.textContent?.trim() === name);
+}
+
+function sessionIndex(): Element | null {
+  return document.querySelector('section[aria-label="Sessions"]');
+}
+
+/** The session index's row for the session its words name. */
+function sessionRow(words: string): HTMLButtonElement | undefined {
+  return Array.from(
+    sessionIndex()?.querySelectorAll<HTMLButtonElement>("button.row") ?? [],
+  ).find((row) => row.textContent?.includes(words));
+}
+
+function newSessionButton(): HTMLButtonElement | undefined {
+  return Array.from(
+    sessionIndex()?.querySelectorAll<HTMLButtonElement>("button") ?? [],
+  ).find((button) => button.textContent?.trim() === "New session");
+}
+
+/** The session in view: its header, transcript and composer. */
+function sessionSection(): Element | null {
+  return document.querySelector('section[aria-label="Session"]');
+}
+
+function recentSession(
+  id: string,
+  preview: string,
+  topic: Topic = makeTopic(),
+): RecentSessionsEntry {
+  return {
+    source: {
+      kind: "conversation",
+      session: {
+        id,
+        topic_id: topic.id,
+        topic_name: topic.name,
+        agent_id: "gateway",
+        origin: { kind: "direct" },
+        created_at: "2026-09-15T08:00:00Z",
+        last_activity: "2026-09-15T09:00:00Z",
+        message_preview: preview,
+        has_interrupted_turn: false,
+        has_running_turn: false,
+        awaiting_approval: false,
+      },
+    },
+    last_activity: "2026-09-15T09:00:00Z",
+    automated: [],
+  };
 }
 
 describe("App", () => {
@@ -432,6 +490,9 @@ describe("App", () => {
     // Discard unused one-shot responses as well as calls between journeys.
     vi.resetAllMocks();
     vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue([]);
+    // Swage opens on a session ready for its first message, which reads the
+    // general scope's list; scopes a journey does not name have no sessions.
+    vi.mocked(conversationsApi.listConversations).mockResolvedValue([]);
     setPath("/");
     delete window.swageDesktop;
     localStorage.clear();
@@ -475,7 +536,7 @@ describe("App", () => {
     localStorage.clear();
   });
 
-  it("opens to the front door regardless of a previously open topic", async () => {
+  it("opens on a session in no topic regardless of a previously open topic", async () => {
     const restoredTopic = makeTopic({ id: "proj-restored", name: "Restored" });
     localStorage.setItem("swage:active-topic", restoredTopic.id);
     vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([
@@ -486,16 +547,19 @@ describe("App", () => {
     component = mount(App, { target: document.body });
     await settleUi();
 
-    // Sessions are the front door: no topic's conversations are loaded
-    // until a session brings its scope into view.
-    expect(conversationsApi.listConversations).not.toHaveBeenCalled();
+    // The page opens on an unstarted session in the general scope, with
+    // every session listed beside it. No topic's conversations are loaded
+    // until a session brings that topic into view.
+    expect(conversationsApi.listConversations).toHaveBeenCalled();
     expect(
-      document.querySelector('[aria-label="Recent sessions"]'),
-    ).not.toBeNull();
-    expect(document.querySelector('nav[aria-label="Surface"]')).toBeNull();
+      vi.mocked(conversationsApi.listConversations).mock.calls.every(([topicId]) => topicId === null),
+    ).toBe(true);
+    expect(sessionIndex()).not.toBeNull();
+    expect(draftTopicSelect()?.value).toBe("");
+    expect(conversationsApi.createConversation).not.toHaveBeenCalled();
   });
 
-  it("starts a general-assistant session from the front door and creates it on the first message", async () => {
+  it("starts a general-assistant session from the opening page and creates it on the first message", async () => {
     const created: ConversationResponse = { permission_preset: "workspace",
       id: "conv-general",
       agent_id: "gateway",
@@ -511,13 +575,12 @@ describe("App", () => {
 
     component = mount(App, { target: document.body });
     await settleUi();
-    await startSessionInTopic(null);
 
     // The shell opens in the general scope with the composer, and nothing
     // has been created yet.
-    expect(
-      document.querySelector('[aria-label="Session scope"]')?.textContent,
-    ).toContain("General");
+    const topic = draftTopicSelect();
+    expect(topic?.value).toBe("");
+    expect(topic?.selectedOptions[0]?.textContent).toBe("General (no topic)");
     expect(conversationsApi.createConversation).not.toHaveBeenCalled();
     expect(
       agentDefinitionsApi.listEffectiveAgentDefinitions,
@@ -545,7 +608,7 @@ describe("App", () => {
     );
   });
 
-  it("records the agent chosen on the front door after switching to a topic", async () => {
+  it("records the agent chosen in an unstarted session after moving it to a topic", async () => {
     const topic = makeTopic();
     const agent = makeAgentDefinition({ id: "topic-reviewer", display_name: "Topic reviewer" });
     let finishLoadingSessions!: (sessions: ConversationSummary[]) => void;
@@ -553,7 +616,9 @@ describe("App", () => {
       finishLoadingSessions = resolve;
     });
     vi.mocked(topicsApi.listTopics).mockResolvedValue([topic]);
-    vi.mocked(conversationsApi.listConversations).mockReturnValue(sessions);
+    vi.mocked(conversationsApi.listConversations).mockImplementation(
+      async (topicId) => (topicId === topic.id ? sessions : []),
+    );
     vi.mocked(agentDefinitionsApi.listEffectiveAgentDefinitions).mockImplementation(
       async (topicId) => topicId === topic.id ? [agent] : [],
     );
@@ -569,36 +634,24 @@ describe("App", () => {
     component = mount(App, { target: document.body });
     await settleUi();
 
-    const start = document.querySelector('[aria-label="Start a session"]')!;
-    const topicPicker = start.querySelector<HTMLSelectElement>(".topic-choice select")!;
-    flushSync(() => {
-      topicPicker.value = topic.id;
-      topicPicker.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    await waitForText(agent.display_name);
-
-    const agentPicker = start.querySelector<HTMLSelectElement>('select[aria-label="Agent"]')!;
-    expect(Array.from(agentPicker.options, (option) => option.value)).toContain(agent.id);
-    flushSync(() => {
-      agentPicker.value = agent.id;
-      agentPicker.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    const startButton = Array.from(start.querySelectorAll("button")).find(
-      (button) => button.textContent?.trim() === "Start",
-    )!;
-    flushSync(() => startButton.click());
-    await settleUi();
-
-    const composerAgent = () => document.querySelector<HTMLSelectElement>(
-      '[aria-label="Conversation"] select[aria-label="Agent"]',
-    )?.value;
+    await chooseDraftTopic(topic.id);
     expect(conversationsApi.listConversations).toHaveBeenCalledWith(topic.id);
-    expect(conversationsApi.createConversation).not.toHaveBeenCalled();
-    expect(composerAgent()).toBe(agent.id);
+    expect(draftTopicSelect()?.value).toBe(topic.id);
 
+    // The topic's agents are offered once its scope has loaded.
     finishLoadingSessions([]);
+    await waitForText(agent.display_name);
+    const agentPicker = () => sessionSection()?.querySelector<HTMLSelectElement>(
+      'select[aria-label="Agent"]',
+    );
+    expect(Array.from(agentPicker()!.options, (option) => option.value)).toContain(agent.id);
+    flushSync(() => {
+      agentPicker()!.value = agent.id;
+      agentPicker()!.dispatchEvent(new Event("change", { bubbles: true }));
+    });
     await settleUi();
-    expect(composerAgent()).toBe(agent.id);
+    expect(conversationsApi.createConversation).not.toHaveBeenCalled();
+    expect(agentPicker()?.value).toBe(agent.id);
 
     sendDraft();
     await settleUi();
@@ -623,7 +676,7 @@ describe("App", () => {
 
     component = mount(App, { target: document.body });
     await settleUi();
-    await startSessionInTopic(topic.id);
+    await chooseDraftTopic(topic.id);
 
     // The first message starts creating a session in the topic...
     const textarea = document.querySelector<HTMLTextAreaElement>("textarea");
@@ -642,12 +695,9 @@ describe("App", () => {
       null,
     );
 
-    // ...and the user leaves for the front door before it settles.
-    const allSessions = Array.from(
-      document.querySelectorAll<HTMLButtonElement>("button"),
-    ).find((button) => button.textContent?.trim() === "All sessions");
-    flushSync(() => allSessions!.click());
-    await settleUi();
+    // ...and the user moves the unstarted session out of the topic before
+    // it settles.
+    await chooseDraftTopic(null);
 
     resolveCreation({ permission_preset: "workspace",
       id: "conv-late",
@@ -662,9 +712,61 @@ describe("App", () => {
     // The late session is not activated where the user now stands.
     expect(window.location.pathname).toBe("/");
     expect(websocketHarness.clientFor("conv-late")).toBeUndefined();
-    expect(
-      document.querySelector('[aria-label="Recent sessions"]'),
-    ).not.toBeNull();
+    expect(draftTopicSelect()?.value).toBe("");
+  });
+
+  it("moves an unstarted session into a topic created from its topic choice", async () => {
+    const created = makeTopic({ id: "proj-tides", name: "Tides", slug: "tides" });
+    vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([makeTopic()]);
+    vi.mocked(topicsApi.createTopic).mockResolvedValueOnce(created);
+    vi.mocked(conversationsApi.createConversation).mockResolvedValueOnce({
+      permission_preset: "workspace",
+      id: "conv-tides",
+      topic_id: created.id,
+      agent_id: "gateway",
+      agent_display_name: "Swage default",
+      created_at: "2026-04-07T12:03:00Z",
+      last_activity: "2026-04-07T12:03:00Z",
+    });
+
+    component = mount(App, { target: document.body });
+    await settleUi();
+
+    const topicSelect = draftTopicSelect()!;
+    const newTopic = Array.from(topicSelect.options).find(
+      (option) => option.textContent === "New topic…",
+    );
+    expect(newTopic).toBeDefined();
+    flushSync(() => {
+      topicSelect.value = newTopic!.value;
+      topicSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    // Asking for a new topic names it first; the session stays where it was.
+    expect(topicSelect.value).toBe("");
+    const name = labelledControl<HTMLInputElement>("Name the new topic")!;
+    expect(name).not.toBeNull();
+    flushSync(() => {
+      name.value = "Tides";
+      name.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const createButton = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(
+      (button) => button.textContent?.trim() === "Create topic",
+    )!;
+    flushSync(() => createButton.click());
+    await settleUi();
+
+    expect(topicsApi.createTopic).toHaveBeenCalledWith({ name: "Tides" });
+    expect(labelledControl("Name the new topic")).toBeNull();
+    expect(draftTopicSelect()?.value).toBe(created.id);
+    expect(conversationsApi.listConversations).toHaveBeenCalledWith(created.id);
+    expect(conversationsApi.createConversation).not.toHaveBeenCalled();
+
+    sendDraft();
+    await settleUi();
+    expect(conversationsApi.createConversation).toHaveBeenCalledExactlyOnceWith(
+      created.id, null, null, null,
+    );
+    expect(window.location.pathname).toBe("/conversations/conv-tides");
   });
 
   it("keeps a superseded creation and its unsent prompt out of the destination conversation", async () => {
@@ -672,6 +774,9 @@ describe("App", () => {
     const destination = makeConversationSummary({ id: "destination", message_preview: "Existing session" });
     vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([topic]);
     vi.mocked(conversationsApi.listConversations).mockResolvedValue([destination]);
+    vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue([
+      recentSession(destination.id, "Existing session", topic),
+    ]);
     vi.mocked(conversationsApi.getConversation).mockResolvedValue(
       makeConversationDetail({ id: destination.id, topic_id: topic.id }),
     );
@@ -682,11 +787,11 @@ describe("App", () => {
 
     component = mount(App, { target: document.body });
     await settleUi();
-    await startSessionInTopic(topic.id);
+    await chooseDraftTopic(topic.id);
     sendDraft();
     expect(conversationsApi.createConversation).toHaveBeenCalledTimes(1);
 
-    flushSync(() => document.querySelector<HTMLButtonElement>(".conversation-select-btn")!.click());
+    flushSync(() => sessionRow("Existing session")!.click());
     await settleUi();
     expect(window.location.pathname).toBe("/conversations/destination");
     const client = websocketHarness.clientFor(destination.id)!;
@@ -710,52 +815,28 @@ describe("App", () => {
     expect(websocketHarness.clientFor("superseded")).toBeUndefined();
   });
 
-  it("opens to the recent-sessions list and resumes a session from it", async () => {
+  it("lists every session beside the opening page and resumes one from it", async () => {
     const defaultTopic = makeTopic();
     vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([defaultTopic]);
     vi.mocked(sessionsApi.listRecentSessions).mockResolvedValueOnce([
-      {
-        source: {
-          kind: "conversation",
-          session: {
-            id: "conv-recent",
-            topic_id: defaultTopic.id,
-            topic_name: defaultTopic.name,
-            agent_id: "gateway",
-            origin: { kind: "direct" },
-            created_at: "2026-09-15T08:00:00Z",
-            last_activity: "2026-09-15T09:00:00Z",
-            message_preview: "Pick up where we left off",
-            has_interrupted_turn: false,
-            has_running_turn: false,
-            awaiting_approval: false,
-          },
-        },
-        last_activity: "2026-09-15T09:00:00Z",
-        automated: [],
-      },
+      recentSession("conv-recent", "Pick up where we left off", defaultTopic),
     ]);
     vi.mocked(conversationsApi.getConversation).mockResolvedValue(
       makeConversationDetail({ id: "conv-recent", topic_id: defaultTopic.id }),
     );
-    vi.mocked(conversationsApi.listConversations).mockResolvedValueOnce([
-      makeConversationSummary({
-        id: "conv-recent",
-        message_preview: "Pick up where we left off",
-      }),
-    ]);
+    vi.mocked(conversationsApi.listConversations).mockImplementation(async (topicId) =>
+      topicId === defaultTopic.id
+        ? [makeConversationSummary({ id: "conv-recent", message_preview: "Pick up where we left off" })]
+        : [],
+    );
 
     component = mount(App, { target: document.body });
     await waitForText("Pick up where we left off");
     expect(sessionsApi.listRecentSessions).toHaveBeenCalledWith(null, false);
-    // The recent list and the session-start control share the front door.
-    expect(
-      document.querySelector('[aria-label="Start a session"]'),
-    ).not.toBeNull();
+    // The session list sits beside an unstarted session.
+    expect(draftTopicSelect()).not.toBeNull();
 
-    const row = document.querySelector<HTMLButtonElement>(
-      ".recent-sessions .row.source",
-    );
+    const row = sessionRow("Pick up where we left off");
     if (!row) throw new Error("recent session row missing");
     flushSync(() => row.click());
     await settleUi();
@@ -765,10 +846,13 @@ describe("App", () => {
     expect(conversationsApi.listConversations).toHaveBeenCalledWith(
       defaultTopic.id,
     );
-    expect(document.querySelector('[aria-label="Start a session"]')).toBeNull();
-    expect(
-      document.querySelector('[aria-label="Session scope"]')?.textContent,
-    ).toContain(defaultTopic.name);
+    expect(draftTopicSelect()).toBeNull();
+    // The session carries its topic, which leads to that topic's settings.
+    const topicLink = sessionSection()?.querySelector<HTMLButtonElement>(
+      'button[title="Open this topic\'s settings"]',
+    );
+    expect(topicLink?.textContent).toBe(defaultTopic.name);
+    expect(sessionRow("Pick up where we left off")?.getAttribute("aria-current")).toBe("true");
   });
 
   it("connects exactly once when popstate selects a different conversation", async () => {
@@ -838,6 +922,10 @@ describe("App", () => {
       makeConversationSummary({ id: "conv-other", message_preview: "Other" }),
       linkedConversation,
     ]);
+    vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue([
+      recentSession("conv-other", "Other", defaultTopic),
+      recentSession("conv-linked", "Deep-linked conversation", defaultTopic),
+    ]);
     vi.mocked(conversationsApi.getConversation).mockResolvedValue(
       makeConversationDetail({
         id: "conv-linked",
@@ -868,10 +956,9 @@ describe("App", () => {
     expect(websocketHarness.client.connect).toHaveBeenCalledWith("conv-linked");
     expect(window.location.pathname).toBe("/conversations/conv-linked");
 
-    const activePreview = document.querySelector(
-      ".conversation-item.active .preview",
-    );
-    expect(activePreview?.textContent).toContain("Deep-linked conversation");
+    const current = sessionIndex()?.querySelector('button.row[aria-current="true"]');
+    expect(current?.textContent).toContain("Deep-linked conversation");
+    expect(sessionSection()?.querySelector("h1")?.textContent).toBe("Deep-linked conversation");
     expect(document.querySelector(".message-display")?.textContent).toContain(
       "Restored from URL",
     );
@@ -887,8 +974,13 @@ describe("App", () => {
     expect(window.location.pathname).toBe("/");
     expect(window.history.length).toBe(historyLength);
 
-    expect(document.querySelector('[aria-label="Start a session"]')).not.toBeNull();
-    expect(document.querySelector(".message-display")).toBeNull();
+    // Back at the root, an unstarted session is in view in place of the
+    // conversation, and nothing in the list is marked as in view.
+    expect(draftTopicSelect()).not.toBeNull();
+    expect(document.querySelector(".message-display")?.textContent).not.toContain(
+      "Restored from URL",
+    );
+    expect(sessionIndex()?.querySelector('button.row[aria-current="true"]')).toBeNull();
   });
 
   it.each([false, true])("keeps session agent names across topics and reload when definitions fail: %s", async (failDefinitions) => {
@@ -955,7 +1047,8 @@ describe("App", () => {
     expect(
       agentDefinitionsApi.listEffectiveAgentDefinitions,
     ).toHaveBeenCalledWith(defaultTopic.id);
-    expect(document.querySelector(".conversation-list")).not.toBeNull();
+    expect(sessionIndex()).not.toBeNull();
+    expect(sessionSection()).not.toBeNull();
     expect(document.querySelector(".error-screen")).toBeNull();
   });
 
@@ -973,10 +1066,10 @@ describe("App", () => {
     expect(conversationsApi.getConversation).toHaveBeenCalledWith("stale-id");
     expect(window.location.pathname).toBe("/");
     expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-      "Conversation not found",
+      "That conversation no longer exists. It may have been deleted.",
     );
     expect(websocketHarness.clientFor("stale-id")).toBeUndefined();
-    await startSessionInTopic("proj-default");
+    await chooseDraftTopic("proj-default");
     expect(
       document.querySelector<HTMLTextAreaElement>(
         'textarea[aria-label="Message"]',
@@ -1064,7 +1157,7 @@ describe("App", () => {
     );
     expect(window.location.pathname).toBe("/");
     expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-      "Conversation not found",
+      "That conversation no longer exists. It may have been deleted.",
     );
     expect(
       websocketHarness.clientFor(deletedConversation.id)?.connect,
@@ -1076,7 +1169,9 @@ describe("App", () => {
       "Present before server-side deletion",
     );
 
-    const dismissButton = document.querySelector<HTMLButtonElement>(".dismiss");
+    const dismissButton = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="Dismiss notice"]',
+    );
     expect(dismissButton).not.toBeNull();
     flushSync(() => dismissButton!.click());
 
@@ -1144,7 +1239,7 @@ describe("App", () => {
     expect(conversationsApi.getConversation).toHaveBeenCalledWith("stale-id");
     expect(window.location.pathname).toBe("/");
     expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-      "Conversation not found",
+      "That conversation no longer exists. It may have been deleted.",
     );
     expect(websocketHarness.clientFor("stale-id")).toBeUndefined();
   });
@@ -1269,9 +1364,7 @@ describe("App", () => {
     component = mount(App, { target: document.body });
     await settleUi();
 
-    const settingsButton = Array.from(document.querySelectorAll("button")).find(
-      (button) => button.textContent?.trim() === "Settings",
-    );
+    const settingsButton = placeButton("Settings");
     expect(settingsButton).toBeDefined();
     flushSync(() => settingsButton!.click());
     await settleUi();
@@ -1292,9 +1385,7 @@ describe("App", () => {
     expect(window.location.pathname).toBe(
       `/conversations/${linkedConversation.id}`,
     );
-    expect(
-      document.querySelector('[aria-label="Conversation"]'),
-    ).not.toBeNull();
+    expect(sessionSection()).not.toBeNull();
     expect(document.querySelector(".message-display")?.textContent).toContain(
       "Conversation restored after Back",
     );
@@ -1308,7 +1399,7 @@ describe("App", () => {
     addEventListenerSpy.mockRestore();
   });
 
-  it("connects exactly once when a conversation is picked from the sidebar", async () => {
+  it("connects exactly once when a conversation is picked from the session index", async () => {
     const defaultTopic = makeTopic();
     const selected = makeConversationSummary({
       id: "conv-picked",
@@ -1316,8 +1407,11 @@ describe("App", () => {
     });
 
     vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([defaultTopic]);
-    vi.mocked(conversationsApi.listConversations).mockResolvedValueOnce([
+    vi.mocked(conversationsApi.listConversations).mockResolvedValue([
       selected,
+    ]);
+    vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue([
+      recentSession(selected.id, "Pick me", defaultTopic),
     ]);
     vi.mocked(conversationsApi.getConversation).mockResolvedValueOnce(
       makeConversationDetail({ id: selected.id }),
@@ -1325,12 +1419,9 @@ describe("App", () => {
 
     component = mount(App, { target: document.body });
     await settleUi();
-    await startSessionInTopic(defaultTopic.id);
 
-    const selectButton = document.querySelector<HTMLButtonElement>(
-      ".conversation-select-btn",
-    );
-    expect(selectButton).not.toBeNull();
+    const selectButton = sessionRow("Pick me");
+    expect(selectButton).toBeDefined();
     flushSync(() => selectButton!.click());
     await settleUi();
 
@@ -1357,14 +1448,11 @@ describe("App", () => {
 
     component = mount(App, { target: document.body });
     await settleUi();
-    // The app lands on the front door — start a session so the shell
-    // navigation and its runtime context render.
-    await startSessionInTopic("proj-default");
 
-    const surfaceNavigation = document.querySelector(
-      'nav[aria-label="Surface"]',
-    );
-    expect(surfaceNavigation?.parentElement?.textContent).toContain("MANAGED");
+    // The rail of places says the app runs its own gateway.
+    expect(
+      document.querySelector('nav[aria-label="Places"]')?.textContent,
+    ).toContain("Own gateway");
   });
 
   it.each(["topic-a", "topic-b"])("shows %s's default without requesting it explicitly", async (model) => {
@@ -1392,7 +1480,7 @@ describe("App", () => {
     });
     component = mount(App, { target: document.body });
     await settleUi();
-    await startSessionInTopic(selectedTopic.id);
+    await chooseDraftTopic(selectedTopic.id);
     const picker = document.querySelector<HTMLSelectElement>('[aria-label="Model"]');
     expect(picker?.value).toBe(model);
     expect(Array.from(picker!.options, (option) => option.value)).toContain("scoped-alternative");
@@ -1405,6 +1493,18 @@ describe("App", () => {
     await settleUi();
     expect(conversationsApi.createConversation).toHaveBeenCalledWith(selectedTopic.id, null, null, null);
   });
+
+  const NO_MODEL_GUIDANCE = "No model is set up yet, so a message has nowhere to go.";
+
+  /** Chooses the default model on the Providers settings page. */
+  function chooseDefaultModel(modelId: string) {
+    const select = labelledControl<HTMLSelectElement>("Default model");
+    if (!select) throw new Error("the default model control is not on screen");
+    flushSync(() => {
+      select.value = modelId;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  }
 
   it.each([
     { model: "global", error: null },
@@ -1426,7 +1526,7 @@ describe("App", () => {
     });
     component = mount(App, { target: document.body });
     await settleUi();
-    await startSessionInTopic(selectedTopic.id);
+    await chooseDraftTopic(selectedTopic.id);
     const picker = document.querySelector<HTMLSelectElement>('[aria-label="Model"]');
     const offered = Array.from(picker?.options ?? []).map(option => option.value);
     expect(offered).toEqual(model ? ["global"] : []);
@@ -1434,9 +1534,9 @@ describe("App", () => {
       expect(picker?.value).toBe("global");
     } else if (error) {
       expect(document.querySelector(".model-guidance[role=alert]")?.textContent).toBe(error);
-      expect(document.body.textContent).not.toContain("No models are configured.");
+      expect(document.body.textContent).not.toContain(NO_MODEL_GUIDANCE);
     } else {
-      expect(document.body.textContent).toContain("No models are configured.");
+      expect(document.body.textContent).toContain(NO_MODEL_GUIDANCE);
     }
     const textarea = document.querySelector("textarea")!;
     flushSync(() => {
@@ -1473,15 +1573,16 @@ describe("App", () => {
     });
     component = mount(App, { target: document.body });
     await settleUi();
-    await startSessionInTopic(topic.id);
-    const settings = Array.from(document.querySelectorAll("button")).find(b => b.textContent?.trim() === "Settings");
-    flushSync(() => settings!.click());
+    await chooseDraftTopic(topic.id);
+    flushSync(() => placeButton("Settings")!.click());
     await settleUi();
-    const model = Array.from(document.querySelectorAll("button")).find(b => b.textContent?.trim().startsWith("new-model"));
-    flushSync(() => model!.click());
+    await vi.waitFor(() => expect(labelledControl("Default model")).not.toBeNull());
+    chooseDefaultModel("new-model");
     await expect.poll(() => document.body.textContent, { timeout: 2000 }).toContain("Saved automatically. Changes apply to new turns.");
-    flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Close settings"]')!.click());
+    // Back to the unstarted session, still in its topic.
+    flushSync(() => placeButton("Sessions")!.click());
     await settleUi();
+    expect(draftTopicSelect()?.value).toBe(topic.id);
     const textarea = document.querySelector("textarea")!;
     flushSync(() => {
       textarea.value = "Use the saved default";
@@ -1528,7 +1629,7 @@ describe("App", () => {
 
     component = mount(App, { target: document.body });
     await settleUi();
-    await startSessionInTopic(topic.id);
+    await chooseDraftTopic(topic.id);
 
     const model = document.querySelector<HTMLSelectElement>('select[aria-label="Model"]')!;
     expect(model.value).toBe("default-model");
@@ -1552,7 +1653,7 @@ describe("App", () => {
     });
   });
 
-  it("creates and navigates on the first send from a sidebar draft", async () => {
+  it("creates and navigates on the first send from a New session draft", async () => {
     const defaultTopic = makeTopic({ effective_default_model: "local:reasoning" });
     const created: ConversationResponse = { permission_preset: "workspace",
       id: "conv-new",
@@ -1584,13 +1685,11 @@ describe("App", () => {
 
     component = mount(App, { target: document.body });
     await settleUi();
-    // Start a session in the topic so ConversationList (and its "New" button) renders.
-    await startSessionInTopic(defaultTopic.id);
+    await chooseDraftTopic(defaultTopic.id);
 
-    const newButton = document.querySelector(
-      ".new-btn",
-    ) as HTMLButtonElement | null;
-    expect(newButton).not.toBeNull();
+    // A new session starts in the topic in view.
+    const newButton = newSessionButton();
+    expect(newButton).toBeDefined();
 
     flushSync(() => newButton!.click());
     await settleUi();
@@ -1607,7 +1706,7 @@ describe("App", () => {
     expect(document.querySelector(".message-display")).not.toBeNull();
   });
 
-  it("offers the agent choice in the draft opened by either New control", async () => {
+  it("offers the agent choice in each draft opened by New session", async () => {
     const defaultTopic = makeTopic();
     const existing = makeConversationSummary({ id: "conv-existing" });
     const createdFromChannel: ConversationResponse = { permission_preset: "workspace",
@@ -1657,8 +1756,9 @@ describe("App", () => {
     await settleUi();
 
     expect(document.querySelector('select[aria-label="Agent"]')).toBeNull();
-    for (const [index, button] of [".new-session", ".new-btn"].entries()) {
-      flushSync(() => document.querySelector<HTMLButtonElement>(button)!.click());
+    // From the existing session, and again from the one the first draft created.
+    for (const index of [0, 1]) {
+      flushSync(() => newSessionButton()!.click());
       await settleUi();
       expect(conversationsApi.createConversation).toHaveBeenCalledTimes(index);
       const picker = document.querySelector<HTMLSelectElement>('select[aria-label="Agent"]')!;
@@ -1697,7 +1797,7 @@ describe("App", () => {
 
     component = mount(App, { target: document.body });
     await settleUi();
-    await startSessionInTopic(defaultTopic.id);
+    await chooseDraftTopic(defaultTopic.id);
 
     const textarea = document.querySelector<HTMLTextAreaElement>("textarea");
     expect(textarea).not.toBeNull();
@@ -1746,7 +1846,7 @@ describe("App", () => {
 
     component = mount(App, { target: document.body });
     await settleUi();
-    await startSessionInTopic(defaultTopic.id);
+    await chooseDraftTopic(defaultTopic.id);
 
     const picker = document.querySelector<HTMLSelectElement>(
       'select[aria-label="Agent"]',
@@ -1786,7 +1886,7 @@ describe("App", () => {
     expect(window.location.pathname).toBe("/conversations/conv-agent");
   });
 
-  it("retains the selected conversation subscription while visiting Operator", async () => {
+  it("retains the selected conversation subscription while visiting Activity", async () => {
     const defaultTopic = makeTopic();
     const linked = makeConversationSummary({ id: "conv-surface" });
 
@@ -1803,27 +1903,19 @@ describe("App", () => {
     await settleUi();
     websocketHarness.client.connect.mockClear();
 
-    const surfaceButtons = Array.from(
-      document.querySelectorAll<HTMLButtonElement>(
-        'nav[aria-label="Surface"] button',
-      ),
-    );
-    const operator = surfaceButtons.find((button) =>
-      button.textContent?.includes("Operator"),
-    );
-    expect(operator).toBeDefined();
-    flushSync(() => operator!.click());
+    const activity = placeButton("Activity");
+    expect(activity).toBeDefined();
+    flushSync(() => activity!.click());
+    await settleUi();
+    expect(window.location.pathname).toBe("/activity");
+
+    const sessions = placeButton("Sessions");
+    expect(sessions).toBeDefined();
+    flushSync(() => sessions!.click());
     await settleUi();
 
-    const conversation = Array.from(
-      document.querySelectorAll<HTMLButtonElement>(
-        'nav[aria-label="Surface"] button',
-      ),
-    ).find((button) => button.textContent?.includes("Conversation"));
-    expect(conversation).toBeDefined();
-    flushSync(() => conversation!.click());
-    await settleUi();
-
+    expect(window.location.pathname).toBe(`/conversations/${linked.id}`);
+    expect(sessionSection()).not.toBeNull();
     expect(websocketHarness.client.connect).not.toHaveBeenCalled();
   });
 
@@ -1846,8 +1938,10 @@ describe("App", () => {
     websocketHarness.fireStatus("error");
     await settleUi();
 
-    const retry = document.querySelector<HTMLButtonElement>(".retry-btn");
-    expect(retry).not.toBeNull();
+    const retry = Array.from(
+      document.querySelectorAll<HTMLButtonElement>('[role="status"] button'),
+    ).find((button) => button.textContent?.trim() === "Reconnect");
+    expect(retry).toBeDefined();
     flushSync(() => retry!.click());
     await settleUi();
 
@@ -1938,6 +2032,10 @@ describe("App", () => {
         message_preview: "Conversation B",
       }),
     ]);
+    vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue([
+      recentSession("conv-a", "Conversation A", defaultTopic),
+      recentSession("conv-b", "Conversation B", defaultTopic),
+    ]);
     vi.mocked(conversationsApi.getConversation)
       .mockResolvedValueOnce(makeConversationDetail({ id: "conv-a" }))
       .mockResolvedValueOnce(makeConversationDetail({ id: "conv-b" }))
@@ -1976,10 +2074,7 @@ describe("App", () => {
     const aClient = websocketHarness.clientFor("conv-a")!;
     aClient.connect.mockClear();
     aClient.disconnect.mockClear();
-    const conversationButtons = document.querySelectorAll<HTMLButtonElement>(
-      ".conversation-select-btn",
-    );
-    flushSync(() => conversationButtons[1]!.click());
+    flushSync(() => sessionRow("Conversation B")!.click());
     await settleUi();
 
     const bClient = websocketHarness.clientFor("conv-b")!;
@@ -2054,9 +2149,7 @@ describe("App", () => {
     );
     expect(document.querySelector(".action.send")).not.toBeNull();
 
-    const refreshedConversationButtons =
-      document.querySelectorAll<HTMLButtonElement>(".conversation-select-btn");
-    flushSync(() => refreshedConversationButtons[0]!.click());
+    flushSync(() => sessionRow("Conversation A")!.click());
     await settleUi();
 
     expect(document.querySelector(".message-display")?.textContent).toContain(
@@ -2072,6 +2165,10 @@ describe("App", () => {
     vi.mocked(conversationsApi.listConversations).mockResolvedValueOnce([
       makeConversationSummary({ id: "conv-a" }),
       makeConversationSummary({ id: "conv-b" }),
+    ]);
+    vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue([
+      recentSession("conv-a", "Conversation A", defaultTopic),
+      recentSession("conv-b", "Conversation B", defaultTopic),
     ]);
     vi.mocked(conversationsApi.getConversation)
       .mockResolvedValueOnce(makeConversationDetail({ id: "conv-a" }))
@@ -2099,20 +2196,11 @@ describe("App", () => {
 
     const aClient = websocketHarness.clientFor("conv-a")!;
     aClient.connect.mockClear();
-    const buttons = document.querySelectorAll<HTMLButtonElement>(
-      ".conversation-select-btn",
-    );
-    flushSync(() => buttons[1]!.click());
+    flushSync(() => sessionRow("Conversation B")!.click());
     await settleUi();
-    flushSync(() =>
-      document.querySelector<HTMLButtonElement>(".new-btn")!.click(),
-    );
+    flushSync(() => newSessionButton()!.click());
     await settleUi();
-    flushSync(() =>
-      document
-        .querySelectorAll<HTMLButtonElement>(".conversation-select-btn")[0]!
-        .click(),
-    );
+    flushSync(() => sessionRow("Conversation A")!.click());
     await settleUi();
 
     expect(websocketHarness.clientFor("conv-a")).toBe(aClient);
@@ -2141,6 +2229,10 @@ describe("App", () => {
       makeConversationSummary({ id: "conv-a" }),
       makeConversationSummary({ id: "conv-b" }),
     ]);
+    vi.mocked(sessionsApi.listRecentSessions).mockResolvedValue([
+      recentSession("conv-a", "Conversation A", defaultTopic),
+      recentSession("conv-b", "Conversation B", defaultTopic),
+    ]);
     vi.mocked(conversationsApi.getConversation)
       .mockResolvedValueOnce(makeConversationDetail({ id: "conv-a" }))
       .mockResolvedValueOnce(makeConversationDetail({ id: "conv-b" }))
@@ -2166,11 +2258,7 @@ describe("App", () => {
     );
     await settleUi();
 
-    flushSync(() =>
-      document
-        .querySelectorAll<HTMLButtonElement>(".conversation-select-btn")[1]!
-        .click(),
-    );
+    flushSync(() => sessionRow("Conversation B")!.click());
     await settleUi();
     const bClient = websocketHarness.clientFor("conv-b")!;
     bClient.disconnect.mockClear();
@@ -2188,11 +2276,7 @@ describe("App", () => {
 
     // Return to A before its reconnect snapshot resolves. The ordinary
     // selection fetch is older; the recovery must replace it when it lands.
-    flushSync(() =>
-      document
-        .querySelectorAll<HTMLButtonElement>(".conversation-select-btn")[0]!
-        .click(),
-    );
+    flushSync(() => sessionRow("Conversation A")!.click());
     await settleUi();
     resolveRecovery(
       makeConversationDetail({
@@ -2224,7 +2308,7 @@ describe("App", () => {
     expect(document.querySelector(".action.stop")).toBeNull();
   });
 
-  it("keeps the live conversation subscription while Operator opens", async () => {
+  it("keeps the live conversation subscription while Activity opens", async () => {
     const defaultTopic = makeTopic();
 
     vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([defaultTopic]);
@@ -2254,14 +2338,9 @@ describe("App", () => {
     websocketHarness.client.connect.mockClear();
     websocketHarness.client.disconnect.mockClear();
     vi.mocked(operatorApi.fetchOperatorOverview).mockClear();
-    const operator = Array.from(
-      document.querySelectorAll<HTMLButtonElement>(
-        'nav[aria-label="Surface"] button',
-      ),
-    ).find((button) => button.textContent?.trim() === "Operator");
-    flushSync(() => operator!.click());
+    flushSync(() => placeButton("Activity")!.click());
     await settleUi();
-    expect(document.querySelector("main.operator h1")?.textContent).toBe("Gateway supervision");
+    expect(document.querySelector("main h1")?.textContent).toBe("Activity");
 
     expect(operatorApi.fetchOperatorOverview).toHaveBeenCalledOnce();
     expect(websocketHarness.client.disconnect).not.toHaveBeenCalled();
@@ -2419,7 +2498,8 @@ describe("App", () => {
     const request = requestText(recoveredRequest.content);
     expect.soft(request?.querySelector('[aria-label="Branch from this message"]') ?? null).not.toBeNull();
     expect.soft(transcript.textContent).toContain("the missed text");
-    expect.soft(transcript.querySelector(".tool-calls-history")?.textContent ?? "").toContain("recorded_tool");
+    // The turn's tool calls are folded into one line that names each tool.
+    expect.soft(transcript.querySelector('button[aria-label^="Tool calls."]')?.textContent ?? "").toContain("recorded_tool");
     expect.soft(transcript.textContent).toContain("Notice recorded while disconnected");
     const order = transcript.textContent ?? "";
     expect.soft(order.indexOf("the missed text")).toBeLessThan(order.indexOf("Notice recorded while disconnected"));
@@ -2536,6 +2616,8 @@ describe("App", () => {
     expect(document.querySelector(".action.stop")).not.toBeNull();
   });
 
+  const INCOMPLETE_RECORD_NOTICE =
+    "Some of this session could not be read, so the messages and queued messages shown may be incomplete.";
   it("shows a usable partial reply when the reconnect record cannot be read", async () => {
     const listeners: Array<(event: ServerEvent) => void> = [];
     const signals = vi.spyOn(workSurface, "openSharedWorkSurfaceChannel").mockReturnValue({
@@ -2557,7 +2639,7 @@ describe("App", () => {
       expect(transcript.textContent).toContain("Only the visible part");
       expect(requestText(recoveredRequest.content)).toBeDefined();
       expect(document.querySelector(".action.send")).not.toBeNull();
-      expect(transcript.textContent).toContain("Could not recover the complete conversation");
+      expect(transcript.textContent).toContain(INCOMPLETE_RECORD_NOTICE);
 
       submitReconnectMessage("A send after the read failed");
       vi.mocked(conversationsApi.getConversation).mockResolvedValue(reconnectDetail({
@@ -2571,7 +2653,7 @@ describe("App", () => {
       }));
       for (const listener of listeners) listener({ type: "session_updated", session_id: reconnectId });
       await vi.waitFor(() => expect(transcript.textContent).toContain("The complete reply"));
-      expect(transcript.textContent).not.toContain("Could not recover the complete conversation");
+      expect(transcript.textContent).not.toContain(INCOMPLETE_RECORD_NOTICE);
       expect(requestText("A send after the read failed")).toBeDefined();
       expect(document.querySelector(".action.stop")).not.toBeNull();
     } finally {
@@ -2827,27 +2909,22 @@ describe("App", () => {
     setPath("/conversations/conv-settings-model");
     component = mount(App, { target: document.body });
     await settleUi();
-    expect(document.body.textContent).toContain("No models are configured");
+    expect(document.body.textContent).toContain(NO_MODEL_GUIDANCE);
 
-    const settingsButton = Array.from(document.querySelectorAll("button")).find(
-      (button) => button.textContent?.trim() === "Settings",
-    );
-    flushSync(() => settingsButton!.click());
+    flushSync(() => placeButton("Settings")!.click());
     await settleUi();
-    const newModelButton = Array.from(document.querySelectorAll("button")).find(
-      (button) => button.textContent?.trim() === "new-model · local",
-    );
-    flushSync(() => newModelButton!.click());
+    await vi.waitFor(() => expect(labelledControl("Default model")).not.toBeNull());
+    chooseDefaultModel("local/new-model");
     await expect.poll(() => document.body.textContent, { timeout: 2000 }).toContain(
       "Saved automatically. Changes apply to new turns.",
     );
 
-    const closeButton = document.querySelector<HTMLButtonElement>(
-      'button[aria-label="Close settings"]',
-    );
-    flushSync(() => closeButton!.click());
+    flushSync(() => placeButton("Sessions")!.click());
     await settleUi();
-    expect(document.body.textContent).toContain("local/new-model");
+    expect(window.location.pathname).toBe("/conversations/conv-settings-model");
+    const composerModel = () =>
+      document.querySelector<HTMLSelectElement>('select[aria-label="Model"]')?.value;
+    expect(composerModel()).toBe("local/new-model");
 
     const textarea = document.querySelector<HTMLTextAreaElement>("textarea");
     flushSync(() => {
@@ -2873,14 +2950,10 @@ describe("App", () => {
     });
     await settleUi();
 
-    flushSync(() => settingsButton!.click());
+    flushSync(() => placeButton("Settings")!.click());
     await settleUi();
-    const existingModelButton = Array.from(
-      document.querySelectorAll("button"),
-    ).find((button) =>
-      button.textContent?.trim() === "existing-model · local",
-    );
-    flushSync(() => existingModelButton!.click());
+    await vi.waitFor(() => expect(labelledControl("Default model")).not.toBeNull());
+    chooseDefaultModel("local/existing-model");
     await expect.poll(() => document.body.textContent, { timeout: 2000 }).toContain(
       "Saved automatically. Changes apply to new turns.",
     );
@@ -2890,12 +2963,9 @@ describe("App", () => {
     expect(settingsApi.saveSettings).toHaveBeenCalledTimes(2);
     expect(settingsApi.fetchSettings).toHaveBeenCalledTimes(5);
 
-    const retainedCloseButton = document.querySelector<HTMLButtonElement>(
-      'button[aria-label="Close settings"]',
-    );
-    flushSync(() => retainedCloseButton!.click());
+    flushSync(() => placeButton("Sessions")!.click());
     await settleUi();
-    expect(document.body.textContent).toContain("local/new-model");
+    expect(composerModel()).toBe("local/new-model");
 
     const retainedTextarea =
       document.querySelector<HTMLTextAreaElement>("textarea");
@@ -2916,7 +2986,7 @@ describe("App", () => {
     });
   });
 
-  it("switches to the operator surface and renders the overview", async () => {
+  it("opens Activity from the rail of places and renders the overview", async () => {
     const defaultTopic = makeTopic();
 
     vi.mocked(topicsApi.listTopics).mockResolvedValueOnce([defaultTopic]);
@@ -2926,28 +2996,21 @@ describe("App", () => {
     );
     component = mount(App, { target: document.body });
     await settleUi();
-    await startSessionInTopic(defaultTopic.id);
 
-    const surfaceNavigation = document.querySelector(
-      'nav[aria-label="Surface"]',
-    );
-    const operatorButton = Array.from(
-      surfaceNavigation?.querySelectorAll("button") ?? [],
-    ).find((button) => button.textContent?.trim() === "Operator") as
-      HTMLButtonElement | undefined;
+    const activityButton = placeButton("Activity");
+    expect(activityButton).toBeDefined();
 
-    expect(operatorButton).toBeDefined();
-
-    flushSync(() => operatorButton!.click());
+    flushSync(() => activityButton!.click());
     await settleUi();
-    expect(document.querySelector("main.operator h1")?.textContent).toBe("Gateway supervision");
+    expect(document.querySelector("main h1")?.textContent).toBe("Activity");
+    expect(activityButton!.getAttribute("aria-current")).toBe("page");
 
     expect(operatorApi.fetchOperatorOverview).toHaveBeenCalled();
+    // A line each for the channels and the devices, by what each is called.
     expect(document.body.textContent).toContain(
-      "Gateway supervision",
+      "Development direct messages active, 1 linked chat",
     );
-    expect(document.body.textContent).toContain("dev_dm");
-    expect(document.body.textContent).toContain("Local device");
+    expect(document.body.textContent).toContain("1 connected");
   });
 
   it("shows missing topic workspaces in the topic's settings and relinks them", async () => {
@@ -2970,12 +3033,12 @@ describe("App", () => {
 
     setPath("/settings/topic/default/workspaces");
     component = mount(App, { target: document.body });
-    await waitForText("Missing folder");
+    await waitForText("This folder is no longer at that path.");
 
     const relinkInput = document.querySelector<HTMLInputElement>(
       'input[aria-label="Replacement path for Codebase"]',
     );
-    expect(relinkInput).toBeDefined();
+    expect(relinkInput).not.toBeNull();
     flushSync(() => {
       relinkInput!.value = "/srv/topic";
       relinkInput!.dispatchEvent(new Event("input", { bubbles: true }));
@@ -2983,7 +3046,7 @@ describe("App", () => {
 
     const relinkButton = Array.from(
       document.querySelectorAll<HTMLButtonElement>("button"),
-    ).find((button) => button.textContent?.includes("Relink"));
+    ).find((button) => button.textContent?.trim() === "Use this path");
     expect(relinkButton).toBeDefined();
     flushSync(() => relinkButton!.click());
     await settleUi();
@@ -3003,21 +3066,21 @@ describe("App", () => {
     vi.mocked(settingsApi.fetchSettings).mockResolvedValue(makeSettings({}));
     setPath("/settings/providers");
     component = mount(App, { target: document.body });
-    await waitForText("Automation");
+    await vi.waitFor(() =>
+      expect(document.querySelector('nav[aria-label="Settings pages"]')).not.toBeNull(),
+    );
 
     const voice = Array.from(
-      document.querySelectorAll<HTMLButtonElement>(
-        'nav[aria-label="Settings sections"] button',
+      document.querySelectorAll<HTMLAnchorElement>(
+        'nav[aria-label="Settings pages"] a',
       ),
-    ).find((button) => button.textContent?.trim() === "Voice");
+    ).find((link) => link.textContent?.trim() === "Voice");
     if (!voice) throw new Error("Settings navigation has no Voice entry");
     flushSync(() => voice.click());
     await settleUi();
 
     expect(window.location.pathname).toBe("/settings/voice");
-    expect(
-      document.querySelector('input[aria-label="Transcription model"]'),
-    ).not.toBeNull();
+    expect(labelledControl("Transcription model")).not.toBeNull();
     expect(document.body.textContent).toContain("OpenAI protocol");
   });
 });

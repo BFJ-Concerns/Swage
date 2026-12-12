@@ -17,6 +17,23 @@ All notable changes to Swage are documented in this file.
 
 ### Added
 
+- **Settings → Accessibility**, kept in the browser: movement on, off or
+  following the system's reduced-motion setting; the background pattern on
+  or off; more contrast; underlined links; and text size and spacing. With
+  movement off the page draws no animation frames.
+- A reply's tool calls fold into one line that says what was done ("Ran 4
+  shell commands, read 2 files") and opens to the calls themselves. A call
+  that went wrong is named on the folded line and stands open inside the
+  group, and a surface or workflow run a call produced is drawn as a card
+  beside the group, never inside the fold.
+- A schedule can be changed and deleted from the **Schedules** page, which
+  also shows each schedule's runs. Until now a schedule could only be made,
+  paused and run from the interface.
+- `surface_write` and `surface_library` with `add` return `view_url`, the
+  app address of each surface they changed or created, as `workflow_run`
+  already does. `RecentSession` carries `opening_message`, the first message
+  the person sent, which the session list names an untitled session by.
+
 - The conversation view draws a running reply's passages and tool calls in
   the order they arrived, keeps that order when the reply settles or reloads
   where delivery order was recorded, replays a running turn from its start
@@ -287,6 +304,27 @@ All notable changes to Swage are documented in this file.
 - `POST /api/conversations/{id}/cancel` stops a conversation's running turn whichever client holds its socket; the web UI's Stop uses it, and a tab that does not hold the socket follows the turn's end through the gateway's session signal.
 
 ### Changed
+
+- The web interface is rebuilt. Navigation has four places: **Sessions**,
+  **Activity**, **Schedules** and **Settings**. Sessions lists every
+  session beside the open one, with a topic filter; the separate start page
+  is gone, and a new session is ready for its first message at `/`.
+  Activity (`/activity`, formerly the operator page) shows what is waiting
+  on you, what is running and what ran last, and its **Record** view holds
+  the audit trail: events, setting changes, variants chosen and turn
+  context. Settings has one navigation list grouped as Models, Agents,
+  Tools and safety, Connections and This browser; channels and devices each
+  show their status beside their configuration, and the provider page lists
+  providers first and opens one at a time. A topic's settings read About,
+  Folders, Surfaces, Sessions and Security. The surface library is reached
+  from a session's surfaces pane and at `/library`. `/settings/automation`
+  and `/settings/display` open the pages now called Tools and Appearance.
+  A settings page says whether its changes are saved in a mark that stays in
+  view while the page scrolls.
+- The interface has a dark and a light theme drawn from one set of colour
+  tokens (`frontend/src/lib/styles/tokens.css`), set in Geist and Geist
+  Mono, with a hatched background that responds to the pointer and thins
+  out towards text. All text sits on solid ground.
 
 - `swage run` follows its submission on a stream of its own and no longer
   holds the conversation's browser view, so the conversation can be open

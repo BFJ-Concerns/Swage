@@ -69,6 +69,7 @@ pub async fn list_recent_sessions(
             created_at: activity.session.created_at,
             last_activity: activity.last_activity,
             message_preview: activity.latest_message.clone(),
+            opening_message: activity.opening_message.clone(),
             has_interrupted_turn: activity.has_interrupted_turn,
             latest_turn_state: activity
                 .latest_turn
@@ -622,6 +623,30 @@ mod tests {
             panic!("expected the run as source");
         };
         assert_eq!(label.as_deref(), Some("build-verify"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_carries_what_the_person_first_said() {
+        let (state, storage) = make_state();
+        let topic = storage.general_scope().await.unwrap();
+        let conversation = open(&storage, topic.id, SessionOrigin::Direct).await;
+        say(&storage, conversation, "Draft the tide tables").await;
+
+        let response = list_recent_sessions(
+            &state,
+            SessionListing {
+                topic_id: None,
+                archived: false,
+                include_archived: false,
+            },
+        )
+        .await
+        .unwrap();
+        let listed = serde_json::to_value(&response).unwrap();
+        assert_eq!(
+            listed["entries"][0]["source"]["session"]["opening_message"],
+            "Draft the tide tables"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

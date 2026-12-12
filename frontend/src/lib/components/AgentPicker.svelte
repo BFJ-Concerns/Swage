@@ -27,6 +27,12 @@
 </label>
 
 <style>
-  .agent-picker { display: flex; align-items: center; gap: .4rem; color: var(--ink-soft); font-family: var(--font-mono); font-size: .72rem; }
-  select { max-width: min(34vw, 18rem); border: 1px solid var(--rule-soft); background: var(--paper); color: var(--ink-soft); font: inherit; padding: 3px 6px; cursor: pointer; }
+  .agent-picker {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+    min-width: 0;
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+  }
 </style>

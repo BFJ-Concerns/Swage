@@ -1,17 +1,17 @@
 <!--
-  Surfaces — the session's work surfaces. A surface is a stack of module
-  instances; the document module renders markdown source. Each module carries
-  the notes hung on it — the shared reference the user and the agent both
-  point at instead of describing a location to each other. Agents mutate
-  surfaces through their tools and the surface refreshes live off the
-  surface_updated signal (the store refetches; nothing renders from events).
-  A surface belongs to this session; the shared library is how one reaches
-  another session — save it here, add it there. The open surface has an
-  address: the pane opens the surface the URL names and reports the one the
-  user opens so the URL follows.
+  A session's surfaces, beside its conversation. A surface is a page of
+  modules that the person and the agent both write: the agent through its
+  tools, the person here. Each module carries the notes left on it, so either
+  can point at a place instead of describing it. The pane refreshes when the
+  gateway says a surface changed; nothing is drawn from the events themselves.
+
+  A surface belongs to its session. The library is how one reaches another
+  session: save it here, add it there. The open surface has an address, so
+  the pane opens the one the URL names and reports the one the person opens.
 -->
 <script lang="ts">
   import DOMPurify from "dompurify";
+  import Icon from "./Icon.svelte";
   import { marked, Marked } from "marked";
   import type { SurfacesStore } from "../stores/surfaces";
   import type { SurfaceModuleView } from "../protocol/SurfaceModuleView";
@@ -23,11 +23,11 @@
     const short = (id: string) => id.slice(0, 8);
     switch (delivery.by) {
       case "schedule_run":
-        return `Delivered by schedule ${short(delivery.schedule_id)}, run ${short(delivery.run_id)}`;
+        return `Written by schedule ${short(delivery.schedule_id)}, run ${short(delivery.run_id)}`;
       case "workflow_run":
-        return `Delivered by workflow run ${short(delivery.run_id)}`;
+        return `Written by workflow run ${short(delivery.run_id)}`;
       case "turn":
-        return `Delivered by turn ${short(delivery.turn_id)}`;
+        return `Written in turn ${short(delivery.turn_id)}`;
     }
   }
 
@@ -39,9 +39,14 @@
     // The user opened a surface (or closed one, with null): keep the URL in step.
     onOpenSurface?: (surfaceId: string | null) => void;
     onOpenLibrary?: () => void;
+    onClose?: () => void;
   }
 
-  let { store, sessionId, routedSurfaceId = null, onOpenSurface, onOpenLibrary }: Props = $props();
+  let { store, sessionId, routedSurfaceId = null, onOpenSurface, onOpenLibrary, onClose }: Props = $props();
+
+  // The form that makes a surface shows when asked for, and whenever the
+  // session has none: making the first is then the only thing to do here.
+  let adding = $state(false);
 
   let newTitle = $state("");
   let renamingSurfaceId = $state<string | null>(null);
@@ -99,6 +104,7 @@
     renamingSurfaceId = null;
     savingToLibrary = false;
     saveNotice = null;
+    adding = false;
     void store.loadSurfaces(sessionId);
   });
 
@@ -236,6 +242,7 @@
     const entryId = newEntryId;
     newTitle = "";
     newEntryId = "";
+    adding = false;
     const created = await store.createSurface(sessionId, title, entryId || undefined);
     if (created) onOpenSurface?.(created.id);
   }
@@ -260,7 +267,7 @@
     await store.saveToLibrary(surface.id, name, description, tags);
     savingToLibrary = false;
     saveNotice = duplicate
-      ? `Saved to the library as “${name}”, creating a separate entry with its own save time.`
+      ? `Saved to the library as a second entry named “${name}”. The earlier one is unchanged.`
       : `Saved to the library as “${name}”.`;
   }
 
@@ -384,96 +391,121 @@
   }
 </script>
 
-<div class="surfaces">
-  <aside aria-label="Surfaces">
+<div class="pane">
+  <header class="pane-head">
+    <h2>Surfaces</h2>
+    {#if onOpenLibrary}
+      <button type="button" class="btn small quiet" onclick={onOpenLibrary}><Icon name="library" /><span>Library</span></button>
+    {/if}
+    {#if onClose}
+      <button type="button" class="icon-btn" aria-label="Hide surfaces" onclick={onClose}><Icon name="close" /></button>
+    {/if}
+  </header>
+
+  <nav class="surface-list" aria-label="This session's surfaces">
     <ul>
       {#each store.surfaces as surface (surface.id)}
         <li>
           <button
-            class:active={store.activeSurface?.id === surface.id}
+            type="button"
+            class="surface-tab reactive"
             aria-current={store.activeSurface?.id === surface.id ? "page" : undefined}
             onclick={() => open(surface.id)}
-          >
-            {surface.title}
-          </button>
+          >{surface.title}</button>
         </li>
-      {:else}
-        <li class="none">No surfaces yet.</li>
       {/each}
+      {#if store.surfaces.length > 0}
+        <li>
+          <button type="button" class="surface-tab add" aria-expanded={adding} onclick={() => (adding = !adding)}><Icon name="plus" size={0.75} /><span>New</span></button>
+        </li>
+      {/if}
     </ul>
+  </nav>
+
+  {#if adding || store.surfaces.length === 0}
     <form
+      class="create"
+      aria-label="New surface"
       onsubmit={(event) => {
         event.preventDefault();
         void createSurface();
       }}
     >
-      <label>New surface title<input placeholder="New surface title" bind:value={newTitle} /></label>
+      {#if store.surfaces.length === 0}
+        <p class="create-lead">This session has no surfaces yet. A surface is a page you and the agent both write: a plan, a checklist, a draft.</p>
+      {/if}
+      <label class="stack">
+        <span>New surface title</span>
+        <input class="input" bind:value={newTitle} autocomplete="off" />
+      </label>
       {#if store.library.length > 0}
-        <label>From the library<select aria-label="From the library" bind:value={newEntryId}>
-          <option value="">Blank surface</option>
-          {#each store.library as entry (entry.id)}
-            <option value={entry.id} title={entry.description}>{entry.name}</option>
-          {/each}
-        </select></label>
+        <label class="stack">
+          <span>Start from</span>
+          <select class="input" aria-label="From the library" bind:value={newEntryId}>
+            <option value="">A blank surface</option>
+            {#each store.library as entry (entry.id)}
+              <option value={entry.id} title={entry.description}>{entry.name}</option>
+            {/each}
+          </select>
+        </label>
       {/if}
-      <button type="submit">Create</button>
-    </form>
-    {#if onOpenLibrary}
-      <button type="button" class="library-link" onclick={onOpenLibrary}>Browse the library</button>
-    {/if}
-  </aside>
-
-  <section aria-label="Surface">
-    {#if store.activeSurface}
-      <h2>{store.activeSurface.title}</h2>
-      {#if renamingSurfaceId === store.activeSurface.id}
-        <form onsubmit={(event) => { event.preventDefault(); void renameSurface(); }}>
-          <label>Surface title<input aria-label="Surface title" bind:value={renamedTitle} /></label>
-          <button type="submit" disabled={!renamedTitle.trim()}>Save title</button>
-          <button type="button" onclick={() => (renamingSurfaceId = null)}>Cancel</button>
-        </form>
-      {:else}
-        <button onclick={() => { renamedTitle = store.activeSurface!.title; renamingSurfaceId = store.activeSurface!.id; }}>Rename surface</button>
-      {/if}
-      {#if store.activeSurface.shape_only}
-        <p class="lineage">This copy keeps the saved shape. The saved content stays in its origin scope; these modules start empty for this session’s own data.</p>
-      {/if}
-      {#if store.activeSurface.seeded_from_name}
-        <p class="lineage">
-          Added from the library entry <strong
-            >{store.activeSurface.seeded_from_name}</strong
-          > — this surface's modules are its own; the entry is unaffected by
-          edits here.
-        </p>
-      {/if}
-      <div class="surface-actions">
-        {#if savingToLibrary}
-          <form
-            class="save-form"
-            aria-label="Save to the library"
-            onsubmit={(event) => {
-              event.preventDefault();
-              void saveToLibrary();
-            }}
-          >
-            <label>Library name<input aria-label="Library name" bind:value={saveName} /></label>
-            <label>Library description<textarea aria-label="Library description" rows="4" bind:value={saveDescription}></textarea></label>
-            <label>Library tags<textarea aria-label="Library tags" rows="2" bind:value={saveTags}></textarea></label>
-            <p>Content is preserved within its origin scope; other scopes receive the shape with empty modules. Notes stay with this session.</p>
-            <button type="submit" disabled={!saveName.trim() || !saveDescription.trim()}>Save</button>
-            <button type="button" onclick={() => (savingToLibrary = false)}>Cancel</button>
-          </form>
-        {:else}
-          <button type="button" onclick={startSaving}>Save to library</button>
-          {#if saveNotice}<span class="save-notice">{saveNotice}</span>{/if}
+      <div class="row">
+        <button type="submit" class="btn small primary" disabled={!newTitle.trim()}>Create</button>
+        {#if store.surfaces.length > 0}
+          <button type="button" class="btn small quiet" onclick={() => (adding = false)}>Cancel</button>
         {/if}
       </div>
-      {#if moduleError}
-        <p class="module-error" role="alert">{moduleError}</p>
+    </form>
+  {/if}
+
+  <section class="surface" aria-label="Surface">
+    {#if store.activeSurface}
+      <div class="surface-head">
+        {#if renamingSurfaceId === store.activeSurface.id}
+          <form class="rename" onsubmit={(event) => { event.preventDefault(); void renameSurface(); }}>
+            <input class="input" aria-label="Surface title" bind:value={renamedTitle} />
+            <button type="submit" class="btn small primary" disabled={!renamedTitle.trim()}>Save title</button>
+            <button type="button" class="btn small quiet" onclick={() => (renamingSurfaceId = null)}>Cancel</button>
+          </form>
+        {:else}
+          <h3>{store.activeSurface.title}</h3>
+          <button type="button" class="btn small quiet" aria-label="Rename surface" onclick={() => { renamedTitle = store.activeSurface!.title; renamingSurfaceId = store.activeSurface!.id; }}><Icon name="edit" /><span>Rename</span></button>
+          {#if !savingToLibrary}
+            <button type="button" class="btn small quiet" onclick={startSaving}>Save to library</button>
+          {/if}
+        {/if}
+      </div>
+      {#if saveNotice && !savingToLibrary}<p class="notice success" role="status">{saveNotice}</p>{/if}
+      {#if store.activeSurface.shape_only}
+        <p class="lineage">This copy has the saved layout only. Its modules start empty, because the saved content stays where it was saved.</p>
       {/if}
-      {#if store.activeSurface.modules.length > 0}
+      {#if store.activeSurface.seeded_from_name}
+        <p class="lineage">Started from the library entry <strong>{store.activeSurface.seeded_from_name}</strong>. Edits here do not change the entry.</p>
+      {/if}
+      {#if savingToLibrary}
+        <form
+          class="save-form"
+          aria-label="Save to the library"
+          onsubmit={(event) => {
+            event.preventDefault();
+            void saveToLibrary();
+          }}
+        >
+          <label class="stack"><span>Name</span><input class="input" aria-label="Library name" bind:value={saveName} /></label>
+          <label class="stack"><span>Description</span><textarea class="input" aria-label="Library description" rows="3" bind:value={saveDescription}></textarea></label>
+          <label class="stack"><span>Tags, separated by commas</span><input class="input" aria-label="Library tags" bind:value={saveTags} /></label>
+          <p class="hint">Sessions in the same topic get the content. Sessions elsewhere get the layout with empty modules. Notes stay with this session.</p>
+          <div class="row">
+            <button type="submit" class="btn small primary" disabled={!saveName.trim() || !saveDescription.trim()}>Save</button>
+            <button type="button" class="btn small quiet" onclick={() => (savingToLibrary = false)}>Cancel</button>
+          </div>
+        </form>
+      {/if}
+      {#if moduleError}
+        <p class="notice error" role="alert">{moduleError}</p>
+      {/if}
+      {#if store.activeSurface.modules.length > 1}
         <nav class="module-nav" aria-label="Modules">
-          <span class="nav-label">Modules</span>
           {#each store.activeSurface.modules as module, index (module.id)}
             <a href={`#surface-module-${module.id}`}>{moduleLabel(module, index)}</a>
           {/each}
@@ -481,11 +513,11 @@
       {/if}
       {#if editingModuleId !== null && !store.activeSurface.modules.some((candidate) => candidate.id === editingModuleId)}
         <article class="module orphaned-draft" aria-label="Draft of a removed module">
-          <p>The module you were editing was removed. Your draft:</p>
-          <textarea bind:value={editingSource} rows="8"></textarea>
-          <div class="module-actions">
-            <button onclick={() => void appendDraft()}>Add it as a new module</button>
-            <button onclick={stopEditing}>Discard the draft</button>
+          <p class="notice warning">The module you were editing has been removed. Your draft is below.</p>
+          <textarea class="input mono" bind:value={editingSource} rows="8"></textarea>
+          <div class="module-actions shown">
+            <button type="button" class="btn small" onclick={() => void appendDraft()}>Add it as a new module</button>
+            <button type="button" class="btn small quiet" onclick={stopEditing}>Discard the draft</button>
           </div>
         </article>
       {/if}
@@ -494,57 +526,58 @@
         <article class="module" id={`surface-module-${module.id}`} data-kind={module.kind}>
           {#if module.delivery}
             <p class="module-delivery">
-              {deliveredBy(module.delivery)} at
+              {deliveredBy(module.delivery)},
               <time datetime={module.delivery.delivered_at}>{new Date(module.delivery.delivered_at).toLocaleString()}</time>
             </p>
           {/if}
           {#if editingModuleId === module.id}
             {#if staleModule}
               <div class="stale-notice" role="alert">
-                <p>This module changed while you were editing it. It now reads:</p>
+                <p class="notice warning">This module changed while you were editing it. It now reads:</p>
                 <!-- eslint-disable-next-line svelte/no-at-html-tags — sanitised above -->
-                <div class="module-content riso-tables">{@html renderDocument(staleModule.source)}</div>
-                <div class="module-actions">
-                  <button onclick={replaceAnyway}>Replace it with my edit</button>
-                  <button onclick={stopEditing}>Keep the current version</button>
+                <div class="module-content prose-tables">{@html renderDocument(staleModule.source)}</div>
+                <div class="module-actions shown">
+                  <button type="button" class="btn small" onclick={replaceAnyway}>Replace it with my edit</button>
+                  <button type="button" class="btn small quiet" onclick={stopEditing}>Keep the current version</button>
                 </div>
               </div>
             {/if}
-            <textarea bind:value={editingSource} rows="8"></textarea>
-            <div class="module-actions">
+            <textarea class="input mono" aria-label="Module source, in Markdown" bind:value={editingSource} rows="10"></textarea>
+            <div class="module-actions shown">
               {#if !staleModule}
-                <button onclick={() => void saveEdit()}>Save</button>
+                <button type="button" class="btn small primary" onclick={() => void saveEdit()}>Save</button>
               {/if}
-              <button onclick={stopEditing}>Cancel</button>
+              <button type="button" class="btn small quiet" onclick={stopEditing}>Cancel</button>
             </div>
           {:else if module.kind === "document"}
-            <!-- eslint-disable-next-line svelte/no-at-html-tags — sanitised above -->
-            <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events — native checkboxes supply keyboard activation -->
-            <div class="module-content riso-tables" onclick={(event) => void toggleChecklist(event, module)}>{@html renderChecklist(module.source)}</div>
+            {#if module.source.trim()}
+              <!-- eslint-disable-next-line svelte/no-at-html-tags — sanitised above -->
+              <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events — native checkboxes supply keyboard activation -->
+              <div class="module-content prose-tables" onclick={(event) => void toggleChecklist(event, module)}>{@html renderChecklist(module.source)}</div>
+            {:else}
+              <p class="module-empty">This module is empty.</p>
+            {/if}
             <div class="module-actions">
-              <button onclick={() => startEditing(module)}>
-                Edit
-              </button>
-              <button onclick={() => startAnnotating(module.id)}>
-                Add note
-              </button>
+              <button type="button" class="btn small quiet" onclick={() => startEditing(module)}><Icon name="edit" /><span>Edit</span></button>
+              <button type="button" class="btn small quiet" onclick={() => startAnnotating(module.id)}>Add note</button>
+              <span class="spacer"></span>
               <button
+                type="button"
+                class="icon-btn up"
                 aria-label="Move module up"
+                title="Move up"
                 disabled={index === 0}
                 onclick={() => void moveModule(module.id, index - 1)}
-              >
-                Move up
-              </button>
+              ><Icon name="chevron-down" /></button>
               <button
+                type="button"
+                class="icon-btn"
                 aria-label="Move module down"
+                title="Move down"
                 disabled={index === store.activeSurface.modules.length - 1}
                 onclick={() => void moveModule(module.id, index + 1)}
-              >
-                Move down
-              </button>
-              <button aria-label="Delete module" onclick={() => void removeModule(module.id)}>
-                Delete
-              </button>
+              ><Icon name="chevron-down" /></button>
+              <button type="button" class="icon-btn" aria-label="Delete module" title="Delete" onclick={() => void removeModule(module.id)}><Icon name="trash" /></button>
             </div>
           {/if}
 
@@ -562,9 +595,9 @@
                         void saveAnnotationEdit(annotation.tags);
                       }}
                     >
-                      <input aria-label="Note text" bind:value={editingAnnotationBody} />
-                      <button type="submit">Save</button>
-                      <button type="button" onclick={() => (editingAnnotationId = null)}>Cancel</button>
+                      <input class="input" aria-label="Note text" bind:value={editingAnnotationBody} />
+                      <button type="submit" class="btn small primary">Save</button>
+                      <button type="button" class="btn small quiet" onclick={() => (editingAnnotationId = null)}>Cancel</button>
                     </form>
                   {:else}
                     <!-- Notes are other parties' words: sanitised like module
@@ -574,25 +607,25 @@
                       >{@html renderDocument(annotation.body)}</span
                     >
                     {#each annotation.tags as tag (tag)}
-                      <span class="annotation-tag">{tag}</span>
+                      <span class="tag annotation-tag">{tag}</span>
                     {/each}
-                    <button
-                      class="annotation-edit"
-                      onclick={() => startEditingAnnotation(annotation.id, annotation.body)}
-                    >
-                      Edit
-                    </button>
-                    <button onclick={() => void resolveNote(annotation.id)}>Resolve</button>
-                    <button
-                      class="annotation-remove"
-                      onclick={() =>
-                        void store.removeAnnotation(
-                          store.activeSurface!.id,
-                          annotation.id,
-                        )}
-                    >
-                      Remove
-                    </button>
+                    <span class="annotation-actions">
+                      <button
+                        type="button"
+                        class="text-btn annotation-edit"
+                        onclick={() => startEditingAnnotation(annotation.id, annotation.body)}
+                      >Edit</button>
+                      <button type="button" class="text-btn" title="Mark this note as dealt with" onclick={() => void resolveNote(annotation.id)}>Resolve</button>
+                      <button
+                        type="button"
+                        class="text-btn annotation-remove"
+                        onclick={() =>
+                          void store.removeAnnotation(
+                            store.activeSurface!.id,
+                            annotation.id,
+                          )}
+                      >Remove</button>
+                    </span>
                   {/if}
                 </li>
               {/each}
@@ -607,257 +640,340 @@
                 void saveAnnotation();
               }}
             >
+              <!-- svelte-ignore a11y_autofocus -->
               <input
+                class="input"
+                aria-label="Note on this module"
                 placeholder="Note on this module"
                 bind:value={annotationBody}
+                autofocus
               />
-              <button type="submit">Save note</button>
-              <button type="button" onclick={() => (annotatingModuleId = null)}>
-                Cancel
-              </button>
+              <button type="submit" class="btn small primary" disabled={!annotationBody.trim()}>Save note</button>
+              <button type="button" class="btn small quiet" onclick={() => (annotatingModuleId = null)}>Cancel</button>
             </form>
           {/if}
         </article>
       {/each}
-      <button class="append" onclick={() => void appendModule()}>
-        Add module
-      </button>
-    {:else}
-      <p class="empty">Open a surface, or create one — agents can write here too. A surface belongs to this session; save it to the library to use it elsewhere.</p>
+      <button type="button" class="btn small quiet append" onclick={() => void appendModule()}><Icon name="plus" size={0.75} /><span>Add module</span></button>
+    {:else if store.surfaces.length > 0}
+      <p class="empty">Choose a surface above to open it.</p>
     {/if}
   </section>
 </div>
 
 <style>
-  .save-form label {
-    flex: 1 1 16rem;
-  }
-
-  .surfaces {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    align-content: start;
-    padding: var(--topic-4);
-    gap: 16px;
-    min-width: 0;
-    height: 100%;
-    overflow: auto;
-  }
-
-  /* Phone-sized panes grow with their content in the stacked workspace. */
-  @media (max-width: 720px) {
-    .surfaces {
-      height: auto;
-    }
-  }
-
-  aside ul {
-    list-style: none;
-    padding: 0;
-    margin: 8px 0;
+  .pane {
     display: flex;
-    flex-wrap: wrap;
-    gap: var(--topic-2);
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
   }
 
-  aside button.active {
-    background: var(--ink);
-    color: var(--paper);
+  .pane-head {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    min-height: 3.5rem;
+    padding: var(--space-2) var(--space-4);
+    border-bottom: var(--border);
+  }
+
+  h2 {
+    flex: 1;
+    font-size: var(--font-body-lg);
     font-weight: 600;
   }
 
-  aside .none {
-    color: var(--ink-soft);
-    font-size: 0.9em;
+  .surface-list {
+    flex: none;
+    border-bottom: var(--border);
+    overflow-x: auto;
   }
 
-  .library-link {
-    margin-top: var(--topic-2);
-  }
-
-  section,
-  aside {
-    min-width: 0;
-  }
-
-  aside form,
-  section > form {
+  .surface-list ul {
     display: flex;
-    align-items: end;
-    flex-wrap: wrap;
-    gap: var(--topic-2);
+    list-style: none;
+    padding: 0 var(--space-3);
   }
 
-  label {
-    display: flex;
-    flex-direction: column;
-    gap: var(--topic-1);
-    min-width: 0;
+  .surface-list:has(li) ul {
+    min-height: 2.5rem;
+  }
+
+  .surface-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+    height: 2.5rem;
+    max-width: 14rem;
+    padding: 0 var(--space-3);
+    color: var(--ink-mute);
     font-size: var(--font-body-sm);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    box-shadow: inset 0 -2px 0 transparent;
+    transition: color 0.15s, box-shadow 0.15s;
   }
 
-  button {
-    border: var(--border);
-    background: var(--paper);
+  .surface-tab:hover {
     color: var(--ink);
-    padding: 6px 12px;
-    font-family: var(--font-display);
-    font-size: var(--font-body-md);
-    text-transform: uppercase;
   }
 
-  button:hover:not(:disabled) {
-    background: var(--ink);
-    color: var(--paper);
+  .surface-tab[aria-current="page"] {
+    color: var(--ink);
+    font-weight: 500;
+    box-shadow: inset 0 -2px 0 var(--accent);
   }
 
-  button:disabled {
-    opacity: 0.4;
-    cursor: not-allowed;
+  .create,
+  .save-form {
+    display: grid;
+    gap: var(--space-3);
+    padding: var(--space-4);
+    border-bottom: var(--border);
   }
 
-  input,
-  select,
-  textarea {
-    max-width: 100%;
+  .save-form {
+    padding-inline: 0;
+  }
+
+  .create-lead,
+  .hint,
+  .lineage,
+  .empty,
+  .module-empty {
+    color: var(--ink-mute);
+    font-size: var(--font-body-sm);
+    max-width: var(--measure);
+  }
+
+  .stack {
+    display: grid;
+    gap: var(--space-1);
+    color: var(--ink-soft);
+    font-size: var(--font-label-md);
+  }
+
+  .row {
+    display: flex;
+    gap: var(--space-2);
+  }
+
+  .surface {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: var(--space-4) var(--space-4) var(--space-6);
+  }
+
+  .surface-head,
+  .rename {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    flex-wrap: wrap;
+  }
+
+  .rename {
+    flex: 1;
+  }
+
+  .rename input {
+    flex: 1;
+    min-width: 8rem;
+    width: auto;
+  }
+
+  h3 {
+    flex: 1;
     min-width: 0;
-    border: var(--border);
-    background: var(--paper);
-    color: var(--ink);
-    padding: 6px 8px;
-    font: inherit;
+    font-size: var(--font-title-3);
+    overflow-wrap: anywhere;
   }
 
-  button:focus-visible,
-  input:focus-visible,
-  select:focus-visible,
-  textarea:focus-visible,
-  .module-nav a:focus-visible {
-    outline: 2px solid var(--ink);
-    outline-offset: 2px;
+  .lineage,
+  .surface :global(.notice) {
+    margin-top: var(--space-3);
   }
 
   .module-nav {
-    position: sticky;
-    top: 0;
-    z-index: 1;
     display: flex;
-    align-items: baseline;
     flex-wrap: wrap;
-    gap: var(--topic-2) var(--topic-3);
-    padding: var(--topic-2) 0;
-    border-block: var(--rule);
-    background: var(--paper);
-  }
-
-  .nav-label {
-    font-family: var(--font-mono);
-    font-size: var(--font-label-sm);
-    text-transform: uppercase;
-    color: var(--ink-soft);
+    gap: var(--space-1) var(--space-3);
+    margin-top: var(--space-4);
+    padding-bottom: var(--space-3);
+    border-bottom: var(--border);
+    font-size: var(--font-label-md);
   }
 
   .module-nav a {
-    color: var(--ink);
-    overflow-wrap: anywhere;
+    color: var(--ink-mute);
+  }
+
+  .module-nav a:hover {
+    color: var(--accent-text);
   }
 
   .module {
-    min-width: 0;
+    padding: var(--space-4) 0 var(--space-3);
+    border-bottom: var(--border);
+    scroll-margin-top: var(--space-4);
+  }
+
+  .module-delivery {
+    margin-bottom: var(--space-2);
+    color: var(--ink-mute);
+    font-family: var(--font-mono);
+    font-size: var(--font-label-sm);
+  }
+
+  .module-content {
+    font-size: var(--font-body-md);
+    line-height: 1.6;
     overflow-wrap: anywhere;
-    scroll-margin-top: 6rem;
-    border-left: 3px solid var(--ink);
-    padding: 8px 0 8px 12px;
-    margin: 12px 0;
+  }
+
+  .module-content :global(:is(h1, h2, h3, h4)) {
+    margin: 1.1em 0 0.4em;
+    font-size: var(--font-body-lg);
+  }
+
+  .module-content :global(h1) {
+    font-size: var(--font-title-3);
+  }
+
+  .module-content :global(:is(h1, h2, h3, h4):first-child) {
+    margin-top: 0;
+  }
+
+  .module-content :global(:is(p, ul, ol, pre, blockquote)) {
+    margin: 0.6em 0;
+  }
+
+  .module-content :global(:is(ul, ol)) {
+    padding-left: 1.4em;
+  }
+
+  .module-content :global(li:has(> input[type="checkbox"])) {
+    list-style: none;
+    margin-left: -1.4em;
+  }
+
+  .module-content :global(input[type="checkbox"]) {
+    margin-right: 0.5em;
+    accent-color: var(--accent);
+  }
+
+  .module-content :global(pre) {
+    padding: var(--space-3);
+    border: var(--border);
+    border-radius: var(--radius);
+    background: var(--code-bg);
+    overflow-x: auto;
+    font-size: var(--font-body-sm);
+  }
+
+  .module-content :global(code) {
+    font-family: var(--font-mono);
+    font-size: 0.92em;
+  }
+
+  .module-content :global(blockquote) {
+    padding-left: var(--space-3);
+    border-left: 2px solid var(--rule-strong);
+    color: var(--ink-soft);
+  }
+
+  /* A module's actions stay out of the way until the module has the pointer or the focus. */
+  .module-actions {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
+    margin-top: var(--space-2);
+    opacity: 0.45;
+    transition: opacity 0.15s;
+  }
+
+  .module:hover .module-actions,
+  .module:focus-within .module-actions,
+  .module-actions.shown {
+    opacity: 1;
+  }
+
+  .spacer {
+    flex: 1;
+  }
+
+  .up :global(svg) {
+    rotate: 180deg;
   }
 
   .module textarea {
-    width: 100%;
-    font-family: var(--font-mono);
-  }
-
-  .module-actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    margin-top: 4px;
+    margin-top: var(--space-2);
+    min-height: 10rem;
+    resize: vertical;
   }
 
   .stale-notice {
-    border-left: 3px solid var(--ink-orange);
-    padding: 4px 0 4px 8px;
-    margin-bottom: 8px;
-  }
-
-  .module-error {
-    color: var(--ink-orange);
-    font-family: var(--font-mono);
-    font-size: 0.9em;
-    margin: 8px 0;
+    margin-bottom: var(--space-3);
+    padding-bottom: var(--space-3);
+    border-bottom: var(--border);
   }
 
   .annotations {
+    display: grid;
+    gap: var(--space-2);
+    margin-top: var(--space-3);
+    padding-left: var(--space-3);
+    border-left: 2px solid var(--rule-strong);
     list-style: none;
-    padding: 0;
-    margin: 8px 0 0;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    font-size: 0.9em;
+    font-size: var(--font-body-sm);
   }
 
   .annotations li {
     display: flex;
-    flex-wrap: wrap;
     align-items: baseline;
-    gap: 8px;
-    border-left: 2px solid var(--ink-soft);
-    padding-left: 8px;
+    flex-wrap: wrap;
+    gap: var(--space-1) var(--space-2);
   }
 
   .annotation-author {
-    color: var(--ink-soft);
-    font-weight: 600;
+    color: var(--ink-mute);
+    font-family: var(--font-mono);
+    font-size: var(--font-label-sm);
   }
 
-  .annotation-tag {
-    color: var(--ink-soft);
-    font-family: var(--font-mono);
+  .annotation-body {
+    flex: 1;
+    min-width: 10rem;
+  }
+
+  .annotation-body :global(p) {
+    display: inline;
+  }
+
+  .annotation-actions {
+    display: inline-flex;
+    gap: var(--space-2);
   }
 
   .annotation-form {
     display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    margin-top: 8px;
+    align-items: center;
+    flex: 1;
+    gap: var(--space-2);
+    margin-top: var(--space-2);
   }
 
-  .lineage {
-    color: var(--ink-soft);
-    font-size: 0.9em;
-    margin: 0 0 8px;
+  .annotation-form input {
+    flex: 1;
+    width: auto;
+    min-width: 8rem;
   }
 
-  .surface-actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    align-items: baseline;
-    margin: var(--topic-2) 0 var(--topic-3);
-  }
-
-  .save-form {
-    display: flex;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .save-notice {
-    color: var(--ink-soft);
-    font-size: 0.9em;
-  }
-
-  .empty {
-    color: var(--ink-soft);
+  .append {
+    margin-top: var(--space-4);
   }
 </style>

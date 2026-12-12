@@ -495,3 +495,30 @@ it("fetches a running turn's record again until the turn ends, and once after", 
     vi.useRealTimers();
   }
 });
+
+it("takes the keyboard as it opens and closes on Escape", async () => {
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report: recordedRequest(), running: false, isolation: null });
+  const onClose = vi.fn();
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "recorded-turn", onClose } });
+  await vi.waitFor(() => expect(document.querySelector("table.elements")).not.toBeNull());
+  const panel = document.querySelector<HTMLElement>('aside[aria-label="Turn context"]')!;
+  expect(document.activeElement).toBe(panel);
+
+  panel.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  expect(onClose).not.toHaveBeenCalled();
+  panel.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  expect(onClose).toHaveBeenCalledTimes(1);
+});
+
+it("reads a divergence recorded as a pair, and shows any other shape as recorded", async () => {
+  const report = recordedRequest();
+  const request = report.provider_visible.requests![0].request as Record<string, unknown>;
+  request.divergences = [["vendor_tool_material", "Swage sends its own tools"], { unexpected: 7 }];
+  vi.mocked(fetchTurnContext).mockResolvedValue({ report, running: false, isolation: null });
+  component = mount(TurnContextInspector, { target: document.body, props: { turnId: "recorded-turn", onClose: () => {} } });
+  await vi.waitFor(() => expect(document.querySelector('[aria-label="Request divergences"]')).not.toBeNull());
+  const items = [...document.querySelectorAll('[aria-label="Request divergences"] li')];
+  expect(items[0].querySelector("code")?.textContent).toBe("vendor_tool_material");
+  expect(items[0].textContent).toContain("Swage sends its own tools");
+  expect(items[1].querySelector("pre")?.textContent).toContain('"unexpected": 7');
+});

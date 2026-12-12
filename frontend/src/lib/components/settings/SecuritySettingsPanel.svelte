@@ -128,13 +128,13 @@
   }
 </script>
 
-<section aria-label="Security settings">
-  <h2>Security checks</h2>
-  <p>Every shipped check is on by default. Saved changes apply to the next turn without a restart. Relaxations are recorded in the audit trail.</p>
-  {#if loadError}<p role="alert">{loadError}</p>{/if}
-  {#if saveError}<p role="alert">{saveError}</p>{/if}
+<section class="settings-group" aria-label="Security settings">
+  <div class="settings-group-head"><h2>In force now</h2></div>
+  <p class="settings-group-lead">Every check Swage ships with is on unless it is relaxed here. A saved change applies from the next turn, with no restart, and relaxing a check is recorded in the audit trail.</p>
+  {#if loadError}<p class="notice error" role="alert"><span>{loadError}</span></p>{/if}
+  {#if saveError}<p class="notice error" role="alert"><span>{saveError}</span></p>{/if}
   {#if security}
-    <div aria-label="Effective security checks">
+    <div class="in-force" aria-label="Effective security checks">
       <p>New sessions start: {PRESET_LABELS[security.effective.permission_preset]}</p>
       <p>{labels.sandbox_enabled}{security.effective.sandbox_enabled && security.effective.permission_preset === "unrestricted" ? " for new sessions" : ""}: {security.effective.sandbox_enabled && security.effective.permission_preset !== "unrestricted" ? "On" : "Off"}</p>
       <p>Sandbox network: {NETWORK_LABELS[security.effective.sandbox_network]}</p>
@@ -146,63 +146,98 @@
       <p>Access gate: {security.effective.access_gate}{topicId ? " (install setting)" : ""}</p>
       {#if security.effective.questions_skipped}<p>Questions: skipped (dangerously_skip_permissions)</p>{/if}
     </div>
-    <div aria-label="Relaxed checks">
+    <div class="relaxed" aria-label="Relaxed checks">
       {#each security.relaxed as entry (entry.check)}
-        <p><strong>{CHECK_LABELS[entry.check]} — {relaxedBy(entry)}</strong><br />{entry.detail}</p>
-      {:else}<p>Every shipped check is in force for {scopeLabel}.</p>{/each}
+        <p class="notice warning"><span><strong>{CHECK_LABELS[entry.check]} — {relaxedBy(entry)}</strong><br />{entry.detail}</span></p>
+      {:else}<p class="notice success"><span>Every shipped check is in force for {scopeLabel}.</span></p>{/each}
     </div>
     <form onsubmit={(event) => { event.preventDefault(); void save(); }}>
       <fieldset disabled={busy}>
-        <label>{labels.permission_preset}
-          <select aria-label={`Preset new sessions start under in ${scopeLabel}`} bind:value={presetDefault} onchange={() => edited.add("permission_preset")}>
-            <option value="inherit">{topicId ? "Follow the install" : "Use shipped default (workspace)"}</option>
-            {#each Object.entries(PRESET_LABELS) as [value, label] (value)}
-              <option {value}>{label}</option>
-            {/each}
-          </select>
-        </label>
-        <label>{labels.sandbox_enabled}
-          <select aria-label={`Sandbox for ${scopeLabel}`} bind:value={sandbox} onchange={() => edited.add("sandbox_enabled")}>
-            <option value="inherit">{topicId ? "Follow the install" : "Use shipped default"}</option>
-            <option value="on">On</option><option value="off">Off (relaxed)</option>
-          </select>
-        </label>
-        <label>{labels.sandbox_network}
-          <select aria-label={`Sandbox network for ${scopeLabel}`} bind:value={network} onchange={() => edited.add("sandbox_network")}>
-            <option value="inherit">{topicId ? "Follow the install" : "Use shipped default"}</option>
-            <option value="open">{NETWORK_LABELS.open}</option><option value="none">{NETWORK_LABELS.none}</option>
-            {#if network === "proxy"}<option value="proxy">{NETWORK_LABELS.proxy}</option>{/if}
-          </select>
-        </label>
-        <label>{labels.require_approval}
-          <select aria-label={`Approval prompts for ${scopeLabel}`} bind:value={approvalMode} onchange={() => edited.add("require_approval")}>
-            <option value="inherit">{topicId ? "Follow the install" : "Use shipped default"}</option>
-            <option value="own">{topicId ? "This topic's own list" : "The install's own list"}</option>
-          </select>
-        </label>
-        {#if approvalMode === "own"}
-          <ApprovalToolPicker tools={security.available_tools} entries={approvals} onChange={(entries) => { approvals = entries; edited.add("require_approval"); }} />
-        {/if}
-        {#if !topicId}
-          <label>{labels.access_gate}
-            <select aria-label="Access gate for the install" bind:value={access} onchange={() => edited.add("access_gate")}>
-              <option value="inherit">Use shipped default</option><option value="token">Require token</option>
-              <option value="warn">Warn (relaxed)</option><option value="off">Off (relaxed)</option>
+        <div class="settings-group-head"><h2>Change the checks</h2></div>
+        <div class="setting">
+          <label class="setting-text" for="security-preset">{labels.permission_preset}</label>
+          <div class="setting-control">
+            <select id="security-preset" class="input" aria-label={`Preset new sessions start under in ${scopeLabel}`} bind:value={presetDefault} onchange={() => edited.add("permission_preset")}>
+              <option value="inherit">{topicId ? "Follow the install" : "Use shipped default (workspace)"}</option>
+              {#each Object.entries(PRESET_LABELS) as [value, label] (value)}
+                <option {value}>{label}</option>
+              {/each}
             </select>
-          </label>
+          </div>
+        </div>
+        <div class="setting">
+          <label class="setting-text" for="security-sandbox">{labels.sandbox_enabled}</label>
+          <div class="setting-control">
+            <select id="security-sandbox" class="input" aria-label={`Sandbox for ${scopeLabel}`} bind:value={sandbox} onchange={() => edited.add("sandbox_enabled")}>
+              <option value="inherit">{topicId ? "Follow the install" : "Use shipped default"}</option>
+              <option value="on">On</option><option value="off">Off (relaxed)</option>
+            </select>
+          </div>
+        </div>
+        <div class="setting">
+          <label class="setting-text" for="security-network">{labels.sandbox_network}</label>
+          <div class="setting-control">
+            <select id="security-network" class="input" aria-label={`Sandbox network for ${scopeLabel}`} bind:value={network} onchange={() => edited.add("sandbox_network")}>
+              <option value="inherit">{topicId ? "Follow the install" : "Use shipped default"}</option>
+              <option value="open">{NETWORK_LABELS.open}</option><option value="none">{NETWORK_LABELS.none}</option>
+              {#if network === "proxy"}<option value="proxy">{NETWORK_LABELS.proxy}</option>{/if}
+            </select>
+          </div>
+        </div>
+        <div class="setting" class:stacked={approvalMode === "own"}>
+          <label class="setting-text" for="security-approvals">{labels.require_approval}</label>
+          <div class="setting-control stack">
+            <select id="security-approvals" class="input" aria-label={`Approval prompts for ${scopeLabel}`} bind:value={approvalMode} onchange={() => edited.add("require_approval")}>
+              <option value="inherit">{topicId ? "Follow the install" : "Use shipped default"}</option>
+              <option value="own">{topicId ? "This topic's own list" : "The install's own list"}</option>
+            </select>
+            {#if approvalMode === "own"}
+              <ApprovalToolPicker tools={security.available_tools} entries={approvals} onChange={(entries) => { approvals = entries; edited.add("require_approval"); }} />
+            {/if}
+          </div>
+        </div>
+        {#if !topicId}
+          <div class="setting">
+            <label class="setting-text" for="security-access">{labels.access_gate}</label>
+            <div class="setting-control">
+              <select id="security-access" class="input" aria-label="Access gate for the install" bind:value={access} onchange={() => edited.add("access_gate")}>
+                <option value="inherit">Use shipped default</option><option value="token">Require token</option>
+                <option value="warn">Warn (relaxed)</option><option value="off">Off (relaxed)</option>
+              </select>
+            </div>
+          </div>
         {/if}
-        <button type="submit">{busy ? "Saving…" : "Save security settings"}</button>
+        <button type="submit" class="btn primary reactive">{busy ? "Saving…" : "Save security settings"}</button>
       </fieldset>
     </form>
-    {#if notice}<p role="status">{notice}</p>{/if}
-  {:else if !loadError}<p>Loading…</p>{/if}
+    {#if notice}<p class="notice success" role="status"><span>{notice}</span></p>{/if}
+  {:else if !loadError}<p class="settings-empty" role="status">Loading…</p>{/if}
 </section>
 
 <RememberedAnswers {topicId} />
 
 <style>
-  section, fieldset { display: grid; gap: 1rem; }
-  fieldset { border: 0; padding: 0; }
-  label { display: grid; gap: 0.25rem; }
-  select, button { color: var(--ink); background: var(--paper); border: 1px solid var(--rule); padding: 0.5rem; }
+  .in-force {
+    display: grid;
+    gap: 0.3rem;
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
+  }
+
+  .relaxed {
+    display: grid;
+    gap: var(--space-2);
+    margin: var(--space-3) 0 var(--space-5);
+  }
+
+  fieldset {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    border: 0;
+  }
+
+  fieldset > .btn {
+    justify-self: start;
+    margin-top: var(--space-4);
+  }
 </style>

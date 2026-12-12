@@ -1,23 +1,50 @@
 // @vitest-environment jsdom
 /**
- * The conversation channel's thread controls: the switcher that lists the
- * root thread and every branch, the abandon control on an active branch,
- * and the composer giving way to a notice on an abandoned one, where a
- * waiting question is still shown; and a turn
- * blocked on an approval showing its card pinned in view.
+ * The session header, draft topic controls, and thread controls, including
+ * what the channel shows while a message or approval is waiting.
  */
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { flushSync, mount, unmount } from "svelte";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { flushSync, mount, unmount, type ComponentProps } from "svelte";
 
 import ConversationChannel from "../components/ConversationChannel.svelte";
+import { conversationPath } from "../router";
 import type { ConnectionStore } from "../stores/connection";
 import type { ConversationStore } from "../stores/conversations";
 import { createStreamingStore, type StreamingStore } from "../stores/streaming";
-import type { ConversationBranch } from "../types";
+import type { ConversationBranch, Topic } from "../types";
 import { makeConversationDetail, makeConversationSummary } from "./fixtures/conversations";
 import { makeAgentDefinition } from "./fixtures/agent-definitions";
 
 type MountedComponent = ReturnType<typeof mount>;
+type ChannelOptions = Partial<Omit<
+  ComponentProps<typeof ConversationChannel>,
+  "conversationStore" | "streamingStore"
+>>;
+
+vi.mock("../protocol/client", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../protocol/client")>(),
+  getPermissionPreset: async () => ({ status: "current", preset: "workspace" }),
+  listReplyControls: async () => ({ controls: [] }),
+}));
+
+beforeEach(() => {
+  // The approval overlay measures its height via a Svelte dimension binding.
+  vi.stubGlobal("ResizeObserver", class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  });
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+function buttonWithText(label: string): HTMLButtonElement | undefined {
+  return Array.from(document.querySelectorAll("button"))
+    .find((button) => button.textContent?.trim() === label);
+}
 
 function makeBranch(overrides: Partial<ConversationBranch> = {}): ConversationBranch {
   return {
@@ -88,6 +115,7 @@ function makeConnectionStore(): ConnectionStore {
 function mountChannel(
   conversationStore: ConversationStore,
   streamingStore: StreamingStore = createStreamingStore(),
+  options: ChannelOptions = {},
 ): MountedComponent {
   const component = mount(ConversationChannel, {
     target: document.body,
@@ -97,6 +125,7 @@ function mountChannel(
       streamingStore,
       onRetry: () => {},
       selectedAgentId: "",
+      ...options,
     },
   });
   // The switcher's selection follows the store through an effect; settle
@@ -163,7 +192,8 @@ describe("ConversationChannel thread controls", () => {
 
   it("returns the switcher to the thread in view when switching fails", async () => {
     const store = makeConversationStore([makeBranch()], null);
-    store.selectThread.mockRejectedValueOnce(new Error("conversation is gone"));
+    const error = new Error("conversation is gone");
+    store.selectThread.mockRejectedValueOnce(error);
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
     component = mountChannel(store);
 
@@ -172,10 +202,9 @@ describe("ConversationChannel thread controls", () => {
     switcher.dispatchEvent(new Event("change", { bubbles: true }));
     flushSync();
     expect(store.selectThread).toHaveBeenCalledWith("branch-1");
-    await vi.waitFor(() => expect(consoleError).toHaveBeenCalled());
+    await vi.waitFor(() => expect(consoleError).toHaveBeenCalledWith("Failed to switch thread:", error));
     flushSync();
     expect(switcher.value).toBe("");
-    consoleError.mockRestore();
   });
 
   it("offers to reread the selected thread when history could not be recovered and no rows are visible", () => {
@@ -184,10 +213,12 @@ describe("ConversationChannel thread controls", () => {
     });
     component = mountChannel(store);
 
-    expect(document.body.textContent).toContain("Could not recover the complete conversation");
-    expect(document.body.textContent).not.toContain("No messages");
-    const retry = Array.from(document.querySelectorAll("button"))
-      .find((button) => button.textContent?.trim() === "Retry reading thread");
+    const transcript = document.querySelector('[role="region"][aria-label="Conversation messages"]')!;
+    expect(transcript.querySelector('[role="status"] > span')?.textContent).toBe(
+      "Some of this session could not be read, so the messages and queued messages shown may be incomplete.",
+    );
+    expect(transcript.textContent).not.toContain("No messages yet");
+    const retry = buttonWithText("Read it again");
     expect(retry).toBeDefined();
     retry!.click();
     expect(store.selectThread).toHaveBeenCalledWith("branch-1");
@@ -201,23 +232,13 @@ describe("ConversationChannel thread controls", () => {
     expect(abandon).not.toBeNull();
     abandon!.click();
     expect(store.abandonActiveBranch).toHaveBeenCalledOnce();
-    expect(document.querySelector("textarea")).not.toBeNull();
+    expect(document.querySelector('textarea[aria-label="Message"]')).not.toBeNull();
   });
 
   it("withholds the abandon control while a turn is running on the branch", () => {
     const store = makeConversationStore([makeBranch()], "branch-1");
     const streamingStore = createStreamingStore({ conversationStore: store });
-    component = mount(ConversationChannel, {
-      target: document.body,
-      props: {
-        conversationStore: store,
-        connectionStore: makeConnectionStore(),
-        streamingStore,
-        onRetry: () => {},
-        selectedAgentId: "",
-      },
-    });
-    flushSync();
+    component = mountChannel(store, streamingStore);
     expect(document.querySelector('button[aria-label="Abandon branch"]')).not.toBeNull();
 
     streamingStore.startTurn("still thinking");
@@ -249,7 +270,7 @@ describe("ConversationChannel thread controls", () => {
     component = mountChannel(makeConversationStore([makeBranch({ state: "abandoned" })], "branch-1"));
 
     expect(document.querySelector('button[aria-label="Abandon branch"]')).toBeNull();
-    expect(document.querySelector("textarea")).toBeNull();
+    expect(document.querySelector('textarea[aria-label="Message"]')).toBeNull();
     expect(document.querySelector('[role="status"]')?.textContent).toContain("abandoned");
   });
 
@@ -271,7 +292,7 @@ describe("ConversationChannel thread controls", () => {
 
     expect(document.querySelector('[role="dialog"][aria-label="Approval required"]')?.textContent)
       .toContain("Plugin reply-notes asks to run tool: file_write");
-    expect(document.querySelector("textarea")).toBeNull();
+    expect(document.querySelector('textarea[aria-label="Message"]')).toBeNull();
   });
 });
 
@@ -285,7 +306,6 @@ describe("ConversationChannel pending approval", () => {
   });
 
   function blockTurnOnApproval(streamingStore: StreamingStore): void {
-    streamingStore.startTurn("Write the file in the sandbox");
     streamingStore.handleServerEvent({
       type: "approval_required",
       approval_id: "approval-1",
@@ -303,13 +323,164 @@ describe("ConversationChannel pending approval", () => {
   it("shows no empty generating bubble while the turn waits on the approval", () => {
     const conversationStore = makeConversationStore([], null);
     const streamingStore = createStreamingStore({ conversationStore });
-    blockTurnOnApproval(streamingStore);
     component = mountChannel(conversationStore, streamingStore);
+
+    flushSync(() => streamingStore.startTurn("Write the file in the sandbox"));
+    expect(document.querySelector('article[aria-label="Assistant message"] .cursor')).not.toBeNull();
+    flushSync(() => blockTurnOnApproval(streamingStore));
 
     const conversationId = conversationStore.activeConversation!.id;
     expect(streamingStore.streamFor?.(conversationId)?.isStreaming).toBe(true);
-    expect(document.querySelector(".message.assistant.streaming")).toBeNull();
+    expect(document.querySelector('[role="dialog"][aria-label="Approval required"]')?.textContent)
+      .toContain("Allow file_write?");
+    expect(document.querySelector('[aria-label="Conversation messages"] [aria-live="polite"]')?.textContent)
+      .toBe("Waiting for your answer");
+    expect(document.querySelector('article[aria-label="Assistant message"]')).toBeNull();
     expect(document.querySelector(".cursor")).toBeNull();
+  });
+});
+
+describe("ConversationChannel session header controls", () => {
+  const topic: Topic = {
+    id: "topic-1",
+    name: "Research",
+    slug: "research",
+    description: "",
+    created_at: "2026-04-07T12:00:00Z",
+  };
+  let component: MountedComponent | undefined;
+
+  afterEach(() => {
+    if (component) unmount(component);
+    component = undefined;
+    document.body.replaceChildren();
+  });
+
+  it("chooses a topic or the general scope before the first message", () => {
+    const onChooseDraftTopic = vi.fn();
+    const store = { ...makeConversationStore([], null), activeConversation: null };
+    component = mountChannel(store, undefined, { topics: [topic], onChooseDraftTopic });
+
+    expect(document.querySelector("h1")?.textContent).toBe("New session");
+    const label = Array.from(document.querySelectorAll("label")).find((label) => label.textContent === "Topic");
+    const select = label?.control;
+    expect(select).toBeInstanceOf(HTMLSelectElement);
+    const picker = select as HTMLSelectElement;
+    expect(picker.selectedOptions[0]?.textContent).toBe("General (no topic)");
+    expect(Array.from(picker.options, (option) => option.textContent)).toEqual(["General (no topic)", "Research"]);
+
+    picker.value = topic.id;
+    flushSync(() => picker.dispatchEvent(new Event("change", { bubbles: true })));
+    picker.value = "";
+    flushSync(() => picker.dispatchEvent(new Event("change", { bubbles: true })));
+    expect(onChooseDraftTopic.mock.calls).toEqual([[topic.id], [null]]);
+  });
+
+  it("keeps the draft topic name available after a failed creation and closes the form on retry", async () => {
+    const onCreateTopic = vi.fn<NonNullable<ChannelOptions["onCreateTopic"]>>()
+      .mockRejectedValueOnce(new Error("That topic name is taken."))
+      .mockResolvedValueOnce(undefined);
+    const store = { ...makeConversationStore([], null), activeConversation: null };
+    component = mountChannel(store, undefined, { currentTopic: topic, topics: [topic], onCreateTopic });
+
+    const newTopic = Array.from(document.querySelectorAll("option"))
+      .find((option) => option.textContent === "New topic…")!;
+    const picker = newTopic.closest("select")!;
+    picker.value = newTopic.value;
+    flushSync(() => picker.dispatchEvent(new Event("change", { bubbles: true })));
+    expect(picker.value).toBe(topic.id);
+
+    const label = Array.from(document.querySelectorAll("label"))
+      .find((label) => label.textContent === "Name the new topic");
+    const name = label?.control as HTMLInputElement;
+    expect(buttonWithText("Create topic")?.disabled).toBe(true);
+    name.value = "  Archive  ";
+    flushSync(() => name.dispatchEvent(new Event("input", { bubbles: true })));
+    flushSync(() => buttonWithText("Create topic")!.click());
+
+    await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent)
+      .toBe("That topic name is taken."));
+    expect(name.value).toBe("  Archive  ");
+    flushSync(() => buttonWithText("Create topic")!.click());
+
+    await vi.waitFor(() => expect(name.isConnected).toBe(false));
+    expect(onCreateTopic.mock.calls).toEqual([["Archive"], ["Archive"]]);
+  });
+
+  it("opens settings for the session’s topic from the header and the session actions", () => {
+    const onOpenTopicSettings = vi.fn();
+    component = mountChannel(makeConversationStore([], null), undefined, {
+      currentTopic: topic,
+      onOpenTopicSettings,
+    });
+    const actions = document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!;
+    flushSync(() => buttonWithText(topic.name)!.click());
+    expect(onOpenTopicSettings).toHaveBeenCalledTimes(1);
+
+    flushSync(() => actions.click());
+    expect(actions.getAttribute("aria-expanded")).toBe("true");
+    flushSync(() => buttonWithText("Topic settings")!.click());
+    expect(onOpenTopicSettings).toHaveBeenCalledTimes(2);
+    expect(actions.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("lets a person keep the session or confirm deletion after seeing the warning", async () => {
+    const deleteConversation = vi.fn(async (_id: string) => {});
+    const store = { ...makeConversationStore([], null), deleteConversation };
+    component = mountChannel(store);
+    const actions = document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!;
+    const openConfirmation = () => {
+      flushSync(() => actions.click());
+      flushSync(() => buttonWithText("Delete session…")!.click());
+    };
+
+    openConfirmation();
+    expect(document.body.textContent)
+      .toContain("Delete this session and everything in it? This cannot be undone.");
+    expect(deleteConversation).not.toHaveBeenCalled();
+    flushSync(() => buttonWithText("Keep it")!.click());
+    expect(deleteConversation).not.toHaveBeenCalled();
+    expect(buttonWithText("Delete session")).toBeUndefined();
+
+    openConfirmation();
+    flushSync(() => buttonWithText("Delete session")!.click());
+    expect(deleteConversation).toHaveBeenCalledExactlyOnceWith(store.activeConversation!.id);
+    await vi.waitFor(() => expect(actions.getAttribute("aria-expanded")).toBe("false"));
+  });
+
+  it.each([
+    { deleted: true, behaviour: "keeps the next session chosen by the deletion callback" },
+    { deleted: false, behaviour: "stays in the current session when the app reports a deletion failure" },
+  ])("$behaviour", async ({ deleted }) => {
+    const navigate = vi.fn();
+    const nextSession = conversationPath("conv-next");
+    const store = {
+      ...makeConversationStore([], null),
+      // App.svelte's deletion callback navigates on success and reports a
+      // failure globally before returning without throwing.
+      deleteConversation: async () => {
+        if (deleted) navigate(nextSession);
+      },
+    };
+    component = mountChannel(store, undefined, { onNavigate: navigate });
+
+    const actions = document.querySelector<HTMLButtonElement>('button[aria-label="Session actions"]')!;
+    flushSync(() => actions.click());
+    flushSync(() => buttonWithText("Delete session…")!.click());
+    flushSync(() => buttonWithText("Delete session")!.click());
+    await vi.waitFor(() => expect(actions.getAttribute("aria-expanded")).toBe("false"));
+
+    expect(navigate.mock.calls).toEqual(deleted ? [[nextSession]] : []);
+  });
+
+  it.each([false, true])("requests a surfaces toggle when the panel is open = %s", (surfacesOpen) => {
+    const onSetSurfacesOpen = vi.fn();
+    component = mountChannel(makeConversationStore([], null), undefined, { surfacesOpen, onSetSurfacesOpen });
+
+    const surfaces = buttonWithText("Surfaces");
+    expect(surfaces?.getAttribute("aria-pressed")).toBe(String(surfacesOpen));
+    surfaces!.click();
+    expect(onSetSurfacesOpen).toHaveBeenCalledExactlyOnceWith(!surfacesOpen);
   });
 });
 
@@ -326,14 +497,31 @@ describe("ConversationChannel session previews", () => {
     ["**Amber Cabinet** - **Size:** `120 × 60 cm`", "Amber Cabinet - Size: 120 × 60 cm"],
     ["## Ingredients\n\n| Name | ID |\n| --- | --- |\n| Lentils | 42 |", "Ingredients Name ID Lentils 42"],
     ["[Open child](swage://session/child-id)", "Open child"],
-  ])("shows the opening message as a plain selector label: %s", (source, expected) => {
+  ])("shows the opening message as a plain session heading: %s", (source, expected) => {
     const store = makeConversationStore([], null);
     const summary = makeConversationSummary({ id: store.activeConversation!.id, opening_message: source });
     component = mountChannel({ ...store, conversations: [summary] });
-    expect(document.querySelector('select[aria-label="Active conversation"] option')?.textContent).toBe(expected);
+    const heading = document.querySelector('section[aria-label="Session"] h1');
+    expect(heading?.textContent).toBe(expected);
+    expect(heading?.getAttribute("title")).toBe(expected);
+  });
+
+  it("uses the first person-authored message for an unlisted session’s heading", () => {
+    const store = makeConversationStore([], null);
+    const timestamp = "2026-04-07T12:00:00Z";
+    component = mountChannel({
+      ...store,
+      activeConversation: makeConversationDetail({
+        messages: [
+          { id: "msg-1", role: "assistant", content: "Ready for a request.", timestamp },
+          { id: "msg-2", role: "user", content: "Check the **inventory**", timestamp },
+          { id: "msg-3", role: "user", content: "Then update the list", timestamp },
+        ],
+      }),
+    });
+    expect(document.querySelector('section[aria-label="Session"] h1')?.textContent).toBe("Check the inventory");
   });
 });
-
 
 describe("ConversationChannel session agent identity", () => {
   let component: MountedComponent | undefined;
@@ -351,31 +539,18 @@ describe("ConversationChannel session agent identity", () => {
     ["platform-worker", "Workflow worker"],
   ])("shows the loaded session identity for %s instead of the creation default", (agentId, expected) => {
     const store = makeConversationStore([], null);
-    component = mount(ConversationChannel, {
-      target: document.body,
-      props: {
-        conversationStore: {
-          ...store,
-          activeConversation: makeConversationDetail({ agent_id: agentId, agent_display_name: expected }),
-        },
-        connectionStore: makeConnectionStore(),
-        streamingStore: createStreamingStore(),
-        onRetry: () => {},
-        selectedAgentId: "",
+    component = mountChannel(
+      { ...store, activeConversation: makeConversationDetail({ agent_id: agentId, agent_display_name: expected }) },
+      undefined,
+      {
         agentDefinitions: [
           makeAgentDefinition("gateway", "built_in", { display_name: "Swage default", is_builtin: true }),
           makeAgentDefinition("fixture-reader", "global", { display_name: "Fixture reader" }),
           makeAgentDefinition("same-id", "topic", { display_name: "First topic reader" }),
         ],
       },
-    });
-    flushSync();
+    );
 
-    const indicator = document.querySelector<HTMLElement>('.session-bar [aria-label="Session agent"], .session-bar select[aria-label="Agent"]');
-    expect(indicator).not.toBeNull();
-    const displayed = indicator instanceof HTMLSelectElement
-      ? indicator.selectedOptions[0]?.textContent
-      : indicator?.textContent;
-    expect(displayed).toBe(expected);
+    expect(document.querySelector('[aria-label="Session agent"]')?.textContent).toBe(expected);
   });
 });
