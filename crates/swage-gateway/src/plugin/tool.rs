@@ -189,7 +189,8 @@ impl Tool for PluginTool {
                     serialise_tool_context(ctx),
                 )
                 .with_app_state(gateway_ctx.app_state().cloned())
-                .with_questions(ctx.questions()),
+                .with_questions(ctx.questions())
+                .with_call_progress(ctx.call_progress().cloned()),
             )
         } else {
             None
@@ -292,13 +293,23 @@ impl PluginHost for GatewayPluginHost {
                 message: "this plugin was not granted 'tools'".to_owned(),
             });
         };
-        nested
-            .dispatch_tool(name, arguments)
-            .await
-            .map_err(|error| HostCallFailure {
-                name: "ToolError".to_owned(),
-                message: error.message,
-            })
+        // A host call can run on a task the invocation's end does not
+        // abort (a process plugin's), so the call is dropped here once the
+        // invocation stops: a Stop then cuts it short, and it settles with
+        // what it had done, rather than running on past its turn.
+        let stop = self.lifetime.execution_token();
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => Err(super::invocation::interrupted(
+                "the plugin call was interrupted",
+            )),
+            result = nested.dispatch_tool(name, arguments) => {
+                result.map_err(|error| HostCallFailure {
+                    name: "ToolError".to_owned(),
+                    message: error.message,
+                })
+            }
+        }
     }
 
     async fn complete(&self, request: Value) -> Result<Value, HostCallFailure> {
@@ -408,6 +419,137 @@ mod tests {
             .await
             .unwrap();
         (session.id, turn.id)
+    }
+
+    /// A plugin's host call can run on a task its invocation's end does not
+    /// abort, as a process plugin's does. A Stop that ends the invocation
+    /// still cuts the nested call short, which settles with what it had
+    /// done, and the plugin's own account names it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_invocation_cuts_its_nested_call_short_with_what_it_had_done() {
+        /// Reports what it did, then runs until dropped.
+        struct Reports(Arc<tokio::sync::Notify>);
+
+        #[async_trait]
+        impl Tool for Reports {
+            fn name(&self) -> &str {
+                "browser_act"
+            }
+            fn description(&self) -> &str {
+                "reports, then runs until stopped (test double)"
+            }
+            fn parameters(&self) -> Value {
+                serde_json::json!({ "type": "object" })
+            }
+            async fn execute(&self, _: Value, ctx: &dyn ToolContext) -> Result<Value, ToolError> {
+                ctx.call_progress()
+                    .expect("a nested call reports its progress")
+                    .report("clicked link \"Review destination\"");
+                self.0.notify_one();
+                std::future::pending().await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(SqliteStorage::in_memory().unwrap());
+        let (session_id, turn_id) = turn_in_a_session(&storage).await;
+        let state = AppState::new_with_config_root(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            Arc::clone(&storage) as Arc<dyn TopicStore>,
+            Arc::new(crate::test_support::MockProvider::new(Vec::new())),
+            swage_config::ResolvedConfig::default(),
+            ToolDispatcher::allow_all(Vec::new()),
+            None,
+            dir.path().to_path_buf(),
+        );
+        let started = Arc::new(tokio::sync::Notify::new());
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        let dispatcher = ToolDispatcher::allow_all(vec![
+            Arc::new(Reports(Arc::clone(&started))) as Arc<dyn Tool>
+        ])
+        .with_execution_strategy(Arc::new(GatewayExecutionStrategy::new(
+            None,
+            ws_tx.clone(),
+            None,
+            Arc::new(crate::secret::SecretManager::new(
+                Arc::clone(&storage) as Arc<dyn Storage>
+            )),
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            None,
+        )));
+        let mut ctx = MockToolContext::new("agent-a", session_id.to_string());
+        ctx.call_id = Some("call-plugin".into());
+        ctx.turn_id = Some(turn_id);
+        let parent = swage_tool::context::CallProgress::default();
+        let nested = NestedToolRuntime::new(
+            Arc::new(dispatcher),
+            ws_tx,
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            turn_id,
+            "call-plugin".into(),
+            serialise_tool_context(&ctx),
+        )
+        .with_call_progress(Some(parent.clone()));
+        let lifetime = Arc::new(
+            state
+                .plugin_invocations
+                .begin("probe", 1, Some(session_id))
+                .unwrap(),
+        );
+        let stop_on_drop = lifetime.cancel_on_drop();
+        let host = GatewayPluginHost {
+            nested: Some(nested),
+            state: state.clone(),
+            lifetime: Arc::clone(&lifetime),
+            completion_config: None,
+            caller: CompletionCaller {
+                kind: "tool",
+                name: "probe".into(),
+                turn_id: Some(turn_id),
+                parent_call_id: Some("call-plugin".into()),
+            },
+        };
+        // The host call runs on a task nothing aborts.
+        let call = tokio::spawn(async move {
+            host.call_tool("browser_act", serde_json::json!({ "action": "click" }))
+                .await
+        });
+        started.notified().await;
+        // The plugin's tool call is dropped by the Stop.
+        drop(stop_on_drop);
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(5), call)
+            .await
+            .expect("the host call ends with its invocation")
+            .unwrap();
+        let error = answered.expect_err("a stopped call is interrupted");
+        assert_eq!(error.name, "InterruptedError");
+        assert!(
+            parent
+                .nested_calls_settled(std::time::Duration::from_secs(5))
+                .await
+        );
+
+        let calls =
+            swage_storage::store::ToolCallStore::list_tool_calls_by_turn(storage.as_ref(), turn_id)
+                .await
+                .unwrap();
+        let [record] = calls.as_slice() else {
+            panic!("one nested call: {calls:?}");
+        };
+        assert_eq!(
+            record.result.as_deref(),
+            Some(
+                swage_storage::store::cut_short_result(
+                    swage_storage::store::CANCELLED_TOOL_RESULT,
+                    Some("clicked link \"Review destination\""),
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            parent.cut_short_account().as_deref(),
+            Some("browser_act clicked link \"Review destination\"")
+        );
     }
 
     /// The effect boundary end to end: a plugin's `callTool` runs through

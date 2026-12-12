@@ -7,14 +7,18 @@
  *
  * Scenarios covered:
  *   - connect() opens a WebSocket to the correct URL
- *   - open event → "connected" status
+ *   - `attached` → "connected" status; the channels ride the address
+ *   - each heartbeat answered at once; a socket silent for the limit is
+ *     taken for dead and replaced
  *   - send() serialises ClientEvent to JSON
  *   - incoming messages dispatched to handlers
  *   - event payloads forwarded without a hard-coded allow-list
  *   - disconnect() closes cleanly, no reconnect
  *   - unexpected close after open → "reconnecting" + backoff retry
- *   - opening transport failure retries; a confirmed duplicate owner waits for Retry
- *   - exponential backoff between reconnect attempts
+ *   - opening transport failure retries; a view refused for another's hold
+ *     keeps dialling until it is admitted
+ *   - exponential backoff between reconnect attempts, from the base again
+ *     after a connection that held steady
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
@@ -28,6 +32,12 @@ import { ApiError } from "../api/error";
 import { MockWebSocket, installMockWebSocket, latestWs } from "./fixtures/websocket";
 
 vi.mock("../api/gateway-socket", () => import("./fixtures/gateway-socket"));
+
+// A silence limit no test outlasts, for a test whose gateway is quiet for
+// reasons that are not its subject.
+const HEARD_THROUGHOUT = { silence_limit_ms: 3_600_000 };
+
+const REFUSED_FOR_ANOTHER_TAB = "This conversation is open in another tab. It opens here once that tab closes.";
 
 // ---------------------------------------------------------------------------
 // Setup / teardown
@@ -56,25 +66,44 @@ describe("connect", () => {
 
     expect(MockWebSocket.instances).toHaveLength(1);
     expect(MockWebSocket.instances[0].url).toBe(
-      "ws://localhost:3000/api/conversations/conv-abc/ws",
+      "ws://localhost:3000/api/conversations/conv-abc/ws?channels=tools%2Cretry",
     );
   });
 
-  it("emits 'connected' status when the socket opens", () => {
+  it("is connected once the gateway says the view holds the conversation, not when the socket opens", () => {
     const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
     const statuses: string[] = [];
     client.onStatusChange((s) => statuses.push(s));
 
     client.connect("conv-abc");
     latestWs().simulateOpen();
+    expect(statuses).not.toContain("connected");
 
-    expect(statuses).toContain("connected");
+    latestWs().simulateAttached();
+    expect(statuses).toEqual(["connected"]);
+  });
+
+  it("says on connecting whether a message sent while the socket opened went with it", () => {
+    const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
+    const connected: (boolean | undefined)[] = [];
+    client.onStatusChange((status, _message, sentPendingMessages) => {
+      if (status === "connected") connected.push(sentPendingMessages);
+    });
+
+    client.connect("conv-abc");
+    client.send({ type: "send_message", content: "sent while opening" });
+    latestWs().simulateAttached();
+    latestWs().simulateUnexpectedClose();
+    vi.advanceTimersByTime(1_000);
+    latestWs().simulateAttached();
+
+    expect(connected).toEqual([true, false]);
   });
 
   it("replaces an existing connection when called again", () => {
     const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
     client.connect("conv-1");
-    latestWs().simulateOpen();
+    latestWs().simulateAttached();
 
     client.connect("conv-2");
 
@@ -92,15 +121,13 @@ describe("send", () => {
   it("serialises a send_message event as JSON", () => {
     const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
     client.connect("conv-abc");
-    latestWs().simulateOpen();
+    latestWs().simulateAttached();
 
     client.send({ type: "send_message", content: "Hello, Swage" });
 
-    // sentMessages[0] is the automatic tools subscribe sent on open;
-    // sentMessages[1] is the explicit send_message call.
     const sent = latestWs().sentMessages;
-    expect(sent).toHaveLength(2);
-    expect(JSON.parse(sent[1])).toEqual({
+    expect(sent).toHaveLength(1);
+    expect(JSON.parse(sent[0])).toEqual({
       type: "send_message",
       content: "Hello, Swage",
     });
@@ -123,10 +150,9 @@ describe("send", () => {
 
     latestWs().simulateOpen();
 
-    // sentMessages[0] is the automatic subscribe; the queued frame follows.
     const sent = latestWs().sentMessages;
-    expect(sent).toHaveLength(2);
-    expect(JSON.parse(sent[1])).toEqual({
+    expect(sent).toHaveLength(1);
+    expect(JSON.parse(sent[0])).toEqual({
       type: "send_message",
       content: "queued during handshake",
     });
@@ -138,10 +164,10 @@ describe("send", () => {
     client.send({ type: "send_message", content: "meant for conv-1" });
 
     client.connect("conv-2");
-    latestWs().simulateOpen();
+    latestWs().simulateAttached();
 
-    // Only the automatic subscribe — the stale frame must not leak across.
-    expect(latestWs().sentMessages).toHaveLength(1);
+    // The stale frame must not leak across.
+    expect(latestWs().sentMessages).toHaveLength(0);
   });
 
   it("identifies each frame lost to a handshake rejection", () => {
@@ -183,10 +209,9 @@ describe("server event dispatch", () => {
   it("passes token events to registered handlers", () => {
     const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
     const received: ServerEvent[] = [];
-    client.onEvent((e) => received.push(e));
-
     client.connect("conv-abc");
-    latestWs().simulateOpen();
+    latestWs().simulateAttached();
+    client.onEvent((e) => received.push(e));
     latestWs().simulateMessage({ type: "token", content: "Hello" });
 
     expect(received).toHaveLength(1);
@@ -196,10 +221,9 @@ describe("server event dispatch", () => {
   it("passes turn_complete events to handlers", () => {
     const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
     const received: ServerEvent[] = [];
-    client.onEvent((e) => received.push(e));
-
     client.connect("conv-abc");
-    latestWs().simulateOpen();
+    latestWs().simulateAttached();
+    client.onEvent((e) => received.push(e));
     latestWs().simulateMessage({ type: "turn_complete", turn_id: "t-42" });
 
     expect(received[0]).toEqual({ type: "turn_complete", turn_id: "t-42" });
@@ -208,10 +232,9 @@ describe("server event dispatch", () => {
   it("passes output_schema_failed events to handlers", () => {
     const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
     const received: ServerEvent[] = [];
-    client.onEvent((e) => received.push(e));
-
     client.connect("conv-abc");
-    latestWs().simulateOpen();
+    latestWs().simulateAttached();
+    client.onEvent((e) => received.push(e));
     latestWs().simulateMessage({
       type: "output_schema_failed", failure_message: "Structured output validation failed after 3 attempts: /answer: is required",
       turn_id: "t-42",
@@ -230,10 +253,9 @@ describe("server event dispatch", () => {
   it("wraps unknown event types without pretending they are known", () => {
     const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
     const received: ServerEvent[] = [];
-    client.onEvent((e) => received.push(e));
-
     client.connect("conv-abc");
-    latestWs().simulateOpen();
+    latestWs().simulateAttached();
+    client.onEvent((e) => received.push(e));
 
     // A hypothetical future event type — must not be dropped or mis-typed as a known event.
     expect(() =>
@@ -256,7 +278,7 @@ describe("server event dispatch", () => {
     client.onEvent((event) => received.push(event));
 
     client.connect("conv-abc");
-    latestWs().simulateOpen();
+    latestWs().simulateAttached();
 
     expect(() => latestWs().simulateRawMessage("not-json{{")).not.toThrow();
     expect(statuses.at(-1)).toBe("connected");
@@ -279,7 +301,7 @@ describe("disconnect", () => {
     client.onStatusChange((s) => statuses.push(s));
 
     client.connect("conv-abc");
-    latestWs().simulateOpen();
+    latestWs().simulateAttached();
     client.disconnect();
 
     expect(statuses).toContain("disconnected");
@@ -291,7 +313,7 @@ describe("disconnect", () => {
     client.onStatusChange((s) => statuses.push(s));
 
     client.connect("conv-abc");
-    latestWs().simulateOpen();
+    latestWs().simulateAttached();
     client.disconnect();
 
     // Advance well past any backoff window.
@@ -313,7 +335,7 @@ describe("reconnection on unexpected close", () => {
     client.onStatusChange((s) => statuses.push(s));
 
     client.connect("conv-abc");
-    latestWs().simulateOpen();
+    latestWs().simulateAttached();
     latestWs().simulateUnexpectedClose();
 
     expect(statuses).toContain("reconnecting");
@@ -328,14 +350,14 @@ describe("reconnection on unexpected close", () => {
 
     // First connection + drop → reconnect after 1 000 ms
     client.connect("conv-abc");
-    latestWs().simulateOpen();
+    latestWs().simulateAttached();
     latestWs().simulateUnexpectedClose();
 
     vi.advanceTimersByTime(1_000);
     expect(MockWebSocket.instances).toHaveLength(2); // second attempt created
 
     // Second connection + drop → reconnect after 2 000 ms
-    latestWs().simulateOpen();
+    latestWs().simulateAttached();
     latestWs().simulateUnexpectedClose();
 
     vi.advanceTimersByTime(1_000); // only 1 000 ms elapsed — too soon
@@ -350,11 +372,11 @@ describe("reconnection on unexpected close", () => {
 
     // Build up delay to 2 000 ms via two automatic reconnect cycles.
     client.connect("conv-abc");
-    latestWs().simulateOpen();
+    latestWs().simulateAttached();
     latestWs().simulateUnexpectedClose(); // → 1 000 ms delay, reconnectDelay grows to 2 000
     vi.advanceTimersByTime(1_000); // ws2 reconnects
 
-    latestWs().simulateOpen();
+    latestWs().simulateAttached();
     latestWs().simulateUnexpectedClose(); // → 2 000 ms delay, reconnectDelay grows to 4 000
     vi.advanceTimersByTime(2_000); // ws3 reconnects
 
@@ -363,38 +385,144 @@ describe("reconnection on unexpected close", () => {
     expect(MockWebSocket.instances).toHaveLength(4); // explicit connect created ws4
 
     // Drop ws4 — should now use the base 1 000 ms delay again.
-    latestWs().simulateOpen();
+    latestWs().simulateAttached();
     latestWs().simulateUnexpectedClose();
     vi.advanceTimersByTime(1_000);
     expect(MockWebSocket.instances).toHaveLength(5);
   });
+
+  it("retries from the base delay after a connection that held steady", () => {
+    const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
+
+    // Two quick drops grow the delay to 4 000 ms.
+    client.connect("conv-abc");
+    latestWs().simulateAttached();
+    latestWs().simulateUnexpectedClose();
+    vi.advanceTimersByTime(1_000);
+    latestWs().simulateAttached();
+    latestWs().simulateUnexpectedClose();
+    vi.advanceTimersByTime(2_000);
+    expect(MockWebSocket.instances).toHaveLength(3);
+
+    // The third connection holds for as long as the longest delay, then drops.
+    latestWs().simulateAttached(HEARD_THROUGHOUT);
+    vi.advanceTimersByTime(30_000);
+    latestWs().simulateUnexpectedClose();
+
+    vi.advanceTimersByTime(1_000);
+    expect(MockWebSocket.instances).toHaveLength(4);
+  });
+
+  it("keeps backing off while each connection drops soon after it opens", () => {
+    const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
+
+    client.connect("conv-abc");
+    latestWs().simulateAttached();
+    latestWs().simulateUnexpectedClose();
+    vi.advanceTimersByTime(1_000);
+    latestWs().simulateAttached();
+    latestWs().simulateUnexpectedClose();
+    vi.advanceTimersByTime(2_000);
+
+    // The third connection holds for less than the longest delay.
+    latestWs().simulateAttached(HEARD_THROUGHOUT);
+    vi.advanceTimersByTime(29_000);
+    latestWs().simulateUnexpectedClose();
+
+    vi.advanceTimersByTime(3_999);
+    expect(MockWebSocket.instances).toHaveLength(3);
+    vi.advanceTimersByTime(1);
+    expect(MockWebSocket.instances).toHaveLength(4);
+  });
 });
 
 // ---------------------------------------------------------------------------
-// Observability subscription on open
+// Liveness
 // ---------------------------------------------------------------------------
 
-describe("observability channel subscription", () => {
-  it("subscribes to the live channels rendered by the conversation UI", () => {
+describe("liveness", () => {
+  it("answers a heartbeat at once and keeps it from the handlers", () => {
+    const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
+    const received: ServerEvent[] = [];
+    client.connect("conv-abc");
+    latestWs().simulateAttached();
+    client.onEvent((e) => received.push(e));
+
+    latestWs().simulateMessage({ type: "heartbeat" });
+
+    expect(latestWs().sentMessages.map((frame) => JSON.parse(frame))).toEqual([{ type: "heartbeat" }]);
+    expect(received).toEqual([]);
+  });
+
+  it("takes a socket that has carried nothing for the silence limit as dead and dials again at once", () => {
+    const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
+    const statuses: string[] = [];
+    client.onStatusChange((status) => statuses.push(status));
+    client.connect("conv-abc");
+    const silent = latestWs();
+    silent.simulateAttached({ silence_limit_ms: 15_000 });
+
+    vi.advanceTimersByTime(14_999);
+    expect(MockWebSocket.instances).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+
+    expect(statuses).toEqual(["connected", "reconnecting"]);
+    expect(silent.readyState).toBe(MockWebSocket.CLOSED);
+    expect(MockWebSocket.instances).toHaveLength(2);
+    latestWs().simulateAttached();
+    expect(statuses.at(-1)).toBe("connected");
+  });
+
+  it("counts the silence from the last frame the socket carried", () => {
     const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
     client.connect("conv-abc");
-    latestWs().simulateOpen();
+    latestWs().simulateAttached({ silence_limit_ms: 15_000 });
 
-    const sent = latestWs().sentMessages;
-    expect(sent).toHaveLength(1);
-    expect(JSON.parse(sent[0])).toEqual({
-      type: "subscribe",
-      channels: ["tools", "retry"],
-    });
+    vi.advanceTimersByTime(10_000);
+    latestWs().simulateMessage({ type: "heartbeat" });
+    vi.advanceTimersByTime(14_999);
+    expect(MockWebSocket.instances).toHaveLength(1);
+
+    latestWs().simulateMessage({ type: "token", content: "still here" });
+    vi.advanceTimersByTime(14_999);
+    expect(MockWebSocket.instances).toHaveLength(1);
+
+    vi.advanceTimersByTime(1);
+    expect(MockWebSocket.instances).toHaveLength(2);
+  });
+
+  it("stops watching a socket it has left", () => {
+    const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
+    client.connect("conv-abc");
+    latestWs().simulateAttached({ silence_limit_ms: 15_000 });
+    client.disconnect();
+
+    vi.advanceTimersByTime(60_000);
+
+    expect(MockWebSocket.instances).toHaveLength(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Observability channels
+// ---------------------------------------------------------------------------
+
+describe("observability channels", () => {
+  it("names the live channels the conversation UI draws in the socket's address and sends no subscribe", () => {
+    const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
+    client.connect("conv-abc");
+    latestWs().simulateAttached();
+
+    expect(new URL(latestWs().url).searchParams.get("channels")).toBe("tools,retry");
+    expect(latestWs().sentMessages).toEqual([]);
   });
 
   it("dispatches context_assembled events to handlers", () => {
     const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
     const received: ServerEvent[] = [];
-    client.onEvent((e) => received.push(e));
-
     client.connect("conv-abc");
-    latestWs().simulateOpen();
+    latestWs().simulateAttached();
+    client.onEvent((e) => received.push(e));
     latestWs().simulateMessage({
       type: "context_assembled",
       turn_id: "t-1",
@@ -408,10 +536,9 @@ describe("observability channel subscription", () => {
   it("dispatches shutdown events to handlers", () => {
     const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
     const received: ServerEvent[] = [];
-    client.onEvent((e) => received.push(e));
-
     client.connect("conv-abc");
-    latestWs().simulateOpen();
+    latestWs().simulateAttached();
+    client.onEvent((e) => received.push(e));
     latestWs().simulateMessage({ type: "shutdown", reason: "admin shutdown request" });
 
     expect(received).toHaveLength(1);
@@ -439,7 +566,7 @@ describe("connection failure classification", () => {
     store.setStreamActive?.("opening", true);
     store.sendMessage("opening", "First message", null, [], null, "opening-send");
     store.connectTo("other");
-    latestWs().simulateOpen();
+    latestWs().simulateAttached();
     opening.simulateUnexpectedClose();
     await vi.advanceTimersByTimeAsync(1_000);
     expect(MockWebSocket.instances).toHaveLength(2);
@@ -448,7 +575,7 @@ describe("connection failure classification", () => {
     store.connectTo("opening");
     expect(MockWebSocket.instances).toHaveLength(3);
     expect(latestWs().url).toContain("/opening/ws");
-    latestWs().simulateOpen();
+    latestWs().simulateAttached();
     expect(store.status).toBe("connected");
     expect(onReconnect).toHaveBeenCalledWith("opening", false);
     store.disconnect();
@@ -518,7 +645,7 @@ describe("connection failure classification", () => {
     await vi.advanceTimersByTimeAsync(0);
     vi.advanceTimersByTime(1_000);
     expect(MockWebSocket.instances).toHaveLength(2);
-    latestWs().simulateOpen();
+    latestWs().simulateAttached();
     expect(store.status).toBe("connected");
     expect(store.errorMessage).toBeNull();
     store.sendMessage("conv-abc", "After recovery");
@@ -536,16 +663,100 @@ describe("connection failure classification", () => {
     latestWs().simulateMessage({ type: "error", code: "already_connected", message: rawMessage });
     latestWs().simulateUnexpectedClose(1000);
     expect(store.status).toBe("error");
-    expect(store.errorMessage).toBe("This conversation is open in another tab. Switch to that tab to continue, or close it and retry here.");
+    expect(store.errorMessage).toBe(REFUSED_FOR_ANOTHER_TAB);
     expect(store.errorMessage).not.toContain(rawMessage);
     expect(store.errorMessage).not.toContain(conversationId);
     expect(received).toEqual([]);
-    vi.advanceTimersByTime(60_000);
-    expect(MockWebSocket.instances).toHaveLength(1);
     store.connectTo(conversationId);
-    latestWs().simulateOpen();
+    latestWs().simulateAttached();
     expect(store.status).toBe("connected");
     expect(store.errorMessage).toBeNull();
+  });
+
+  it("keeps dialling a conversation another tab holds, and opens it once that tab lets go", () => {
+    const onReconnect = vi.fn();
+    const store = createConnectionStore({
+      onReconnect,
+      wsClientFactory: () => createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" }),
+    });
+    const refuse = () => {
+      latestWs().simulateOpen();
+      latestWs().simulateMessage({ type: "error", code: "already_connected", message: "Already owned" });
+    };
+    store.connectTo("conv-held");
+    refuse();
+    expect(store.status).toBe("error");
+
+    // Soon, for a holder that was already closing; then at a steady interval.
+    vi.advanceTimersByTime(1_000);
+    expect(MockWebSocket.instances).toHaveLength(2);
+    refuse();
+    vi.advanceTimersByTime(4_999);
+    expect(MockWebSocket.instances).toHaveLength(2);
+    vi.advanceTimersByTime(1);
+    expect(MockWebSocket.instances).toHaveLength(3);
+    refuse();
+    expect(store.status).toBe("error");
+    expect(store.errorMessage).toBe(REFUSED_FOR_ANOTHER_TAB);
+
+    vi.advanceTimersByTime(5_000);
+    latestWs().simulateAttached();
+    expect(store.status).toBe("connected");
+    expect(store.errorMessage).toBeNull();
+    expect(onReconnect).toHaveBeenCalledWith("conv-held", false);
+  });
+
+  it("waits for its page to be looked at before dialling a held conversation again", () => {
+    const sight = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    try {
+      const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
+      client.connect("conv-held");
+      latestWs().simulateOpen();
+      latestWs().simulateMessage({ type: "error", code: "already_connected", message: "Already owned" });
+
+      vi.advanceTimersByTime(60_000);
+      expect(MockWebSocket.instances).toHaveLength(1);
+
+      sight.mockReturnValue("visible");
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(MockWebSocket.instances).toHaveLength(2);
+
+      // Looked at once: a later change of sight dials nothing more.
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(MockWebSocket.instances).toHaveLength(2);
+    } finally {
+      sight.mockRestore();
+    }
+  });
+
+  it("dials nothing when a held conversation's page comes into sight after the view left it", () => {
+    const sight = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    try {
+      const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
+      client.connect("conv-held");
+      latestWs().simulateOpen();
+      latestWs().simulateMessage({ type: "error", code: "already_connected", message: "Already owned" });
+      vi.advanceTimersByTime(1_000);
+      client.disconnect();
+
+      sight.mockReturnValue("visible");
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(MockWebSocket.instances).toHaveLength(1);
+    } finally {
+      sight.mockRestore();
+    }
+  });
+
+  it("stops dialling a held conversation once the view leaves it", () => {
+    const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
+    client.connect("conv-held");
+    latestWs().simulateOpen();
+    latestWs().simulateMessage({ type: "error", code: "already_connected", message: "Already owned" });
+    client.disconnect();
+
+    vi.advanceTimersByTime(60_000);
+
+    expect(MockWebSocket.instances).toHaveLength(1);
   });
 
   it("keeps a running turn active when reconnect is refused by another owner", async () => {
@@ -561,7 +772,7 @@ describe("connection failure classification", () => {
     });
     const id = "conv-running";
     store.connectTo(id);
-    latestWs().simulateOpen();
+    latestWs().simulateAttached();
     latestWs().simulateMessage({ type: "queue_drained", session_id: id, turn_id: "turn-1", queued_ids: [] });
     latestWs().simulateMessage({ type: "token", content: "Still working" });
     const stream = streaming.streamFor!(id);
@@ -579,15 +790,13 @@ describe("connection failure classification", () => {
     latestWs().simulateMessage({ type: "error", code: "already_connected", message: "Conversation already has an active connection" });
 
     expect(store.status).toBe("error");
-    expect(store.errorMessage).toBe("This conversation is open in another tab. Switch to that tab to continue, or close it and retry here.");
+    expect(store.errorMessage).toBe(REFUSED_FOR_ANOTHER_TAB);
     expect(stream.isStreaming).toBe(true);
     expect(stream.streamedContent).toBe("Still working");
     expect(stream.turnStartedAt).toBe(startedAt);
     expect(stream.activeTurnGeneration).toBe(generation);
     expect(stream.turnError).toBeNull();
     expect(received.some(event => event.type === "error")).toBe(false);
-    vi.advanceTimersByTime(60_000);
-    expect(MockWebSocket.instances).toHaveLength(2);
   });
 
   it("keeps ownership errors out of the turn through successful Retry without sending", async () => {
@@ -605,7 +814,7 @@ describe("connection failure classification", () => {
     expect(streaming.streamFor!("conv-ownership").turnError).toBeNull();
     store.connectTo("conv-ownership");
     expect(streaming.streamFor!("conv-ownership").turnError).toBeNull();
-    latestWs().simulateOpen();
+    latestWs().simulateAttached();
     expect(store.status).toBe("connected");
     expect(store.errorMessage).toBeNull();
     expect(streaming.streamFor!("conv-ownership").turnError).toBeNull();
@@ -619,9 +828,9 @@ describe("connection failure classification", () => {
     client.onStatusChange(status => statuses.push(status));
     client.connect("conv-a");
     const oldSocket = latestWs();
-    oldSocket.simulateOpen();
+    oldSocket.simulateAttached();
     client.connect("conv-b");
-    latestWs().simulateOpen();
+    latestWs().simulateAttached(HEARD_THROUGHOUT);
     oldSocket.simulateUnexpectedClose();
     expect(statuses.at(-1)).toBe("connected");
     vi.advanceTimersByTime(60_000);
@@ -659,7 +868,7 @@ describe("queued input transport", () => {
     const client = createWebSocketClient({ wsBaseUrl: "ws://localhost:3000" });
     client.onEvent((event) => streaming.handleServerEvent(event, "conv-1"));
     client.connect("conv-1");
-    latestWs().simulateOpen();
+    latestWs().simulateAttached();
     const queued = {
       id: "queued-1", origin: "user", content: "follow up", attachments: [],
       thread_id: "root-1",
@@ -671,7 +880,7 @@ describe("queued input transport", () => {
       type: "message_appended", session_id: "conv-1", message: {
         id: "recorded-1", thread_id: "thread-1", turn_id: "turn-1", role: "user",
         origin: "user", content: "follow up", timestamp: "2026-10-04T10:00:02Z",
-        turn_state: null, tool_calls: [],
+        turn_state: null, parts: [{ type: "text", text: "follow up" }],
       },
     });
     expect(conversations.activeConversation?.messages.map((item) => item.content)).toEqual(["follow up"]);

@@ -25,7 +25,18 @@ impl PluginRuntime {
         request: &ProviderCallRequest,
         host: Option<Arc<dyn PluginHost>>,
     ) -> Result<(RequestDecision, ProgramId), PluginError> {
-        let entered = Arc::new(AtomicU64::new(0));
+        self.wrapper_request_entering(name, request, host, Arc::default())
+            .await
+    }
+
+    /// Also expose which program entered the handler if the awaiting caller goes away.
+    pub async fn wrapper_request_entering(
+        &self,
+        name: &str,
+        request: &ProviderCallRequest,
+        host: Option<Arc<dyn PluginHost>>,
+        entered: Arc<AtomicU64>,
+    ) -> Result<(RequestDecision, ProgramId), PluginError> {
         let decision = self
             .invoke_entering(
                 InvocationKind::WrapperRequest,
@@ -38,6 +49,33 @@ impl PluginRuntime {
             )
             .await?;
         Ok((decision, ProgramId(entered.load(Ordering::SeqCst))))
+    }
+
+    /// Identify the live program that entered a request handler.
+    pub fn entered_wrapper_program(entered: &AtomicU64) -> Option<ProgramId> {
+        let id = entered.load(Ordering::SeqCst);
+        (id != 0).then_some(ProgramId(id))
+    }
+
+    /// Tell the reply handler that a call is over and discard its answer.
+    pub async fn wrapper_unfinished(
+        &self,
+        name: &str,
+        reply: &ProviderCallReply,
+        program: ProgramId,
+        host: Option<Arc<dyn PluginHost>>,
+    ) -> Result<(), PluginError> {
+        self.invoke_entering::<serde::de::IgnoredAny>(
+            InvocationKind::WrapperReply,
+            name,
+            reply,
+            None,
+            host,
+            Arc::default(),
+            Some(program),
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Hand the wrapper `name` one part of a reply before the caller reads

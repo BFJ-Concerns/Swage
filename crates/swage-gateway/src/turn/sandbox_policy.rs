@@ -34,8 +34,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::{RwLock, RwLockReadGuard};
 
 use super::dispatcher::{
-    PolicyRoots, SandboxBackend, apply_worker_placement_permission, build_sandbox_config,
-    build_turn_sandbox, grant_remembered_locations,
+    PolicyRoots, SandboxBackend, apply_worker_placement_permission,
+    build_sandbox_config_with_placement, build_turn_sandbox, grant_remembered_locations,
 };
 use super::{
     AgentConfig, AppState, Arc, ExecutionIsolation, Sandbox, TrustedWorkspacePolicy, Uuid,
@@ -123,12 +123,14 @@ impl PolicySource {
     /// every change.
     async fn reach(&self) -> Result<swage_sandbox::SandboxConfig, swage_core::SandboxError> {
         let roots = PolicyRoots::from_environment(&self.state.config_root)?;
+        let placement = self.state.provider_call_placement_file.as_deref();
         let workspace_policy = self.workspace_policy().await;
-        build_sandbox_config(
+        build_sandbox_config_with_placement(
             &self.agent_config,
             Some(&workspace_policy),
             &roots,
             &self.config,
+            placement,
         )
     }
 
@@ -438,10 +440,11 @@ impl Sandbox for TurnSandbox {
         Ok(())
     }
 
-    async fn execute_tool(
+    async fn execute_tool_with_stop(
         &self,
         tool_name: &str,
         params: serde_json::Value,
+        stop: Option<&swage_tool::call_stop::CallStop>,
     ) -> Result<swage_sandbox::ToolCallResult, swage_core::SandboxError> {
         if self.shut_down.load(Ordering::SeqCst) {
             return Err(swage_core::SandboxError::Unavailable {
@@ -457,7 +460,9 @@ impl Sandbox for TurnSandbox {
             .ok_or_else(|| swage_core::SandboxError::Unavailable {
                 message: "this turn runs no sandbox process".into(),
             })?;
-        sandbox.execute_tool(tool_name, params).await
+        sandbox
+            .execute_tool_with_stop(tool_name, params, stop)
+            .await
     }
 
     async fn shutdown(&self) -> Result<(), swage_core::SandboxError> {

@@ -80,7 +80,7 @@ cleared; the name, description and instructions cannot be cleared with
 
 The agent needs the `agent_definition` tool. Its shipped bundle,
 `definition-authoring`, also includes `task_definition` for delegated work
-contracts. In **Settings → Automation**, add `definition-authoring` to
+contracts. In **Settings → Tools**, add `definition-authoring` to
 **Tool allow rules** if you use restricted rules; the default `*` already
 allows it. If you have overridden the shipped bundle mapping, **Tool bundles**
 must map `definition-authoring` to `["agent_definition", "task_definition"]`.
@@ -115,9 +115,8 @@ the new-session picker for the scope where it is visible. Creating a
 definition does not switch the conversation you are in to that agent.
 
 Every creation, edit and deletion records the whole definition before and
-afterwards. In the operator view, choose **View history** and find
-**Configuration changes**. Expand **Whole prior and new state** to see
-**Prior state** and **New state**.
+afterwards. In **Activity**, choose **Record** and then **Setting
+changes**. Expand **The whole state before and after** to see both.
 
 **Through the API.** `POST /api/operator/agent-definitions` creates a
 definition; `PUT /api/operator/agent-definitions/{agent_id}` replaces one.
@@ -150,13 +149,13 @@ Optional fields not shown above include `model_id`, `skills`,
 ## Configuration in conversation
 
 The shipped `configuration` bundle groups the configuration tools. The
-tools can also be granted individually in **Settings → Automation**.
+tools can also be granted individually in **Settings → Tools**.
 
 | Tool | What it reads or changes |
 |---|---|
 | `agent_definition` | The agents available to this conversation, including their definitions. It can change authored definitions in the global scope or the conversation's topic. |
 | `model_provider` | The configured providers, their model catalogue and the default model. It can select the default model, set or clear a model's default reasoning effort, control how far earlier reasoning is sent back on providers that support it, set or clear whether a model takes supplied reasoning and whether its provider drops earlier reasoning, and set or clear whether a model reads images and whether it takes tools. For each value in force it says whether it comes from the model's own setting, the provider's model listing or the protocol's default. It refuses replay changes for Codex and plugin providers, and a new or changed default effort for a model that is served no effort control. |
-| `topic` | The topics and their current settings. It can change a topic's name, description and tags. |
+| `topic` | The topics and their current settings. A topic's security checks are listed only for an agent that could read them with `security_settings` without waiting for you to approve; an agent whose read needs your approval asks for it through `security_settings`. It can change a topic's name, description and tags. |
 | `security_settings` | The installation's or a topic's security checks and preset for new sessions. It can change those settings and clear overrides so they inherit again. The gateway token check is installation-wide. |
 | `session_permission_preset` | The preset of the current session. A granted agent can switch it without the conversation's preset confirmation. A switch to a stricter preset takes effect immediately and ends tool use for that turn; a switch to a looser one applies from the next turn. |
 
@@ -866,7 +865,7 @@ own path. An agent you
 delegate to in a topic uses the answers given for that topic or everywhere.
 
 The question shows the arguments of the call you are deciding about. The
-Operator view's **Pending decisions** offers the same answers as the
+**Waiting on you** in **Activity** offers the same answers as the
 conversation. While a question waits you can still send messages, which
 queue for the next turn, and **Stop** the turn.
 
@@ -883,7 +882,7 @@ turn's sandbox from its next command.
 
 A question has no timer by default: it waits until you answer it or stop
 the turn, however long you are away. To give questions a timer, set
-`hitl.timeout` in seconds, or set it under **Settings → Automation**. When a
+`hitl.timeout` in seconds, or set it under **Settings → Tools**. When a
 timer runs out its policy applies: **Reject**, the default, treats the
 question as refused, tells the agent, and lets the turn go on; **Interrupt**
 ends the turn — no further tool calls or completions are issued. The
@@ -1186,9 +1185,9 @@ are drawn only once the location has an entry of its own under
 snapshots from a page with an accessibility tree is too large for its
 limit; a page read as a flat list draws none.
 
-### Operator history
+### Where selections are shown
 
-Operator history lists recorded selections with the location, variant,
+**Activity → Record → Variants chosen** lists recorded selections with the location, variant,
 reason, session and turn that made the selection. Later turns reuse the
 session's recorded selection without adding another event. If the gateway
 cannot read or write a selection record, it uses the default. A missing

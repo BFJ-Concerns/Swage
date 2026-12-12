@@ -196,9 +196,21 @@ async fn run_exits_with_the_recorded_admission_refusal() {
         let mut view = GatewayWebSocket::connect(&url, conversation.id)
             .await
             .unwrap();
+        // It is told the turn runs and sent it from its opening.
+        let ServerEvent::Attached {
+            running_turn_id: Some(running),
+            ..
+        } = view.next_event().await.unwrap().unwrap()
+        else {
+            panic!("the view attaches while the CLI's turn runs");
+        };
         assert!(matches!(
             view.next_event().await.unwrap().unwrap(),
-            ServerEvent::TurnStarted { .. }
+            ServerEvent::TurnReplayStarted { turn_id } if turn_id == running
+        ));
+        assert!(matches!(
+            view.next_event().await.unwrap().unwrap(),
+            ServerEvent::TurnStarted { turn_id, .. } if turn_id == running
         ));
         hook.proceed.cancel();
 
@@ -375,6 +387,13 @@ async fn stop_during_queued_admission_restores_the_same_request_ahead_of_later_i
             [turn_id, later.turn_id]
         );
         assert!(state.storage.get_turn(turn_id).await.unwrap().is_none());
+        assert!(
+            matches!(
+                follower.next_event().await.unwrap(),
+                Some(TurnFollowEvent::Requeued)
+            ),
+            "a provisional attempt returned to the queue without starting"
+        );
         let deleted = reqwest::Client::new()
             .delete(format!("{url}/api/conversations/{}", conversation.id))
             .send()
@@ -386,17 +405,11 @@ async fn stop_during_queued_admission_restores_the_same_request_ahead_of_later_i
             TurnStateView::Discarded
         );
         tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let event = follower
-                    .next_event()
-                    .await
-                    .unwrap()
-                    .expect("follower closes only after its outcome");
-                if let TurnFollowEvent::Ended { outcome } = event {
-                    assert_eq!(outcome.state, TurnStateView::Discarded);
-                    break;
-                }
-            }
+            let Some(TurnFollowEvent::Ended { outcome }) = follower.next_event().await.unwrap()
+            else {
+                panic!("a discarded submission ends without starting");
+            };
+            assert_eq!(outcome.state, TurnStateView::Discarded);
         })
         .await
         .expect("the follower sees the discarded request");
@@ -434,6 +447,47 @@ async fn run_command_streams_response_from_argument_prompt() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "hello cli\n");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_command_reports_why_an_incomplete_reply_stopped() {
+    let root = crate::support::scratch_tempdir();
+    for (finish, notice) in [
+        (swage_core::FinishReason::Length, "provider's output limit"),
+        (
+            swage_core::FinishReason::ContentFilter,
+            "provider's content filter",
+        ),
+    ] {
+        let addr = start_test_server(
+            MockProvider::new(vec![
+                StreamChunk::Delta {
+                    content: "partial reply".into(),
+                },
+                StreamChunk::Done {
+                    finish_reason: Some(finish),
+                },
+            ]),
+            None,
+        )
+        .await;
+        let output = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_swage"))
+                .args(["run", "--url", &format!("http://{addr}"), "Reply"])
+                .env("SWAGE_HOME", root.path())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(!output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "partial reply\n");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(notice), "{stderr}");
+    }
 }
 
 /// A machine with no certificate store still runs a prompt through a

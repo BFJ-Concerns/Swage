@@ -68,6 +68,7 @@ pub struct GatewayToolContext {
     /// The policy the turn's dispatcher decides this call under, for a tool
     /// that decides its own reach — a browser destination — the same way.
     call_policy: Option<swage_tool::session_policy::TurnCallPolicy>,
+    can_read_topic_security: bool,
     admission: Option<Arc<crate::session_authority::Admission>>,
     invocation: Option<ToolInvocation>,
     base: SerializableToolContext,
@@ -95,6 +96,13 @@ pub struct GatewayToolContext {
     /// A context built around another call's context starts without one,
     /// so a wrapper never reports for the call it wraps.
     call_admission: Option<swage_tool::admission::Admission>,
+    /// The stop of the call this context serves (`swage_tool::call_stop`),
+    /// set where an execution strategy builds the context for the call it
+    /// was handed, so the strategy or the tool it runs the call with can
+    /// answer the turn's stop. A context built around another call's
+    /// context starts without one: a nested call ends when the call that
+    /// made it does, and never answers that call's stop.
+    call_stop: Option<swage_tool::call_stop::CallStop>,
     /// The values of registered secrets this call's parameters named by
     /// reference, as resolved for it: a tool that shows its work, as a
     /// browser does in screenshots, keeps them out of what it records.
@@ -105,6 +113,9 @@ pub struct GatewayToolContext {
     /// the dispatcher's hook left it, since a sandbox receives only a wire
     /// context. Not carried into a context built around this one.
     on_session_behalf: bool,
+    /// Where the call reports what it has done, shared with the context
+    /// the agent settles the call from.
+    call_progress: Option<swage_tool::context::CallProgress>,
 }
 
 impl GatewayToolContext {
@@ -116,6 +127,7 @@ impl GatewayToolContext {
         Self {
             questions: ctx.questions(),
             call_policy: None,
+            can_read_topic_security: false,
             admission: None,
             invocation: ctx
                 .as_any()
@@ -131,8 +143,10 @@ impl GatewayToolContext {
             process_placement: None,
             plugin_completion_config: None,
             call_admission: None,
+            call_stop: None,
             resolved_secrets: Vec::new(),
             on_session_behalf: false,
+            call_progress: ctx.call_progress().cloned(),
         }
     }
 
@@ -140,6 +154,16 @@ impl GatewayToolContext {
     /// parameters named by reference.
     pub(crate) fn is_resolved_secret(&self, value: &str) -> bool {
         self.resolved_secrets.iter().any(|secret| secret == value)
+    }
+
+    /// Report what this context's call does into `progress`, for a call
+    /// whose caller registered it there.
+    pub(crate) fn with_call_progress(
+        mut self,
+        progress: swage_tool::context::CallProgress,
+    ) -> Self {
+        self.call_progress = Some(progress);
+        self
     }
 
     /// Mark this context as serving a call made on the session's behalf.
@@ -170,6 +194,10 @@ impl GatewayToolContext {
     /// The policy the turn decides this call under; absent outside a turn.
     pub fn call_policy(&self) -> Option<swage_tool::session_policy::TurnCallPolicy> {
         self.call_policy
+    }
+
+    pub(crate) fn can_read_topic_security(&self) -> bool {
+        self.can_read_topic_security
     }
 
     pub(crate) fn admission(&self) -> Option<&Arc<crate::session_authority::Admission>> {
@@ -307,6 +335,14 @@ impl ToolContext for GatewayToolContext {
     fn call_admission(&self) -> Option<&swage_tool::admission::Admission> {
         self.call_admission.as_ref()
     }
+
+    fn call_progress(&self) -> Option<&swage_tool::context::CallProgress> {
+        self.call_progress.as_ref()
+    }
+
+    fn call_stop(&self) -> Option<&swage_tool::call_stop::CallStop> {
+        self.call_stop.as_ref()
+    }
 }
 
 /// Routes tool execution through a bubblewrap sandbox.
@@ -333,9 +369,13 @@ impl ToolExecutionStrategy for SandboxedExecutor {
         _tool: &dyn Tool,
         tool_name: &str,
         params: &Value,
-        _ctx: &dyn ToolContext,
+        ctx: &dyn ToolContext,
     ) -> Result<Value, ToolError> {
-        match self.sandbox.execute_tool(tool_name, params.clone()).await {
+        match self
+            .sandbox
+            .execute_tool_with_stop(tool_name, params.clone(), ctx.call_stop())
+            .await
+        {
             Ok(result) => match result.error {
                 // The sandboxed tool itself reported a failure.
                 Some(message) => Err(ToolError::ExecutionFailed {
@@ -392,6 +432,7 @@ pub struct GatewayExecutionStrategy {
     /// The policy the dispatcher this strategy serves decides its calls
     /// under, handed to each call's context.
     call_policy: Option<swage_tool::session_policy::TurnCallPolicy>,
+    can_read_topic_security: bool,
     admission: Option<Arc<crate::session_authority::Admission>>,
     plugin_completion_config: Option<Arc<ResolvedConfig>>,
 }
@@ -416,6 +457,7 @@ impl GatewayExecutionStrategy {
             session_dispatcher: None,
             process_placement: None,
             call_policy: None,
+            can_read_topic_security: false,
             admission: None,
             plugin_completion_config: None,
         }
@@ -456,6 +498,11 @@ impl GatewayExecutionStrategy {
         self
     }
 
+    pub(crate) fn with_topic_security_read(mut self, allowed: bool) -> Self {
+        self.can_read_topic_security = allowed;
+        self
+    }
+
     /// The policy the dispatcher this strategy serves decides its calls
     /// under.
     pub fn with_call_policy(mut self, policy: swage_tool::session_policy::TurnCallPolicy) -> Self {
@@ -473,7 +520,9 @@ impl GatewayExecutionStrategy {
                 .with_session_dispatcher(self.session_dispatcher.clone())
                 .with_process_placement(self.process_placement.clone())
                 .with_call_policy(self.call_policy);
+        gateway_ctx.can_read_topic_security = self.can_read_topic_security;
         gateway_ctx.admission = self.admission.clone();
+        gateway_ctx.call_stop = ctx.call_stop().cloned();
         gateway_ctx.python_execution = self.python_execution.clone();
         gateway_ctx.plugin_completion_config = self.plugin_completion_config.clone();
         gateway_ctx
@@ -548,7 +597,12 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
 
     /// Save an image a step after the call added to its result as one the
     /// tool returned is saved, read with the same file access.
-    async fn settle_hooked_result(&self, result: &mut Value, ctx: &dyn ToolContext) {
+    async fn settle_hooked_result(
+        &self,
+        result: &mut Value,
+        ctx: &dyn ToolContext,
+        step: Option<uuid::Uuid>,
+    ) {
         if result
             .get(swage_tool::result_images::RESULT_IMAGES_FIELD)
             .is_none_or(|images| !images.is_array())
@@ -560,7 +614,7 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
             result,
             &gateway_ctx,
             self.call_place(),
-            crate::tool::result_images::SavedBy::StepAfterCall,
+            crate::tool::result_images::SavedBy::Hook(step),
         )
         .await;
     }
@@ -784,10 +838,11 @@ mod tests {
             Ok(())
         }
 
-        async fn execute_tool(
+        async fn execute_tool_with_stop(
             &self,
             tool_name: &str,
             params: Value,
+            _stop: Option<&swage_tool::call_stop::CallStop>,
         ) -> Result<ToolCallResult, SandboxError> {
             *self.last_call.lock().await = Some((tool_name.to_owned(), params.clone()));
 
@@ -1313,6 +1368,7 @@ mod tests {
             _tool_name: &str,
             mut output: swage_tool::output::ToolOutput,
             _ctx: &dyn ToolContext,
+            _strategy: Option<&dyn ToolExecutionStrategy>,
         ) -> swage_tool::output::ToolOutput {
             let images = output.result["images"].as_array_mut().unwrap();
             images.extend(self.0.as_array().unwrap().iter().cloned());

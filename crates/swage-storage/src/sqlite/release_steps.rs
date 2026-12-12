@@ -1,6 +1,11 @@
 //! The releases whose stores this build carries forward, and the step that
 //! carries each one.
 //!
+//! For each release, keep the configuration and provider listing files its
+//! gateway writes beside the store in `crates/swage-config/tests/release_data_roots/`.
+//! The configuration load test reads those files from a copy of the release's
+//! data root.
+//!
 //! A store is known by its schema alone: its fingerprint is that of the
 //! definitions it was built from, and each carried release's are kept here
 //! as the release tagged them (`release_steps/<version>.sql`). The schema
@@ -221,11 +226,23 @@ pub(super) struct LeftBehind {
 /// The releases that introduced distinct carried schemas, oldest first.
 /// A schema change extends the last entry's step. Later releases with
 /// that same schema belong in [`SCHEMA_UNCHANGED`].
-pub(super) const CARRIED: &[Release] = &[Release {
-    version: "0.0.2",
-    definitions: include_str!("release_steps/0.0.2.sql"),
-    step: &from_0_0_2::STEP,
-}];
+pub(super) const CARRIED: &[Release] = &[
+    Release {
+        version: "0.0.2",
+        definitions: include_str!("release_steps/0.0.2.sql"),
+        step: &from_0_0_2::STEP,
+    },
+    Release {
+        version: "0.0.4",
+        definitions: include_str!("release_steps/0.0.4.sql"),
+        step: &Step::BY_NAME,
+    },
+    Release {
+        version: "0.0.5",
+        definitions: include_str!("release_steps/0.0.5.sql"),
+        step: &Step::BY_NAME,
+    },
+];
 
 /// A release that shipped, unchanged, the schema of the release in
 /// [`CARRIED`] it names. A store it made has that release's form and is

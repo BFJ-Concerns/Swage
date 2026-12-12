@@ -9,16 +9,18 @@
        that conversation's topic into scope).
     4. Render: loading splash → layout, or error screen if the gateway is unreachable.
 
-  The front door is the recent-sessions list; a topic is the context a
-  session carries, never a place the user must open first. Starting a session
-  from the front door opens the composer in the chosen scope (a topic or
-  none) and the first message creates the conversation there.
+  The page opens on a session ready for its first message, with every
+  session listed beside it; a topic is the context a session carries, never a
+  place the user must open first. Nothing is created until the first message
+  is sent, in the scope chosen for it (a topic or none).
 -->
 <script lang="ts">
   import { pairingRequired } from "./lib/stores/access";
   import { onDestroy, onMount } from "svelte";
   import AppLayout from "./lib/components/AppLayout.svelte";
+  import BackgroundField from "./lib/components/BackgroundField.svelte";
   import PairingDialog from "./lib/components/PairingDialog.svelte";
+  import Icon from "./lib/components/Icon.svelte";
   import { getConversation, stopConversationTurn } from "./lib/api/conversations";
   import { fetchSettings } from "./lib/api/settings";
   import { openSharedWorkSurfaceChannel } from "./lib/api/work-surface";
@@ -38,17 +40,21 @@
   } from "./lib/stores/streaming";
   import { createTopicStore } from "./lib/stores/topics";
   import { watchOpenConversation } from "./lib/open-conversation-updates";
-  import { watchSessionList } from "./lib/session-list-updates";
-  import { conversationPath, createRouter } from "./lib/router";
+  import { watchSessionList } from "./lib/gateway-signal-updates";
+  import { conversationPath, conversationThreadPath, createRouter } from "./lib/router";
   import type { Route } from "./lib/router";
   import { getDesktopRuntime } from "./lib/runtime";
   import {
     DISPLAY_PREFERENCES_CHANGED,
     readDisplayPreferences,
-    writeDisplayPreferences,
     type DisplayPreferences,
   } from "./lib/display-preferences";
-  type Surface = "conversation" | "operator" | "surfaces";
+  import {
+    applyDisplayPreferences,
+    backgroundFieldShown,
+    watchSystemPreferences,
+  } from "./lib/apply-display-preferences";
+  import { press, startMotion, trackSurfaces } from "./lib/motion/motion";
 
   // ---------------------------------------------------------------------------
   // Store creation
@@ -170,6 +176,16 @@
         void conversationStore.refreshConversationRecord(conversationId, threadId, { reportFailure: true });
       }
     },
+    // A turn followed here goes on where this tab cannot hold its
+    // conversation. The record then says what becomes of it, read now and at
+    // each session signal, as for a conversation another tab holds.
+    onUnavailable: (conversationId) => {
+      if (!connectionStore.hasLocalStream(conversationId)) return;
+      const stream = streamingStore.streamFor(conversationId);
+      const recovery = { generation: stream.activeTurnGeneration, threadId: stream.threadId, reportMissingRequest: true };
+      recoveringTurns.set(conversationId, recovery);
+      void refreshRecoveringTurn(conversationId, recovery);
+    },
   });
 
   streamingStore = createStreamingStore({
@@ -227,14 +243,6 @@
   // Child components receive a proxy shaped like ConversationStore that calls
   // these instead of the originals, keeping the URL and connection in sync.
 
-  // Selecting or starting a session is not navigation: the channel rides the
-  // surface the user is standing on, so reaching a conversation must not move
-  // them off their work. Only the operator surface, which carries no channel,
-  // hands them back to the conversation surface.
-  function keepSurfaceForConversation(): void {
-    if (activeSurface === "operator") activeSurface = "conversation";
-  }
-
   async function openConversation(
     id: string, isCurrent: () => boolean, sourceThread?: string | null,
   ): Promise<void> {
@@ -271,9 +279,7 @@
       await conversationStore.selectThread!(sourceThread);
       if (!isCurrent()) return;
     }
-    if (currentRoute.surfaceId) activeSurface = "surfaces";
-    else if (sourceThread !== undefined) activeSurface = "conversation";
-    else keepSurfaceForConversation();
+    if (currentRoute.surfaceId) surfacesOpen = true;
     pendingStart = null;
 
     const conversation = conversationStore.activeConversation;
@@ -349,7 +355,6 @@
     const generation = ++scopeGeneration;
     try {
       actionError = null;
-      keepSurfaceForConversation();
       // The scope in view, or none: a conversation started without a topic
       // runs in the general scope.
       const topicId = topicStore.currentTopic?.id ?? null;
@@ -379,7 +384,8 @@
   let scopeGeneration = 0;
 
   function startNewConversation(): void {
-    void startSession({ topicId: topicStore.currentTopic?.id ?? null, agentId: null }, activeSurface);
+    notFound = false;
+    void startSession({ topicId: topicStore.currentTopic?.id ?? null, agentId: null });
   }
 
   async function deleteAndNavigate(id: string): Promise<void> {
@@ -477,20 +483,20 @@
       currentRoute.conversationId === route.conversationId;
     currentRoute = route;
     notFound = route.notFound;
-    // A URL that names a surface means the work surface: the pane opens the
-    // surface once the session is in view. A switch of thread keeps the pane
-    // the person was in, whatever the address names.
+    // A URL that names a surface opens the surfaces pane beside the
+    // conversation, and one that stops naming it closes the pane. A switch of
+    // thread leaves the pane as the person had it, whatever the address names.
     if (!threadReplaced && route.conversationId && route.conversationId === conversationStore.activeConversation?.id) {
-      if (route.surfaceId) activeSurface = "surfaces";
-      else if (leavingSurface) activeSurface = "conversation";
-      else keepSurfaceForConversation();
+      if (route.surfaceId) surfacesOpen = true;
+      else if (leavingSurface) surfacesOpen = false;
     }
     // A conversation the URL named is gone. Someone who was working in a
     // scope stays there with the composer ready, so the next message starts
-    // afresh where they were; with no scope in view, the front door serves.
+    // afresh where they were; with no scope in view, a draft is started.
     if (route.notFound && scopeLoadedFor !== undefined && !pendingStart) {
       pendingStart = { topicId: scopeLoadedFor, agentId: null };
     }
+    ensureDraft();
   }
 
   const router = createRouter({
@@ -534,7 +540,8 @@
   }
   // Set to true when the router detects that the URL contained a stale ID.
   let notFound = $state(false);
-  let activeSurface = $state<Surface>("conversation");
+  // Whether the session's surfaces are open beside its conversation.
+  let surfacesOpen = $state(false);
   let currentRoute = $state<Route>(router.currentRoute);
   let globalModelOptions = $state<string[]>([]);
   // The name each offered model's listing gives it, by catalogue key.
@@ -550,9 +557,6 @@
       ? [...globalModelOptions, defaultModelId] : globalModelOptions);
   // The definitions offered by the scope in view: the composer's agent list.
   let agentDefinitions = $state<EffectiveAgentDefinitionResponse[]>([]);
-  // The definitions offered by the scope chosen on the front door's start
-  // control, which may differ from the scope in view.
-  let startAgentDefinitions = $state<EffectiveAgentDefinitionResponse[]>([]);
   // A session about to start: the scope and agent chosen on the front door.
   // The composer is open; the first message creates the conversation.
   let pendingStart = $state<{ topicId: string | null; agentId: string | null } | null>(null);
@@ -589,83 +593,40 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Theme — light (riso) / dark (cyanotype) / system
+  // Display and accessibility preferences
   // ---------------------------------------------------------------------------
-  // The chosen mode is what the user picked in the toggle; the resolved theme
-  // is what's actually painted (system mode resolves through the OS preference).
+  // What this browser was told about how to draw the page: theme, contrast,
+  // text size, movement. Settings writes them; this applies them, and applies
+  // them again when a preference that follows the system sees it change.
 
-  // Type lives in a shared module so child components type their props the
-  // same way without round-tripping through a Svelte instance script.
-  type ThemeMode = import("./lib/theme").ThemeMode;
-  const initialDisplayPreferences = readDisplayPreferences();
-  let displayPreferences = $state<DisplayPreferences>(initialDisplayPreferences);
-  let themeMode = $state<ThemeMode>(initialDisplayPreferences.theme);
-
-  function resolveTheme(mode: ThemeMode): "theme-riso" | "theme-cyanotype" {
-    if (mode === "light") return "theme-riso";
-    if (mode === "dark") return "theme-cyanotype";
-    // System: follow the OS preference. matchMedia is unavailable in some
-    // headless test environments, so fall back to light.
-    if (typeof window === "undefined" || !window.matchMedia) return "theme-riso";
-    return window.matchMedia("(prefers-color-scheme: dark)").matches
-      ? "theme-cyanotype"
-      : "theme-riso";
-  }
-
-  function applyTheme(mode: ThemeMode): void {
-    const next = resolveTheme(mode);
-    document.body.classList.remove("theme-riso", "theme-cyanotype");
-    document.body.classList.add(next);
-  }
-
-  function applyDisplayPreferences(preferences: DisplayPreferences): void {
-    document.body.classList.remove(
-      "display-density-compact",
-      "display-density-comfortable",
-      "print-marks-full",
-      "print-marks-minimal",
-      "print-marks-off",
-    );
-    document.body.classList.add(`display-density-${preferences.density}`);
-    document.body.classList.add(`print-marks-${preferences.print_marks}`);
-    applyTheme(preferences.theme);
-  }
-
-  function setThemeMode(mode: ThemeMode): void {
-    displayPreferences = { ...displayPreferences, theme: mode };
-    themeMode = mode;
-    writeDisplayPreferences(displayPreferences);
-    applyDisplayPreferences(displayPreferences);
-  }
+  let displayPreferences = $state<DisplayPreferences>(readDisplayPreferences());
+  // Counted so that what follows the system is worked out again when the system changes.
+  let systemPreferenceChanges = $state(0);
+  const showBackgroundField = $derived.by(() => {
+    void systemPreferenceChanges;
+    return backgroundFieldShown(displayPreferences);
+  });
 
   onMount(() => {
     applyDisplayPreferences(displayPreferences);
-
-    const onChange = () => {
-      if (displayPreferences.theme === "system") applyTheme("system");
-    };
+    startMotion();
+    const stopTracking = trackSurfaces(".reactive");
+    const stopPress = press(".btn, .pressable");
+    const stopWatching = watchSystemPreferences(() => displayPreferences, () => { systemPreferenceChanges += 1; });
     const onPreferencesChange = (event: Event) => {
-      const next = (event as CustomEvent<DisplayPreferences>).detail;
-      displayPreferences = next;
-      themeMode = next.theme;
-      applyDisplayPreferences(next);
+      displayPreferences = (event as CustomEvent<DisplayPreferences>).detail;
+      applyDisplayPreferences(displayPreferences);
     };
-
-    // Re-resolve when the OS theme changes, but only while in "system" mode —
-    // an explicit light/dark choice should stick regardless of OS toggle.
-    const media =
-      typeof window !== "undefined" && window.matchMedia
-        ? window.matchMedia("(prefers-color-scheme: dark)")
-        : null;
-    media?.addEventListener("change", onChange);
     window.addEventListener(DISPLAY_PREFERENCES_CHANGED, onPreferencesChange);
     return () => {
-      media?.removeEventListener("change", onChange);
+      stopTracking();
+      stopPress();
+      stopWatching();
       window.removeEventListener(DISPLAY_PREFERENCES_CHANGED, onPreferencesChange);
     };
   });
 
-  // The scoped list feeds the sidebar and the switcher on both surfaces.
+  // The scoped list is what a deleted session's successor is chosen from.
   onMount(() => watchSessionList(() => conversationStore.refreshConversations!()));
 
   // A conversation open in this tab while another tab holds its socket follows
@@ -689,22 +650,13 @@
     if (id) connectionStore.connectTo(id);
   }
 
-  function handleSelectSurface(next: Surface): void {
-    const previous = activeSurface;
-    activeSurface = next;
-
-    // The surfaces surface keeps the conversation socket: the conversation is
-    // the control channel beside the work surface rather than a place to
-    // navigate away to. Surface liveness does not depend on it — the surfaces
-    // store listens on its own channel.
-    if (next === "operator") return;
-
-    // Conversations and Surfaces share the same ambient channel. Moving between
-    // them must retain its socket and in-memory history; only returning from
-    // Operator needs to establish the connection again.
-    if (previous === "operator") {
-      const id = conversationStore.activeConversation?.id;
-      if (id) connectionStore.connectTo(id);
+  // Opens or closes the session's surfaces beside its conversation. Closing
+  // them takes the surface out of the address, so a reload opens what was shown.
+  function setSurfacesOpen(open: boolean): void {
+    surfacesOpen = open;
+    const id = conversationStore.activeConversation?.id;
+    if (!open && id && currentRoute.surfaceId) {
+      void router.navigate(conversationThreadPath(id, conversationStore.activeThreadId ?? null));
     }
   }
 
@@ -716,52 +668,30 @@
   // Startup
   // ---------------------------------------------------------------------------
 
-  // Starts a session from the front door: the chosen scope comes into view
-  // with the composer open, and the first message creates the conversation
-  // there. Nothing is created until then, so an abandoned start leaves no
-  // empty session behind.
+  // Starts a session: the chosen scope comes into view with the composer
+  // open, and the first message creates the conversation there. Nothing is
+  // created until then, so an abandoned start leaves no empty session behind.
   async function startSession(
     choice: { topicId: string | null; agentId: string | null },
-    surface: Surface = "conversation",
   ): Promise<void> {
     try {
       scopeGeneration += 1;
       connectionStore.deselect?.();
       conversationStore.clearActiveConversation();
-      activeSurface = surface;
-      router.navigate("/");
-      const knownDefinitions = startScope === choice.topicId ? startAgentDefinitions : undefined;
-      const loading = bringScopeIntoView(choice.topicId, knownDefinitions);
+      // Set before the address changes: the route change looks for a pending
+      // start and would otherwise begin one of its own.
       pendingStart = choice;
-      await loading;
+      // Already at the address a draft lives at: nothing to navigate to, and
+      // a notice the route carries (a session that no longer exists) stays.
+      if (currentRoute.path !== "/") router.navigate("/");
+      await bringScopeIntoView(choice.topicId);
     } catch (err) {
       console.error("Failed to start a session:", err);
     }
   }
 
-  // The front door's start control changed its scope: offer that scope's
-  // agents. The request is checked when it settles so a slow answer for an
-  // earlier choice never replaces a later one.
-  let startScopeGeneration = 0;
-  let startScope: string | null | undefined;
-  async function loadStartAgentDefinitions(topicId: string | null): Promise<void> {
-    if (startScope !== topicId) startAgentDefinitions = [];
-    startScope = topicId;
-    const generation = ++startScopeGeneration;
-    try {
-      const definitions = await listEffectiveAgentDefinitions(topicId);
-      if (generation === startScopeGeneration) startAgentDefinitions = definitions;
-    } catch (error) {
-      if (generation === startScopeGeneration) startAgentDefinitions = [];
-      console.error("Failed to load agent definitions:", error);
-    }
-  }
-
   onMount(() => {
     const channel = openSharedWorkSurfaceChannel();
-    function refreshStartPicker(): void {
-      if (startScope !== undefined) void loadStartAgentDefinitions(startScope);
-    }
     function refreshUnseenRecovery(id: string): void {
       const active = conversationStore.activeConversation;
       const recovery = recoveringTurn(id);
@@ -777,7 +707,6 @@
     }
     channel.onSignal((event) => {
       if (event.type === "agent_definitions_changed") void refreshScopeModels();
-      if (event.type === "agent_definitions_changed" || event.type === "lagged") refreshStartPicker();
       if (event.type === "settings_changed" || event.type === "lagged") {
         settingsRevision++;
         void refreshModelCatalogueAfterSave();
@@ -788,35 +717,36 @@
     channel.onReconnect(() => {
       settingsRevision++;
       void refreshModelCatalogueAfterSave();
-      refreshStartPicker();
       refreshUnseenRecoveries();
     });
     return () => channel.close();
   });
 
-  async function createTopic(name: string): Promise<void> {
+  // Creates a topic and returns its id. Creating a topic is not opening it:
+  // the scope in view stays as it was, and the caller decides what the new
+  // topic is for.
+  async function createTopic(name: string): Promise<string> {
+    const inView = topicStore.currentTopic?.id ?? null;
     await topicStore.createTopic(name);
-    // Creating a topic is not opening it: the front door stays as it was,
-    // with the new topic offered in its selector.
-    topicStore.closeTopic();
+    const created = topicStore.currentTopic!.id;
+    if (inView === null) topicStore.closeTopic();
+    else await topicStore.selectTopic(inView);
+    return created;
   }
 
-  // Back to the front door: no session in view, so the recent-sessions list
-  // owns the body again. The scope in view is left as it is — it is context
-  // for the next start, not a place the user was standing.
-  function showRecentSessions(): void {
-    scopeGeneration += 1;
-    connectionStore.disconnect();
-    conversationStore.clearActiveConversation();
-    pendingStart = null;
-    router.navigate("/");
+  // The sessions place is never empty: an address that names no session
+  // shows one ready for its first message, in the scope last in view.
+  let listenForDraftRoute = false;
+  function ensureDraft(): void {
+    if (!listenForDraftRoute || pendingStart || conversationStore.activeConversation) return;
+    if (currentRoute.path !== "/" || currentRoute.conversationId) return;
+    void startSession({ topicId: scopeLoadedFor ?? null, agentId: null });
   }
 
   onMount(async () => {
     try {
-      // 1. Load the topic list. No topic is restored as "open": the front
-      //    door is the recent-sessions list, and a session brings its own
-      //    scope into view when it is selected.
+      // 1. Load the topic list. No topic is restored as "open": a session
+      //    brings its own scope into view when it is selected.
       await topicStore.loadTopics();
       topicStore.closeTopic();
 
@@ -830,9 +760,11 @@
 
       // 3. Open the session and its scope when the URL names one.
       await router.init();
+      listenForDraftRoute = true;
+      ensureDraft();
     } catch (error) {
       if (!(error instanceof ApiError && error.status === 401)) {
-        loadError = "Could not reach the gateway. Is the server running?";
+        loadError = "Swage could not reach its gateway at this address. Check that the gateway is running, then try again.";
       }
     } finally {
       isInitialising = false;
@@ -842,38 +774,21 @@
 
 <PairingDialog />
 
+{#if showBackgroundField}<BackgroundField />{/if}
+
 {#if $pairingRequired}
   <!-- Pairing reloads the page after the gateway admits the device. -->
 {:else if isInitialising}
-  <!--
-    Loading splash — a low-fidelity skeleton of the window grid rather than a
-    bare "Loading…" fragment. The shell is strongly branded, so a content-free
-    text splash read as a broken render; this paints the layout first and lets
-    content fill it. UI audit f-13.
-  -->
   <div class="splash" role="status" aria-label="Loading Swage">
-    <div class="splash-frame">
-      <div class="splash-nav">
-        <div class="sk sk-line sk-line-lg"></div>
-        <div class="sk sk-line"></div>
-        <div class="sk sk-line"></div>
-        <div class="sk sk-line sk-line-sm"></div>
-      </div>
-      <div class="splash-body">
-        <div class="sk sk-line sk-line-lg"></div>
-        <div class="sk sk-line"></div>
-        <div class="sk sk-line"></div>
-        <div class="sk sk-line sk-line-sm"></div>
-        <p class="splash-mark">Swage</p>
-      </div>
-    </div>
+    <p class="splash-mark">Swage</p>
+    <p class="splash-note">Connecting to the gateway…</p>
   </div>
 {:else if loadError}
-  <!-- Gateway unreachable at startup — give the user something to act on. -->
+  <!-- Gateway unreachable at startup: say so, and offer the one thing to do. -->
   <div class="error-screen" role="alert">
-    <p class="error-heading">Could not connect to the gateway</p>
+    <h1 class="error-heading">The gateway did not answer</h1>
     <p class="error-detail">{loadError}</p>
-    <button onclick={() => window.location.reload()}>Retry</button>
+    <button class="btn primary reactive" onclick={() => window.location.reload()}>Try again</button>
   </div>
 {:else}
   <AppLayout
@@ -882,19 +797,17 @@
     streamingStore={composerStreamingStore}
     {topicStore}
     {pendingStart}
-    onStartSession={(choice) => void startSession(choice)}
+    onStartSession={(choice) => {
+      notFound = false;
+      void startSession(choice);
+    }}
     onCreateTopic={createTopic}
-    {startAgentDefinitions}
-    onStartScopeChange={(topicId) => void loadStartAgentDefinitions(topicId)}
-    onOpenSessions={showRecentSessions}
     onRetry={handleRetry}
-    {activeSurface}
+    {surfacesOpen}
+    onSetSurfacesOpen={setSurfacesOpen}
     {surfacesStore}
-    onSelectSurface={handleSelectSurface}
     {desktopRuntime}
-    {themeMode}
     {displayPreferences}
-    onSelectTheme={setThemeMode}
     {modelOptions}
     {modelNames}
     {switchedOffModels}
@@ -911,113 +824,29 @@
     onSettingsSaved={refreshModelCatalogueAfterSave}
     />
 
-  {#if actionError}
-    <div class="not-found-notice" role="alert">
-      {actionError}
-      <button class="dismiss" aria-label="Dismiss error" onclick={() => (actionError = null)}>✕</button>
-    </div>
-  {/if}
+  <div class="toasts" aria-live="assertive">
+    {#if actionError}
+      <div class="toast float" role="alert">
+        <span>{actionError}</span>
+        <button class="icon-btn" aria-label="Dismiss error" onclick={() => (actionError = null)}><Icon name="close" /></button>
+      </div>
+    {/if}
 
-  {#if notFound}
-    <!--
-      The URL referenced a conversation that no longer exists.
-      The router has already redirected to "/" — this notice explains why.
-      Rendered on top of the layout so the conversation list remains accessible.
-    -->
-    <div class="not-found-notice" role="alert">
-      Conversation not found — it may have been deleted.
-      <button class="dismiss" onclick={() => (notFound = false)}>✕</button>
-    </div>
-  {/if}
+    {#if notFound}
+      <!--
+        The URL referenced a conversation that no longer exists. The router
+        has already redirected to "/"; this notice explains why.
+      -->
+      <div class="toast float" role="alert">
+        <span>That conversation no longer exists. It may have been deleted.</span>
+        <button class="icon-btn" aria-label="Dismiss notice" onclick={() => (notFound = false)}><Icon name="close" /></button>
+      </div>
+    {/if}
+  </div>
 {/if}
 
 <style>
-  /* ---- Loading splash ------------------------------------------------------- */
-
-  .splash {
-    width: 100%;
-    height: 100%;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: var(--paper);
-    color: var(--ink);
-    padding: 24px;
-  }
-
-  /* Skeleton of the window grid: a nav column and a body column, each carrying
-     placeholder blocks where content will sit. */
-  .splash-frame {
-    width: 100%;
-    max-width: 1100px;
-    height: 100%;
-    max-height: 640px;
-    border: var(--border-strong);
-    background: var(--paper);
-    display: grid;
-    grid-template-columns: clamp(220px, 18vw, 280px) 1fr;
-    overflow: hidden;
-  }
-
-  .splash-nav,
-  .splash-body {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    padding: 16px;
-  }
-
-  .splash-nav {
-    background: var(--paper-deep);
-    border-right: var(--border-strong);
-  }
-
-  .splash-body {
-    position: relative;
-    justify-content: center;
-  }
-
-  .splash-mark {
-    position: absolute;
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-    font-family: var(--font-display);
-    font-size: var(--font-display-1);
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--ink-soft);
-    opacity: 0.35;
-    margin: 0;
-  }
-
-  .sk {
-    height: 12px;
-    background: var(--rule-faint);
-    border-left: 3px solid var(--rule-soft);
-    opacity: 0.7;
-    animation: sk-pulse 1.4s ease-in-out infinite;
-  }
-
-  .sk-line { width: 100%; }
-  .sk-line-lg { width: 60%; height: 18px; }
-  .sk-line-sm { width: 35%; }
-
-  @keyframes sk-pulse {
-    0%, 100% { opacity: 0.55; }
-    50% { opacity: 0.85; }
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .sk { animation: none; }
-  }
-
-  /* ---- Error screen --------------------------------------------------------- */
-  /*
-    Riso treatment: paper background, navy display heading, mono detail line,
-    flat ink-bordered Retry button.
-  */
-
+  .splash,
   .error-screen {
     width: 100%;
     height: 100%;
@@ -1025,88 +854,57 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 12px;
-    padding: 32px;
-    background: var(--paper);
-    color: var(--ink);
+    gap: var(--space-3);
+    padding: var(--space-6);
+    text-align: center;
+  }
+
+  .splash-mark {
+    font-size: var(--font-title-1);
+    font-weight: 600;
+    letter-spacing: -0.02em;
+  }
+
+  .splash-note,
+  .error-detail {
+    color: var(--ink-mute);
+    font-size: var(--font-body-sm);
+    max-width: 32rem;
   }
 
   .error-heading {
-    font-family: var(--font-display);
-    font-weight: 400;
-    font-size: 32px;
-    line-height: 1;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-    color: var(--ink);
-    margin: 0;
+    font-size: var(--font-title-1);
   }
 
-  .error-detail {
-    font-family: var(--font-mono);
-    font-weight: 500;
-    font-size: 11px;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
-    color: var(--ink-soft);
-    margin: 0;
+  .error-screen .btn {
+    margin-top: var(--space-2);
   }
 
-  .error-screen button {
-    margin-top: 8px;
-    padding: 8px 18px;
-    border: 1px solid var(--ink);
-    background: var(--paper);
-    color: var(--ink);
-    font-family: var(--font-display);
-    font-size: 16px;
-    line-height: 1;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    cursor: pointer;
-  }
-
-  .error-screen button:hover {
-    background: var(--ink);
-    color: var(--paper);
-  }
-
-  /* ---- Not-found notice ----------------------------------------------------- */
-  /* Fluoro-orange bar pinned to the bottom — keys with the alert banner. */
-
-  .not-found-notice {
+  /* Notices about something that just failed sit over the page, bottom centre. */
+  .toasts {
     position: fixed;
-    bottom: 16px;
+    bottom: var(--space-5);
     left: 50%;
-    transform: translateX(-50%);
+    translate: -50% 0;
+    z-index: 100;
+    display: grid;
+    gap: var(--space-2);
+    width: min(34rem, calc(100vw - 2rem));
+    pointer-events: none;
+  }
+
+  .toast {
     display: flex;
     align-items: center;
-    gap: 12px;
-    padding: 10px 16px;
-    background: var(--accent);
-    color: var(--paper);
-    border: 2px solid var(--ink);
-    font-family: var(--font-mono);
-    font-weight: 500;
-    font-size: 11px;
-    line-height: 1;
-    letter-spacing: 0.16em;
-    text-transform: uppercase;
-    z-index: 100;
+    gap: var(--space-3);
+    padding: var(--space-2) var(--space-2) var(--space-2) var(--space-4);
+    border-left: 2px solid var(--error);
+    font-size: var(--font-body-sm);
+    pointer-events: auto;
   }
 
-  .dismiss {
-    background: none;
-    border: none;
-    cursor: pointer;
-    color: var(--paper);
-    font-family: var(--font-mono);
-    font-size: 14px;
-    line-height: 1;
-    padding: 0;
-  }
-
-  .dismiss:hover {
-    opacity: 0.7;
+  .toast span {
+    flex: 1;
+    min-width: 0;
   }
 </style>

@@ -94,6 +94,36 @@ pub(crate) async fn apply_provider_snapshot_event(
             }
         }
         AgentEvent::ProviderAttempt { mut record, .. } => {
+            // Adapter previews precede wrapper admission. The transport's
+            // pre-dispatch record is joined by the attempt's own ID.
+            if state.provider_calls.is_some()
+                && record.outcome
+                    != swage_protocol::client::context::ProviderAttemptOutcome::NotSent
+            {
+                match crate::plugin::provider_wrapper::leaving_request(
+                    state.storage.as_ref(),
+                    &record.id,
+                )
+                .await
+                {
+                    Ok(Some(leaving)) => {
+                        let mut request = record
+                            .request
+                            .take()
+                            .filter(serde_json::Value::is_object)
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        request["body"] = leaving["body"].clone();
+                        request["headers"] = leaving["headers"].clone();
+                        record.request = Some(request);
+                    }
+                    Ok(None) => record.request = None,
+                    Err(error) => {
+                        tracing::warn!(%error, attempt_id = %record.id, "wrapped provider request capture could not be loaded");
+                        record.request = None;
+                        append_provider_visible_capture_error(report_json, record.round);
+                    }
+                }
+            }
             let secrets = if record.request.is_some()
                 || record.destination.is_some()
                 || record.error.is_some()
@@ -122,6 +152,27 @@ pub(crate) async fn apply_provider_snapshot_event(
                     // with: what was redacted when it left still stands.
                     None => recorded_attempt_request(report_json, &record.id),
                 };
+                // The Messages adapter can lower max_tokens between attempts.
+                // Take the value of each newly sent request, keeping the
+                // launch source when the adapter sent what was resolved.
+                if record.ended_at_ms.is_none()
+                    && record.provider == "anthropic"
+                    && let Some(tokens) = record
+                        .request
+                        .as_ref()
+                        .and_then(|request| request.pointer("/body/max_tokens"))
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|tokens| u32::try_from(tokens).ok())
+                    && report_json["provider_visible"]["output_limit"]["tokens"] != tokens
+                {
+                    record_output_limit_snapshot(
+                        report_json,
+                        swage_core::ResolvedOutputLimit {
+                            tokens,
+                            source: swage_core::OutputLimitSource::Adapter,
+                        },
+                    );
+                }
                 let capture = ProviderRequestCapture {
                     round: record.round,
                     attempt_id: Some(record.id.clone()),

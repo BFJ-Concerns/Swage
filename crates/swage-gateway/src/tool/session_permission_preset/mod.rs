@@ -18,7 +18,9 @@ use swage_tool::{
 };
 
 use crate::config_change::ConfigChangeCaller;
-use crate::permission_preset::{SwitchOrigin, read_session, session_preset, switch_from};
+use crate::permission_preset::{
+    SwitchOrigin, SwitchOutcome, read_session, session_preset, switch_from,
+};
 
 pub struct SessionPermissionPresetTool;
 
@@ -85,7 +87,7 @@ impl super::Tool for SessionPermissionPresetTool {
                     .map_err(|error| super::configuration_call_error(NAME, error))?;
                 session_preset(state, &session)
                     .await
-                    .map(|preset| PermissionPresetResponse::Current { preset })
+                    .map(|preset| json!(PermissionPresetResponse::Current { preset }))
                     .map_err(Into::into)
             }
             Request::Switch { preset } => {
@@ -102,10 +104,19 @@ impl super::Tool for SessionPermissionPresetTool {
                     SwitchOrigin::Tool { caller, admission },
                 )
                 .await
+                .map(|outcome| match outcome {
+                    SwitchOutcome::Settled {
+                        previous_preset,
+                        preset,
+                    } => json!({
+                        "status": if previous_preset == preset { "unchanged" } else { "changed" },
+                        "previous_preset": previous_preset,
+                        "preset": preset,
+                    }),
+                    SwitchOutcome::ConfirmationRequired(response) => json!(response),
+                })
             }
         };
-        result
-            .map(|preset| json!(preset))
-            .map_err(|error| super::configuration_call_error(NAME, error))
+        result.map_err(|error| super::configuration_call_error(NAME, error))
     }
 }

@@ -60,29 +60,44 @@ pub async fn run_gateway(port: Option<u16>, host: Option<String>) {
             std::process::exit(1);
         },
     );
-    run_gateway_holding(port, host, hold).await;
+    require_held_root_path(&hold);
+    let defaults = match crate::cli::install::load_install_config_for_root(hold.path()) {
+        Ok(saved) => saved.unwrap_or_default(),
+        Err(error) => {
+            eprintln!("Error: {error}");
+            std::process::exit(1);
+        }
+    };
+    run_gateway_holding(port.or(defaults.port), host.or(defaults.host), hold).await;
 }
 
 /// [`run_gateway`] on the data root `hold` holds, which stays held until the
-/// gateway stops. The store schema is checked before startup writes, and
-/// the hold covers any carry and the subsequent open.
+/// gateway stops. Nothing under the root is written before its store is
+/// checked; every refusal the start can make before it changes the store
+/// is made first; and the store is opened, and carried forward where it is
+/// owed, with no other start able to touch it.
 pub async fn run_gateway_holding(
     port: Option<u16>,
     host: Option<String>,
     hold: crate::data_root_lock::DataRootLock,
 ) {
-    let start_root = swage_config::discovery::effective_root_path();
-    let carry_owed = check_data_root_store(&start_root).unwrap_or_else(|refusal| {
+    let root = hold.path().to_path_buf();
+    require_held_root_path(&hold);
+    let carry_owed = check_data_root_store(&root).unwrap_or_else(|refusal| {
         eprintln!("{refusal}");
         std::process::exit(1);
     });
 
-    // The installation layer is loaded here. Each turn overlays the topic
-    // and agent layers on it.
+    // Step 1: Load the running configuration. Errors go to stderr — no
+    // logging yet. This is the global layer, read from disk here and at no
+    // later point: settings saves replace it in place, and each turn overlays
+    // its session's topic and agent layers on it (swage-config's resolver
+    // states the reload policy). A store owed a carry reads its saved model
+    // listings too, which must then be readable.
     let loaded = if carry_owed.is_some() {
-        swage_config::load_running_config_for_carry(&start_root)
+        swage_config::load_running_config_for_carry(&root)
     } else {
-        swage_config::load_running_config()
+        swage_config::load_running_config_from(&root)
     };
     let mut config = match loaded {
         Ok(c) => c,
@@ -117,16 +132,6 @@ pub async fn run_gateway_holding(
     // Step 2: Initialise logging from (possibly overridden) configuration.
     init_logging(&config);
 
-    // Step 3: Resolve the canonical Swage data root before opening its store.
-    let root = {
-        match swage_config::discovery::resolve_root() {
-            Ok(path) => path,
-            Err(problem) => {
-                eprintln!("{problem}");
-                std::process::exit(1);
-            }
-        }
-    };
     // Name the root before anything opens under it: a gateway launched
     // without SWAGE_HOME silently resolves to the operator's own root, and
     // the log line is what makes that visible.
@@ -143,14 +148,44 @@ pub async fn run_gateway_holding(
     {
         warn!(%problem, "the saved model listings could not be read");
     }
-    let db_path = root.join(STORE_FILE);
+    log_default_model(&config.models);
 
-    // Validate the existing managed-secret key before storage can carry the
-    // schema forward. Provision a new key only after the store opens.
+    // A start refuses everything it can before it changes the store: a
+    // store carried forward cannot be opened by the release that made it,
+    // so a refusal after the carry would leave a store only this build
+    // opens, and no gateway. The address is reserved, the root's hold
+    // confirmed, what stands around provider calls read and held where the
+    // root has a placement, and the managed-secret key checked, and only
+    // then is the store opened.
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!(
+                "Failed to bind to port {} — is something already using it? ({e})",
+                addr.port()
+            );
+            std::process::exit(1);
+        }
+    };
+
+    let opened_placement = open_provider_call_placement(&hold).unwrap_or_else(|problem| {
+        eprintln!("{problem}");
+        std::process::exit(1);
+    });
+    require_held_root_path(&hold);
     let managed_secret_key = read_managed_secret_key(&root).unwrap_or_else(|problem| {
         eprintln!("{problem}");
         std::process::exit(1);
     });
+    let db_path = root.join(STORE_FILE);
+
+    // Step 4: Open persistent storage, carrying a release's store forward
+    // where it is owed. The carry reads the data root as the release left
+    // it — the configuration loaded above, each scope's layers, and the
+    // managed-secret key — and nothing it reads is written before it: a
+    // missing key is provisioned only once the store is open, and the
+    // shipped skills and plugins a scope's configuration can name are
+    // published once the start has passed its checks.
     let raw_storage = open_storage(
         &db_path,
         &DataRootAtStart {
@@ -159,29 +194,21 @@ pub async fn run_gateway_holding(
             managed_secret_key: &managed_secret_key,
         },
     );
-    log_default_model(&config.models);
     if let Err(problem) = install_managed_secret_key(&root, managed_secret_key) {
         eprintln!("{problem}");
         std::process::exit(1);
     }
-    if let Err(error) = crate::shipped_skill_projection::regenerate(&root).await {
-        warn!(%error, "failed to regenerate shipped skill resources");
-    }
-    if let Err(error) = crate::shipped_plugins::regenerate(&root).await {
-        warn!(%error, "failed to regenerate shipped plugin packages");
-    }
-
-    // What stands around every provider call is read once the store has
-    // accepted the root, and before anything that sends to a provider is
-    // built; a placement that cannot be read stops the start, since the
-    // gateway could not say what its calls pass.
-    let placement = match swage_config::ProviderCallPlacement::settle(&root) {
-        Ok(placement) => placement,
-        Err(problem) => {
+    // A root with no placement places nothing; the file that says so is
+    // written only now the store is open, so a start refused before it
+    // leaves the root as it found it.
+    let (placement, placement_file) = match opened_placement {
+        Some(held) => held,
+        None => hold_provider_call_placement(&hold).unwrap_or_else(|problem| {
             eprintln!("{problem}");
             std::process::exit(1);
-        }
+        }),
     };
+
     crate::plugin::provider_wrapper::record_placement_read_at_start(
         raw_storage.as_ref(),
         &placement,
@@ -239,6 +266,7 @@ pub async fn run_gateway_holding(
         None,
         root,
     );
+    state.provider_call_placement_file = Some(Arc::new(placement_file));
     state.replace_voice_provider(voice_provider);
     state.telegram = telegram;
     // The wrappers are served from the plugins this state holds, loaded
@@ -290,53 +318,6 @@ pub async fn run_gateway_holding(
         eprintln!("Failed to load installed plugins: {error}");
         std::process::exit(1);
     }
-    // The parts the gateway ships on the plugin contracts install
-    // themselves once per shipped version, through the same path an
-    // operator's package takes, with provenance `shipped`.
-    {
-        let reserved = crate::plugin::built_in_tool_names(&state);
-        let names: Vec<&str> = crate::shipped_plugins::SHIPPED_PLUGINS
-            .iter()
-            .map(|plugin| plugin.name)
-            .collect();
-        for installed in state
-            .plugins
-            .install_shipped(
-                &crate::shipped_plugins::root(&state.config_root),
-                &names,
-                &reserved,
-            )
-            .await
-        {
-            info!(
-                "Installed shipped plugin {} revision {}",
-                installed.name, installed.revision
-            );
-        }
-    }
-    // Overrides for models a hand edit removed leave memory whatever happens;
-    // a failed discard keeps them stored until the next start or until the
-    // key is added again, which settles it first.
-    if let Err(error) = state
-        .plugins
-        .prune_model_settings(&state.active_config().models)
-        .await
-    {
-        warn!(%error, "settings for removed models could not be discarded from storage");
-    }
-    // A provider entry an installed plugin serves was built before the
-    // plugins loaded; build the chain again now that its adapter can serve.
-    if config
-        .providers
-        .entries
-        .values()
-        .any(|provider| provider.protocol == swage_config::Protocol::Plugin)
-    {
-        state.replace_provider(create_state_provider(&state, &config, &startup_keys).await);
-    }
-    // A provider whose key could not be read is built without it; the next
-    // listing sweep builds the providers again once it reads.
-    state.note_provider_keys_unread(startup_keys.any_failed().await);
     // The turn graph's revisions come up from their records; an install
     // with none starts on the shipped graph.
     if let Err(error) = state.turn_graph.load().await {
@@ -470,6 +451,63 @@ pub async fn run_gateway_holding(
         eprintln!("Failed to restore question timers: {error}");
         std::process::exit(1);
     }
+    // Publish shipped resources only once the gateway has passed its
+    // admission and recovery checks.
+    if let Err(error) = crate::shipped_plugins::regenerate(&state.config_root).await {
+        warn!(%error, "failed to regenerate shipped plugin packages");
+    }
+    // The parts the gateway ships on the plugin contracts install
+    // themselves once per shipped version, through the same path an
+    // operator's package takes, with provenance `shipped`.
+    {
+        let reserved = crate::plugin::built_in_tool_names(&state);
+        let names: Vec<&str> = crate::shipped_plugins::SHIPPED_PLUGINS
+            .iter()
+            .map(|plugin| plugin.name)
+            .collect();
+        for installed in state
+            .plugins
+            .install_shipped(
+                &crate::shipped_plugins::root(&state.config_root),
+                &names,
+                &reserved,
+            )
+            .await
+        {
+            info!(
+                "Installed shipped plugin {} revision {}",
+                installed.name, installed.revision
+            );
+        }
+    }
+    // Overrides for models a hand edit removed leave memory whatever happens;
+    // a failed discard keeps them stored until the next start or until the
+    // key is added again, which settles it first.
+    if let Err(error) = state
+        .plugins
+        .prune_model_settings(&state.active_config().models)
+        .await
+    {
+        warn!(%error, "settings for removed models could not be discarded from storage");
+    }
+    // A provider entry an installed plugin serves was built before the
+    // plugins loaded; build the chain again now that its adapter can serve.
+    if config
+        .providers
+        .entries
+        .values()
+        .any(|provider| provider.protocol == swage_config::Protocol::Plugin)
+    {
+        state.replace_provider(create_state_provider(&state, &config, &startup_keys).await);
+    }
+    // A provider whose key could not be read refuses every request; the
+    // first listing sweep to read the key builds it again.
+    let built = startup_keys.built().await;
+    state.note_chat_keys_built(built.chat);
+    state.note_voice_key_built(built.voice);
+    if let Err(error) = crate::shipped_skill_projection::regenerate(&state.config_root).await {
+        warn!(%error, "failed to regenerate shipped skill resources");
+    }
     let router = crate::server::build_router(state.clone());
     let background_shutdown = CancellationToken::new();
     let schedule_handle = crate::schedule::spawn_schedule_loop_until_cancelled(
@@ -565,19 +603,7 @@ pub async fn run_gateway_holding(
         background_shutdown.clone(),
     );
 
-    // Step 10: Bind the TCP listener.
-    let listener = match tokio::net::TcpListener::bind(addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!(
-                "Failed to bind to port {} — is something already using it? ({e})",
-                addr.port()
-            );
-            std::process::exit(1);
-        }
-    };
-
-    // Step 11: Write runtime metadata so the CLI can discover this process.
+    // Write runtime metadata so the CLI can discover this process.
     //
     // Use the bound port, including an OS-assigned port, with an address
     // clients on this machine can open.
@@ -595,9 +621,10 @@ pub async fn run_gateway_holding(
         warn!("Failed to write runtime metadata: {e} — CLI discovery will not work");
     }
 
-    // Step 12: Serve until shutdown.
+    // Serve until shutdown.
     info!("Swage gateway listening on {bound_addr}");
     let state_for_shutdown = state.clone();
+    let background_for_shutdown = background_shutdown.clone();
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
@@ -609,16 +636,25 @@ pub async fn run_gateway_holding(
                 info!("HTTP shutdown endpoint triggered graceful shutdown");
             }
         }
+        // Cancel background loops (including periodic model listing refreshes)
+        // as soon as shutdown begins so no new wrapped request dispatches
+        // while active turns are shutting down.
+        background_for_shutdown.cancel();
         crate::shutdown::shutdown_active_turns(&state_for_shutdown).await;
     })
     .await
     .expect("server error");
+    // Drop in-flight background requests before waiting for their wrapper
+    // audit and cleanup tasks. The listing loop owns those request futures.
+    background_shutdown.cancel();
+    if let Err(error) = model_listing_handle.await {
+        warn!(%error, "background model listing loop did not shut down cleanly");
+    }
     state.plugin_invocations.drained().await;
     state.drain_workspace_changes().await;
 
     {
         state.stop_agent_message_expiry();
-        background_shutdown.cancel();
         for (name, handle) in [
             ("schedule", schedule_handle),
             ("workflow wake", workflow_wake_handle),
@@ -641,15 +677,14 @@ pub async fn run_gateway_holding(
         }
     }
 
-    if let Err(error) = model_listing_handle.await {
-        warn!(%error, "background model listing loop did not shut down cleanly");
-    }
     if let Err(error) = plugin_idle_handle.await {
         warn!(%error, "background plugin idle loop did not shut down cleanly");
     }
     state.plugins.shutdown().await;
     state.browser_runtime.shutdown().await;
     state.worktree_host.shutdown().await;
+    // A completion that ended as the gateway stopped keeps its record.
+    crate::completion_record::completion_records_written(std::time::Duration::from_secs(5)).await;
 
     // Step 12c: Remove runtime metadata now that the gateway has stopped.
     if let Err(e) = RuntimeMetadata::remove() {
@@ -683,14 +718,15 @@ pub(crate) async fn create_voice_provider(
             "voice needs an OpenAI-protocol default provider; no default provider/model pair is configured",
         ));
     };
-    let provider_config = match resolve_provider_config(provider_endpoint, model_endpoint, keys)
+    let provider_config = match keys
+        .voice_key(&model_endpoint.provider_id, provider_endpoint)
         .await
     {
-        Ok(config) => config,
-        Err(_) => {
-            return Arc::new(swage_provider::UnsupportedVoiceProvider::new(
-                "voice is unavailable because the default provider's credentials are unavailable",
-            ));
+        Ok(api_key) => model_provider_config(provider_endpoint, model_endpoint, api_key),
+        Err(error) => {
+            return Arc::new(swage_provider::UnsupportedVoiceProvider::new(format!(
+                "voice is unavailable because the default provider's key cannot be read: {error}"
+            )));
         }
     };
     if let Err(reason) = crate::provider_credential_exposure::judge(
@@ -1000,6 +1036,71 @@ fn init_logging(config: &swage_config::ResolvedConfig) {
 // Construction helpers (private)
 // ---------------------------------------------------------------------------
 
+/// Stop the start where the data root's path no longer names the directory
+/// `hold` holds.
+fn require_held_root_path(hold: &crate::data_root_lock::DataRootLock) {
+    if !hold.names_held_directory() {
+        eprintln!(
+            "The data root {} moved while the gateway was starting.",
+            hold.path().display()
+        );
+        std::process::exit(1);
+    }
+}
+
+/// What stands around provider calls, as the placement file in the data
+/// root `root` holds says, read and held open; `None` where the root has no
+/// such file.
+fn open_provider_call_placement(
+    root: &crate::data_root_lock::DataRootLock,
+) -> Result<Option<(swage_config::ProviderCallPlacement, swage_sandbox::HeldFile)>, String> {
+    match root.open_entry(swage_config::PROVIDER_CALLS_FILE) {
+        Ok(file) => read_provider_call_placement(root, file).map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(placement_unopened(root, &error)),
+    }
+}
+
+/// [`open_provider_call_placement`], writing a placement that places nothing
+/// where the root has none.
+pub(crate) fn hold_provider_call_placement(
+    root: &crate::data_root_lock::DataRootLock,
+) -> Result<(swage_config::ProviderCallPlacement, swage_sandbox::HeldFile), String> {
+    use swage_config::PROVIDER_CALLS_FILE;
+
+    if let Some(held) = open_provider_call_placement(root)? {
+        return Ok(held);
+    }
+    let file = match root.create_empty_entry(PROVIDER_CALLS_FILE) {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            root.open_entry(PROVIDER_CALLS_FILE)
+        }
+        result => result,
+    }
+    .map_err(|error| placement_unopened(root, &error))?;
+    read_provider_call_placement(root, file)
+}
+
+fn read_provider_call_placement(
+    root: &crate::data_root_lock::DataRootLock,
+    mut file: std::fs::File,
+) -> Result<(swage_config::ProviderCallPlacement, swage_sandbox::HeldFile), String> {
+    let path = swage_config::ProviderCallPlacement::path(root.path());
+    let placement = swage_config::ProviderCallPlacement::read_open_file(&path, &mut file)
+        .map_err(|problem| problem.to_string())?;
+    Ok((placement, swage_sandbox::HeldFile::hold(path, file)))
+}
+
+fn placement_unopened(
+    root: &crate::data_root_lock::DataRootLock,
+    error: &std::io::Error,
+) -> String {
+    format!(
+        "{}: what stands around provider calls could not be opened: {error}",
+        swage_config::ProviderCallPlacement::path(root.path()).display()
+    )
+}
+
 /// Open the persistent SQLite storage backend.
 ///
 /// Returns `Arc<SqliteStorage>` rather than an erased trait object so the caller
@@ -1068,13 +1169,47 @@ pub(crate) fn check_data_root_store(
         .map_err(|error| storage_open_error(&store, &error))
 }
 
-/// Carry the store under the held data root before launching the gateway.
-/// The saved catalogue and the existing managed-secret key must be readable.
-pub(crate) fn carry_data_root_store(root: &std::path::Path) -> Result<(), String> {
+/// Carry the store under the data root `hold` holds before the gateway is
+/// launched on it, to listen where `port` and `host` say or the
+/// configuration does. A carried store cannot be opened by the release that
+/// made it, so what the gateway's own start would refuse and can be known
+/// here is refused first: an address already taken, what stands around
+/// provider calls, a root no longer held, and the managed-secret key. The
+/// carry then reads the data root as the release left it, the saved
+/// catalogue included, which must be readable. `carrying` is called as the
+/// carry begins, once nothing before it has refused.
+pub(crate) fn carry_data_root_store(
+    hold: &crate::data_root_lock::DataRootLock,
+    port: Option<u16>,
+    host: Option<&str>,
+    carrying: impl FnOnce(),
+) -> Result<(), String> {
+    let root = hold.path();
     let store = root.join(STORE_FILE);
-    let managed_secret_key = read_managed_secret_key(root)?;
     let config =
         swage_config::load_running_config_for_carry(root).map_err(|error| error.to_string())?;
+    let addr = gateway_bind_address(
+        host.unwrap_or(&config.server.host),
+        port.unwrap_or(config.server.port),
+    )
+    .map_err(|error| error.to_string())?;
+    // The gateway reserves the address once it is launched; one taken now
+    // is refused before the store is touched.
+    drop(std::net::TcpListener::bind(addr).map_err(|error| {
+        format!(
+            "Failed to bind to port {} — is something already using it? ({error})",
+            addr.port()
+        )
+    })?);
+    drop(open_provider_call_placement(hold)?);
+    if !hold.names_held_directory() {
+        return Err(format!(
+            "The data root {} moved while the gateway was starting.",
+            root.display()
+        ));
+    }
+    let managed_secret_key = read_managed_secret_key(root)?;
+    carrying();
     swage_storage::SqliteStorage::carry_forward(
         &store,
         &DataRootAtStart {
@@ -1446,7 +1581,31 @@ fn swage_database_path() -> Result<PathBuf, swage_config::ConfigProblem> {
 /// included, match the turn's configuration. A different route, or a model
 /// absent from the runtime chain, needs a provider built from the turn's
 /// configuration, where the selected entry leads.
+///
+/// The handle follows a provider key's change: its first call after the
+/// running providers were built again for a key is served by the provider
+/// resolved afresh in the same way, so a turn under way stops sending a
+/// revoked or rotated key from its next model call.
 pub(crate) async fn selected_model_provider(
+    state: &crate::state::AppState,
+    config: &swage_config::ResolvedConfig,
+) -> Arc<dyn swage_provider::LlmProvider> {
+    let resolved_at = state.provider_key_changes();
+    let provider = selected_model_provider_now(state, config).await;
+    let (state_for_resolve, config) = (state.clone(), Arc::new(config.clone()));
+    Arc::new(crate::provider_keys::KeyFollowingProvider::new(
+        state,
+        resolved_at,
+        provider,
+        Arc::new(move || {
+            let (state, config) = (state_for_resolve.clone(), Arc::clone(&config));
+            Box::pin(async move { selected_model_provider_now(&state, &config).await })
+        }),
+    ))
+}
+
+/// [`selected_model_provider`] as the running providers and keys stand now.
+async fn selected_model_provider_now(
     state: &crate::state::AppState,
     config: &swage_config::ResolvedConfig,
 ) -> Arc<dyn swage_provider::LlmProvider> {
@@ -1544,24 +1703,34 @@ pub(crate) async fn pinned_completion_provider(
             ),
         });
     }
+    let limits = state.route_output_limits();
     let provider_config = resolve_provider_config(
         route.endpoint,
         route.model,
         &crate::provider_keys::ProviderKeys::new(&state.secret_manager),
     )
     .await?;
+    let judgement = crate::provider_credential_exposure::judge(
+        state.storage.as_ref(),
+        route.provider_id,
+        provider_config.plaintext_credential_verdict(route.endpoint.plaintext_credentials),
+    )
+    .await;
     let provider = recorded_completion_adapter(
         route,
-        provider_config.with_call_wrapper(state.provider_call_wrapper()),
+        judgement.map(|()| provider_config.with_call_wrapper(state.provider_call_wrapper())),
         &state.secret_manager,
         &state.storage,
         Some((state, false)),
         config,
+        Some(&limits),
     )
     .await;
     Ok(build_provider_chain(
         vec![provider],
         swage_provider::retry::RetryConfig::default(),
+        &state.storage,
+        &state.secret_manager,
     ))
 }
 
@@ -1589,12 +1758,29 @@ fn runtime_serves_selected_route(
 /// what an adapter built for the turn knows before its first request.
 pub(crate) fn adapter_output_limit(state: &crate::state::AppState, key: &str) -> Option<u32> {
     let runtime = state.active_config();
-    let model = runtime.models.entries.get(key)?;
+    let model = runtime
+        .models
+        .entries
+        .get(key)
+        .or_else(|| runtime.models.withheld.get(key))?;
     let endpoint = runtime.providers.entries.get(&model.provider_id)?;
+    if !model.offered {
+        return swage_provider::documented_output_limit(&endpoint.protocol, &model.model_id);
+    }
     if runtime_serves_route(&runtime, key, model, endpoint) {
         state.active_provider().output_limit(&model.model_id)
     } else {
-        swage_provider::documented_output_limit(&endpoint.protocol, &model.model_id)
+        let stated = (endpoint.protocol == swage_config::Protocol::Anthropic)
+            .then(|| {
+                state
+                    .route_output_limits()
+                    .for_endpoint(&model.provider_id, endpoint.request_base_url())
+                    .get(&model.model_id)
+            })
+            .flatten();
+        stated.or_else(|| {
+            swage_provider::documented_output_limit(&endpoint.protocol, &model.model_id)
+        })
     }
 }
 
@@ -1631,6 +1817,8 @@ fn runtime_serves_route(
 /// here, so an entry reuses another's provider only when these agree.
 #[derive(Debug, PartialEq, Eq)]
 struct EntryServing {
+    /// Translations resolve per-model settings by the selected catalogue key.
+    adapter_model_key: Option<String>,
     reasoning_replay: Option<swage_config::ReasoningReplay>,
     /// Set where the entry's model does not take supplied reasoning; it
     /// names the entry, so the record of reasoning left out names the
@@ -1650,6 +1838,8 @@ impl EntryServing {
     ) -> Self {
         let accepts = model.accepts_supplied_reasoning(&provider.protocol);
         Self {
+            adapter_model_key: (provider.protocol == swage_config::Protocol::Plugin)
+                .then(|| key.to_owned()),
             reasoning_replay: model.declared_reasoning_replay(),
             short_replies: model.asks_for_short_replies(provider).answer,
             refused_reasoning: (!accepts.answer).then(|| {
@@ -1753,12 +1943,18 @@ async fn create_provider_with_retry(
         ));
     }
 
+    let limits = plugin_host
+        .filter(|(_, use_install_plugins)| !use_install_plugins)
+        .map(|(state, _)| state.route_output_limits());
     let mut providers = Vec::new();
     // Warned about once each, however many of their models are built.
     let mut warned_providers = BTreeSet::new();
-    // Each provider's key as this build read it.
-    let mut build_keys: std::collections::HashMap<String, Option<String>> =
+    // Each provider's key as this build read it, or why it could not be.
+    let mut build_keys: std::collections::HashMap<String, Result<Option<String>, String>> =
         std::collections::HashMap::new();
+    // Each provider's plaintext-credential judgement, made once for all of
+    // its models: they share its endpoint and key.
+    let mut judged = std::collections::HashMap::new();
     for model_id in ordered_runtime_model_ids(config) {
         let Some(model_endpoint) = config.models.entries.get(&model_id) else {
             continue;
@@ -1795,43 +1991,80 @@ async fn create_provider_with_retry(
         }
         // Read once for the build however many of the provider's models are
         // built, so every one of them carries the same key: a key that
-        // reads again partway through is left to the rebuild the failure
-        // schedules (`ProviderKeys::any_failed`).
+        // reads again partway through is left to the next sweep, which
+        // finds it reads otherwise than this build recorded.
         let api_key = match build_keys.get(&model_endpoint.provider_id) {
             Some(api_key) => api_key.clone(),
             None => {
-                let api_key = keys.key(provider_endpoint).await.unwrap_or_else(|e| {
-                    if first_of_provider {
+                let api_key = keys
+                    .chat_key(&model_endpoint.provider_id, provider_endpoint)
+                    .await
+                    .map_err(|e| {
                         tracing::warn!(
                             provider_id = %model_endpoint.provider_id,
                             "Provider not fully configured: {e}. \
                              The server will start, but this provider's models \
-                             will fail until its API key is set."
+                             will refuse every request until its API key can be read."
                         );
-                    }
-                    None
-                });
+                        e.to_string()
+                    });
                 build_keys.insert(model_endpoint.provider_id.clone(), api_key.clone());
                 api_key
             }
         };
-        let provider_config = model_provider_config(provider_endpoint, model_endpoint, api_key);
-        providers.push(
-            recorded_completion_adapter(
-                swage_config::ProviderRoute {
-                    model_key: &model_id,
-                    provider_id: &model_endpoint.provider_id,
-                    endpoint: provider_endpoint,
-                    model: model_endpoint,
-                },
-                provider_config.with_call_wrapper(call_wrapper.clone()),
+        let route = swage_config::ProviderRoute {
+            model_key: &model_id,
+            provider_id: &model_endpoint.provider_id,
+            endpoint: provider_endpoint,
+            model: model_endpoint,
+        };
+        providers.push(match api_key {
+            Ok(api_key) => {
+                let provider_config =
+                    model_provider_config(provider_endpoint, model_endpoint, api_key);
+                let judgement = match judged.get(&model_endpoint.provider_id) {
+                    Some(judgement) => Clone::clone(judgement),
+                    None => {
+                        let judgement = crate::provider_credential_exposure::judge(
+                            storage.as_ref(),
+                            &model_endpoint.provider_id,
+                            provider_config.plaintext_credential_verdict(
+                                provider_endpoint.plaintext_credentials,
+                            ),
+                        )
+                        .await;
+                        judged.insert(model_endpoint.provider_id.clone(), judgement.clone());
+                        judgement
+                    }
+                };
+                recorded_completion_adapter(
+                    route,
+                    judgement.map(|()| provider_config.with_call_wrapper(call_wrapper.clone())),
+                    keys.secret_manager(),
+                    storage,
+                    plugin_host,
+                    config,
+                    limits.as_deref(),
+                )
+                .await
+            }
+            // A provider configured with a key that cannot be read sends
+            // nothing in its name: it is not the keyless endpoint a
+            // provider configured with no key is.
+            Err(reason) => recorded_completion_adapter(
+                route,
+                Err(format!(
+                    "provider '{}' cannot send this request: its API key cannot be read ({reason})",
+                    model_endpoint.provider_id
+                )),
                 keys.secret_manager(),
                 storage,
                 plugin_host,
                 config,
+                limits.as_deref(),
             )
             .await,
-        );
+        });
     }
 
     if providers.is_empty() {
@@ -1840,16 +2073,22 @@ async fn create_provider_with_retry(
         ));
     }
 
-    build_provider_chain(providers, retry)
+    build_provider_chain(providers, retry, storage, keys.secret_manager())
 }
 
+/// The recorded adapter for `route`, built from `provider_config`, or
+/// answering every request with the reason it may not send where there is
+/// none to send with: a key that cannot be read, or one the
+/// plaintext-credential policy refuses
+/// ([`crate::provider_credential_exposure::judge`]).
 async fn recorded_completion_adapter(
     route: swage_config::ProviderRoute<'_>,
-    provider_config: swage_provider::ProviderConfig,
+    provider_config: Result<swage_provider::ProviderConfig, String>,
     secret_manager: &crate::secret::SecretManager,
     storage: &Arc<dyn swage_storage::store::Storage>,
     plugin_host: Option<(&crate::state::AppState, bool)>,
     config: &swage_config::ResolvedConfig,
+    limits: Option<&crate::state::RouteOutputLimits>,
 ) -> Box<dyn swage_provider::LlmProvider> {
     let swage_config::ProviderRoute {
         model_key,
@@ -1858,14 +2097,9 @@ async fn recorded_completion_adapter(
         model,
     } = route;
     let serving = EntryServing::of(model_key, model, endpoint);
-    let provider = match crate::provider_credential_exposure::judge(
-        storage.as_ref(),
-        provider_id,
-        provider_config.plaintext_credential_verdict(endpoint.plaintext_credentials),
-    )
-    .await
-    {
-        Ok(()) => concrete_provider(
+    let provider = match provider_config {
+        Ok(provider_config) => concrete_provider(
+            model_key,
             endpoint,
             provider_config
                 .with_provider_id(provider_id)
@@ -1875,6 +2109,9 @@ async fn recorded_completion_adapter(
                 .with_short_replies(serving.short_replies),
             plugin_host,
             config,
+            limits
+                .filter(|_| endpoint.protocol == swage_config::Protocol::Anthropic)
+                .map(|limits| limits.for_endpoint(provider_id, endpoint.request_base_url())),
         ),
         Err(reason) => Box::new(swage_provider::UnsupportedLlmProvider::for_model(
             reason,
@@ -1911,18 +2148,27 @@ fn ordered_runtime_model_ids(config: &swage_config::ResolvedConfig) -> Vec<Strin
     ordered
 }
 
-/// The adapter for `endpoint`'s protocol. A `plugin` entry resolves its
-/// adapter from the gateway's installed functions when a round starts.
+/// The adapter for `endpoint`'s protocol, serving the catalogue model
+/// `model_key`. A `plugin` entry resolves its adapter from the gateway's
+/// installed functions when a round starts, and translates under the
+/// settings saved for that key.
 fn concrete_provider(
+    model_key: &str,
     endpoint: &swage_config::ProviderEndpointConfig,
     provider_config: swage_provider::ProviderConfig,
     plugin_host: Option<(&crate::state::AppState, bool)>,
     config: &swage_config::ResolvedConfig,
+    limits: Option<Arc<swage_provider::anthropic::StatedOutputLimits>>,
 ) -> Box<dyn swage_provider::LlmProvider> {
     match endpoint.protocol {
-        swage_config::Protocol::Anthropic => Box::new(
-            swage_provider::anthropic::AnthropicProvider::from_config(provider_config),
-        ),
+        swage_config::Protocol::Anthropic => {
+            let provider =
+                swage_provider::anthropic::AnthropicProvider::from_config(provider_config);
+            Box::new(match limits {
+                Some(limits) => provider.with_stated_output_limits(limits),
+                None => provider,
+            })
+        }
         swage_config::Protocol::OpenAi => Box::new(
             swage_provider::openai::OpenAiProvider::from_config(provider_config),
         ),
@@ -1966,6 +2212,7 @@ fn concrete_provider(
                 Arc::new(crate::plugin::provider::PluginEndpointTranslator::new(
                     state,
                     adapter,
+                    model_key,
                     config,
                     resolve_topic,
                 )),
@@ -1978,10 +2225,13 @@ fn concrete_provider(
 /// retried on its own. A request is answered by the adapter for the model
 /// it names, or by the lead where it names none, and by no other: there is
 /// no fallback to a model the request did not name, and a request naming a
-/// model no adapter serves is refused.
+/// model no adapter serves is refused, the refusal recorded through
+/// `storage` as any completion is (`completion_record`).
 pub(crate) fn build_provider_chain(
     providers: Vec<Box<dyn swage_provider::LlmProvider>>,
     retry: swage_provider::retry::RetryConfig,
+    storage: &Arc<dyn swage_storage::store::Storage>,
+    secret_manager: &crate::secret::SecretManager,
 ) -> Arc<dyn swage_provider::LlmProvider> {
     use swage_provider::builder::ProviderChainBuilder;
 
@@ -1996,9 +2246,20 @@ pub(crate) fn build_provider_chain(
     let lead = retried
         .next()
         .expect("provider chain is non-empty after default provider validation");
-    Arc::new(swage_provider::model_router::ModelRouterProvider::new(
-        lead, retried,
-    ))
+    let (storage, secret_manager) = (Arc::clone(storage), secret_manager.clone());
+    Arc::new(
+        swage_provider::model_router::ModelRouterProvider::new(lead, retried).with_refusal(
+            Arc::new(move |model, reason| {
+                Arc::new(crate::completion_record::RecordingProvider::new(
+                    Arc::new(swage_provider::UnsupportedLlmProvider::for_model(
+                        reason, model,
+                    )),
+                    Arc::clone(&storage),
+                    secret_manager.clone(),
+                ))
+            }),
+        ),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2007,6 +2268,7 @@ pub(crate) fn build_provider_chain(
 
 #[cfg(test)]
 mod tests {
+
     use crate::test_support::SwageHomeGuard;
 
     use super::*;
@@ -2027,6 +2289,28 @@ mod tests {
     use tokio::net::TcpListener;
 
     use swage_agent::fixtures::TraceRecorder;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn provider_placement_is_opened_under_the_held_directory() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("data");
+        let held = crate::data_root_lock::DataRootLock::acquire(&root).unwrap();
+        let moved = scratch.path().join("moved");
+        std::fs::rename(&root, &moved).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let replacement = swage_config::ProviderCallPlacement::path(&root);
+        std::fs::write(&replacement, "replacement_marker = true").unwrap();
+
+        let (placement, file) = super::hold_provider_call_placement(&held).unwrap();
+        assert!(placement.wrappers.is_empty());
+        assert_eq!(file.file().metadata().unwrap().len(), 0);
+        assert!(swage_config::ProviderCallPlacement::path(&moved).is_file());
+        assert_eq!(
+            std::fs::read_to_string(&replacement).unwrap(),
+            "replacement_marker = true"
+        );
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn startup_recovery_retains_replayable_and_finalised_changed_worktrees() {
@@ -2410,7 +2694,8 @@ mod tests {
             }
             assert_eq!(check_data_root_store(root).unwrap(), Some("0.0.2"));
             if carried_by_start {
-                carry_data_root_store(root).unwrap();
+                let hold = crate::data_root_lock::DataRootLock::acquire(root).unwrap();
+                carry_data_root_store(&hold, Some(0), Some("127.0.0.1"), || {}).unwrap();
             }
             let config = swage_config::load_running_config_from(root).unwrap();
             let managed_secret_key = ManagedSecretKey::Missing;

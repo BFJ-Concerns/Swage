@@ -47,6 +47,10 @@ export interface ConnectionStoreOptions {
   // Called whenever a connection to a conversation opens, first or again,
   // before any event of that connection is relayed.
   onConnected?: (conversationId: string) => void;
+  // Called when a conversation's connection cannot be held here: another
+  // view holds it, or it cannot be opened. Whatever was being followed on
+  // it goes on unseen until a connection opens.
+  onUnavailable?: (conversationId: string) => void;
 }
 
 export function createConnectionStore(
@@ -94,6 +98,7 @@ export function createConnectionStore(
       if (newStatus === "connected" && needsRecovery.delete(conversationId)) {
         options?.onReconnect?.(conversationId, sentPendingMessages ?? false);
       }
+      if (newStatus === "error") options?.onUnavailable?.(conversationId);
       if (conversationId !== selectedConversationId) return;
       errorMessageStore.set(
         newStatus === "error"

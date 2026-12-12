@@ -676,7 +676,7 @@ impl SessionScope {
             config,
             model_refusal,
         } = settled;
-        let (agent_config, _) = crate::turn::build_agent_config_for_topic_workspace(
+        let (mut agent_config, _) = crate::turn::build_agent_config_for_topic_workspace(
             state,
             session.agent_id.clone(),
             &config,
@@ -686,6 +686,12 @@ impl SessionScope {
             session.active_workspace_attachment_id,
         )
         .await;
+        agent_config.tool_output_directory = Some(crate::turn::session_tool_output_directory(
+            &state.config_root,
+            &topic.location(),
+            session.id,
+            session.metadata.as_ref(),
+        ));
         Self {
             browser,
             topic,

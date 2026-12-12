@@ -12,7 +12,7 @@
 //!
 //! Each step is handed its value with registered secret values masked, as
 //! every added step is (`super::steps`). An after step is handed the result
-//! as the model would read it. New inline images are saved as a step
+//! as the model would read it. Images are saved as a step
 //! returns, so its audit record and later steps receive the saved paths.
 //! A step that hands the text back unchanged leaves the result in place.
 //!
@@ -30,7 +30,7 @@ use swage_protocol::client::conversation::ToolOutcome;
 use swage_protocol::client::turn_graph::{StepPosition, TurnSlot};
 use swage_protocol::provider::{ToolCall, ToolResult};
 use swage_tool::context::ToolContext;
-use swage_tool::dispatch::{CallHookDecision, ToolCallHook};
+use swage_tool::dispatch::{CallHookDecision, ToolCallHook, ToolExecutionStrategy};
 use swage_tool::output::ToolOutput;
 
 use super::ActiveGraph;
@@ -157,12 +157,13 @@ impl ToolCallHook for ToolDispatchSite {
         tool_name: &str,
         mut output: ToolOutput,
         ctx: &dyn ToolContext,
+        strategy: Option<&dyn ToolExecutionStrategy>,
     ) -> ToolOutput {
         if self.runner.stopped().is_some() {
             return output;
         }
         if let Some(hooks) = &self.hooks {
-            output = hooks.after_dispatch(tool_name, output, ctx).await;
+            output = hooks.after_dispatch(tool_name, output, ctx, strategy).await;
         }
         let call_id = ctx.call_id().unwrap_or_default().to_owned();
         let is_error = output.execution.outcome != ToolOutcome::Succeeded;
@@ -187,24 +188,15 @@ impl ToolCallHook for ToolDispatchSite {
                     if result.call_id != call_id || result.is_error != is_error {
                         return Err("the step changed the call's id or whether it failed".into());
                     }
-                    if let Ok(mut content) = serde_json::from_str::<Value>(&result.content)
+                    if let Some(strategy) = strategy
+                        && let Ok(mut content) = serde_json::from_str::<Value>(&result.content)
                         && content
                             .get(swage_tool::result_images::RESULT_IMAGES_FIELD)
-                            .and_then(Value::as_array)
-                            .is_some_and(|images| {
-                                images.iter().any(|image| image.get("data").is_some())
-                            })
+                            .is_some_and(Value::is_array)
                     {
-                        use crate::tool::result_images::{CallPlace, SavedBy, save_result_images};
-                        // Inline data needs no file access on the machine that ran
-                        // the tool. Named files are resolved at dispatch settlement.
-                        save_result_images(
-                            &mut content,
-                            ctx,
-                            CallPlace::Gateway,
-                            SavedBy::InlineStep(uuid::Uuid::new_v4()),
-                        )
-                        .await;
+                        strategy
+                            .settle_hooked_result(&mut content, ctx, Some(uuid::Uuid::new_v4()))
+                            .await;
                         result.content = content.to_string();
                         recorded["content"] = Value::String(result.content.clone());
                     }
@@ -282,8 +274,11 @@ impl ToolCallHook for ModelChoiceGuard {
         tool_name: &str,
         output: ToolOutput,
         ctx: &dyn ToolContext,
+        strategy: Option<&dyn ToolExecutionStrategy>,
     ) -> ToolOutput {
-        self.inner.after_dispatch(tool_name, output, ctx).await
+        self.inner
+            .after_dispatch(tool_name, output, ctx, strategy)
+            .await
     }
 }
 
@@ -461,7 +456,9 @@ mod tests {
             function image(result, data) {
                 return { ...result, content: JSON.stringify({ images: [{ data }] }) };
             }
-            swage.provide.slot("add_image", (result) => image(result, "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADAAAAAAAAAAA="));
+            swage.provide.slot("add_image", (result) => ({
+                ...result, content: JSON.stringify({ images: [{ path: "source.png" }] })
+            }));
             swage.provide.slot("replace_image", (result) => image(result, "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADAAAAAAAAAAA="));
 
             "#,
@@ -528,6 +525,16 @@ mod tests {
                 swage_tool::fixtures::EchoTool::with_optional_text().returning_text_under("echoed"),
             ) as Arc<dyn swage_tool::tool::Tool>])
             .with_call_hook(hook)
+            .with_execution_strategy(Arc::new(
+                crate::tool_executor::GatewayExecutionStrategy::new(
+                    None,
+                    tokio::sync::mpsc::unbounded_channel().0,
+                    None,
+                    state.secret_manager.clone(),
+                    state.storage.clone(),
+                    None,
+                ),
+            ))
         };
         let mut ctx = swage_tool::context::MockToolContext::new("gateway", "session");
         ctx.call_id = Some("call-1".into());
@@ -619,6 +626,14 @@ mod tests {
         );
 
         ctx.working_directory = root.path().to_owned();
+        use base64::Engine as _;
+        std::fs::write(
+            root.path().join("source.png"),
+            base64::engine::general_purpose::STANDARD
+                .decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAADAAAAAAAAAAA=")
+                .unwrap(),
+        )
+        .unwrap();
         let graph = propose(vec![
             added("add_image", StepPosition::After),
             added("replace_image", StepPosition::After),
@@ -648,6 +663,7 @@ mod tests {
                     .unwrap();
             let image = &content["images"][0];
             let path = image["path"].as_str().unwrap();
+            assert_ne!(path, root.path().join("source.png").to_str().unwrap());
             let bytes = std::fs::read(path).unwrap();
             assert_eq!(
                 swage_core::sniff_image(&bytes).unwrap().dimensions,

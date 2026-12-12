@@ -3,6 +3,16 @@
 // Manages the WebSocket lifecycle for a single conversation: connect,
 // send client events, dispatch server events to callbacks, and handle
 // reconnection with exponential backoff.
+//
+// The client is a view of the conversation socket's contract
+// (`swage-protocol`, `client/websocket.rs`). It is connected once the gateway
+// says it holds the conversation (`attached`), not when the socket opens: a
+// refused socket opens too. It names its channels in the socket's address,
+// so a turn already running is replayed with them. It answers each
+// `heartbeat` at once, and takes a socket that has carried nothing for the
+// silence limit `attached` declared as dead, dialling again. A view refused
+// because another holds the conversation goes on dialling until it is
+// admitted.
 
 import {
   isKnownServerEventType,
@@ -11,6 +21,8 @@ import {
   type KnownServerEvent,
   type ServerEvent,
 } from "../types";
+
+import type { ConversationSocketQuery } from "../protocol/ConversationSocketQuery";
 
 import { getConversation } from "./conversations";
 import { gatewaySocketUrl } from "./gateway-socket";
@@ -71,6 +83,23 @@ const BACKOFF_MAX_MS = 30_000;
 // Each failed reconnect multiplies the delay by this factor.
 const BACKOFF_FACTOR = 2;
 
+// A connection that stayed open this long was not one drop of a flapping
+// connection: the next drop is retried from the base delay.
+const STEADY_CONNECTION_MS = BACKOFF_MAX_MS;
+
+// A view refused because another holds the conversation dials again soon,
+// for a holder that was already closing (the page this one replaced on a
+// refresh), and then at this interval until the holder goes. It dials only
+// while its page is in sight: the holder's own redial after a dropped
+// connection is then not raced by a page nobody is looking at, which would
+// take the conversation from the one in use.
+const REFUSED_FIRST_REDIAL_MS = 1_000;
+const REFUSED_REDIAL_MS = 5_000;
+
+// The channels the conversation surface draws inline: tools for call cards,
+// retry for provider retry chips.
+const VIEW_CHANNELS = { channels: "tools,retry" } satisfies ConversationSocketQuery;
+
 // ---------------------------------------------------------------------------
 // Factory
 // ---------------------------------------------------------------------------
@@ -86,6 +115,14 @@ export function createWebSocketClient(
 
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectDelay = BACKOFF_BASE_MS;
+  let refusedRedialDelay = REFUSED_FIRST_REDIAL_MS;
+  // Ends the wait of a refused view for its page to come into sight.
+  let stopSightWatch: (() => void) | null = null;
+
+  // The watch on the attached socket's silence: when it last carried a
+  // frame, and the timer that asks whether that is too long ago.
+  let lastHeardAt = 0;
+  let silenceTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Frames queued during opening are sent on upgrade, then retained until a
   // server event confirms admission. A refused socket upgrades too, but never
@@ -124,17 +161,73 @@ export function createWebSocketClient(
     return frames;
   }
 
-  function scheduleReconnect(): void {
+  function stopWaitingToDial(): void {
     if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    stopSightWatch?.();
+    stopSightWatch = null;
+  }
 
-    const delay = reconnectDelay;
+  function dialAfter(delay: number, dial: () => void = attemptConnect): void {
+    stopWaitingToDial();
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
-      attemptConnect();
+      dial();
     }, delay);
+  }
 
+  function pageInSight(): boolean {
+    return typeof document === "undefined" || document.visibilityState === "visible";
+  }
+
+  // The dial of a refused view: now where its page is in sight, else as
+  // soon as it comes into sight.
+  function dialOnceInSight(): void {
+    if (pageInSight()) {
+      attemptConnect();
+      return;
+    }
+    const onChange = (): void => {
+      if (!pageInSight()) return;
+      stopWaitingToDial();
+      attemptConnect();
+    };
+    document.addEventListener("visibilitychange", onChange);
+    stopSightWatch = () => document.removeEventListener("visibilitychange", onChange);
+  }
+
+  function scheduleReconnect(): void {
+    dialAfter(reconnectDelay);
     // Grow delay for the next attempt, capped at the ceiling.
     reconnectDelay = Math.min(reconnectDelay * BACKOFF_FACTOR, BACKOFF_MAX_MS);
+  }
+
+  function stopSilenceWatch(): void {
+    if (silenceTimer !== null) clearTimeout(silenceTimer);
+    silenceTimer = null;
+  }
+
+  // Takes `socket` for dead once it has carried nothing for `limit`: the
+  // gateway sends a heartbeat well inside that, so a socket this quiet is
+  // open in name only and will never say so itself.
+  function watchSilence(socket: WebSocket, limit: number): void {
+    stopSilenceWatch();
+    const check = (): void => {
+      silenceTimer = null;
+      if (ws !== socket) return;
+      const quiet = Date.now() - lastHeardAt;
+      if (quiet < limit) {
+        silenceTimer = setTimeout(check, limit - quiet);
+        return;
+      }
+      // The gateway has already let this view's hold go, so a new socket is
+      // admitted at once. The dead one is closed without waiting to hear it.
+      ws = null;
+      socket.close(1000, "gateway silent");
+      emitStatus("reconnecting");
+      attemptConnect();
+    };
+    silenceTimer = setTimeout(check, limit);
   }
 
   function attemptConnect(): void {
@@ -144,7 +237,7 @@ export function createWebSocketClient(
     const thisAttempt = ++attempt;
     const openingConversationId = conversationId;
     readingAddress = true;
-    gatewaySocketUrl(`/api/conversations/${openingConversationId}/ws`, options?.wsBaseUrl).then(
+    gatewaySocketUrl(`/api/conversations/${openingConversationId}/ws`, options?.wsBaseUrl, VIEW_CHANNELS).then(
       (url) => {
         if (thisAttempt !== attempt) return;
         readingAddress = false;
@@ -166,45 +259,57 @@ export function createWebSocketClient(
   function openSocket(url: string, openingConversationId: string): void {
     const socket = new WebSocket(url);
     let opened = false;
+    let openedAt = 0;
     ws = socket;
 
     socket.onopen = () => {
       if (ws !== socket) return;
       opened = true;
-      // Backoff delay is NOT reset here — it only resets when the caller
-      // explicitly calls connect() again. Keeping it growing means repeated
-      // open+drop cycles (e.g. a flapping connection) back off progressively
-      // rather than hammering the server at the base rate on every recovery.
-      // Subscribe to the live observability channels the conversation surface
-      // renders inline: tools for call cards, retry for provider retry chips.
-      socket.send(JSON.stringify({ type: "subscribe", channels: ["tools", "retry"] }));
-
-      // Deliver anything queued while the handshake was in flight.
+      // The delay is not reset here: a connection that opens and drops again
+      // (a flapping connection) backs off progressively and does not return
+      // to the base rate at every recovery. It resets when this connection
+      // closes after holding steady, or on an explicit connect().
+      openedAt = Date.now();
+      // Deliver anything queued while the handshake was in flight. The
+      // gateway reads it only if it admits this socket.
       for (const frame of pendingFrames) socket.send(JSON.stringify(frame));
-      emitStatus("connected", undefined, pendingFrames.some((frame) => frame.type === "send_message"));
     };
 
     socket.onmessage = (event: MessageEvent) => {
       if (ws !== socket) return;
+      lastHeardAt = Date.now();
       try {
-        let parsed = parseServerEventFrame(JSON.parse(event.data as string));
+        const parsed = parseServerEventFrame(JSON.parse(event.data as string));
         if (parsed.type === "error" && parsed.code === "already_connected") {
-          parsed = {
-            ...parsed,
-            message: "This conversation is open in another tab. Switch to that tab to continue, or close it and retry here.",
-          };
           const frames = takePendingFrames();
+          const refused = attempt;
           ws = null;
           socket.close(1000, "connection refused");
-          emitStatus("error", parsed.message);
+          emitStatus("error", "This conversation is open in another tab. It opens here once that tab closes.");
           frames.forEach(emitDeliveryFailure);
-          // Ownership refusal describes this connection, not the running turn.
+          // Ownership refusal describes this connection, not the running
+          // turn. The holder may go at any time: keep asking, unless what
+          // was just told of the refusal has connected or disconnected.
+          if (attempt !== refused) return;
+          dialAfter(refusedRedialDelay, dialOnceInSight);
+          refusedRedialDelay = REFUSED_REDIAL_MS;
           return;
         }
-        // A refused connection sends only already_connected and closes. Any
-        // other valid event comes from an admitted connection.
-        ownershipConfirmed = true;
-        pendingFrames = [];
+        if (parsed.type === "heartbeat") {
+          socket.send(JSON.stringify({ type: "heartbeat" } satisfies ClientEvent));
+          return;
+        }
+        if (parsed.type === "attached") watchSilence(socket, parsed.silence_limit_ms);
+        if (!ownershipConfirmed) {
+          // A refused connection sends only already_connected and closes.
+          // Any other frame comes from an admitted one, whose first is
+          // `attached`.
+          ownershipConfirmed = true;
+          refusedRedialDelay = REFUSED_FIRST_REDIAL_MS;
+          const sentMessages = takePendingFrames().some((frame) => frame.type === "send_message");
+          emitStatus("connected", undefined, sentMessages);
+          if (ws !== socket) return;
+        }
         for (const handler of eventHandlers)
           handler(parsed);
       } catch {
@@ -226,6 +331,7 @@ export function createWebSocketClient(
       // A replaced socket can close after its successor has opened. It no
       // longer owns this client's status or reconnect timer.
       if (ws !== socket) return;
+      stopSilenceWatch();
       // After the upgrade the gateway may already have read these frames.
       // Reconnect to recover their state without reporting failure or resending.
       const frames = takePendingFrames();
@@ -247,6 +353,8 @@ export function createWebSocketClient(
           }
         }
         if (ws !== socket) return;
+      } else if (Date.now() - openedAt >= STEADY_CONNECTION_MS) {
+        reconnectDelay = BACKOFF_BASE_MS;
       }
       scheduleReconnect();
     };
@@ -258,10 +366,7 @@ export function createWebSocketClient(
     connect(id: string): void {
       // Cancel any pending reconnect so we don't create a spurious socket
       // after the explicit connect.
-      if (reconnectTimer !== null) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
+      stopWaitingToDial();
 
       // Close any existing socket without triggering the reconnect path.
       if (ws !== null) {
@@ -272,7 +377,9 @@ export function createWebSocketClient(
 
       conversationId = id;
       reconnectDelay = BACKOFF_BASE_MS;
+      refusedRedialDelay = REFUSED_FIRST_REDIAL_MS;
       pendingFrames = [];
+      stopSilenceWatch();
       attemptConnect();
     },
 
@@ -296,11 +403,8 @@ export function createWebSocketClient(
       pendingFrames = [];
       attempt += 1;
       readingAddress = false;
-
-      if (reconnectTimer !== null) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
+      stopSilenceWatch();
+      stopWaitingToDial();
 
       if (ws !== null) {
         const previous = ws;

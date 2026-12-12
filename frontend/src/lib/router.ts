@@ -5,26 +5,38 @@
 
 import { ApiError } from "./api/error";
 
-// Settings sub-surfaces reachable from the overlay nav. Each opens a working
-// page except devices, which says where devices are paired, and account,
-// which says Swage has none to manage.
+// The pages of Settings, by the slug each has in the address.
 export type SettingsTab =
   | "providers"
-  | "agents"
-  | "commands"
-  | "skills"
   | "generation"
-  | "security"
-  | "automation"
+  | "voice"
+  | "agents"
+  | "skills"
+  | "commands"
+  | "memory"
   | "plugins"
   | "turn-graph"
+  | "tools"
+  | "security"
+  | "recovery"
   | "channels"
   | "devices"
-  | "voice"
-  | "memory"
-  | "recovery"
-  | "display"
-  | "account";
+  | "appearance"
+  | "accessibility";
+
+const SETTINGS_TABS: readonly SettingsTab[] = [
+  "providers", "generation", "voice", "agents", "skills", "commands", "memory", "plugins", "turn-graph",
+  "tools", "security", "recovery", "channels", "devices", "appearance", "accessibility",
+];
+
+// Slugs an address may still carry for a page that has since been renamed.
+const RENAMED_SETTINGS_TABS: Readonly<Record<string, SettingsTab>> = {
+  automation: "tools",
+  display: "appearance",
+};
+
+/** A place that spans every session: what is running, and what is scheduled. */
+export type Place = "activity" | "schedules";
 
 export type TopicSettingsTab = "overview" | "workspaces" | "sessions" | "surfaces" | "security";
 
@@ -37,6 +49,8 @@ export interface Route {
   surfaceId: string | null;
   // Set when the URL is the shared surface library's catalogue.
   library: boolean;
+  // Set when the URL names a place that spans every session.
+  place: Place | null;
   // Set when the URL names a workflow run, so the run's recorded journal
   // and terminal account can be read back on its own surface.
   workflowRunId: string | null;
@@ -63,6 +77,7 @@ function rootRoute(pathname = "/", notFound = false): Route {
     branchId: null,
     surfaceId: null,
     library: false,
+    place: null,
     workflowRunId: null,
     settingsTab: null,
     settingsTopicSlug: null,
@@ -123,6 +138,8 @@ function memoryPageAddress(query: URLSearchParams): MemoryPageAddress | null {
  *   /conversations/:id/surfaces/:sid    → that conversation with one of its surfaces open
  *                                         (also accepts ?branch=:thread)
  *   /library                            → the shared surface library's catalogue
+ *   /activity                           → what is running and waiting across every session
+ *   /schedules                          → the schedules, and their runs
  *   /workflow-runs/:id                  → read back that run's record and terminal account
  *   /settings/memory?reference=:ref     → the memory settings tab with that page open
  *   /settings/providers?provider=:id    → the providers settings tab with that provider in view
@@ -145,6 +162,9 @@ export function parseRoute(location: string): Route {
   if (pathname === "/library") {
     return { ...rootRoute(pathname), library: true };
   }
+  if (pathname === "/activity" || pathname === "/schedules") {
+    return { ...rootRoute(pathname), place: pathname === "/activity" ? "activity" : "schedules" };
+  }
   const workflowRunMatch = pathname.match(/^\/workflow-runs\/([^/]+)$/);
   if (workflowRunMatch) {
     return {
@@ -162,17 +182,21 @@ export function parseRoute(location: string): Route {
       settingsTopicTab: (topicSettingsMatch[2] as TopicSettingsTab | undefined) ?? "overview",
     };
   }
-  const settingsMatch = pathname.match(
-    /^\/settings(?:\/(providers|agents|commands|skills|generation|automation|security|plugins|turn-graph|channels|devices|voice|memory|recovery|display|account))?$/,
-  );
+  const settingsMatch = pathname.match(/^\/settings(?:\/([a-z-]+))?$/);
   if (settingsMatch) {
-    const settingsTab = (settingsMatch[1] as SettingsTab | undefined) ?? "providers";
-    return {
-      ...rootRoute(pathname),
-      settingsTab,
-      settingsMemoryPage: settingsTab === "memory" ? memoryPageAddress(query) : null,
-      settingsProvider: settingsTab === "providers" ? query.get("provider") : null,
-    };
+    const named = settingsMatch[1];
+    const settingsTab = named === undefined
+      ? "providers"
+      : (Object.hasOwn(RENAMED_SETTINGS_TABS, named) ? RENAMED_SETTINGS_TABS[named] : undefined)
+        ?? SETTINGS_TABS.find((tab) => tab === named);
+    if (settingsTab) {
+      return {
+        ...rootRoute(pathname),
+        settingsTab,
+        settingsMemoryPage: settingsTab === "memory" ? memoryPageAddress(query) : null,
+        settingsProvider: settingsTab === "providers" ? query.get("provider") : null,
+      };
+    }
   }
   return rootRoute();
 }

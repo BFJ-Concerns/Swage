@@ -1,22 +1,18 @@
 // @vitest-environment jsdom
 /**
- * Tests for settled responses and tool call rendering in MessageDisplay.
+ * Tests for the thread MessageDisplay draws: recorded and running replies,
+ * how a turn ended, and the tool calls a reply made.
  *
- * Verifies that ToolCallDisplay components appear for both persisted
- * message history and live streaming tool activity.
- *
- * Scenarios covered:
+ * Scenarios covered include:
  *   - Settled partial content renders once after streaming ends
- *   - Interrupted and failed responses have distinct user-facing notices
- *   - Tool calls from committed messages render after the assistant text
- *   - Each tool call produces a .tool-call element
- *   - Multiple tool calls on one message render in order
- *   - Messages without tool_calls do not produce .tool-call elements
- *   - Live activeToolCalls render before the streaming content block
- *   - Live tool calls without result have isLive=true (pulse indicator)
- *   - Live tool calls with a result have isLive=false (no pulse)
+ *   - Interrupted and failed responses have distinct user-facing notes
+ *   - A run of tool calls is folded into one line (ToolCallGroup) that
+ *     names what ran and what went wrong, and opens to each ToolCallDisplay
+ *   - Recorded and running replies draw passages and runs in the order
+ *     they happened
+ *   - Live calls without a result show the pulse indicator; settled ones do not
  */
-import { describe, it, expect, afterEach, beforeAll, onTestFinished, vi } from "vitest";
+import { describe, it, expect, afterEach, onTestFinished, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import { compile } from "svelte/compiler";
 vi.mock("../api/turns", () => ({
@@ -32,6 +28,7 @@ import { fetchTurnContext } from "../api/turns";
 import MessageDisplay from "../components/MessageDisplay.svelte";
 import { renderedStyles } from "./rendered-styles";
 import messageDisplaySource from "../components/MessageDisplay.svelte?raw";
+import { DEFAULT_DISPLAY_PREFERENCES } from "../display-preferences";
 import type { ConversationStore } from "../stores/conversations";
 import {
   createStreamingStore,
@@ -39,6 +36,8 @@ import {
   type StreamingStore,
 } from "../stores/streaming";
 import type { ConversationDetail, MessageView, ToolCallView } from "../types";
+import type { MessagePart } from "../message-parts";
+import { callsThenText } from "./fixtures/message-parts";
 
 type MountedComponent = ReturnType<typeof mount>;
 
@@ -77,7 +76,7 @@ function makeAssistantMessage(
     content,
     timestamp: `2026-03-20T10:00:${String(_msgSeq).padStart(2, "0")}Z`,
     turn_state: turnState,
-    ...(tool_calls ? { tool_calls } : {}),
+    ...(tool_calls ? { parts: callsThenText(tool_calls, content) } : {}),
     ...(model !== undefined ? { model } : {}),
     ...(turnId !== undefined ? { turn_id: turnId } : {}),
   };
@@ -123,12 +122,19 @@ function makeConversationStore(
   };
 }
 
+// The running turn's output is `parts` where a test gives them, else the
+// calls it gives and then the text.
 function makeStreamingStore(
   activeToolCalls: ToolCallView[] = [],
   isStreaming = false,
   providerRetry: ProviderRetryState | null = null,
+  streamedContent = "",
+  parts: MessagePart[] = callsThenText(activeToolCalls, streamedContent),
 ): StreamingStore {
   return {
+    get parts() {
+      return parts;
+    },
     get isStreaming() {
       return isStreaming;
     },
@@ -136,7 +142,7 @@ function makeStreamingStore(
       return 0;
     },
     get streamedContent() {
-      return "";
+      return streamedContent;
     },
     get turnError() {
       return null;
@@ -163,6 +169,37 @@ function makeStreamingStore(
     awaitQuestionReplay: () => {},
     reconcileAfterReconnect: () => {},
   };
+}
+
+/**
+ * Opens every folded run of tool calls under `root`, as a person does by
+ * pressing the run's line, so the calls in it are drawn.
+ */
+function openToolRuns(root: ParentNode = document): void {
+  for (const line of root.querySelectorAll<HTMLButtonElement>('.tool-run > button[aria-expanded="false"]')) {
+    line.click();
+  }
+  flushSync();
+}
+
+/** The production stylesheets, with this component's scoped rules bound to the mounted markup. */
+const fixtureScope = "svelte-message-display-fixture";
+let scopedCss: string | undefined;
+
+function applyComponentStyles(): void {
+  // Vitest mounts the markup without the stylesheet. Compile the production
+  // selectors once and bind them to the scope on the rendered component.
+  scopedCss ??= compile(messageDisplaySource, {
+    filename: "MessageDisplay.svelte",
+    css: "external",
+    cssHash: () => fixtureScope,
+  }).css!.code;
+  const scope = [...document.querySelector(".message-display")!.classList].find((name) =>
+    name.startsWith("svelte-"),
+  )!;
+  // jsdom resolves the cascade over the rendered elements without laying them out.
+  const style = renderedStyles(scopedCss.replaceAll(fixtureScope, scope));
+  onTestFinished(() => style.remove());
 }
 
 // ---------------------------------------------------------------------------
@@ -233,9 +270,11 @@ describe("provider failure notice", () => {
     expect(notice.querySelector("a")?.getAttribute("href")).toBe("/settings/providers");
     notice.querySelector<HTMLButtonElement>("button")!.click();
     expect(streaming.startTurn).toHaveBeenCalledWith("Hello");
-    const compiled = compile(messageDisplaySource, { generate: "client", css: "external" });
-    expect(compiled.css?.code.match(/\.turn-error[^{}]*\{([^}]+)\}/)?.[1]).toMatch(/text-transform:\s*none/);
-    expect(compiled.css?.code).toMatch(/overflow-wrap:\s*anywhere/);
+    // The diagnostic keeps its case and wraps wherever it must.
+    applyComponentStyles();
+    expect(getComputedStyle(notice.querySelector("p")!).textTransform).toBe("none");
+    expect(getComputedStyle(notice.querySelector("pre")!).textTransform).toBe("none");
+    expect(getComputedStyle(notice).overflowWrap).toBe("anywhere");
   });
 
   it("leaves the model unnamed when the error supplies no model", () => {
@@ -379,7 +418,8 @@ describe("turn context inspector trigger", () => {
     const streaming = makeStreamingStore();
     streaming.startTurn = vi.fn();
     component = mount(MessageDisplay, { target: document.body, props: { store: makeConversationStore([request, notice]), streamingStore: streaming } });
-    const retry = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(button => button.textContent === "Retry");
+    const retry = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(button => button.textContent === "Try again");
+    expect(retry).toBeDefined();
     retry!.click();
     expect(streaming.startTurn).toHaveBeenCalledExactlyOnceWith(request.content);
   });
@@ -393,7 +433,7 @@ describe("turn context inspector trigger", () => {
       streaming.startTurn = vi.fn();
       component = mount(MessageDisplay, { target: document.body, props: { store: makeConversationStore(messages), streamingStore: streaming } });
       expect(document.body.textContent).toContain("The model refused this request");
-      const retry = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(button => button.textContent === "Retry request");
+      const retry = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(button => button.textContent === "Send the request again");
       expect(retry, "a refused request has a usable retry action").toBeDefined();
       retry!.click();
       expect(streaming.startTurn).toHaveBeenCalledWith(request.content);
@@ -415,10 +455,10 @@ describe("turn context inspector trigger", () => {
     });
     expect(document.body.textContent).toContain("The model refused this request.");
     expect(document.body.textContent).toContain("Provider disconnected");
-    expect(document.body.textContent).toContain("No reply");
+    expect(document.body.textContent).toContain("The turn failed before a reply.");
     const buttons = Array.from(document.querySelectorAll("button"), button => button.textContent?.trim());
-    expect(buttons).not.toContain("Retry");
-    expect(buttons).not.toContain("Retry request");
+    expect(buttons).not.toContain("Try again");
+    expect(buttons).not.toContain("Send the request again");
   });
 
   it("retries every person input in a drained refused turn in recorded order", async () => {
@@ -431,7 +471,7 @@ describe("turn context inspector trigger", () => {
     const streaming = makeStreamingStore();
     streaming.startTurn = vi.fn();
     component = mount(MessageDisplay, { target: document.body, props: { store: makeConversationStore(messages), streamingStore: streaming } });
-    const retry = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(button => button.textContent === "Retry request");
+    const retry = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(button => button.textContent === "Send the request again");
     expect(retry).toBeDefined();
     retry!.click();
     expect(streaming.startTurn).toHaveBeenCalledExactlyOnceWith("Inspect the files.\n\nInclude their sizes.");
@@ -525,6 +565,8 @@ describe("turn context inspector trigger", () => {
     await vi.waitFor(() =>
       expect(document.querySelector(".context-inspector")).toBeNull(),
     );
+    // Closing hands the keyboard back to the control that opened the panel.
+    expect(document.activeElement).toBe(contextLinks[1]);
   });
 });
 
@@ -563,10 +605,7 @@ describe("assistant Markdown time blanks", () => {
       target: document.body,
       props: {
         store: makeConversationStore([]),
-        streamingStore: {
-          ...makeStreamingStore([], true),
-          streamedContent: content,
-        },
+        streamingStore: makeStreamingStore([], true, null, content),
       },
     });
 
@@ -605,6 +644,131 @@ describe("assistant Markdown time blanks", () => {
 // ---------------------------------------------------------------------------
 // Settled partial responses
 // ---------------------------------------------------------------------------
+
+describe("a reply's text as it streams", () => {
+  const passages = "# Findings\n\nThe first paragraph, with `code`.\n\n```rust\nfn main() {}\n```\n\n- one\n- two\n\nThe last paragraph.";
+
+  // A passage's markup, less the comments Svelte leaves and the white space
+  // that ends it, which a block-level passage never shows.
+  function passageMarkup(passage: Element): string {
+    const content = passage.cloneNode(true) as Element;
+    content.querySelector(".cursor")?.remove();
+    while (content.lastChild?.nodeType === Node.COMMENT_NODE ||
+        (content.lastChild?.nodeType === Node.TEXT_NODE && !content.lastChild.textContent?.trim())) {
+      content.lastChild.remove();
+    }
+    return content.innerHTML.replace(/<!--.*?-->/g, "");
+  }
+
+  function streamedMarkup(): string {
+    return passageMarkup(document.querySelector(".message.streaming .message-content")!);
+  }
+
+  it("shows at every token what the finished reply shows for the same text", () => {
+    const store = makeConversationStore([]);
+    const streamingStore = createStreamingStore({ conversationStore: store });
+    streamingStore.startTurn("Report the findings");
+    component = mount(MessageDisplay, { target: document.body, props: { store, streamingStore } });
+    const settled = document.createElement("div");
+
+    for (let length = 3; length < passages.length + 3; length += 3) {
+      streamingStore.handleServerEvent({ type: "token", content: passages.slice(length - 3, length) });
+      flushSync();
+
+      const finished = mount(MessageDisplay, {
+        target: settled,
+        props: {
+          store: makeConversationStore([makeAssistantMessage(passages.slice(0, length))]),
+          streamingStore: makeStreamingStore(),
+        },
+      });
+      flushSync();
+      const expected = passageMarkup(settled.querySelector(".message.assistant .message-content")!);
+      unmount(finished);
+      expect(streamedMarkup(), JSON.stringify(passages.slice(0, length))).toBe(expected);
+    }
+  });
+
+  it("leaves a finished block's elements in place while later text arrives", () => {
+    const store = makeConversationStore([]);
+    const streamingStore = createStreamingStore({ conversationStore: store });
+    streamingStore.startTurn("Report the findings");
+    component = mount(MessageDisplay, { target: document.body, props: { store, streamingStore } });
+    const [early, late] = [passages.slice(0, passages.indexOf("- one")), passages.slice(passages.indexOf("- one"))];
+
+    streamingStore.handleServerEvent({ type: "token", content: early });
+    flushSync();
+    const heading = document.querySelector(".message.streaming h1");
+    const code = document.querySelector(".message.streaming pre");
+    for (const character of late) {
+      streamingStore.handleServerEvent({ type: "token", content: character });
+      flushSync();
+    }
+
+    expect(document.querySelector(".message.streaming h1")).toBe(heading);
+    expect(document.querySelector(".message.streaming pre")).toBe(code);
+    expect(document.querySelector(".message.streaming")!.textContent).toContain("The last paragraph.");
+  });
+});
+
+describe("following a reply as it streams", () => {
+  const nextFrame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+
+  /** Mounts a running reply in a view of the given size, which a test may grow. */
+  function streamingView(size: { scrollHeight: number; clientHeight: number }) {
+    const store = makeConversationStore([]);
+    const streamingStore = createStreamingStore({ conversationStore: store });
+    streamingStore.startTurn("Write at length");
+    component = mount(MessageDisplay, { target: document.body, props: { store, streamingStore } });
+    const element = document.querySelector<HTMLElement>(".message-display")!;
+    let top = 0;
+    Object.defineProperty(element, "scrollHeight", { get: () => size.scrollHeight });
+    Object.defineProperty(element, "clientHeight", { get: () => size.clientHeight });
+    Object.defineProperty(element, "scrollTop", {
+      get: () => top,
+      set: (value: number) => { top = Math.min(value, size.scrollHeight - size.clientHeight); },
+    });
+    const token = async () => {
+      streamingStore.handleServerEvent({ type: "token", content: "More of the reply. " });
+      flushSync();
+      await nextFrame();
+    };
+    return { element, token };
+  }
+
+  it("goes on following when the reply has grown by the time a scroll is reported", async () => {
+    const size = { scrollHeight: 1000, clientHeight: 400 };
+    const { element, token } = streamingView(size);
+    await token();
+    expect(element.scrollTop).toBe(600);
+
+    // More arrives between the scroll to the end and the report of it.
+    size.scrollHeight = 1200;
+    element.dispatchEvent(new Event("scroll"));
+    await token();
+
+    expect(element.scrollTop).toBe(800);
+  });
+
+  it("stays where the reader scrolled up to, and follows again from the end", async () => {
+    const size = { scrollHeight: 1000, clientHeight: 400 };
+    const { element, token } = streamingView(size);
+    await token();
+    element.dispatchEvent(new Event("scroll"));
+
+    element.scrollTop = 300;
+    element.dispatchEvent(new Event("scroll"));
+    size.scrollHeight = 1200;
+    await token();
+    expect(element.scrollTop).toBe(300);
+
+    element.scrollTop = 800;
+    element.dispatchEvent(new Event("scroll"));
+    size.scrollHeight = 1400;
+    await token();
+    expect(element.scrollTop).toBe(1000);
+  });
+});
 
 describe("settled partial responses", () => {
   it("renders settled partial content only once after the turn ends", () => {
@@ -647,8 +811,8 @@ describe("settled partial responses", () => {
       props: { store, streamingStore },
     });
     expect(document.body.textContent).toContain("The answer ends at a");
-    expect(document.body.textContent).toContain("Response incomplete");
-    expect(document.body.textContent).not.toContain("Response interrupted");
+    expect(document.body.textContent).toContain("The reply is incomplete.");
+    expect(document.body.textContent).not.toContain("Interrupted before the reply was finished.");
   });
 
   it("shows a reported step failure beside a completed reply as plain text", () => {
@@ -664,8 +828,8 @@ describe("settled partial responses", () => {
 
     expect(document.body.textContent).toContain("The fallback reply.");
     expect(document.body.textContent).toContain(reason);
-    expect(document.body.textContent).not.toContain("Response failed");
-    expect(document.body.querySelector(".interrupted-notice b")).toBeNull();
+    expect(document.body.textContent).not.toContain("The reply failed before it was finished.");
+    expect(document.body.querySelector(".turn-note b")).toBeNull();
   });
 
   it("distinguishes interrupted and failed responses for the user", () => {
@@ -684,10 +848,10 @@ describe("settled partial responses", () => {
       props: { store, streamingStore: makeStreamingStore() },
     });
 
-    expect(document.body.textContent).toContain("Response interrupted");
-    expect(document.body.textContent).toContain("Response failed");
+    expect(document.body.textContent).toContain("Interrupted before the reply was finished.");
+    expect(document.body.textContent).toContain("The reply failed before it was finished.");
     expect(
-      document.body.textContent?.match(/Response interrupted/g),
+      document.body.textContent?.match(/Interrupted before the reply was finished\./g),
     ).toHaveLength(1);
   });
 });
@@ -733,7 +897,7 @@ describe("turns that ended without a reply, as loaded", () => {
   it("shows an interrupted turn's tool calls and state on its request", () => {
     const store = makeConversationStore([
       makeRequest({
-        tool_calls: [
+        parts: callsThenText([
           makeToolCall({
             call_id: "write",
             tool: "file_write",
@@ -745,7 +909,7 @@ describe("turns that ended without a reply, as loaded", () => {
             status: "interrupted",
             result: null,
           }),
-        ],
+        ]),
       }),
     ]);
 
@@ -754,8 +918,9 @@ describe("turns that ended without a reply, as loaded", () => {
       props: { store, streamingStore: makeStreamingStore() },
     });
 
-    const request = document.body.querySelector('[aria-label="Your message"]');
-    expect(request?.querySelectorAll(".tool-call")).toHaveLength(2);
+    const request = document.body.querySelector('[aria-label="Your message"]')!;
+    openToolRuns(request);
+    expect(request.querySelectorAll(".tool-call")).toHaveLength(2);
     expect(request?.textContent).toContain("file_write");
     expect(request?.textContent).toContain("Interrupted before a reply");
   });
@@ -780,9 +945,10 @@ describe("turns that ended without a reply, as loaded", () => {
       "provider unreachable: connection refused",
     );
     const retry = [...(request?.querySelectorAll("button") ?? [])].find(
-      (button) => button.textContent === "Retry",
+      (button) => button.textContent === "Try again",
     );
-    retry?.click();
+    expect(retry).toBeDefined();
+    retry!.click();
     expect(startTurn).toHaveBeenCalledWith("Hello?");
   });
 
@@ -812,7 +978,7 @@ describe("turns that ended without a reply, as loaded", () => {
       document.body.querySelector('[role="alert"]')?.textContent,
     ).toContain("stream reset by provider");
     const retries = [...document.body.querySelectorAll("button")].filter(
-      (button) => button.textContent === "Retry",
+      (button) => button.textContent === "Try again",
     );
     expect(retries).toHaveLength(1);
     retries[0].click();
@@ -826,14 +992,14 @@ describe("turns that ended without a reply, as loaded", () => {
         content: "Run sleep 30",
         timestamp: "2026-03-20T10:00:59Z",
         turn_state: "interrupted",
-        tool_calls: [
+        parts: callsThenText([
           makeToolCall({
             call_id: "sleep",
             tool: "shell",
             status: "interrupted",
             result: null,
           }),
-        ],
+        ]),
       },
     ]);
 
@@ -842,8 +1008,9 @@ describe("turns that ended without a reply, as loaded", () => {
       props: { store, streamingStore: makeStreamingStore() },
     });
 
-    const request = document.body.querySelector('[aria-label="Your message"]');
-    expect(request?.querySelectorAll(".tool-call")).toHaveLength(1);
+    const request = document.body.querySelector('[aria-label="Your message"]')!;
+    openToolRuns(request);
+    expect(request.querySelectorAll(".tool-call")).toHaveLength(1);
     expect(request?.textContent).toContain("Interrupted before a reply");
   });
 
@@ -887,11 +1054,12 @@ describe("turns that ended without a reply, as loaded", () => {
     streamingStore.handleServerEvent({ type: "cancelled", turn_id: "turn-stopped" });
     flushSync();
 
-    const request = document.body.querySelector('[aria-label="Your message"]');
-    expect(request?.querySelector(".tool-call")?.textContent).toContain(
-      "cancelled",
+    const request = document.body.querySelector('[aria-label="Your message"]')!;
+    openToolRuns(request);
+    expect(request.querySelector(".tool-call")?.textContent).toContain(
+      "Call cancelled.",
     );
-    expect(request?.textContent).toContain("Cancelled before a reply");
+    expect(request.textContent).toContain("Stopped before a reply.");
   });
 
   it("leaves a request whose turn replied without a failure account", () => {
@@ -905,8 +1073,8 @@ describe("turns that ended without a reply, as loaded", () => {
       props: { store, streamingStore: makeStreamingStore() },
     });
 
-    expect(document.body.textContent).not.toContain("No reply");
-    expect(document.body.textContent).toContain("Response failed");
+    expect(document.body.textContent).not.toContain("The turn failed before a reply.");
+    expect(document.body.textContent).toContain("The reply failed before it was finished.");
   });
 });
 
@@ -937,7 +1105,11 @@ describe("historical tool calls from committed messages", () => {
       props: { store, streamingStore: makeStreamingStore() },
     });
 
-    const calls = document.querySelectorAll(".tool-calls-history .tool-call");
+    // Folded, the run's line names what went wrong.
+    const line = document.querySelector<HTMLButtonElement>(".message.assistant .tool-run > button")!;
+    expect(line.textContent).toContain("1 went wrong: write_file");
+    openToolRuns();
+    const calls = document.querySelectorAll(".message.assistant .tool-run .tool-call");
     expect(calls).toHaveLength(2);
     expect(calls[0].classList.contains("error")).toBe(false);
     expect(calls[1].classList.contains("error")).toBe(true);
@@ -955,8 +1127,9 @@ describe("historical tool calls from committed messages", () => {
       props: { store, streamingStore: streaming },
     });
 
+    openToolRuns();
     const toolCalls = document.querySelectorAll(".tool-call");
-    expect(toolCalls.length).toBeGreaterThanOrEqual(1);
+    expect(toolCalls).toHaveLength(1);
   });
 
   it("renders multiple tool calls in order", () => {
@@ -973,8 +1146,10 @@ describe("historical tool calls from committed messages", () => {
       props: { store, streamingStore: streaming },
     });
 
+    openToolRuns();
     const toolCalls = document.querySelectorAll(".tool-call");
-    expect(toolCalls.length).toBeGreaterThanOrEqual(2);
+    expect(toolCalls).toHaveLength(2);
+    expect([...toolCalls].map((toolCall) => toolCall.querySelector(".tool-name")?.textContent)).toEqual(["read_file", "shell"]);
   });
 
   it("renders persisted tool calls before the assistant response", () => {
@@ -988,7 +1163,7 @@ describe("historical tool calls from committed messages", () => {
     });
 
     const assistant = document.querySelector(".message.assistant");
-    const toolCalls = assistant?.querySelector(".tool-calls-history");
+    const toolCalls = assistant?.querySelector(".tool-run");
     const response = assistant?.querySelector(".assistant-content");
     expect(toolCalls).not.toBeNull();
     expect(response).not.toBeNull();
@@ -996,6 +1171,64 @@ describe("historical tool calls from committed messages", () => {
       toolCalls!.compareDocumentPosition(response!) &
         Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
+  });
+
+  it("folds a run of calls into one line that says what ran and opens to each call", () => {
+    const store = makeConversationStore([
+      makeAssistantMessage("Read both.", [
+        makeToolCall({ call_id: "first", duration_ms: 100 }),
+        makeToolCall({ call_id: "second", duration_ms: 200 }),
+      ]),
+    ]);
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store, streamingStore: makeStreamingStore() },
+    });
+    flushSync();
+
+    const line = document.querySelector<HTMLButtonElement>(".message.assistant .tool-run > button")!;
+    expect(line.getAttribute("aria-expanded")).toBe("false");
+    expect(line.getAttribute("aria-label")).toBe("Tool calls. Ran read_file twice. Show the calls");
+    expect(line.textContent?.replace(/\s+/g, " ")).toContain("Ran read_file twice");
+    expect(line.textContent).toContain("300ms");
+    expect(document.querySelectorAll(".tool-call")).toHaveLength(0);
+
+    line.click();
+    flushSync();
+    expect(line.getAttribute("aria-expanded")).toBe("true");
+    expect(line.getAttribute("aria-label")).toBe("Tool calls. Ran read_file twice. Hide the calls");
+    const panel = document.getElementById(line.getAttribute("aria-controls")!)!;
+    expect(panel.querySelectorAll(".tool-call")).toHaveLength(2);
+
+    line.click();
+    flushSync();
+    expect(document.querySelectorAll(".tool-call")).toHaveLength(0);
+  });
+
+  it("stands what a run of calls left to open under the run, named as it now stands", () => {
+    const surfaceHref = "/conversations/conv-1/surfaces/surface-1";
+    const store = makeConversationStore([
+      makeAssistantMessage("The chart is ready.", [
+        makeToolCall({ call_id: "draw", tool: "surface_write", summary: "Draw the chart", result: { view_url: surfaceHref } }),
+      ]),
+    ]);
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: {
+        store,
+        streamingStore: makeStreamingStore(),
+        surfaces: [{ id: "surface-1", title: "Monthly spending", updated_at: "2026-03-20T10:00:00Z" }],
+      },
+    });
+    flushSync();
+
+    const run = document.querySelector(".message.assistant .tool-run")!;
+    const card = document.querySelector<HTMLAnchorElement>(`.message.assistant a[href="${surfaceHref}"]`)!;
+    expect(card).not.toBeNull();
+    // In view while the run is folded, and outside it.
+    expect(run.contains(card)).toBe(false);
+    expect(run.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(card.textContent?.replace(/\s+/g, " ").trim()).toBe("Monthly spending Surface");
   });
 
   it("does not render .tool-call for messages without tool calls", () => {
@@ -1009,6 +1242,7 @@ describe("historical tool calls from committed messages", () => {
       props: { store, streamingStore: streaming },
     });
 
+    expect(document.querySelectorAll(".tool-run")).toHaveLength(0);
     const toolCalls = document.querySelectorAll(".tool-call");
     expect(toolCalls.length).toBe(0);
   });
@@ -1023,11 +1257,10 @@ describe("historical tool calls from committed messages", () => {
         store,
         streamingStore: streaming,
         displayPreferences: {
-          theme: "system",
+          ...DEFAULT_DISPLAY_PREFERENCES, theme: "system",
           density: "compact",
           message_model_display: "off",
           conversation_rendering: "plain",
-          print_marks: "full",
         },
       },
     });
@@ -1048,11 +1281,10 @@ describe("historical tool calls from committed messages", () => {
         store,
         streamingStore: streaming,
         displayPreferences: {
-          theme: "system",
+          ...DEFAULT_DISPLAY_PREFERENCES, theme: "system",
           density: "compact",
           message_model_display: "assistant",
           conversation_rendering: "markdown",
-          print_marks: "full",
         },
       },
     });
@@ -1075,11 +1307,10 @@ describe("historical tool calls from committed messages", () => {
         store,
         streamingStore: streaming,
         displayPreferences: {
-          theme: "system",
+          ...DEFAULT_DISPLAY_PREFERENCES, theme: "system",
           density: "compact",
           message_model_display: "assistant",
           conversation_rendering: "markdown",
-          print_marks: "full",
         },
       },
     });
@@ -1103,9 +1334,16 @@ describe("historical tool calls from committed messages", () => {
       props: { store, streamingStore: streaming },
     });
 
-    // 1 + 2 = 3 tool call elements in total.
+    // One run on each reply, opened apart: 1 + 2 = 3 tool call elements in total.
+    const runs = document.querySelectorAll<HTMLButtonElement>(".tool-run > button");
+    expect(runs).toHaveLength(2);
+    runs[1].click();
+    flushSync();
+    expect(document.querySelectorAll(".tool-call")).toHaveLength(2);
+    expect(runs[0].getAttribute("aria-expanded")).toBe("false");
+    openToolRuns();
     const toolCalls = document.querySelectorAll(".tool-call");
-    expect(toolCalls.length).toBeGreaterThanOrEqual(3);
+    expect(toolCalls).toHaveLength(3);
   });
 
   it("historical tool calls do not show the pulse/in-progress indicator", () => {
@@ -1120,8 +1358,231 @@ describe("historical tool calls from committed messages", () => {
     });
 
     // Completed historical calls must not show a pulsing indicator.
+    openToolRuns();
     const pulse = document.querySelector(".tool-call .pulse");
     expect(pulse).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A reply drawn in the order it happened
+// ---------------------------------------------------------------------------
+
+describe("a reply drawn in the order it happened", () => {
+  const passage = (text: string): MessagePart => ({ type: "text", text });
+  const call = (call_id: string, overrides: Partial<ToolCallView> = {}): MessagePart =>
+    ({ type: "tool_call", call: makeToolCall({ call_id, ...overrides }) });
+  const happened = (): MessagePart[] => [
+    passage("Looking at the first file."),
+    call("first"),
+    call("second"),
+    passage("Now the third."),
+    call("third"),
+    passage("All three read."),
+  ];
+
+  // What a reply shows, top to bottom: each passage's text, the tools of
+  // each run of calls (opened to show them), and how its turn ended.
+  function drawn(reply: Element | null): (string | string[])[] {
+    expect(reply).not.toBeNull();
+    const body = reply!.querySelector(":scope > .body")!;
+    openToolRuns(body);
+    const shown: (string | string[])[] = [];
+    for (const child of body.children) {
+      if (child.matches(".tool-run")) {
+        shown.push([...child.querySelectorAll(".run-calls > .tool-call > .tool-header .tool-name")].map((name) => name.textContent ?? ""));
+      } else if (child.matches(".message-content")) {
+        const passage = child.cloneNode(true) as Element;
+        passage.querySelector(".cursor")?.remove();
+        shown.push(passage.textContent?.trim() ?? "");
+      } else if (child.matches(".turn-note")) {
+        shown.push(child.textContent?.trim() ?? "");
+      }
+    }
+    return shown;
+  }
+
+  function mountWith(messages: MessageView[], streaming: StreamingStore): void {
+    component = mount(MessageDisplay, {
+      target: document.body,
+      props: { store: makeConversationStore(messages), streamingStore: streaming },
+    });
+    flushSync();
+  }
+
+  it("draws a running reply's passages and calls where each arrived", () => {
+    const parts = [
+      passage("Looking at the first file."),
+      call("first", { tool: "file_read" }),
+      call("second", { tool: "file_list", status: null, result: null }),
+    ];
+    mountWith([], makeStreamingStore([], true, null, "", parts));
+
+    const bubble = document.querySelector(".message.streaming");
+    expect(drawn(bubble)).toEqual(["Looking at the first file.", ["file_read", "file_list"], ""]);
+    // The cursor stands after everything the reply has drawn.
+    expect(bubble!.querySelector(":scope > .body")!.lastElementChild!.querySelector(".cursor")).not.toBeNull();
+    expect(bubble!.querySelectorAll(".cursor")).toHaveLength(1);
+    // Nothing of the running reply is drawn outside its own message.
+    expect(document.querySelectorAll(".tool-run")).toHaveLength(1);
+    expect(bubble!.querySelector(".tool-run")).not.toBeNull();
+  });
+
+  it("draws a recorded reply as it drew the same reply while it ran", () => {
+    mountWith([], makeStreamingStore([], true, null, "", happened()));
+    const running = drawn(document.querySelector(".message.streaming"));
+    unmount(component!);
+
+    mountWith(
+      [{ ...makeAssistantMessage("Looking at the first file.Now the third.All three read."), parts: happened() }],
+      makeStreamingStore(),
+    );
+    const recorded = drawn(document.querySelector(".message.assistant:not(.streaming)"));
+
+    expect(recorded).toEqual([
+      "Looking at the first file.",
+      ["read_file", "read_file"],
+      "Now the third.",
+      ["read_file"],
+      "All three read.",
+    ]);
+    expect(running).toEqual(recorded);
+  });
+
+  it("keeps a finished call's card as tall while it runs as its record makes it", () => {
+    // What later turns receive of a result is the record's to say. Its
+    // line is held open until then, so nothing below the card moves. The
+    // line is read with the run and each call opened, where it is shown.
+    const lines = (reply: string) => {
+      const message = document.querySelector(reply)!;
+      openToolRuns(message);
+      for (const header of message.querySelectorAll<HTMLButtonElement>('.tool-header[aria-expanded="false"]')) header.click();
+      flushSync();
+      return [...message.querySelectorAll(".model-delivery")].map((line) => line.textContent?.trim() ?? "");
+    };
+    const finished = [passage("Reading."), call("read", { status: "success" })];
+
+    mountWith([], makeStreamingStore([], true, null, "", [
+      ...finished, call("running", { status: null, result: null }),
+    ]));
+    expect(lines(".message.streaming")).toEqual([""]);
+    unmount(component!);
+
+    const settled = { ...makeAssistantMessage("Reading."), id: undefined, parts: finished };
+    mountWith([settled], makeStreamingStore());
+    expect(lines(".message.assistant")).toEqual([""]);
+    unmount(component!);
+
+    const recorded = [passage("Reading."), call("read", { status: "success", model_replay_truncated: false })];
+    mountWith([{ ...makeAssistantMessage("Reading."), id: "recorded-reply", parts: recorded }], makeStreamingStore());
+    expect(lines(".message.assistant")).toEqual(["Later turns are given this result in full."]);
+    unmount(component!);
+
+    // A recorded call the record gives no such line is drawn without one.
+    mountWith([{ ...makeAssistantMessage("Reading."), id: "recorded-reply", parts: finished }], makeStreamingStore());
+    expect(lines(".message.assistant")).toEqual([]);
+  });
+
+  it("keeps a tool call's opened details open when the reply settles", async () => {
+    const { tick } = await import("svelte");
+    const { writable } = await import("svelte/store");
+    const callPart = call("call-keep-open", { status: "success" });
+    const partsStore = writable<MessagePart[]>([passage("Reading."), callPart]);
+    const isStreamingStore = writable(true);
+    const messages = writable<MessageView[]>([]);
+    const conv = {
+      get activeConversation() {
+        let current: MessageView[] = [];
+        messages.subscribe((v) => { current = v; })();
+        return {
+          id: "conv-1", topic_id: "t-1", agent_id: "a-1", agent_display_name: "Agent",
+          root_thread_id: "thread-1", active_thread_id: "thread-1",
+          messages: current, queued: [], branches: [],
+        };
+      },
+      subscribe: messages.subscribe,
+    };
+    const stream = {
+      ...makeStreamingStore([], true, null, "", [passage("Reading."), callPart]),
+      partsStore,
+      isStreamingStore,
+    };
+    // Mount with reactive store so settlement happens in-place inside one MessageDisplay.
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const mounted = mount(MessageDisplay, {
+      target: host,
+      props: {
+        store: conv as never,
+        streamingStore: stream as never,
+      },
+    });
+    const running = host.querySelector(".message.streaming")!;
+    openToolRuns(running);
+    running.querySelector<HTMLButtonElement>(".tool-header")!.click();
+    flushSync();
+    const details = running.querySelector<HTMLDetailsElement>("details.tool-arguments")!;
+    expect(details).not.toBeNull();
+    details.open = true;
+    details.dispatchEvent(new Event("toggle"));
+
+    // Settle the reply: move parts to history and clear live parts.
+    messages.set([{ ...makeAssistantMessage("Reading."), id: "recorded-1", parts: [passage("Reading."), callPart] }]);
+    partsStore.set([]);
+    isStreamingStore.set(false);
+    await tick();
+
+    const settledDetails = host.querySelector<HTMLDetailsElement>(".message.assistant details.tool-arguments")!;
+    expect(settledDetails).not.toBeNull();
+    expect(settledDetails.open).toBe(true);
+    unmount(mounted);
+    host.remove();
+  });
+
+  it("says how a reply's turn ended after its last call", () => {
+    mountWith(
+      [{
+        ...makeAssistantMessage("Reading.", undefined, undefined, "interrupted"),
+        parts: [passage("Reading."), call("cut-short", { status: "interrupted" })],
+      }],
+      makeStreamingStore(),
+    );
+
+    const bubble = document.querySelector(".message.assistant");
+    expect(drawn(bubble)).toEqual(["Reading.", ["read_file"], "", "Interrupted before the reply was finished."]);
+    expect(bubble!.querySelectorAll(".turn-note")).toHaveLength(1);
+  });
+
+  it("draws no empty passage for a reply that ended on a call", () => {
+    mountWith(
+      [{ ...makeAssistantMessage("Reading."), parts: [passage("Reading."), call("last")] }],
+      makeStreamingStore(),
+    );
+
+    expect(drawn(document.querySelector(".message.assistant"))).toEqual(["Reading.", ["read_file"]]);
+  });
+
+  it("draws the calls either side of a passage of white space as one run", () => {
+    mountWith(
+      [{ ...makeAssistantMessage("\n\nDone."), parts: [call("one"), passage("\n\n"), call("two"), passage("Done.")] }],
+      makeStreamingStore(),
+    );
+
+    expect(drawn(document.querySelector(".message.assistant"))).toEqual([["read_file", "read_file"], "Done."]);
+  });
+
+  it("draws the calls a failed turn left with no passage beside them", () => {
+    mountWith([makeAssistantMessage("An earlier reply.")], makeStreamingStore([makeToolCall({ call_id: "kept" })], false));
+
+    const bubble = document.querySelector(".message.streaming");
+    expect(drawn(bubble)).toEqual([["read_file"]]);
+    expect(bubble!.querySelector(".cursor")).toBeNull();
+  });
+
+  it("draws a recorded message that carries no parts as its text", () => {
+    mountWith([makeAssistantMessage("Only text.")], makeStreamingStore());
+
+    expect(drawn(document.querySelector(".message.assistant"))).toEqual(["Only text."]);
   });
 });
 
@@ -1154,35 +1615,14 @@ describe("live tool calls from streaming store", () => {
       props: { store, streamingStore: streaming },
     });
 
-    const calls = document.querySelectorAll(".tool-calls-live .tool-call");
+    const line = document.querySelector<HTMLButtonElement>(".message.streaming .tool-run > button")!;
+    expect(line.textContent).toContain("1 went wrong: write_file");
+    openToolRuns();
+    const calls = document.querySelectorAll(".message.streaming .tool-run .tool-call");
     expect(calls).toHaveLength(2);
     expect(calls[0].classList.contains("error")).toBe(false);
     expect(calls[1].classList.contains("error")).toBe(true);
     expect(calls[1].querySelector(".error-icon")?.textContent).toBe("✗");
-  });
-
-  it("renders live tool calls before the streamed response", () => {
-    const store = makeConversationStore([]);
-    const streaming = {
-      ...makeStreamingStore([makeToolCall({ call_id: "live-1" })], true),
-      get streamedContent() {
-        return "Answer after the tool";
-      },
-    };
-
-    component = mount(MessageDisplay, {
-      target: document.body,
-      props: { store, streamingStore: streaming },
-    });
-
-    const toolCalls = document.querySelector(".tool-calls-live");
-    const response = document.querySelector(".message.streaming");
-    expect(toolCalls).not.toBeNull();
-    expect(response).not.toBeNull();
-    expect(
-      toolCalls!.compareDocumentPosition(response!) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).not.toBe(0);
   });
 
   it("renders a .tool-call element for each active tool call", () => {
@@ -1204,8 +1644,9 @@ describe("live tool calls from streaming store", () => {
       props: { store, streamingStore: streaming },
     });
 
+    openToolRuns();
     const toolCalls = document.querySelectorAll(".tool-call");
-    expect(toolCalls.length).toBeGreaterThanOrEqual(1);
+    expect(toolCalls).toHaveLength(1);
   });
 
   it("shows the pulse indicator for in-progress live tool calls (no result)", () => {
@@ -1228,6 +1669,7 @@ describe("live tool calls from streaming store", () => {
     });
 
     // An in-progress live tool call must show the pulse indicator.
+    openToolRuns();
     const pulse = document.querySelector(".tool-call .pulse");
     expect(pulse).not.toBeNull();
   });
@@ -1245,6 +1687,7 @@ describe("live tool calls from streaming store", () => {
     });
 
     // A completed live tool call should look identical to a historical one.
+    openToolRuns();
     const pulse = document.querySelector(".tool-call .pulse");
     expect(pulse).toBeNull();
   });
@@ -1265,9 +1708,12 @@ describe("live tool calls from streaming store", () => {
       props: { store, streamingStore: streaming },
     });
 
-    expect(document.body.textContent).toContain("WAIT 4s");
-    expect(document.body.textContent).toContain(
-      "retry 2 of 3 · provider · anthropic",
+    const progress = document.querySelector<HTMLElement>('.message-display [role="status"]')!;
+    expect(progress.textContent?.replace(/\s+/g, " ").trim()).toBe(
+      "Waiting 4s before asking anthropic again. Attempt 2 of 3.",
+    );
+    expect(document.querySelector('[aria-live="polite"]')?.textContent).toBe(
+      "Asking the provider again: attempt 2 of 3",
     );
     expect(document.body.textContent).not.toContain("SHELL");
   });
@@ -1444,9 +1890,15 @@ describe("branching from a message", () => {
 
     const held = document.querySelector('[aria-label="Queued message"]');
     expect(held).not.toBeNull();
-    expect(held!.querySelector(".role-label")?.textContent?.trim()).toBe(
-      "You · queued",
+    expect(held!.querySelector(".role-label")?.textContent?.trim()).toBe("You");
+    expect(held!.querySelector(".margin-note")?.textContent?.trim()).toBe(
+      "held for the next turn",
     );
+    // After the recorded ones.
+    expect(
+      document.querySelector('[aria-label="Assistant message"]')!.compareDocumentPosition(held!) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
     expect(held!.textContent).toContain("and one more thing");
     // Not a recorded message: nothing to branch from.
     expect(
@@ -1471,46 +1923,23 @@ describe("branching from a message", () => {
 });
 
 describe("assistant message width", { timeout: 15_000 }, () => {
-  const fixtureScope = "svelte-message-width-fixture";
-  let scopedCss: string;
-
-  beforeAll(() => {
-    // Vitest mounts the markup without the stylesheet. Compile the production
-    // selectors once and bind them to the scope on each rendered component.
-    const { css } = compile(messageDisplaySource, {
-      filename: "MessageDisplay.svelte",
-      css: "external",
-      cssHash: () => fixtureScope,
-    });
-    scopedCss = css!.code;
-  });
-
-  function applyComponentStyles() {
-    const scope = [...document.querySelector(".message-display")!.classList].find((name) =>
-      name.startsWith("svelte-"),
-    )!;
-    // jsdom resolves the cascade over the rendered elements without laying them out.
-    const style = renderedStyles(scopedCss.replaceAll(fixtureScope, scope));
-    onTestFinished(() => style.remove());
-  }
-
   it.each([false, true])("caps plain reply prose while streaming=%s", (live) => {
     const text = "A long plain reply. ".repeat(100);
     component = mount(MessageDisplay, {
       target: document.body,
       props: {
         store: makeConversationStore(live ? [] : [makeAssistantMessage(text)]),
-        streamingStore: { ...makeStreamingStore([], live), streamedContent: live ? text : "" },
+        streamingStore: makeStreamingStore([], live, null, live ? text : ""),
         displayPreferences: {
-          theme: "system", density: "compact", message_model_display: "off",
-          conversation_rendering: "plain", print_marks: "full",
+          ...DEFAULT_DISPLAY_PREFERENCES, theme: "system", density: "compact", message_model_display: "off",
+          conversation_rendering: "plain",
         },
       },
     });
     applyComponentStyles();
     const body = document.querySelector<HTMLElement>(".plain-body")!;
     expect(body.textContent).toBe(text);
-    expect(getComputedStyle(body).maxWidth).toBe("80ch");
+    expect(getComputedStyle(body).maxWidth).toBe("46rem");
     expect(getComputedStyle(body).whiteSpace).toBe("pre-wrap");
   });
 
@@ -1540,7 +1969,7 @@ describe("assistant message width", { timeout: 15_000 }, () => {
     const style = (selector: string) => getComputedStyle(reply.querySelector(selector)!);
 
     expect(style(".message-content").maxWidth).toBe("none");
-    expect(style("p").maxWidth).toBe("80ch");
+    expect(style("p").maxWidth).toBe("46rem");
     expect(style("table").maxWidth).toBe("100%");
     expect(style("pre").maxWidth).toBe("none");
   });
@@ -1555,31 +1984,6 @@ describe("assistant message width", { timeout: 15_000 }, () => {
     expect(table.overflowX).toBe("auto");
     expect(table.width).toBe("max-content");
     expect(cell.wordBreak).toBe("normal");
-  });
-
-  it("keeps a platform message's bubble cap and table layout", () => {
-    mountMessages([
-      {
-        id: "msg-brief",
-        role: "user",
-        origin: "schedule",
-        content: wideReply,
-        timestamp: "2026-03-20T11:00:00Z",
-        turn_state: "pending",
-      },
-    ]);
-    const brief = document.querySelector<HTMLElement>('[aria-label="Schedule message"]')!;
-    const style = (selector: string) => getComputedStyle(brief.querySelector(selector)!);
-
-    // Schedule and delegation messages share the assistant markup; none of
-    // the reply's width rules reach them.
-    expect(style(".message-content").maxWidth).toBe("80ch");
-    expect(style("p").maxWidth).toBe("none");
-    expect(style("table").display).toBe("table");
-    expect(style("table").width).toBe("100%");
-    expect(style("table").maxWidth).toBe("none");
-    expect(style("table").overflowX).toBe("visible");
-    expect(style("td").wordBreak).toBe("break-word");
   });
 });
 
@@ -1622,7 +2026,7 @@ describe("authorship of platform-written messages", () => {
     });
 
     const labels = [
-      ...document.body.querySelectorAll(".message > .role-label"),
+      ...document.body.querySelectorAll(".message .role-label"),
     ].map((label) => label.textContent?.trim());
     expect(labels).toEqual(["Delegation", "Delegation", "Schedule", "You"]);
     expect(

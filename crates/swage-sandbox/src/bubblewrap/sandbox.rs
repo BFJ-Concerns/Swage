@@ -309,18 +309,19 @@ impl Sandbox for BubblewrapSandbox {
 
     /// Dispatch a tool call to the sandboxed agent.
     ///
-    /// Sends a `ToolCallRequest` and runs a dispatch loop until a
-    /// `ToolCallResult` arrives.
-    async fn execute_tool(
+    /// A result or an error carrying this request's ID settles the call.
+    async fn execute_tool_with_stop(
         &self,
         tool_name: &str,
         params: Value,
+        stop: Option<&swage_tool::call_stop::CallStop>,
     ) -> Result<ToolCallResult, SandboxError> {
         host::execute_tool(
             &self.transport,
             self.config.tool_call_timeout,
             tool_name,
             params,
+            stop,
         )
         .await
     }
@@ -339,19 +340,12 @@ impl Sandbox for BubblewrapSandbox {
             tracing::warn!("sandbox shutdown handshake failed: {error}");
         }
 
-        // Terminate the child process (SIGTERM then SIGKILL after grace period).
-        if let Some(mut process) = self.process.lock().await.take() {
-            process
-                .graceful_shutdown(self.config.shutdown_grace_period)
-                .await?;
-        }
-
-        // Drop the socket manager — its Drop impl removes the socket file —
-        // and the egress proxy, whose Drop stops serving and removes its own.
-        *self.socket_manager.lock().await = None;
-        *self.egress_proxy.lock().await = None;
-
-        Ok(())
+        crate::sandbox::finish_shutdown(
+            crate::sandbox::shutdown_process(&self.process, self.config.shutdown_grace_period),
+            &self.socket_manager,
+            &self.egress_proxy,
+        )
+        .await
     }
 }
 
@@ -742,21 +736,28 @@ sys.exit(1)
             let sandbox = std::sync::Arc::clone(&sandbox);
             async move { sandbox.execute_tool("echo", json!({})).await }
         });
+        agent
+            .send(&IpcMessage::ToolCallResult {
+                request_id: abandoned_id,
+                output: json!("stale"),
+                duration_ms: 1,
+                error: None,
+            })
+            .await
+            .unwrap();
         let next_id = match agent.receive().await.unwrap() {
             IpcMessage::ToolCallRequest { request_id, .. } => request_id,
             other => panic!("expected ToolCallRequest, got {other:?}"),
         };
-        for (request_id, output) in [(abandoned_id, json!("stale")), (next_id, json!("fresh"))] {
-            agent
-                .send(&IpcMessage::ToolCallResult {
-                    request_id,
-                    output,
-                    duration_ms: 1,
-                    error: None,
-                })
-                .await
-                .unwrap();
-        }
+        agent
+            .send(&IpcMessage::ToolCallResult {
+                request_id: next_id,
+                output: json!("fresh"),
+                duration_ms: 1,
+                error: None,
+            })
+            .await
+            .unwrap();
 
         let result = next.await.unwrap().expect("next call must not desync");
         assert_eq!(result.output, json!("fresh"));

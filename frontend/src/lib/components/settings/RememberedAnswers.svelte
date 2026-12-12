@@ -67,15 +67,15 @@
   }
 </script>
 
-<section aria-label="Remembered answers">
-  <h2>Allowed without asking</h2>
-  <p>
+<section class="settings-group" aria-label="Remembered answers">
+  <div class="settings-group-head"><h2>Allowed without asking</h2></div>
+  <p class="settings-group-lead">
     Answers you chose to remember{topicId ? " in this topic" : ""}. Forgetting an answer
     removes its allowance.
   </p>
-  {#if error}<p role="alert">{error}</p>{/if}
+  {#if error}<p class="notice error" role="alert"><span>{error}</span></p>{/if}
   {#if answers}
-    <ul>
+    <ul class="ruled-list">
       {#each answers as answer (answer.id)}
         {@const reach = topicId && answer.remembered_for.scope === "topic"
           ? "in this topic"
@@ -85,21 +85,30 @@
           <span>{description}</span>
           <button
             type="button"
+            class="btn small"
             aria-label={`Forget “${description}”`}
             onclick={() => forget(answer.id)}
             disabled={forgetting !== null}
           >{forgetting === answer.id ? "Forgetting…" : "Forget"}</button>
         </li>
       {:else}
-        <li>No remembered answers{topicId ? " in this topic" : ""}.</li>
+        <li class="none">No remembered answers{topicId ? " in this topic" : ""}.</li>
       {/each}
     </ul>
-  {:else if !error}<p>Loading…</p>{/if}
+  {:else if !error}<p class="settings-empty" role="status">Loading…</p>{/if}
 </section>
 
 <style>
-  section { display: grid; gap: 0.5rem; }
-  ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.5rem; }
-  li { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
-  button { color: var(--ink); background: var(--paper); border: 1px solid var(--rule); padding: 0.25rem 0.5rem; }
+  li {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-4);
+    padding: 0.5rem 0;
+    font-size: var(--font-body-sm);
+  }
+
+  .none {
+    color: var(--ink-mute);
+  }
 </style>

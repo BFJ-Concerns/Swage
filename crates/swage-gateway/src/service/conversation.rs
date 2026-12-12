@@ -1,4 +1,8 @@
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    sync::Arc,
+};
 use swage_core::ScopeLocation;
 use tokio::sync::broadcast;
 
@@ -8,7 +12,10 @@ use serde_json::Value as JsonValue;
 use swage_core::{GatewayError, Role, StorageError};
 use swage_storage::{
     SessionActivity, SessionListing,
-    model::{NewAuditEvent, NewSession, SessionOrigin, ThreadBranch, ThreadState, TurnState},
+    model::{
+        NewAuditEvent, NewSession, ProviderRoundText, SessionOrigin, ThreadBranch, ThreadState,
+        TurnState,
+    },
     store::{Storage, TopicStore},
 };
 
@@ -16,7 +23,8 @@ use swage_protocol::client::conversation::TurnState as WireTurnState;
 pub use swage_protocol::client::conversation::{
     ConversationBranchListResponse, ConversationBranchResponse, ConversationDetail,
     ConversationResponse, ConversationSummary, ConversationThreadDetail,
-    CreateConversationBranchRequest, CreateConversationRequest, MessageView, ToolCallView,
+    CreateConversationBranchRequest, CreateConversationRequest, MessagePart, MessageView,
+    ToolCallView,
 };
 
 /// How much of the branch-point message a branch listing shows.
@@ -36,6 +44,15 @@ pub(crate) fn message_view(
     turn_state: Option<WireTurnState>,
     tool_calls: Vec<ToolCallView>,
 ) -> Result<MessageView, GatewayError> {
+    let parts = parts_in_no_recorded_order(message.role, &message.content, tool_calls);
+    message_view_of_parts(message, turn_state, parts)
+}
+
+fn message_view_of_parts(
+    message: swage_storage::model::Message,
+    turn_state: Option<WireTurnState>,
+    parts: Vec<MessagePart>,
+) -> Result<MessageView, GatewayError> {
     Ok(MessageView {
         id: message.id,
         position: message.position,
@@ -49,10 +66,97 @@ pub(crate) fn message_view(
         attachments: crate::turn::message_attachments(&message.attachments)?,
         timestamp: message.created_at,
         turn_state,
-        tool_calls,
+        parts,
         failure_message: None,
         step_failure_notices: Vec::new(),
     })
+}
+
+/// The parts of a message whose record does not say where its text fell
+/// among its calls: a reply's calls and then its whole text, and any other
+/// message's text and then the calls it carries, as that message was written
+/// before them.
+fn parts_in_no_recorded_order(
+    role: Role,
+    content: &str,
+    tool_calls: Vec<ToolCallView>,
+) -> Vec<MessagePart> {
+    let text = (!content.is_empty()).then(|| MessagePart::Text {
+        text: content.to_owned(),
+    });
+    let calls = tool_calls.into_iter().map(|call| MessagePart::ToolCall {
+        call: Box::new(call),
+    });
+    if role == Role::Assistant {
+        calls.chain(text).collect()
+    } else {
+        text.into_iter().chain(calls).collect()
+    }
+}
+
+/// A tool call as it is placed on a message, with the provider round it
+/// belongs to: its own, or for a call another call made, the round of the
+/// outermost call it was made under.
+#[derive(Clone)]
+struct PlacedCall {
+    round: i32,
+    view: ToolCallView,
+}
+
+/// The parts of a reply in the order they happened, where the record holds
+/// it. Each recorded round carries `emitted_text`: the reply text views were
+/// sent since the previous recorded round, in the form views received it
+/// (empty when held back until a later round or the turn's end; `None` when
+/// carried from a release that did not record delivery order). Where every
+/// call's round has a recorded `emitted_text` and the reply opens with those
+/// emitted passages in order, each round's emitted text comes before that
+/// round's calls and the rest of the reply after the last. `None` where the
+/// record does not say: a round with `emitted_text: None`, a missing round, or
+/// a reply rewritten after its rounds leaves no way to tell where the calls
+/// fell.
+fn parts_in_recorded_order(
+    content: &str,
+    calls: &[PlacedCall],
+    round_text: &BTreeMap<i32, ProviderRoundText>,
+) -> Option<Vec<MessagePart>> {
+    let mut parts = Vec::new();
+    let mut read = 0;
+    let mut next_round = i32::MIN;
+    let mut current_round = None;
+    for call in calls {
+        if current_round != Some(call.round) {
+            if current_round.is_some_and(|earlier| earlier > call.round) {
+                return None;
+            }
+            current_round = Some(call.round);
+            if !round_text.contains_key(&call.round) {
+                return None;
+            }
+            let passage_start = read;
+            for (&round, kept) in round_text.range(next_round..=call.round) {
+                let emitted = kept.emitted_text.as_deref()?;
+                if !content[read..].starts_with(emitted) {
+                    return None;
+                }
+                read += emitted.len();
+                next_round = round.saturating_add(1);
+            }
+            if read > passage_start {
+                parts.push(MessagePart::Text {
+                    text: content[passage_start..read].to_owned(),
+                });
+            }
+        }
+        parts.push(MessagePart::ToolCall {
+            call: Box::new(call.view.clone()),
+        });
+    }
+    if read < content.len() {
+        parts.push(MessagePart::Text {
+            text: content[read..].to_owned(),
+        });
+    }
+    Some(parts)
 }
 
 /// Project a recorded row with the same turn account the conversation loads.
@@ -98,7 +202,7 @@ fn place_tool_calls(
     records: Vec<swage_storage::model::ToolCallRecord>,
     replies: &[&swage_storage::Message],
     last_message: Uuid,
-    tool_calls_by_message: &mut HashMap<Uuid, Vec<ToolCallView>>,
+    tool_calls_by_message: &mut HashMap<Uuid, Vec<PlacedCall>>,
 ) {
     let placed: Vec<Uuid> = records
         .iter()
@@ -117,6 +221,7 @@ fn place_tool_calls(
     // hangs a sub-call on the nearest earlier call of its parent's id finds
     // the call that made it, whatever ids repeat and whatever round the
     // nested call was recorded under.
+    let rounds: Vec<i32> = records.iter().map(|call| call.provider_round).collect();
     let mut records: Vec<Option<_>> = records.into_iter().map(Some).collect();
     for root in (0..records.len()).filter(|index| roots[*index] == *index) {
         let owner = placed[root];
@@ -127,7 +232,10 @@ fn place_tool_calls(
                 tool_calls_by_message
                     .entry(owner)
                     .or_default()
-                    .push(tool_call_record_to_view(call));
+                    .push(PlacedCall {
+                        round: rounds[root],
+                        view: tool_call_record_to_view(call),
+                    });
             }
         }
     }
@@ -137,17 +245,21 @@ fn place_tool_calls(
             tool_calls_by_message
                 .entry(placed[roots[index]])
                 .or_default()
-                .push(tool_call_record_to_view(call));
+                .push(PlacedCall {
+                    round: rounds[index],
+                    view: tool_call_record_to_view(call),
+                });
         }
     }
 }
 
-/// The state and notices for each turn, and the tool calls and submitted
-/// content each message carries.
+/// The state and notices for each turn, the text each of its tool rounds
+/// settled on, and the tool calls and submitted content each message carries.
 #[derive(Default)]
 struct TurnAccounts {
     state: HashMap<Uuid, TurnState>,
-    tool_calls_by_message: HashMap<Uuid, Vec<ToolCallView>>,
+    tool_calls_by_message: HashMap<Uuid, Vec<PlacedCall>>,
+    round_text: HashMap<Uuid, BTreeMap<i32, ProviderRoundText>>,
     failure_message: HashMap<Uuid, String>,
     step_failure_notices: HashMap<Uuid, Vec<String>>,
     last_reply: HashMap<Uuid, Uuid>,
@@ -181,6 +293,16 @@ impl TurnAccounts {
             let turn_id = turn.id;
             if let Some(&last_message) = accounts.last_message.get(&turn_id) {
                 let records = storage.list_tool_calls_by_turn(turn_id).await?;
+                if !records.is_empty() {
+                    let texts = storage.list_provider_round_text(turn_id).await?;
+                    accounts.round_text.insert(
+                        turn_id,
+                        texts
+                            .into_iter()
+                            .filter_map(|kept| Some((i32::try_from(kept.round).ok()?, kept)))
+                            .collect(),
+                    );
+                }
                 place_tool_calls(
                     records,
                     replies.get(&turn_id).map_or(&[], Vec::as_slice),
@@ -225,15 +347,25 @@ impl TurnAccounts {
             .and_then(turn_state_to_wire);
         let is_last =
             turn_id.is_some_and(|turn_id| self.last_message.get(&turn_id) == Some(&message.id));
-        let tool_calls = self
+        let calls = self
             .tool_calls_by_message
             .get(&message.id)
-            .cloned()
-            .unwrap_or_default();
+            .map_or(&[][..], Vec::as_slice);
+        let recorded_order = turn_id
+            .filter(|_| message.role == Role::Assistant && !calls.is_empty())
+            .and_then(|turn_id| self.round_text.get(&turn_id))
+            .and_then(|round_text| parts_in_recorded_order(&message.content, calls, round_text));
+        let parts = recorded_order.unwrap_or_else(|| {
+            parts_in_no_recorded_order(
+                message.role,
+                &message.content,
+                calls.iter().map(|call| call.view.clone()).collect(),
+            )
+        });
         let failure_message = turn_id
             .filter(|_| is_last)
             .and_then(|turn_id| self.failure_message.get(&turn_id).cloned());
-        let mut view = message_view(message, turn_state, tool_calls)?;
+        let mut view = message_view_of_parts(message, turn_state, parts)?;
         view.failure_message = failure_message;
         if let Some(turn_id) = turn_id
             && self
@@ -1075,6 +1207,297 @@ fn normalise_selected_model_id(selected_model_id: Option<String>) -> Option<Stri
 }
 
 #[cfg(test)]
+mod message_part_tests {
+    use super::*;
+
+    fn call(call_id: &str) -> ToolCallView {
+        serde_json::from_value(serde_json::json!({
+            "call_id": call_id,
+            "tool": "file_list",
+            "arguments": {},
+            "truncated": false
+        }))
+        .expect("a call view parses")
+    }
+
+    fn drawn(parts: &[MessagePart]) -> Vec<&str> {
+        parts
+            .iter()
+            .map(|part| match part {
+                MessagePart::Text { text } => text.as_str(),
+                MessagePart::ToolCall { call } => call.call_id.as_str(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_reply_with_no_recorded_order_carries_its_calls_and_then_its_text() {
+        let parts = parts_in_no_recorded_order(
+            Role::Assistant,
+            "All three passages.",
+            vec![call("call-1"), call("call-2")],
+        );
+
+        assert_eq!(drawn(&parts), ["call-1", "call-2", "All three passages."]);
+    }
+
+    #[test]
+    fn a_request_carries_its_text_before_the_calls_of_its_replyless_turn() {
+        let parts = parts_in_no_recorded_order(Role::User, "List the files.", vec![call("call-1")]);
+
+        assert_eq!(drawn(&parts), ["List the files.", "call-1"]);
+    }
+
+    fn placed(round: i32, call_id: &str) -> PlacedCall {
+        PlacedCall {
+            round,
+            view: call(call_id),
+        }
+    }
+
+    fn rounds(texts: &[(i32, &str)]) -> BTreeMap<i32, ProviderRoundText> {
+        rounds_sent_from(i32::MIN, texts)
+    }
+
+    /// The text each round settled on, where views were sent none of the
+    /// reply's text until round `first_sent`.
+    fn rounds_sent_from(
+        first_sent: i32,
+        texts: &[(i32, &str)],
+    ) -> BTreeMap<i32, ProviderRoundText> {
+        let mut withheld = String::new();
+        texts
+            .iter()
+            .map(|(round, text)| {
+                let emitted = if *round < first_sent {
+                    withheld.push_str(text);
+                    String::new()
+                } else {
+                    let mut out = std::mem::take(&mut withheld);
+                    out.push_str(text);
+                    out
+                };
+                (
+                    *round,
+                    ProviderRoundText {
+                        round: i64::from(*round),
+                        text: (*text).to_owned(),
+                        emitted_text: Some(emitted),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_reply_carries_each_round_s_text_before_that_round_s_calls() {
+        let parts = parts_in_recorded_order(
+            "First passage. Second passage. Third passage.",
+            &[
+                placed(0, "call-1"),
+                placed(1, "call-2"),
+                placed(1, "call-3"),
+            ],
+            &rounds(&[(0, "First passage. "), (1, "Second passage. ")]),
+        )
+        .expect("the record holds the order");
+
+        assert_eq!(
+            drawn(&parts),
+            [
+                "First passage. ",
+                "call-1",
+                "Second passage. ",
+                "call-2",
+                "call-3",
+                "Third passage."
+            ]
+        );
+    }
+
+    #[test]
+    fn a_round_that_called_without_writing_adds_no_text_part() {
+        let parts = parts_in_recorded_order(
+            "Said after both calls.",
+            &[placed(0, "call-1"), placed(1, "call-2")],
+            &rounds(&[(0, ""), (1, "")]),
+        )
+        .expect("the record holds the order");
+
+        assert_eq!(
+            drawn(&parts),
+            ["call-1", "call-2", "Said after both calls."]
+        );
+    }
+
+    #[test]
+    fn a_reply_that_ended_on_a_call_carries_no_text_after_it() {
+        let parts = parts_in_recorded_order(
+            "Said before the call. ",
+            &[placed(0, "call-1")],
+            &rounds(&[(0, "Said before the call. ")]),
+        )
+        .expect("the record holds the order");
+
+        assert_eq!(drawn(&parts), ["Said before the call. ", "call-1"]);
+    }
+
+    #[test]
+    fn text_kept_from_views_comes_with_the_round_that_sent_it() {
+        let parts = parts_in_recorded_order(
+            "First passage. Second passage. Third passage.",
+            &[placed(0, "call-1"), placed(1, "call-2")],
+            &rounds_sent_from(1, &[(0, "First passage. "), (1, "Second passage. ")]),
+        )
+        .expect("the record holds the order");
+
+        assert_eq!(
+            drawn(&parts),
+            [
+                "call-1",
+                "First passage. Second passage. ",
+                "call-2",
+                "Third passage."
+            ]
+        );
+    }
+
+    #[test]
+    fn a_round_that_called_before_any_text_was_sent_keeps_the_order_of_the_rest() {
+        let parts = parts_in_recorded_order(
+            "Second passage. Third passage.",
+            &[placed(0, "call-1"), placed(1, "call-2")],
+            &rounds_sent_from(1, &[(0, ""), (1, "Second passage. ")]),
+        )
+        .expect("the record holds the order");
+
+        assert_eq!(
+            drawn(&parts),
+            ["call-1", "Second passage. ", "call-2", "Third passage."]
+        );
+    }
+
+    #[test]
+    fn text_kept_from_views_until_the_reply_ended_comes_after_every_call() {
+        let parts = parts_in_recorded_order(
+            "First passage. Second passage. Third passage.",
+            &[placed(0, "call-1"), placed(1, "call-2")],
+            &rounds_sent_from(2, &[(0, "First passage. "), (1, "Second passage. ")]),
+        )
+        .expect("the record holds the order");
+
+        assert_eq!(
+            drawn(&parts),
+            [
+                "call-1",
+                "call-2",
+                "First passage. Second passage. Third passage."
+            ]
+        );
+    }
+
+    #[test]
+    fn a_reply_holds_no_order_where_a_round_s_text_was_not_kept() {
+        let order = parts_in_recorded_order(
+            "First passage. Second passage.",
+            &[placed(0, "call-1"), placed(1, "call-2")],
+            &rounds(&[(0, "First passage. ")]),
+        );
+
+        assert!(order.is_none());
+    }
+
+    #[test]
+    fn a_reply_rewritten_after_its_rounds_holds_no_order() {
+        let order = parts_in_recorded_order(
+            "A reply a later step wrote afresh.",
+            &[placed(0, "call-1")],
+            &rounds(&[(0, "First passage. ")]),
+        );
+
+        assert!(order.is_none());
+    }
+
+    #[test]
+    fn a_message_without_text_carries_no_text_part() {
+        let parts = parts_in_no_recorded_order(Role::Assistant, "", vec![call("call-1")]);
+
+        assert_eq!(drawn(&parts), ["call-1"]);
+    }
+
+    #[test]
+    fn a_stream_masker_held_suffix_stays_after_its_tool_call() {
+        let mut map = BTreeMap::new();
+        map.insert(
+            0,
+            ProviderRoundText {
+                round: 0,
+                text: "Look h".into(),
+                emitted_text: Some("Look ".into()),
+            },
+        );
+        let parts = parts_in_recorded_order("Look here.", &[placed(0, "call-1")], &map)
+            .expect("the record holds the order");
+
+        assert_eq!(drawn(&parts), ["Look ", "call-1", "here."]);
+    }
+
+    #[test]
+    fn a_carried_round_with_unknown_delivery_order_falls_back() {
+        let mut map = BTreeMap::new();
+        map.insert(
+            0,
+            ProviderRoundText {
+                round: 0,
+                text: "First passage. ".into(),
+                emitted_text: None,
+            },
+        );
+        let order = parts_in_recorded_order(
+            "First passage. Second passage.",
+            &[placed(0, "call-1")],
+            &map,
+        );
+
+        assert!(order.is_none());
+    }
+
+    #[test]
+    fn a_whitespace_only_intermediate_round_preserves_order() {
+        let mut map = BTreeMap::new();
+        map.insert(
+            0,
+            ProviderRoundText {
+                round: 0,
+                text: "Checking.".into(),
+                emitted_text: Some("Checking.".into()),
+            },
+        );
+        // Round 1 wrote only "\n" with no tool calls (e.g., before closing_account_due),
+        // so round 2's emitted_text includes that "\n".
+        map.insert(
+            2,
+            ProviderRoundText {
+                round: 2,
+                text: "Verifying.".into(),
+                emitted_text: Some("\nVerifying.".into()),
+            },
+        );
+        let parts = parts_in_recorded_order(
+            "Checking.\nVerifying.Done.",
+            &[placed(0, "call-1"), placed(2, "call-2")],
+            &map,
+        )
+        .expect("the record holds the order");
+
+        assert_eq!(
+            drawn(&parts),
+            ["Checking.", "call-1", "\nVerifying.", "call-2", "Done."]
+        );
+    }
+}
+
+#[cfg(test)]
 mod branch_tests {
     use std::sync::Arc;
 
@@ -1436,8 +1859,7 @@ mod branch_tests {
         let detail = service.get_conversation(session_id).await.unwrap();
         let calls = |message: &MessageView| {
             message
-                .tool_calls
-                .iter()
+                .tool_calls()
                 .map(|call| call.call_id.clone())
                 .collect::<Vec<_>>()
         };
@@ -1453,6 +1875,153 @@ mod branch_tests {
         .unwrap();
         assert_eq!(calls(&recorded[0]), ["first"]);
         assert_eq!(calls(&recorded[1]), ["second", "nested"]);
+    }
+
+    /// The parts of a recorded reply of three passages around two rounds of
+    /// calls, text by its words and calls by their ids, where views were or
+    /// were not sent each round's text while the round ran.
+    async fn parts_of_a_reply_with_calls_between_its_passages(text_withheld: bool) -> Vec<String> {
+        use swage_storage::model::{NewToolCall, NewTurn};
+        use swage_storage::store::{ProviderRoundStore, ToolCallStore, TurnStore};
+
+        let (service, storage, session_id) = service_with_conversation().await;
+        let root = service
+            .get_conversation(session_id)
+            .await
+            .unwrap()
+            .root_thread_id;
+        let turn = storage
+            .create_turn(NewTurn {
+                thread_id: root,
+                agent_id: "gateway".into(),
+                state: TurnState::Processing,
+                user_input: Some("look around".into()),
+                parent_turn_id: None,
+            })
+            .await
+            .unwrap();
+        let call = |id: &str, parent: Option<&str>, provider_round, position| NewToolCall {
+            turn_id: turn.id,
+            agent_id: "gateway".into(),
+            call_id: id.into(),
+            tool: "file_list".into(),
+            arguments: "{}".into(),
+            result: None,
+            model_result: None,
+            execution: None,
+            status: None,
+            duration_ms: None,
+            truncated: false,
+            total_bytes: None,
+            provider_round,
+            position,
+            parent_call_id: parent.map(str::to_owned),
+            display_summary: None,
+        };
+        let message = |role, text: &str, position| NewMessage {
+            thread_id: root,
+            attachments: vec![],
+            turn_id: Some(turn.id),
+            role,
+            origin: if role == Role::Assistant {
+                swage_storage::MessageOrigin::Assistant
+            } else {
+                swage_storage::MessageOrigin::User
+            },
+            delivered: false,
+            content: text.into(),
+            position,
+            agent_id: "gateway".into(),
+        };
+        storage
+            .create_message(message(Role::User, "look around", 0))
+            .await
+            .unwrap();
+        for (round, text) in [(0, "First passage. "), (1, "Second passage. ")] {
+            let emitted = if text_withheld { "" } else { text };
+            storage
+                .record_provider_round_reply(
+                    turn.id,
+                    round,
+                    text.into(),
+                    Some(emitted.into()),
+                    Vec::new(),
+                )
+                .await
+                .unwrap();
+        }
+        for new_call in [
+            call("first", None, 0, 0),
+            call("second", None, 1, 1),
+            call("made-by-second", Some("second"), 0, 0),
+            call("third", None, 1, 2),
+        ] {
+            storage.create_tool_call(new_call).await.unwrap();
+        }
+        storage
+            .create_message(message(
+                Role::Assistant,
+                "First passage. Second passage. Third passage.",
+                1,
+            ))
+            .await
+            .unwrap();
+        storage
+            .update_turn_state(turn.id, TurnState::Completed)
+            .await
+            .unwrap();
+
+        let detail = service.get_conversation(session_id).await.unwrap();
+
+        let reply = &detail.messages[1];
+        assert_eq!(
+            reply.content,
+            "First passage. Second passage. Third passage."
+        );
+        reply
+            .parts
+            .iter()
+            .map(|part| match part {
+                MessagePart::Text { text } => text.clone(),
+                MessagePart::ToolCall { call } => call.call_id.clone(),
+            })
+            .collect()
+    }
+
+    /// A reply read from the record carries its text and its calls in the
+    /// order a view saw them arrive: each round's text, that round's calls
+    /// with the calls they made, and the text written after the last.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recorded_reply_carries_its_passages_and_calls_in_the_order_they_happened() {
+        assert_eq!(
+            parts_of_a_reply_with_calls_between_its_passages(false).await,
+            [
+                "First passage. ",
+                "first",
+                "Second passage. ",
+                "second",
+                "made-by-second",
+                "third",
+                "Third passage."
+            ]
+        );
+    }
+
+    /// A reply whose text views were sent only when its turn ended was drawn
+    /// as its calls and then its text, and is read from the record the same
+    /// way, though the record holds the text each round settled on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reply_whose_text_was_withheld_carries_its_calls_before_its_text() {
+        assert_eq!(
+            parts_of_a_reply_with_calls_between_its_passages(true).await,
+            [
+                "first",
+                "second",
+                "made-by-second",
+                "third",
+                "First passage. Second passage. Third passage."
+            ]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1563,8 +2132,7 @@ mod branch_tests {
         let detail = service.get_conversation(session_id).await.unwrap();
         let calls = |message: &MessageView| {
             message
-                .tool_calls
-                .iter()
+                .tool_calls()
                 .map(|call| (call.call_id.clone(), call.arguments.to_string()))
                 .collect::<Vec<_>>()
         };

@@ -108,9 +108,15 @@ in `gateway-pairings.json` in its profile directory, and the browser as its
 cookie. Nothing is asked again.
 
 `swage run` streams its own reply while a browser can view the conversation.
-If the turn needs approval, the command exits and prints the question and a
-link to the conversation. For a tool approval, it also shows the tool and its
-arguments. Open the link in Swage to answer and continue the turn.
+A prompt beginning with a known skill's slash command activates that skill.
+The run is unattended, so a tool call that needs a new approval fails without
+waiting for someone to answer. If the provider cuts a reply short, the command
+keeps the partial reply on stdout and reports the incomplete turn on stderr.
+
+Programmatic clients can open the same WebSocket at `/api/turns/follow`.
+Read the submission ID in `ready` before sending a `submit` frame. If the
+connection drops, poll `GET /api/turns/{turn_id}` with that ID to recover the
+outcome. Closing the connection leaves the accepted turn running or queued.
 
 The gate is one setting for the whole install, `[server] access`, set under
 **Settings → Security**:
@@ -189,7 +195,7 @@ citation is plain text, not a link.
 Memory is the only way the operator reads and edits pages from Settings; there
 is no direct page-editing interface — every change runs through the curator.
 
-**Settings → Automation → Memory curator** switches the curator off. Off, it
+**Settings → Tools → Memory curator** switches the curator off. Off, it
 runs no pass over a quiet conversation; an instruction given in the Memory
 tab still runs, because the operator asked for it. Switching off the plugin
 that fills the curator slot (shipped as `memory-curator`), for the install
@@ -202,16 +208,16 @@ handed it over finishes. Beside the switch,
 **Memory curation** sets how many minutes a conversation must be quiet
 before a pass.
 
-## Operator history
+## The record
 
-The operator history pane shows the local **Audit record** first, with
+**Activity → Record** shows the local audit record under **Events**, with
 filters for session, entity and event kind. Recorded tool calls
 (`tool_call`) show their arguments and result. Recorded model completions
 (`completion`) show the model, stop reason, token usage and returned content,
 including responses that hit the output limit. Both name the session they
 ran in. An entry with returned content shows it under **What it returned**.
-The configuration, variant selection and assembly sections follow the audit
-record.
+**Setting changes**, **Variants chosen** and **Turn context** are the
+record's other views.
 
 The local audit store can keep a single copy of each base64 data URL
 payload of at least 4 KiB, measured before base64 encoding, across events
@@ -292,12 +298,15 @@ message first. It omits memory-curation sessions with no attended session.
 Each preview shows the latest user or assistant message. Automated sessions
 are grouped by their source conversation, schedule or workflow run.
 
-Use the searchable topic filter to narrow **All sessions**, or switch to
-**Archived** to find sessions hidden after inactivity. Select an entry to
-reopen it with its surfaces. **All sessions** in the top bar returns here.
+The list is the **Sessions** place, at the top of the bar on the left; it
+stays beside the open session. Narrow it to one topic with the **All
+topics** filter, or choose **Show archived** to find sessions hidden after
+inactivity. Select an entry to reopen it with its surfaces. Automated
+sessions are folded under their source until you open the group, or while
+one of them is running or waiting on you.
 
 Sessions nobody has spoken in for seven days leave the recent list. The
-delay is set under **Settings → Automation → Session archiving**. Only a
+delay is set under **Settings → Tools → Session archiving**. Only a
 session with a turn executing stays regardless of age; a new turn on an
 archived session brings it back, and archiving cancels nothing and blocks no
 scheduled continuation.
@@ -701,8 +710,9 @@ setting, and the model takes the listing's answer once more. A context
 window from the listing shows as `(listed)`. The `model_provider` tool lists
 each value beside its source (`model`, `listing` or `protocol_default`;
 an output limit the model's endpoint stated, lower than the protocol's
-figure, is listed as `provider` until the gateway restarts or the provider
-is rebuilt), `swage.model()` gives a plugin each answer's `source`, and a
+figure, is listed as `provider` until the gateway restarts or rebuilds its
+provider connections. Saving Settings, updating a stored provider
+credential or following a changed listing can rebuild them), `swage.model()` gives a plugin each answer's `source`, and a
 turn's record
 names an output limit taken from the listing with the source `listing`.
 
@@ -733,6 +743,14 @@ that names it. Everything set on it is kept, and switching it on again
 brings it back as it was. Switching the default model off makes another
 offered model the default; with none offered, the install has no default
 until a model is offered again.
+
+**Switch on** and **Switch off** above a provider's models switch them
+together: all the provider has, or, with a search typed, the ones the
+search found, including rows the page has not drawn yet. The line beside
+the two buttons gives the number they act on. Each model switched this way
+is switched exactly as its own row would switch it, so a provider listing
+hundreds of models can be cut down to a few by switching all off, searching
+for the ones wanted and switching those on.
 
 A model the listing alone supplies is not written to `config.toml` until
 you set something on it, make it the default, or name it as a diagnosis
@@ -769,14 +787,14 @@ way is refused the same way. Choosing a default in Settings writes that
 row. A default already present in an older `config.toml` is read as an
 explicit choice because the file does not record who picked it.
 
-An install whose default you have not chosen takes one Swage chooses: the
-first model offered, by key. That choice is kept in `model-listings.json`,
-not in `config.toml`. It is checked again when the listing drops the model,
-when the model is switched off, and when the gateway starts: Swage keeps
-its earlier choice while it is still offered, then the same model offered
-under another key, and only then the first model offered, so a root starts
-with a default whichever of the two files is missing or out of date. The gateway's log
-says at start which default it settled, and whether `config.toml` set it.
+Swage chooses the first offered key in sort order when no default has been
+chosen. It keeps its automatic choice while that model is offered. If the
+same model is offered under a different key on the same provider, that key
+takes over. Otherwise Swage chooses the first offered key again. Swage
+checks the choice at startup and when the listing drops the model or the
+model is switched off. A listing update or Settings save records the choice
+in `model-listings.json`, including a choice first made at startup. At
+startup the gateway logs the default and whether `config.toml` set it.
 A save made while Swage's default is in force does not take Swage's choice
 for yours. A listing read leaves `config.toml` as it is on disk, a default
 and model rows you wrote there by hand and not yet restarted into
@@ -828,8 +846,8 @@ alone and leaves `config.toml` as it is on disk, an edit you have made by
 hand and not yet restarted into included. Listings are followed in the
 order they were asked for: one answered after a later read of the same
 provider has been followed is dropped. A save that changes both files
-writes `model-listings.json` first, so one cut off between them leaves
-`config.toml` as it was. Each change is written to the audit trail as a change to the
+writes `config.toml` first. If writing is interrupted, the configuration
+on disk still has any listing it can use. Each change is written to the audit trail as a change to the
 provider's configuration by `model_listing`, with the provider's models
 before and after. A listing that cannot be read changes nothing; its models
 keep what was last listed, and the gateway logs a warning.
@@ -942,7 +960,12 @@ when the provider is built and when model discovery sends a credential.
   refusal is recorded once.
 - `allow` — requests are sent and nothing is recorded.
 
-A provider with no credential is never judged. The voice provider shares
+A provider with no credential is never judged. A credential is a key the
+provider is configured with, or one its `base_url` carries: a user name or
+password, a query value, or a path segment holding a run of twenty or more
+letters and digits with no separator, as a generated key is written. A
+route named for a deployment or a model, such as `deployments/gpt-4o-mini`,
+carries none. The voice provider shares
 the default provider's route and follows the same setting.
 
 The built-in Codex app server (`protocol = "codex"`) is temporarily
@@ -1107,7 +1130,7 @@ which entry it was seeded from (`seeded_from_name`) persists even after that
 entry is deleted from the library.
 
 The web UI shows the catalogue on the **Library** page, reachable from the
-top bar of any session, from the front door, and from the surfaces pane.
+surfaces pane of any session and at `/library`.
 From a session the page adds an entry as one of that session's surfaces and
 opens it. The front-door library can also remove entries. Open a session
 to add an entry as a surface. A save or removal — from any session, by the
@@ -1387,6 +1410,25 @@ Stopping a turn ends a shell command running inside the sandbox — in both
 bubblewrap and fallback modes — and its tool-call record settles as
 cancelled.
 
+## A reply while it runs
+
+The conversation draws a reply as it happens: each passage of text and each
+tool call where it came, in the order they came. Where the record holds that
+delivery order, the settled reply keeps it, so nothing moves when the turn
+ends or the page is reloaded; a reply whose order could not be recovered
+(such as one rewritten after its rounds, or carried from a release that did
+not record delivery order) shows its calls and then its text.
+
+A page refreshed, or one whose connection dropped, shows the running turn
+from its start and goes on receiving it. A connection that has gone quiet
+without closing is replaced after fifteen seconds.
+
+One tab shows a conversation live at a time. A second tab on the same
+conversation says that it is open in another tab and follows the record,
+so a reply appears there once it has settled. It shows the conversation
+live once the first tab closes; a tab in the background waits until you
+look at it.
+
 ## Turn completion states
 
 A turn passes through several states as it runs. The two worth knowing
@@ -1440,6 +1482,22 @@ Recovery does not read the `[server]` binding in `config.toml`. Use the
 gateway's host and port flags with `start` if only that file sets a custom
 binding. A successful probe recovers the metadata and reports the existing
 gateway.
+
+### Which directory is the data root
+
+The data root is a directory, and its path (`SWAGE_HOME`, or `.swage` in
+your home) is how a start finds it. `swage gateway start` resolves every
+link in the path, opens the directory the path then names and holds that
+directory until the gateway stops. `swage gateway restart` takes the
+directory the running gateway holds before stopping it and starts the next
+gateway on the same one, so a link pointed elsewhere, or a directory above
+the root renamed and replaced while the gateway ran, does not move the
+restart to another directory. Where the path no longer names the held
+directory the start is refused, and where no gateway holds the directory
+the path names the restart is refused with the gateway left running; a
+gateway from 0.0.2 or earlier holds nothing, so stop it and start it again
+once. A restart through a systemd service starts on the path as the
+service reads it.
 
 Turns the previous gateway left in flight are interrupted at startup. When
 a top-level turn was waiting on a delegated agent, recovery sends each
@@ -1568,8 +1626,8 @@ See [Build and test commands](#build-and-test-commands) for prerequisites.
 ## Client-side route handling
 
 The web UI keeps the active conversation stable across browser navigation
-between the front door, conversations and their surfaces, the surface
-library, workflow runs and settings.
+between a new session, conversations and their surfaces, the surface
+library, workflow runs, Activity, Schedules and settings.
 
 When the browser navigates to a conversation URL that is already the active
 conversation — the common case for back/forward navigation — the router skips
@@ -1581,10 +1639,10 @@ conversation in place rather than evicting working state.
 
 For a conversation URL that is not the currently active one, the router loads
 it normally. A missing conversation reached through a stale link opens
-the front door with a notice. If an in-page selection returns 404 while a
+a new session with a notice. If an in-page selection returns 404 while a
 conversation is open, the UI displays the error and restores the open
 conversation's URL. Other load errors also display a message and restore
-the open conversation's URL, or the front door if none was open.
+the open conversation's URL, or a new session if none was open.
 
 ## Hosted documentation
 
@@ -2277,7 +2335,8 @@ the Codex app server and pass no wrapper.
 
 The manifest declares the wrapper by name, and the script supplies its
 handlers with `swage.provide.providerWrapper(name, { request, reply })`;
-`reply` may be left out, and a wrapper without one reads no reply:
+A request-only wrapper receives no reply or terminal notice. Its request
+handler should keep call-specific state inside the invocation.
 
 ```toml
 name = "sealed-calls"
@@ -2305,7 +2364,19 @@ headers such as `connection`, `transfer-encoding` and `content-length`,
 and headers whose original value is sensitive or masked.
 
 Known transport credential values are masked in the wrapper's view,
-including matches split across network chunks. Continuing, or returning
+including matches split across network chunks and ones a JSON string
+writes with escapes: the provider's key, the
+user and password in its address, and in the address you configured each
+query value and each path segment that holds a digit or a symbol, or a
+run of letters longer than a word (a segment that reads as words, such as
+`deployments` or `my-deployment`, is a route, not a key), which are also masked wherever the address is
+recorded or a reply or error repeats them. A secret the gateway delivered
+to a wrapper deciding on the request is masked in the reply every wrapper
+reads, its own included, so an endpoint that echoes it shows it to none.
+A value shorter than eight bytes — a
+placeholder key such as `EMPTY` or `ollama` — is too short to mask safely,
+since ordinary text matches it: it is withheld as the credential header it
+travels in and is not looked for anywhere else. Continuing, or returning
 the visible body bytes unchanged, passes the original bytes. Changing a
 masked request body or reply part stops the call. To change only request
 headers, omit `body` from the rewrite.
@@ -2317,9 +2388,14 @@ and its reply under `call_id`, and lets it go at the call's `end` or
 `unfinished`. A wrapper with a `reply` handler that let a request go is
 handed `end` when the reply was read to its end, and `unfinished` when the
 call ended any other way: the request could not be sent, another wrapper
-stopped it, the reply failed, or whoever made the call went away. A
-wrapper that stopped the reply itself is handed neither, and nor is one
-whose program has since ended or whose gateway is shutting down. The exact shapes are the `plugin-provider-call` schema
+stopped it, a handler answered something that is not a decision, the reply
+failed, or whoever made the call went away. A wrapper that stopped the
+reply at its head or a body part is handed `unfinished` too, since it had
+no `end`; one that stopped it at `end` is handed nothing more. Nor is
+anything handed to a wrapper whose program has since ended, which lets go
+of the call's state with it, or whose gateway is shutting down. Body parts reach the wrappers in reverse placement order,
+each handed the bytes the wrapper nearer the endpoint passed on. The exact
+shapes are the `plugin-provider-call` schema
 under `crates/swage-protocol/schema/`.
 
 A reply is read only by the program that let its request go. The isolate
@@ -2328,7 +2404,10 @@ limit, or reads a secret, and what the script kept goes with the old
 program; a call whose reply then arrives is stopped, with a reason saying
 the wrapper started afresh, rather than read by a program that never saw
 its request. A wrapper that reads a secret in `request` therefore has no
-program left to read that call's reply: give it no `reply` handler.
+program left to read that call's reply. A request-only wrapper can put a
+granted secret in a writable request header. The transport receives the
+value, while subsequent wrappers and the audit trail receive a masked
+view. A body rewrite cannot carry a secret delivered to the invocation.
 
 A package that provides a wrapper holds no grants and provides no tools,
 adapters, slots, hooks or reply controls: its isolate is called for every
@@ -2353,26 +2432,31 @@ wrapper = "sealed"
 revision = 3
 ```
 
-A request passes the wrappers in the order listed, and its reply passes
-them in reverse, so the last listed is nearest the endpoint. The gateway
-reads the file once as it starts, after it has accepted the data root, and
-does not start on one it cannot read, that places a wrapper twice, or that
-is anything but a regular file with no other name: a link, a directory or
-a hard link is refused rather than read. Where there is no file, it writes
-one that places nothing, with a comment saying how to place a wrapper,
-whole or not at all. A start that reads a different placement from the
-last one records the change in the audit trail as a
-`configuration_change`, with the placement before and after.
+A request passes the wrappers in the order listed and its reply passes
+them in reverse. Packages declaring the same `variant_of` location, such
+as `provider_wrappers.attested`, share one place at their first entry. The
+draw includes only the listed packages and revisions. Swage records the
+choice and reuses it for the conversation. Calls outside a conversation
+draw for each call. The first entry is the default for a new selection
+when experimentation is off. At startup the gateway opens the placement
+inside the data-root directory it holds. The file must be a regular file
+with one name. A symlink, directory, hard link, unreadable file or
+duplicate entry stops startup. The gateway creates an empty placement
+when the file is absent. A change from the last recorded placement leaves
+a `configuration_change` event with the previous and current entries.
 
 Nothing the gateway serves makes, replaces or writes the file: no settings
 route, no control in Settings, and no file tool, by the file's own name or
 another, even with the data root itself granted. A sandboxed command that
-is granted the data root sees the file read-only, and is not started while
-the file is missing or is anything but a regular file with one name; a
-restart writes a missing one again. To place or remove a wrapper, edit the
-file at the machine and restart Swage. Once a wrapper is placed,
-**Settings → Providers** shows what is placed, in order, and where the
-file is.
+is granted the data root sees the file read-only, mounted from the file
+the gateway opened and checked as it started, whatever the path has since
+come to name; the entry is not checked again at each launch. An edit made
+to that same file in place shows to the next command, while the gateway
+acts on the placement it read until it restarts. A restart checks the
+entry again, and writes a missing one. Changing which file the path names takes effect at
+the next start. To place or remove a wrapper, edit the file at the machine
+and restart Swage. **Settings → Providers** shows where the file is and
+what it places, in order, or that it places nothing.
 
 Each entry names the plugin revision it places. Installing another
 revision, removing the plugin or the plugin failing to load does not take
@@ -2384,12 +2468,24 @@ bear on it.
 Whatever goes wrong stops the call; nothing is ever sent round a placed
 wrapper. A wrapped request follows no redirect: a redirect comes back as
 a reply for the wrappers to read and ends the call without replaying it.
-A successful reply counts as finished only after the body reaches its end
-and the wrapper lets it pass. A stop there fails the call even after the
-provider's final event. For a known failure, the gateway gives the wrapper
-up to two seconds to finish reading the reply. A handler that throws, is stopped at a limit or answers something
+When a wrapper reads the reply, it sees the reply's end and can stop the
+call even after the provider's final event. Once the provider has given its
+last word — its final event, or a failure the gateway already knows — the
+gateway reads on to the body's end so that each such wrapper reads the
+whole reply: up to ten seconds after a finished reply, and up to two
+seconds after a failed one or a failure reply's body. A wrapper's stop in
+that time fails the call; a wrapper still deciding on a part it was handed
+when the time ran out has up to two seconds more, while nothing further is
+read. Nothing else read there changes the outcome: a
+body that breaks off or stays open after the final event leaves the reply
+as the provider gave it, and it is not sent again. A wrapper with no
+`reply` handler leaves the adapter to finish reading as it would with no
+wrapper. A handler that throws, is stopped at a limit or answers something
 that is not a decision stops the call with a reason that names the wrapper
-and keeps the script's own error for the gateway's log. A stopped call is
+and keeps the script's own error for the gateway's log. A wrapper placed
+as one of several variants at a location is named by that location alone,
+so that a conversation is not told which variant serves it; the record
+names the plugin. A stopped call is
 not retried and no other provider is tried in its place. A turn it stops
 fails with the reason shown in the conversation — a `veto` reason as the
 wrapper wrote it — and `swage.complete` hands the plugin that asked a
@@ -2397,29 +2493,43 @@ wrapper wrote it — and `swage.complete` hands the plugin that asked a
 
 Every event of a wrapped call is recorded against the plugin with the
 call's id, the wrapper and revision, the provider, the address and the
-turn. A `provider_call_stopped` event records each stop a wrapper or its
-placement makes, with whether it came before the request was sent or while
-its reply was read, and the reason. A request a wrapper rewrote leaves a
-`provider_call_rewritten` event with the body that wrapper passed on and
-the headers it set, written before the gateway checks the rewrite and
-sends it: the last such event of a call that was sent holds the bytes that
-left the machine, and its events together hold every header set on it;
-the turn's provider attempts record the body as the gateway built it. A
-rewrite the gateway itself refuses after the wrappers have answered, one
-that sets a protected header or changes masked bytes, stops the call with
-that reason as the turn's failure and is recorded as
-`provider_call_abandoned`, not as a stop. A request a wrapper let go
-unchanged leaves a `provider_call_admitted` event, so every call a placed
-wrapper stood around is recorded against the revision that decided it. A
-reply a wrapper rewrote leaves one `provider_call_reply_rewritten` event
-for that wrapper, listing each part it rewrote with the bytes it was
-handed and the bytes it passed on. A call that ended with nothing else
-saying how — its caller went away, its request could not be sent, or its
-reply failed — leaves a `provider_call_abandoned` event for each wrapper
-it reached, with how far the call got. A call's events are written in
-order, and a Stop, a dropped caller or a shutdown does not cut them short.
-A registered secret is masked from recorded bytes as they decode, in
-base64 or cut across two parts of a reply.
+turn. A rewrite a wrapper answers is recorded as it is answered, as
+`provider_call_rewrite_proposed`. Once the gateway has checked every
+wrapper's answer and before the request leaves, it commits a
+`provider_call_rewritten` event for each accepted rewrite, with the body
+that wrapper passed on where it replaced the body and the headers it set,
+and, for a turn's attempt, a `provider_call_leaving` event holding the
+request as it is ready to send; the turn inspector joins that record to
+the attempt by its id. The attempt's outcome is `not_sent` where the
+request never reached the transport. A Stop once the transport has it
+records `interrupted`, which does not say whether the request reached the
+endpoint: the wrapper's `provider_call_stopped` or
+`provider_call_abandoned` event says how far the call got. Where that write fails the
+request is not sent. A request a wrapper let go unchanged leaves a
+`provider_call_admitted` event, so every call a placed wrapper stood
+around is recorded against the revision that decided it.
+
+A `provider_call_stopped` event records each stop a wrapper or its
+placement makes, with whether it came before the request was sent, as it
+was dispatched, or while its reply was read, and the reason. A rewrite the
+gateway itself refuses — one that sets a protected header or changes
+masked bytes — stops the call with that reason as the turn's failure, and
+is recorded as a stop against the wrapper that made the refused change:
+the last to set the refused header, the last to change the body, or the
+first, nearest the endpoint, to change the bytes of the refused reply
+part. A reply a wrapper rewrote leaves a `provider_call_reply_rewritten`
+event for that wrapper, listing each part it rewrote with the bytes it was
+handed and the bytes it passed on, committed before the adapter reads the
+changed bytes. A rewrite that never reached the adapter, because a wrapper
+further on stopped the call or the rewrite was refused, leaves the same
+record as a `provider_call_reply_rewrite_proposed` event. A call that ended with nothing else saying how — its caller
+went away, its request could not be sent, or its reply failed — leaves a
+`provider_call_abandoned` event for each wrapper it reached, with how far
+the call got and whether a transport failure or the caller letting go
+ended it. A call's events are written in order, and a Stop, a dropped
+caller or a shutdown does not cut them short. A registered secret is
+masked from recorded headers and bytes as they decode, in base64 or cut
+across two parts of a reply.
 
 #### Reply controls and settings sections
 
@@ -2464,9 +2574,11 @@ compatible saved default or the manifest default.
 Isolate handlers get the resolved scalar values in
 `context.settings[section][field]`. For a turn, the model is the catalogue
 entry selected for that turn, as reported by `swage.model()`. A delegated
-turn uses its own model. A handler with no single catalogue model, such
-as a provider adapter's functions, receives the section defaults. A queued
-invocation keeps the values it received.
+turn uses its own model. A provider adapter's `request` and `reply` get the
+values of the catalogue entry the round is for. A handler with no single
+catalogue model, such as an adapter's `models` while an endpoint is
+listed, receives the section defaults. A queued invocation keeps the
+values it received.
 
 This package appends the selected reply and an optional note to a file
 chosen in settings.

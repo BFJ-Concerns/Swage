@@ -1,4 +1,12 @@
+<!--
+  A provider's models. Every model its listing names is offered without being
+  added; each row switches one off or on, makes it the default, and opens the
+  few things that can be set on it. Those settings stay closed until asked
+  for: most models never need them. The line above the rows switches them
+  together: all the provider has, or all a search found.
+-->
 <script lang="ts">
+  import Icon from "../Icon.svelte";
   import { settingsLabels } from "../../protocol/settings-labels";
   import type { ReasoningReplay } from "../../protocol/ReasoningReplay";
   import type { Effort } from "../../protocol/Effort";
@@ -11,6 +19,7 @@
     models: [string, ModelSettings][];
     modelEffortChoices: SettingsResponse["model_effort_choices"];
     defaultModel: string;
+    automaticDefault: boolean;
     codexUsable: boolean;
     /** Whether the gateway also reads the listing as it starts and every hour, as it does for every provider but Codex. */
     listingReadOnItsOwn: boolean;
@@ -26,6 +35,8 @@
     query: string;
     /** How many models the provider's listing named when last read; null until it has been read here. */
     listedCount: number | null;
+    /** Why the listing could not be read, where that is not yet an error: no key has been entered. */
+    listingNote?: string | null;
     isPersisting: boolean;
     manualModelId: string;
     onmanualadd: (providerId: string, modelId: string) => string | null;
@@ -36,15 +47,57 @@
     onrefresh: (id: string) => void;
   }
 
-  let { providerId, providerName, models, modelEffortChoices, defaultModel, codexUsable, listingReadOnItsOwn, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, carriesImages, readsImages, supportsTools, selected, query, listedCount, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh }: Props = $props();
+  let { providerId, providerName, models, modelEffortChoices, defaultModel, automaticDefault, codexUsable, listingReadOnItsOwn, supportsReasoningReplay, acceptsSuppliedReasoning, dropsEarlierReasoning, carriesImages, readsImages, supportsTools, selected, query, listedCount, listingNote = null, isPersisting, manualModelId = $bindable(), onmanualadd, onremove, ondefault, onselect, onquery, onrefresh }: Props = $props();
 
   /** The provider's rows a search names by model id, listed name or catalogue key. */
-  const shownModels = $derived.by(() => {
-    const needle = (selected ? query : "").trim().toLowerCase();
-    if (!needle) return models;
-    return models.filter(([key, model]) => [key, model.model_id, model.listed?.name ?? ""]
-      .some((text) => text.toLowerCase().includes(needle)));
-  });
+  const needle = $derived((selected ? query : "").trim().toLowerCase());
+  const matchingModels = $derived(needle
+    ? models.filter(([key, model]) => [key, model.model_id, model.listed?.name ?? ""]
+        .some((text) => text.toLowerCase().includes(needle)))
+    : models);
+  // A provider can list hundreds of models. The page draws the first of
+  // them and the rest on request; a search always reads the whole list.
+  const FIRST_ROWS = 30;
+  let showAll = $state(false);
+  const shownModels = $derived(showAll ? matchingModels : matchingModels.slice(0, FIRST_ROWS));
+  const offeredCount = $derived(models.filter(([, model]) => model.offered !== false).length);
+
+  // What the two buttons above the rows switch together: every model the
+  // search found, or with no search every model the provider has. That
+  // includes the rows not drawn, so the line gives the count it acts on.
+  const matchingOfferedCount = $derived(matchingModels.filter(([, model]) => model.offered !== false).length);
+  const switchedTogether = $derived(needle
+    ? `${matchingModels.length} ${matchingModels.length === 1 ? "model" : "models"} found`
+    : `All ${matchingModels.length} models`);
+
+  function switchTogetherLabel(verb: "Switch on" | "Switch off"): string {
+    const count = matchingModels.length;
+    return needle
+      ? `${verb} the ${count === 1 ? "one" : count} of ${providerName}'s models the search found`
+      : `${verb} all ${count} of ${providerName}'s models`;
+  }
+
+  /** Switch each of those models that is not already so; a model already there is left as it was. */
+  function switchTogether(on: boolean): void {
+    for (const [, model] of matchingModels) {
+      if ((model.offered !== false) !== on) model.offered = on;
+    }
+  }
+
+  // The one model whose settings are open.
+  let openModel = $state<string | null>(null);
+
+  function contextWords(model: ModelSettings): string {
+    if (model.context_window) return `${model.context_window.toLocaleString()} tokens of context`;
+    if (model.listed?.context_window) return `${model.listed.context_window.toLocaleString()} tokens of context`;
+    return "context size unknown";
+  }
+
+  /** Whether anything is set on the model here, over what its listing and provider give. */
+  function customised(model: ModelSettings): boolean {
+    const set = model.capabilities ?? {};
+    return Boolean(model.default_effort) || Object.values(set).some((value) => value != null);
+  }
 
   const effortLabel = settingsLabels["models.*.default_effort"];
   const effortLabels: Record<Effort, string> = {
@@ -97,86 +150,373 @@
   }
 </script>
 
-<div class="field">
-  <div class="key">Models<small>Models listed for chat are offered automatically. You can switch a model off and keep its settings. The active default is marked.</small></div>
-  <div class="val val-stack">
-    {#if !codexUsable}<p class="sign-in-guidance warning">These models cannot be used until the ChatGPT account is signed in.</p>{/if}
-    <div class="search-row">
-      <input type="text" class="text search" value={selected ? query : ""} onfocus={() => onselect(providerId)} oninput={(event) => onquery(providerId, event.currentTarget.value)} placeholder="Search models" aria-label={`Search ${providerName}'s models`} autocomplete="off" />
-      <button type="button" class="opt" disabled={isPersisting || !codexUsable} onclick={() => onrefresh(providerId)} title={listingReadOnItsOwn ? "Read the provider's model listing again now. It is also read as the gateway starts and every hour." : "Read the provider's model listing again now. This provider's listing is read only from here."}>Read listing</button>
+{#snippet answerSetting(modelKey: string, model: ModelSettings, field: ModelAnswer, label: string, help: string, listed: boolean | null | undefined, answer: ProtocolDefault | null)}
+  <div class="detail">
+    <label for={`${modelKey}-${field}`}>{label}</label>
+    <select
+      id={`${modelKey}-${field}`}
+      class="input"
+      aria-label={`${label} for ${modelKey}`}
+      aria-describedby={`${modelKey}-${field}-help`}
+      value={answerValue(model.capabilities?.[field])}
+      onchange={(event) => setModelAnswer(model, field, event.currentTarget.value)}
+    >
+      <option value="">{inheritedLabel(field, listed, answer)}</option>
+      <option value="true">{answerWords[field].yes}</option>
+      <option value="false">{answerWords[field].no}</option>
+    </select>
+    <small id={`${modelKey}-${field}-help`}>{help}{answer ? ` Protocol default: ${answer.grounds}.` : ""}</small>
+  </div>
+{/snippet}
+
+<div class="models">
+  <div class="models-head">
+    <h3>Models</h3>
+    <span class="models-count">{offeredCount} of {models.length} offered</span>
+    <input
+      type="search"
+      class="input search"
+      value={selected ? query : ""}
+      onfocus={() => onselect(providerId)}
+      oninput={(event) => onquery(providerId, event.currentTarget.value)}
+      placeholder="Search models"
+      aria-label={`Search ${providerName}'s models`}
+      autocomplete="off"
+    />
+    <button
+      type="button"
+      class="btn small"
+      disabled={isPersisting || !codexUsable}
+      onclick={() => onrefresh(providerId)}
+      title={listingReadOnItsOwn ? "Ask the provider for its list of models now. Swage also asks when the gateway starts and every hour." : "Ask the provider for its list of models now. For this provider Swage asks only when you do."}
+    ><Icon name="retry" /><span>Read listing</span></button>
+  </div>
+  <p class="models-lead">Models listed for chat are offered wherever a model is chosen. Switch one off to stop offering it; anything set on it is kept.</p>
+  {#if !codexUsable}<p class="sign-in-guidance warning">These models cannot be used until the ChatGPT account is signed in.</p>{/if}
+  {#if listingNote}<p class="listing-note" role="status">{listingNote}</p>
+  {:else if selected && listedCount !== null}<p class="listing-note" role="status">The provider's listing names {listedCount} {listedCount === 1 ? "model" : "models"}.</p>{/if}
+
+  {#if models.length > 1 && matchingModels.length > 0}
+    <div class="switch-together">
+      <span>{switchedTogether}</span>
+      <button type="button" class="btn small" aria-label={switchTogetherLabel("Switch on")} disabled={matchingOfferedCount === matchingModels.length} onclick={() => switchTogether(true)}>Switch on</button>
+      <button type="button" class="btn small" aria-label={switchTogetherLabel("Switch off")} disabled={matchingOfferedCount === 0} onclick={() => switchTogether(false)}>Switch off</button>
     </div>
-    {#if selected && listedCount !== null}<p class="listing-note" role="status">The provider's listing names {listedCount} {listedCount === 1 ? "model" : "models"}.</p>{/if}
+  {/if}
+
+  <ul class="model-list">
     {#each shownModels as [modelKey, model] (modelKey)}
       {@const choices = modelEffortChoices[modelKey] ?? { levels: [] }}
       {@const efforts = choices.levels}
       {@const switchOn = choices.switch_on ? (model.default_effort && model.default_effort !== "off" ? model.default_effort : choices.switch_on) : null}
-      {@const listedContext = model.context_window ? null : model.listed?.context_window}
       {@const offered = model.offered !== false}
-      <div class="model-row provider-model-row" class:withheld={!offered}>
-        <div class="model-main"><span class="model-id">{model.model_id}</span><span class="model-sub">{model.listed?.name && model.listed.name !== model.model_id ? `${model.listed.name} · ${modelKey}` : modelKey}</span></div>
-        <div class="model-facts">
-          <span>{model.context_window ? `${model.context_window.toLocaleString()} ctx` : listedContext ? `${listedContext.toLocaleString()} ctx (listed)` : "context unknown"}</span>
-          {#if model.missing_from_listing}<span class="fact-strong" title="The provider's model listing, when last read, did not name this model. It keeps anything the listing declared of it before until it is removed.">Not in the provider's listing</span>{/if}
-          {#if model.from_listing}<span title="Offered because the provider's listing names it. Setting anything on it, or choosing it as the default, keeps it here if the listing later drops it.">From the listing</span>{/if}
-          <span>{model.generation_preset ?? "provider generation defaults"}</span>
-          {#if efforts.length || model.default_effort}
-            <label class="model-effort">
-              <span aria-hidden="true">{effortLabel}</span>
-              <select aria-label={`${effortLabel} for ${modelKey}`} bind:value={model.default_effort}>
-                <option value={undefined}>{choices.listed_default ? `From listing (${choices.switch_on ? (choices.listed_default === "off" ? "Off" : "On") : effortLabels[choices.listed_default]})` : "No effort"}</option>
-                {#if model.default_effort && !switchOn && !efforts.includes(model.default_effort)}
-                  <option value={model.default_effort} disabled>{effortLabels[model.default_effort]} (unavailable)</option>
-                {/if}
-                {#each efforts as effort (effort)}
-                  <option value={effort}>{effortLabels[effort]}</option>
-                {/each}
-                <!-- A switch takes no level: any level but off switches it on, so a saved level is kept as on. -->
-                {#if switchOn}<option value={switchOn}>On</option>{/if}
-              </select>
-            </label>
+      {@const isDefault = defaultModel === modelKey}
+      {@const open = openModel === modelKey}
+      <li class="model-row provider-model-row" class:withheld={!offered} class:open>
+        <div class="model-line">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={offered}
+            aria-label={`Offer ${modelKey}`}
+            title={isDefault ? "Offered wherever a model is chosen. Switching the default off makes another offered model the default." : "Offered wherever a model is chosen."}
+            onclick={() => { model.offered = !offered; }}
+          ></button>
+          <div class="model-main">
+            <span class="model-id">{model.model_id}</span>
+            <span class="model-sub">{model.listed?.name && model.listed.name !== model.model_id ? `${model.listed.name} · ` : ""}{contextWords(model)}{model.generation_preset ? ` · ${model.generation_preset}` : ""}</span>
+          </div>
+          <div class="model-tags">
+            {#if isDefault}<span class="tag fact-strong">Default</span>{/if}
+            {#if !offered}<span class="tag">Switched off</span>{/if}
+            {#if model.missing_from_listing}<span class="tag warn fact-strong" title="When last read, the provider's listing did not name this model. It keeps what the listing said of it before, until it is removed.">Not in the provider's listing</span>{/if}
+            {#if customised(model)}<span class="tag" title="Something is set on this model here, over what its listing and provider give.">Customised</span>{/if}
+          </div>
+          {#if !isDefault || automaticDefault}
+            <button
+              type="button"
+              class="btn small quiet make-default"
+              disabled={!codexUsable || !offered}
+              onclick={() => ondefault(modelKey)}
+              title={isDefault ? "Swage chose this default. Make it your choice, so it stays the default." : "Use this model for new sessions"}
+            >{isDefault ? "Keep as default" : "Make default"}</button>
           {/if}
-          {#if supportsReasoningReplay}
-            <label class="model-effort" title="Whether the model's earlier reasoning is sent back to it on later requests. The provider default sends it back on every request wherever Swage knows the form the provider takes it in, which excludes Codex and a plugin's adapter."><span aria-hidden="true">{reasoningReplayLabel}</span><select aria-label={`${reasoningReplayLabel} for ${modelKey}`} value={model.capabilities?.reasoning_replay ?? ""} onchange={(event) => setReasoningReplay(model, event.currentTarget.value)}><option value="">{model.listed?.reasoning_replay ? `From listing (${replayWords[model.listed.reasoning_replay]})` : "Provider default"}</option><option value="every_request">Sent back</option><option value="tool_rounds">Within a turn only</option><option value="off">Not sent back</option></select></label>
-          {/if}
-          <label class="model-effort" title={`Whether the model takes reasoning a plugin's step supplies on a reply, sent in its provider's own form.${acceptsSuppliedReasoning ? ` Protocol default: ${acceptsSuppliedReasoning.grounds}.` : ""}`}><span aria-hidden="true">{suppliedReasoningLabel}</span><select aria-label={`${suppliedReasoningLabel} for ${modelKey}`} value={answerValue(model.capabilities?.accepts_supplied_reasoning)} onchange={(event) => setModelAnswer(model, "accepts_supplied_reasoning", event.currentTarget.value)}><option value="">{inheritedLabel("accepts_supplied_reasoning", model.listed?.reasons === false ? false : null, acceptsSuppliedReasoning)}</option><option value="true">{answerWords.accepts_supplied_reasoning.yes}</option><option value="false">{answerWords.accepts_supplied_reasoning.no}</option></select></label>
-          <label class="model-effort" title={`Whether the provider drops reasoning from replies before the latest user message, so the model no longer sees it.${dropsEarlierReasoning ? ` Protocol default: ${dropsEarlierReasoning.grounds}.` : ""}`}><span aria-hidden="true">{earlierReasoningLabel}</span><select aria-label={`${earlierReasoningLabel} for ${modelKey}`} value={answerValue(model.capabilities?.drops_earlier_reasoning)} onchange={(event) => setModelAnswer(model, "drops_earlier_reasoning", event.currentTarget.value)}><option value="">{inheritedLabel("drops_earlier_reasoning", null, dropsEarlierReasoning)}</option><option value="true">{answerWords.drops_earlier_reasoning.yes}</option><option value="false">{answerWords.drops_earlier_reasoning.no}</option></select></label>
-          {#if carriesImages}
-            <label class="model-effort" title={`Whether the model reads images: those a person attaches, and those a tool returns with its result. A model that reads none refuses an attached image before the turn starts, and is given a tool result's images as the text naming where each is saved.${readsImages ? ` Protocol default: ${readsImages.grounds}.` : ""}`}><span aria-hidden="true">{readsImagesLabel}</span><select aria-label={`${readsImagesLabel} for ${modelKey}`} value={answerValue(model.capabilities?.reads_images)} onchange={(event) => setModelAnswer(model, "reads_images", event.currentTarget.value)}><option value="">{inheritedLabel("reads_images", model.listed?.reads_images, readsImages)}</option><option value="true">{answerWords.reads_images.yes}</option><option value="false">{answerWords.reads_images.no}</option></select></label>
-          {/if}
-          <label class="model-effort" title={`Whether the model takes tools. A model that takes none is offered no tools, and its turns run without them.${supportsTools ? ` Protocol default: ${supportsTools.grounds}.` : ""}`}><span aria-hidden="true">{supportsToolsLabel}</span><select aria-label={`${supportsToolsLabel} for ${modelKey}`} value={answerValue(model.capabilities?.supports_tools)} onchange={(event) => setModelAnswer(model, "supports_tools", event.currentTarget.value)}><option value="">{inheritedLabel("supports_tools", model.listed?.supports_tools, supportsTools)}</option><option value="true">{answerWords.supports_tools.yes}</option><option value="false">{answerWords.supports_tools.no}</option></select></label>
-          {#if defaultModel === modelKey}<span class="fact-strong">Default</span>{/if}
+          <button
+            type="button"
+            class="icon-btn disclose"
+            aria-expanded={open}
+            aria-controls={`${modelKey}-settings`}
+            aria-label={`Settings for ${modelKey}`}
+            title="Settings for this model"
+            onclick={() => (openModel = open ? null : modelKey)}
+          ><Icon name="chevron-down" /></button>
         </div>
-        <div class="opt-row row-actions">
-          <label class="model-offered" title={defaultModel === modelKey ? "Whether this model is offered wherever a model is chosen. Switching the default off makes another offered model the default, or leaves none where no other is offered." : "Whether this model is offered wherever a model is chosen."}><input type="checkbox" checked={offered} aria-label={`Offer ${modelKey}`} onchange={(event) => { model.offered = event.currentTarget.checked; }} /><span>Offered</span></label>
-          <button type="button" class="opt" class:active={defaultModel === modelKey} disabled={!codexUsable || !offered || defaultModel === modelKey} onclick={() => ondefault(modelKey)}>{defaultModel === modelKey ? "Default" : "Use"}</button>
-          {#if !model.from_listing}<button type="button" class="opt opt-warn" onclick={() => onremove(modelKey)} title={model.missing_from_listing ? "Remove the model and what is set on it." : "Remove what is set on the model. A model the provider's listing names is then offered from the listing as it stands."}>Remove</button>{/if}
-        </div>
-      </div>
-    {:else}<p class="empty">{models.length ? "No model matches the search." : "No models for this provider yet."}</p>{/each}
-    <div class="search-row">
-      <input type="text" class="text search" bind:value={manualModelId} placeholder="model-id" aria-label={`Add model by id for ${providerName}`} autocomplete="off" disabled={!codexUsable} />
-      <button type="button" class="opt opt-pick" disabled={!codexUsable} onclick={addManual}><span class="pick-mark" aria-hidden="true">+</span><span>Add model</span></button>
-    </div>
-  </div>
+        {#if open}
+          <div class="model-settings" id={`${modelKey}-settings`}>
+            <p class="model-key">Catalogue key <code>{modelKey}</code>{model.from_listing ? ". Offered because the provider's listing names it." : ""}</p>
+            {#if efforts.length || model.default_effort}
+              <div class="detail">
+                <label for={`${modelKey}-effort`}>{effortLabel}</label>
+                <select id={`${modelKey}-effort`} class="input" aria-label={`${effortLabel} for ${modelKey}`} bind:value={model.default_effort}>
+                  <option value={undefined}>{choices.listed_default ? `From listing (${choices.switch_on ? (choices.listed_default === "off" ? "Off" : "On") : effortLabels[choices.listed_default]})` : "No effort"}</option>
+                  {#if model.default_effort && !switchOn && !efforts.includes(model.default_effort)}
+                    <option value={model.default_effort} disabled>{effortLabels[model.default_effort]} (unavailable)</option>
+                  {/if}
+                  {#each efforts as effort (effort)}
+                    <option value={effort}>{effortLabels[effort]}</option>
+                  {/each}
+                  <!-- A switch takes no level: any level but off switches it on, so a saved level is kept as on. -->
+                  {#if switchOn}<option value={switchOn}>On</option>{/if}
+                </select>
+                <small>How hard the model reasons when a session does not say.</small>
+              </div>
+            {/if}
+            {#if supportsReasoningReplay}
+              <div class="detail">
+                <label for={`${modelKey}-replay`}>{reasoningReplayLabel}</label>
+                <select id={`${modelKey}-replay`} class="input" aria-label={`${reasoningReplayLabel} for ${modelKey}`} value={model.capabilities?.reasoning_replay ?? ""} onchange={(event) => setReasoningReplay(model, event.currentTarget.value)}>
+                  <option value="">{model.listed?.reasoning_replay ? `From listing (${replayWords[model.listed.reasoning_replay]})` : "Provider default"}</option>
+                  <option value="every_request">Sent back</option>
+                  <option value="tool_rounds">Within a turn only</option>
+                  <option value="off">Not sent back</option>
+                </select>
+                <small>Whether the model's earlier reasoning is sent back to it on later requests. The provider default sends it back wherever Swage knows the form the provider takes it in.</small>
+              </div>
+            {/if}
+            {@render answerSetting(modelKey, model, "accepts_supplied_reasoning", suppliedReasoningLabel, "Whether the model takes reasoning that a plugin's step supplies with a reply.", model.listed?.reasons === false ? false : null, acceptsSuppliedReasoning)}
+            {@render answerSetting(modelKey, model, "drops_earlier_reasoning", earlierReasoningLabel, "Whether the provider drops reasoning from replies before your latest message, so the model no longer sees it.", null, dropsEarlierReasoning)}
+            {#if carriesImages}
+              {@render answerSetting(modelKey, model, "reads_images", readsImagesLabel, "A model that reads no images refuses an attached image before the turn starts, and is told where a tool's images were saved in place of seeing them.", model.listed?.reads_images, readsImages)}
+            {/if}
+            {@render answerSetting(modelKey, model, "supports_tools", supportsToolsLabel, "A model that takes no tools is offered none, and its turns run without them.", model.listed?.supports_tools, supportsTools)}
+            {#if !model.from_listing}
+              <div class="detail remove">
+                <button type="button" class="btn small danger opt-warn" onclick={() => onremove(modelKey)}>Remove</button>
+                <small>{model.missing_from_listing ? "Removes the model and what is set on it." : "Removes what is set on the model. If the provider's listing names it, it is then offered as the listing describes it."}</small>
+              </div>
+            {/if}
+          </div>
+        {/if}
+      </li>
+    {:else}
+      <li class="settings-empty empty">{models.length ? "No model matches the search." : "No models for this provider yet."}</li>
+    {/each}
+  </ul>
+  {#if matchingModels.length > shownModels.length}
+    <button type="button" class="btn small quiet show-all" onclick={() => (showAll = true)}>Show all {matchingModels.length} models</button>
+  {/if}
+
+  <form class="manual" onsubmit={(event) => { event.preventDefault(); addManual(); }}>
+    <label for={`${providerId}-manual-model`}>Add a model the listing does not name</label>
+    <input id={`${providerId}-manual-model`} type="text" class="input mono" bind:value={manualModelId} placeholder="model-id" aria-label={`Add model by id for ${providerName}`} autocomplete="off" disabled={!codexUsable} />
+    <button type="submit" class="btn small" disabled={!codexUsable || !manualModelId.trim()}>Add model</button>
+  </form>
 </div>
 
 <style>
-  .opt { font-family: var(--font-mono); text-transform: none; }
-  .opt:disabled { cursor: default; opacity: 0.85; }
-  .opt-warn { border-color: var(--accent); color: var(--accent); }
-  .opt-warn:hover:not(:disabled) { background: var(--accent); color: var(--paper); }
-  .opt-pick:hover:not(:disabled):not(.active) .pick-mark { color: inherit; }
-  .model-offered { display: inline-flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 10px; color: var(--ink); }
-  .withheld .model-main, .withheld .model-facts { opacity: 0.6; }
-  .listing-note { margin: 0; font-family: var(--font-mono); font-size: 10px; color: var(--ink-soft); }
-  .model-row:last-child { border-bottom: none; }
-  .provider-model-row { grid-template-columns: minmax(180px, 1fr) minmax(180px, 1fr) auto; align-items: start; }
-  .model-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
-  .model-sub, .model-facts { font-family: var(--font-mono); font-size: 10px; line-height: 1.4; color: var(--ink-soft); }
-  .model-facts { display: flex; gap: 8px; flex-wrap: wrap; }
-  .model-facts span { padding: 2px 6px; border: 1px solid var(--rule-soft); }
-  .model-effort { display: inline-flex; align-items: center; gap: 6px; color: var(--ink); }
-  .model-facts .model-effort span { padding: 0; border: 0; }
-  .model-facts .fact-strong { border-color: var(--accent); color: var(--accent); }
-  .row-actions { justify-content: flex-end; }
+  .models {
+    padding-top: var(--space-5);
+  }
+
+  .models-head {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-2) var(--space-3);
+  }
+
+  h3 {
+    font-size: var(--font-body-lg);
+    font-weight: 600;
+  }
+
+  .models-count {
+    flex: 1;
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+  }
+
+  .search {
+    width: 14rem;
+  }
+
+  .models-lead,
+  .listing-note {
+    margin-top: var(--space-2);
+    max-width: var(--measure);
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+  }
+
+  .switch-together {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-1) var(--space-2);
+    margin-top: var(--space-3);
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+  }
+
+  .switch-together span {
+    margin-right: var(--space-1);
+  }
+
+  .model-list {
+    margin-top: var(--space-3);
+    list-style: none;
+    border-bottom: var(--border);
+  }
+
+  .model-row {
+    display: block;
+    padding: 0;
+    border-top: var(--border);
+    border-bottom: 0;
+  }
+
+  .model-line {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    min-height: 3rem;
+    padding: var(--space-2) 0;
+  }
+
+  .model-main {
+    flex: 1;
+    min-width: 0;
+    display: grid;
+  }
+
+  .model-id {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    word-break: normal;
+    font-size: var(--font-body-sm);
+  }
+
+  .model-sub {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+  }
+
+  .withheld .model-id {
+    color: var(--ink-mute);
+  }
+
+  .model-tags {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: var(--space-1);
+  }
+
+  .tag.warn {
+    border-color: color-mix(in srgb, var(--warning) 55%, transparent);
+    color: var(--warning);
+  }
+
+  /* The row's second action waits for the pointer or the focus, where there is a pointer to wait for. */
+  @media (hover: hover) {
+    .make-default {
+      opacity: 0;
+      transition: opacity 0.15s;
+    }
+
+    .model-row:hover .make-default,
+    .model-row:focus-within .make-default {
+      opacity: 1;
+    }
+  }
+
+  .disclose :global(svg) {
+    transition: rotate 0.2s var(--ease-out);
+  }
+
+  .disclose[aria-expanded="true"] :global(svg) {
+    rotate: 180deg;
+  }
+
+  .model-settings {
+    display: grid;
+    gap: var(--space-3);
+    margin: 0 0 var(--space-3) calc(2.25rem + var(--space-3));
+    padding: var(--space-3) var(--space-4);
+    border-left: 2px solid var(--rule-strong);
+    background: var(--surface);
+  }
+
+  .model-key {
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+  }
+
+  .model-key code {
+    font-family: var(--font-mono);
+    color: var(--ink-soft);
+  }
+
+  .detail {
+    display: grid;
+    grid-template-columns: minmax(9rem, 14rem) minmax(0, 16rem);
+    gap: var(--space-1) var(--space-4);
+    align-items: center;
+    font-size: var(--font-body-sm);
+  }
+
+  .detail small {
+    grid-column: 1 / -1;
+    max-width: var(--measure);
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+  }
+
+  .detail.remove {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .detail.remove small {
+    grid-column: auto;
+  }
+
+  .show-all {
+    margin-top: var(--space-3);
+  }
+
+  .manual {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    margin-top: var(--space-4);
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+  }
+
+  .manual input {
+    width: 16rem;
+  }
+
+  @media (max-width: 760px) {
+    .model-line {
+      flex-wrap: wrap;
+    }
+
+    .model-main {
+      flex-basis: calc(100% - 4rem);
+    }
+
+    .model-settings {
+      margin-left: 0;
+    }
+
+    .detail {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
 </style>

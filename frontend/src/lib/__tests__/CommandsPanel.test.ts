@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, tick, unmount } from "svelte";
 import CommandsPanel from "../components/CommandsPanel.svelte";
@@ -21,15 +22,15 @@ describe("CommandsPanel", () => {
   });
 
   it("shows loading and listing errors", async () => {
-    let rejectRequest: ((reason: Error) => void) | undefined;
-    vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise((_, reject) => { rejectRequest = reject; }));
+    const request = Promise.withResolvers<Response>();
+    vi.spyOn(globalThis, "fetch").mockReturnValue(request.promise);
     component = mount(CommandsPanel, { target: document.body, props: { topicId: "topic-1" } });
     await tick();
 
-    expect(document.body.textContent).toContain("Loading commands");
-    rejectRequest?.(new Error("catalogue unavailable"));
-    await vi.waitFor(() => expect(document.querySelector('[role="alert"]')).not.toBeNull());
-    expect(document.querySelector('[role="alert"]')?.textContent).toContain("catalogue unavailable");
+    expect(document.querySelector('[role="status"]')?.textContent).toBe("Loading commands…");
+    request.reject(new Error("catalogue unavailable"));
+    await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent).toBe("catalogue unavailable"));
+    expect(document.querySelector('[role="status"]')).toBeNull();
   });
 
   it("projects the resolved catalogue as slash commands with shipped detail and no mutation", async () => {
@@ -37,34 +38,37 @@ describe("CommandsPanel", () => {
     const selected = skill("notes", { description: "Maintain project notes.", tools: ["file_write"] });
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ skills: [shipped, selected] }), { status: 200 }));
     component = mount(CommandsPanel, { target: document.body, props: { topicId: "topic id/1" } });
-    await vi.waitFor(() => expect(document.body.textContent).toContain("/research"));
+    const listSelector = '[role="list"][aria-label="Available commands"]';
+    await vi.waitFor(() => expect(document.querySelector(listSelector)).not.toBeNull());
 
     expect(fetchSpy).toHaveBeenCalledWith("/api/skills?topic_id=topic%20id%2F1", { method: "GET" });
-    const research = Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.includes("/research"));
-    const notes = Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.includes("/notes"));
-    expect(research?.querySelector(".shipped")?.textContent).toBe("Shipped");
-    expect(notes?.querySelector(".shipped")).toBeNull();
-    flushSync(() => research?.click());
-    const shippedDetail = document.querySelector('[aria-label="/research details"]');
+    const research = document.querySelector<HTMLButtonElement>(`${listSelector} button[aria-pressed="true"]`);
+    const notes = document.querySelector<HTMLButtonElement>(`${listSelector} button[aria-pressed="false"]`);
+    expect(research).toHaveAccessibleName(/^\/research This topic\s*· Shipped with Swage Gather primary sources\.$/);
+    expect(notes).toHaveAccessibleName("/notes Every topic Maintain project notes.");
+    const shippedDetail = document.querySelector('article[aria-label="/research details"]');
     expect(Array.from(shippedDetail?.querySelectorAll("dd") ?? [], (value) => value.textContent))
-      .toEqual(expect.arrayContaining(["This topic", "Always active"]));
-    expect(shippedDetail?.textContent).toContain("Shipped with Swage");
-    expect(shippedDetail?.querySelector(".shipped")?.textContent).toBe("Shipped");
+      .toEqual(expect.arrayContaining(["This topic", "In every turn", "Shipped with Swage"]));
+    expect(Array.from(shippedDetail?.querySelectorAll("header span") ?? [], (label) => label.textContent)).toContain("Shipped");
     flushSync(() => notes?.click());
-    const detail = document.querySelector('[aria-label="/notes details"]');
-    expect(detail?.textContent).toContain("Maintain project notes.");
-    expect(detail?.textContent).toContain("file_write");
+    expect(notes).toHaveAttribute("aria-pressed", "true");
+    expect(research).toHaveAttribute("aria-pressed", "false");
+    expect(document.querySelector('article[aria-label="/research details"]')).toBeNull();
+    const detail = document.querySelector('article[aria-label="/notes details"]');
     expect(Array.from(detail?.querySelectorAll("dd") ?? [], (value) => value.textContent))
-      .toEqual(expect.arrayContaining(["Global", "Available on invocation"]));
-    expect(detail?.textContent).toContain("Operator-defined");
+      .toEqual(expect.arrayContaining(["Maintain project notes.", "file_write", "Every topic", "When the command is typed", "Added on this install"]));
     expect(detail?.querySelector("button, input, select, textarea")).toBeNull();
     expect(detail?.textContent).not.toContain("variant");
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("shows an empty result without a selected detail", async () => {
+  it.each([
+    { topicId: "topic-1", message: "No commands are available for this topic." },
+    { topicId: null, message: "No commands are available for sessions without a topic." },
+  ])("shows '$message' without a selected detail", async ({ topicId, message }) => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ skills: [] }), { status: 200 }));
-    component = mount(CommandsPanel, { target: document.body, props: { topicId: "topic-1" } });
-    await vi.waitFor(() => expect(document.body.textContent).toContain("No commands are available"));
+    component = mount(CommandsPanel, { target: document.body, props: { topicId } });
+    await vi.waitFor(() => expect(document.querySelector('section[aria-label="Available commands"]')?.textContent?.trim()).toBe(message));
 
     expect(document.querySelector("article")).toBeNull();
   });

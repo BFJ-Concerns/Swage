@@ -72,24 +72,88 @@
 </script>
 
 {#snippet kindTimersNote(path: string)}
-  {#if path === "hitl.timeout" && settings.hitl.timeout == null && kindsKeepingTimers.length > 0}<small class="kind-timers">With this empty, questions about {kindsKeepingTimers.join(", ")} still time out on their own timer from the configuration file; other questions wait until answered.</small>{/if}
+  {#if path === "hitl.timeout" && settings.hitl.timeout == null && kindsKeepingTimers.length > 0}<small class="setting-note kind-timers">With this empty, questions about {kindsKeepingTimers.join(", ")} still time out on their own timer from the configuration file; other questions wait until answered.</small>{/if}
 {/snippet}
-<RuntimeSettingsFields panel="automation" bind:settings {refusals} fieldNote={kindTimersNote} />
-<div class="field"><div class="key">{settingsLabels["tools.search"]}<small>Enable SearxNG search and choose its endpoint. Saved changes apply to new turns.</small></div><div class="val val-stack">
-  <label><input type="checkbox" aria-label="Enable web search" checked={settings.tools.search != null} onchange={(event) => {
-    settings.tools.search = event.currentTarget.checked ? { provider_type: searchProviders[0], base_url: "" } : null;
-    changed();
-  }}/> Enable web search</label>
-  {#if settings.tools.search}
-    <label>Search provider<select class="text" aria-label="Search provider type" bind:value={settings.tools.search.provider_type} onchange={changed}>
-      {#each searchProviders as provider}<option value={provider}>{provider}</option>{/each}
-    </select></label>
-    <small>Search changes wait until the base URL is filled. Other settings save normally.</small>
-    <label>{settingsLabels["tools.search.base_url"]}<input type="url" class="text" aria-label="Search base URL" bind:value={settings.tools.search.base_url} oninput={changed} autocomplete="off" placeholder="https://search.example.org" required/></label>
-  {/if}
-</div></div>
-<div class="field"><div class="key"><label for={`${id}-allow`}>{settingsLabels["tools.allow"]}</label><small>One rule per line. Use * for broad availability.</small></div><div class="val"><textarea class="text" rows="4" id={`${id}-allow`} value={lines(settings.tools.allow)} oninput={(event)=>{settings.tools.allow=parseLines(event.currentTarget.value);changed();}}></textarea></div></div>
-<div class="field"><div class="key"><label for={`${id}-deny`}>{settingsLabels["tools.deny"]}</label><small>One denied tool name or pattern per line.</small></div><div class="val"><textarea class="text" rows="4" id={`${id}-deny`} value={lines(settings.tools.deny)} oninput={(event)=>{settings.tools.deny=parseLines(event.currentTarget.value);changed();}}></textarea></div></div>
-<div class="field"><div class="key"><label for={`${id}-bundles`}>{settingsLabels["tools.bundles"]}</label><small>JSON object mapping bundle names to tool arrays.</small></div><div class="val val-stack"><textarea class="text code" rows="7" id={`${id}-bundles`} value={bundlesDraft ?? JSON.stringify(settings.tools.bundles,null,2)} spellcheck="false" aria-label={settingsLabels["tools.bundles"]} aria-invalid={bundlesError ? "true" : undefined} aria-describedby={bundlesError ? "tool-bundles-error" : undefined} oninput={(event)=>updateBundles(event.currentTarget.value)}></textarea>{#if bundlesError}<small id="tool-bundles-error" role="alert">{bundlesError}</small>{/if}</div></div>
-<p>Sandbox and approval-gated tools are configured in <a href="/settings/security" onclick={(event) => { if (!onNavigate || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); onNavigate("/settings/security"); }}>Security settings</a>.</p>
 
+<section class="settings-group">
+  <h2>{settingsLabels["tools.search"]}</h2>
+  <div class="setting">
+    <span class="setting-text" id={`${id}-search`}>
+      Let agents search the web
+      <small>Searches go to a SearXNG server you name. A change applies from the next turn.</small>
+    </span>
+    <div class="setting-control stack">
+      <label class="check"><input type="checkbox" aria-label="Enable web search" checked={settings.tools.search != null} onchange={(event) => {
+        settings.tools.search = event.currentTarget.checked ? { provider_type: searchProviders[0], base_url: "" } : null;
+        changed();
+      }}/> Enable web search</label>
+      {#if settings.tools.search}
+        <label class="under">Search provider<select class="input" aria-label="Search provider type" bind:value={settings.tools.search.provider_type} onchange={changed}>
+          {#each searchProviders as provider}<option value={provider}>{provider}</option>{/each}
+        </select></label>
+        <label class="under">{settingsLabels["tools.search.base_url"]}<input type="url" class="input mono" aria-label="Search base URL" bind:value={settings.tools.search.base_url} oninput={changed} autocomplete="off" placeholder="https://search.example.org" required/></label>
+        <small class="setting-note">Search is saved once the address is filled in. Other settings save as usual.</small>
+      {/if}
+    </div>
+  </div>
+</section>
+
+<section class="settings-group">
+  <h2>Tools agents are offered</h2>
+  <p class="settings-group-lead">
+    Which tools an agent can see at all. Whether a tool must ask before it acts, and the sandbox it runs in, are set under
+    <a href="/settings/security" onclick={(event) => { if (!onNavigate || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); onNavigate("/settings/security"); }}>Security</a>.
+  </p>
+  <div class="setting">
+    <div class="setting-text"><label for={`${id}-allow`}>{settingsLabels["tools.allow"]}</label><small>One tool name or pattern to a line. A lone * offers every tool.</small></div>
+    <div class="setting-control"><textarea class="input mono" rows="4" id={`${id}-allow`} value={lines(settings.tools.allow)} oninput={(event)=>{settings.tools.allow=parseLines(event.currentTarget.value);changed();}}></textarea></div>
+  </div>
+  <div class="setting">
+    <div class="setting-text"><label for={`${id}-deny`}>{settingsLabels["tools.deny"]}</label><small>One tool name or pattern to a line. A tool named here is never offered, whatever is allowed above.</small></div>
+    <div class="setting-control"><textarea class="input mono" rows="4" id={`${id}-deny`} value={lines(settings.tools.deny)} oninput={(event)=>{settings.tools.deny=parseLines(event.currentTarget.value);changed();}}></textarea></div>
+  </div>
+  <div class="setting">
+    <div class="setting-text"><label for={`${id}-bundles`}>{settingsLabels["tools.bundles"]}</label><small>Named sets of tools, written as JSON: each name with the list of tools it stands for.</small></div>
+    <div class="setting-control stack"><textarea class="input mono code" rows="7" id={`${id}-bundles`} value={bundlesDraft ?? JSON.stringify(settings.tools.bundles,null,2)} spellcheck="false" aria-label={settingsLabels["tools.bundles"]} aria-invalid={bundlesError ? "true" : undefined} aria-describedby={bundlesError ? "tool-bundles-error" : undefined} oninput={(event)=>updateBundles(event.currentTarget.value)}></textarea>{#if bundlesError}<small class="setting-error" id="tool-bundles-error" role="alert">{bundlesError}</small>{/if}</div>
+  </div>
+  <RuntimeSettingsFields panel="automation" sections={["tools"]} bind:settings {refusals} />
+</section>
+
+<section class="settings-group">
+  <h2>Questions an agent asks you</h2>
+  <RuntimeSettingsFields panel="automation" sections={["hitl", "judge"]} bind:settings {refusals} fieldNote={kindTimersNote} />
+</section>
+
+<section class="settings-group">
+  <h2>Sessions and memory</h2>
+  <RuntimeSettingsFields panel="automation" sections={["sessions", "memory"]} bind:settings {refusals} />
+</section>
+
+<section class="settings-group">
+  <h2>What a turn is given</h2>
+  <RuntimeSettingsFields panel="automation" sections={["context", "attachments"]} bind:settings {refusals} />
+</section>
+
+<style>
+  .input {
+    width: 100%;
+    max-width: 30rem;
+  }
+
+  textarea.input {
+    resize: vertical;
+  }
+
+  .under {
+    display: grid;
+    gap: var(--space-1);
+    color: var(--ink-soft);
+    font-size: var(--font-label-md);
+  }
+
+  a {
+    color: var(--accent-text);
+    text-decoration: underline;
+    text-underline-offset: 0.15em;
+  }
+</style>

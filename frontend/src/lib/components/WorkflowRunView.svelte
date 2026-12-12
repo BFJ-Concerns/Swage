@@ -136,25 +136,25 @@
 
 </script>
 
-<main class="run">
+<article class="run">
   {#if loadState === "loading"}
-    <p class="notice">Loading run…</p>
+    <p class="run-note" aria-live="polite">Reading the run…</p>
   {:else if loadState === "absent"}
-    <p class="notice">No run with that id was found.</p>
+    <p class="run-note">There is no run at this address.</p>
   {:else if loadState === "error"}
-    <p class="notice" role="alert">{errorMessage}</p>
+    <p class="notice error" role="alert"><span>{errorMessage}</span></p>
   {:else if run}
     <header>
       <h2>{run.script_name ?? "Inline workflow"}</h2>
       <p class="state">{cancelling ? "Cancelling…" : run.state}</p>
       <p class="identity">Run {run.id}</p>
       {#if run.state === "running" || run.state === "parked"}
-        <button onclick={cancel} disabled={cancelling}>{cancelling ? "Cancelling…" : "Cancel"}</button>
+        <button type="button" class="btn small" onclick={cancel} disabled={cancelling}>{cancelling ? "Cancelling…" : "Cancel the run"}</button>
       {/if}
-      {#if cancelError}<p role="alert">{cancelError}</p>{/if}
+      {#if cancelError}<p class="notice error" role="alert"><span>{cancelError}</span></p>{/if}
       <p>Started {@render recordedTime(run.created_at)}{#if run.completed_at} · Ended {@render recordedTime(run.completed_at)}{/if}</p>
       {#if run.dispatching_session_id}
-        <a href={conversationPath(run.dispatching_session_id)} onclick={(event) => navigate(event, conversationPath(run.dispatching_session_id!))}>Launching conversation</a>
+        <a href={conversationPath(run.dispatching_session_id)} onclick={(event) => navigate(event, conversationPath(run.dispatching_session_id!))}>The session that started it</a>
       {/if}
     </header>
 
@@ -264,7 +264,7 @@
           {/if}
         </section>
       {/if}
-      <p class="notice">This run has not ended yet, so it has no account of its ending.</p>
+      <p class="run-note">This run has not ended, so there is no account of how it ended yet.</p>
     {/if}
     {#if run.final_output != null}
       <section class="result" aria-label="Run result">
@@ -273,7 +273,7 @@
       </section>
     {/if}
   {/if}
-</main>
+</article>
 
 {#snippet recordedTime(stamp: string)}
   <time datetime={stamp} title={stamp}>{formatRunTime(stamp)}</time>
@@ -300,71 +300,101 @@
 
 <style>
   .run {
-    padding: 16px;
-    background: var(--paper);
+    max-width: 64rem;
+    margin: 0 auto;
+    padding: var(--space-6) var(--space-6) var(--space-4);
     color: var(--ink);
-    overflow-y: auto;
+  }
+
+  header {
+    display: grid;
+    gap: var(--space-1);
+    justify-items: start;
+    padding-bottom: var(--space-4);
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
   }
 
   h2 {
-    font-family: var(--font-display);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    margin: 0;
+    color: var(--ink);
+    font-size: var(--font-title-1);
   }
 
-  h3,
+  h3 {
+    padding: var(--space-5) 0 var(--space-2);
+    font-size: var(--font-title-3);
+    font-weight: 600;
+  }
+
   h4 {
-    font-family: var(--font-mono);
-    font-size: 11px;
-    letter-spacing: 0.16em;
-    text-transform: uppercase;
-    color: var(--ink-soft);
-    margin: 16px 0 4px;
+    padding: var(--space-3) 0 var(--space-1);
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+    font-weight: 500;
   }
 
-  .state,
-  .notice,
-  .placement,
+  .state {
+    color: var(--ink);
+    font-weight: 500;
+    text-transform: capitalize;
+  }
+
+  .identity,
+  .placement {
+    color: var(--ink-mute);
+    font-family: var(--font-mono);
+    font-size: var(--font-label-md);
+    word-break: break-all;
+  }
+
+  .run-note,
   .detail,
   .reason {
-    font-family: var(--font-mono);
-    font-size: 11px;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
     color: var(--ink-soft);
-    margin: 0;
+    font-size: var(--font-body-sm);
   }
 
-  .ending-line {
-    margin: 0;
-  }
-
-  .detail,
-  .reason {
-    text-transform: none;
+  a {
+    color: var(--accent-text);
+    text-decoration: underline;
+    text-underline-offset: 0.15em;
   }
 
   ul {
     list-style: none;
-    margin: 0;
-    padding: 0;
   }
 
   li {
     display: flex;
     flex-direction: column;
-    gap: 2px;
-    padding: 6px 0;
-    border-top: 1px solid var(--rule-faint);
+    gap: 0.15rem;
+    padding: var(--space-2) 0;
+    border-top: var(--rule);
   }
 
   .worker {
-    font-weight: 600;
+    font-weight: 500;
   }
 
-  .placement {
-    text-transform: none;
-    word-break: break-all;
+  .output,
+  pre {
+    font-size: var(--font-body-sm);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  dl {
+    display: grid;
+    gap: var(--space-1);
+    font-size: var(--font-body-sm);
+  }
+
+  dt {
+    color: var(--ink-mute);
+    text-transform: capitalize;
+  }
+
+  dd {
+    padding-bottom: var(--space-2);
   }
 </style>

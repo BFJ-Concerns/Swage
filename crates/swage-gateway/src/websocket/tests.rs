@@ -707,7 +707,9 @@ fn message_appended_serialises_the_recorded_view() {
             attachments: Vec::new(),
             timestamp: chrono::Utc::now(),
             turn_state: None,
-            tool_calls: Vec::new(),
+            parts: vec![swage_protocol::client::conversation::MessagePart::Text {
+                text: "Summarise the inbox".into(),
+            }],
             failure_message: None,
             step_failure_notices: Vec::new(),
         },
@@ -738,7 +740,9 @@ fn a_recorded_message_reaches_only_its_own_conversation() {
             attachments: Vec::new(),
             timestamp: chrono::Utc::now(),
             turn_state: None,
-            tool_calls: Vec::new(),
+            parts: vec![swage_protocol::client::conversation::MessagePart::Text {
+                text: "Memory updated".into(),
+            }],
             failure_message: None,
             step_failure_notices: Vec::new(),
         },
@@ -1518,8 +1522,8 @@ async fn a_duplicate_socket_receives_the_reason_over_the_websocket() {
     let (a, b) = tokio::join!(observe(&mut first), observe(&mut second));
     assert!(
         matches!((&a, &b),
-            (ServerEvent::Subscribed { .. }, ServerEvent::Error { code, .. })
-            | (ServerEvent::Error { code, .. }, ServerEvent::Subscribed { .. })
+            (ServerEvent::Attached { .. }, ServerEvent::Error { code, .. })
+            | (ServerEvent::Error { code, .. }, ServerEvent::Attached { .. })
             if code == "already_connected"
         ),
         "{a:?}, {b:?}"

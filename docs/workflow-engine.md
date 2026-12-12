@@ -595,11 +595,11 @@ as cancelled, and any other is replayed from its journal. A composed child
 whose parent has been stopped, has ended, or has reached an ending not yet
 written is ended rather than woken or resumed.
 
-To cancel a run, use **Cancel** on its row under *Fleet* in the **Operator**
-view, or send `POST /api/workflow-runs/{id}/cancel` with no body. The request
+To cancel a run, use **Cancel the run** on its row under *Running* on the
+**Activity** page, or send `POST /api/workflow-runs/{id}/cancel` with no body. The request
 returns the run as it stood when the cancellation was accepted; a running
-run settles a moment later. To confirm, open the run's page (the Operator
-view links it as *View account of cancelled run*) or fetch
+run settles a moment later. To confirm, open the run's page (Activity
+links it as *Read what it did*) or fetch
 `GET /api/workflow-runs/{id}` until its state reads `cancelled`. Cancelling
 an interrupted run returns HTTP 409.
 

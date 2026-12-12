@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
-use swage_config::{RESERVED_WORKFLOW_AGENT_ID, ResolvedConfig};
+use swage_config::{ConfigProblemKind, ResolvedConfig};
 use swage_core::scope::ScopeLocation;
 
 /// What the topic and agent files would refuse under `next` where it
@@ -61,9 +61,24 @@ fn files_refused_after(
     let mut refusals: Vec<String> = Vec::new();
     for layers in scope_layers(root) {
         let resolve = |running: &ResolvedConfig| {
-            swage_config::overlay_scope_layers(running.clone(), root, &layers.scope, &layers.agent)
+            swage_config::overlay_scope_configuration(
+                running.clone(),
+                root,
+                &layers.scope,
+                layers.agent.as_deref(),
+            )
         };
-        if resolve(previous).is_err() {
+        if let Err(error) = resolve(previous) {
+            for problem in error
+                .problems
+                .into_iter()
+                .filter(|problem| matches!(problem.kind, ConfigProblemKind::DiscoveryError { .. }))
+            {
+                let failure = problem.to_string();
+                if !refusals.contains(&failure) {
+                    refusals.push(failure);
+                }
+            }
             continue;
         }
         // Each refusal names the file that brought it, so a topic's own is
@@ -87,7 +102,7 @@ fn files_refused_after(
 /// A scope and agent whose layers include a file of their own.
 struct ScopeLayers {
     scope: ScopeLocation,
-    agent: String,
+    agent: Option<String>,
 }
 
 /// Every scope and agent the loader finds whose layers include a file of
@@ -95,7 +110,7 @@ struct ScopeLayers {
 /// reserved workflow identity, which has no agent layer), then each agent's
 /// beneath it or the general scope.
 fn scope_layers(root: &Path) -> Vec<ScopeLayers> {
-    let has_file = |directory: PathBuf| directory.join("config.toml").is_file();
+    let has_file = |directory: PathBuf| directory.join("config.toml").try_exists().unwrap_or(true);
     let general = ScopeLocation::General;
     let mut scopes = vec![(
         general.clone(),
@@ -111,14 +126,14 @@ fn scope_layers(root: &Path) -> Vec<ScopeLayers> {
         if !scope.is_general() && has_file(scope.data_dir(root)) {
             layers.push(ScopeLayers {
                 scope: scope.clone(),
-                agent: RESERVED_WORKFLOW_AGENT_ID.to_owned(),
+                agent: None,
             });
         }
         for agent in agents {
             if has_file(scope.agent_dir(root, &agent)) {
                 layers.push(ScopeLayers {
                     scope: scope.clone(),
-                    agent,
+                    agent: Some(agent),
                 });
             }
         }
@@ -184,6 +199,51 @@ mod tests {
 
     const SHORT_REPLIES_ROW: &str = "[models.entries.brief]\nprovider_id = \"local\"\n\
         model_id = \"plain\"\n[models.entries.brief.capabilities]\nshort_replies = true\n";
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_scope_edited_before_publication_is_checked_against_the_new_protocol() {
+        let home = SwageHomeGuard::new();
+        let state = state_at(&home);
+        crate::settings::save_settings(&state, settings("openai-responses"))
+            .await
+            .unwrap();
+        let path = home.path().join("config.toml");
+        let (reached, resume) = crate::settings::config_write_pause::before_write(path);
+        let save = tokio::spawn({
+            let state = state.clone();
+            async move { crate::settings::save_settings(&state, settings("openai")).await }
+        });
+        reached.await.unwrap();
+        let topic = home.path().join("topics/orchard/config.toml");
+        write(&topic, SHORT_REPLIES_ROW);
+        resume.send(()).unwrap();
+        let refused = save.await.unwrap().unwrap_err().to_string();
+        assert!(refused.contains(&topic.display().to_string()), "{refused}");
+        assert_eq!(
+            swage_config::load_running_config_from(home.path())
+                .unwrap()
+                .providers
+                .entries["local"]
+                .protocol,
+            swage_config::Protocol::OpenAiResponses
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_scope_file_that_cannot_be_read_refuses_a_protocol_change() {
+        let home = SwageHomeGuard::new();
+        let state = state_at(&home);
+        crate::settings::save_settings(&state, settings("openai-responses"))
+            .await
+            .unwrap();
+        let broken = home.path().join("topics/orchard/config.toml");
+        std::fs::create_dir_all(&broken).unwrap();
+        let refused = crate::settings::save_settings(&state, settings("openai"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains(&broken.display().to_string()), "{refused}");
+    }
 
     /// Two topics broken alike by one change are each named, against its
     /// own file, so mending one leaves the save refused for the other.

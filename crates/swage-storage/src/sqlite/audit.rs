@@ -127,7 +127,7 @@ impl AuditStore for SqliteStorage {
             let mut stmt = conn.prepare(
                 "SELECT id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
                  FROM audit_events
-                 ORDER BY created_at DESC",
+                 ORDER BY julianday(created_at) DESC, rowid DESC",
             )?;
             let rows = stmt.query_map([], |row| row_to_audit_event(conn, row))?;
             rows.collect()
@@ -144,7 +144,7 @@ impl AuditStore for SqliteStorage {
                 "SELECT id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
                  FROM audit_events
                  WHERE session_id = ?1
-                 ORDER BY created_at DESC",
+                 ORDER BY julianday(created_at) DESC, rowid DESC",
             )?;
             let rows = stmt.query_map(params![session_id.to_string()], |row| row_to_audit_event(conn, row))?;
             rows.collect()
@@ -178,14 +178,15 @@ impl AuditStore for SqliteStorage {
                 values.push(Box::new(event_kind));
             }
             if let Some(before) = filter.before {
-                // Strictly older, or the same instant and an id that sorts
-                // earlier: the page order is (instant DESC, id DESC). Rows are
+                // Break timestamp ties by insertion order. The cursor names
+                // the last event, whose rowid determines the next page. Rows are
                 // stamped by two producers in two spellings (the gateway's
                 // RFC 3339 with an offset, the triggers' `…Z`), so the
                 // comparison is on the parsed instant, never the text.
                 predicates.push(
                     "(julianday(created_at) < julianday(?) \
-                      OR (julianday(created_at) = julianday(?) AND id < ?))",
+                      OR (julianday(created_at) = julianday(?) AND rowid < \
+                          (SELECT rowid FROM audit_events WHERE id = ?)))",
                 );
                 let stamp = before.created_at.to_rfc3339();
                 values.push(Box::new(stamp.clone()));
@@ -202,7 +203,7 @@ impl AuditStore for SqliteStorage {
                 "SELECT id, session_id, entity_kind, entity_id, event_kind, summary, metadata_json, created_at
                  FROM audit_events
                  {where_clause}
-                 ORDER BY julianday(created_at) DESC, id DESC
+                 ORDER BY julianday(created_at) DESC, rowid DESC
                  LIMIT ?"
             ))?;
             let rows = stmt.query_map(
@@ -262,6 +263,49 @@ mod tests {
         let listed = storage.list_audit_events().await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].created_at, created.created_at);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_audit_record_masks_shared_encodings_before_it_is_read_back() {
+        use crate::store::SecretStore;
+        use swage_core::secret_masking::REDACTED_SECRET;
+
+        let storage = SqliteStorage::in_memory().unwrap();
+        storage.registered_secret_values().replace(vec![
+            "a password/value".into(),
+            "private-token".into(),
+            r#"{"key":"private"}"#.into(),
+        ]);
+        storage
+            .create_audit_event(NewAuditEvent {
+                id: "encoded-audit".into(),
+                session_id: None,
+                entity_kind: "example".into(),
+                entity_id: "test".into(),
+                event_kind: "example_uploaded".into(),
+                summary: r#"Sent { "key": "private" } to the example service"#.into(),
+                metadata: serde_json::json!({
+                    "detail": "Open https://example.test/?key=a%252Bpassword%252Fvalue",
+                    "encoded_json": "%7B%22token%22%3A%22%5Cu0070rivate-token%22%7D",
+                    "count": 3,
+                }),
+            })
+            .await
+            .unwrap();
+
+        let events = storage.list_audit_events().await.unwrap();
+        assert_eq!(
+            events[0].summary,
+            "Sent [REDACTED_SECRET] to the example service"
+        );
+        assert_eq!(
+            events[0].metadata,
+            serde_json::json!({
+                "detail": REDACTED_SECRET,
+                "encoded_json": REDACTED_SECRET,
+                "count": 3,
+            })
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -434,6 +478,48 @@ mod tests {
             second_page.iter().all(|event| event.id != first_page[1].id),
             "the boundary event is on one page only"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn audits_with_the_same_timestamp_page_in_insertion_order() {
+        let storage = SqliteStorage::in_memory().unwrap();
+        storage
+            .with_conn(|conn| {
+                let stamp = Utc::now();
+                for id in ["z-earlier", "a-later"] {
+                    super::insert_audit_event_at(
+                        conn,
+                        NewAuditEvent {
+                            id: id.into(),
+                            session_id: None,
+                            entity_kind: "plugin".into(),
+                            entity_id: "placed-wrapper".into(),
+                            event_kind: "decision".into(),
+                            summary: "Wrapper decision".into(),
+                            metadata: serde_json::json!({}),
+                        },
+                        stamp,
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut filter = AuditEventFilter {
+            limit: 1,
+            ..Default::default()
+        };
+        let page = storage
+            .list_audit_events_filtered(filter.clone())
+            .await
+            .unwrap();
+        assert_eq!(page[0].id, "a-later");
+        filter.before = Some(AuditCursor {
+            id: page[0].id.clone(),
+            created_at: page[0].created_at,
+        });
+        let page = storage.list_audit_events_filtered(filter).await.unwrap();
+        assert_eq!(page[0].id, "z-earlier");
     }
 
     /// The gateway stamps rows in RFC 3339 with an offset; the storage

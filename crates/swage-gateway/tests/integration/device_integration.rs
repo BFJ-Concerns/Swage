@@ -302,8 +302,7 @@ async fn run_turn_and_collect_tool_result(
         .find(|message| message.role == "assistant")
         .expect("assistant message should exist");
     let tool_call = assistant
-        .tool_calls
-        .iter()
+        .tool_calls()
         .find(|tool_call| tool_call.call_id == "call_device")
         .expect("device_identity tool call should persist");
     tool_call.result.clone().expect("tool result should exist")

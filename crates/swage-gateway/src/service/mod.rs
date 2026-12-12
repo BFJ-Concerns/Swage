@@ -1415,15 +1415,16 @@ mod tests {
         let user_msg = &detail.messages[0];
         assert_eq!(user_msg.role, "user");
         assert!(
-            user_msg.tool_calls.is_empty(),
+            user_msg.tool_calls().next().is_none(),
             "user message should have no tool calls"
         );
 
         // Assistant message should carry the tool call.
         let asst_msg = &detail.messages[1];
         assert_eq!(asst_msg.role, "assistant");
-        assert_eq!(asst_msg.tool_calls.len(), 1);
-        let tc = &asst_msg.tool_calls[0];
+        let asst_calls: Vec<_> = asst_msg.tool_calls().collect();
+        assert_eq!(asst_calls.len(), 1);
+        let tc = asst_calls[0];
         assert_eq!(tc.call_id, "toolu_01");
         assert_eq!(tc.tool, "shell");
         assert_eq!(tc.status.as_deref(), Some("success"));
@@ -1511,17 +1512,17 @@ mod tests {
             .unwrap();
 
         let detail = svc.get_conversation(session_id).await.unwrap();
-        let tool_calls = &detail.messages[0].tool_calls;
+        let tool_calls: Vec<_> = detail.messages[0].tool_calls().collect();
         assert_eq!(tool_calls.len(), 2);
 
-        let native = &tool_calls[0];
+        let native = tool_calls[0];
         assert_eq!(native.call_id, "py_01");
         assert!(
             native.parent_call_id.is_none(),
             "native call should have no parent"
         );
 
-        let sub = &tool_calls[1];
+        let sub = tool_calls[1];
         assert_eq!(sub.call_id, "sub_01");
         assert_eq!(sub.parent_call_id.as_deref(), Some("py_01"));
     }
@@ -1559,6 +1560,6 @@ mod tests {
             .unwrap();
 
         let detail = svc.get_conversation(session_id).await.unwrap();
-        assert_eq!(detail.messages[0].tool_calls.len(), 0);
+        assert_eq!(detail.messages[0].tool_calls().count(), 0);
     }
 }

@@ -166,6 +166,13 @@ pub struct TurnRequest {
     /// Cooperative cancellation token — the gateway signals this when the client
     /// disconnects or a shutdown is requested.
     pub cancellation_token: CancellationToken,
+    /// Withdraws the turn's provider calls ahead of `cancellation_token`,
+    /// which it must be cancelled with: a person's Stop cancels it before
+    /// it records what the turn was waiting on, so that no request leaves
+    /// meanwhile. A round whose calls are withdrawn reads nothing more and
+    /// waits for the turn's cancellation. `None` withdraws them with the
+    /// turn.
+    pub provider_withdrawal: Option<CancellationToken>,
 }
 
 #[cfg(test)]
@@ -189,6 +196,7 @@ mod turn_request_tests {
             existing_turn_id: None,
             effort: None,
             cancellation_token: CancellationToken::new(),
+            provider_withdrawal: None,
         };
         assert_eq!(req.user_message, "hello");
         assert!(req.assembled_context.is_empty());
@@ -210,6 +218,7 @@ mod turn_request_tests {
             parent_turn_id: None,
             existing_turn_id: None,
             cancellation_token: CancellationToken::new(),
+            provider_withdrawal: None,
         };
         assert!(!req.execution.thread_id.is_nil());
     }
@@ -230,6 +239,7 @@ mod turn_request_tests {
             parent_turn_id: None,
             existing_turn_id: None,
             cancellation_token: CancellationToken::new(),
+            provider_withdrawal: None,
         };
         let cloned = req.clone();
         assert_eq!(cloned.user_message, req.user_message);
@@ -255,6 +265,7 @@ mod turn_request_tests {
             parent_turn_id: None,
             existing_turn_id: None,
             cancellation_token: token.clone(),
+            provider_withdrawal: None,
         };
         token.cancel();
         assert!(req.cancellation_token.is_cancelled());
@@ -276,6 +287,7 @@ mod turn_request_tests {
             parent_turn_id: None,
             existing_turn_id: None,
             cancellation_token: CancellationToken::new(),
+            provider_withdrawal: None,
         };
         let s = format!("{req:?}");
         assert!(s.contains("TurnRequest"));

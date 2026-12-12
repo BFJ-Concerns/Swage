@@ -62,7 +62,7 @@ Definitions can be created and edited through two surfaces:
 **Conversation.** Ask an agent with the `agent_definition` tool granted to
 create or edit an agent for future sessions. The shipped
 `definition-authoring` bundle contains `agent_definition` and `task_definition`.
-Under **Settings → Automation**, add `definition-authoring` to **Tool allow
+Under **Settings → Tools**, add `definition-authoring` to **Tool allow
 rules** if the rules are restricted; the default `*` already allows it.
 **Tool bundles** must map that name to `["agent_definition", "task_definition"]`
 if the shipped mapping has been overridden. Denies and narrower agent or
@@ -103,9 +103,9 @@ After creating or editing, reload the page. **Settings → Agents** shows the
 definition's instructions, model preference, tool permissions, skills and output
 contract; **Agent** in the new-session picker offers selectable definitions
 visible in that scope. Creating a definition does not switch the current session
-to it. In the operator view, choose **View history**, then **Configuration
-changes**. Each create, update and delete records the whole prior and new state;
-expand **Whole prior and new state** to read them.
+to it. In **Activity**, choose **Record**, then **Setting changes**. Each create,
+update and delete records the whole prior and new state; expand **The whole
+state before and after** to read them.
 
 **API.** `POST /api/operator/agent-definitions` creates a definition;
 `PUT /api/operator/agent-definitions/{agent_id}` replaces one. A complete
@@ -149,10 +149,10 @@ Each configurable domain is one tool whose name is also its grant and the
 | Tool | Actions | Changes |
 |---|---|---|
 | `agent_definition` | see [Creating and editing definitions](#creating-and-editing-definitions) | Authored definitions, global or the conversation's topic |
-| `model_provider` | `list`; `update` with `provider`, `model` and at least one of `default_effort` (a level or `null` to clear), `reasoning_replay` (`off`, `tool_rounds`, `every_request`, or `null` to clear the model's own value so its listing's value, else the provider's default, applies; refused for a `codex` or `plugin` provider), `accepts_supplied_reasoning` and `drops_earlier_reasoning` (`true`, `false`, or `null` to clear the model's own answer, so that for `accepts_supplied_reasoning` false applies where the listing says the model does not reason, and otherwise the protocol's default; refused for no protocol), `reads_images` and `supports_tools` (`true`, `false`, or `null` to clear the model's own answer so its listing's value, else the protocol's default, applies; `reads_images = true` refused for a provider whose protocol cannot carry images, and on such a protocol `ModelEndpointConfig::reads_images` answers `false` before consulting either) and `make_default: true` | The install's providers and models. `list` and `update` give each model's `context_window`, `output_limit`, `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `reads_images` and `supports_tools` in force, each with a `<name>_source` (`model`, `listing` or `protocol_default`; null where no source gives a value), its own `capabilities`, and `missing_from_listing` when the provider's listing no longer names it. A `default_effort` level set or changed on a model served no effort control is refused, naming the model, with none of the call's settings applied (`unserved_new_default_efforts`, `settings.rs`); a level the model already had is kept, and clearing one is never refused. A model on a provider whose protocol is `codex` or `plugin` is given as `off` from `protocol_default`, and an `update` carrying `reasoning_replay` for it, `null` included, is refused as a validation error with none of the call's settings applied and no change recorded. An `update` naming several settings is recorded as `update_model_settings`, one naming a single setting under that setting's action. Adding providers or models, endpoints and credentials stay in Settings; no credential is returned or accepted. |
-| `topic` | `list`; `update` with `topic_id` and at least one of `name`, `description`, `tags` | A topic's name, description and tags. `tags` and `description` replace the stored value. A rename keeps the topic's `slug` and directory. |
-| `security_settings` | `read`, `save` with `scope` (`install` or `topic`, `topic_id` defaulting to the session's topic) | `sandbox_enabled`, `sandbox_network`, `require_approval`, `access_gate` (install only), `permission_preset`; `null` clears a scope's setting |
-| `session_permission_preset` | `read`; `switch` with `preset` | The calling session's preset, with no confirmation question |
+| `model_provider` | `list`; `update` with `provider`, `model` and at least one of `default_effort` (a level or `null` to clear), `reasoning_replay` (`off`, `tool_rounds`, `every_request`, or `null` to clear the model's own value so its listing's value, else the provider's default, applies; refused for a `codex` or `plugin` provider), `accepts_supplied_reasoning` and `drops_earlier_reasoning` (`true`, `false`, or `null` to clear the model's own answer, so that for `accepts_supplied_reasoning` false applies where the listing says the model does not reason, and otherwise the protocol's default; refused for no protocol), `reads_images` and `supports_tools` (`true`, `false`, or `null` to clear the model's own answer so its listing's value, else the protocol's default, applies; `reads_images = true` refused for a provider whose protocol cannot carry images, and on such a protocol `ModelEndpointConfig::reads_images` answers `false` before consulting either) and `make_default: true` | The install's providers and models. `list` and `update` give each model's `context_window`, `output_limit`, `default_effort`, `reasoning_replay`, `accepts_supplied_reasoning`, `drops_earlier_reasoning`, `reads_images` and `supports_tools` in force, each with a `<name>_source` (`model`, `listing` or `protocol_default`, plus `provider` for an output limit the endpoint stated, or null where no source gives a value), its own `capabilities`, and `missing_from_listing` when the provider's listing no longer names it. A `default_effort` level set or changed on a model served no effort control is refused, naming the model, with none of the call's settings applied (`unserved_new_default_efforts`, `settings.rs`); a level the model already had is kept, and clearing one is never refused. A model on a provider whose protocol is `codex` or `plugin` is given as `off` from `protocol_default`, and an `update` carrying `reasoning_replay` for it, `null` included, is refused as a validation error with none of the call's settings applied and no change recorded. An `update` naming several settings is recorded as `update_model_settings`, one naming a single setting under that setting's action. Adding providers or models, endpoints and credentials stay in Settings; no credential is returned or accepted. |
+| `topic` | `list`; `update` with `topic_id` and at least one of `name`, `description`, `tags` | A topic's name, description and tags. `tags` and `description` replace the stored value. A rename keeps the topic's `slug` and directory. `list` reads and changes nothing, an attachment's stored `is_missing` flag included. Beside each topic's own fields it gives `effective_default_model`, null where the topic's cascade names no default model; `workspaces`, the topic's attachments, each with `permissions`, `is_trusted`, `is_default`, the topic's configured default whether or not a session can use it (a missing or untrusted default is passed over), and `is_missing` as observed at the call, with `path_error` present where the path could not be looked at, so that a folder the gateway cannot read is told from one that is gone; and `security`, the reading `security_settings` `read` gives for that topic's scope. `security` and `security_error` go to a tool caller only where the turn's call policy would allow it a `security_settings` `read` of a topic without review: the caller holds that grant, a grant scoping by domain, and the read is not held for approval. A caller that holds the grant but whose read would be held gets neither field, as an ungranted caller does, and asks for the reading with `security_settings` `read`, where the approval is put to the person. The operator's `GET /api/topics` asks no such question: it always attempts the reading and carries one of the two. A reading that fails for one topic leaves that topic listed and the others whole: `workspaces_error` replaces `workspaces`, `security_error` replaces `security`, and `configuration_error` is the reason the topic's configuration could not be read for its default model, `effective_default_model` then being null. A topic can carry any of the three or none. `update` returns the topic without `workspaces` or `security`. |
+| `security_settings` | `read`, `save` with `scope` (`install` or `topic`, `topic_id` defaulting to the session's topic) | `sandbox_enabled`, `sandbox_network`, `require_approval`, `access_gate` (install only), `permission_preset`; `null` clears a scope's setting. `read` returns `effective`, `overrides`, `relaxed` and `available_tools` for the scope. `effective` is the scope's cascade result and no one session's state: its `permission_preset` is the preset a new session starts under, and a session whose preset was switched follows its own. `topic` `list` gives the same reading for every topic to a caller whose `read` here would run without approval; a `read` held for approval is asked for here, one scope at a time |
+| `session_permission_preset` | `read`; `switch` with `preset` | The calling session's preset, with no confirmation question. `read` returns `status` `current` with `preset`. `switch` returns `status` `changed` or `unchanged`, each with `previous_preset` and `preset`, which are equal where it is `unchanged`. An `unchanged` switch, for the preset already in force, stops nothing and makes no `configuration_change` record; the tool call itself is recorded like any other |
 | `plugin_settings` (not in the bundle) | `list`; `read` with `plugin`, `section` and optional `key`; `save` additionally takes `revision` and `values` | A plugin section's defaults or one catalogue key's values. Save all fields or pass null to clear an override. See [Reply controls and plugin settings](interfaces-and-tooling.md#reply-controls-and-plugin-settings) |
 | `plugin_package` (not in the bundle) | `list`; `install` with `source_path`; `enable`, `disable` with `plugin`; each change with `scope` (`topic`, `install`, `none` for install only) and `topic_id`, defaulting to the session's topic or, in the general scope, the install | Installed plugins and their enablement, through `plugin::installation`; recorded as `plugin_installed`, `plugin_enabled` and `plugin_disabled` audit events against the session, not as `configuration_change`. See [Plugin packages](interfaces-and-tooling.md#plugin-packages) |
 
@@ -229,8 +229,8 @@ row has its own `default_effort`. The options are those levels
 (`served_effort(protocol).choices()`), with **On** beside `off` where
 `switch_on` is set (a switch, saved as `switch_on` or kept as the level
 already saved), a first option that clears the row's value (labelled
-`From listing (<level>)` where the listing declares a default, the level
-read as Off or On on a switch, else `No effort`), and the row's own value
+`From listing (<level>)` when a listed default applies to the effective
+choices, with Off or On for a switch, else `No effort`), and the row's own value
 as a disabled `(unavailable)` option when it is not among the levels and
 the control is not a switch (on a switch, a saved level other than `off`
 is the **On** option). It sets the row's `default_effort`.
@@ -1000,7 +1000,7 @@ Every question is in the audit trail from the moment it is asked: inserting
 its `approval_requests` row writes a `question_asked` event carrying the
 subject, the offered scopes, the call's tool and arguments, the prompt and
 any timer; its settlement follows as a `state_transition`. The conversation
-card and the Operator view's pending decisions both show the call's
+card and **Waiting on you** in **Activity** both show the call's
 arguments and offer exactly the question's scopes, and the conversation's
 composer and Stop stay usable while a question waits.
 
@@ -1022,11 +1022,13 @@ answered or the turn is cancelled.
 
 A question its turn was stopped before it was answered is settled
 `Expired` with a reason saying who stopped it. The person's Stop
-(`turn::cancel_turn`) cancels the turn's token and then, still holding the
-session's turn slot, writes "stopped by the person" to each pending
-question owned by that turn (`record_questions_stopped`, owner
-`QuestionOwner::Turn(turn_id)`). A reason already written is kept:
-`update_approval_state` changes only a pending row. Where nothing else
+(`turn::cancel_turn`), holding the session's turn slot, writes "stopped by
+the person" to each pending question owned by that turn
+(`record_questions_stopped`, owner `QuestionOwner::Turn(turn_id)`) and only
+then cancels the turn's token, so each question's one change of state, and
+the audit event it raises, carries the reason that ended it. A reason
+already written is kept: `record_turn_questions_stopped` and
+`update_approval_state` change only a pending row. Where nothing else
 wrote one (a delegation's cancel, shutdown, or a Stop whose listing or
 write of the questions failed, which is logged and not retried), the
 agent's approval gate writes `TURN_STOPPED_REASON` ("its turn was stopped
@@ -1307,9 +1309,9 @@ snapshot with accessibility page content exceeds `max_snapshot_bytes` (the
 flat DOM fallback returns before it), and there an invalid pin fails the
 snapshot call with "the browser snapshot settings are invalid".
 
-### How the effect shows in operator history
+### Where selections are shown
 
-Operator history lists recorded selections with the location, variant,
+**Activity → Record → Variants chosen** lists recorded selections with the location, variant,
 reason, session and turn that made the selection. Later turns reuse the
 session's recorded selection without adding another event. If the gateway
 cannot read or write a selection record, it uses the default. A missing

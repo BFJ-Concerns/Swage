@@ -173,13 +173,20 @@ impl swage_storage::ProviderRoundStore for MockStorage {
         turn_id: Uuid,
         round: i64,
         text: String,
+        emitted_text: Option<String>,
         reasoning: Vec<swage_core::NativeReasoning>,
     ) -> Result<(), swage_core::StorageError> {
         let mut db = self.db.lock().await;
         db.provider_round_text
             .retain(|(turn, kept)| !(*turn == turn_id && kept.round == round));
-        db.provider_round_text
-            .push((turn_id, swage_storage::ProviderRoundText { round, text }));
+        db.provider_round_text.push((
+            turn_id,
+            swage_storage::ProviderRoundText {
+                round,
+                text,
+                emitted_text,
+            },
+        ));
         db.provider_round_text_recorded_at
             .insert((turn_id, round), chrono::Utc::now());
         db.provider_round_reasoning
@@ -4309,6 +4316,25 @@ impl ApprovalStore for MockStorage {
         }
     }
 
+    async fn record_turn_questions_stopped(
+        &self,
+        turn_id: Uuid,
+        reason: &str,
+    ) -> Result<u64, StorageError> {
+        let mut db = self.db.lock().await;
+        let mut recorded = 0;
+        for approval in db.approvals.values_mut().filter(|approval| {
+            approval.owner == swage_protocol::client::question::QuestionOwner::Turn(turn_id)
+                && approval.state == ApprovalState::Pending
+        }) {
+            approval.decided_at = Some(chrono::Utc::now());
+            approval.state = ApprovalState::Expired;
+            approval.decision_reason = Some(reason.to_owned());
+            recorded += 1;
+        }
+        Ok(recorded)
+    }
+
     async fn cleanup_orphaned_approvals(&self) -> Result<u64, StorageError> {
         let mut db = self.db.lock().await;
         let expired_ids: Vec<_> = db
@@ -4725,6 +4751,7 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
     async fn enqueue_delegation_continuation(
         &self,
         parent_turn_id: Uuid,
+        reason: &str,
         input: swage_storage::NewQueuedTurnInput,
     ) -> Result<swage_storage::QueuedTurnInput, StorageError> {
         use swage_storage::ChannelInboundMessageState::{Pending, Presented};
@@ -4765,6 +4792,9 @@ impl swage_storage::store::TurnQueueStore for MockStorage {
         }
         let parent = db.turns.get_mut(&parent_turn_id).unwrap();
         parent.state = TurnState::Interrupted;
+        parent
+            .failure_message
+            .get_or_insert_with(|| reason.to_owned());
         parent.resume_delegation = false;
         parent.completed_at = Some(chrono::Utc::now());
         Ok(enqueue_mock_turn_input(&mut db, input, Uuid::new_v4()))

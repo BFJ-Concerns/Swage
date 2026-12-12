@@ -30,88 +30,64 @@
   >
     {#if store.status === "reconnecting"}
       <span class="dot pulsing" aria-hidden="true"></span>
-      <span class="message">Reconnecting…</span>
+      <span class="message">Reconnecting to the gateway…</span>
     {:else if store.status === "disconnected"}
       <span class="dot" aria-hidden="true"></span>
-      <span class="message">Connection lost</span>
+      <span class="message">The connection to the gateway dropped.</span>
     {:else if store.status === "error"}
       <span class="dot" aria-hidden="true"></span>
       <span class="message">
-        {store.errorMessage ?? "Connection error"}
+        {store.errorMessage ?? "The connection to the gateway failed."}
       </span>
       {#if onRetry}
-        <button class="retry-btn" onclick={onRetry}>Retry</button>
+        <button type="button" class="btn small" onclick={onRetry}>Reconnect</button>
       {/if}
     {/if}
   </div>
 {/if}
 
 <style>
-  /*
-    Riso alert banner — a fluoro-orange-on-paper strip sitting at the top of
-    the conversation pane. Connection failures affect the whole pane, so they
-    live here instead of inside an individual message.
-  */
   .banner {
+    background: var(--ground);
+    flex: none;
     display: flex;
     align-items: center;
-    gap: 12px;
-    padding: 8px 22px;
-    font-family: var(--font-mono);
-    font-weight: 500;
-    font-size: 11px;
-    line-height: 1;
-    letter-spacing: 0.18em;
-    text-transform: uppercase;
-    flex-shrink: 0;
-    background: var(--accent);
-    color: var(--paper);
+    gap: var(--space-2);
+    padding: var(--space-2) var(--space-5);
+    border-bottom: var(--border);
+    background: var(--surface);
+    color: var(--ink-soft);
+    font-size: var(--font-body-sm);
   }
 
-  /* Connectivity churn keeps the default action-orange banner. Only a
-     connection error uses the trouble token. */
   .banner.error {
-    background: var(--error);
-    color: var(--paper);
-    border-bottom: 2px solid var(--ink);
-  }
-
-  /* Status block on the left — solid ink against the orange band. */
-  .dot {
-    width: 8px;
-    height: 8px;
-    background: var(--ink);
-    flex-shrink: 0;
-  }
-
-  @keyframes pulse {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.3; }
-  }
-
-  .pulsing {
-    animation: pulse 1.4s ease-in-out infinite;
+    color: var(--error);
   }
 
   .message {
     flex: 1;
+    min-width: 0;
   }
 
-  .retry-btn {
-    padding: 4px 12px;
-    font-family: var(--font-display);
-    font-size: 14px;
-    line-height: 1;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    background: var(--ink);
-    color: var(--paper);
-    border: none;
-    cursor: pointer;
+  .dot {
+    flex: none;
+    width: 0.5rem;
+    height: 0.5rem;
+    border-radius: 50%;
+    background: var(--warning);
   }
 
-  .retry-btn:hover {
-    background: var(--paper);
-    color: var(--ink);
+  .error .dot {
+    background: var(--error);
+    border-radius: 0;
+    rotate: 45deg;
+  }
+
+  .dot.pulsing {
+    animation: pulse 1.4s ease-in-out infinite;
+  }
+
+  @keyframes pulse {
+    50% { opacity: 0.3; }
   }
 </style>

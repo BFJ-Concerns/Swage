@@ -1,14 +1,15 @@
 <!--
-  The conversation control channel — the session controls, connection state,
-  the message history, and the composer (or the approval it is waiting on).
-  It is ambient: it rides whatever work surface the user is standing on
-  rather than being a place they navigate to, so the same instance renders
-  beside the surfaces surface and beside the conversation list. Sessions cycle
-  within it — picking up an earlier conversation or starting a fresh one is
-  done from here, without leaving the work in view.
+  A session: its header, its conversation and its composer.
+
+  The header says what the session is and where it runs: its opening words,
+  its topic (linked to that topic's settings), its agent, what it may do
+  without asking, and which thread is in view. A session that has not started
+  shows the one choice that must be made before its first message: the topic
+  it belongs to.
 -->
 <script lang="ts">
   import ApprovalCard from "./ApprovalCard.svelte";
+  import Icon from "./Icon.svelte";
   import ConnectionIndicator from "./ConnectionIndicator.svelte";
   import MessageDisplay from "./MessageDisplay.svelte";
   import MessageInput from "./MessageInput.svelte";
@@ -18,7 +19,8 @@
   import type { ConversationStore } from "../stores/conversations";
   import type { StreamingStore } from "../stores/streaming";
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
-  import type { ConversationBranch } from "../types";
+  import type { ConversationBranch, Topic } from "../types";
+  import type { SurfaceSummary } from "../protocol/SurfaceSummary";
   import { relativeTime } from "../utils/relative-time";
   import { messagePreview } from "../message-preview";
   import { isPersonsMessage } from "../message-authorship";
@@ -41,7 +43,19 @@
     agentDefinitions?: EffectiveAgentDefinitionResponse[];
     selectedAgentId: string;
     onNavigate?: (path: string) => void;
-    onNewConversation?: () => void;
+    topics?: Topic[];
+    /** The topic the session in view belongs to; null in the general scope. */
+    currentTopic?: Topic | null;
+    /** Moves a session that has not started into another topic. */
+    onChooseDraftTopic?: (topicId: string | null) => void;
+    /** Creates a topic and moves the unstarted session into it. */
+    onCreateTopic?: (name: string) => Promise<void>;
+    onOpenTopicSettings?: () => void;
+    /** The session's surfaces, named on the cards that open them. */
+    surfaces?: SurfaceSummary[];
+    surfacesOpen?: boolean;
+    /** Absent where the session has no surfaces to show. */
+    onSetSurfacesOpen?: (open: boolean) => void;
   }
 
   let {
@@ -61,7 +75,14 @@
     agentDefinitions = [],
     selectedAgentId = $bindable(),
     onNavigate,
-    onNewConversation,
+    topics = [],
+    currentTopic = null,
+    onChooseDraftTopic,
+    onCreateTopic,
+    onOpenTopicSettings,
+    surfaces = [],
+    surfacesOpen = false,
+    onSetSurfacesOpen,
   }: Props = $props();
 
   const activeConversation = $derived(conversationStore.activeConversation);
@@ -70,32 +91,89 @@
     streamingStore.streamFor?.(activeConversation?.id ?? null),
   );
 
-  // The sessions the switcher offers. A conversation that is active but not
-  // yet in the loaded list (just created, list not refreshed) still needs an
-  // option, or the switcher would read as having nothing selected.
-  const sessions = $derived.by(() => {
+  // The session is named by the words that opened it. A session just created
+  // may not be in the loaded list yet, so its own first message serves.
+  const sessionTitle = $derived.by(() => {
     const active = activeConversation;
-    const openingInput = activeThreadId === null
-      ? active?.messages.find((message) => isPersonsMessage(message) && message.content.trim())?.content
-      : undefined;
-    const listed = conversationStore.conversations.map((conversation) => ({
-      id: conversation.id,
-      label: messagePreview(conversation.opening_message ??
-        (conversation.id === active?.id ? openingInput : undefined) ?? "New conversation"),
-    }));
-    if (active && !listed.some((session) => session.id === active.id)) {
-      listed.unshift({ id: active.id, label: messagePreview(openingInput ?? "New conversation") });
+    if (!active) return "New session";
+    const listed = conversationStore.conversations.find((conversation) => conversation.id === active.id);
+    const opening = listed?.opening_message ??
+      active.messages.find((message) => isPersonsMessage(message) && message.content.trim())?.content;
+    return opening ? messagePreview(opening) : "New session";
+  });
+
+  // ---- The topic of a session that has not started ---------------------------
+  const NEW_TOPIC = "\u0000new";
+  let namingTopic = $state(false);
+  let newTopicName = $state("");
+  let creatingTopic = $state(false);
+  let topicError = $state<string | null>(null);
+
+  function chooseTopic(control: HTMLSelectElement): void {
+    if (control.value === NEW_TOPIC) {
+      control.value = currentTopic?.id ?? "";
+      namingTopic = true;
+      return;
     }
-    return listed;
-  });
+    onChooseDraftTopic?.(control.value || null);
+  }
 
-  let selectedSessionId = $state("");
+  async function createTopic(event: Event): Promise<void> {
+    event.preventDefault();
+    const name = newTopicName.trim();
+    if (!name || !onCreateTopic) return;
+    creatingTopic = true;
+    topicError = null;
+    try {
+      await onCreateTopic(name);
+      namingTopic = false;
+      newTopicName = "";
+    } catch (error) {
+      topicError = error instanceof Error ? error.message : "The topic could not be created.";
+    } finally {
+      creatingTopic = false;
+    }
+  }
+
+  // ---- The session's menu ----------------------------------------------------
+  let menuOpen = $state(false);
+  let confirmingDelete = $state(false);
+  let deleteError = $state<string | null>(null);
+  let menuRoot: HTMLElement | undefined = $state();
+
+  function closeMenu(): void {
+    menuOpen = false;
+    confirmingDelete = false;
+  }
+
   $effect(() => {
-    selectedSessionId = activeConversation?.id ?? "";
+    // Another session in view never inherits an open menu.
+    void activeConversation?.id;
+    closeMenu();
+    deleteError = null;
   });
 
-  function cycleSession(id: string): void {
-    if (id && id !== activeConversation?.id) conversationStore.selectConversation(id);
+  $effect(() => {
+    if (!menuOpen) return;
+    function onPointerDown(event: PointerEvent): void {
+      if (menuRoot && !menuRoot.contains(event.target as Node)) closeMenu();
+    }
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  });
+
+  async function deleteSession(): Promise<void> {
+    const id = activeConversation?.id;
+    if (!id) return;
+    deleteError = null;
+    try {
+      // The store decides what comes into view once the session is gone, and
+      // says so itself where the deletion did not happen.
+      await conversationStore.deleteConversation(id);
+      closeMenu();
+    } catch (error) {
+      deleteError = error instanceof Error ? error.message : "The session could not be deleted.";
+    }
   }
 
   // ---- Threads ---------------------------------------------------------------
@@ -119,7 +197,7 @@
       ? `Branch from “${branch.branched_from_preview}”`
       : "Branch";
     const when = relativeTime(branch.created_at);
-    return branch.state === "abandoned" ? `${from} · ${when} · abandoned` : `${from} · ${when}`;
+    return branch.state === "abandoned" ? `${from}, ${when} (abandoned)` : `${from}, ${when}`;
   }
 
   // A thread action that fails (the conversation gone, the branch mid-turn,
@@ -155,6 +233,9 @@
   const composerSwitchedOff = $derived(catalogue?.switched_off ?? switchedOffModels);
 
   let composer: MessageInput | undefined = $state();
+  // How tall the waiting question stands, so the conversation can be
+  // scrolled clear of it.
+  let questionHeight = $state(0);
 
   function abandonBranch(): void {
     conversationStore.abandonActiveBranch?.().catch((error: unknown) => {
@@ -163,38 +244,115 @@
   }
 </script>
 
-<section aria-label="Conversation">
-  <!-- Session controls travel with the channel, so cycling to another
-       conversation or starting one costs no surface. -->
-  <header class="session-bar">
-    <select
-      class="session-select"
-      aria-label="Active conversation"
-      bind:value={selectedSessionId}
-      onchange={() => cycleSession(selectedSessionId)}
-    >
-      {#if !activeConversation}
-        <option value="">No conversation</option>
+<section aria-label="Session">
+  <header class="session-header">
+    <div class="identity">
+      <h1 title={sessionTitle}>{sessionTitle}</h1>
+      {#if activeConversation}
+        <p class="facts">
+          {#if currentTopic}
+            <button type="button" class="text-btn" title="Open this topic's settings" onclick={() => onOpenTopicSettings?.()}>{currentTopic.name}</button>
+          {:else}
+            <span>General</span>
+          {/if}
+          <span class="sep" aria-hidden="true">/</span>
+          <span><span class="sr-only">Agent: </span><span aria-label="Session agent">{sessionAgentLabel}</span></span>
+        </p>
+      {:else}
+        <div class="draft-topic">
+          <label for="draft-topic">Topic</label>
+          <select
+            id="draft-topic"
+            class="input"
+            value={currentTopic?.id ?? ""}
+            onchange={(event) => chooseTopic(event.currentTarget)}
+          >
+            <option value="">General (no topic)</option>
+            {#each topics as topic (topic.id)}
+              <option value={topic.id}>{topic.name}</option>
+            {/each}
+            {#if onCreateTopic}<option value={NEW_TOPIC}>New topic…</option>{/if}
+          </select>
+          <span class="draft-hint">A topic keeps its own memory, folders and settings.</span>
+        </div>
       {/if}
-      {#each sessions as session (session.id)}
-        <option value={session.id}>{session.label}</option>
-      {/each}
-    </select>
-    {#if activeConversation}
-      <span class="agent-label">Agent: <span aria-label="Session agent">{sessionAgentLabel}</span></span>
-      <PermissionPresetControl sessionId={activeConversation.id} initial={activeConversation.permission_preset} />
-    {/if}
-    <div class="creation-controls" role="group" aria-label="New conversation">
-      <button class="new-session" aria-label="New conversation" onclick={() => onNewConversation?.()}>+ New</button>
     </div>
+
+    {#if activeConversation}
+      <div class="controls">
+        <PermissionPresetControl sessionId={activeConversation.id} initial={activeConversation.permission_preset} />
+        {#if onSetSurfacesOpen}
+          <button
+            type="button"
+            class="btn small quiet"
+            aria-pressed={surfacesOpen}
+            title={surfacesOpen ? "Hide this session's surfaces" : "Show this session's surfaces"}
+            onclick={() => onSetSurfacesOpen?.(!surfacesOpen)}
+          ><Icon name="surfaces" /><span>Surfaces</span></button>
+        {/if}
+        <div class="menu-root" bind:this={menuRoot}>
+          <button
+            type="button"
+            class="icon-btn"
+            aria-label="Session actions"
+            aria-haspopup="true"
+            aria-expanded={menuOpen}
+            onclick={() => (menuOpen ? closeMenu() : (menuOpen = true))}
+            onkeydown={(event) => { if (event.key === "Escape") closeMenu(); }}
+          ><Icon name="more" /></button>
+          {#if menuOpen}
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div class="menu float" onkeydown={(event) => { if (event.key === "Escape") closeMenu(); }}>
+              {#if confirmingDelete}
+                <p class="menu-question">Delete this session and everything in it? This cannot be undone.</p>
+                <div class="menu-actions">
+                  <button type="button" class="btn small danger" onclick={() => void deleteSession()}>Delete session</button>
+                  <button type="button" class="btn small quiet" onclick={closeMenu}>Keep it</button>
+                </div>
+                {#if deleteError}<p class="menu-error" role="alert">{deleteError}</p>{/if}
+              {:else}
+                {#if currentTopic}
+                  <button type="button" class="menu-item" onclick={() => { closeMenu(); onOpenTopicSettings?.(); }}><Icon name="settings" /><span>Topic settings</span></button>
+                {/if}
+                <button type="button" class="menu-item danger" onclick={() => (confirmingDelete = true)}><Icon name="trash" /><span>Delete session…</span></button>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      </div>
+    {/if}
   </header>
+
+  {#if namingTopic && !activeConversation}
+    <form class="new-topic" onsubmit={createTopic}>
+      <label for="new-topic-name">Name the new topic</label>
+      <!-- svelte-ignore a11y_autofocus -->
+      <input
+        id="new-topic-name"
+        class="input"
+        type="text"
+        bind:value={newTopicName}
+        autocomplete="off"
+        autofocus
+        required
+        onkeydown={(event) => { if (event.key === "Escape") namingTopic = false; }}
+      />
+      <button type="submit" class="btn small primary" disabled={creatingTopic || !newTopicName.trim()}>{creatingTopic ? "Creating…" : "Create topic"}</button>
+      <button type="button" class="btn small quiet" onclick={() => (namingTopic = false)}>Cancel</button>
+      {#if topicError}<p class="new-topic-error" role="alert">{topicError}</p>{/if}
+    </form>
+  {/if}
+
   {#if activeConversation && branches.length > 0}
-    <!-- Which thread the history and composer show. The root is always
+    <!-- Which thread the history and composer show. The main thread is always
          first; a branch is named by the message it was taken from, so two
          branches from different points read apart. -->
     <div class="thread-bar">
+      <Icon name="branch" />
+      <label class="sr-only" for="active-thread">Thread in view</label>
       <select
-        class="thread-select"
+        id="active-thread"
+        class="input"
         aria-label="Active thread"
         bind:value={selectedThreadId}
         onchange={(event) => switchThread(event.currentTarget.value)}
@@ -207,38 +365,41 @@
       {#if activeBranch && !activeBranchAbandoned && !(activeStream?.isStreaming ?? false)}
         <!-- A branch mid-turn cannot be abandoned (the route refuses it);
              the control waits for the turn to settle or be cancelled. -->
-        <button
-          class="abandon-branch"
-          aria-label="Abandon branch"
-          onclick={abandonBranch}
-        >Abandon</button>
+        <button type="button" class="btn small quiet" aria-label="Abandon branch" title="Close this branch to further messages" onclick={abandonBranch}>Abandon branch</button>
       {/if}
     </div>
   {/if}
   {#if activeConversation}<ConnectionIndicator store={connectionStore} {onRetry} />{/if}
+  <div class="transcript" style:--question-height={waitingQuestion ? `${questionHeight}px` : undefined}>
   <MessageDisplay
     store={conversationStore}
     {streamingStore}
     {displayPreferences}
     {onNavigate}
+    {surfaces}
     threadAbandoned={activeBranchAbandoned}
     sendBlockedReason={() => composer?.sendBlockedReason()}
     refreshSendModels={onRefreshModels}
     prepareSendRequest={() => composer?.prepareSendRequest()}
     sendRequest={(content, attachments) => composer?.sendRequest(content, attachments)}
   />
-  <!-- Keep the composer, and any waiting question above it, visible while the transcript scrolls. -->
+  </div>
+  <!-- The composer stays in view while the conversation scrolls. A waiting
+       question lies over the conversation's foot above it, so its arrival
+       and its answer move nothing that is being read. -->
   <div class="composer-slot">
     <!-- A waiting question is answerable on every branch, an abandoned one
          included: a reply control there can still ask one. Keyed, so the
          next question waiting starts with a fresh card. -->
     {#if waitingQuestion}
-      {#key waitingQuestion.approval_id}
-        <ApprovalCard approval={waitingQuestion} />
-      {/key}
+      <div class="question" bind:clientHeight={questionHeight}>
+        {#key waitingQuestion.approval_id}
+          <ApprovalCard approval={waitingQuestion} />
+        {/key}
+      </div>
     {/if}
     {#if activeBranchAbandoned}
-      <p class="thread-notice" role="status">This branch is abandoned — it takes no further messages. Switch to the main thread or another branch to continue.</p>
+      <p class="thread-notice" role="status">This branch is abandoned and takes no more messages. Switch to the main thread or another branch to carry on.</p>
     {:else}
       <MessageInput bind:this={composer} store={streamingStore} modelOptions={offeredModels} modelNames={composerModelNames} modelCatalogueReady={catalogueReady} topicConfigurationError={configurationError} selectedModelId={composerModel} {unavailableModel} {unmatchedModel} switchedOffModels={composerSwitchedOff} sessionId={activeConversation?.id ?? null} threadId={activeThreadId} followDefault={Boolean(activeConversation && !activeConversation.selected_model_id)} {onRefreshModels} {agentDefinitions} canSelectAgent={!activeConversation} bind:selectedAgentId {onNavigate} />
     {/if}
@@ -247,6 +408,8 @@
 
 <style>
   section {
+    position: relative;
+    flex: 1;
     min-width: 0;
     min-height: 0;
     display: flex;
@@ -254,118 +417,219 @@
     overflow: hidden;
   }
 
-  .composer-slot {
-    flex: none;
-    max-height: 70%;
-    overflow: auto;
-    background: var(--paper);
-  }
-
-  .session-bar {
+  .session-header {
     position: relative;
     flex: none;
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 8px 22px;
-    background: var(--paper);
-    border-bottom: 1px dotted var(--rule-soft);
+    gap: var(--space-4);
+    min-height: 3.5rem;
+    padding: var(--space-2) var(--space-5);
+    border-bottom: var(--border);
+    background: var(--ground);
+    container: session-header / inline-size;
   }
 
-  .session-select {
+  /* Where the header is short of room its controls give up their words and keep their marks. */
+  @container session-header (max-width: 36rem) {
+    .controls :global(.preset-label),
+    .controls .btn span {
+      display: none;
+    }
+  }
+
+  .identity {
     flex: 1;
     min-width: 0;
-    background: var(--paper);
-    border: 1px solid var(--rule-soft);
-    color: var(--ink);
-    font-family: var(--font-mono);
-    font-weight: 500;
-    font-size: 11px;
-    line-height: 1.4;
-    letter-spacing: 0.08em;
-    padding: 3px 6px;
   }
 
-  .creation-controls {
+  h1 {
+    font-size: var(--font-body-lg);
+    font-weight: 600;
+    line-height: 1.3;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .facts {
     display: flex;
     align-items: center;
-    gap: 8px;
-    border-left: 1px solid var(--rule-soft);
-    padding-left: 8px;
+    gap: var(--space-2);
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+    line-height: 1.4;
+    white-space: nowrap;
+    overflow: hidden;
   }
 
-  .agent-label {
+  .facts > :last-child {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .facts .text-btn {
     color: var(--ink-soft);
-    font-family: var(--font-mono);
-    font-size: .72rem;
+    font-size: inherit;
   }
 
-  .new-session {
-    background: transparent;
-    border: none;
-    padding: 0;
-    font-family: var(--font-mono);
-    font-weight: 500;
-    font-size: 11px;
-    line-height: 1;
-    letter-spacing: 0.18em;
-    text-transform: uppercase;
+  .sep {
+    color: var(--ink-faint);
+  }
+
+  .draft-topic {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    margin-top: var(--space-1);
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+  }
+
+  .draft-topic select {
+    width: auto;
+    min-width: 12rem;
+    max-width: 100%;
+  }
+
+  .controls {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .controls .btn[aria-pressed="true"] {
+    background: var(--surface-3);
+    border-color: var(--rule-strong);
     color: var(--ink);
-    cursor: pointer;
-    flex-shrink: 0;
   }
 
-  .new-session:hover { color: var(--ink-orange); }
+  .menu-root {
+    position: relative;
+  }
 
-  /* The thread bar sits under the session bar in the same mono register:
-     the switcher fills the line, the abandon control keeps to its end. */
+  .menu {
+    position: absolute;
+    z-index: 20;
+    top: calc(100% + var(--space-1));
+    right: 0;
+    min-width: 14rem;
+    padding: var(--space-1);
+  }
+
+  .menu-item {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    width: 100%;
+    padding: 0.45rem var(--space-2);
+    border-radius: var(--radius);
+    color: var(--ink);
+    font-size: var(--font-body-sm);
+    text-align: left;
+  }
+
+  .menu-item:hover {
+    background: var(--surface-3);
+  }
+
+  .menu-item.danger {
+    color: var(--error);
+  }
+
+  .menu-question {
+    padding: var(--space-2);
+    max-width: 17rem;
+    font-size: var(--font-body-sm);
+  }
+
+  .menu-actions {
+    display: flex;
+    gap: var(--space-2);
+    padding: 0 var(--space-2) var(--space-2);
+  }
+
+  .menu-error {
+    padding: 0 var(--space-2) var(--space-2);
+    color: var(--error);
+    font-size: var(--font-label-md);
+  }
+
+  .new-topic,
   .thread-bar {
     flex: none;
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 6px 22px;
-    border-bottom: 1px dotted var(--rule-soft);
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    padding: var(--space-2) var(--space-5);
+    border-bottom: var(--border);
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
   }
 
-  .thread-select {
+  .new-topic input {
+    width: auto;
+    flex: 1;
+    min-width: 10rem;
+    max-width: 22rem;
+  }
+
+  .new-topic-error {
+    flex-basis: 100%;
+    color: var(--error);
+  }
+
+  .thread-bar select {
+    width: auto;
     flex: 1;
     min-width: 0;
-    background: var(--paper);
-    border: 1px solid var(--rule-soft);
-    color: var(--ink);
-    font-family: var(--font-mono);
-    font-weight: 500;
-    font-size: 11px;
-    line-height: 1.4;
-    letter-spacing: 0.08em;
-    padding: 3px 6px;
+    max-width: 32rem;
   }
 
-  .abandon-branch {
-    background: transparent;
-    border: none;
-    padding: 0;
-    font-family: var(--font-mono);
-    font-weight: 500;
-    font-size: 11px;
-    line-height: 1;
-    letter-spacing: 0.18em;
-    text-transform: uppercase;
-    color: var(--ink-soft);
-    cursor: pointer;
-    flex-shrink: 0;
+  .transcript {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
   }
 
-  .abandon-branch:hover { color: var(--ink-orange); }
+  .composer-slot {
+    position: relative;
+    flex: none;
+  }
+
+  .question {
+    position: absolute;
+    z-index: 10;
+    left: 0;
+    right: 0;
+    bottom: 100%;
+    max-height: 60vh;
+    overflow-y: auto;
+    padding: 0 var(--space-5) var(--space-3);
+  }
 
   .thread-notice {
-    margin: 0;
-    padding: 12px 22px;
-    font-family: var(--font-mono);
-    font-size: 11px;
-    letter-spacing: 0.08em;
+    margin: var(--space-3) var(--space-5) var(--space-4);
+    padding: var(--space-3);
+    border: var(--border);
+    border-radius: var(--radius);
     color: var(--ink-soft);
-    border-top: 1px dotted var(--rule-soft);
+    font-size: var(--font-body-sm);
+  }
+
+  @media (max-width: 640px) {
+    .session-header {
+      flex-wrap: wrap;
+      padding-inline: var(--space-3);
+    }
+
+    .draft-hint {
+      display: none;
+    }
   }
 </style>

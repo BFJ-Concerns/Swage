@@ -28,9 +28,7 @@ it("loads every UI font family and weight from bundled font files", () => {
     },
   );
   expect(faces).toEqual([
-    ["Bebas Neue", "400"],
-    ["Hanken Grotesk", "400 700"],
-    ["DM Mono", "400"],
-    ["DM Mono", "500"],
+    ["Geist", "100 900"],
+    ["Geist Mono", "100 900"],
   ]);
 });

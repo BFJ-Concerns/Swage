@@ -9,13 +9,17 @@ use crate::error::ClientError;
 pub use swage_protocol::client::{
     context::{AssemblyReport, ElementReport},
     question::AnswerScope,
-    websocket::{ClientEvent, SchemaValidationError, ServerEvent},
+    websocket::{ClientEvent, ConversationSocketQuery, SchemaValidationError, ServerEvent},
 };
-/// Connected WebSocket session to a Swage gateway conversation endpoint.
+/// A view's socket on a Swage gateway conversation.
 ///
 /// Wraps a tokio-tungstenite stream and provides typed send/receive over the
-/// gateway's binary JSON protocol. Non-text frames (ping/pong/binary) are
+/// conversation socket's JSON frames. Non-text frames (ping/pong/binary) are
 /// silently skipped; unparseable text messages are logged and skipped.
+///
+/// The gateway releases a conversation whose view it has not heard from, and
+/// what it hears is the answer [`next_event`](Self::next_event) gives each of
+/// its heartbeats: a view keeps its conversation by going on reading.
 pub struct GatewayWebSocket {
     inner: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
     /// The address used to construct this connection — carried for error context.
@@ -37,7 +41,24 @@ impl GatewayWebSocket {
         conversation_id: Uuid,
         token: Option<&str>,
     ) -> Result<Self, ClientError> {
-        let url = build_ws_url(address, conversation_id).map_err(|message| {
+        Self::connect_naming(
+            address,
+            conversation_id,
+            token,
+            &ConversationSocketQuery::default(),
+        )
+        .await
+    }
+
+    /// Connect as a view that wants the channels `query` names from its
+    /// first frame, the frames of a turn already running included.
+    pub async fn connect_naming(
+        address: &str,
+        conversation_id: Uuid,
+        token: Option<&str>,
+        query: &ConversationSocketQuery,
+    ) -> Result<Self, ClientError> {
+        let url = build_ws_url(address, conversation_id, query).map_err(|message| {
             ClientError::WebSocketFailed {
                 address: address.to_owned(),
                 message,
@@ -88,7 +109,8 @@ impl GatewayWebSocket {
     /// Returns `Ok(None)` on a clean close (the server sent a Close frame).
     /// Non-text frames are silently skipped. Malformed JSON frames are logged
     /// and skipped. Unknown event types are surfaced as `ServerEvent::Unknown`
-    /// so callers can decide how to handle them.
+    /// so callers can decide how to handle them. The gateway's `heartbeat` is
+    /// answered at once and not returned.
     pub async fn next_event(&mut self) -> Result<Option<ServerEvent>, ClientError> {
         loop {
             match self.inner.next().await {
@@ -116,6 +138,7 @@ impl GatewayWebSocket {
                     };
 
                     match serde_json::from_value::<ServerEvent>(value.clone()) {
+                        Ok(ServerEvent::Heartbeat) => self.send(ClientEvent::Heartbeat).await?,
                         Ok(event) => return Ok(Some(event)),
                         Err(error) => {
                             if let Some(event_type) = value
@@ -172,8 +195,10 @@ impl GatewayWebSocket {
 
     /// Subscribe to one or more observability channels.
     ///
-    /// Valid channel names: `"context"`, `"tools"`. Unknown names are silently
-    /// ignored by the server for forward compatibility.
+    /// Valid channel names: `"context"`, `"tools"`, `"retry"`. Unknown names
+    /// are silently ignored by the server for forward compatibility. The
+    /// channels carry what is sent from the gateway's acknowledgement on;
+    /// [`connect_naming`](Self::connect_naming) has them from the first frame.
     pub async fn subscribe(&mut self, channels: Vec<String>) -> Result<(), ClientError> {
         self.send(ClientEvent::Subscribe { channels }).await
     }
@@ -225,8 +250,18 @@ impl GatewayWebSocket {
 // ---------------------------------------------------------------------------
 
 /// Build the WebSocket URL for a conversation endpoint from an HTTP base address.
-pub(crate) fn build_ws_url(address: &str, conversation_id: Uuid) -> Result<String, String> {
-    websocket_url(address, &format!("/api/conversations/{conversation_id}/ws"))
+pub(crate) fn build_ws_url(
+    address: &str,
+    conversation_id: Uuid,
+    query: &ConversationSocketQuery,
+) -> Result<String, String> {
+    let url = websocket_url(address, &format!("/api/conversations/{conversation_id}/ws"))?;
+    let Some(channels) = &query.channels else {
+        return Ok(url);
+    };
+    let mut url = reqwest::Url::parse(&url).map_err(|error| error.to_string())?;
+    url.query_pairs_mut().append_pair("channels", channels);
+    Ok(url.into())
 }
 
 fn websocket_url(address: &str, path: &str) -> Result<String, String> {
@@ -252,27 +287,53 @@ fn websocket_url(address: &str, path: &str) -> Result<String, String> {
 pub struct GatewayTurnFollower(GatewayWebSocket);
 
 impl GatewayTurnFollower {
-    pub async fn submit(
+    /// Connect before submitting, so the caller knows the ID even if the
+    /// socket closes while the submission is being accepted.
+    pub async fn connect(
         address: &str,
         token: Option<&str>,
-        request: swage_protocol::client::turn::SubmitTurnRequest,
-    ) -> Result<Self, ClientError> {
-        use swage_protocol::client::turn_follow::{TURN_FOLLOW_PATH, TurnFollowRequest};
+    ) -> Result<(Self, uuid::Uuid), ClientError> {
+        use swage_protocol::client::turn_follow::{TURN_FOLLOW_PATH, TurnFollowEvent};
 
         let failure = |message: String| ClientError::WebSocketFailed {
             address: address.to_owned(),
             message,
         };
         let url = websocket_url(address, TURN_FOLLOW_PATH).map_err(failure)?;
-        let mut socket = GatewayWebSocket::connect_url(address, &url, token).await?;
+        let mut follower = Self(GatewayWebSocket::connect_url(address, &url, token).await?);
+        match follower.next_event().await? {
+            Some(TurnFollowEvent::Ready { turn_id }) => Ok((follower, turn_id)),
+            _ => Err(failure("gateway did not reserve a submission ID".into())),
+        }
+    }
+
+    pub async fn submit(
+        address: &str,
+        token: Option<&str>,
+        request: swage_protocol::client::turn::SubmitTurnRequest,
+    ) -> Result<Self, ClientError> {
+        let (mut follower, _) = Self::connect(address, token).await?;
+        follower.send_submission(request).await?;
+        Ok(follower)
+    }
+
+    pub async fn send_submission(
+        &mut self,
+        request: swage_protocol::client::turn::SubmitTurnRequest,
+    ) -> Result<(), ClientError> {
+        use swage_protocol::client::turn_follow::TurnFollowRequest;
+
+        let failure = |message: String| ClientError::WebSocketFailed {
+            address: self.0.address.clone(),
+            message,
+        };
         let frame = serde_json::to_string(&TurnFollowRequest::Submit { request })
             .map_err(|error| failure(error.to_string()))?;
-        socket
+        self.0
             .inner
             .send(Message::Text(frame.into()))
             .await
-            .map_err(|error| failure(error.to_string()))?;
-        Ok(Self(socket))
+            .map_err(|error| failure(error.to_string()))
     }
 
     pub async fn next_event(
@@ -799,7 +860,12 @@ mod tests {
     #[test]
     fn http_address_converts_to_ws_url() {
         let id = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
-        let url = build_ws_url("http://127.0.0.1:3000", id).unwrap();
+        let url = build_ws_url(
+            "http://127.0.0.1:3000",
+            id,
+            &ConversationSocketQuery::default(),
+        )
+        .unwrap();
         assert_eq!(
             url,
             "ws://127.0.0.1:3000/api/conversations/550e8400-e29b-41d4-a716-446655440000/ws"
@@ -809,7 +875,12 @@ mod tests {
     #[test]
     fn https_address_converts_to_wss_url() {
         let id = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
-        let url = build_ws_url("https://example.com:443", id).unwrap();
+        let url = build_ws_url(
+            "https://example.com:443",
+            id,
+            &ConversationSocketQuery::default(),
+        )
+        .unwrap();
         assert_eq!(
             url,
             "wss://example.com:443/api/conversations/550e8400-e29b-41d4-a716-446655440000/ws"
@@ -819,7 +890,12 @@ mod tests {
     #[test]
     fn ws_address_is_passed_through() {
         let id = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
-        let url = build_ws_url("ws://localhost:3000", id).unwrap();
+        let url = build_ws_url(
+            "ws://localhost:3000",
+            id,
+            &ConversationSocketQuery::default(),
+        )
+        .unwrap();
         assert_eq!(
             url,
             "ws://localhost:3000/api/conversations/550e8400-e29b-41d4-a716-446655440000/ws"
@@ -829,7 +905,12 @@ mod tests {
     #[test]
     fn wss_address_is_passed_through() {
         let id = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
-        let url = build_ws_url("wss://example.com:443", id).unwrap();
+        let url = build_ws_url(
+            "wss://example.com:443",
+            id,
+            &ConversationSocketQuery::default(),
+        )
+        .unwrap();
         assert_eq!(
             url,
             "wss://example.com:443/api/conversations/550e8400-e29b-41d4-a716-446655440000/ws"
@@ -837,9 +918,56 @@ mod tests {
     }
 
     #[test]
+    fn the_channels_a_view_names_ride_the_socket_address() {
+        let id = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
+        let url = build_ws_url(
+            "http://127.0.0.1:3000",
+            id,
+            &ConversationSocketQuery::naming(["tools", "retry"]),
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "ws://127.0.0.1:3000/api/conversations/550e8400-e29b-41d4-a716-446655440000/ws?channels=tools%2Cretry"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_is_answered_at_once_and_not_returned() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let gateway = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for frame in [
+                ServerEvent::Heartbeat,
+                ServerEvent::Token {
+                    content: "after the heartbeat".into(),
+                },
+            ] {
+                let frame = serde_json::to_string(&frame).unwrap();
+                socket.send(Message::Text(frame.into())).await.unwrap();
+            }
+            let answer = socket.next().await.unwrap().unwrap();
+            serde_json::from_str::<ClientEvent>(answer.to_text().unwrap()).unwrap()
+        });
+
+        let mut view = GatewayWebSocket::connect(&address, Uuid::new_v4())
+            .await
+            .unwrap();
+        let event = view.next_event().await.unwrap().unwrap();
+        assert!(
+            matches!(&event, ServerEvent::Token { content } if content == "after the heartbeat"),
+            "the heartbeat is the view's to answer, not its caller's to read: {event:?}"
+        );
+        assert!(matches!(gateway.await.unwrap(), ClientEvent::Heartbeat));
+    }
+
+    #[test]
     fn unknown_scheme_returns_error() {
         let id = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
-        let err = build_ws_url("ftp://example.com", id).unwrap_err();
+        let err =
+            build_ws_url("ftp://example.com", id, &ConversationSocketQuery::default()).unwrap_err();
         assert!(
             err.contains("ftp://example.com"),
             "error should include the offending address"

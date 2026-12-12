@@ -31,6 +31,7 @@ import {
   type ConversationCreation,
 } from "../stores/streaming";
 import type { MessageView, ServerEvent } from "../types";
+import type { MessagePart } from "../message-parts";
 
 // ---------------------------------------------------------------------------
 // Mock dependency factories
@@ -43,7 +44,7 @@ function createMockConversationStore() {
     timestamp: string;
     turn_state: string;
     turn_id?: string;
-    tool_calls?: Array<{ call_id: string }>;
+    parts?: MessagePart[];
   }> = [];
 
   return {
@@ -314,18 +315,32 @@ describe("startTurn", () => {
     expect(store.streamedContent).toBe("");
   });
 
-  it("keeps the queued reply and its tool calls when a reconnect replays the turn start", () => {
+  it("keeps the queued reply and its tool calls when a reconnect replays the running turn", () => {
     const conv = createMockConversationStore();
     const store = createStreamingStore({ conversationStore: conv });
     const start: ServerEvent = {
       type: "queue_drained", session_id: "test-conversation",
       thread_id: "branch", turn_id: "queued-turn", queued_ids: ["input"],
     };
+    const callStart: ServerEvent = {
+      type: "tool_start", call_id: "read", tool: "file_read", arguments: {},
+    };
     store.handleServerEvent(start);
     store.handleServerEvent({ type: "token", content: "Before " });
-    store.handleServerEvent({ type: "tool_start", call_id: "read", tool: "file_read", arguments: {} });
+    store.handleServerEvent(callStart);
 
+    // Reconnect delivers `attached`, bracketed replay of the queued turn so
+    // far, then live continuation frames.
+    store.handleServerEvent({
+      type: "attached", channels: ["tools"],
+      heartbeat_interval_ms: 5_000, silence_limit_ms: 15_000,
+      running_turn_id: "queued-turn",
+    });
+    store.handleServerEvent({ type: "turn_replay_started", turn_id: "queued-turn" });
     store.handleServerEvent(start);
+    store.handleServerEvent({ type: "token", content: "Before " });
+    store.handleServerEvent(callStart);
+    store.handleServerEvent({ type: "turn_replay_ended", turn_id: "queued-turn" });
     store.handleServerEvent({ type: "token", content: "and after." });
     store.handleServerEvent({ type: "turn_complete", turn_id: "queued-turn" });
 
@@ -333,7 +348,11 @@ describe("startTurn", () => {
       expect.objectContaining({
         content: "Before and after.",
         thread_id: "branch",
-        tool_calls: [expect.objectContaining({ call_id: "read" })],
+        parts: [
+          { type: "text", text: "Before " },
+          { type: "tool_call", call: expect.objectContaining({ call_id: "read" }) },
+          { type: "text", text: "and after." },
+        ],
       }),
       "test-conversation",
     );
@@ -350,7 +369,7 @@ describe("startTurn", () => {
       content: "Summarise the inbox.",
       timestamp: "2026-01-01T00:05:00Z",
       turn_state: "pending" as const,
-      tool_calls: [],
+      parts: [{ type: "text" as const, text: "Summarise the inbox." }],
     };
 
     store.handleServerEvent({ type: "message_appended", session_id: "conv-9", message }, "conv-9");
@@ -679,13 +698,17 @@ describe("turn_complete", () => {
     store.handleServerEvent({ type: "turn_complete", turn_id: "t-1" });
 
     const assistant = conv.getMessages().find((message) => message.role === "assistant");
-    expect(assistant?.tool_calls).toEqual([
-      expect.objectContaining({
-        call_id: "call-1",
-        tool: "file_read",
-        result: "contents",
-        status: "success",
-      }),
+    expect(assistant?.parts).toEqual([
+      {
+        type: "tool_call",
+        call: expect.objectContaining({
+          call_id: "call-1",
+          tool: "file_read",
+          result: "contents",
+          status: "success",
+        }),
+      },
+      { type: "text", text: "Here is the file." },
     ]);
     expect(store.activeToolCalls).toEqual([]);
   });
@@ -718,7 +741,7 @@ describe("turn_complete", () => {
       expect.objectContaining({
         content: "",
         turn_id: "t-1",
-        tool_calls: [expect.objectContaining({ call_id: "call-1" })],
+        parts: [{ type: "tool_call", call: expect.objectContaining({ call_id: "call-1" }) }],
       }),
     );
     expect(store.activeToolCalls).toEqual([]);
@@ -769,10 +792,16 @@ describe("error events", () => {
       expect.objectContaining({
         content,
         turn_state: "refused",
-        tool_calls: [expect.objectContaining({
-          call_id: "call-1", tool: "file_read", arguments: { path: "README.md" },
-          result: "contents", status: "success",
-        })],
+        parts: [
+          {
+            type: "tool_call",
+            call: expect.objectContaining({
+              call_id: "call-1", tool: "file_read", arguments: { path: "README.md" },
+              result: "contents", status: "success",
+            }),
+          },
+          ...(content ? [{ type: "text", text: content }] : []),
+        ],
       }),
     ]);
   });
@@ -787,7 +816,7 @@ describe("error events", () => {
     expect(conv.getMessages().find(message => message.role === "assistant")).toMatchObject({
       content: "partial",
       turn_state: "failed",
-      tool_calls: [{ call_id: "call-1" }],
+      parts: [{ type: "tool_call", call: { call_id: "call-1" } }, { type: "text", text: "partial" }],
     });
     expect(store.activeToolCalls).toEqual([]);
   });
@@ -1421,7 +1450,10 @@ describe("output_schema_failed events", () => {
       turn_state: "failed",
       content: "partial",
       failure_message: failureMessage,
-      tool_calls: [{ call_id: "echo-1", status: "success", result: "echoed" }],
+      parts: [
+        { type: "text", text: "partial" },
+        { type: "tool_call", call: { call_id: "echo-1", status: "success", result: "echoed" } },
+      ],
     });
   });
 });

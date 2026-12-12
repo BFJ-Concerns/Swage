@@ -34,6 +34,28 @@ use crate::{
     telegram::TelegramClient, tool::ToolDispatcher, websocket::ServerEvent,
 };
 
+/// Endpoint limits shared by turn-specific adapters until the live provider
+/// is replaced. In-flight adapters retain the old connection's generation.
+#[derive(Default)]
+pub(crate) struct RouteOutputLimits(
+    Mutex<HashMap<(String, String), Arc<swage_provider::anthropic::StatedOutputLimits>>>,
+);
+
+impl RouteOutputLimits {
+    pub(crate) fn for_endpoint(
+        &self,
+        provider: &str,
+        endpoint: &str,
+    ) -> Arc<swage_provider::anthropic::StatedOutputLimits> {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry((provider.to_owned(), endpoint.to_owned()))
+            .or_default()
+            .clone()
+    }
+}
+
 /// A gate's sender and its claim, retained until the gate settles.
 pub struct ApprovalWaiter {
     pub(crate) sender: Option<oneshot::Sender<ApprovalDecision>>,
@@ -57,10 +79,220 @@ impl ApprovalWaiter {
     }
 }
 
+/// An item on a conversation view's ordered outbound queue. Carrying
+/// subscription changes in the same FIFO as replayed and live frames ensures a
+/// `subscribe` or `unsubscribe` takes effect at its acknowledgement and never
+/// re-filters frames already queued ahead of it.
+#[derive(Debug, Clone)]
+pub(crate) enum ViewFrame {
+    Event(Box<ServerEvent>),
+    Subscribe(Vec<String>),
+    Unsubscribe(Vec<String>),
+}
+
+impl ViewFrame {
+    pub(crate) fn event(event: ServerEvent) -> Self {
+        Self::Event(Box::new(event))
+    }
+}
+
+enum SessionSender {
+    Events(mpsc::UnboundedSender<ServerEvent>),
+    View(mpsc::UnboundedSender<ViewFrame>),
+}
+
+impl SessionSender {
+    fn send(&self, event: ServerEvent) -> bool {
+        match self {
+            Self::Events(tx) => tx.send(event).is_ok(),
+            Self::View(tx) => tx.send(ViewFrame::event(event)).is_ok(),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Events(tx) => tx.is_closed(),
+            Self::View(tx) => tx.is_closed(),
+        }
+    }
+}
+
+/// A session's attached views and the turn it is running, as they were told
+/// of it.
 #[derive(Default)]
 pub(crate) struct SessionListeners {
-    senders: Vec<mpsc::UnboundedSender<ServerEvent>>,
-    turn_started: Option<ServerEvent>,
+    senders: Vec<SessionSender>,
+    running_turn: Option<RunningTurn>,
+}
+
+const DEFAULT_MAX_REPLAY_TOOL_BYTES: usize = 16 * 1024 * 1024;
+const REPLAY_TRUNCATED_NOTICE: &str =
+    "[Output omitted from live replay due to size; reload after turn completes for full result]";
+
+/// What a session's views have been sent since its running turn opened, in
+/// the order sent: what a view attached now is sent first, so that it holds
+/// the turn from its start. Consecutive pieces of text are kept as one.
+/// Every frame is retained so no text, call or question is ever dropped; only
+/// oversized tool arguments and results are compacted to a short notice once
+/// retained tool payloads reach `max_tool_bytes`.
+struct RunningTurn {
+    turn_id: Uuid,
+    frames: Vec<ServerEvent>,
+    retained_tool_bytes: usize,
+    max_tool_bytes: usize,
+}
+
+impl RunningTurn {
+    fn new(turn_id: Uuid) -> Self {
+        Self::with_tool_payload_limit(turn_id, DEFAULT_MAX_REPLAY_TOOL_BYTES)
+    }
+
+    fn with_tool_payload_limit(turn_id: Uuid, max_tool_bytes: usize) -> Self {
+        Self {
+            turn_id,
+            frames: Vec::new(),
+            retained_tool_bytes: 0,
+            max_tool_bytes,
+        }
+    }
+
+    fn keep(&mut self, event: &ServerEvent, secrets: &[String]) {
+        if let (Some(ServerEvent::Token { content: kept }), ServerEvent::Token { content }) =
+            (self.frames.last_mut(), event)
+        {
+            kept.push_str(content);
+            if !secrets.is_empty() {
+                swage_core::secret_masking::mask_record_text(kept, secrets);
+            }
+            return;
+        }
+        let mut kept_event = event.clone();
+        if let Some(mut incoming_bytes) = uncompacted_tool_payload_bytes(&kept_event) {
+            let notice_bytes = REPLAY_TRUNCATED_NOTICE.len() + 2;
+            // If the incoming payload alone exceeds the whole budget, compact it
+            // first so it does not needlessly evict earlier smaller payloads.
+            if incoming_bytes > self.max_tool_bytes && incoming_bytes > notice_bytes {
+                compact_event_for_replay(&mut kept_event);
+                incoming_bytes = notice_bytes;
+            }
+            if self.retained_tool_bytes.saturating_add(incoming_bytes) > self.max_tool_bytes {
+                for earlier in &mut self.frames {
+                    if self.retained_tool_bytes.saturating_add(incoming_bytes)
+                        <= self.max_tool_bytes
+                    {
+                        break;
+                    }
+                    if let Some(old_bytes) = uncompacted_tool_payload_bytes(earlier)
+                        && old_bytes > notice_bytes
+                    {
+                        compact_event_for_replay(earlier);
+                        self.retained_tool_bytes = self
+                            .retained_tool_bytes
+                            .saturating_sub(old_bytes)
+                            .saturating_add(notice_bytes);
+                    }
+                }
+            }
+            if self.retained_tool_bytes.saturating_add(incoming_bytes) > self.max_tool_bytes
+                && incoming_bytes > notice_bytes
+            {
+                compact_event_for_replay(&mut kept_event);
+                incoming_bytes = notice_bytes;
+            }
+            self.retained_tool_bytes = self.retained_tool_bytes.saturating_add(incoming_bytes);
+        }
+        self.frames.push(kept_event);
+    }
+
+    /// Whether `event` is this turn's closing frame. A turn that failed in
+    /// its runtime says so in an `error` frame, which names no turn and so
+    /// closes none: that turn's frames are kept until its events have all
+    /// been sent ([`AppState::finish_turn_events`]).
+    fn closed_by(&self, event: &ServerEvent) -> bool {
+        match event {
+            ServerEvent::TurnComplete { turn_id, .. }
+            | ServerEvent::OutputSchemaFailed { turn_id, .. }
+            | ServerEvent::TurnFailed { turn_id, .. }
+            | ServerEvent::TurnInterrupted { turn_id, .. }
+            | ServerEvent::Cancelled { turn_id } => *turn_id == self.turn_id,
+            _ => false,
+        }
+    }
+}
+
+fn estimate_json_bytes(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Null => 4,
+        serde_json::Value::Bool(_) => 5,
+        serde_json::Value::Number(n) => n.to_string().len(),
+        serde_json::Value::String(s) => s.len() + 2,
+        serde_json::Value::Array(items) => 2 + items.iter().map(estimate_json_bytes).sum::<usize>(),
+        serde_json::Value::Object(map) => {
+            2 + map
+                .iter()
+                .map(|(k, v)| k.len() + 4 + estimate_json_bytes(v))
+                .sum::<usize>()
+        }
+    }
+}
+
+fn uncompacted_tool_payload_bytes(event: &ServerEvent) -> Option<usize> {
+    match event {
+        ServerEvent::ToolEnd { result, .. } if result.as_str() != Some(REPLAY_TRUNCATED_NOTICE) => {
+            Some(estimate_json_bytes(result))
+        }
+        ServerEvent::ToolStart { arguments, .. }
+            if arguments.as_str() != Some(REPLAY_TRUNCATED_NOTICE) =>
+        {
+            Some(estimate_json_bytes(arguments))
+        }
+        _ => None,
+    }
+}
+
+fn compact_event_for_replay(event: &mut ServerEvent) {
+    match event {
+        ServerEvent::ToolEnd { result, .. } => {
+            *result = serde_json::Value::String(REPLAY_TRUNCATED_NOTICE.to_owned());
+        }
+        ServerEvent::ToolStart { arguments, .. } => {
+            *arguments = serde_json::Value::String(REPLAY_TRUNCATED_NOTICE.to_owned());
+        }
+        _ => {}
+    }
+}
+
+/// The two periods a view's socket is kept alive by
+/// ([`swage_protocol::client::websocket`], *Liveness*).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ViewLiveness {
+    pub(crate) heartbeat_interval: std::time::Duration,
+    pub(crate) silence_limit: std::time::Duration,
+}
+
+impl Default for ViewLiveness {
+    fn default() -> Self {
+        use swage_protocol::client::websocket::{
+            DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_SILENCE_LIMIT_MS,
+        };
+        Self {
+            heartbeat_interval: std::time::Duration::from_millis(DEFAULT_HEARTBEAT_INTERVAL_MS),
+            silence_limit: std::time::Duration::from_millis(DEFAULT_SILENCE_LIMIT_MS),
+        }
+    }
+}
+
+impl ViewLiveness {
+    /// How long the gateway hears nothing from a view before it releases
+    /// the view's hold on its conversation.
+    pub(crate) fn gateway_silence_limit(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(
+            swage_protocol::client::websocket::gateway_silence_limit_ms(
+                self.heartbeat_interval.as_millis() as u64,
+                self.silence_limit.as_millis() as u64,
+            ),
+        )
+    }
 }
 
 /// Shared application state available to all route handlers via axum's `State` extractor.
@@ -74,10 +306,14 @@ pub struct AppState {
     pub config_root: PathBuf,
     /// Serialises config file updates and their corresponding runtime snapshots.
     pub(crate) config_updates: Arc<AsyncMutex<()>>,
-    /// Whether the running providers were built while a provider's key
-    /// could not be read (`provider_keys`), so they are built again once it
-    /// reads.
-    provider_keys_unread: Arc<AtomicBool>,
+    /// What the running providers were given for their keys
+    /// (`provider_keys`), so a provider whose key now reads otherwise is
+    /// built again.
+    keys_built: Arc<std::sync::Mutex<crate::provider_keys::KeysBuilt>>,
+    /// How many times the running providers have been built again for a
+    /// key's change; a turn under way resolves its provider afresh when it
+    /// moves.
+    provider_key_changes: Arc<std::sync::atomic::AtomicU64>,
     /// The order in which providers' model listings were asked for.
     pub(crate) listing_reads: Arc<crate::settings::listing_refresh::ListingReads>,
     /// Persistent storage backend (sessions, threads, turns, messages, tool calls).
@@ -99,6 +335,8 @@ pub struct AppState {
     pub(crate) turn_ownership: Arc<crate::turn::ownership::TurnOwnership>,
     /// Which registered delegated children have had their `turn_end` hooks told.
     pub(crate) child_turn_ends: Arc<crate::turn::ChildTurnEnds>,
+    /// Deliveries of detached delegations' results, one at a time per thread.
+    pub(crate) thread_deliveries: Arc<crate::turn::ThreadDeliveries>,
     pub(crate) session_authority: Arc<crate::session_authority::SessionAuthority>,
     /// Detached workflow runs addressable by run id for cancellation.
     pub(crate) active_workflow_runs:
@@ -115,8 +353,11 @@ pub struct AppState {
     /// Set of session_ids that currently have an active WebSocket connection.
     /// Prevents duplicate connections to the same conversation.
     pub active_connections: Arc<AsyncMutex<HashSet<Uuid>>>,
-    /// Open views and the queue-start event they may need on connection.
+    /// Each session's attached views and the frames of its running turn.
     pub(crate) session_listeners: Arc<AsyncMutex<HashMap<Uuid, SessionListeners>>>,
+    /// How often a view's socket is sent a heartbeat and how long it may
+    /// stay silent.
+    pub(crate) view_liveness: ViewLiveness,
     /// Dispatch pipeline: resolves tool lookups, permission checks, rate limiting,
     /// schema validation, execution, and leak detection for every tool call.
     pub tool_dispatcher: Arc<ToolDispatcher>,
@@ -164,6 +405,8 @@ pub struct AppState {
     /// nothing. Every adapter and model listing the gateway builds is given
     /// it ([`Self::provider_call_wrapper`]).
     pub(crate) provider_calls: Option<Arc<crate::plugin::provider_wrapper::InstallCallWrapper>>,
+    /// The placement file the gateway read at startup, held for sandbox mounts.
+    pub(crate) provider_call_placement_file: Option<Arc<swage_sandbox::HeldFile>>,
     /// The turn graph's revisions and the one that serves.
     pub turn_graph: Arc<crate::turn_graph::TurnGraphService>,
     /// The count of changes to what sandbox policies are derived from.
@@ -208,6 +451,7 @@ pub struct AppState {
     pub runtime_config: Arc<RwLock<ResolvedConfig>>,
     /// Hot-swapped provider catalogue used by new turns.
     pub runtime_provider: Arc<RwLock<Arc<dyn LlmProvider>>>,
+    route_output_limits: Arc<RwLock<Arc<RouteOutputLimits>>>,
     /// Hot-swapped base tool dispatcher used to build new turn dispatchers.
     pub runtime_tool_dispatcher: Arc<RwLock<Arc<ToolDispatcher>>>,
     /// One long-lived Codex App Server, started lazily by sign-in, discovery,
@@ -382,7 +626,8 @@ impl AppState {
             test_root: None,
             config_root,
             config_updates: Arc::new(AsyncMutex::new(())),
-            provider_keys_unread: Arc::default(),
+            keys_built: Arc::default(),
+            provider_key_changes: Arc::default(),
             listing_reads: Arc::default(),
             storage: storage.clone(),
             topic_store,
@@ -395,12 +640,14 @@ impl AppState {
             turn_event_deliveries: Arc::new(AsyncMutex::new(HashMap::new())),
             turn_ownership: Arc::default(),
             child_turn_ends: Arc::default(),
+            thread_deliveries: Arc::default(),
             session_authority: Arc::default(),
             active_workflow_runs: Arc::new(AsyncMutex::new(HashMap::new())),
             workflow_shutdown: CancellationToken::new(),
             active_workflow_workers: Arc::new(Mutex::new(HashMap::new())),
             active_connections: Arc::new(AsyncMutex::new(HashSet::new())),
             session_listeners: Arc::new(AsyncMutex::new(HashMap::new())),
+            view_liveness: ViewLiveness::default(),
             tool_dispatcher: tool_dispatcher.clone(),
             activity_tracker: Arc::new(ActivityTracker::new()),
             broadcast,
@@ -412,6 +659,7 @@ impl AppState {
             plugin_invocations: Default::default(),
             plugins,
             provider_calls: None,
+            provider_call_placement_file: None,
             turn_graph,
             sandbox_grants: crate::turn::SandboxGrants::default(),
             channel_routes: Arc::new(AsyncMutex::new(HashMap::new())),
@@ -431,6 +679,7 @@ impl AppState {
             page_token: Arc::new(crate::page_token::PageToken::generate()),
             runtime_config: Arc::new(RwLock::new(config)),
             runtime_provider: Arc::new(RwLock::new(provider)),
+            route_output_limits: Arc::default(),
             runtime_tool_dispatcher: Arc::new(RwLock::new(tool_dispatcher)),
             browser_runtime,
             codex_supervisor,
@@ -489,55 +738,120 @@ impl AppState {
         self.restart_required.load(Ordering::SeqCst)
     }
 
-    /// Register a connection's event channel as a listener on a session, so
-    /// turns the connection did not start still reach it.
-    pub async fn listen_to_session(
+    /// Register a test's channel to hear what the session's views are sent
+    /// from now on, without attaching it as a view.
+    #[cfg(test)]
+    pub(crate) async fn listen_to_session(
         &self,
         session_id: Uuid,
         sender: mpsc::UnboundedSender<ServerEvent>,
     ) {
         let mut listeners = self.session_listeners.lock().await;
+        listeners
+            .entry(session_id)
+            .or_default()
+            .senders
+            .push(SessionSender::Events(sender));
+    }
+
+    /// Attach a view to a session: tell it that it holds the conversation
+    /// and on what terms, send it the running turn from its start, and
+    /// register its channel for what follows. One lock covers all three, so
+    /// every frame of the turn reaches the view either inside the replay or
+    /// after it. `channels` are the channels in force on the view's socket.
+    pub async fn attach_view(
+        &self,
+        session_id: Uuid,
+        sender: mpsc::UnboundedSender<ServerEvent>,
+        channels: Vec<String>,
+    ) {
+        self.attach_session_sender(session_id, SessionSender::Events(sender), channels)
+            .await;
+    }
+
+    /// Same as [`Self::attach_view`] for a WebSocket connection whose outbound
+    /// FIFO also carries subscription changes behind already-queued frames.
+    pub(crate) async fn attach_view_channel(
+        &self,
+        session_id: Uuid,
+        sender: mpsc::UnboundedSender<ViewFrame>,
+        channels: Vec<String>,
+    ) {
+        self.attach_session_sender(session_id, SessionSender::View(sender), channels)
+            .await;
+    }
+
+    async fn attach_session_sender(
+        &self,
+        session_id: Uuid,
+        sender: SessionSender,
+        channels: Vec<String>,
+    ) {
+        let mut listeners = self.session_listeners.lock().await;
         let session = listeners.entry(session_id).or_default();
-        if let Some(event) = &session.turn_started {
-            let _ = sender.send(event.clone());
+        let running = session.running_turn.as_ref();
+        let _ = sender.send(ServerEvent::Attached {
+            channels,
+            heartbeat_interval_ms: self.view_liveness.heartbeat_interval.as_millis() as u64,
+            silence_limit_ms: self.view_liveness.silence_limit.as_millis() as u64,
+            running_turn_id: running.map(|turn| turn.turn_id),
+        });
+        if let Some(turn) = running {
+            let turn_id = turn.turn_id;
+            let _ = sender.send(ServerEvent::TurnReplayStarted { turn_id });
+            for frame in &turn.frames {
+                let _ = sender.send(frame.clone());
+            }
+            let _ = sender.send(ServerEvent::TurnReplayEnded { turn_id });
         }
         session.senders.push(sender);
     }
 
-    /// Deliver an event to every connection open on the session. Keep the
-    /// turn start and listener registration under one lock so a reconnecting
-    /// view can identify its request before it receives live output.
+    /// Deliver an event to every view attached to the session, and keep it
+    /// with the running turn's frames while a turn runs. Events are masked
+    /// against the registered secret values before being retained so that
+    /// rotating or revoking a secret mid-turn cannot expose a value that the
+    /// original socket masked. The same lock covers a view's attachment, so a
+    /// view attached while the turn runs is sent each of its frames once.
     pub async fn send_to_session(&self, session_id: Uuid, event: &ServerEvent) {
+        let event =
+            crate::answer_masking::mask_server_event(self.storage.as_ref(), event.clone()).await;
+        let secrets = self.storage.registered_secret_values().current();
         let mut listeners = self.session_listeners.lock().await;
         let session = listeners.entry(session_id).or_default();
-        match event {
-            ServerEvent::QueueDrained { .. } | ServerEvent::TurnStarted { .. } => {
-                session.turn_started = Some(event.clone());
+        if let ServerEvent::QueueRestored { inputs, .. } = &event {
+            for input in inputs {
+                self.turn_followers.requeued(input.id);
             }
-            ServerEvent::TurnComplete { .. }
-            | ServerEvent::OutputSchemaFailed { .. }
-            | ServerEvent::Error { .. }
-            | ServerEvent::TurnFailed { .. }
-            | ServerEvent::TurnInterrupted { .. }
-            | ServerEvent::Cancelled { .. } => session.turn_started = None,
-            _ => {}
         }
-        session
-            .senders
-            .retain(|sender| sender.send(event.clone()).is_ok());
-        if session.senders.is_empty() && session.turn_started.is_none() {
+        if let ServerEvent::QueueDrained { turn_id, .. }
+        | ServerEvent::TurnStarted { turn_id, .. } = &event
+        {
+            session.running_turn = Some(RunningTurn::new(*turn_id));
+        }
+        if let Some(turn) = &mut session.running_turn {
+            if turn.closed_by(&event) {
+                session.running_turn = None;
+            } else {
+                turn.keep(&event, &secrets);
+            }
+        }
+        session.senders.retain(|sender| sender.send(event.clone()));
+        if session.senders.is_empty() && session.running_turn.is_none() {
             listeners.remove(&session_id);
         }
     }
 
+    /// The turn has sent its last event: its frames are kept no longer.
     pub(crate) async fn finish_turn_events(&self, session_id: Uuid, turn_id: Uuid) {
         let mut listeners = self.session_listeners.lock().await;
         if let Some(session) = listeners.get_mut(&session_id)
-            && matches!(session.turn_started,
-                Some(ServerEvent::QueueDrained { turn_id: active, .. }
-                    | ServerEvent::TurnStarted { turn_id: active, .. }) if active == turn_id)
+            && session
+                .running_turn
+                .as_ref()
+                .is_some_and(|turn| turn.turn_id == turn_id)
         {
-            session.turn_started = None;
+            session.running_turn = None;
             session.senders.retain(|sender| !sender.is_closed());
             if session.senders.is_empty() {
                 listeners.remove(&session_id);
@@ -586,11 +900,7 @@ impl AppState {
         &mut self,
         wrapper: Arc<crate::plugin::provider_wrapper::InstallCallWrapper>,
     ) {
-        wrapper.serve_from(
-            Arc::clone(&self.plugins),
-            Arc::clone(&self.storage),
-            self.plugin_invocations.clone(),
-        );
+        wrapper.serve_from(self);
         self.provider_calls = Some(wrapper);
     }
 
@@ -634,10 +944,7 @@ impl AppState {
             .runtime_config
             .write()
             .unwrap_or_else(|error| error.into_inner()) = config;
-        *self
-            .runtime_provider
-            .write()
-            .unwrap_or_else(|error| error.into_inner()) = provider;
+        self.replace_provider(provider);
         *self
             .runtime_tool_dispatcher
             .write()
@@ -646,22 +953,70 @@ impl AppState {
         self.clear_restart_required();
     }
 
-    /// Record whether the providers just installed were built while a
-    /// provider's key could not be read.
-    pub(crate) fn note_provider_keys_unread(&self, unread: bool) {
-        self.provider_keys_unread.store(unread, Ordering::Release);
+    /// Record what the chat providers just installed were given for their
+    /// keys, by provider id.
+    pub(crate) fn note_chat_keys_built(
+        &self,
+        chat: std::collections::HashMap<String, crate::provider_keys::BuiltKey>,
+    ) {
+        self.keys_built
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .chat = chat;
     }
 
-    /// Whether the running providers were built while a provider's key
-    /// could not be read.
-    pub(crate) fn provider_keys_unread(&self) -> bool {
-        self.provider_keys_unread.load(Ordering::Acquire)
+    /// Record what the voice provider just installed was given for its key,
+    /// with the provider whose key it is.
+    pub(crate) fn note_voice_key_built(
+        &self,
+        voice: Option<(String, crate::provider_keys::BuiltKey)>,
+    ) {
+        self.keys_built
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .voice = voice;
+    }
+
+    /// What the running providers were given for their keys.
+    pub(crate) fn keys_built(&self) -> crate::provider_keys::KeysBuilt {
+        self.keys_built
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Note that a provider key has changed, so each turn under way
+    /// resolves its provider afresh for its next model call.
+    pub(crate) fn note_provider_keys_changed(&self) {
+        self.provider_key_changes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// How many provider key changes have been noted.
+    pub(crate) fn provider_key_changes(&self) -> u64 {
+        self.provider_key_changes.load(Ordering::Acquire)
+    }
+
+    /// The count of provider key changes, shared, for a provider handle to
+    /// follow.
+    pub(crate) fn provider_key_change_counter(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        Arc::clone(&self.provider_key_changes)
+    }
+
+    pub(crate) fn route_output_limits(&self) -> Arc<RouteOutputLimits> {
+        self.route_output_limits
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     /// Swap the live provider alone — once installed plugins have loaded
     /// and can serve the provider entries they speak for — leaving the
     /// configuration and tool dispatcher as they are.
     pub fn replace_provider(&self, provider: Arc<dyn LlmProvider>) {
+        *self
+            .route_output_limits
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Arc::default();
         *self
             .runtime_provider
             .write()
@@ -913,6 +1268,98 @@ mod tests {
             None,
         );
         assert!(state.approval_channels.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn running_turn_bounds_tool_payloads_without_dropping_frames() {
+        let mut turn = RunningTurn::with_tool_payload_limit(Uuid::new_v4(), 512);
+        let first_payload = "a".repeat(380);
+        turn.keep(
+            &ServerEvent::ToolEnd {
+                admitted_as: None,
+                execution: None,
+                call_id: "call-1".into(),
+                tool: "shell".into(),
+                result: serde_json::json!({ "output": first_payload }),
+                status: "success".into(),
+                duration_ms: 1,
+                truncated: false,
+                total_bytes: None,
+                parent_call_id: None,
+            },
+            &[],
+        );
+        // Tokens and later frames are never dropped even after a large tool result.
+        turn.keep(
+            &ServerEvent::Token {
+                content: "First ".into(),
+            },
+            &[],
+        );
+        turn.keep(
+            &ServerEvent::Token {
+                content: "passage.".into(),
+            },
+            &[],
+        );
+        turn.keep(
+            &ServerEvent::ToolStart {
+                call_id: "call-2".into(),
+                tool: "shell".into(),
+                arguments: serde_json::json!({ "cmd": "b".repeat(250) }),
+                parent_call_id: None,
+                summary: None,
+            },
+            &[],
+        );
+        // Oversized single tool result is compacted immediately while preserving the frame.
+        turn.keep(
+            &ServerEvent::ToolEnd {
+                admitted_as: None,
+                execution: None,
+                call_id: "call-2".into(),
+                tool: "shell".into(),
+                result: serde_json::json!({ "output": "c".repeat(4_096) }),
+                status: "success".into(),
+                duration_ms: 2,
+                truncated: false,
+                total_bytes: None,
+                parent_call_id: None,
+            },
+            &[],
+        );
+        turn.keep(
+            &ServerEvent::Token {
+                content: "After.".into(),
+            },
+            &[],
+        );
+
+        assert!(turn.retained_tool_bytes <= 512);
+        assert_eq!(turn.frames.len(), 5);
+        assert!(matches!(
+            &turn.frames[0],
+            ServerEvent::ToolEnd { call_id, result, .. }
+                if call_id == "call-1" && result == REPLAY_TRUNCATED_NOTICE
+        ));
+        assert!(matches!(
+            &turn.frames[1],
+            ServerEvent::Token { content } if content == "First passage."
+        ));
+        assert!(matches!(
+            &turn.frames[2],
+            ServerEvent::ToolStart { call_id, arguments, .. }
+                if call_id == "call-2" && arguments["cmd"].as_str().is_some()
+        ));
+        assert!(matches!(
+            &turn.frames[3],
+            ServerEvent::ToolEnd { call_id, result, .. }
+                if call_id == "call-2" && result == REPLAY_TRUNCATED_NOTICE
+        ));
+        assert!(matches!(
+            &turn.frames[4],
+            ServerEvent::Token { content } if content == "After."
+        ));
     }
 }
 

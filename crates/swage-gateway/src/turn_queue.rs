@@ -1163,7 +1163,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_listener_joining_after_a_rejected_approval_receives_the_active_queue_start() {
+    async fn a_view_attached_after_a_rejected_approval_is_sent_the_running_turn_s_opening() {
         let (state, session_id) = make_state_with_session(vec![]).await;
         let turn_id = Uuid::new_v4();
         let thread_id = Uuid::new_v4();
@@ -1188,12 +1188,24 @@ mod tests {
             )
             .await;
 
-        let (listener, mut events) = mpsc::unbounded_channel();
-        state.listen_to_session(session_id, listener).await;
+        let (view, mut events) = mpsc::unbounded_channel();
+        state.attach_view(session_id, view, Vec::new()).await;
+        assert!(matches!(
+            events.try_recv(),
+            Ok(ServerEvent::Attached { running_turn_id: Some(running), .. }) if running == turn_id
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(ServerEvent::TurnReplayStarted { turn_id: turn }) if turn == turn_id
+        ));
         assert!(matches!(
             events.try_recv(),
             Ok(ServerEvent::QueueDrained { turn_id: turn, thread_id: thread, .. })
                 if turn == turn_id && thread == thread_id
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(ServerEvent::ApprovalExpired { .. })
         ));
     }
 
@@ -1248,8 +1260,16 @@ mod tests {
                 break turn_id;
             }
         };
-        let (late_listener, mut late_events) = mpsc::unbounded_channel();
-        state.listen_to_session(session_id, late_listener).await;
+        let (late_view, mut late_events) = mpsc::unbounded_channel();
+        state.attach_view(session_id, late_view, Vec::new()).await;
+        assert!(matches!(
+            late_events.try_recv(),
+            Ok(ServerEvent::Attached { running_turn_id: Some(running), .. }) if running == first_turn
+        ));
+        assert!(matches!(
+            late_events.try_recv(),
+            Ok(ServerEvent::TurnReplayStarted { turn_id }) if turn_id == first_turn
+        ));
         assert!(matches!(
             late_events.try_recv(),
             Ok(ServerEvent::QueueDrained { turn_id, thread_id, .. })
@@ -1406,6 +1426,7 @@ mod tests {
             session_id,
             failing.id,
             TurnState::Failed,
+            None,
         )
         .await
         .unwrap();

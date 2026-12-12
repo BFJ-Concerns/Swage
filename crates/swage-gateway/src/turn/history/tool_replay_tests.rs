@@ -1626,7 +1626,9 @@ async fn later_replay_keeps_recovered_content() {
         .as_array()
         .unwrap()
         .iter()
-        .flat_map(|message| message["tool_calls"].as_array().unwrap())
+        .flat_map(|message| message["parts"].as_array().unwrap())
+        .filter(|part| part["type"] == "tool_call")
+        .map(|part| &part["call"])
         .find(|call| call["call_id"] == "recovered")
         .unwrap();
     assert_eq!(
@@ -1645,7 +1647,9 @@ async fn conversation_evidence_marks_a_replayed_preview() {
         .as_array()
         .unwrap()
         .iter()
-        .flat_map(|message| message["tool_calls"].as_array().unwrap())
+        .flat_map(|message| message["parts"].as_array().unwrap())
+        .filter(|part| part["type"] == "tool_call")
+        .map(|part| &part["call"])
         .find(|call| call["call_id"] == "c1")
         .unwrap();
     assert_eq!(

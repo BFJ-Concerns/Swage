@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, tick, unmount } from "svelte";
 import SkillsPanel from "../components/SkillsPanel.svelte";
@@ -8,6 +9,13 @@ type MountedComponent = ReturnType<typeof mount>;
 
 function skill(name: string, overrides: Partial<SkillItem> = {}): SkillItem {
   return { id: null, name, display_name: null, description: "", level: "global", tools: [], always_active: false, shipped: false, ...overrides };
+}
+
+function detailFacts(detail: HTMLElement | null) {
+  return Array.from(detail?.querySelectorAll("dt") ?? [], (term) => [
+    term.textContent,
+    term.nextElementSibling?.textContent,
+  ]);
 }
 
 describe("SkillsPanel", () => {
@@ -26,10 +34,9 @@ describe("SkillsPanel", () => {
     component = mount(SkillsPanel, { target: document.body, props: { topicId: "topic-1" } });
     await tick();
 
-    expect(document.body.textContent).toContain("Loading skills");
+    expect(document.querySelector('[role="status"]')?.textContent).toBe("Loading skills…");
     rejectRequest?.(new Error("catalogue unavailable"));
-    await vi.waitFor(() => expect(document.querySelector('[role="alert"]')).not.toBeNull());
-    expect(document.querySelector('[role="alert"]')?.textContent).toContain("catalogue unavailable");
+    await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent).toBe("catalogue unavailable"));
   });
 
   it("lists resolved skills, shows shipped detail, and performs no mutation", async () => {
@@ -37,34 +44,49 @@ describe("SkillsPanel", () => {
     const selected = skill("notes", { display_name: "Notes", description: "Maintain project notes.", tools: ["file_write"] });
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ skills: [shipped, selected] }), { status: 200 }));
     component = mount(SkillsPanel, { target: document.body, props: { topicId: "topic id/1" } });
-    await vi.waitFor(() => expect(document.body.textContent).toContain("Research"));
+    const catalogue = document.querySelector('section[aria-label="Resolved skills"]');
+    await vi.waitFor(() => expect(catalogue?.querySelectorAll("button")).toHaveLength(2));
 
     expect(fetchSpy).toHaveBeenCalledWith("/api/skills?topic_id=topic%20id%2F1", { method: "GET" });
-    const research = Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.includes("Research"));
-    const notes = Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.includes("Notes"));
-    expect(research?.querySelector(".shipped")?.textContent).toBe("Shipped");
-    expect(notes?.querySelector(".shipped")).toBeNull();
-    flushSync(() => research?.click());
-    const shippedDetail = document.querySelector('[aria-label="Research details"]');
-    expect(Array.from(shippedDetail?.querySelectorAll("dd") ?? [], (value) => value.textContent))
-      .toEqual(expect.arrayContaining(["This topic", "Always active"]));
-    expect(shippedDetail?.textContent).toContain("Shipped with Swage");
-    expect(shippedDetail?.querySelector(".shipped")?.textContent).toBe("Shipped");
+    const [research, notes] = catalogue?.querySelectorAll("button") ?? [];
+    expect(research).toHaveAccessibleName("Research This topic· Shipped with Swage Gather primary sources.");
+    expect(notes).toHaveAccessibleName("Notes Every topic Maintain project notes.");
+    expect(research).toHaveAttribute("aria-pressed", "true");
+    expect(notes).toHaveAttribute("aria-pressed", "false");
+    const shippedDetail = document.querySelector<HTMLElement>('article[aria-label="Research details"]');
+    expect(shippedDetail).toHaveAccessibleName("Research details");
+    expect(Array.from(shippedDetail?.querySelector("header")?.children ?? [], (child) => child.textContent))
+      .toContain("Shipped");
+    expect(detailFacts(shippedDetail)).toEqual(expect.arrayContaining([
+      ["Applies to", "This topic"],
+      ["When it loads", "In every turn"],
+      ["Where it comes from", "Shipped with Swage"],
+    ]));
     flushSync(() => notes?.click());
-    const detail = document.querySelector('[aria-label="Notes details"]');
-    expect(detail?.textContent).toContain("Maintain project notes.");
-    expect(detail?.textContent).toContain("file_write");
-    expect(Array.from(detail?.querySelectorAll("dd") ?? [], (value) => value.textContent))
-      .toEqual(expect.arrayContaining(["Global", "Available on invocation"]));
-    expect(detail?.textContent).toContain("Operator-defined");
+    expect(research).toHaveAttribute("aria-pressed", "false");
+    expect(notes).toHaveAttribute("aria-pressed", "true");
+    const detail = document.querySelector<HTMLElement>('article[aria-label="Notes details"]');
+    expect(detail).toHaveAccessibleName("Notes details");
+    expect(detailFacts(detail)).toEqual(expect.arrayContaining([
+      ["What it is for", "Maintain project notes."],
+      ["Tools", "file_write"],
+      ["Applies to", "Every topic"],
+      ["When it loads", "When a task calls for it"],
+      ["Where it comes from", "Added on this install"],
+    ]));
     expect(detail?.querySelector("button, input, select, textarea")).toBeNull();
     expect(detail?.textContent).not.toContain("variant");
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("shows an empty result without a selected detail", async () => {
+  it.each([
+    { topicId: "topic-1", message: "No skills are available for this topic." },
+    { topicId: null, message: "No skills are available for sessions without a topic." },
+  ])("shows an empty result without a selected detail ($message)", async ({ topicId, message }) => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ skills: [] }), { status: 200 }));
-    component = mount(SkillsPanel, { target: document.body, props: { topicId: "topic-1" } });
-    await vi.waitFor(() => expect(document.body.textContent).toContain("No skills are available"));
+    component = mount(SkillsPanel, { target: document.body, props: { topicId } });
+    const catalogue = document.querySelector('section[aria-label="Resolved skills"]');
+    await vi.waitFor(() => expect(catalogue?.textContent?.trim()).toBe(message));
 
     expect(document.querySelector("article")).toBeNull();
   });

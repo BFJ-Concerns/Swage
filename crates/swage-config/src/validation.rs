@@ -133,17 +133,16 @@ fn validate_declared_section(
     problems
 }
 
-/// A diagnosis model may name either a catalogue entry or one of its aliases.
-/// Where `name` is not the key or an alias of a row of the owner's, the
-/// readings of it as a listing key, when more than one configured provider
-/// could have written it: `local/sub/alpha` is `local`'s `sub/alpha` or
-/// `local/sub`'s `alpha`. Which provider's listing names it then decides
-/// the model, so such a name is refused whatever the listings hold.
+/// A listing key that two providers could write requires a row at that
+/// exact key. Otherwise a listing can change which model the key resolves
+/// to, even when an unrelated model has the same name as an alias.
 pub fn ambiguous_listing_name(name: &str, config: &ResolvedConfig) -> Option<String> {
-    let owners_row = config.models.every_row().any(|(key, row)| {
-        !row.from_listing && (key == name || row.aliases.iter().any(|alias| alias == name))
-    });
-    if name.is_empty() || owners_row {
+    let exact = config
+        .models
+        .entries
+        .get(name)
+        .or_else(|| config.models.withheld.get(name));
+    if name.is_empty() || exact.is_some_and(|row| !row.from_listing) {
         return None;
     }
     let readings = crate::model_listing::listing_key_readings(name, &config.providers);
@@ -161,6 +160,33 @@ pub fn model_catalogue_contains(catalogue: &crate::model::ModelCatalogConfig, na
         .entries
         .iter()
         .any(|(id, entry)| id == name || entry.aliases.iter().any(|alias| alias == name))
+}
+
+/// An owner can switch off an exact model key or an alias of a model. A
+/// listing key the catalogue remembers keeps referring to the listed model
+/// when it disappears, even if an unrelated withheld row uses it as an alias.
+pub fn diagnosis_model_is_switched_off(config: &ResolvedConfig, name: &str) -> bool {
+    if model_catalogue_contains(&config.models, name) {
+        return false;
+    }
+    if config.models.withheld.contains_key(name) {
+        return true;
+    }
+    let listed = crate::model_listing::listing_key_readings(name, &config.providers)
+        .into_iter()
+        .any(|(id, model)| {
+            config
+                .models
+                .listings
+                .for_provider(id, &config.providers.entries[id])
+                .is_some_and(|listing| listing.models.contains_key(model))
+        });
+    !listed
+        && config
+            .models
+            .withheld
+            .values()
+            .any(|row| row.aliases.iter().any(|alias| alias == name))
 }
 
 // ---------------------------------------------------------------------------
@@ -889,12 +915,9 @@ pub fn validate_resolved_catalog_references(
         // reader: a listing changes with nobody acting, and the
         // configuration must still load and follow it. A model the owner
         // switched off is refused, as the default's is.
-        let switched_off = model.as_ref().filter(|model| {
-            !model_catalogue_contains(&config.models, model)
-                && config.models.withheld.iter().any(|(id, entry)| {
-                    id == *model || entry.aliases.iter().any(|alias| alias == *model)
-                })
-        });
+        let switched_off = model
+            .as_ref()
+            .filter(|model| diagnosis_model_is_switched_off(config, model));
         if let Some(name) = model
             && let Some(readings) = ambiguous_listing_name(name, config)
         {

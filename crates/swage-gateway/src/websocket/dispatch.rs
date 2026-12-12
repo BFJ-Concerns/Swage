@@ -47,6 +47,56 @@ pub(crate) async fn discover_available_for_session(
     .map_err(|error| format!("skill discovery failed for session {session_id}: {error}"))
 }
 
+/// Resolve and activate a skill named at the head of a submitted message.
+pub(crate) async fn activate_message_skill(
+    state: &AppState,
+    session_id: Uuid,
+    content: &str,
+) -> Result<Option<(crate::skill::SkillActivationResult, String, Option<String>)>, (String, String)>
+{
+    use crate::skill::{SkillError, SkillManager, SlashCommandResult};
+    use swage_context::tokeniser::TiktokenTokeniser;
+
+    let SlashCommandResult::SkillActivation {
+        skill_name,
+        remaining_text,
+    } = crate::skill::parse_slash_command(content)
+    else {
+        return Ok(None);
+    };
+    let available = discover_available_for_session(state, session_id)
+        .await
+        .map_err(|message| (error_codes::INTERNAL_ERROR.to_owned(), message))?;
+    if !available.iter().any(|skill| skill.name == skill_name) {
+        return Ok(None);
+    }
+
+    let config = state.active_config();
+    let tokeniser = TiktokenTokeniser::new(config.default_model_id());
+    let result = SkillManager::activate(
+        session_id,
+        &skill_name,
+        &available,
+        state.storage.as_ref(),
+        &tokeniser,
+    )
+    .await
+    .map_err(|error| match error {
+        SkillError::NotFound(name) => (
+            error_codes::SKILL_NOT_FOUND.to_owned(),
+            format!("skill '{name}' not found"),
+        ),
+        error => {
+            tracing::warn!(%session_id, skill = %skill_name, ?error, "skill activation failed");
+            (
+                error_codes::INTERNAL_ERROR.to_owned(),
+                "skill activation failed".into(),
+            )
+        }
+    })?;
+    Ok(Some((result, skill_name, remaining_text)))
+}
+
 #[cfg(test)]
 fn skill_root_for_session(session_id: Uuid) -> Option<std::path::PathBuf> {
     crate::skill::TEST_SKILL_ROOTS
@@ -135,6 +185,41 @@ async fn submit_person_turn(
     }
 }
 
+/// Dispatch a client frame arriving on a live conversation WebSocket.
+/// Subscription changes are enqueued on `view_tx` as [`crate::state::ViewFrame`]
+/// items so they take effect in FIFO order at their acknowledgement rather than
+/// re-filtering frames already queued ahead of them.
+pub(crate) async fn dispatch_client_message_on_view(
+    text: &str,
+    state: &AppState,
+    session_id: Uuid,
+    view_tx: mpsc::UnboundedSender<crate::state::ViewFrame>,
+) {
+    match serde_json::from_str::<ClientEvent>(text) {
+        Ok(ClientEvent::Subscribe { channels }) => {
+            let _ = view_tx.send(crate::state::ViewFrame::Subscribe(channels));
+            return;
+        }
+        Ok(ClientEvent::Unsubscribe { channels }) => {
+            let _ = view_tx.send(crate::state::ViewFrame::Unsubscribe(channels));
+            return;
+        }
+        _ => {}
+    }
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let forward = view_tx.clone();
+    let bridge = tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            if forward.send(crate::state::ViewFrame::event(event)).is_err() {
+                break;
+            }
+        }
+    });
+    let unused_subscription = Arc::new(Mutex::new(SubscriptionState::new(false)));
+    dispatch_client_message(text, state, session_id, tx, unused_subscription).await;
+    let _ = bridge.await;
+}
+
 pub(crate) async fn dispatch_client_message(
     text: &str,
     state: &AppState,
@@ -142,7 +227,7 @@ pub(crate) async fn dispatch_client_message(
     tx: mpsc::UnboundedSender<ServerEvent>,
     subscription: Arc<Mutex<SubscriptionState>>,
 ) {
-    use crate::skill::{SkillActivationResult, SkillError, SkillManager, SlashCommandResult};
+    use crate::skill::{SkillActivationResult, SkillError, SkillManager};
     use swage_context::tokeniser::TiktokenTokeniser;
 
     let event = match serde_json::from_str::<ClientEvent>(text) {
@@ -175,116 +260,43 @@ pub(crate) async fn dispatch_client_message(
         } => {
             let model_choice = normalise_selected_model_id(selected_model_id);
 
-            // Check for a slash command before deciding whether to spawn a turn.
-            match crate::skill::parse_slash_command(&content) {
-                SlashCommandResult::SkillActivation {
-                    skill_name,
-                    remaining_text,
-                } => {
-                    let available = match discover_available_for_session(state, session_id).await {
-                        Ok(available) => available,
-                        Err(message) => {
-                            tracing::warn!(%session_id, %message, "skill discovery failed");
-                            let _ = tx.send(ServerEvent::Error {
-                                code: error_codes::INTERNAL_ERROR.to_string(),
-                                message,
-                            });
-                            return;
+            let content = match activate_message_skill(state, session_id, &content).await {
+                Ok(Some((activation, skill_name, remaining))) => {
+                    let event = match activation {
+                        SkillActivationResult::Activated {
+                            name,
+                            display_name,
+                            description,
+                            token_count,
+                        } => ServerEvent::SkillActivated {
+                            name,
+                            display_name,
+                            description,
+                            token_count,
+                        },
+                        SkillActivationResult::AlreadyActive => {
+                            ServerEvent::SkillAlreadyActive { name: skill_name }
                         }
                     };
-                    let is_known = available.iter().any(|s| s.name == skill_name);
-
-                    if is_known {
-                        // Activate the skill and forward any trailing text as a turn.
-                        let config = state.active_config();
-                        let tok = TiktokenTokeniser::new(config.default_model_id());
-                        match SkillManager::activate(
-                            session_id,
-                            &skill_name,
-                            &available,
-                            state.storage.as_ref(),
-                            &tok,
-                        )
-                        .await
-                        {
-                            Ok(SkillActivationResult::Activated {
-                                name,
-                                display_name,
-                                description,
-                                token_count,
-                            }) => {
-                                let _ = tx.send(ServerEvent::SkillActivated {
-                                    name,
-                                    display_name,
-                                    description,
-                                    token_count,
-                                });
-                            }
-                            Ok(SkillActivationResult::AlreadyActive) => {
-                                let _ = tx.send(ServerEvent::SkillAlreadyActive {
-                                    name: skill_name.clone(),
-                                });
-                            }
-                            Err(SkillError::NotFound(n)) => {
-                                tracing::warn!(%session_id, skill = %skill_name, "slash command skill not found");
-                                let _ = tx.send(ServerEvent::Error {
-                                    code: error_codes::SKILL_NOT_FOUND.to_string(),
-                                    message: format!("skill '{n}' not found"),
-                                });
-                                return;
-                            }
-                            Err(e) => {
-                                tracing::warn!(%session_id, skill = %skill_name, error = ?e, "slash command skill activation failed");
-                                let _ = tx.send(ServerEvent::Error {
-                                    code: error_codes::INTERNAL_ERROR.to_string(),
-                                    message: "skill activation failed".to_string(),
-                                });
-                                return;
-                            }
-                        }
-
-                        // Start a turn after activation. Trailing text remains the user message;
-                        // a bare command is itself the message so it is persisted and settles
-                        // through the same terminal event path as every other submission.
-                        let turn_content = remaining_text.unwrap_or(content);
-                        submit_person_turn(
-                            state,
-                            session_id,
-                            thread_id,
-                            turn::TurnInput::with_attachments(turn_content, attachments)
-                                .with_client_id(client_id)
-                                .with_model_choice(model_choice.clone()),
-                            tx.clone(),
-                        )
-                        .await;
-                    } else {
-                        // Unknown skill — pass the original message through unchanged.
-                        submit_person_turn(
-                            state,
-                            session_id,
-                            thread_id,
-                            turn::TurnInput::with_attachments(content, attachments)
-                                .with_client_id(client_id)
-                                .with_model_choice(model_choice.clone()),
-                            tx.clone(),
-                        )
-                        .await;
-                    }
+                    let _ = tx.send(event);
+                    remaining.unwrap_or(content)
                 }
-                SlashCommandResult::NotACommand => {
-                    // Regular message — spawn the turn as normal.
-                    submit_person_turn(
-                        state,
-                        session_id,
-                        thread_id,
-                        turn::TurnInput::with_attachments(content, attachments)
-                            .with_client_id(client_id)
-                            .with_model_choice(model_choice.clone()),
-                        tx.clone(),
-                    )
-                    .await;
+                Ok(None) => content,
+                Err((code, message)) => {
+                    let _ = tx.send(ServerEvent::Error { code, message });
+                    return;
                 }
-            }
+            };
+            submit_person_turn(
+                state,
+                session_id,
+                thread_id,
+                turn::TurnInput::with_attachments(content, attachments)
+                    .with_client_id(client_id)
+                    .with_model_choice(model_choice),
+                tx.clone(),
+            )
+            .await;
         }
 
         ClientEvent::ActivateSkill { name } => {
@@ -477,6 +489,10 @@ pub(crate) async fn dispatch_client_message(
                 reason,
             });
         }
+
+        // The view's answer to the gateway's heartbeat asks for nothing:
+        // being heard is its whole effect.
+        ClientEvent::Heartbeat => {}
     }
 }
 

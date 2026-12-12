@@ -80,6 +80,102 @@ function toolResponse(response, id, name, input, text) {
   response.end();
 }
 
+// A reply that says something and then calls a tool, as a model narrating
+// its work does: the text arrives in pieces, the call after it.
+async function narratedToolResponse(response, chunks, pause, id, name, input) {
+  startTextResponse(response);
+  for (const text of chunks) {
+    event(response, "content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } });
+    await delay(pause);
+  }
+  event(response, "content_block_stop", { type: "content_block_stop", index: 0 });
+  event(response, "content_block_start", { type: "content_block_start", index: 1, content_block: { type: "tool_use", id, name, input: {} } });
+  event(response, "content_block_delta", { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: JSON.stringify(input) } });
+  event(response, "content_block_stop", { type: "content_block_stop", index: 1 });
+  event(response, "message_delta", { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: chunks.length } });
+  event(response, "message_stop", { type: "message_stop" });
+  response.end();
+}
+
+/** Whether the request carries the result of the call with this id. */
+function hasToolResult(messages, id) {
+  return messages.some((message) => Array.isArray(message.content)
+    && message.content.some((block) => block.type === "tool_result" && block.tool_use_id === id));
+}
+
+// A turn of three rounds, text and a call in each of the first two: the
+// order they arrive in is the order a view must show. When `gateId` is given,
+// round three writes `narrate-<gateId>-ready` and waits for `narrate-<gateId>`
+// before sending the closing passage so a test can verify the live replay of
+// rounds one and two before the turn completes.
+async function narratedRounds(response, messages, pause, gateId) {
+  if (hasToolResult(messages, "narrated-second")) {
+    if (gateId && process.env.SWAGE_E2E_PROVIDER_REQUESTS) {
+      const dir = dirname(process.env.SWAGE_E2E_PROVIDER_REQUESTS);
+      const ready = join(dir, `narrate-${gateId}-ready`);
+      const gate = join(dir, `narrate-${gateId}`);
+      await appendFile(ready, "ready\n");
+      const deadline = performance.now() + 25_000;
+      while (!response.destroyed) {
+        try {
+          await access(gate);
+          break;
+        } catch (error) {
+          if (error.code !== "ENOENT" || performance.now() >= deadline) {
+            response.destroy();
+            console.error("Could not open the narrate fixture gate", error);
+            return;
+          }
+          await delay(25);
+        }
+      }
+    }
+    await textResponse(response, ["Third passage, ", "after both calls."], pause);
+  } else if (hasToolResult(messages, "narrated-first")) {
+    await narratedToolResponse(
+      response, ["Second passage, ", "between the calls. "], pause,
+      "narrated-second", "file_list", { path: "." },
+    );
+  } else {
+    await narratedToolResponse(
+      response, ["First passage, ", "before any call. "], pause,
+      "narrated-first", "file_list", { path: "." },
+    );
+  }
+}
+
+// A long reply of Markdown sections, each a heading, a paragraph, a list
+// and a fenced block, sent a few characters at a time: "write <N> sections",
+// or "write <N> sections <M>ms apart" to set the time between pieces.
+function sections(count) {
+  const text = Array.from({ length: count }, (_, index) => [
+    `## Section ${index + 1}`,
+    `Paragraph ${index + 1} explains its section with *emphasis*, \`code\` and enough words to wrap.`,
+    "- a first point\n- a second point",
+    `\`\`\`js\nconst section = ${index + 1};\nconsole.log(section);\n\`\`\``,
+  ].join("\n\n")).join("\n\n");
+  return text.match(/[\s\S]{1,8}/g);
+}
+
+// The text of a message without the line the gateway closes it with to say
+// when it arrived, so a scripted reply is chosen by what was asked.
+const ARRIVAL_NOTE = /\n\n\[Platform note: this message reached you on [^\]]*\]$/;
+
+function saidAlone(content) {
+  const text = typeof content === "string"
+    ? content
+    : content?.filter((block) => block.type === "text").map((block) => block.text).join("");
+  return text?.replace(ARRIVAL_NOTE, "");
+}
+
+// A message's content as recorded for a journey to read: text as it was
+// said, blocks as they were sent.
+function asSaid(content) {
+  return typeof content === "string" || content?.every((block) => block.type === "text")
+    ? saidAlone(content)
+    : content;
+}
+
 async function handle(request, response) {
   if (request.method !== "POST" || !request.url?.startsWith("/v1/messages")) {
     response.writeHead(404).end();
@@ -88,20 +184,11 @@ async function handle(request, response) {
   let raw = "";
   for await (const chunk of request) raw += chunk;
   const body = JSON.parse(raw);
-  const lastContent = body.messages.at(-1)?.content;
-  const text = typeof lastContent === "string"
-    ? lastContent
-    : lastContent?.filter((block) => block.type === "text").map((block) => block.text).join("");
-  // Swage appends the time as a final text part. Keep the fixture commands
-  // and text-only request assertions keyed to the person's submitted text.
-  const lastText = text?.replace(/\n\n\[Platform note: this message reached you on [A-Za-z]+ \d{4}-\d{2}-\d{2} at \d{2}:\d{2}:\d{2} UTC\.\]$/, "");
-  const prompt = typeof lastContent === "string" || lastContent?.every((block) => block.type === "text")
-    ? lastText : lastContent;
   if (process.env.SWAGE_E2E_PROVIDER_REQUESTS) {
     await appendFile(
       process.env.SWAGE_E2E_PROVIDER_REQUESTS,
       `${JSON.stringify({
-        prompt: prompt ?? null,
+        prompt: asSaid(body.messages.at(-1)?.content) ?? null,
         system: body.system ?? null,
         effort: body.output_config?.effort ?? null,
         model: body.model,
@@ -119,9 +206,22 @@ async function handle(request, response) {
   response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", "x-request-id": "e2e-provider" });
 
   const serialised = JSON.stringify(body.messages);
+  const lastContent = body.messages.at(-1)?.content;
+  const lastText = saidAlone(lastContent);
   const definitionResult = Array.isArray(lastContent) && lastContent.find((block) =>
     block.type === "tool_result" && ["create-e2e-agent", "refuse-e2e-agent"].includes(block.tool_use_id));
-  if (lastText === "accepted before disconnect") {
+  // The request a tool round answers is the last message a person wrote;
+  // the rounds of this turn are the messages after it.
+  const asked = body.messages.findLastIndex((message) => message.role === "user"
+    && (typeof message.content === "string" || message.content.some((block) => block.type === "text")));
+  const askedText = JSON.stringify(body.messages[asked]?.content ?? "");
+  const narrated = /narrate (\d+)ms between calls(?: gate ([a-z0-9-]+))?/.exec(askedText);
+  const long = /write (\d+) sections(?: (\d+)ms apart)?/.exec(askedText);
+  if (narrated) {
+    await narratedRounds(response, body.messages.slice(asked + 1), Number(narrated[1]), narrated[2]);
+  } else if (long) {
+    await textResponse(response, sections(Number(long[1])), Number(long[2] ?? "1"));
+  } else if (lastText === "accepted before disconnect") {
     await textResponse(response, ["The accepted request finished."], 3500);
   } else if (lastText === "finish an off-screen turn") {
     await textResponse(response, ["The turn began. ", "The off-screen turn finished."], 2_500);

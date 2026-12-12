@@ -11,6 +11,32 @@ use crate::test_support::{
 };
 use crate::turn::{TurnInput, process_turn};
 
+#[test]
+fn a_worker_that_pinned_no_effort_does_not_take_a_later_default() {
+    let mut config = swage_config::ResolvedConfig::default();
+    config.models.default = "worker".into();
+    config.models.entries.insert(
+        "worker".into(),
+        swage_config::ModelEndpointConfig {
+            default_effort: Some(swage_core::Effort::High),
+            ..Default::default()
+        },
+    );
+    let pinned = serde_json::json!({"effort": null});
+    assert_eq!(
+        requested_effort(None, None, None, &config).unwrap(),
+        Some(swage_core::Effort::High)
+    );
+    assert_eq!(
+        requested_effort(None, Some(&pinned), None, &config).unwrap(),
+        None
+    );
+    assert_eq!(
+        requested_effort(Some(swage_core::Effort::Low), Some(&pinned), None, &config).unwrap(),
+        Some(swage_core::Effort::Low)
+    );
+}
+
 async fn capture_provider_effort_for_session(
     metadata: Option<serde_json::Value>,
     config: swage_config::ResolvedConfig,
@@ -482,6 +508,63 @@ async fn process_turn_carries_the_declared_output_limit_and_records_its_source()
     assert_eq!(
         report["provider_visible"]["output_limit"]["source"],
         "catalogue"
+    );
+}
+
+#[tokio::test]
+async fn the_turn_snapshot_records_the_output_limit_of_the_resend() {
+    use swage_protocol::client::context::{ProviderAttemptOutcome, ProviderAttemptRecord};
+
+    let (storage, _) = make_storage_with_session().await;
+    let state = AppState::for_test(
+        Arc::clone(&storage) as Arc<dyn swage_storage::store::Storage>,
+        storage as Arc<dyn swage_storage::store::TopicStore>,
+        Arc::new(crate::test_support::MockProvider::new(vec![])),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let mut report = serde_json::json!({
+        "provider_visible": {"output_limit": {"tokens": 64_000, "source": "adapter"}}
+    });
+    let turn_id = uuid::Uuid::new_v4();
+    for (attempt, limit) in [(1, 64_000), (2, 16_000)] {
+        super::super::provider_record::apply_provider_snapshot_event(
+            &state,
+            &mut report,
+            swage_agent::AgentEvent::ProviderAttempt {
+                turn_id,
+                record: ProviderAttemptRecord {
+                    id: attempt.to_string(),
+                    round: 0,
+                    attempt,
+                    provider: "anthropic".into(),
+                    provider_id: Some("anthropic".into()),
+                    model_id: "claude-haiku-4-5".into(),
+                    contributed_output: false,
+                    route_id: "direct".into(),
+                    destination: None,
+                    request: Some(serde_json::json!({"body": {"max_tokens": limit}})),
+                    started_at_ms: u64::from(attempt),
+                    ended_at_ms: None,
+                    outcome: ProviderAttemptOutcome::Outstanding,
+                    usage: None,
+                    error: None,
+                },
+            },
+            super::super::provider_record::ProviderSnapshotCapturePath::Ordinary,
+        )
+        .await;
+    }
+
+    assert_eq!(
+        report["provider_visible"]["requests"][0]["request"]["body"]["max_tokens"],
+        64_000
+    );
+    assert_eq!(report["provider_visible"]["output_limit"]["tokens"], 16_000);
+    assert_eq!(
+        report["provider_visible"]["output_limit"]["source"],
+        "adapter"
     );
 }
 

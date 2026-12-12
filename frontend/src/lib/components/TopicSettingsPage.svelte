@@ -1,12 +1,17 @@
-<!-- Topic-scoped settings pane. Global provider/runtime settings stay in
-     SettingsPage; this component owns the topic's own data: its description,
-     attached workspaces (including relinking a folder that has moved), its
-     default surfaces and tags, and its sessions. -->
+<!--
+  One topic's own settings: what it is called and for, the folders its agents
+  work in (and pointing one at where a folder has moved to), the surfaces its
+  sessions open with, its sessions, and its security checks. What every topic
+  shares is set on the pages of SettingsPage.
+-->
 <script lang="ts">
+  import "./settings/controls.css";
+  import { messagePreview } from "../message-preview";
+  import { momentWords } from "../schedule-words";
   import { topicSettingsLabels as labels } from "../protocol/settings-labels";
   import { sessionOutcomeLabel } from "../session-outcome";
   import { untrack } from "svelte";
-  import { watchSessionList } from "../session-list-updates";
+  import { watchSessionList } from "../gateway-signal-updates";
   import WorkspaceAccessOptions from "./WorkspaceAccessOptions.svelte";
   import {
     attachTopicWorkspace,
@@ -41,12 +46,19 @@
   let { topic, tab = "overview", onNavigate, onTopicsChanged }: Props = $props();
 
   const tabs: { id: TopicSettingsTab; label: string }[] = [
-    { id: "overview", label: "Overview" },
-    { id: "workspaces", label: "Workspaces" },
+    { id: "overview", label: "About" },
+    { id: "workspaces", label: "Folders" },
     { id: "surfaces", label: "Surfaces" },
     { id: "sessions", label: "Sessions" },
     { id: "security", label: "Security" },
   ];
+
+  // Where a library surface was saved from, by name.
+  function savedFrom(entry: LibraryEntrySummary): string {
+    if (entry.origin_topic_deleted) return "a topic since deleted";
+    if (!entry.origin_topic_id) return "a session without a topic";
+    return entry.origin_topic_id === topic?.id ? "this topic" : "another topic";
+  }
 
   function openTab(next: TopicSettingsTab): void {
     if (!topic) return;
@@ -132,7 +144,7 @@
       } catch (err) {
         if (!current) return;
         if (sessionListLoading) {
-          sessionError = err instanceof Error ? err.message : "Failed to load sessions.";
+          sessionError = err instanceof Error ? err.message : "The sessions could not be read.";
         }
       } finally {
         if (current) sessionListLoading = false;
@@ -169,7 +181,7 @@
       tagsDraft = (topic.tags ?? []).join(", ");
       surfacesLoaded = true;
     } catch (err) {
-      surfaceError = err instanceof Error ? err.message : "Failed to load the surface library.";
+      surfaceError = err instanceof Error ? err.message : "The surface library could not be read.";
     } finally {
       isLoadingSurfaces = false;
     }
@@ -181,7 +193,7 @@
     try {
       defaultSurfaces = (await addTopicDefaultSurface(topic.id, entryId)).entries;
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to designate the default surface.";
+      error = err instanceof Error ? err.message : "The surface could not be added to the topic.";
     } finally {
       isMutating = false;
     }
@@ -194,7 +206,7 @@
       await removeTopicDefaultSurface(topic.id, entryId);
       defaultSurfaces = defaultSurfaces.filter((entry) => entry.id !== entryId);
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to withdraw the default surface.";
+      error = err instanceof Error ? err.message : "The surface could not be taken off the topic.";
     } finally {
       isMutating = false;
     }
@@ -210,7 +222,7 @@
       tagsDraft = (updated.tags ?? []).join(", ");
       tagsNotice = "Saved.";
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to save the topic's tags.";
+      error = err instanceof Error ? err.message : "The tags could not be saved.";
     } finally {
       isMutating = false;
     }
@@ -237,7 +249,7 @@
       error = null;
     } catch (err) {
       if (generation === workspaceLoad && topic?.id === topicId) {
-        error = err instanceof Error ? err.message : "Failed to load topic settings.";
+        error = err instanceof Error ? err.message : "The topic’s settings could not be read.";
       }
     } finally {
       if (generation === workspaceLoad && topic?.id === topicId) isLoading = false;
@@ -260,7 +272,7 @@
       aboutNotice = "Saved.";
       await onTopicsChanged?.();
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to save the topic’s details.";
+      error = err instanceof Error ? err.message : "The name and description could not be saved.";
     } finally {
       isMutating = false;
     }
@@ -274,7 +286,7 @@
       await onTopicsChanged?.();
       onNavigate?.("/settings/providers");
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to delete the topic.";
+      error = err instanceof Error ? err.message : "The topic could not be deleted.";
       isMutating = false;
     }
   }
@@ -296,7 +308,7 @@
       setRelinkDraft(workspace.id, "");
       await loadTopicSettings();
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to relink workspace.";
+      error = err instanceof Error ? err.message : "The folder could not be pointed at the new place.";
     } finally {
       relinkingWorkspaceId = null;
       isMutating = false;
@@ -318,7 +330,7 @@
       workspaceCanWrite = true;
       await loadTopicSettings();
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to attach workspace.";
+      error = err instanceof Error ? err.message : "The folder could not be attached.";
     } finally {
       isMutating = false;
     }
@@ -331,7 +343,7 @@
       await updateTopicWorkspaceTrust(topic.id, workspace.id, { is_trusted: isTrusted });
       await loadTopicSettings();
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to update workspace trust.";
+      error = err instanceof Error ? err.message : "The folder’s trust could not be changed.";
     } finally {
       isMutating = false;
     }
@@ -344,132 +356,118 @@
       await detachTopicWorkspace(topic.id, workspace.id);
       await loadTopicSettings();
     } catch (err) {
-      error = err instanceof Error ? err.message : "Failed to detach workspace.";
+      error = err instanceof Error ? err.message : "The folder could not be detached.";
     } finally {
       isMutating = false;
     }
   }
 </script>
 
-<div class="topic-settings-pane" aria-label="Topic settings">
+<div class="settings-pane topic-settings-pane" aria-label="Topic settings">
   {#if !topic}
-    <section class="shell-section">
-      <h1 class="title">Topic not found</h1>
-      <p class="shell-empty">The requested topic settings route does not match a known topic.</p>
-    </section>
+    <header class="settings-head">
+      <h1>No such topic</h1>
+      <p class="summary">This address names a topic that does not exist. It may have been renamed or deleted; the topics are listed on the left.</p>
+    </header>
   {:else}
-    <div class="head">
-      <div class="head-text">
-        <p class="eyebrow">Topic settings</p>
-        <h1 class="title">{topic.name}</h1>
-        <p class="sub">Topic-scoped configuration and attached workspace state for {topic.slug}.</p>
-      </div>
-      {#if onNavigate}
-        <nav class="topic-tabs" aria-label="Topic settings sections">
-          {#each tabs as entry (entry.id)}
-            <button type="button" class:active={tab === entry.id} aria-pressed={tab === entry.id} onclick={() => openTab(entry.id)}>{entry.label}</button>
-          {/each}
-        </nav>
-      {/if}
-    </div>
+    <header class="settings-head">
+      <p class="eyebrow">Topic</p>
+      <h1>{topic.name}</h1>
+      <p class="summary">Settings that belong to this topic alone. Its agents, skills, plugins and channels are on their own pages, under “Showing”.</p>
+    </header>
+    {#if onNavigate}
+      <nav class="segmented topic-tabs" aria-label="This topic’s settings">
+        {#each tabs as entry (entry.id)}
+          <button type="button" aria-pressed={tab === entry.id} onclick={() => openTab(entry.id)}>{entry.label}</button>
+        {/each}
+      </nav>
+    {/if}
 
     {#if displayedError}
-      <div class="notice error" role="alert">
-        {displayedError}
-        <button type="button" disabled={isLoading || isLoadingSurfaces} onclick={() => void (error ? loadTopicSettings() : loadSurfaceSettings())}>Retry</button>
-      </div>
+      <p class="notice error" role="alert">
+        <span>{displayedError}</span>
+        <button type="button" class="text-btn" disabled={isLoading || isLoadingSurfaces} onclick={() => void (error ? loadTopicSettings() : loadSurfaceSettings())}>Read it again</button>
+      </p>
     {:else if isLoading}
-      <div class="notice">Loading topic settings…</div>
+      <p class="settings-empty" aria-live="polite">Reading the topic’s settings…</p>
     {/if}
 
     {#if tab === "overview"}
-      <section class="shell-section">
-        <h2 class="shell-section-title">Overview</h2>
-        <div class="shell-grid">
-          <div class="shell-row">
-            <span class="shell-label">Slug</span>
-            <span class="shell-value">{topic.slug}</span>
-          </div>
-          <div class="shell-row">
-            <span class="shell-label">Default model</span>
-            <span class="shell-value">{topic.configuration_error ? "Configuration error" : topic.effective_default_model ?? "No model configured"}</span>
-          </div>
-          <div class="shell-row">
-            <span class="shell-label">Workspaces</span>
-            <span class="shell-value">{workspaces.length}</span>
-          </div>
-          <div class="shell-row">
-            <span class="shell-label">Sessions</span>
-            <span class="shell-value">{sessionCount}</span>
+      <form
+        class="settings-group"
+        onsubmit={(event) => {
+          event.preventDefault();
+          void saveAbout();
+        }}
+      >
+        <div class="setting">
+          <label class="setting-text" for="topic-name">{labels.name}</label>
+          <div class="setting-control"><input id="topic-name" class="input" required bind:value={nameDraft} /></div>
+        </div>
+        <div class="setting">
+          <label class="setting-text" for="topic-about">
+            {labels.description}
+            <small>What the topic is for. Agents in its sessions read this to get their bearings.</small>
+          </label>
+          <div class="setting-control">
+            <textarea id="topic-about" class="input" aria-label="Topic about text" rows="3" bind:value={aboutDraft}></textarea>
           </div>
         </div>
-      </section>
-      <section class="shell-section">
-        <h2 class="shell-section-title">{labels.description}</h2>
-        <p class="workspace-note">What this topic is for. Sessions in the topic see it as orientation.</p>
-        <form
-          class="about-form"
-          onsubmit={(event) => {
-            event.preventDefault();
-            void saveAbout();
-          }}
-        >
-          <label>
-            {labels.name}
-            <input required bind:value={nameDraft} />
-          </label>
-          <textarea aria-label="Topic about text" rows="3" placeholder="What is this topic for?" bind:value={aboutDraft}></textarea>
-          <div class="workspace-actions">
-            <button type="submit" disabled={isMutating || !nameDraft.trim() || (nameDraft.trim() === topic.name && aboutDraft.trim() === (topic.description ?? ""))}>Save about</button>
-            {#if aboutNotice}<span class="shell-value">{aboutNotice}</span>{/if}
+        <div class="setting">
+          <span class="setting-text"></span>
+          <div class="setting-control">
+            <button type="submit" class="btn primary" disabled={isMutating || !nameDraft.trim() || (nameDraft.trim() === topic.name && aboutDraft.trim() === (topic.description ?? ""))}>Save</button>
+            {#if aboutNotice}<span class="saved" role="status">{aboutNotice}</span>{/if}
           </div>
-        </form>
+        </div>
+      </form>
+
+      <section class="settings-group">
+        <h2>At a glance</h2>
+        <dl class="facts">
+          <div>
+            <dt>Model</dt>
+            <dd>{topic.configuration_error ? "This topic’s configuration has an error" : topic.effective_default_model ?? "No model is set"}</dd>
+          </div>
+          <div><dt>Folders</dt><dd>{workspaces.length}</dd></div>
+          <div><dt>Sessions</dt><dd>{sessionCount}</dd></div>
+          <div><dt>Name in addresses</dt><dd><code>{topic.slug}</code></dd></div>
+        </dl>
       </section>
-      <section class="shell-section">
-        <h2 class="shell-section-title">Delete</h2>
-        <p class="workspace-note">Deleting the topic removes its sessions and their surfaces. Library entries saved from it remain.</p>
+
+      <section class="settings-group">
+        <h2>Delete this topic</h2>
+        <p class="settings-group-lead">Deleting a topic deletes its sessions and their surfaces. Surfaces saved from it to the library are kept.</p>
         {#if pendingDelete}
-          <div class="workspace-actions">
-            <button type="button" class="danger" disabled={isMutating} onclick={() => void removeTopic()}>Delete {topic.name}</button>
-            <button type="button" onclick={() => (pendingDelete = false)}>Keep</button>
+          <div class="row-actions">
+            <button type="button" class="btn danger" disabled={isMutating} onclick={() => void removeTopic()}>Delete {topic.name}</button>
+            <button type="button" class="btn quiet" onclick={() => (pendingDelete = false)}>Keep</button>
           </div>
         {:else}
-          <button type="button" class="danger" onclick={() => (pendingDelete = true)}>Delete topic…</button>
+          <button type="button" class="btn danger" onclick={() => (pendingDelete = true)}>Delete topic…</button>
         {/if}
       </section>
     {:else if tab === "workspaces"}
-      <section class="shell-section">
-        <h2 class="shell-section-title">Workspaces</h2>
-        <p class="workspace-note">Attaching a folder trusts it: agents in this topic work in its files and follow its instruction files. Revoking trust takes the folder away from them, files and instructions both, until you trust it again.</p>
-        <form class="workspace-form" onsubmit={(event) => { event.preventDefault(); void attachWorkspace(); }}>
-          <label>
-            Repository folder
-            <input bind:value={workspacePath} required placeholder="/path/to/repository" disabled={isMutating} />
-          </label>
-          <label>
-            <span>Label <span class="optional">(optional)</span></span>
-            <input bind:value={workspaceLabel} placeholder="Repository name" disabled={isMutating} />
-          </label>
-          <div class="workspace-form-actions">
-            <WorkspaceAccessOptions bind:canWrite={workspaceCanWrite} disabled={isMutating} />
-            <button type="submit" disabled={isMutating || !workspacesLoaded || !workspacePath.trim()}>
-              {isMutating ? "Saving…" : "Attach workspace"}
-            </button>
-          </div>
-        </form>
-        <div class="record-list">
+      <section class="settings-group">
+        <h2>Folders agents work in</h2>
+        <p class="settings-group-lead">Attaching a folder trusts it: agents in this topic work in its files and follow its instruction files. Taking trust away takes the folder from them, files and instructions both, until you trust it again.</p>
+        <ul class="ruled-list">
           {#each workspaces as workspace (workspace.id)}
-            <article class="record-row workspace-record">
-              <div class="workspace-details">
+            <li class="record workspace-record">
+              <div class="record-text">
                 <strong>{workspace.label}</strong>
-                <span>{workspace.path}</span>
-                <span>{workspace.is_trusted ? "trusted" : "untrusted"} · {workspace.permissions.join(", ")}{workspace.is_default ? " · working folder" : ""}</span>
+                <span class="path">{workspace.path}</span>
+                <span class="record-meta">
+                  {workspace.is_trusted ? "Trusted" : "Not trusted"} ·
+                  {workspace.permissions.includes("write") ? "agents may change files" : "agents may only read"}{workspace.is_default ? " · the working folder" : ""}
+                </span>
                 {#if workspace.is_missing}
                   <div class="missing-workspace">
-                    <span class="missing-label">Missing folder</span>
+                    <p class="notice warning"><span>This folder is no longer at that path. If it has moved, say where to.</span></p>
                     <div class="relink-row">
                       <input
                         type="text"
+                        class="input mono"
                         value={relinkDrafts[workspace.id] ?? ""}
                         placeholder="/new/path/to/folder"
                         aria-label={`Replacement path for ${workspace.label}`}
@@ -477,108 +475,178 @@
                       />
                       <button
                         type="button"
+                        class="btn small"
                         onclick={() => void relinkWorkspace(workspace)}
                         disabled={relinkingWorkspaceId === workspace.id || !(relinkDrafts[workspace.id] ?? "").trim()}
                       >
-                        {relinkingWorkspaceId === workspace.id ? "Relinking…" : "Relink"}
+                        {relinkingWorkspaceId === workspace.id ? "Pointing it there…" : "Use this path"}
                       </button>
                     </div>
                   </div>
                 {/if}
               </div>
-              <div class="workspace-actions">
+              <div class="row-actions">
                 {#if workspace.is_trusted}
-                  <button type="button" onclick={() => void setWorkspaceTrust(workspace, false)} disabled={isMutating}>Revoke trust</button>
+                  <button type="button" class="btn small" onclick={() => void setWorkspaceTrust(workspace, false)} disabled={isMutating}>Stop trusting</button>
                 {:else}
-                  <button type="button" onclick={() => void setWorkspaceTrust(workspace, true)} disabled={isMutating}>Trust workspace</button>
+                  <button type="button" class="btn small" onclick={() => void setWorkspaceTrust(workspace, true)} disabled={isMutating}>Trust</button>
                 {/if}
-                <button type="button" class="danger" onclick={() => void detachWorkspace(workspace)} disabled={isMutating}>Detach</button>
+                <button type="button" class="btn small danger" onclick={() => void detachWorkspace(workspace)} disabled={isMutating}>Detach</button>
               </div>
-            </article>
+            </li>
           {:else}
             {#if workspacesLoaded && !isLoading}
-              <p class="shell-empty">No workspace folders are attached to this topic.</p>
+              <li class="settings-empty">No folder is attached to this topic.</li>
             {/if}
           {/each}
-        </div>
+        </ul>
       </section>
+
+      <form class="settings-group" onsubmit={(event) => { event.preventDefault(); void attachWorkspace(); }}>
+        <h2>Attach a folder</h2>
+        <div class="setting">
+          <label class="setting-text" for="workspace-path">
+            Folder
+            <small>The full path to the folder on the machine the gateway runs on.</small>
+          </label>
+          <div class="setting-control">
+            <input id="workspace-path" class="input mono" bind:value={workspacePath} required placeholder="/path/to/folder" disabled={isMutating} />
+          </div>
+        </div>
+        <div class="setting">
+          <label class="setting-text" for="workspace-label">
+            Name
+            <small>What to call it here. Left empty, the folder’s own name is used.</small>
+          </label>
+          <div class="setting-control">
+            <input id="workspace-label" class="input" bind:value={workspaceLabel} disabled={isMutating} />
+          </div>
+        </div>
+        <div class="setting">
+          <span class="setting-text">Access</span>
+          <div class="setting-control stack">
+            <WorkspaceAccessOptions bind:canWrite={workspaceCanWrite} disabled={isMutating} />
+            <button type="submit" class="btn primary" disabled={isMutating || !workspacesLoaded || !workspacePath.trim()}>
+              {isMutating ? "Saving…" : "Attach the folder"}
+            </button>
+          </div>
+        </div>
+      </form>
     {:else if tab === "security"}
       {#key topic.id}<SecuritySettingsPanel topicId={topic.id} />{/key}
     {:else if tab === "surfaces"}
-      <section class="shell-section">
-        <h2 class="shell-section-title">Default surfaces</h2>
-        <p class="workspace-note">Library surfaces that open in each of this topic's new sessions. Any other library surface can still be added on demand.</p>
-        <div class="record-list" aria-label="Default surfaces">
+      <section class="settings-group">
+        <h2>Open in every new session</h2>
+        <p class="settings-group-lead">Surfaces from the library that each new session in this topic starts with. Any other library surface can still be added to a session when it is wanted.</p>
+        <ul class="ruled-list" aria-label="Default surfaces">
           {#each defaultSurfaces as entry (entry.id)}
-            <article class="record-row">
-              <strong>{entry.name}</strong>
-              <time datetime={entry.updated_at}>Saved {entry.updated_at}</time>
-              <span>From {entry.origin_topic_deleted ? "a deleted topic" : entry.origin_topic_id ? (entry.origin_topic_id === topic.id ? topic.name : entry.origin_topic_id) : "General"}</span>
-              <span>{entry.description}</span>
-              <button type="button" disabled={isMutating} onclick={() => void withdrawDefault(entry.id)}>Withdraw</button>
-            </article>
+            <li class="record">
+              <div class="record-text">
+                <strong>{entry.name}</strong>
+                {#if entry.description}<span>{entry.description}</span>{/if}
+                <span class="record-meta">Saved <time datetime={entry.updated_at}>{momentWords(entry.updated_at)}</time> from {savedFrom(entry)}</span>
+              </div>
+              <div class="row-actions">
+                <button type="button" class="btn small" disabled={isMutating} onclick={() => void withdrawDefault(entry.id)}>Take off</button>
+              </div>
+            </li>
           {:else}
-            <p class="shell-empty">{surfacesLoaded ? "No default surfaces are designated." : "Loading…"}</p>
+            <li class="settings-empty">{surfacesLoaded ? "New sessions in this topic start with no surfaces." : "Reading the library…"}</li>
           {/each}
-        </div>
+        </ul>
       </section>
-      <section class="shell-section">
-        <h2 class="shell-section-title">Library</h2>
-        <div class="record-list" aria-label="Surface library">
+      <section class="settings-group">
+        <h2>In the library</h2>
+        <p class="settings-group-lead">
+          Every surface saved to the library, whichever topic it was saved from.
+          <a
+            href="/library"
+            onclick={(event) => {
+              if (!onNavigate || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+              event.preventDefault();
+              onNavigate("/library");
+            }}
+          >Rename or remove them in the library</a>.
+        </p>
+        <ul class="ruled-list" aria-label="Surface library">
           {#each library.filter((entry) => !defaultSurfaces.some((d) => d.id === entry.id)) as entry (entry.id)}
-            <article class="record-row">
-              <strong>{entry.name}</strong>
-              <time datetime={entry.updated_at}>Saved {entry.updated_at}</time>
-              <span>From {entry.origin_topic_deleted ? "a deleted topic" : entry.origin_topic_id ? (entry.origin_topic_id === topic.id ? topic.name : entry.origin_topic_id) : "General"}</span>
-              <span>{entry.description}</span>
-              <span>{entry.tags.join(", ")}</span>
-              <button type="button" disabled={isMutating} onclick={() => void designateDefault(entry.id)}>Make default</button>
-            </article>
+            <li class="record">
+              <div class="record-text">
+                <strong>{entry.name}</strong>
+                {#if entry.description}<span>{entry.description}</span>{/if}
+                <span class="record-meta">
+                  Saved <time datetime={entry.updated_at}>{momentWords(entry.updated_at)}</time> from {savedFrom(entry)}{entry.tags.length > 0 ? ` · ${entry.tags.join(", ")}` : ""}
+                </span>
+              </div>
+              <div class="row-actions">
+                <button type="button" class="btn small" disabled={isMutating} onclick={() => void designateDefault(entry.id)}>Open in every new session</button>
+              </div>
+            </li>
           {:else}
-            <p class="shell-empty">{surfacesLoaded ? "Every library surface is already a default, or the library is empty." : "Loading…"}</p>
+            <li class="settings-empty">
+              {#if !surfacesLoaded}
+                Reading the library…
+              {:else if library.length === 0}
+                The library is empty. Save a surface from a session and it appears here.
+              {:else}
+                Every surface in the library already opens in this topic’s new sessions.
+              {/if}
+            </li>
           {/each}
+        </ul>
+      </section>
+      <form
+        class="settings-group"
+        onsubmit={(event) => {
+          event.preventDefault();
+          void saveTags();
+        }}
+      >
+        <div class="setting">
+          <label class="setting-text" for="topic-tags">
+            {labels.tags}
+            <small>Library surfaces carrying one of these tags are listed first for agents in this topic. A tag gives access to nothing.</small>
+          </label>
+          <div class="setting-control">
+            <input id="topic-tags" class="input" aria-label="Topic tags" placeholder="tides, planning" bind:value={tagsDraft} />
+            <button type="submit" class="btn" disabled={isMutating}>Save tags</button>
+            {#if tagsNotice}<span class="saved" role="status">{tagsNotice}</span>{/if}
+            <p class="setting-note">Separate tags with commas.</p>
+          </div>
         </div>
-      </section>
-      <section class="shell-section">
-        <h2 class="shell-section-title">{labels.tags}</h2>
-        <p class="workspace-note">Labels that narrow the library catalogue an agent in this topic sees first. They grant nothing and add nothing on their own.</p>
-        <form
-          class="tags-form"
-          onsubmit={(event) => {
-            event.preventDefault();
-            void saveTags();
-          }}
-        >
-          <input aria-label="Topic tags" placeholder="Tags, comma separated" bind:value={tagsDraft} />
-          <button type="submit" disabled={isMutating}>Save tags</button>
-          {#if tagsNotice}<span class="shell-value">{tagsNotice}</span>{/if}
-        </form>
-      </section>
+      </form>
     {:else if tab === "sessions"}
-      <section class="shell-section">
-        <h2 class="shell-section-title">Sessions</h2>
-        <div class="record-list">
-          {#if sessionError}
-            <p class="shell-empty" role="alert">{sessionError}</p>
-            <button type="button" onclick={() => { sessionRetry += 1; }}>Retry</button>
-          {:else if sessionListLoading}
-            <p class="shell-empty">Loading sessions…</p>
-          {:else}
+      <section class="settings-group">
+        <h2>Sessions in this topic</h2>
+        {#if sessionError}
+          <p class="notice error" role="alert">
+            <span>{sessionError}</span>
+            <button type="button" class="text-btn" onclick={() => { sessionRetry += 1; }}>Read them again</button>
+          </p>
+        {:else if sessionListLoading}
+          <p class="settings-empty" aria-live="polite">Reading the sessions…</p>
+        {:else}
+          <ul class="ruled-list">
             {#each sessions as session (session.id)}
               {@const outcome = sessionOutcomeLabel(session.latest_turn_state)}
-              <article class="record-row">
-                <strong>{session.message_preview || "Untitled session"}</strong>
-                {#if outcome}<span><span aria-hidden="true">⚠</span> {outcome}</span>{/if}
-                <span>{session.agent_id} · {new Date(session.last_activity).toLocaleString()}</span>
+              <li class="record">
+                <div class="record-text">
+                  <strong>{session.message_preview ? messagePreview(session.message_preview) : "No messages yet"}</strong>
+                  <span class="record-meta">
+                    {session.agent_id} · <time datetime={session.last_activity}>{momentWords(session.last_activity)}</time>{#if outcome} · <span class="outcome">{outcome}</span>{/if}
+                  </span>
+                </div>
                 {#if onNavigate}
-                  <button type="button" onclick={() => onNavigate?.(`/conversations/${encodeURIComponent(session.id)}`)}>Open</button>
+                  <div class="row-actions">
+                    <button type="button" class="btn small" onclick={() => onNavigate?.(`/conversations/${encodeURIComponent(session.id)}`)}>Open</button>
+                  </div>
                 {/if}
-              </article>
+              </li>
             {:else}
-              <p class="shell-empty">No sessions have been created in this topic.</p>
+              <li class="settings-empty">This topic has no sessions yet.</li>
             {/each}
-          {/if}
-        </div>
+          </ul>
+        {/if}
       </section>
     {/if}
   {/if}
@@ -586,180 +654,133 @@
 
 <style>
   .topic-settings-pane {
-    min-height: 100%;
-    padding: 28px 32px;
-    background: var(--paper);
-    color: var(--ink);
-    overflow: auto;
+    max-width: 60rem;
+    margin: 0 auto;
+    padding: var(--space-6) var(--space-6) var(--space-7);
   }
 
-  .head {
-    display: flex;
-    justify-content: space-between;
-    gap: 20px;
-    margin-bottom: 22px;
-    padding-bottom: 18px;
-    border-bottom: 2px solid var(--ink);
+  .settings-head {
+    padding-bottom: var(--space-4);
   }
 
-  .eyebrow,
-  .shell-label {
-    margin: 0;
-    font-family: var(--font-mono);
-    font-weight: 500;
-    font-size: 11px;
-    line-height: 1;
-    letter-spacing: 0.16em;
-    text-transform: uppercase;
+  h1 {
+    margin-top: var(--space-1);
+    font-size: var(--font-title-1);
+  }
+
+  .summary {
+    margin-top: var(--space-2);
+    max-width: var(--measure);
     color: var(--ink-soft);
   }
 
-  .head > div {
+  .topic-tabs {
+    margin-bottom: var(--space-4);
+  }
+
+  .topic-settings-pane > :global(.notice) {
+    margin-bottom: var(--space-4);
+  }
+
+  .input {
+    width: 100%;
+    max-width: 30rem;
+  }
+
+  textarea.input {
+    resize: vertical;
+  }
+
+  .saved {
+    color: var(--success);
+    font-size: var(--font-label-md);
+  }
+
+  .facts > div {
+    display: grid;
+    grid-template-columns: minmax(11rem, 17rem) minmax(0, 1fr);
+    gap: var(--space-6);
+    padding: var(--space-3) 0;
+    border-top: var(--border);
+    font-size: var(--font-body-sm);
+  }
+
+  .facts dt {
+    color: var(--ink-soft);
+  }
+
+  .facts code,
+  .path {
+    font-family: var(--font-mono);
+    font-size: var(--font-label-md);
+  }
+
+  .record {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-4);
+    padding: var(--space-3) 0;
+  }
+
+  .record-text {
+    flex: 1;
+    display: grid;
+    gap: 0.15rem;
     min-width: 0;
-  }
-
-  .title {
-    margin: 4px 0 6px;
-    font-family: var(--font-display);
-    font-weight: 400;
-    font-size: 28px;
-    line-height: 1.2;
-    overflow-wrap: anywhere;
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    overflow: hidden;
-    letter-spacing: 0.02em;
-    text-transform: uppercase;
-  }
-
-  .sub,
-  .shell-empty,
-  .shell-value,
-  .record-row span,
-  .workspace-note {
-    margin: 0;
     color: var(--ink-soft);
-    font-size: 13px;
-    line-height: 1.55;
+    font-size: var(--font-body-sm);
+    overflow-wrap: anywhere;
   }
 
-  .shell-section {
+  .record-text strong {
+    color: var(--ink);
+    font-weight: 500;
+  }
+
+  .record-meta {
+    color: var(--ink-mute);
+    font-size: var(--font-label-md);
+  }
+
+  .outcome {
+    color: var(--warning);
+  }
+
+  .row-actions {
     display: flex;
-    flex-direction: column;
-    gap: 10px;
-    padding: 16px 18px;
-    border: 1px solid var(--rule-soft);
-    background: var(--paper);
+    flex: none;
+    flex-wrap: wrap;
+    gap: var(--space-2);
   }
 
-  .shell-section-title {
-    margin: 0;
-    font-family: var(--font-display);
-    font-weight: 400;
-    font-size: 18px;
-    line-height: 1.05;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
+  li.settings-empty {
+    padding: var(--space-3) 0;
   }
 
-  .shell-grid,
-  .record-list {
-    display: flex;
-    flex-direction: column;
-  }
-
-  .shell-row {
+  .missing-workspace {
     display: grid;
-    grid-template-columns: minmax(180px, 0.4fr) 1fr;
-    gap: 16px;
-    padding: 10px 0;
-    border-bottom: 1px dotted var(--rule-soft);
+    gap: var(--space-2);
+    padding-top: var(--space-2);
   }
 
-  .shell-row:last-child {
-    border-bottom: none;
-  }
-
-  .tags-form {
+  .relink-row {
     display: flex;
-    gap: 8px;
-    align-items: baseline;
+    flex-wrap: wrap;
+    gap: var(--space-2);
   }
 
-  .shell-value {
-    color: var(--ink);
-  }
+  @media (max-width: 640px) {
+    .topic-settings-pane {
+      padding: var(--space-4) var(--space-3) var(--space-6);
+    }
 
-  .record-row {
-    display: grid;
-    gap: 4px;
-    padding: 12px 0;
-    border-bottom: 1px dotted var(--rule-soft);
-  }
+    .record {
+      flex-direction: column;
+    }
 
-  .record-row:last-child {
-    border-bottom: none;
-  }
-
-  .record-row strong {
-    color: var(--ink);
-    font-size: 14px;
-  }
-
-  .workspace-note { max-width: 64ch; }
-  .topic-tabs { display: flex; gap: 6px; flex-wrap: wrap; align-self: flex-start; }
-  .topic-tabs button {
-    border: 1px solid var(--ink);
-    background: var(--paper);
-    color: var(--ink);
-    padding: 4px 10px;
-    font-family: var(--font-mono);
-    font-size: var(--font-label-sm);
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    cursor: pointer;
-  }
-  .topic-tabs button.active { background: var(--ink); color: var(--paper); }
-  .about-form { display: flex; flex-direction: column; gap: 8px; max-width: 64ch; }
-  .about-form label { display: grid; gap: 4px; }
-  .about-form input, .about-form textarea { width: 100%; border: 1px solid var(--rule-soft); background: var(--paper); color: var(--ink); font: inherit; padding: 6px 8px; }
-  .missing-workspace { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
-  .missing-label { color: var(--error); font-family: var(--font-mono); font-size: var(--font-label-sm); letter-spacing: 0.08em; text-transform: uppercase; }
-  .relink-row { display: flex; gap: 8px; flex-wrap: wrap; }
-  .relink-row input { flex: 1; min-width: 14rem; border: 1px solid var(--rule-soft); background: var(--paper); color: var(--ink); font: inherit; padding: 4px 8px; }
-
-  .workspace-form { display: grid; grid-template-columns: minmax(14rem, 1fr) minmax(10rem, .6fr) auto; gap: 10px; align-items: end; padding: 12px 0; border-bottom: 1px dotted var(--rule-soft); }
-  .workspace-form label { display: grid; gap: 5px; font-family: var(--font-mono); font-size: 10px; letter-spacing: .08em; text-transform: uppercase; }
-  .workspace-form .optional { color: var(--ink-soft); }
-  .workspace-form-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
-  .workspace-record { grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px 16px; }
-  .workspace-details { display: grid; gap: 4px; overflow-wrap: anywhere; }
-  input { min-width: 0; padding: 9px 10px; border: 1px solid var(--ink); background: var(--paper); color: var(--ink); font: inherit; letter-spacing: normal; text-transform: none; }
-  button { padding: 9px 11px; border: 1px solid var(--ink); background: var(--ink); color: var(--paper); font: inherit; cursor: pointer; }
-  button:disabled { cursor: wait; opacity: .6; }
-  .workspace-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
-  .workspace-actions button { background: var(--paper); color: var(--ink); }
-  button.danger { background: var(--paper); border-color: var(--error); color: var(--error); }
-  button.danger:hover:not(:disabled) { background: var(--error); color: var(--paper); }
-  @media (max-width: 760px) {
-    .workspace-form, .workspace-record { grid-template-columns: minmax(0, 1fr); }
-  }
-
-  .notice {
-    margin-bottom: 14px;
-    padding: 10px 12px;
-    border: 1px solid var(--ink);
-    color: var(--ink);
-    font-family: var(--font-mono);
-    font-size: 11px;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-  }
-
-  .notice.error {
-    border-color: var(--accent);
-    color: var(--accent);
+    .facts > div {
+      grid-template-columns: minmax(0, 1fr);
+      gap: var(--space-1);
+    }
   }
 </style>
