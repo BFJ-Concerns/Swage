@@ -1,9 +1,10 @@
-//! Granted tool for the security checks of the install and of each topic.
+//! The installation and topic security settings and the calling session’s preset.
 //!
 //! A conversational front on `crate::security_settings`, the service the
 //! settings surface reads and saves through.
 
 mod definition;
+mod session;
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -28,6 +29,7 @@ const NAME: &str = configuration::SECURITY_SETTINGS.kind();
 enum Scope {
     Install,
     Topic,
+    Session,
 }
 
 #[async_trait]
@@ -67,46 +69,45 @@ impl super::Tool for SecuritySettingsTool {
                 "Supply a settings object.".into(),
             ));
         };
-        let action = fields.remove("action");
         let scope: Scope = serde_json::from_value(fields.remove("scope").unwrap_or(Value::Null))
             .map_err(|error| super::invalid_configuration_call(NAME, error.to_string()))?;
-        let topic_id: Option<Uuid> =
-            serde_json::from_value(fields.remove("topic_id").unwrap_or(Value::Null))
-                .map_err(|_| {
-                    let message = match scope {
-                        Scope::Install => "Omit topic_id for install scope.",
-                        Scope::Topic => {
-                            "Omit topic_id to use the current session's topic, or use a topic ID from the topic list."
-                        }
-                    };
-                    super::invalid_configuration_call(NAME, message.into())
-                })?;
         let state = super::require_gateway_state(
             context,
             NAME,
             "Security settings require a gateway session.",
         )?;
-        let scope = match (scope, topic_id) {
-            (Scope::Install, None) => SettingsScope::Install,
-            (Scope::Install, Some(_)) => {
-                return Err(super::invalid_configuration_call(
-                    NAME,
-                    "Use topic_id only with topic scope.".into(),
-                ));
-            }
-            (Scope::Topic, Some(topic_id)) => SettingsScope::Topic { topic_id },
-            (Scope::Topic, None) => {
-                let (topic_id, location, _) =
-                    super::knowledge::session_topic(NAME, state, context).await?;
-                if location.is_general() {
+        let scope = match scope {
+            Scope::Session => return session::settings(state, context, fields).await,
+            Scope::Install => {
+                if fields.remove("topic_id").is_some_and(|id| !id.is_null()) {
                     return Err(super::invalid_configuration_call(
                         NAME,
-                        "This session has no topic. Use topic_id to name one.".into(),
+                        "Omit topic_id for install scope.".into(),
                     ));
                 }
+                SettingsScope::Install
+            }
+            Scope::Topic => {
+                let id: Option<Uuid> = serde_json::from_value(fields.remove("topic_id").unwrap_or(Value::Null))
+                    .map_err(|_| super::invalid_configuration_call(NAME, "Omit topic_id to use the current session's topic, or use a topic ID from the topic list.".into()))?;
+                let topic_id = match id {
+                    Some(id) => id,
+                    None => {
+                        let (id, location, _) =
+                            super::knowledge::session_topic(NAME, state, context).await?;
+                        if location.is_general() {
+                            return Err(super::invalid_configuration_call(
+                                NAME,
+                                "This session has no topic. Use topic_id to name one.".into(),
+                            ));
+                        }
+                        id
+                    }
+                };
                 SettingsScope::Topic { topic_id }
             }
         };
+        let action = fields.remove("action");
         let result = match action.as_ref().and_then(Value::as_str) {
             Some("read") if fields.is_empty() => read_security_settings(state, scope).await,
             Some("save") if !fields.is_empty() => {

@@ -69,6 +69,7 @@ pub struct GatewayToolContext {
     /// that decides its own reach — a browser destination — the same way.
     call_policy: Option<swage_tool::session_policy::TurnCallPolicy>,
     can_read_topic_security: bool,
+    admission: Option<Arc<crate::session_authority::Admission>>,
     invocation: Option<ToolInvocation>,
     base: SerializableToolContext,
     pub(crate) python_execution: Option<PythonExecution>,
@@ -127,6 +128,7 @@ impl GatewayToolContext {
             questions: ctx.questions(),
             call_policy: None,
             can_read_topic_security: false,
+            admission: None,
             invocation: ctx
                 .as_any()
                 .downcast_ref::<Self>()
@@ -196,6 +198,10 @@ impl GatewayToolContext {
 
     pub(crate) fn can_read_topic_security(&self) -> bool {
         self.can_read_topic_security
+    }
+
+    pub(crate) fn admission(&self) -> Option<&Arc<crate::session_authority::Admission>> {
+        self.admission.as_ref()
     }
 
     /// Carry the question gate of the call this context is built for — a
@@ -427,8 +433,7 @@ pub struct GatewayExecutionStrategy {
     /// under, handed to each call's context.
     call_policy: Option<swage_tool::session_policy::TurnCallPolicy>,
     can_read_topic_security: bool,
-    // Spawned tool work keeps its session registered until it finishes.
-    _admission: Option<Arc<crate::session_authority::Admission>>,
+    admission: Option<Arc<crate::session_authority::Admission>>,
     plugin_completion_config: Option<Arc<ResolvedConfig>>,
 }
 
@@ -453,7 +458,7 @@ impl GatewayExecutionStrategy {
             process_placement: None,
             call_policy: None,
             can_read_topic_security: false,
-            _admission: None,
+            admission: None,
             plugin_completion_config: None,
         }
     }
@@ -489,7 +494,7 @@ impl GatewayExecutionStrategy {
         mut self,
         admission: Option<Arc<crate::session_authority::Admission>>,
     ) -> Self {
-        self._admission = admission;
+        self.admission = admission;
         self
     }
 
@@ -516,6 +521,7 @@ impl GatewayExecutionStrategy {
                 .with_process_placement(self.process_placement.clone())
                 .with_call_policy(self.call_policy);
         gateway_ctx.can_read_topic_security = self.can_read_topic_security;
+        gateway_ctx.admission = self.admission.clone();
         gateway_ctx.call_stop = ctx.call_stop().cloned();
         gateway_ctx.python_execution = self.python_execution.clone();
         gateway_ctx.plugin_completion_config = self.plugin_completion_config.clone();
@@ -546,6 +552,23 @@ impl ToolExecutionStrategy for GatewayExecutionStrategy {
         )
         .await;
         tool.approval_note(params, &gateway_ctx).await
+    }
+
+    fn check_admission(&self, tool_name: &str) -> Result<(), ToolError> {
+        if self
+            .admission
+            .as_ref()
+            .is_some_and(|admission| admission.is_superseded())
+        {
+            return Err(ToolError::ExecutionFailed {
+                name: tool_name.into(),
+                message:
+                    "The permission preset changed. Start a new turn to make another tool call."
+                        .into(),
+            }
+            .before_execution());
+        }
+        Ok(())
     }
 
     /// Run the call, then save among its tool output a copy of each image
@@ -649,6 +672,7 @@ impl GatewayExecutionStrategy {
             )
             .await?
         };
+        self.check_admission(tool_name)?;
         gateway_ctx.resolved_secrets = resolved_secrets;
         let gateway_ctx = &*gateway_ctx;
 
@@ -660,6 +684,7 @@ impl GatewayExecutionStrategy {
                 true,
             )
             .await?;
+            self.check_admission(tool_name)?;
             let state = self
                 .app_state
                 .as_ref()

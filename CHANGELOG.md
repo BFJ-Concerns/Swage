@@ -8,7 +8,7 @@ All notable changes to Swage are documented in this file.
 
 ### Before upgrading
 
-- Agents can no longer switch a running session’s permission preset. Operators can choose Unrestricted as the default in Settings. To let an agent edit security settings, grant `security_settings` by name or through a named bundle. A wildcard alone excludes it.
+- To let an agent change security settings, including its running session’s permission preset, grant `security_settings` by name or through a named bundle. A wildcard alone excludes it. Replace grants for `session_permission_preset` with `security_settings` only where the agent should also be able to edit installation and topic security settings.
 
 ### Added
 

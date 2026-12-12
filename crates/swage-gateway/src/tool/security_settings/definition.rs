@@ -1,7 +1,8 @@
 use serde_json::{Value, json};
 use swage_tool::normalisation::IgnoredArguments;
 
-pub(super) const DESCRIPTION: &str = "Read or change the security checks of this installation or of one topic: whether \
+pub(super) const DESCRIPTION: &str = "Read or change the current session’s permission preset or the security settings of the installation or a topic. \
+     Installation and topic settings determine whether \
      commands run in the sandbox, whether sandboxed commands reach the network, which \
      granted tools wait for the person's approval, the preset new sessions start under, \
      and, for the installation, what is asked of a client on another machine. Each scope \
@@ -22,9 +23,12 @@ pub(super) const DESCRIPTION: &str = "Read or change the security checks of this
      To see every topic's checks in one call, use `topic`, whose `list` gives each topic \
      this tool's reading of it wherever a `read` here would not wait for the person's \
      approval; where it would, `list` leaves the checks out and a `read` here asks for \
-     them. The person can change a current session's preset in the conversation. Which tools an agent may call is not a check and is not \
+     them. With `scope: session`, read returns the current `permission_preset`. Save a named \
+     `permission_preset` to change this session. The result gives its previous preset, current preset and \
+     status (changed or unchanged). A stricter preset stops other work in the session and prevents further \
+     tool calls in this turn. A looser preset applies from the next turn. Which tools an agent may call is not a check and is not \
      set here: grants are narrowed per agent with `agent_definition`.\n\n\
-     A `save` is made as given, with no confirmation from the person. It applies to turns \
+     An installation or topic `save` is made as given, with no confirmation from the person. It applies to turns \
      that start after it in every session of the scope, this one included, and stays until \
      it is saved again. It is recorded once in the audit trail against the calling session, \
      with the scope's settings before and after, and Settings shows the new state.";
@@ -51,8 +55,8 @@ pub(super) fn parameters() -> Value {
             },
             "scope": {
                 "type": "string",
-                "enum": ["install", "topic"],
-                "description": "Whose settings: `install` for the whole installation, which every session starts from, or `topic` for one topic, whose settings apply over the installation's for its sessions."
+                "enum": ["install", "topic", "session"],
+                "description": "Whose settings: `install` for the whole installation, which every session starts from, `topic` for one topic, or `session` for the calling session’s live preset."
             },
             "topic_id": {
                 "type": "string",
@@ -95,11 +99,18 @@ pub(super) fn parameters() -> Value {
             "permission_preset": {
                 "type": ["string", "null"],
                 "enum": ["workspace", "read_only", "unrestricted", null],
-                "description": "For save: the preset a new session in the scope starts under. `workspace`, the shipped default, works inside the session's workspace without asking, sandboxed, and asks at its boundary; `read_only` reads without acting; `unrestricted` asks nothing and runs without the sandbox. Sessions already started keep the preset they have."
+                "description": "For save: the preset a new session in the scope starts under. `workspace`, the shipped default, works inside the session's workspace without asking, sandboxed, and asks at its boundary; `read_only` reads without acting; `unrestricted` asks nothing and runs without the sandbox. With session scope this changes the running session’s preset. Choose a named preset there; null only clears an installation or topic override."
             }
         },
         "required": ["action", "scope"],
         "additionalProperties": false,
+        "allOf": [{
+            "if": { "properties": { "scope": { "const": "session" } } },
+            "then": {
+                "propertyNames": { "enum": ["scope", "action", "permission_preset"] },
+                "properties": { "permission_preset": { "type": "string" } }
+            }
+        }],
         "oneOf": [
             { "properties": { "action": { "const": "read" } }, "maxProperties": 3 },
             {
