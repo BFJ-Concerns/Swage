@@ -44,9 +44,7 @@ pub async fn run() -> Result<(), ClientError> {
 
     // Metadata file exists — check if the PID is still alive.
     if meta.is_stale() {
-        eprintln!("Gateway is not running (stale PID file removed)");
-        // Clean up the stale file so subsequent commands don't see it.
-        let _ = RuntimeMetadata::remove();
+        eprintln!("Gateway is not running (stale runtime metadata)");
         return Err(ClientError::GatewayNotRunning {
             reason: format!("PID {} is no longer running", meta.pid),
         });

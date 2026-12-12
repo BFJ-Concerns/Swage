@@ -183,9 +183,7 @@ pub struct InstallArgs {
 /// Arguments for `swage gateway stop`.
 #[derive(Debug, clap::Args)]
 pub struct StopArgs {
-    /// Send SIGTERM directly instead of using the graceful HTTP shutdown endpoint.
-    ///
-    /// Use when the gateway is unresponsive to HTTP requests.
+    /// Request process shutdown. Kept for scripts that pass this flag explicitly.
     #[arg(long)]
     pub force: bool,
 }

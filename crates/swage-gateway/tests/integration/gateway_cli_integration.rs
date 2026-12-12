@@ -237,21 +237,12 @@ async fn runtime_metadata_round_trip_with_client_discovery() {
     );
 }
 
-/// Stale runtime metadata detection and cleanup.
-///
-/// Proves: RuntimeMetadata::is_stale correctly detects a dead PID,
-/// which is consumed by both `swage gateway start` (to clean up
-/// before restarting) and `swage gateway status` (to report and clean).
-///
-/// Spans: RuntimeMetadata is_stale
+/// A PID that has exited makes runtime metadata stale.
 #[tokio::test]
 async fn stale_metadata_detected_for_dead_pid() {
     let root = crate::support::scratch_tempdir();
     let mut environment = crate::support::ProcessEnvGuard::new();
     environment.set_swage_home(root.path());
-    // Use PID 1 as a "dead" PID proxy — it's init/systemd, not our gateway,
-    // but is_stale checks whether the process matches our binary, not just alive.
-    // Use an impossibly high PID that is almost certainly not running.
     let metadata = swage_client::runtime::RuntimeMetadata::new(
         999_999_999,
         "http://127.0.0.1:99999".to_string(),
@@ -525,60 +516,109 @@ async fn lan_bound_gateway_stops_gracefully() {
 }
 
 #[tokio::test]
-async fn cli_reports_a_refused_shutdown() {
-    assert_cli_reports_refusal(
-        axum::http::StatusCode::FORBIDDEN,
-        r#"{"code":"forbidden","message":"shutdown is only accessible from this machine"}"#,
-        "shutdown is only accessible from this machine",
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn cli_reports_an_unstructured_shutdown_refusal() {
-    assert_cli_reports_refusal(
-        axum::http::StatusCode::SERVICE_UNAVAILABLE,
-        "maintenance window",
-        "maintenance window",
-    )
-    .await;
-}
-
-async fn assert_cli_reports_refusal(
-    status: axum::http::StatusCode,
-    body: &'static str,
-    reason: &str,
-) {
+async fn stop_does_not_contact_the_address_in_an_unrelated_process_record() {
     use axum::routing::post;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
     use swage_client::runtime::RuntimeMetadata;
 
     let root = crate::support::scratch_tempdir();
-    // The endpoint supplies a refusal; the assertion reads the real CLI's
-    // classification and advice, not this response body in isolation.
-    let router = Router::new().route("/api/shutdown", post(move || async move { (status, body) }));
+    let contacted = Arc::new(AtomicBool::new(false));
+    let called = Arc::clone(&contacted);
+    let router = Router::new().route(
+        "/api/shutdown",
+        post(move || async move {
+            called.store(true, Ordering::SeqCst);
+            axum::http::StatusCode::OK
+        }),
+    );
     let (address, server) = start_live_server(router).await;
-    let metadata = RuntimeMetadata::new(std::process::id(), format!("http://{address}"));
-    metadata
+    RuntimeMetadata::new(std::process::id(), format!("http://{address}"))
         .save_to(&root.path().join("run/metadata.json"))
         .unwrap();
     let output = isolated_cli(root.path())
         .args(["gateway", "stop"])
         .output()
         .await
-        .expect("invoke stop CLI");
+        .unwrap();
     server.abort();
-    assert!(!output.status.success(), "refused stop must fail");
+    assert!(!output.status.success());
+    assert!(!contacted.load(Ordering::SeqCst));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be identified"));
+}
+
+#[tokio::test]
+async fn an_occupied_bind_leaves_the_store_and_stale_metadata_as_they_were() {
+    let root = crate::support::scratch_tempdir();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let store = root.path().join("swage.db");
+    drop(swage_storage::SqliteStorage::open(&store).unwrap());
+    let meta = root.path().join("run/metadata.json");
+    swage_client::runtime::RuntimeMetadata::new(i32::MAX as u32, "http://127.0.0.1:1".into())
+        .save_to(&meta)
+        .unwrap();
+    let original = files_below(root.path());
+    for args in [
+        vec!["gateway", "start", "--port", &port],
+        vec!["--server-mode", "gateway", "start", "--port", &port],
+    ] {
+        let output = isolated_cli(root.path()).args(args).output().await.unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("Failed to bind"),
+            "{output:?}"
+        );
+        assert_eq!(files_below(root.path()), original);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_unwritable_metadata_directory_reports_the_child_error() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    // The check requires an account which cannot bypass the directory mode.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let root = crate::support::scratch_tempdir();
+    let runtime = root.path().join("run");
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let output = tokio::time::timeout(
+        Duration::from_secs(30),
+        isolated_cli(root.path())
+            .args(["gateway", "start", "--port", "0"])
+            .output(),
+    )
+    .await;
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let output = output.unwrap().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("refused"), "{stderr}");
-    assert!(stderr.contains(reason), "{stderr}");
+    assert!(!output.status.success(), "{stderr}");
     assert!(
-        stderr.contains("--force"),
-        "refusal must give recovery advice: {stderr}"
+        stderr.contains("Failed to write runtime metadata"),
+        "{stderr}"
     );
-    assert!(
-        !stderr.contains("not responding"),
-        "a responding gateway must not be called unresponsive: {stderr}"
-    );
+    assert!(stderr.contains("committed"), "{stderr}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stop_reports_a_held_root_before_there_is_a_metadata_record() {
+    let root = crate::support::scratch_tempdir();
+    let held = swage_gateway::data_root_hold::DataRootHold::acquire(root.path()).unwrap();
+    for args in [&["gateway", "stop"][..], &["gateway", "stop", "--force"]] {
+        let output = isolated_cli(root.path()).args(args).output().await.unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(stderr.contains("in use"), "{stderr}");
+    }
+    drop(held);
 }
 
 /// Every file under `directory`, by its path below it, with its bytes.
@@ -771,17 +811,9 @@ aliases = ["local/listed"]
         }
     }
 
-    // An address already taken is refused before the carry too. The
-    // occupant closes what it accepts, so a start asking whether a gateway
-    // is already there is answered at once.
+    // A silent occupant cannot delay the refusal or trigger a store carry.
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = occupied.local_addr().unwrap().port().to_string();
-    let occupant = occupied.try_clone().unwrap();
-    std::thread::spawn(move || {
-        for connection in occupant.incoming() {
-            drop(connection);
-        }
-    });
     let before = files_below(&root);
     for args in [
         &["gateway", "start", "--foreground"][..],
@@ -1048,7 +1080,7 @@ async fn occupied_address_refuses_start_before_regenerating_shipped_resources() 
 #[test]
 fn inherited_start_refuses_an_ancestor_redirect_before_reading_the_new_placement() {
     use std::os::unix::fs::symlink;
-    use swage_gateway::data_root_lock::DataRootLock;
+    use swage_gateway::data_root_hold::DataRootHold;
 
     let scratch = crate::support::scratch_tempdir();
     let first = scratch.path().join("first");
@@ -1059,7 +1091,7 @@ fn inherited_start_refuses_an_ancestor_redirect_before_reading_the_new_placement
     }
     symlink(&first, &route).unwrap();
     let configured = route.join("data");
-    let hold = DataRootLock::acquire(&configured).unwrap();
+    let hold = DataRootHold::acquire(&configured).unwrap();
     std::fs::write(
         second.join("data/provider-calls.toml"),
         "other_root_marker = true\n",

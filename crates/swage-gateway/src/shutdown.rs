@@ -1,26 +1,8 @@
 //! Gateway shutdown and recovery.
 //!
-//! Three functions manage the process lifecycle:
-//!
-//! - [`graceful_shutdown`] — awaits SIGTERM or SIGINT. Pass this to axum's
-//!   `serve().with_graceful_shutdown()` so the server stops accepting new
-//!   connections while existing ones drain.
-//!
-//! - [`shutdown_active_turns`] — cancels every in-flight turn's
-//!   `CancellationToken` and waits 500 ms for turn tasks to write partial
-//!   responses before the process exits.
-//!
-//! - [`recover_orphaned_turns`] — runs once at startup to transition any turns
-//!   left in an in-progress state by a previous unclean exit to `Interrupted`.
-//!
-//! - [`recover_orphaned_background_runs`] — runs once at startup to repair
-//!   maintenance rows left in `running` by a previous unclean exit.
-//!
-//! Typical call sequence at shutdown:
-//! ```text
-//! graceful_shutdown().await;
-//! shutdown_active_turns(&state).await;
-//! ```
+//! Signal handling begins before store admission. Once serving, shutdown
+//! stops active turns and drains their work. Startup recovery settles work
+//! that could not finish before the previous gateway exited.
 
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
@@ -49,39 +31,26 @@ pub(crate) const TURN_RECOVERY_REASON: &str = "The gateway stopped while the tur
 pub(crate) const SCHEDULE_INTERRUPTION_REASON: &str =
     "gateway stopped while schedule run was running";
 
-/// Wait for SIGTERM or SIGINT, then log and return.
-///
-/// Pass this to axum's `serve().with_graceful_shutdown()`. Returning from
-/// this future causes axum to stop accepting new connections and drain the
-/// ones already in flight.
-pub async fn graceful_shutdown() {
-    // Wrap SIGTERM setup in a cfg(unix) block — the API does not exist on Windows.
-    let sigterm = async {
-        #[cfg(unix)]
-        {
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("failed to install SIGTERM handler")
-                .recv()
-                .await;
+/// Install the process signal handlers before reading the store.
+pub(crate) fn watch_startup_signals(
+    stop: tokio_util::sync::CancellationToken,
+) -> std::io::Result<tokio::task::JoinHandle<()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(tokio::spawn(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
         }
-        // Non-Unix platforms: never resolve this branch, rely on ctrl_c only.
-        #[cfg(not(unix))]
-        std::future::pending::<()>().await;
-    };
-
-    tokio::select! {
-        _ = sigterm => {}
-        _ = tokio::signal::ctrl_c() => {}
-    }
-
-    info!("Shutdown signal received, draining connections...");
+        stop.cancel();
+    }))
 }
 
 /// Cancel all active turn tokens and wait briefly for their tasks to save state.
 ///
-/// Call this after `graceful_shutdown()` returns so that no new turns can be
-/// added while the cleanup loop runs (the server has already stopped accepting
-/// new connections at that point).
+/// Called when a process signal or the HTTP shutdown request ends serving.
 pub async fn shutdown_active_turns(state: &AppState) {
     state.turn_shutdown_started.store(true, Ordering::Release);
     let turns = state.turn_ownership.held().await;

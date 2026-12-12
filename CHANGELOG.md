@@ -402,22 +402,14 @@ All notable changes to Swage are documented in this file.
   the default and where it came from.
 - The composer's model menu shows each model by the name its listing
   gives it, as Settings does, and still chooses it by its catalogue key.
-- One start holds a data root at a time: `swage gateway start` holds it from
-  its first read of the store until the gateway it starts stops, and a
-  second start on the same root is refused as another gateway's. A store
-  owed a rebuild is rebuilt by the start command before the gateway starts,
-  which says so, and a detached gateway that does not become ready within
-  the start's wait is stopped rather than left running behind a reported
-  failure. A restart through a systemd service waits for a gateway still
-  rebuilding its store, however long that takes, rather than report a
-  failure while it goes on.
-- The data root a gateway holds is the directory a start opened, not
-  whatever its path later names. `swage gateway start` resolves the links
-  in the path once and holds that directory; `swage gateway restart` of a
-  standalone gateway starts the next gateway on the directory the running
-  one holds, and is refused, with the gateway left running, where no
-  gateway holds the directory the path names. A gateway from 0.0.2 or
-  earlier holds nothing: stop it and start it again rather than restart it.
+- The gateway checks its configuration, reserves the listening address and
+  prepares any store migration before it commits the store. A detached
+  start reports migration separately from its readiness timeout. If a
+  later startup step fails, the diagnostic says what happened to the store.
+- Standalone restart reserves the running gateway's data root before
+  stopping it. For a gateway from 0.0.2, which took no directory lock,
+  restart identifies the database the process has open. A systemd restart
+  checks the data root selected by the unit for its next invocation.
 - A plugin's provider adapter is given the settings saved for the model a
   round is for in both `request` and `reply`, where a settings section
   varies by model; `models` is still given the section defaults.
@@ -496,6 +488,10 @@ All notable changes to Swage are documented in this file.
 - The conversation socket's `cancel` frame; clients stop a turn through `POST /api/conversations/{id}/cancel`.
 
 ### Fixed
+
+- On Linux, another account with read access to a Swage data root can no
+  longer block gateway start or restart by locking the directory. Swage
+  holds an account-private lock file through startup and shutdown.
 
 - A conversation whose model has gone can still be used: choosing another
   model in the composer and sending keeps what was typed, a message the

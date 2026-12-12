@@ -13,8 +13,8 @@ use std::sync::atomic::AtomicUsize;
 use chrono::{DateTime, Utc};
 
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot};
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
 use swage_agent::ApprovalDecision;
@@ -545,6 +545,7 @@ pub struct AppState {
     pub worktree_host: Arc<crate::worktree::WorktreeHost>,
     /// Reschedulable inter-agent message expiry task.
     agent_message_expiry: Arc<Mutex<Option<AgentMessageExpiryRuntime>>>,
+    agent_message_expiry_tasks: TaskTracker,
     #[cfg(test)]
     dispatcher_build_failures_remaining: Arc<AtomicUsize>,
     #[cfg(test)]
@@ -554,7 +555,6 @@ pub struct AppState {
 struct AgentMessageExpiryRuntime {
     communication: CommunicationConfig,
     shutdown: CancellationToken,
-    _handle: JoinHandle<()>,
 }
 
 #[derive(Debug, Clone)]
@@ -775,6 +775,7 @@ impl AppState {
                 },
             )),
             agent_message_expiry: Arc::new(Mutex::new(None)),
+            agent_message_expiry_tasks: TaskTracker::new(),
             #[cfg(test)]
             dispatcher_build_failures_remaining: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
@@ -1133,6 +1134,12 @@ impl AppState {
         }
     }
 
+    pub(crate) async fn drain_agent_message_expiry(&self) {
+        self.agent_message_expiry_tasks.close();
+        self.stop_agent_message_expiry();
+        self.agent_message_expiry_tasks.wait().await;
+    }
+
     fn reschedule_agent_message_expiry_if_needed(
         &self,
         previous: CommunicationConfig,
@@ -1153,6 +1160,13 @@ impl AppState {
     }
 
     fn replace_agent_message_expiry(&self, communication: CommunicationConfig) {
+        let mut expiry = self
+            .agent_message_expiry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if self.agent_message_expiry_tasks.is_closed() {
+            return;
+        }
         let interval = std::time::Duration::from_secs(communication.expiry_interval_secs);
         let shutdown = CancellationToken::new();
         let handle = swage_agent::expiry::spawn_expiry_task_until_cancelled(
@@ -1160,15 +1174,15 @@ impl AppState {
             interval,
             shutdown.clone(),
         );
-        let previous = self
-            .agent_message_expiry
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .replace(AgentMessageExpiryRuntime {
-                communication,
-                shutdown,
-                _handle: handle,
-            });
+        self.agent_message_expiry_tasks.spawn(async move {
+            if let Err(error) = handle.await {
+                tracing::warn!(%error, "Agent message expiry did not stop cleanly");
+            }
+        });
+        let previous = expiry.replace(AgentMessageExpiryRuntime {
+            communication,
+            shutdown,
+        });
         if let Some(previous) = previous {
             previous.shutdown.cancel();
         }

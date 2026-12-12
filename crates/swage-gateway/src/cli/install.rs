@@ -48,11 +48,12 @@ pub fn load_install_config() -> Result<Option<ServiceInstallConfig>, ClientError
 
 /// The bind a gateway serves on: what its own command line named, and the
 /// saved lifecycle defaults beneath it.
-pub fn with_saved_defaults(
+pub(crate) fn with_saved_defaults(
+    root: &std::path::Path,
     port: Option<u16>,
     host: Option<String>,
 ) -> Result<(Option<u16>, Option<String>), ClientError> {
-    let saved = load_install_config()?.unwrap_or_default();
+    let saved = load_install_config_for_root(root)?.unwrap_or_default();
     Ok((port.or(saved.port), host.or(saved.host)))
 }
 

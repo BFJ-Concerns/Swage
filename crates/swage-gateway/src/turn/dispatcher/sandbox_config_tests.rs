@@ -1015,7 +1015,7 @@ async fn the_dispatcher_mounts_the_placement_read_from_the_held_root() {
     }
     let scratch = tempfile::tempdir().unwrap();
     let data_root = scratch.path().join("data");
-    let root = crate::data_root_lock::DataRootLock::acquire(&data_root).unwrap();
+    let root = crate::data_root_hold::DataRootHold::acquire(&data_root).unwrap();
     let path = ProviderCallPlacement::path(root.path());
     let original = "wrappers = []\n# placement read at startup\n";
     std::fs::write(&path, original).unwrap();

@@ -42,6 +42,32 @@ impl GatewayLifecycleEnvironment {
         )
     }
 
+    pub(super) fn runtime_dir(&self) -> Option<&Path> {
+        self.xdg_runtime_dir.as_deref()
+    }
+
+    pub(super) fn launch_directory(&self) -> std::io::Result<PathBuf> {
+        let home = self.home.clone().or_else(std::env::home_dir);
+        crate::launch::directory_in(self.runtime_dir(), home.as_deref(), self.swage_home())
+    }
+
+    fn has_relative_path(&self) -> bool {
+        [
+            Some(self.swage_home.as_path()),
+            self.home.as_deref(),
+            self.runtime_dir(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(Path::is_relative)
+    }
+
+    pub(super) fn resolve_against(&mut self, cwd: &Path) {
+        self.swage_home = cwd.join(&self.swage_home);
+        self.home = self.home.take().map(|home| cwd.join(home));
+        self.xdg_runtime_dir = self.xdg_runtime_dir.take().map(|runtime| cwd.join(runtime));
+    }
+
     pub fn apply_to_command(&self, command: &mut std::process::Command) {
         if self.swage_home_was_explicit {
             command.env("SWAGE_HOME", &self.swage_home);
@@ -74,11 +100,18 @@ pub fn recover_gateway_lifecycle_environment(
     {
         let environ = fs::read(format!("/proc/{pid}/environ"))
             .map_err(|error| format!("could not read /proc/{pid}/environ: {error}"))?;
-        lifecycle_environment_from_bytes(&environ).ok_or_else(|| {
+        let mut environment = lifecycle_environment_from_bytes(&environ).ok_or_else(|| {
             format!(
                 "gateway PID {pid} exposes neither SWAGE_HOME nor HOME; its data root cannot be determined"
             )
-        })
+        })?;
+        if environment.has_relative_path() {
+            let cwd = fs::read_link(format!("/proc/{pid}/cwd")).map_err(|error| {
+                format!("cannot read the working directory of gateway PID {pid}: {error}")
+            })?;
+            environment.resolve_against(&cwd);
+        }
+        Ok(environment)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -105,10 +138,51 @@ pub async fn recover_configured_gateway_metadata_at(
     Some(metadata)
 }
 
+pub(super) fn is_gateway_process(pid: u32) -> bool {
+    let executable = fs::read_link(format!("/proc/{pid}/exe")).ok();
+    let current = std::env::current_exe().ok();
+    let executable_matches = executable.as_ref().is_some_and(|path| {
+        Some(path) == current.as_ref()
+            || path.file_name() == Some(OsStr::new("swage"))
+            || path.file_name() == Some(OsStr::new("swage (deleted)"))
+    });
+    if !executable_matches {
+        return false;
+    }
+    fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|command| {
+        let args: Vec<_> = command.split(|byte| *byte == 0).skip(1).collect();
+        args.contains(&b"--server-mode".as_slice())
+            || (args.starts_with(&[b"gateway".as_slice(), b"start"])
+                || args.starts_with(&[b"gateway".as_slice(), b"restart"]))
+                && args.contains(&b"--foreground".as_slice())
+    })
+}
+
+pub(super) fn owns_gateway_listener(metadata: &RuntimeMetadata) -> bool {
+    let address = metadata
+        .address
+        .strip_prefix("http://")
+        .and_then(|address| address.parse::<std::net::SocketAddr>().ok());
+    address.is_some_and(|address| {
+        let inodes = listener_socket_inodes(&address.ip().to_string(), address.port());
+        pid_owns_listener(metadata.pid, &inodes)
+    })
+}
+
 /// Write recovered runtime metadata back to `metadata_path`, saying so where
 /// it cannot be written.
 pub fn restore_metadata(metadata: &RuntimeMetadata, metadata_path: &Path) {
-    if let Err(error) = metadata.save_to(metadata_path) {
+    let restore = || -> std::io::Result<()> {
+        let staging = metadata_path.with_file_name(format!(".recovered-{}", uuid::Uuid::new_v4()));
+        metadata.save_to(&staging)?;
+        let result = fs::hard_link(&staging, metadata_path);
+        let _ = fs::remove_file(staging);
+        match result {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            result => result,
+        }
+    };
+    if let Err(error) = restore() {
         eprintln!("Gateway is running but runtime metadata could not be restored: {error}");
     }
 }
@@ -122,32 +196,127 @@ pub async fn find_configured_gateway(
 ) -> Option<RuntimeMetadata> {
     let host = host.unwrap_or(DEFAULT_HOST);
     let port = port.unwrap_or(DEFAULT_PORT);
-    let health_host = health_host(host);
-    let address = format!("http://{health_host}:{port}");
-
-    let client = match GatewayClient::from_local_address(&address) {
-        Ok(client) => client,
-        Err(error) => {
-            eprintln!("Could not probe the local gateway: {error}");
-            return None;
-        }
-    };
-    if client.health().await.is_err() {
-        return None;
+    let bind = crate::startup::gateway_bind_address(host, port).ok()?;
+    let mut connect = bind;
+    if bind.ip().is_unspecified() {
+        connect.set_ip(if bind.is_ipv4() {
+            Ipv4Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        });
     }
+    let address = format!("http://{connect}");
 
     let pid = listener_pid(host, port)?;
-    if process_metadata_path(pid).as_deref() != Some(metadata_path) {
+    if !is_gateway_process(pid) || !metadata_belongs_to(pid, metadata_path) {
+        return None;
+    }
+    let client = GatewayClient::from_local_address(&address).ok()?;
+    if !matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), client.health()).await,
+        Ok(Ok(()))
+    ) {
         return None;
     }
     Some(RuntimeMetadata::new(pid, address))
 }
 
-fn health_host(host: &str) -> &str {
-    match host {
-        "0.0.0.0" | "::" | "[::]" => DEFAULT_HOST,
-        other => other,
+/// The command may discover the same metadata through a relative path,
+/// a root alias or a hard link. An unrelated copy cannot select a gateway.
+fn metadata_belongs_to(pid: u32, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(expected) = process_metadata_path(pid) else {
+        return false;
+    };
+    if let (Ok(expected), Ok(actual)) = (fs::metadata(&expected), fs::metadata(path)) {
+        return expected.dev() == actual.dev() && expected.ino() == actual.ino();
     }
+    // Recovery looks for a file which no longer exists. Its parent and
+    // filename still identify where the gateway would publish it.
+    let location = |file: &Path| {
+        let parent = file.parent()?.canonicalize().ok()?;
+        Some(parent.join(file.file_name()?))
+    };
+    expected == path || location(&expected).is_some_and(|expected| Some(expected) == location(path))
+}
+
+pub(super) fn live_metadata(
+    path: &Path,
+) -> Result<Option<RuntimeMetadata>, swage_client::error::ClientError> {
+    match RuntimeMetadata::load_from(path) {
+        Ok(meta) => Ok((is_gateway_process(meta.pid)
+            && owns_gateway_listener(&meta)
+            && metadata_belongs_to(meta.pid, path))
+        .then_some(meta)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(swage_client::error::ClientError::MetadataIo { source }),
+    }
+}
+
+pub(super) async fn find_running(
+    host: Option<&str>,
+    port: Option<u16>,
+    root: &Path,
+    metadata_path: &Path,
+) -> Result<Option<RuntimeMetadata>, swage_client::error::ClientError> {
+    if let Some(metadata) = live_metadata(metadata_path)? {
+        return Ok(Some(metadata));
+    }
+    let installed = super::install::load_install_config_for_root(root)?.unwrap_or_default();
+    Ok(find_configured_gateway(
+        host.or(installed.host.as_deref()),
+        port.or(installed.port),
+        metadata_path,
+    )
+    .await)
+}
+
+/// A serving gateway can publish metadata even when its launch record is
+/// missing or still says it is starting.
+pub(super) fn observe_launch(
+    directory: &Path,
+    metadata_path: &Path,
+    root: &Path,
+    matches: impl Fn(&crate::launch::LaunchRecord) -> bool,
+) -> Result<Option<crate::launch::Observed>, String> {
+    use crate::launch::{Boundary, LaunchRecord, Observed, Phase, ProcessIdentity};
+    let mut observed = LaunchRecord::observe(directory)
+        .map_err(|error| error.to_string())?
+        .filter(|entry| matches(&entry.record));
+    if observed
+        .as_ref()
+        .is_some_and(|entry| !entry.running || !matches!(entry.record.phase, Phase::Admitting))
+    {
+        return Ok(observed);
+    }
+    if let Some(metadata) = live_metadata(metadata_path).map_err(|error| error.to_string())?
+        && let Ok(process) = ProcessIdentity::of(metadata.pid)
+    {
+        let ready = Phase::Ready {
+            address: metadata.address,
+        };
+        if let Some(entry) = &mut observed {
+            if entry.record.process == process {
+                entry.record.phase = ready;
+            }
+        } else {
+            let record = LaunchRecord {
+                process,
+                root: root.to_owned(),
+                began_at: metadata.started_at,
+                invocation: None,
+                phase: ready,
+                boundary: Boundary::After { carried_from: None },
+            };
+            if matches(&record) {
+                observed = Some(Observed {
+                    running: true,
+                    record,
+                });
+            }
+        }
+    }
+    Ok(observed)
 }
 
 fn listener_pid(host: &str, port: u16) -> Option<u32> {
@@ -207,12 +376,20 @@ fn parse_proc_net_local_address(value: &str) -> Option<(IpAddr, u16)> {
 
     if host_hex.len() == 8 {
         let raw = u32::from_str_radix(host_hex, 16).ok()?;
-        return Some((IpAddr::V4(Ipv4Addr::from(raw.to_le_bytes())), port));
+        return Some((IpAddr::V4(Ipv4Addr::from(raw.to_ne_bytes())), port));
     }
 
-    // IPv6 addresses in /proc/net/tcp6 are enough for wildcard detection here.
-    if host_hex.len() == 32 && host_hex.chars().all(|value| value == '0') {
-        return Some((IpAddr::V4(Ipv4Addr::UNSPECIFIED), port));
+    if host_hex.len() == 32 && host_hex.is_ascii() {
+        let mut bytes = [0; 16];
+        for (word, output) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let start = word * 8;
+            output.copy_from_slice(
+                &u32::from_str_radix(&host_hex[start..start + 8], 16)
+                    .ok()?
+                    .to_ne_bytes(),
+            );
+        }
+        return Some((IpAddr::V6(std::net::Ipv6Addr::from(bytes)), port));
     }
 
     None
@@ -220,46 +397,40 @@ fn parse_proc_net_local_address(value: &str) -> Option<(IpAddr, u16)> {
 
 #[cfg(target_os = "linux")]
 fn host_matches(configured_host: &str, listener_host: IpAddr) -> bool {
-    if configured_host == "0.0.0.0" || configured_host == "::" || configured_host == "[::]" {
-        return listener_host.is_unspecified();
-    }
-
     configured_host
+        .trim_matches(['[', ']'])
         .parse::<IpAddr>()
-        .map(|configured| configured == listener_host)
-        .unwrap_or(false)
+        .is_ok_and(|configured| {
+            configured == listener_host
+                || (listener_host.is_unspecified()
+                    && configured.is_ipv4() == listener_host.is_ipv4())
+        })
 }
 
 #[cfg(target_os = "linux")]
 fn pid_owning_any_socket_inode(inodes: &HashSet<String>) -> Option<u32> {
-    let proc_entries = fs::read_dir("/proc").ok()?;
-    for entry in proc_entries.flatten() {
-        let file_name = entry.file_name();
-        let Some(pid_text) = file_name.to_str() else {
-            continue;
-        };
-        let Ok(pid) = pid_text.parse::<u32>() else {
-            continue;
-        };
-        let fd_dir = entry.path().join("fd");
-        let Ok(fd_entries) = fs::read_dir(fd_dir) else {
-            continue;
-        };
-        for fd_entry in fd_entries.flatten() {
-            let Ok(target) = fs::read_link(fd_entry.path()) else {
-                continue;
-            };
-            let target = target.to_string_lossy();
-            if let Some(inode) = target
-                .strip_prefix("socket:[")
-                .and_then(|value| value.strip_suffix(']'))
-                && inodes.contains(inode)
-            {
-                return Some(pid);
-            }
-        }
-    }
-    None
+    fs::read_dir("/proc")
+        .ok()?
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .find(|&pid| pid_owns_listener(pid, inodes))
+}
+
+#[cfg(target_os = "linux")]
+fn pid_owns_listener(pid: u32, inodes: &HashSet<String>) -> bool {
+    let Ok(descriptors) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    descriptors
+        .flatten()
+        .filter_map(|entry| fs::read_link(entry.path()).ok())
+        .any(|target| {
+            target
+                .to_str()
+                .and_then(|target| target.strip_prefix("socket:["))
+                .and_then(|inode| inode.strip_suffix(']'))
+                .is_some_and(|inode| inodes.contains(inode))
+        })
 }
 
 /// The bind a running gateway was started with on its own command line —
@@ -310,10 +481,9 @@ fn explicit_bind_from_cmdline(cmdline: &[u8]) -> ExplicitBind {
 
 #[cfg(target_os = "linux")]
 fn process_metadata_path(pid: u32) -> Option<PathBuf> {
-    let environ = fs::read(format!("/proc/{pid}/environ")).ok()?;
-    let environment = lifecycle_environment_from_bytes(&environ)?;
-
-    Some(environment.metadata_path())
+    recover_gateway_lifecycle_environment(pid)
+        .ok()
+        .map(|env| env.metadata_path())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -322,7 +492,9 @@ fn process_metadata_path(_pid: u32) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn lifecycle_environment_from_bytes(environ: &[u8]) -> Option<GatewayLifecycleEnvironment> {
+pub(super) fn lifecycle_environment_from_bytes(
+    environ: &[u8],
+) -> Option<GatewayLifecycleEnvironment> {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
     let mut home = None;
@@ -367,6 +539,47 @@ fn lifecycle_environment_from_bytes(environ: &[u8]) -> Option<GatewayLifecycleEn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relative_root_and_runtime_directory_use_the_gateway_working_directory() {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+
+        let mut subprocess = Command::new("/bin/sh")
+            .args(["-c", "printf 'ready\\n'; read -r finish"])
+            .current_dir("/usr")
+            .env("SWAGE_HOME", "state")
+            .env("XDG_RUNTIME_DIR", "runtime")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        std::io::BufReader::new(subprocess.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready, "ready\n");
+        let environment = recover_gateway_lifecycle_environment(subprocess.id());
+        subprocess.kill().unwrap();
+        subprocess.wait().unwrap();
+        let environment = environment.unwrap();
+        assert_eq!(environment.swage_home(), Path::new("/usr/state"));
+        assert_eq!(environment.runtime_dir(), Some(Path::new("/usr/runtime")));
+    }
+
+    #[test]
+    fn recovering_metadata_cannot_replace_a_published_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("metadata.json");
+        RuntimeMetadata::new(22, "http://127.0.0.1:2".into())
+            .save_to(&path)
+            .unwrap();
+        restore_metadata(
+            &RuntimeMetadata::new(11, "http://127.0.0.1:1".into()),
+            &path,
+        );
+        assert_eq!(RuntimeMetadata::load_from(&path).unwrap().pid, 22);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -421,10 +634,8 @@ mod tests {
     fn host_matching_respects_wildcard_and_exact_addresses() {
         assert!(host_matches("127.0.0.1", IpAddr::V4(Ipv4Addr::LOCALHOST)));
         assert!(host_matches("0.0.0.0", IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
-        assert!(!host_matches(
-            "127.0.0.1",
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-        ));
+        assert!(host_matches("127.0.0.1", IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+        assert!(!host_matches("127.0.0.1", "::".parse().unwrap()));
     }
 
     #[cfg(target_os = "linux")]
