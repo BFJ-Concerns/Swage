@@ -35,7 +35,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::{Stream, StreamExt};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha384};
 use swage_core::{
     CompletionRequest, CompletionResponse, EffortCapability, ProviderAttemptDestination,
     ProviderError, StreamChunk, ToolCompletionRequest, ToolCompletionResponse,
@@ -75,12 +75,14 @@ impl KeySource {
 /// What reading a source gave: its key, none, or why it could not be read.
 type KeyRead = Result<Option<String>, ProviderError>;
 
-/// What a provider was built with for its key: a fingerprint of the key it
-/// sends (`None` for an endpoint configured with no key), or that its key
-/// could not be read, so it sends nothing. The key itself is never kept.
+/// What a provider was built with for its key: a SHA-384 fingerprint of the
+/// key it sends (`None` for an endpoint configured with no key), or that its
+/// key could not be read, so it sends nothing. The fingerprint decides
+/// whether a provider's key has changed and so is SHA-384; the key itself is
+/// never kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BuiltKey {
-    Sent(Option<[u8; 32]>),
+    Sent(Option<[u8; 48]>),
     Unread,
 }
 
@@ -89,7 +91,7 @@ impl BuiltKey {
         match read {
             Ok(key) => Self::Sent(
                 key.as_deref()
-                    .map(|key| Sha256::digest(key.as_bytes()).into()),
+                    .map(|key| Sha384::digest(key.as_bytes()).into()),
             ),
             Err(_) => Self::Unread,
         }
