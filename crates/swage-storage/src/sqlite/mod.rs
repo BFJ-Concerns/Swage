@@ -120,8 +120,8 @@ impl SqliteStorage {
 
     /// Bring the store at `path` to this build's form without opening it for
     /// use: carry it forward where its schema is a carried release's, and
-    /// return the release that introduced that schema. A new store is created empty, and a store whose
-    /// schema is neither this build's nor a carried release's is refused
+    /// return the release that introduced that schema. A new store gets
+    /// this build's schema. An unrecognised schema is refused
     /// with no byte written, as [`Self::open`] refuses it. The caller holds
     /// the store's data root, as for [`Self::open`], and `data_root` answers
     /// what carrying asks of it, as for [`Self::open_in_data_root`].

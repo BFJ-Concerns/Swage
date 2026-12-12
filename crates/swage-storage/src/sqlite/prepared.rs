@@ -34,7 +34,7 @@ use swage_core::StorageError;
 
 use super::release_steps::{self, DataRoot, NoDataRoot, Release};
 use super::standing::{self, Standing};
-use super::{SqliteStorage, carry, create_private_file};
+use super::{SqliteStorage, carry, schema};
 
 /// A store read, and rebuilt where a carried release made it, with nothing
 /// of it changed yet. See the module documentation.
@@ -45,7 +45,7 @@ pub struct PreparedStore {
 
 /// What the commit of a prepared store has to do.
 enum Owed {
-    /// There is no store: an empty one is created.
+    /// No schema exists yet. Commit builds this build's schema.
     Creation,
     /// The store is this build's already.
     Nothing,
@@ -98,7 +98,9 @@ impl PreparedStore {
             Standing::Current => Owed::Nothing,
             Standing::ReleaseSchema(release) => {
                 before_rebuilding(carried[release].version);
-                Owed::Switch(Box::new(carry::Built::forward(path, carried, release, data_root)?))
+                Owed::Switch(Box::new(carry::Built::forward(
+                    path, carried, release, data_root,
+                )?))
             }
         };
         Ok(Self {
@@ -133,8 +135,7 @@ impl PreparedStore {
                     ))
                 })?;
                 if matches!(self.owed, Owed::Creation) {
-                    create_private_file(&self.path)
-                        .map_err(|e| StorageError::ConnectionFailed(e.to_string()))?;
+                    initialise_empty_store(&self.path)?;
                 }
             }
         }
@@ -143,6 +144,33 @@ impl PreparedStore {
             carried_from,
         })
     }
+}
+
+/// Publish a new database only after its schema transaction commits. An
+/// existing empty database keeps its inode and permissions.
+fn initialise_empty_store(path: &Path) -> Result<(), StorageError> {
+    use rusqlite::OpenFlags;
+    match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE) {
+        Ok(conn) => return schema::ensure_schema(&conn),
+        Err(error) if path.try_exists().unwrap_or(true) => {
+            return Err(StorageError::ConnectionFailed(error.to_string()));
+        }
+        Err(_) => {}
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let staged = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|error| StorageError::ConnectionFailed(error.to_string()))?;
+    let conn = Connection::open(staged.path())
+        .map_err(|error| StorageError::ConnectionFailed(error.to_string()))?;
+    schema::ensure_schema(&conn)?;
+    drop(conn);
+    staged
+        .persist_noclobber(path)
+        .map_err(|error| StorageError::ConnectionFailed(error.to_string()))?;
+    Ok(())
 }
 
 impl CommittedStore {
@@ -279,6 +307,6 @@ mod tests {
         assert!(files(root.path()).is_empty(), "preparing creates nothing");
 
         prepared.commit().expect("the store is created");
-        assert!(path.exists());
+        assert_eq!(standing::read(&path, RELEASE).unwrap(), Standing::Current);
     }
 }
