@@ -4,17 +4,6 @@ All notable changes to Swage are documented in this file.
 
 ## Unreleased
 
-### Before upgrading
-
-- Tool-result images saved by delegated sessions in a shared output
-  directory on 0.0.2, 0.0.3 or a 0.0.4 release that uses shared output
-  are replayed as text references. The files stay on disk. Swage cannot
-  tell which session owns each file in the shared directory.
-- A provider-call wrapper that returns a body rewrite carrying a secret
-  value delivered to that invocation is now refused and stops the call,
-  where 0.0.3 masked the value in place. Review any placed wrapper that
-  injects delivered secrets into request bodies rather than headers.
-
 ### Added
 
 - **Settings → Accessibility**, kept in the browser: movement on, off or
@@ -1049,6 +1038,102 @@ All notable changes to Swage are documented in this file.
   stop is finished before the data root is released.
 - A turn's failure reaches open views only once it is recorded, so what
   a view is told and what polling the turn answers agree.
+
+## 0.0.5
+
+### Breaking changes and upgrade notes
+
+- **Upgrading from 0.0.2, 0.0.3 or 0.0.4:** a data root made by any of
+  these releases opens under 0.0.5 and rebuilds its store into 0.0.5's
+  schema before the gateway starts. Stores from 0.0.1 or from builds of
+  `main` between releases are refused before anything under the data root
+  is written.
+- **Tool-result images in shared output directories:** tool-result images
+  saved by delegated sessions in a shared output directory on 0.0.2, 0.0.3
+  or a 0.0.4 release that uses shared output are replayed as text
+  references. The files stay on disk; Swage cannot tell which session owns
+  each file in the shared directory.
+- **Provider-call wrappers that put a delivered secret in the body:** a
+  provider-call wrapper that returns a body rewrite carrying a secret
+  value delivered to that invocation is now refused and stops the call,
+  where 0.0.3 masked the value in place. Review any placed wrapper that
+  injects delivered secrets into request bodies rather than headers.
+- **Conversation-socket clients:** `attached` is the first frame of every
+  admitted socket; answer every `heartbeat` frame or be released after ten
+  seconds; name channels in the upgrade query (a later `subscribe` takes
+  effect at its `subscribed` acknowledgement and replays nothing); and
+  `MessageView` carries `parts` in place of `tool_calls`.
+- **Restarting a gateway from 0.0.2 or earlier:** such a gateway holds no
+  data root for `swage gateway restart` to hand on. Stop it and start it
+  again rather than restart it.
+- **Addresses in the web interface:** the separate start page is gone and
+  a new session is ready for its first message at `/`; the operator page
+  is now Activity at `/activity`. `/settings/automation` and
+  `/settings/display` still open the pages now called Tools and
+  Appearance.
+
+### Added
+
+- **Settings → Accessibility:** kept in the browser: movement on, off or
+  following the system's reduced-motion setting; the background pattern on
+  or off; more contrast; underlined links; and text size and spacing. With
+  movement off the page draws no animation frames.
+- **Folded tool calls:** a reply's tool calls fold into one line that says
+  what was done ("Ran 4 shell commands, read 2 files") and opens to the
+  calls themselves. A call that went wrong is named on the folded line and
+  stands open inside the group, and a surface or workflow run a call
+  produced is drawn as a card beside the group, never inside the fold.
+- **Schedules can be changed and deleted:** the Schedules page changes and
+  deletes a schedule and shows each schedule's runs. Until now a schedule
+  could only be made, paused and run from the interface.
+- **Surface addresses and opening messages on the wire:** `surface_write`
+  and `surface_library` with `add` return `view_url`, the app address of
+  each surface they changed or created, as `workflow_run` already does.
+  `RecentSession` carries `opening_message`, the first message the person
+  sent, which the session list names an untitled session by.
+
+### Changed
+
+- **A rebuilt web interface:** navigation has four places: Sessions,
+  Activity, Schedules and Settings. Sessions lists every session beside
+  the open one, with a topic filter. Activity shows what is waiting on
+  you, what is running and what ran last, and its Record view holds the
+  audit trail: events, setting changes, variants chosen and turn context.
+  Settings has one navigation list grouped as Models, Agents, Tools and
+  safety, Connections and This browser; channels and devices each show
+  their status beside their configuration, and the provider page lists
+  providers first and opens one at a time. A topic's settings read About,
+  Folders, Surfaces, Sessions and Security. The surface library is reached
+  from a session's surfaces pane and at `/library`. A settings page says
+  whether its changes are saved in a mark that stays in view while the
+  page scrolls.
+- **Dark and light themes:** both are drawn from one set of colour tokens
+  (`frontend/src/lib/styles/tokens.css`), set in Geist and Geist Mono,
+  with a hatched background that responds to the pointer and thins out
+  towards text. All text sits on solid ground.
+- **Replies drawn in arrival order:** the conversation view draws a
+  running reply's passages and tool calls in the order they arrived, keeps
+  that order when the reply settles or reloads where delivery order was
+  recorded, replays a running turn from its start after a refresh or
+  dropped connection, and replaces a silent socket after fifteen seconds.
+
+### Fixed
+
+- **The data root a gateway holds:** it is the directory a start opened,
+  not whatever its path later names. `swage gateway start` resolves the
+  links in the path once and holds that directory; `swage gateway restart`
+  of a standalone gateway starts the next gateway on the directory the
+  running one holds, and is refused, with the gateway left running, where
+  no gateway holds the directory the path names.
+- **Per-model settings for plugin provider adapters:** a plugin's provider
+  adapter is given the settings saved for the model a round is for in both
+  `request` and `reply`, where a settings section varies by model;
+  `models` is still given the section defaults.
+- **JavaScript assembly on a thread of its own:** a turn that composes its
+  context with a named JavaScript assembly no longer risks aborting the
+  gateway with `Check failed: IsOnCentralStack()`. The script runs on a
+  thread of its own, so the JavaScript engine has its whole stack however
+  deep in a turn the assembly is reached.
 
 ## 0.0.4
 
