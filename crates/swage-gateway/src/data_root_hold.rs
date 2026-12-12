@@ -130,7 +130,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -232,6 +232,24 @@ impl Reserved {
     /// is of a release that takes no lock (0.0.2 and earlier).
     pub fn holders(&self) -> io::Result<Vec<u32>> {
         holders::of(self.locks.root.directory(), Some(self.locks.account.file()))
+    }
+
+    /// Whether a gateway from a release without root locks has this
+    /// directory's database open, even if the directory has been renamed.
+    pub(crate) fn process_has_store_open(&self, pid: u32) -> bool {
+        let Ok(store) = self
+            .locks
+            .root
+            .open_entry(crate::startup::STORE_FILE, libc::O_RDONLY, 0)
+            .and_then(|file| file.metadata())
+        else {
+            return false;
+        };
+        std::fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|descriptors| {
+            descriptors.flatten().any(|fd| {
+                std::fs::metadata(fd.path()).is_ok_and(|file| opened_root::same_file(&store, &file))
+            })
+        })
     }
 
     /// Take the hold now, or refuse with what holds the root.
@@ -350,6 +368,13 @@ impl DataRootHold {
         self.locks.root.path()
     }
 
+    /// A process-local path for filesystem operations which must follow the
+    /// opened directory through a rename. The caller retains this hold for
+    /// every use of the path; externally visible paths use [`Self::path`].
+    pub(crate) fn io_root(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.locks.root.descriptor()))
+    }
+
     /// Whether [`Self::path`] still names the held directory.
     pub fn names_held_directory(&self) -> bool {
         self.locks.root.is_named_by_its_path()
@@ -429,16 +454,27 @@ impl DataRootHold {
     /// changes the environment, and takes as its own the descriptors the
     /// variable names, which nothing else in the process may be using.
     pub unsafe fn take_inherited(root: &Path) -> Option<Result<Self, HoldRefused>> {
-        let named = std::env::var(HELD_DESCRIPTORS).ok()?;
+        let named = std::env::var_os(HELD_DESCRIPTORS)?;
         // SAFETY: the caller keeps process entry single-threaded.
         unsafe { std::env::remove_var(HELD_DESCRIPTORS) };
-        let (directory, account) = named.split_once(',')?;
-        let (directory, account) = (directory.parse().ok()?, account.parse().ok()?);
-        // SAFETY: the starting command passed these descriptors for this
-        // process to own. Both are taken before either is found missing, so
-        // one that came without the other is closed.
-        let (directory, account) = unsafe { (inherited(directory), inherited(account)) };
-        Some(Self::adopt(directory?, account?, root))
+        let invalid = || HoldRefused::Failed("Invalid inherited data-root hold.".into());
+        let (directory, account) = named
+            .to_str()
+            .and_then(|s| s.split_once(','))
+            .unwrap_or(("", ""));
+        let directory = directory.parse::<RawFd>().ok();
+        let account = account.parse::<RawFd>().ok();
+        // Take each valid descriptor exactly once even when the other is
+        // malformed. Returning the refusal then closes what was passed.
+        let distinct = directory != account;
+        let directory = directory.and_then(|fd| unsafe { inherited(fd) });
+        let account = account
+            .filter(|_| distinct)
+            .and_then(|fd| unsafe { inherited(fd) });
+        Some(match (directory, account) {
+            (Some(directory), Some(account)) => Self::adopt(directory, account, root),
+            _ => Err(invalid()),
+        })
     }
 
     /// Take `directory` and `account`, opened by the process that held the

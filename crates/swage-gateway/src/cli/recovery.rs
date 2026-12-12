@@ -191,11 +191,19 @@ pub async fn find_configured_gateway(
 ) -> Option<RuntimeMetadata> {
     let host = host.unwrap_or(DEFAULT_HOST);
     let port = port.unwrap_or(DEFAULT_PORT);
-    let health_host = health_host(host);
-    let address = format!("http://{health_host}:{port}");
+    let bind = crate::startup::gateway_bind_address(host, port).ok()?;
+    let mut connect = bind;
+    if bind.ip().is_unspecified() {
+        connect.set_ip(if bind.is_ipv4() {
+            Ipv4Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        });
+    }
+    let address = format!("http://{connect}");
 
     let pid = listener_pid(host, port)?;
-    if !is_gateway_process(pid) || process_metadata_path(pid).as_deref() != Some(metadata_path) {
+    if !is_gateway_process(pid) || !metadata_belongs_to(pid, metadata_path) {
         return None;
     }
     let client = GatewayClient::from_local_address(&address).ok()?;
@@ -208,11 +216,102 @@ pub async fn find_configured_gateway(
     Some(RuntimeMetadata::new(pid, address))
 }
 
-fn health_host(host: &str) -> &str {
-    match host {
-        "0.0.0.0" | "::" | "[::]" => DEFAULT_HOST,
-        other => other,
+/// The command may discover the same metadata through a relative path,
+/// a root alias or a hard link. An unrelated copy cannot select a gateway.
+fn metadata_belongs_to(pid: u32, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(expected) = process_metadata_path(pid) else {
+        return false;
+    };
+    if let (Ok(expected), Ok(actual)) = (fs::metadata(&expected), fs::metadata(path)) {
+        return expected.dev() == actual.dev() && expected.ino() == actual.ino();
     }
+    // Recovery looks for a file which no longer exists. Its parent and
+    // filename still identify where the gateway would publish it.
+    let location = |file: &Path| {
+        let parent = file.parent()?.canonicalize().ok()?;
+        Some(parent.join(file.file_name()?))
+    };
+    expected == path || location(&expected).is_some_and(|expected| Some(expected) == location(path))
+}
+
+pub(super) fn live_metadata(
+    path: &Path,
+) -> Result<Option<RuntimeMetadata>, swage_client::error::ClientError> {
+    match RuntimeMetadata::load_from(path) {
+        Ok(meta) => Ok((is_gateway_process(meta.pid)
+            && owns_gateway_listener(&meta)
+            && metadata_belongs_to(meta.pid, path))
+        .then_some(meta)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(swage_client::error::ClientError::MetadataIo { source }),
+    }
+}
+
+pub(super) async fn find_running(
+    host: Option<&str>,
+    port: Option<u16>,
+    root: &Path,
+    metadata_path: &Path,
+) -> Result<Option<RuntimeMetadata>, swage_client::error::ClientError> {
+    if let Some(metadata) = live_metadata(metadata_path)? {
+        return Ok(Some(metadata));
+    }
+    let installed = super::install::load_install_config_for_root(root)?.unwrap_or_default();
+    Ok(find_configured_gateway(
+        host.or(installed.host.as_deref()),
+        port.or(installed.port),
+        metadata_path,
+    )
+    .await)
+}
+
+/// A serving gateway can publish metadata even when its launch record is
+/// missing or still says it is starting.
+pub(super) fn observe_launch(
+    directory: &Path,
+    metadata_path: &Path,
+    root: &Path,
+    matches: impl Fn(&crate::launch::LaunchRecord) -> bool,
+) -> Result<Option<crate::launch::Observed>, String> {
+    use crate::launch::{Boundary, LaunchRecord, Observed, Phase, ProcessIdentity};
+    let mut observed = LaunchRecord::observe(directory)
+        .map_err(|error| error.to_string())?
+        .filter(|entry| matches(&entry.record));
+    if observed
+        .as_ref()
+        .is_some_and(|entry| !entry.running || !matches!(entry.record.phase, Phase::Admitting))
+    {
+        return Ok(observed);
+    }
+    if let Some(metadata) = live_metadata(metadata_path).map_err(|error| error.to_string())?
+        && let Ok(process) = ProcessIdentity::of(metadata.pid)
+    {
+        let ready = Phase::Ready {
+            address: metadata.address,
+        };
+        if let Some(entry) = &mut observed {
+            if entry.record.process == process {
+                entry.record.phase = ready;
+            }
+        } else {
+            let record = LaunchRecord {
+                process,
+                root: root.to_owned(),
+                began_at: metadata.started_at,
+                invocation: None,
+                phase: ready,
+                boundary: Boundary::After { carried_from: None },
+            };
+            if matches(&record) {
+                observed = Some(Observed {
+                    running: true,
+                    record,
+                });
+            }
+        }
+    }
+    Ok(observed)
 }
 
 fn listener_pid(host: &str, port: u16) -> Option<u32> {

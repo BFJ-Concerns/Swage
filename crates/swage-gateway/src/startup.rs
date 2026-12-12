@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 const CODEX_COMPLETION_UNSUPPORTED_REASON: &str = "Codex turns run through the App Server harness";
 
 /// The store's file name under the data root.
-const STORE_FILE: &str = "swage.db";
+pub(crate) const STORE_FILE: &str = "swage.db";
 
 pub(crate) fn gateway_bind_address(
     host: &str,
@@ -79,33 +79,28 @@ pub async fn run_gateway(
             root.display()
         );
     }
-    let db_path = root.join(STORE_FILE);
+    let io_root = held.io_root();
+    let db_path = io_root.join(STORE_FILE);
+    let display_db_path = root.join(STORE_FILE);
     let checked = async {
-        let (port, host) = crate::cli::install::with_saved_defaults(&root, port, host)
-            .map_err(|error| error.to_string())?;
         launch.reading_store();
-        let carry_owed = check_data_root_store(&root)?;
+        let carry_owed = swage_storage::SqliteStorage::check_known(&db_path)
+            .map_err(|error| storage_open_error(&display_db_path, &error))?;
         launch.checking();
-        let loaded = if carry_owed.is_some() {
-            swage_config::load_running_config_for_carry(&root)
-        } else {
-            swage_config::load_running_config_from(&root)
-        };
-        let mut config = loaded.map_err(|error| {
-            error
-                .problems
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n")
-        })?;
-        let managed_secret_key = read_managed_secret_key(&root)?;
+        let (config, managed_secret_key) =
+            read_launch_config(&root, port, host, carry_owed.is_some(), &stop).await?;
+        let opened_placement = open_provider_call_placement(held)?;
+        let address = gateway_bind_address(&config.server.host, config.server.port)
+            .map_err(|error| error.to_string())?;
+        let listener = tokio::net::TcpListener::bind(address)
+            .await
+            .map_err(|error| format!("Failed to bind to {address}: {error}"))?;
         init_logging(&config);
         launch.reading_store();
         let prepared = swage_storage::SqliteStorage::prepare_in_data_root(
             &db_path,
             &DataRootAtStart {
-                root: &root,
+                root: &io_root,
                 config: &config,
                 managed_secret_key: &managed_secret_key,
             },
@@ -114,23 +109,11 @@ pub async fn run_gateway(
                 launch.carrying(release);
             },
         )
-        .map_err(|error| storage_open_error(&db_path, &error))?;
+        .map_err(|error| storage_open_error(&display_db_path, &error))?;
         launch.checking();
         if stop.is_cancelled() {
             return Err("Gateway startup was stopped before the store committed.".into());
         }
-        if let Some(port) = port {
-            config.server.port = port;
-        }
-        if let Some(host) = host {
-            config.server.host = host;
-        }
-        let opened_placement = open_provider_call_placement(held)?;
-        let address = gateway_bind_address(&config.server.host, config.server.port)
-            .map_err(|error| error.to_string())?;
-        let listener = tokio::net::TcpListener::bind(address)
-            .await
-            .map_err(|error| format!("Failed to bind to {address}: {error}"))?;
         check_root()?;
         Ok::<_, String>((
             prepared,
@@ -151,21 +134,24 @@ pub async fn run_gateway(
     };
     let commit_error = |error: &CommitRefused| match error {
         CommitRefused::Stopped => "Gateway startup was stopped before the store committed.".into(),
-        CommitRefused::Store(error) => storage_open_error(&db_path, error),
+        CommitRefused::Store(error) => storage_open_error(&display_db_path, error),
         CommitRefused::Record(error) => format!("Cannot record the gateway commit: {error}"),
     };
     let (mut admitted, committed) = launch
         .commit(prepared, commit_error)
         .map_err(|error| commit_error(&error))?;
     let result = async {
-        if let Some(log) = log {
-            crate::cli::start::publish_detached_output(&directory, &log)?;
-        }
         check_root()?;
+        if let Some(log) = log {
+            let destination = log
+                .strip_prefix(&root)
+                .map_or_else(|_| log.clone(), |name| io_root.join(name));
+            crate::cli::start::publish_detached_output(&directory, &destination)?;
+        }
         let storage = committed
             .open()
-            .map_err(|error| storage_open_error(&db_path, &error))?;
-        install_managed_secret_key(&root, managed_secret_key)?;
+            .map_err(|error| storage_open_error(&display_db_path, &error))?;
+        install_managed_secret_key(&io_root, managed_secret_key)?;
         let placement = match opened_placement {
             Some(placement) => placement,
             None => hold_provider_call_placement(held)?,
@@ -173,7 +159,7 @@ pub async fn run_gateway(
         run_admitted(
             placement,
             config,
-            root,
+            held,
             listener,
             Arc::new(storage),
             &mut admitted,
@@ -190,22 +176,65 @@ pub async fn run_gateway(
     result
 }
 
+/// A configuration file may be a pipe. Its reader owns no hold and writes
+/// nothing, so the gateway can exit while the file is still waiting for input.
+async fn read_launch_config(
+    root: &std::path::Path,
+    port: Option<u16>,
+    host: Option<String>,
+    carrying: bool,
+    stop: &CancellationToken,
+) -> Result<(swage_config::ResolvedConfig, ManagedSecretKey), String> {
+    let root = root.to_owned();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("gateway-config".into())
+        .spawn(move || {
+            let result = (|| {
+                let (port, host) = crate::cli::install::with_saved_defaults(&root, port, host)
+                    .map_err(|error| error.to_string())?;
+                let mut config = if carrying {
+                    swage_config::load_running_config_for_carry(&root)
+                } else {
+                    swage_config::load_running_config_from(&root)
+                }
+                .map_err(|error| error.to_string())?;
+                if let Some(port) = port {
+                    config.server.port = port;
+                }
+                if let Some(host) = host {
+                    config.server.host = host;
+                }
+                Ok((config, read_managed_secret_key(&root)?))
+            })();
+            let _ = send.send(result);
+        })
+        .map_err(|error| format!("Cannot start configuration reader: {error}"))?;
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => Err("Gateway startup was stopped before the store committed.".into()),
+        result = receive => result.map_err(|_| "The configuration reader exited unexpectedly.")?,
+    }
+}
+
 async fn run_admitted(
     (placement, placement_file): (swage_config::ProviderCallPlacement, swage_sandbox::HeldFile),
     config: swage_config::ResolvedConfig,
-    root: PathBuf,
+    held: &crate::data_root_hold::DataRootHold,
     listener: tokio::net::TcpListener,
     raw_storage: Arc<swage_storage::SqliteStorage>,
     admitted: &mut crate::launch::Admitted,
     stop: CancellationToken,
 ) -> Result<(), String> {
+    let root = held.path().to_path_buf();
+    let io_root = held.io_root();
     let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok().map(PathBuf::from);
     let metadata_path = RuntimeMetadata::metadata_path_for(
         std::env::var("SWAGE_HOME")
             .is_ok()
-            .then_some(root.as_path()),
+            .then_some(io_root.as_path()),
         runtime_dir.as_deref(),
-        &root,
+        &io_root,
     );
     swage_sandbox::configure_environment_passthrough(
         config.sandbox.environment_passthrough.clone(),
@@ -525,7 +554,7 @@ async fn run_admitted(
     })?;
     state.start_agent_message_expiry();
     let router = crate::server::build_router(state.clone());
-    let background_shutdown = CancellationToken::new();
+    let background_shutdown = stop.child_token();
     let schedule_handle = crate::schedule::spawn_schedule_loop_until_cancelled(
         state.clone(),
         background_shutdown.clone(),
@@ -546,11 +575,19 @@ async fn run_admitted(
     );
     // Messages queued behind turns the restart orphaned run now that those
     // turns are settled.
-    match crate::turn_queue::drain_queues_at_startup(&state).await {
-        Ok(0) => {}
-        Ok(count) => tracing::info!(count, "draining turn queues left by the previous process"),
-        Err(error) => tracing::warn!(%error, "turn queues could not be drained at startup"),
-    }
+    let startup_queue_handle = {
+        let state = state.clone();
+        let stopping = background_shutdown.clone();
+        tokio::spawn(async move {
+            if !stopping.is_cancelled() {
+                match crate::turn_queue::drain_queues_at_startup(&state).await {
+                    Ok(0) => {}
+                    Ok(count) => info!(count, "draining turn queues left by the previous process"),
+                    Err(error) => warn!(%error, "turn queues could not be drained at startup"),
+                }
+            }
+        })
+    };
     // Memory curation: the platform's curator reads each attended
     // conversation into the operator's memory once it has fallen quiet.
     let curation_handle = crate::memory_curation::spawn_curation_loop_until_cancelled(
@@ -629,22 +666,20 @@ async fn run_admitted(
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
-        tokio::select! {
-            _ = stop.cancelled() => {
-                state_for_shutdown.shutdown_signal.cancel();
-                let _ = state_for_shutdown.broadcast.send(crate::websocket::ServerEvent::Shutdown {
-                    reason: "gateway shutdown signal".into(),
-                });
-            }
-            _ = state_for_shutdown.shutdown_signal.cancelled() => {
-                info!("HTTP shutdown endpoint triggered graceful shutdown");
-            }
-        }
-        // Cancel background loops (including periodic model listing refreshes)
-        // as soon as shutdown begins so no new wrapped request dispatches
-        // while active turns are shutting down.
+        let signalled = tokio::select! {
+            _ = stop.cancelled() => true,
+            _ = state_for_shutdown.shutdown_signal.cancelled() => false,
+        };
         background_for_shutdown.cancel();
         crate::shutdown::shutdown_active_turns(&state_for_shutdown).await;
+        if signalled {
+            state_for_shutdown.shutdown_signal.cancel();
+            let _ = state_for_shutdown
+                .broadcast
+                .send(crate::websocket::ServerEvent::Shutdown {
+                    reason: "gateway shutdown signal".into(),
+                });
+        }
     })
     .await;
     // Drop in-flight background requests before waiting for their wrapper
@@ -659,6 +694,7 @@ async fn run_admitted(
     {
         state.drain_agent_message_expiry().await;
         for (name, handle) in [
+            ("startup turn queue", startup_queue_handle),
             ("schedule", schedule_handle),
             ("workflow wake", workflow_wake_handle),
             ("attachment ingestion", attachment_handle),

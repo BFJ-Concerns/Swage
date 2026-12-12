@@ -1467,37 +1467,35 @@ rows, both live and after reload.
 uptime, and health. When no runtime metadata file exists and no running
 gateway can be recovered at the recovery address, it prints "Gateway is not
 running" and exits successfully (exit 0). When stale metadata points to a
-dead PID, it removes the stale file and exits with an error (non-zero).
+dead PID, it reports the stale record and exits with an error. The next
+successful start publishes fresh metadata.
 
 ### Start recovery
 
-`swage gateway start` cleans up after a hard kill: if the previous
-gateway's process has terminated but its metadata file remains, the stale
-file is removed and a fresh start proceeds. If a running gateway has lost
-its metadata (for example after a metadata directory was cleaned), the
-start command probes for it. Recovery uses `--host` and `--port` if given,
-then saved lifecycle defaults in `service.json`, then `127.0.0.1:3000`.
-Status uses the saved lifecycle defaults or the same built-in address.
-Recovery does not read the `[server]` binding in `config.toml`. Use the
-gateway's host and port flags with `start` if only that file sets a custom
-binding. A successful probe recovers the metadata and reports the existing
-gateway.
+`swage gateway start` reports the process holding the root when it can
+identify its launch. It can also recognise a serving gateway by its
+runtime metadata or recover one at its configured address. Listener
+recovery uses `--host` and `--port` if given, then the saved lifecycle
+defaults in `service.json`, then `127.0.0.1:3000`. Status uses the saved
+lifecycle defaults or the same built-in address.
+
+A detached start waits while the gateway reads or carries a release's
+database. Configuration and bind failures leave the original store
+available. Once the gateway commits a migration, a later failure leaves
+the migrated database in place. The launch diagnostic reports the outcome.
 
 ### Which directory is the data root
 
-The data root is a directory, and its path (`SWAGE_HOME`, or `.swage` in
-your home) is how a start finds it. `swage gateway start` resolves every
-link in the path, opens the directory the path then names and holds that
-directory until the gateway stops. `swage gateway restart` takes the
-directory the running gateway holds before stopping it and starts the next
-gateway on the same one, so a link pointed elsewhere, or a directory above
-the root renamed and replaced while the gateway ran, does not move the
-restart to another directory. Where the path no longer names the held
-directory the start is refused, and where no gateway holds the directory
-the path names the restart is refused with the gateway left running; a
-gateway from 0.0.2 or earlier holds nothing, so stop it and start it again
-once. A restart through a systemd service starts on the path as the
-service reads it.
+A start opens the directory named by `SWAGE_HOME`, or `.swage` in your
+home. It holds that directory through gateway shutdown. A standalone
+restart reserves the next hold and checks the store before stopping the
+gateway. If a path now leads to a different directory, restart leaves
+the gateway running. For a gateway from 0.0.2, which took no directory
+lock, restart checks which database that process has open.
+
+A supervised restart checks the data root selected by the systemd unit
+for its next start. If Swage cannot establish that root or recognise its
+store, the running service continues.
 
 Turns the previous gateway left in flight are interrupted at startup. When
 a top-level turn was waiting on a delegated agent, recovery sends each

@@ -45,41 +45,20 @@
 //! A launch has one commit, [`Launch::commit`], and keeps this order about
 //! it:
 //!
-//! 1. **Before.** Hold the root and begin the record. Read the store and
-//!    prepare it without changing it (`SqliteStorage::prepare`), then check
-//!    everything else that can refuse the start: the configuration loads,
-//!    the address binds. The hold uses an account-private lock file. A
-//!    release's rebuilt store is prepared in separate files that go when
-//!    preparation is dropped. What a
-//!    detached launch prints goes to [`output_file`], outside the root, and
-//!    a refusal is given to the record ([`Launch::refuse`]); the starting
-//!    command reads both back to the person. Stale runtime metadata is left
-//!    where it lies.
-//! 2. **The commit.** The prepared store becomes this build's and the
-//!    record says so. A stop that arrived first is honoured here: the
-//!    commit is refused and the launch ends before it.
-//! 3. **After.** Open the store, then everything that writes under the
-//!    root or takes up the work the store holds: the log under the root,
-//!    which takes what the launch printed so far and its output from here
-//!    on, the managed key, the shipped skills and plugins, recovery, the
-//!    queues.
-//!    Runtime metadata is written once the gateway serves, replacing any
-//!    that was stale, and the record then says [`Phase::Ready`].
+//! 1. Hold the root, begin the record and classify its store. Read the
+//!    configuration and managed key, open the provider placement, bind the
+//!    address, and prepare any migration in files beside the database.
+//! 2. At the commit, honour a pending stop or commit the prepared store.
+//!    A process that dies during the commit leaves a record marked crossing.
+//!    SQLite's transaction decides which schema the next launch finds.
+//! 3. Publish detached output, open the committed store, provision missing
+//!    configuration and recover work. Publish runtime metadata and report
+//!    readiness once admission succeeds.
 //!
-//! Who cleans up follows from the side:
-//!
-//! - **Before the commit there is nothing to clean up.** The launch may be
-//!   ended in any way: refused, stopped, killed, or abandoned by a command
-//!   whose wait ran out. The root is as it was. A prepared store that is
-//!   dropped removes what it built, and what a killed process left beside
-//!   the store is removed by the next start.
-//! - **After the commit the launch is a gateway, and only it can end
-//!   itself in order.** The store stays this build's whatever follows. A
-//!   stop, or a command whose wait ran out, asks the process to stop and
-//!   waits for it; the process settles what it took up, as a serving
-//!   gateway does at shutdown, and ends its record ([`Admitted::fail`],
-//!   [`Admitted::stopped`]). So the stop signal reaches the launch's
-//!   cancellation from before the commit, and not from when it serves.
+//! Dropping a prepared migration attempts to remove its temporary files.
+//! A killed process may leave its lock file and migration files behind.
+//! The kernel releases its locks at exit and the next start clears stale
+//! migration files. After commit, stopping keeps the committed database.
 //!
 //! What a command says of a launch that did not serve rests on the
 //! record's [`Boundary`]: before it, that the root is as it was; after it,
@@ -192,8 +171,12 @@ impl Launch {
     /// that cannot be written is left as it stood, of a process about to be
     /// gone.
     pub fn refuse(mut self, reason: impl Into<String>) {
-        self.record.phase = Phase::Failed {
-            reason: reason.into(),
+        self.record.phase = if self.stop.is_cancelled() {
+            Phase::Stopped
+        } else {
+            Phase::Failed {
+                reason: reason.into(),
+            }
         };
         if let Err(error) = self.record.write(&self.directory) {
             tracing::warn!(%error, "the launch record could not take the refusal");
@@ -405,11 +388,6 @@ mod tests {
         assert!(machine.filenames_under_root().is_empty());
         let seen = machine.observed().unwrap().record;
         assert_eq!(seen.boundary, Boundary::Before);
-        assert_eq!(
-            seen.phase,
-            Phase::Failed {
-                reason: "The start was stopped before it changed the data root.".to_owned()
-            }
-        );
+        assert_eq!(seen.phase, Phase::Stopped);
     }
 }

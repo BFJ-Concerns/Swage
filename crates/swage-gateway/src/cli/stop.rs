@@ -18,31 +18,37 @@ pub async fn run(_args: &StopArgs) -> Result<(), ClientError> {
     if let Some(launch) = active_launch(&root) {
         return stop_launch(&launch).await;
     }
-    let installed = super::install::load_install_config_for_root(&root)?.unwrap_or_default();
     let metadata_path = RuntimeMetadata::metadata_path();
-    let metadata = match RuntimeMetadata::load_from(&metadata_path) {
-        Ok(metadata) if !is_pid_dead(metadata.pid) => Some(metadata),
-        Ok(_) => None,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(source) => return Err(ClientError::MetadataIo { source }),
-    };
-    let metadata = match metadata {
-        Some(metadata) => Some(metadata),
-        None => {
-            super::recovery::find_configured_gateway(
-                installed.host.as_deref(),
-                installed.port,
-                &metadata_path,
-            )
-            .await
-        }
-    };
+    let metadata = super::recovery::find_running(None, None, &root, &metadata_path).await?;
     if let Some(metadata) = metadata {
         return run_with_metadata(&metadata).await;
     }
-    refuse_if_root_in_use(&root)?;
+    if let Err(occupied) = refuse_if_root_in_use(&root) {
+        // The launcher can own the hold briefly before its child publishes
+        // a record. Give that child time to identify itself for this stop.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(POLL_INTERVAL).await;
+            if let Some(launch) = active_launch(&root) {
+                return stop_launch(&launch).await;
+            }
+            if let Some(metadata) = super::recovery::live_metadata(&metadata_path)? {
+                return run_with_metadata(&metadata).await;
+            }
+        }
+        return Err(occupied);
+    }
     Err(ClientError::GatewayNotRunning {
-        reason: "No gateway was found and no metadata file found for a live gateway.".into(),
+        reason: match RuntimeMetadata::load_from(&metadata_path) {
+            Ok(metadata) => format!(
+                "PID {} in runtime metadata cannot be identified as a gateway serving this data root.",
+                metadata.pid
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                "No running gateway and no metadata file found.".into()
+            }
+            Err(source) => return Err(ClientError::MetadataIo { source }),
+        },
     })
 }
 
@@ -145,50 +151,6 @@ async fn stop_process(process: ProcessIdentity) -> Result<(), ClientError> {
     }
     println!("Gateway stopped");
     Ok(())
-}
-
-/// Returns `true` if `pid` no longer corresponds to a running process.
-///
-/// On Linux, reads `/proc/{pid}/status` to distinguish live processes from
-/// zombies. Zombie processes have terminated and are awaiting parent `wait()`;
-/// they no longer serve requests and should be treated as dead. If the proc
-/// entry is absent the process is fully gone.
-pub(super) fn is_pid_dead(pid: u32) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        let status_path = format!("/proc/{pid}/status");
-        match std::fs::read_to_string(&status_path) {
-            // No /proc entry — process is gone.
-            Err(_) => true,
-            Ok(contents) => {
-                // State: Z means zombie — terminated but not yet reaped.
-                // A zombie no longer serves requests; treat it as dead.
-                contents
-                    .lines()
-                    .find(|line| line.starts_with("State:"))
-                    .map(|line| line.contains('Z'))
-                    .unwrap_or(false)
-            }
-        }
-    }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        // SAFETY: `kill(pid, 0)` does not send a signal; it only queries
-        // process existence and permission. ESRCH means the PID is gone.
-        let result = unsafe { libc::kill(pid as i32, 0) };
-        if result == 0 {
-            return false;
-        }
-
-        let err = std::io::Error::last_os_error();
-        matches!(err.raw_os_error(), Some(libc::ESRCH))
-    }
-
-    #[cfg(all(not(unix), not(target_os = "linux")))]
-    {
-        let _ = pid;
-        false
-    }
 }
 
 #[cfg(test)]

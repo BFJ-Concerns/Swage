@@ -8,7 +8,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::data_root_hold::{DataRootHold, HoldRefused};
-use crate::launch::{Boundary, LaunchRecord, Observed, Phase, ProcessIdentity};
+use crate::launch::{Boundary, Observed, Phase, ProcessIdentity};
 
 use super::{StartArgs, recovery::GatewayLifecycleEnvironment};
 
@@ -17,7 +17,20 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 pub async fn run(args: &StartArgs) -> Result<(), ClientError> {
     let root = swage_config::discovery::effective_root_path();
-    let hold = DataRootHold::acquire(&root).map_err(hold_error)?;
+    let hold = DataRootHold::acquire(&root).map_err(|error| {
+        if matches!(error, HoldRefused::Taken(_))
+            && let Some(launch) = super::stop::active_launch(&root)
+        {
+            return ClientError::GatewayAlreadyRunning {
+                reason: format!(
+                    "Another gateway is running or starting on {} (PID {}).",
+                    root.display(),
+                    launch.record.process.pid
+                ),
+            };
+        }
+        hold_error(error)
+    })?;
     run_holding(args, None, hold).await
 }
 
@@ -42,17 +55,20 @@ pub(super) async fn run_holding(
     environment: Option<&GatewayLifecycleEnvironment>,
     hold: DataRootHold,
 ) -> Result<(), ClientError> {
-    let root = hold.path();
+    let root = hold.path().to_owned();
     let directory = match environment {
-        Some(environment) => crate::launch::directory_in(environment.runtime_dir(), root),
-        None => crate::launch::directory(root),
+        Some(environment) => crate::launch::directory_in(environment.runtime_dir(), &root),
+        None => crate::launch::directory(&root),
     }
     .map_err(|source| ClientError::MetadataIo { source })?;
     crate::launch::make_launch_directory(&directory)
         .map_err(|source| ClientError::MetadataIo { source })?;
     let metadata_path =
         environment.map_or_else(RuntimeMetadata::metadata_path, |env| env.metadata_path());
-    if let Some(metadata) = find_running(args, root, &metadata_path).await? {
+    if let Some(metadata) =
+        super::recovery::find_running(args.host.as_deref(), args.port, &root, &metadata_path)
+            .await?
+    {
         return Err(ClientError::GatewayAlreadyRunning {
             reason: format!(
                 "gateway is already running at {} (PID {})",
@@ -80,7 +96,7 @@ pub(super) async fn run_holding(
     let stop = CancellationToken::new();
     let signals = crate::shutdown::watch_startup_signals(stop.clone())
         .map_err(|error| failed(error.to_string()))?;
-    let log = gateway_log_path(args.log_file.as_deref(), root);
+    let log = gateway_log_path(args.log_file.as_deref(), &root);
     let output = crate::launch::output_file(&directory);
     let (stdout, stderr) = open_detached_output(&output, false)
         .map_err(|source| ClientError::MetadataIo { source })?;
@@ -101,11 +117,13 @@ pub(super) async fn run_holding(
     };
     drop(hold);
     let pid = child.id().expect("spawned child has a PID");
+    // The unreaped child owns its PID even if it exits before the first poll.
     let process = ProcessIdentity::of(pid).ok();
     let observe = async || {
-        let observed = LaunchRecord::observe(&directory)
-            .map_err(|error| error.to_string())?
-            .filter(|entry| process == Some(entry.record.process));
+        let observed =
+            super::recovery::observe_launch(&directory, &metadata_path, &root, |record| {
+                record.process.pid == pid && process.is_none_or(|child| child == record.process)
+            })?;
         if observed.is_none() && !process.is_some_and(|process| process.is_running()) {
             return Err(read_startup_output(&output));
         }
@@ -113,7 +131,7 @@ pub(super) async fn run_holding(
     };
     let ready = tokio::select! {
         biased;
-        _ = stop.cancelled() => Err("Gateway startup was interrupted.".into()),
+        _ = stop.cancelled() => Err(LaunchFailure::new("Gateway startup was interrupted.", None)),
         ready = wait_for_launch(READY_TIMEOUT, observe, healthy) => ready,
     };
     signals.abort();
@@ -140,10 +158,22 @@ pub(super) async fn run_holding(
                 .flatten()
                 .map(|entry| entry.record.boundary)
                 .or(last_boundary);
-            let boundary = boundary.as_ref().map(describe_boundary).unwrap_or_default();
-            return Err(failed(format!("{reason} {ending} {boundary}")));
+            return Err(failed(format!(
+                "{} {ending}",
+                LaunchFailure {
+                    boundary: boundary.or(reason.boundary),
+                    ..reason
+                }
+            )));
         }
     };
+    if let Ok(Some(entry)) = observe().await
+        && let Boundary::After {
+            carried_from: Some(release),
+        } = entry.record.boundary
+    {
+        eprintln!("The store was carried forward from the schema introduced in release {release}.");
+    }
     println!("Gateway started on {address}");
     println!("Detached output: {}", log.display());
     if let Ok(client) = GatewayClient::from_local_address(&address)
@@ -157,26 +187,6 @@ pub(super) async fn run_holding(
         eprintln!("{notice}");
     }
     Ok(())
-}
-
-async fn find_running(
-    args: &StartArgs,
-    root: &Path,
-    metadata_path: &Path,
-) -> Result<Option<RuntimeMetadata>, ClientError> {
-    match RuntimeMetadata::load_from(metadata_path) {
-        Ok(metadata) if !super::stop::is_pid_dead(metadata.pid) => return Ok(Some(metadata)),
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(source) => return Err(ClientError::MetadataIo { source }),
-    }
-    let installed = super::install::load_install_config_for_root(root)?.unwrap_or_default();
-    Ok(super::recovery::find_configured_gateway(
-        args.host.as_deref().or(installed.host.as_deref()),
-        args.port.or(installed.port),
-        metadata_path,
-    )
-    .await)
 }
 
 fn signal_child(pid: u32) {
@@ -265,31 +275,71 @@ pub(super) async fn healthy(address: &str) -> bool {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct LaunchFailure {
+    reason: String,
+    boundary: Option<Boundary>,
+}
+
+impl LaunchFailure {
+    fn new(reason: impl Into<String>, boundary: Option<Boundary>) -> Self {
+        Self {
+            reason: reason.into(),
+            boundary,
+        }
+    }
+}
+
+impl std::fmt::Display for LaunchFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)?;
+        if let Some(boundary) = &self.boundary {
+            write!(f, " {}", describe_boundary(boundary))?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) async fn wait_for_launch(
     timeout: Duration,
     observe: impl AsyncFn() -> Result<Option<Observed>, String>,
     health: impl AsyncFn(&str) -> bool,
-) -> Result<String, String> {
+) -> Result<String, LaunchFailure> {
     let mut deadline = Instant::now() + timeout;
     let mut preparing = false;
     let mut latest = None;
     loop {
-        if let Some(entry) = observe().await? {
+        if let Some(entry) = observe()
+            .await
+            .map_err(|reason| LaunchFailure::new(reason, latest.clone()))?
+        {
+            if latest.as_ref() != Some(&entry.record.boundary) {
+                deadline = Instant::now() + timeout;
+            }
             latest = Some(entry.record.boundary.clone());
             match &entry.record.phase {
+                Phase::Stopped => {
+                    return Err(LaunchFailure::new("Gateway startup was stopped.", latest));
+                }
                 Phase::Failed { reason } => {
-                    return Err(format!(
-                        "{reason} {}",
-                        describe_boundary(&entry.record.boundary)
-                    ));
+                    return Err(LaunchFailure::new(reason, latest));
                 }
                 _ if !entry.running => {
-                    return Err(format!(
-                        "The gateway exited before it was ready. {}",
-                        describe_boundary(&entry.record.boundary)
+                    return Err(LaunchFailure::new(
+                        "The gateway exited before it was ready.",
+                        latest,
                     ));
                 }
-                Phase::ReadingStore | Phase::Carrying { .. } => preparing = true,
+                _ if entry.record.boundary == Boundary::Crossing => preparing = true,
+                Phase::ReadingStore => preparing = true,
+                Phase::Carrying { from } => {
+                    if !preparing {
+                        eprintln!(
+                            "Carrying the store forward from the schema introduced in release {from}..."
+                        );
+                    }
+                    preparing = true;
+                }
                 _ if std::mem::take(&mut preparing) => deadline = Instant::now() + timeout,
                 _ => {}
             }
@@ -303,10 +353,12 @@ pub(super) async fn wait_for_launch(
             preparing = false;
         }
         if !preparing && Instant::now() >= deadline {
-            let boundary = latest.as_ref().map(describe_boundary).unwrap_or_default();
-            return Err(format!(
-                "Gateway did not become ready within {}s. {boundary}",
-                timeout.as_secs()
+            return Err(LaunchFailure::new(
+                format!(
+                    "Gateway did not become ready within {}s.",
+                    timeout.as_secs()
+                ),
+                latest,
             ));
         }
         tokio::time::sleep(POLL_INTERVAL).await;
@@ -319,7 +371,9 @@ fn describe_boundary(boundary: &Boundary) -> String {
         Boundary::Crossing => "The next start will check whether the store committed.".into(),
         Boundary::After {
             carried_from: Some(release),
-        } => format!("The store was carried forward from release {release}."),
+        } => format!(
+            "The store was carried forward from the schema introduced in release {release}."
+        ),
         Boundary::After { carried_from: None } => {
             "The store has committed to this build's form.".into()
         }
@@ -359,6 +413,7 @@ pub(crate) fn build_spawn_args(port: Option<u16>, host: Option<String>) -> Vec<S
 
 #[cfg(test)]
 mod tests {
+    use crate::launch::LaunchRecord;
     use std::io::Write;
 
     use crate::test_support::{SwageHomeGuard, XdgRuntimeDirGuard};
@@ -416,8 +471,12 @@ mod tests {
         let error = wait_for_launch(Duration::from_secs(5), observe, async |_| false)
             .await
             .unwrap_err();
-        assert!(error.contains("Failed to write runtime metadata"));
-        assert!(error.contains("committed"));
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to write runtime metadata")
+        );
+        assert!(error.to_string().contains("committed"));
     }
 
     #[test]
@@ -490,7 +549,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn start_against_live_pid_reports_gateway_already_running() {
+    async fn an_unrelated_live_pid_does_not_block_a_start() {
         let _runtime_dir = XdgRuntimeDirGuard::new();
         let _swage_home = SwageHomeGuard::new();
         RuntimeMetadata::new(std::process::id(), "http://127.0.0.1:3000".to_string())
@@ -503,13 +562,16 @@ mod tests {
             log_file: None,
         };
 
-        let error = run(&args).await.unwrap_err();
-
-        match error {
-            ClientError::GatewayAlreadyRunning { reason } => {
-                assert!(reason.contains(&format!("PID {}", std::process::id())));
-            }
-            other => panic!("expected GatewayAlreadyRunning, got: {other:?}"),
-        }
+        assert!(
+            crate::cli::recovery::find_running(
+                args.host.as_deref(),
+                args.port,
+                _swage_home.path(),
+                &RuntimeMetadata::metadata_path()
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
     }
 }

@@ -638,7 +638,6 @@ async fn interrupting_a_detached_start_stops_its_child_before_commit() {
 }
 
 async fn assert_detached_start_forwards_shutdown(signal: libc::c_int) {
-    use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     use std::process::Stdio;
     use std::time::Duration;
@@ -657,7 +656,7 @@ async fn assert_detached_start_forwards_shutdown(signal: libc::c_int) {
     let directory =
         swage_gateway::launch::directory_in(Some(probe.runtime.path()), probe.root.path())
             .expect("resolve the fixture launch directory");
-    let (launch, mut writer) = journey(async {
+    let (launch, _writer) = journey(async {
         loop {
             if let Some(launch) = swage_gateway::launch::LaunchRecord::observe(&directory)
                 .expect("read the detached launch record")
@@ -732,13 +731,8 @@ async fn assert_detached_start_forwards_shutdown(signal: libc::c_int) {
     .await;
     // SAFETY: the fixture still owns this stopped child.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
-    writer
-        .write_all(b"[server]\nport = 0\n")
-        .expect("release the configuration read");
-    // Give the signal watcher a turn while the configuration read still
-    // waits for EOF.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    drop(writer);
+    // Keep the FIFO writer open and silent through exit. A stopped launch
+    // must release its hold without receiving configuration bytes or EOF.
     let output = journey(launcher.wait_with_output())
         .await
         .expect("wait for the interrupted launcher");

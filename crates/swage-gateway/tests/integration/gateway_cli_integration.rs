@@ -237,21 +237,12 @@ async fn runtime_metadata_round_trip_with_client_discovery() {
     );
 }
 
-/// Stale runtime metadata detection and cleanup.
-///
-/// Proves: RuntimeMetadata::is_stale correctly detects a dead PID,
-/// which is consumed by both `swage gateway start` (to clean up
-/// before restarting) and `swage gateway status` (to report and clean).
-///
-/// Spans: RuntimeMetadata is_stale
+/// A PID that has exited makes runtime metadata stale.
 #[tokio::test]
 async fn stale_metadata_detected_for_dead_pid() {
     let root = crate::support::scratch_tempdir();
     let mut environment = crate::support::ProcessEnvGuard::new();
     environment.set_swage_home(root.path());
-    // Use PID 1 as a "dead" PID proxy — it's init/systemd, not our gateway,
-    // but is_stale checks whether the process matches our binary, not just alive.
-    // Use an impossibly high PID that is almost certainly not running.
     let metadata = swage_client::runtime::RuntimeMetadata::new(
         999_999_999,
         "http://127.0.0.1:99999".to_string(),
@@ -820,17 +811,9 @@ aliases = ["local/listed"]
         }
     }
 
-    // An address already taken is refused before the carry too. The
-    // occupant closes what it accepts, so a start asking whether a gateway
-    // is already there is answered at once.
+    // A silent occupant cannot delay the refusal or trigger a store carry.
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = occupied.local_addr().unwrap().port().to_string();
-    let occupant = occupied.try_clone().unwrap();
-    std::thread::spawn(move || {
-        for connection in occupant.incoming() {
-            drop(connection);
-        }
-    });
     let before = files_below(&root);
     for args in [
         &["gateway", "start", "--foreground"][..],

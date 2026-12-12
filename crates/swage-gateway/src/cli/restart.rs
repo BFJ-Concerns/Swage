@@ -17,7 +17,13 @@ pub async fn run(args: &RestartArgs) -> Result<(), ClientError> {
     let root = swage_config::discovery::effective_root_path();
     let launch = super::stop::active_launch(&root);
     let metadata = if launch.is_none() {
-        running_gateway_metadata(&root).await?
+        super::recovery::find_running(
+            args.host.as_deref(),
+            args.port,
+            &root,
+            &RuntimeMetadata::metadata_path(),
+        )
+        .await?
     } else {
         None
     };
@@ -29,12 +35,7 @@ pub async fn run(args: &RestartArgs) -> Result<(), ClientError> {
         super::stop::refuse_if_root_in_use(&root)?;
         return super::start::run(&start).await;
     };
-    let identified = launch.is_some()
-        || metadata.as_ref().is_some_and(|metadata| {
-            super::recovery::is_gateway_process(pid)
-                && super::recovery::owns_gateway_listener(metadata)
-        });
-    if identified && let Some(service) = super::supervisor::gateway_service(pid).await? {
+    if let Some(service) = super::supervisor::gateway_service(pid).await? {
         return service.restart(args, pid).await;
     }
     let environment = super::recovery::recover_gateway_lifecycle_environment(pid).map_err(
@@ -57,7 +58,12 @@ pub async fn run(args: &RestartArgs) -> Result<(), ClientError> {
                 reservation.path().display()
             ),
         })?;
-    if !holders.contains(&pid) {
+    // Releases before 0.0.3 kept their SQLite database open but took no
+    // directory lock. Identify that file on the process itself before
+    // relying on its metadata to stop it.
+    let holds_legacy_store =
+        holders.is_empty() && metadata.is_some() && reservation.process_has_store_open(pid);
+    if !holders.contains(&pid) && !holds_legacy_store {
         return Err(ClientError::GatewayRestartRefused {
             reason: format!(
                 "Gateway PID {pid} does not hold the data root {}.",
@@ -87,23 +93,6 @@ pub(super) fn refuse_unknown_store(root: &Path) -> Result<(), ClientError> {
         .map_err(|reason| ClientError::GatewayRestartRefused { reason })
 }
 
-async fn running_gateway_metadata(root: &Path) -> Result<Option<RuntimeMetadata>, ClientError> {
-    let metadata_path = RuntimeMetadata::metadata_path();
-    match RuntimeMetadata::load_from(&metadata_path) {
-        Ok(metadata) if !super::stop::is_pid_dead(metadata.pid) => return Ok(Some(metadata)),
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(source) => return Err(ClientError::MetadataIo { source }),
-    }
-    let installed = super::install::load_install_config_for_root(root)?.unwrap_or_default();
-    Ok(super::recovery::find_configured_gateway(
-        installed.host.as_deref(),
-        installed.port,
-        &metadata_path,
-    )
-    .await)
-}
-
 #[cfg(test)]
 mod tests {
     use std::{process::Command, time::Duration};
@@ -131,7 +120,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn restart_fails_before_stop_when_gateway_provenance_is_unavailable() {
+    async fn an_unrelated_process_in_metadata_is_not_a_restart_target() {
         let _runtime_dir = crate::test_support::XdgRuntimeDirGuard::new();
         let _swage_home = crate::test_support::SwageHomeGuard::new();
         let mut gateway = Command::new("/bin/sleep")
@@ -143,22 +132,17 @@ mod tests {
         RuntimeMetadata::new(gateway.id(), "http://127.0.0.1:9".to_string())
             .save()
             .unwrap();
-        let args = RestartArgs {
-            force: true,
-            port: None,
-            host: None,
-            foreground: false,
-            log_file: None,
-        };
-
-        let error = run(&args).await.unwrap_err();
-
-        match error {
-            ClientError::GatewayRestartRefused { reason } => {
-                assert!(reason.contains("exposes neither SWAGE_HOME nor HOME"));
-            }
-            other => panic!("expected GatewayRestartRefused, got: {other:?}"),
-        }
+        assert!(
+            crate::cli::recovery::find_running(
+                None,
+                None,
+                _swage_home.path(),
+                &RuntimeMetadata::metadata_path()
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
         assert!(gateway.try_wait().unwrap().is_none(), "gateway was stopped");
 
         gateway.kill().unwrap();

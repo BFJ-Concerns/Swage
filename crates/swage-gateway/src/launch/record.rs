@@ -10,11 +10,9 @@ use serde::{Deserialize, Serialize};
 const RECORD_FILE: &str = "record.json";
 const OUTPUT_FILE: &str = "output.log";
 
-/// The directory that holds what is known of the launch on the data root
-/// `root`: its record, and the reservation of the next hold
-/// ([`super::Succession`]). It is outside the root, so that a launch the
-/// root refuses has written nothing there, and named for the directory the
-/// root is, so that every path to one root reaches one launch directory.
+/// The gateway's launch record and detached startup output. The directory
+/// is outside the root and keyed by its device and inode so root aliases
+/// share the same record.
 ///
 /// It is under this process's runtime directory, which a gateway and the
 /// commands of the account that runs it ordinarily share. A command acting
@@ -202,6 +200,8 @@ pub enum Phase {
     Admitting,
     /// Serving at `address`.
     Ready { address: String },
+    /// An intentional stop ended startup.
+    Stopped,
     /// Ended without serving, for `reason`, which is written for the person
     /// who started it. [`LaunchRecord::boundary`] says what became of the
     /// root.

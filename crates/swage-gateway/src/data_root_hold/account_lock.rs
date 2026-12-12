@@ -81,8 +81,8 @@ impl AccountLock {
     /// `root`, where it is that file still.
     pub(super) fn adopt(file: File, root: &OpenedRoot) -> io::Result<Self> {
         let lock = Self { file };
-        lock.keep_private()?;
         if root.entry_is(LOCK_FILE, &lock.file) {
+            lock.keep_private()?;
             Ok(lock)
         } else {
             Err(io::Error::new(

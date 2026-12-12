@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, path::Path, time::Duration};
 use swage_client::error::ClientError;
 use tokio::process::Command;
 
-use crate::launch::{LaunchRecord, Observed, directory_in};
+use crate::launch::{Observed, directory_in};
 
 use super::{RestartArgs, recovery::GatewayLifecycleEnvironment};
 
@@ -81,11 +81,7 @@ impl GatewayService {
         previous: u32,
         manager: &impl ServiceManager,
     ) -> Result<(), ClientError> {
-        if args.port.is_some()
-            || args.host.is_some()
-            || args.foreground
-            || args.log_file.is_some()
-            || args.force
+        if args.port.is_some() || args.host.is_some() || args.foreground || args.log_file.is_some()
         {
             return Err(refused(format!(
                 "{} owns this gateway. Change its service configuration and restart without CLI overrides.",
@@ -114,16 +110,20 @@ impl GatewayService {
                 ),
             });
         }
+        let identified = std::cell::Cell::new(None);
         let observe = async || {
             let directory = match directory_in(environment.runtime_dir(), root) {
                 Ok(directory) => directory,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(error) => return Err(error.to_string()),
             };
-            let entry = LaunchRecord::observe(&directory).map_err(|error| error.to_string())?;
-            let Some(entry) = entry.filter(|entry| {
-                entry.record.process.pid != previous && entry.record.began_at >= began_after
-            }) else {
+            let Some(entry) = super::recovery::observe_launch(
+                &directory,
+                &environment.metadata_path(),
+                root,
+                |record| record.process.pid != previous && record.began_at >= began_after,
+            )?
+            else {
                 return Ok(None);
             };
             let pid = entry.record.process.pid;
@@ -134,7 +134,11 @@ impl GatewayService {
                     .as_ref()
                     == Some(self)
             };
-            let belongs = self.owns_replacement(manager, &entry, in_unit).await;
+            let belongs = identified.get() == Some(entry.record.process)
+                || self.owns_replacement(manager, &entry, in_unit).await;
+            if belongs {
+                identified.set(Some(entry.record.process));
+            }
             Ok(belongs.then_some(entry))
         };
         let address =
@@ -529,6 +533,7 @@ fn service_from_cgroup(contents: &str) -> Option<GatewayService> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::launch::LaunchRecord;
 
     #[test]
     fn recognises_user_and_system_services_without_treating_scopes_as_services() {
