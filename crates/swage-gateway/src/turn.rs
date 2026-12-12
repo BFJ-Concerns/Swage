@@ -2020,17 +2020,25 @@ async fn coordinate_turn(
     if let Some(reason) = record_integrity_lost {
         tracing::error!(turn_id = ?turn_id, %reason, "turn record integrity lost");
         let message = format!("The turn's audit record is incomplete: {reason}");
-        if cancelled {
-            projection::record_failure_explanation(
-                state,
-                session_id,
-                turn_id.unwrap_or(prepared_turn_id),
-                &message,
-            )
-            .await;
+        let target_turn_id = turn_id.unwrap_or(prepared_turn_id);
+        // A person's Stop keeps Cancelled; a shutdown whose own ending failed
+        // to land fails the turn so it is never read as a clean interruption
+        // without the reply it lost.
+        let keep_stopped_state = cancelled
+            && (state.turn_interruption.get().is_none()
+                || state
+                    .storage
+                    .get_turn(target_turn_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|turn| turn.state.is_terminal()));
+        if keep_stopped_state {
+            projection::record_failure_explanation(state, session_id, target_turn_id, &message)
+                .await;
         } else if let Err(error) = state
             .storage
-            .force_turn_failure(turn_id.unwrap_or(prepared_turn_id), &message)
+            .force_turn_failure(target_turn_id, &message)
             .await
         {
             tracing::error!(error = %error, "failed to mark record-degraded turn as failed");
@@ -2617,7 +2625,9 @@ mod output_scratch_regressions {
             output
                 .join(".swage/tool-output")
                 .join(turn.id.to_string())
-                .join("shell-overflow/stdout.txt"),
+                .join("shell-overflow")
+                .join(call.id.to_string())
+                .join("stdout.txt"),
         );
         assert_eq!(
             std::fs::read_to_string(path).unwrap(),

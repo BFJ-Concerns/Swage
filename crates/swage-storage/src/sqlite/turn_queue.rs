@@ -343,6 +343,19 @@ impl TurnQueueStore for SqliteStorage {
             if interrupted != 1 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             }
+            super::tool_call::settle_started_calls(
+                &tx,
+                parent_turn_id,
+                crate::store::INTERRUPTED_TOOL_RESULT,
+                crate::store::INTERRUPTED_TOOL_STATUS,
+                None,
+                &|text| self.mask(text),
+            )?;
+            tx.execute(
+                "UPDATE threads SET state = 'idle', updated_at = ?2
+                 WHERE id = ?1 AND state = 'processing'",
+                params![input.thread_id.to_string(), Utc::now().to_rfc3339()],
+            )?;
             for message_id in &input.channel_message_ids {
                 let transferred = tx.execute(
                     "UPDATE channel_inbound_messages

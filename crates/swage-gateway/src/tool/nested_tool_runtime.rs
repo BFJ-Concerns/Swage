@@ -150,6 +150,7 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
 
         let ctx = SerializableToolContext {
             call_id: Some(call_id.clone()),
+            tool_call_record_id: Some(record.id),
             turn_id: Some(self.turn_id),
             ..self.base_context.clone()
         };
@@ -164,6 +165,14 @@ impl swage_python::NestedToolHost for NestedToolRuntime {
             dispatcher: Arc::clone(&self.dispatcher),
             storage: Arc::clone(&self.storage),
             ws_tx: self.ws_tx.clone(),
+            turn_interruption: self
+                .app_state
+                .as_ref()
+                .map(|state| Arc::clone(&state.turn_interruption)),
+            record_writes: self
+                .app_state
+                .as_ref()
+                .map(|state| state.record_writes.clone()),
             record_id: record.id,
             turn_id: self.turn_id,
             call_id: call_id.clone(),
@@ -707,6 +716,8 @@ struct CutShortNestedCall {
     dispatcher: Arc<ToolDispatcher>,
     storage: Arc<dyn Storage>,
     ws_tx: mpsc::UnboundedSender<ServerEvent>,
+    turn_interruption: Option<Arc<std::sync::OnceLock<String>>>,
+    record_writes: Option<tokio_util::task::TaskTracker>,
     record_id: Uuid,
     turn_id: Uuid,
     call_id: String,
@@ -744,12 +755,19 @@ impl Drop for ArmedNestedCall {
         let Some(call) = self.0.take() else {
             return;
         };
+        if call.progress.progress().nested_settles_with_turn() {
+            return;
+        }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
         // The registration moves into the write and is dropped after it,
         // so the caller's settler waits for the record and the event.
-        runtime.spawn(call.settle());
+        if let Some(writes) = call.record_writes.clone() {
+            std::mem::drop(writes.spawn_on(call.settle(), &runtime));
+        } else {
+            std::mem::drop(runtime.spawn(call.settle()));
+        }
     }
 }
 
@@ -764,8 +782,24 @@ impl CutShortNestedCall {
                 return;
             }
         };
-        let (settlement, status) =
-            swage_storage::store::cut_short_settlement(self.storage.as_ref(), self.turn_id).await;
+        let (settlement, status) = match self.storage.get_turn(self.turn_id).await {
+            Ok(Some(turn)) if turn.state.is_terminal() => {
+                swage_storage::store::started_call_settlement(&turn.state)
+            }
+            _ if self
+                .turn_interruption
+                .as_ref()
+                .and_then(|reason| reason.get())
+                .is_some() =>
+            {
+                swage_storage::store::started_call_settlement(
+                    &swage_storage::TurnState::Interrupted,
+                )
+            }
+            _ => {
+                swage_storage::store::started_call_settlement(&swage_storage::TurnState::Cancelled)
+            }
+        };
         let mut result = swage_storage::store::cut_short_result(
             settlement,
             self.progress.progress().cut_short_account().as_deref(),

@@ -320,6 +320,14 @@
         "session_id": {
           "type": "string"
         },
+        "tool_call_record_id": {
+          "description": "The record of the call in its turn, which tells two calls of one\nturn apart where they share a call id.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "tool_output_directory": {
           "anyOf": [
             {

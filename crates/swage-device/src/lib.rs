@@ -442,6 +442,7 @@ mod tests {
             tool_output_directory: None,
             user_info: None,
             call_id: None,
+            tool_call_record_id: None,
             turn_id: None,
         }
     }

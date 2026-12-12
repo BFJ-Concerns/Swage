@@ -437,7 +437,11 @@ pub trait TurnQueueStore: Send + Sync {
     }
     /// Atomically interrupt a delegating parent and enqueue its continuation,
     /// transferring only its named presented inbox rows back to pending and
-    /// claiming them for the queued input. A failed claim changes nothing.
+    /// claiming them for the queued input. The interruption is the parent's
+    /// whole ending: `reason` becomes its failure message unless an earlier
+    /// one stands, its started calls are settled as interrupted, and its
+    /// thread, if still processing, goes idle. A failed claim changes
+    /// nothing.
     async fn enqueue_delegation_continuation(
         &self,
         parent_turn_id: Uuid,
@@ -798,7 +802,11 @@ pub trait TurnStore: Send + Sync {
     }
 
     async fn get_turn(&self, id: Uuid) -> Result<Option<Turn>, StorageError>;
-    /// Interrupt a live turn while retaining any delegation it was waiting on.
+    /// Interrupt a live turn while retaining any delegation it was waiting
+    /// on, with `reason` as its failure message unless an earlier one
+    /// stands, in one write: the turn reads why it was interrupted whoever
+    /// owned it and whether or not its task outlives the shutdown. A turn
+    /// already ended keeps its ending.
     async fn interrupt_turn_for_shutdown(
         &self,
         id: Uuid,
@@ -821,6 +829,23 @@ pub trait TurnStore: Send + Sync {
     async fn list_child_turns(&self, parent_turn_id: Uuid) -> Result<Vec<Turn>, StorageError>;
     /// Update a turn's state, preserving a terminal state once recorded.
     async fn update_turn_state(&self, id: Uuid, state: TurnState) -> Result<(), StorageError>;
+    /// End a turn cut short of its reply, in one write: its partial
+    /// `reply`, when there is one, joins the transcript and becomes the
+    /// turn's response; an open turn takes `ending`, with its reason as the
+    /// failure message unless an earlier one stands; each call in `calls`
+    /// takes the result its settlement gives it, and every other started
+    /// call without a result is settled as the turn's ending settles it; and
+    /// the thread, if still processing, goes idle. A turn something else ended
+    /// first keeps that ending, and its calls are settled by it. A failed
+    /// write leaves all of it unwritten. Returns the state the turn ended in.
+    async fn end_turn(
+        &self,
+        thread_id: Uuid,
+        turn_id: Uuid,
+        reply: Option<crate::model::AppendMessage>,
+        calls: Vec<crate::model::ToolCallSettlement>,
+        ending: crate::model::TurnEnding,
+    ) -> Result<TurnState, StorageError>;
     /// Keep the cause with the terminal state of a turn that is still open.
     async fn end_turn_with_reason(
         &self,
@@ -903,6 +928,16 @@ pub trait TurnStore: Send + Sync {
     /// Append a failure reported on a reply that took its site's fallback.
     async fn append_step_failure_notice(&self, id: Uuid, message: &str)
     -> Result<(), StorageError>;
+    /// Tell a step's failure on turn `id` as `telling` says, and record the
+    /// step's visit `event`, in one write: what the conversation shows of
+    /// the failure and the event saying it was told are kept together or
+    /// not at all.
+    async fn record_told_step_failure(
+        &self,
+        id: Uuid,
+        telling: &crate::model::StepFailureTelling,
+        event: crate::model::NewAuditEvent,
+    ) -> Result<(), StorageError>;
     /// Persist the validated structured output for a completed turn.
     ///
     /// Called when output schema validation succeeds. The `output` value is
@@ -1065,6 +1100,20 @@ pub trait ToolCallStore: Send + Sync {
         admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
     ) -> Result<(), StorageError>;
 
+    /// Record what a started call had reached when its turn's cancellation
+    /// cut it off — how far its execution got, how long it ran, and what it
+    /// was handed to execution as — leaving it unsettled: whoever ends the
+    /// turn settles it as that ending settles every started call, and a
+    /// cancelled settlement keeps this execution. A settled call is left as
+    /// it is.
+    async fn record_cut_off_tool_call(
+        &self,
+        id: Uuid,
+        execution: swage_protocol::client::conversation::ToolExecution,
+        duration_ms: i64,
+        admitted_as: Option<swage_protocol::client::conversation::ToolInvocation>,
+    ) -> Result<(), StorageError>;
+
     /// Fetch all tool calls for a turn, ordered by position ascending.
     async fn list_tool_calls_by_turn(
         &self,
@@ -1121,7 +1170,7 @@ pub trait ToolCallStore: Send + Sync {
             result,
             &model_result,
             status,
-            0,
+            record.duration_ms.unwrap_or(0),
             false,
             None,
             execution,
@@ -3426,6 +3475,24 @@ mod tests {
 
     #[async_trait]
     impl TurnStore for StubStorage {
+        async fn record_told_step_failure(
+            &self,
+            _: Uuid,
+            _: &crate::model::StepFailureTelling,
+            _: NewAuditEvent,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn end_turn(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            _: Option<crate::model::AppendMessage>,
+            _: Vec<crate::model::ToolCallSettlement>,
+            _: crate::model::TurnEnding,
+        ) -> Result<TurnState, StorageError> {
+            unimplemented!()
+        }
         async fn create_attributed_turn(
             &self,
             _: NewTurn,
@@ -3666,6 +3733,15 @@ mod tests {
         async fn record_tool_call_handover(
             &self,
             _: Uuid,
+            _: Option<swage_protocol::client::conversation::ToolInvocation>,
+        ) -> Result<(), StorageError> {
+            unimplemented!()
+        }
+        async fn record_cut_off_tool_call(
+            &self,
+            _: Uuid,
+            _: swage_protocol::client::conversation::ToolExecution,
+            _: i64,
             _: Option<swage_protocol::client::conversation::ToolInvocation>,
         ) -> Result<(), StorageError> {
             unimplemented!()

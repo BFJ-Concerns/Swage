@@ -92,7 +92,9 @@ fn parse_dt(s: &str) -> rusqlite::Result<DateTime<Utc>> {
 // MessageStore
 // ---------------------------------------------------------------------------
 
-fn append_message_row(
+/// Append `message`, its content already masked, after the last message of
+/// its thread, in the caller's write.
+pub(super) fn append_message_row(
     conn: &rusqlite::Connection,
     message: AppendMessage,
     history: MessageHistory,

@@ -243,6 +243,83 @@ async fn shutdown_reports_interruption_live_and_in_the_reloaded_conversation() {
     assert_eq!(turn.failure_message.as_deref(), Some(live_reason));
 }
 
+/// Shutdown does not end a turn ahead of its reply: when the store refuses
+/// the turn's own ending, the turn is never read as a clean interruption
+/// without the reply it lost, but as a turn whose record is incomplete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_turn_whose_reply_cannot_be_kept_says_its_record_is_incomplete() {
+    let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
+    let topic = storage.general_scope().await.unwrap();
+    let session_id = storage
+        .create_session(new_session(topic.id))
+        .await
+        .unwrap()
+        .id;
+    let thread_id = ThreadStore::create(
+        storage.as_ref(),
+        NewThread {
+            session_id,
+            agent_id: "gateway".into(),
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+    storage
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER refuse_reply BEFORE INSERT ON messages
+                 WHEN NEW.role = 'assistant'
+                 BEGIN SELECT RAISE(FAIL, 'reply write failure'); END;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let state = AppState::for_test(
+        storage.clone(),
+        storage.clone(),
+        Arc::new(PendingProvider),
+        swage_config::ResolvedConfig::default(),
+        crate::tool::ToolDispatcher::allow_all(vec![]),
+        None,
+    );
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let running_state = state.clone();
+    let handle = tokio::spawn(async move {
+        process_turn(
+            &running_state,
+            session_id,
+            None,
+            "Hi",
+            tx,
+            Arc::new(Mutex::new(SubscriptionState::new(true))),
+            None,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !matches!(
+            rx.recv().await.expect("turn event"),
+            ServerEvent::Token { .. }
+        ) {}
+    })
+    .await
+    .unwrap();
+    crate::shutdown::shutdown_active_turns(&state).await;
+    let _ = handle.await.unwrap();
+
+    let turn = storage.list_turns_by_thread(thread_id).await.unwrap()[0].clone();
+    assert_ne!(turn.state, TurnState::Interrupted, "{turn:?}");
+    assert_eq!(turn.assistant_response, None);
+    assert!(
+        turn.failure_message
+            .as_deref()
+            .is_some_and(|reason| reason.contains("reply write failure")),
+        "{turn:?}"
+    );
+}
+
 #[tokio::test]
 async fn cancelled_turn_without_partial_stores_no_assistant_response() {
     let storage = Arc::new(MockStorage::new());

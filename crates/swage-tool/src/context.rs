@@ -27,6 +27,11 @@ pub const TOOL_OUTPUT_ROOT: &str = ".swage/tool-output";
 pub struct CallProgress {
     account: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     nested: std::sync::Arc<std::sync::Mutex<Vec<NestedCallWatch>>>,
+    /// Set when the caller's turn is ending on its own (such as a question
+    /// timeout) and will settle every open call in that ending's write, so
+    /// dropped nested calls leave their settlement to it instead of racing
+    /// ahead as cancellations. Shared with registered nested calls.
+    settle_with_turn: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A registered nested call, as its caller's settler watches it.
@@ -74,7 +79,10 @@ impl CallProgress {
     /// settled, cut short or not, and drops it then.
     pub fn nested_call(&self, tool_name: impl Into<String>) -> NestedCallProgress {
         let (sender, settled) = tokio::sync::watch::channel(());
-        let progress = CallProgress::default();
+        let progress = CallProgress {
+            settle_with_turn: std::sync::Arc::clone(&self.settle_with_turn),
+            ..CallProgress::default()
+        };
         self.nested
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -87,6 +95,19 @@ impl CallProgress {
             progress,
             _settled: sender,
         }
+    }
+
+    /// Leave cut-short nested calls under this call for the turn's own ending
+    /// to settle, rather than settling them independently on drop.
+    pub fn settle_nested_with_turn(&self) {
+        self.settle_with_turn
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether the turn's own ending will settle cut-short nested calls.
+    pub fn nested_settles_with_turn(&self) -> bool {
+        self.settle_with_turn
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// What the call had done, as a call cut short is settled with: its own
@@ -333,6 +354,7 @@ pub fn serialise_tool_context(ctx: &dyn ToolContext) -> SerializableToolContext 
             }),
         user_info: ctx.user_info().cloned(),
         call_id: ctx.call_id().map(ToOwned::to_owned),
+        tool_call_record_id: ctx.tool_call_record_id(),
         turn_id: ctx.turn_id(),
     }
 }
@@ -370,6 +392,10 @@ impl ToolContext for SerializableToolContext {
 
     fn call_id(&self) -> Option<&str> {
         self.call_id.as_deref()
+    }
+
+    fn tool_call_record_id(&self) -> Option<uuid::Uuid> {
+        self.tool_call_record_id
     }
 
     fn turn_id(&self) -> Option<uuid::Uuid> {
