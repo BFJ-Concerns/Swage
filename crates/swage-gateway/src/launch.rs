@@ -286,7 +286,7 @@ mod tests {
         }
 
         fn directory(&self) -> PathBuf {
-            directory_in(Some(self.runtime.path()), &self.root).unwrap()
+            directory_in(Some(self.runtime.path()), None, &self.root).unwrap()
         }
 
         /// What a command watching the root reads of the launch on it.

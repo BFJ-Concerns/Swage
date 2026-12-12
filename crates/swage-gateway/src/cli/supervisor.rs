@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, path::Path, time::Duration};
 use swage_client::error::ClientError;
 use tokio::process::Command;
 
-use crate::launch::{Observed, directory_in};
+use crate::launch::Observed;
 
 use super::{RestartArgs, recovery::GatewayLifecycleEnvironment};
 
@@ -112,7 +112,7 @@ impl GatewayService {
         }
         let identified = std::cell::Cell::new(None);
         let observe = async || {
-            let directory = match directory_in(environment.runtime_dir(), root) {
+            let directory = match environment.launch_directory() {
                 Ok(directory) => directory,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(error) => return Err(error.to_string()),

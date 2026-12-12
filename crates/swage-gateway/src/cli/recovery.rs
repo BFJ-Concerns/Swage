@@ -46,6 +46,11 @@ impl GatewayLifecycleEnvironment {
         self.xdg_runtime_dir.as_deref()
     }
 
+    pub(super) fn launch_directory(&self) -> std::io::Result<PathBuf> {
+        let home = self.home.clone().or_else(std::env::home_dir);
+        crate::launch::directory_in(self.runtime_dir(), home.as_deref(), self.swage_home())
+    }
+
     fn has_relative_path(&self) -> bool {
         [
             Some(self.swage_home.as_path()),

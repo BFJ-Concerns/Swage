@@ -14,10 +14,10 @@ path = "src/main.rs"
 
 [features]
 # Retained temporary roots for development-only state constructors.
-test-fixtures = ["dep:tempfile"]
+test-fixtures = []
 
 [dependencies]
-tempfile = { workspace = true, optional = true }
+tempfile = { workspace = true }
 swage-core = { path = "../swage-core" }
 swage-tool = { path = "../swage-tool" }
 swage-config = { path = "../swage-config" }
@@ -84,6 +84,5 @@ swage-hook = { path = "../swage-hook" }
 tower = { version = "0.5", features = ["util"] }
 tokio-tungstenite = "0.30"
 tokio-rustls = { version = "0.26", default-features = false }
-tempfile = { workspace = true }
 base64 = { workspace = true }
 rusqlite = { workspace = true, features = ["trace"] }

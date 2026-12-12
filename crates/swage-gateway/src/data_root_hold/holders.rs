@@ -7,8 +7,8 @@
 //! directory is not this account's to wait for. A process's open files, and
 //! the locks taken through each, are readable to the account that runs it
 //! (`/proc/<pid>/fd` and `/proc/<pid>/fdinfo`), so the processes of this
-//! account that hold a lock can be listed, and a lock none of them holds is
-//! another account's.
+//! account that hold a lock can be listed. The kernel lock table also
+//! identifies a directory lock whose owner's descriptors are unreadable.
 //!
 //! A process the kernel does not show here is not listed: one in another
 //! process namespace, such as a container given the same directory.
@@ -56,8 +56,49 @@ pub(super) fn of(directory: &File, account: Option<&File>) -> io::Result<Vec<u32
             holders.push(pid);
         }
     }
+    // A process can make its descriptors private even from its own account.
+    // FLOCK reports the owning PID in the kernel lock table. OFD locks do
+    // not, and still require their open descriptors to identify the holder.
+    for pid in directory_lock_owners(&std::fs::read_to_string("/proc/locks")?, &directory) {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status"));
+        if status.as_deref().ok().and_then(|status| {
+            status.lines().find_map(|line| {
+                line.strip_prefix("Uid:")?
+                    .split_whitespace()
+                    .nth(1)?
+                    .parse::<u32>()
+                    .ok()
+            })
+        }) == Some(this_account)
+        {
+            holders.push(pid);
+        }
+    }
     holders.sort_unstable();
+    holders.dedup();
     Ok(holders)
+}
+
+/// The kernel prints the device major and minor in hexadecimal and the
+/// inode in decimal. A blocked request starts with an arrow after its ID.
+fn directory_lock_owners<'a>(
+    locks: &'a str,
+    directory: &std::fs::Metadata,
+) -> impl Iterator<Item = u32> + 'a {
+    let dev = directory.dev();
+    let inode = directory.ino();
+    locks.lines().filter_map(move |line| {
+        let mut fields = line.split_ascii_whitespace().skip(1);
+        if fields.next()? != "FLOCK" {
+            return None;
+        }
+        let pid = fields.nth(2)?.parse().ok()?;
+        let mut file = fields.next()?.split(':');
+        let major = u32::from_str_radix(file.next()?, 16).ok()?;
+        let minor = u32::from_str_radix(file.next()?, 16).ok()?;
+        let ino = file.next()?.parse::<u64>().ok()?;
+        (libc::makedev(major, minor) == dev && ino == inode).then_some(pid)
+    })
 }
 
 /// Whether the process `pid` has the directory's lock, or the hold on the
@@ -109,6 +150,18 @@ fn is_hold(lock: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_kernel_table_identifies_the_process_holding_a_directory_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = File::open(root.path()).unwrap();
+        directory.try_lock().unwrap();
+        let locks = std::fs::read_to_string("/proc/locks").unwrap();
+        assert!(
+            directory_lock_owners(&locks, &directory.metadata().unwrap())
+                .any(|owner| owner == std::process::id())
+        );
+    }
 
     #[test]
     fn a_lock_is_read_from_the_line_the_kernel_shows_for_it() {

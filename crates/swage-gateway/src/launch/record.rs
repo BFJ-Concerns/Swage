@@ -22,24 +22,34 @@ pub fn directory(root: &Path) -> io::Result<PathBuf> {
     let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
-    directory_in(runtime_dir.as_deref(), root)
+    directory_in(
+        runtime_dir.as_deref(),
+        std::env::home_dir().as_deref(),
+        root,
+    )
 }
 
 /// [`directory`] for a process whose `XDG_RUNTIME_DIR` is `runtime_dir`.
 /// With none, it is under the account's session directory in `/run/user`
 /// where there is one, which is where a process that has the variable
-/// finds it too, and otherwise under the temporary directory. Fails where
+/// finds it too, and otherwise under the home directory. Fails where
 /// `root` is not there to be named.
-pub fn directory_in(runtime_dir: Option<&Path>, root: &Path) -> io::Result<PathBuf> {
+pub fn directory_in(
+    runtime_dir: Option<&Path>,
+    home: Option<&Path>,
+    root: &Path,
+) -> io::Result<PathBuf> {
     let canonical_root = root.canonicalize()?;
     let identity = std::fs::metadata(&canonical_root)?;
     // SAFETY: `getuid` has no preconditions and cannot fail.
     let account = unsafe { libc::getuid() };
     let session = PathBuf::from(format!("/run/user/{account}"));
-    let temporary = PathBuf::from(format!("/tmp/swage-launches-{account}"));
+    let fallback = home
+        .filter(|home| home.is_absolute())
+        .map(|home| home.join(".local/state/swage-launches"));
     let explicit = runtime_dir.map(|path| path.join("swage-launches"));
     let session = session.is_dir().then(|| session.join("swage-launches"));
-    for launches in explicit.into_iter().chain(session).chain([temporary]) {
+    for launches in explicit.into_iter().chain(session).chain(fallback) {
         let path = prospective_path(&launches)?;
         if !path.starts_with(&canonical_root) {
             return Ok(path.join(format!("{:x}-{:x}", identity.dev(), identity.ino())));
@@ -305,6 +315,13 @@ mod tests {
     }
 
     #[test]
+    fn records_fall_back_to_the_home_when_the_root_contains_the_session_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let directory = directory_in(None, Some(home.path()), Path::new("/run")).unwrap();
+        assert!(directory.starts_with(home.path().join(".local/state/swage-launches")));
+    }
+
+    #[test]
     fn one_root_has_one_launch_directory_whatever_path_names_it() {
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("root");
@@ -312,13 +329,16 @@ mod tests {
         std::os::unix::fs::symlink(&root, home.path().join("link")).unwrap();
         let runtime = Path::new("/run/user/1000");
 
-        let direct = directory_in(Some(runtime), &root).unwrap();
+        let direct = directory_in(Some(runtime), None, &root).unwrap();
         assert!(direct.starts_with("/run/user/1000/swage-launches"));
         assert_eq!(
-            directory_in(Some(runtime), &home.path().join("link")).unwrap(),
+            directory_in(Some(runtime), None, &home.path().join("link")).unwrap(),
             direct
         );
-        assert_ne!(directory_in(Some(runtime), home.path()).unwrap(), direct);
-        assert!(directory_in(Some(runtime), &home.path().join("absent")).is_err());
+        assert_ne!(
+            directory_in(Some(runtime), None, home.path()).unwrap(),
+            direct
+        );
+        assert!(directory_in(Some(runtime), None, &home.path().join("absent")).is_err());
     }
 }

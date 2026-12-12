@@ -1480,35 +1480,21 @@ fn install_managed_secret_key(
     Ok(path)
 }
 
-#[cfg(unix)]
+/// Publish a complete private key without replacing a key another start wrote.
 fn write_managed_secret_key(path: &std::path::Path, encoded: &str) -> Result<(), String> {
     use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
 
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|error| {
-            format!(
-                "failed to create managed secret key at {}: {error}",
-                path.display()
-            )
-        })?;
-    file.write_all(encoded.as_bytes()).map_err(|error| {
+    let publish = || -> std::io::Result<()> {
+        let directory = path.parent().expect("key is beneath the secrets directory");
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        file.write_all(encoded.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist_noclobber(path).map_err(|error| error.error)?;
+        Ok(())
+    };
+    publish().map_err(|error| {
         format!(
-            "failed to write managed secret key at {}: {error}",
-            path.display()
-        )
-    })
-}
-
-#[cfg(not(unix))]
-fn write_managed_secret_key(path: &std::path::Path, encoded: &str) -> Result<(), String> {
-    std::fs::write(path, encoded).map_err(|error| {
-        format!(
-            "failed to write managed secret key at {}: {error}",
+            "failed to publish managed secret key at {}: {error}",
             path.display()
         )
     })
@@ -2819,6 +2805,8 @@ mod tests {
 
         let key_path = result.expect("managed secret key should be provisioned");
         let encoded = std::fs::read_to_string(&key_path).expect("key file should exist");
+        assert!(write_managed_secret_key(&key_path, &BASE64.encode([42_u8; 32])).is_err());
+        assert_eq!(std::fs::read_to_string(&key_path).unwrap(), encoded);
         let decoded = BASE64
             .decode(encoded.trim())
             .expect("key should be base64 encoded");

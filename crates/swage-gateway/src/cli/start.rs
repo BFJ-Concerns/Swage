@@ -57,7 +57,7 @@ pub(super) async fn run_holding(
 ) -> Result<(), ClientError> {
     let root = hold.path().to_owned();
     let directory = match environment {
-        Some(environment) => crate::launch::directory_in(environment.runtime_dir(), &root),
+        Some(environment) => environment.launch_directory(),
         None => crate::launch::directory(&root),
     }
     .map_err(|source| ClientError::MetadataIo { source })?;

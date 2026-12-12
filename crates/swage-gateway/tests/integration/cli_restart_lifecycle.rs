@@ -654,7 +654,7 @@ async fn assert_detached_start_forwards_shutdown(signal: libc::c_int) {
         .spawn()
         .expect("spawn detached launcher");
     let directory =
-        swage_gateway::launch::directory_in(Some(probe.runtime.path()), probe.root.path())
+        swage_gateway::launch::directory_in(Some(probe.runtime.path()), None, probe.root.path())
             .expect("resolve the fixture launch directory");
     let (launch, _writer) = journey(async {
         loop {
@@ -920,7 +920,7 @@ async fn restart_discovers_the_service_without_metadata_and_survives_a_failed_pi
     );
     fs::remove_file(probe.metadata_path()).expect("remove the ready gateway's metadata");
     let directory =
-        swage_gateway::launch::directory_in(Some(probe.runtime.path()), probe.root.path())
+        swage_gateway::launch::directory_in(Some(probe.runtime.path()), None, probe.root.path())
             .expect("resolve the service launch directory");
     // Simulate a serving gateway whose runtime records were lost.
     let record = fs::read_dir(directory)
