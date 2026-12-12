@@ -122,7 +122,7 @@ pub(super) async fn resolve_held_worker_open(
     topic_id: Uuid,
     mut open: HeldWorkerOpen,
 ) -> Result<HeldWorkerOpen, String> {
-    let agent_id = &super::agent_call::admitted_call_agent(state, topic_id, open.agent.as_deref())
+    let agent_id = super::agent_call::admitted_call_agent(state, topic_id, open.agent.as_deref())
         .await
         .map_err(|error| error.to_string())?;
     let topic = state
@@ -132,7 +132,7 @@ pub(super) async fn resolve_held_worker_open(
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("topic {topic_id} no longer exists"))?;
     let mut config =
-        crate::turn::load_agent_config(state, &topic.location(), agent_id, topic_id, None)
+        crate::turn::load_agent_config(state, &topic.location(), &agent_id, topic_id, None)
             .await
             .map_err(|error| error.to_string())?;
     if let Some(task) = open.task.as_deref() {
@@ -175,6 +175,9 @@ pub(super) async fn resolve_held_worker_open(
             .and_then(|model| config.models.entries.get(model))
             .and_then(|model| config.model_default_effort(model))
             .map(|default| default.value);
+    }
+    if open.agent.is_some() {
+        open.agent = Some(agent_id);
     }
     open.model = model;
     Ok(open)

@@ -777,7 +777,16 @@ pub(crate) fn effective_tool_permissions_record(
     approvals: &[swage_tool::permission::RequireApprovalEntry],
 ) -> swage_protocol::client::context::EffectiveToolPermissions {
     let allow = if permissions.allow.iter().any(|tool| tool == "*") {
-        vec!["*".to_string()]
+        let mut names = vec!["*".to_string()];
+        names.extend(
+            swage_tool::permission::EXPLICIT_GRANT_TOOLS
+                .iter()
+                .filter(|&&tool| {
+                    swage_tool::permission::check_permission(permissions, tool).is_ok()
+                })
+                .map(|&tool| tool.to_string()),
+        );
+        names
     } else {
         let bundles = permissions.bundles.clone().into_iter().collect();
         expanded_names(permissions.allow.clone(), &bundles)
@@ -831,6 +840,18 @@ fn apply_tool_permission_bound(
     bound: &swage_config::model::ToolPermissionConfig,
 ) -> swage_config::ResolvedConfig {
     let worker = &mut config.runtime.tools.permissions;
+    let grants = |side: &swage_config::model::ToolPermissionConfig, tool: &str| {
+        swage_tool::permission::allows_name(&side.allow, tool, |entry| {
+            side.bundles
+                .get(entry)
+                .is_some_and(|members| members.iter().any(|member| member == tool))
+        })
+    };
+    let excluded: Vec<_> = swage_tool::permission::EXPLICIT_GRANT_TOOLS
+        .iter()
+        .copied()
+        .filter(|tool| !grants(worker, tool) || !grants(bound, tool))
+        .collect();
     if let Some(bound_allow) = expanded_allow(bound) {
         let grants = match expanded_allow(worker) {
             Some(worker_allow) => worker_allow.intersection(&bound_allow).cloned().collect(),
@@ -844,6 +865,11 @@ fn apply_tool_permission_bound(
         // The retained entries are concrete tool names. A name that also
         // labels a bundle must not add that bundle's grants back afterwards.
         worker.bundles.clear();
+    }
+    for tool in excluded {
+        if grants(worker, tool) && !worker.deny.iter().any(|denied| denied == tool) {
+            worker.deny.push(tool.to_owned());
+        }
     }
     for denied in &bound.deny {
         if !worker.deny.contains(denied) {
@@ -1617,6 +1643,37 @@ mod tests {
             vec!["knowledge_search".to_string()],
             "an allow-all config defers to the definition's narrower grant"
         );
+    }
+
+    #[test]
+    fn narrowing_permissions_requires_both_sides_to_grant_security_settings() {
+        let name = "security_settings";
+        for (worker, bound, expected) in [
+            ("*", "*", false),
+            ("*", name, false),
+            (name, "*", false),
+            ("configuration", name, true),
+            (name, "configuration", true),
+        ] {
+            let side = |grant: &str| {
+                let mut config = swage_config::ResolvedConfig::default();
+                config.runtime.tools.permissions.allow = vec![grant.into()];
+                config
+            };
+            let config = apply_dispatch_bound(side(worker), &side(bound));
+            let scoped = config.runtime.tools.permissions;
+            let permissions = swage_tool::permission::PermissionConfig {
+                allow: scoped.allow,
+                deny: scoped.deny,
+                bundles: scoped.bundles.into_iter().collect(),
+                ..Default::default()
+            };
+            assert_eq!(
+                swage_tool::permission::check_permission(&permissions, name).is_ok(),
+                expected,
+                "worker {worker}, bound {bound}"
+            );
+        }
     }
 
     #[test]

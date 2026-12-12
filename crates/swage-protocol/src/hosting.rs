@@ -568,6 +568,10 @@ pub struct EffectiveAgentDefinitionResponse {
     /// Whether the picker offers it for a new session; a platform agent that
     /// runs only where the platform runs it is listed but not offered.
     pub selectable: bool,
+    /// The agent chosen when a new conversation omits its agent selector.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<_>")]
+    pub is_default: bool,
     pub model_catalogue: Option<ConversationModelCatalogue>,
     pub source_scope: EffectiveAgentDefinitionSourceScope,
 }
@@ -575,6 +579,9 @@ pub struct EffectiveAgentDefinitionResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
 #[ts(optional_fields = nullable)]
 pub struct EffectiveAgentDefinitionListResponse {
+    /// The default explicitly set in this scope. Absent when it inherits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_agent: Option<String>,
     pub definitions: Vec<EffectiveAgentDefinitionResponse>,
 }
 

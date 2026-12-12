@@ -211,6 +211,7 @@ const KNOWN_SECTIONS: &[&str] = &[
 /// These are recognised alongside `KNOWN_SECTIONS` during validation.
 const KNOWN_TOP_LEVEL_SCALARS: &[(&str, &str)] = &[
     ("dangerously_skip_permissions", "boolean"),
+    ("default_agent", "string"),
     ("permission_preset", "string"),
 ];
 
@@ -1076,6 +1077,16 @@ fn validate_toml_at_level(
                         found: actual_type.to_string(),
                     },
                 ));
+            }
+            if section_name == "default_agent"
+                && (*level == HierarchyLevel::Agent
+                    || section_value
+                        .as_str()
+                        .is_some_and(|id| !swage_core::is_lowercase_identifier(id)))
+            {
+                problems.push(make_problem(file_path, Some(section_name.clone()), ConfigProblemKind::SemanticError {
+                    message: "Set default_agent to an agent id in the installation or topic configuration.".into(),
+                }));
             }
             // A session starts under its install's or topic's preset; the
             // agent it talks to does not choose its own starting authority.

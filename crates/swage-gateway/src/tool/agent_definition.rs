@@ -24,7 +24,14 @@ use crate::tool::{Given, Tool};
 pub struct AgentDefinitionTool;
 
 pub const NAME: &str = swage_tool::configuration::AGENT_DEFINITION.kind();
-const ACTIONS: &[&str] = &["create", "update", "delete", "list"];
+const ACTIONS: &[&str] = &[
+    "create",
+    "update",
+    "delete",
+    "list",
+    "set_default",
+    "clear_default",
+];
 const SCOPES: &[&str] = &["global", "topic"];
 
 fn state(ctx: &dyn ToolContext) -> Result<&AppState, ToolError> {
@@ -256,8 +263,9 @@ impl Tool for AgentDefinitionTool {
          `output_max_retries` are optional. `update` changes the fields it is given on an \
          existing definition: a field left out keeps its stored value, and an optional field \
          given as null is cleared. `delete` removes one. `list` returns every definition \
-         this session's topic can see, the shipped ones included, and each row's \
+         this session's topic can see, the shipped ones included, and `is_default` marks the one new chats start with. Each row's \
          `selectable` says whether the new-session picker offers it.\n\n\
+         Use `set_default` with the chosen id or `clear_default` to inherit the starting agent for `scope`. \
          It applies when the person asks for an agent they can choose for later sessions to \
          be made or changed, or asks which agents exist. It does not change the session you \
          are in: a definition governs sessions started under it, and a change reaches a \
@@ -270,7 +278,7 @@ impl Tool for AgentDefinitionTool {
          state before and after. The stored definition is the one the agent settings list \
          and, when it is selectable, the one the new-session picker offers. Deleting is \
          permanent, though the definition can be created again, and a session already running \
-         under a deleted definition falls back to the configuration's defaults. The shipped default \
+         under a deleted definition falls back to the configuration's defaults. The built-in assistant \
          agent and the memory curator cannot be changed or deleted. `tool_permissions` can only \
          narrow what the configuration already grants, never widen it, and approval requirements \
          are set in configuration, not here. A `model_id` must be one the gateway's model \
@@ -392,25 +400,61 @@ impl Tool for AgentDefinitionTool {
                 let definitions =
                     service::effective_agent_definitions(gateway.storage.as_ref(), topic_id)
                         .await
-                        .map_err(map)?
-                        .into_iter()
-                        .map(|effective| {
-                            let scope = if effective.is_builtin {
-                                "built-in"
-                            } else {
-                                scope_word(effective.definition.topic_id)
-                            };
-                            let mut fields = match serde_json::to_value(&effective.definition) {
-                                Ok(Value::Object(fields)) => fields,
-                                _ => Map::new(),
-                            };
-                            fields.remove("topic_id");
-                            fields.insert("scope".into(), json!(scope));
-                            fields.insert("selectable".into(), json!(effective.selectable));
-                            Value::Object(fields)
-                        })
-                        .collect::<Vec<_>>();
+                        .map_err(map)?;
+                let assistant_name_available = !definitions
+                    .iter()
+                    .any(|entry| entry.definition.id == "assistant");
+                let topic = gateway
+                    .topic_store
+                    .get(topic_id)
+                    .await
+                    .map_err(failed)?
+                    .ok_or_else(|| invalid("Topic no longer exists"))?;
+                let choice = service::default_agent::choice(gateway, &topic)
+                    .await
+                    .map_err(map)?;
+                let default_id = choice.effective;
+                let definitions = definitions
+                    .into_iter()
+                    .map(|effective| {
+                        let scope = if effective.is_builtin {
+                            "built-in"
+                        } else {
+                            scope_word(effective.definition.topic_id)
+                        };
+                        let mut fields = match serde_json::to_value(&effective.definition) {
+                            Ok(Value::Object(fields)) => fields,
+                            _ => Map::new(),
+                        };
+                        fields.remove("topic_id");
+                        fields.insert(
+                            "is_default".into(),
+                            json!(effective.definition.id == default_id),
+                        );
+                        if effective.definition.id == service::BUILTIN_ASSISTANT_ID
+                            && assistant_name_available
+                        {
+                            fields.insert("id".into(), json!("assistant"));
+                        }
+                        fields.insert("scope".into(), json!(scope));
+                        fields.insert("selectable".into(), json!(effective.selectable));
+                        Value::Object(fields)
+                    })
+                    .collect::<Vec<_>>();
                 Ok(json!({"definitions": definitions}))
+            }
+            "set_default" | "clear_default" => {
+                let topic = scope(&params, gateway, ctx).await?;
+                let id = if action == "set_default" {
+                    Some(agent_id(&params)?)
+                } else {
+                    None
+                };
+                let caller = crate::config_change::ConfigChangeCaller::from_tool(NAME, ctx)?;
+                service::default_agent::save(gateway, topic, id, caller)
+                    .await
+                    .map_err(|error| super::configuration_call_error(NAME, error))?;
+                Ok(json!({"status": "saved"}))
             }
             "create" => {
                 let _write = gateway.agent_definition_writes.lock().await;
@@ -860,8 +904,8 @@ mod tests {
         assert_eq!(by_id("heron")["display_name"], "Heron (planning)");
         assert_eq!(by_id("heron")["scope"], "topic");
         assert_eq!(by_id("heron")["selectable"], true);
-        assert_eq!(by_id("gateway")["scope"], "built-in");
-        assert_eq!(by_id("gateway")["selectable"], true);
+        assert_eq!(by_id("assistant")["scope"], "built-in");
+        assert_eq!(by_id("assistant")["selectable"], true);
         let curator = by_id(crate::memory::MEMORY_CURATOR_AGENT_ID);
         assert_eq!(curator["scope"], "built-in");
         assert_eq!(curator["selectable"], false);

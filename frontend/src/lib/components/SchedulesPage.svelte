@@ -244,8 +244,8 @@
   let sessions = $state<RecentSession[]>([]);
   let sessionsError = $state<string | null>(null);
 
-  const builtinAgent = $derived(agents.find((agent) => agent.is_builtin));
-  const offeredAgents = $derived(agents.filter((agent) => agent.is_builtin || agent.selectable));
+  const builtinAgent = $derived(agents.find((agent) => agent.is_default) ?? agents.find((agent) => agent.is_builtin && agent.selectable));
+  const offeredAgents = $derived(agents.filter((agent) => agent.selectable));
 
   // The agents a new session in the chosen topic may run as. The list also
   // names the agents of the schedules already made.
@@ -528,7 +528,7 @@
                   <span>Agent</span>
                   <select class="input" bind:value={agentId}>
                     <option value="">{builtinAgent?.display_name ?? "The default agent"}</option>
-                    {#each offeredAgents.filter((agent) => !agent.is_builtin) as agent (agent.id)}
+                    {#each offeredAgents.filter((agent) => agent.id !== builtinAgent?.id) as agent (agent.id)}
                       <option value={agent.id}>{agent.display_name}</option>
                     {/each}
                   </select>

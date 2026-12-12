@@ -1,5 +1,6 @@
 mod agent_definition;
 mod conversation;
+pub(crate) mod default_agent;
 mod platform_message;
 mod session_variable;
 mod task_definition;

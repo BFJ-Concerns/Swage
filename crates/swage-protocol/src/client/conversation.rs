@@ -127,7 +127,7 @@ pub struct ToolInvocation {
 /// Request body for the conversation and topic-session creation endpoints.
 ///
 /// Every field is optional and the body itself may be omitted: an absent
-/// `agent_id` selects the default `"gateway"` agent, and an absent
+/// `agent_id` selects the installation's configured default agent, and an absent
 /// `selected_model_id` leaves the session's model unselected. A named
 /// `agent_id` must be `"gateway"` or an agent definition visible to the
 /// target topic; the gateway rejects anything else with a validation error.

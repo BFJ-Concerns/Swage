@@ -1767,8 +1767,7 @@ are cleared. See [Creating and editing
 definitions](agents-and-permissions.md#creating-and-editing-definitions) for
 the conversational route and its grant.
 
-**Configuration** — `model_provider`, `topic`, `security_settings`,
-`session_permission_preset` and `plugin_settings` read and change the
+**Configuration** — `model_provider`, `topic`, `security_settings` and `plugin_settings` read and change the
 install's settings from a conversation; see
 [Configuration in conversation](agents-and-permissions.md#configuration-in-conversation).
 
@@ -1786,7 +1785,7 @@ platform's memory curator holds `memory_write`; other agents change memory
 by asking the curator (see [Settings memory view](#settings-memory-view)).
 
 **Delegation** — `delegate` dispatches a child turn to a named agent:
-**Swage default** or a selectable definition visible in the session's
+**Assistant** or a selectable definition visible in the session's
 scope. The child also runs under that agent's configuration files, where
 it has any.
 

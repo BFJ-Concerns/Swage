@@ -1466,6 +1466,10 @@ describe("App", () => {
     vi.mocked(agentDefinitionsApi.listEffectiveAgentDefinitions).mockResolvedValue([
       makeAgentDefinition({
         id: "gateway",
+        display_name: "Assistant",
+        source_scope: "built_in",
+        is_builtin: true,
+        is_default: true,
         model_catalogue: {
           offered: { global: "Global", [model]: "Topic default", "scoped-alternative": "Scoped alternative" },
           default_model: model,

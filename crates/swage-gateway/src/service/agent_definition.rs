@@ -58,11 +58,14 @@ fn memory_curator_definition() -> NewAgentDefinition {
     }
 }
 
-fn gateway_definition() -> NewAgentDefinition {
+/// Durable identity used by released sessions, grants, schedules and agent directories.
+pub(crate) const BUILTIN_ASSISTANT_ID: &str = "gateway";
+
+fn assistant_definition() -> NewAgentDefinition {
     NewAgentDefinition {
-        id: "gateway".into(),
+        id: BUILTIN_ASSISTANT_ID.into(),
         topic_id: None,
-        display_name: "Swage default".into(),
+        display_name: "Assistant".into(),
         description: "A general assistant with no instructions of its own: its model and \
                       tools are the ones this installation's settings give a session."
             .into(),
@@ -88,7 +91,7 @@ pub async fn resolve_effective_agent_definition(
 ) -> Result<Option<EffectiveAgentDefinition>, GatewayError> {
     if agent_id == "gateway" {
         return Ok(Some(EffectiveAgentDefinition {
-            definition: gateway_definition(),
+            definition: assistant_definition(),
             is_builtin: true,
             selectable: true,
         }));
@@ -105,6 +108,57 @@ pub async fn resolve_effective_agent_definition(
         .await
         .map_err(GatewayError::from)?
         .map(stored_definition))
+}
+
+/// Resolve the names callers use for the built-in assistant and the starting agent.
+/// A stored agent with either name keeps its identity. Existing sessions, agent
+/// directories and grants continue to refer to the same durable id.
+pub(crate) async fn agent_selector(
+    storage: &dyn Storage,
+    topic_id: Uuid,
+    requested: &str,
+    default: Option<&str>,
+) -> Result<String, GatewayError> {
+    if matches!(requested, "assistant" | "default")
+        && storage
+            .resolve_agent_definition(requested, topic_id)
+            .await?
+            .is_none()
+    {
+        return Ok(if requested == "default" {
+            default.unwrap_or(BUILTIN_ASSISTANT_ID)
+        } else {
+            BUILTIN_ASSISTANT_ID
+        }
+        .to_owned());
+    }
+    Ok(requested.to_owned())
+}
+
+pub(crate) async fn admitted_agent_selector(
+    state: &AppState,
+    topic_id: Uuid,
+    requested: &str,
+) -> Result<String, GatewayError> {
+    let default = if requested == "default" {
+        let topic = state
+            .topic_store
+            .get(topic_id)
+            .await?
+            .ok_or(GatewayError::TopicNotFound { id: topic_id })?;
+        Some(super::default_agent::choice(state, &topic).await?.effective)
+    } else {
+        None
+    };
+    let id = agent_selector(
+        state.storage.as_ref(),
+        topic_id,
+        requested,
+        default.as_deref(),
+    )
+    .await?;
+    admit_named_agent(state.storage.as_ref(), &id, topic_id).await?;
+    Ok(id)
 }
 
 /// Admit an agent a caller names to run in a topic — a new session, a
@@ -136,8 +190,7 @@ pub async fn admit_named_agent(
 
 /// Read the effective registry for a topic. Topic definitions shadow global
 /// definitions with the same id; definitions from every other topic remain
-/// invisible. The shipped gateway agent is the only entry present without a
-/// row.
+/// invisible. The built-in definitions are available without a stored row.
 pub async fn effective_agent_definitions(
     storage: &dyn Storage,
     topic_id: Uuid,
@@ -163,7 +216,7 @@ pub async fn effective_agent_definitions(
     effective.insert(
         "gateway".into(),
         EffectiveAgentDefinition {
-            definition: gateway_definition(),
+            definition: assistant_definition(),
             is_builtin: true,
             selectable: true,
         },
@@ -652,7 +705,7 @@ mod validation_tests {
             vec!["gateway", "global-only", "memory-curator", "shared"]
         );
         assert!(effective[0].is_builtin && effective[0].selectable);
-        assert_eq!(effective[0].definition.display_name, "Swage default");
+        assert_eq!(effective[0].definition.display_name, "Assistant");
         assert!(!effective[1].is_builtin && effective[1].selectable);
         assert!(
             effective[2].is_builtin && !effective[2].selectable,

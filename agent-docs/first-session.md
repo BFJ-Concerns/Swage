@@ -102,7 +102,7 @@ detached has its next sandboxed command refused.
 ## Start a conversation with a chosen agent
 
 The composer of a new session offers the
-shipped default (`gateway`, **Swage default**) and authored definitions visible
+shipped default (`gateway`, **Assistant**) and authored definitions visible
 in the selected scope. General-scope definitions shadow global definitions
 with the same id in sessions without a topic. Choose the agent before sending
 the first message or attaching a text file or folder. Either action creates

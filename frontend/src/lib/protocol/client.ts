@@ -22,6 +22,7 @@ import type { CreateSurfaceRequest } from "./CreateSurfaceRequest";
 import type { CreateTopicRequest } from "./CreateTopicRequest";
 import type { DeleteSurfaceAnnotationResponse } from "./DeleteSurfaceAnnotationResponse";
 import type { DeleteSurfaceModuleResponse } from "./DeleteSurfaceModuleResponse";
+import type { DirectoryListing } from "./DirectoryListing";
 import type { DocumentListResponse } from "./DocumentListResponse";
 import type { DocumentResponse } from "./DocumentResponse";
 import type { GenerateSecretRequest } from "./GenerateSecretRequest";
@@ -69,6 +70,7 @@ import type { SecretListResponse } from "./SecretListResponse";
 import type { SecretResponse } from "./SecretResponse";
 import type { SecretValidationResponse } from "./SecretValidationResponse";
 import type { SecuritySettingsResponse } from "./SecuritySettingsResponse";
+import type { SetDefaultAgentRequest } from "./SetDefaultAgentRequest";
 import type { SetPluginSecretBinding } from "./SetPluginSecretBinding";
 import type { SettingsResponse } from "./SettingsResponse";
 import type { StartProviderSignInRequest } from "./StartProviderSignInRequest";
@@ -171,6 +173,19 @@ export async function listTopics(): Promise<TopicListResponse> {
 /** Create a topic. */
 export async function createTopic(body: CreateTopicRequest): Promise<TopicResponse> {
   return request<TopicResponse>("POST", `/api/topics`, body);
+}
+
+/** Choose the starting agent for the installation or a topic. */
+export async function setDefaultAgent(body: SetDefaultAgentRequest): Promise<void> {
+  return request<void>("PUT", `/api/agent-definitions/default`, body);
+}
+
+/** Browse directories on the gateway host. */
+export async function listDirectories(path?: string | null): Promise<DirectoryListing> {
+  const query = new URLSearchParams();
+  if (path != null) query.set("path", path);
+  const suffix = query.size === 0 ? "" : `?${query}`;
+  return request<DirectoryListing>("GET", `/api/directories${suffix}`);
 }
 
 /** Read one topic. */

@@ -1202,6 +1202,39 @@ async fn the_general_scope_lists_the_agent_definitions_a_topicless_session_can_r
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn installation_default_uses_global_definitions_when_general_shadows_them() {
+    let (router, storage) = make_test_router();
+    let general = storage.general_scope().await.unwrap().id;
+    for (id, name, scope) in [
+        ("shared", "Global researcher", None),
+        ("shared", "General researcher", Some(general)),
+        ("local", "General helper", Some(general)),
+    ] {
+        let (status, body) = http_json(&router, "POST", "/api/operator/agent-definitions",
+            Some(json!({"id": id, "display_name": name, "description": name, "instructions": name, "topic_id": scope}))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let path = "/api/agent-definitions/default";
+    let (status, body) = http_json(&router, "PUT", path, Some(json!({"agent_id": "local"}))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, body) = http_json(&router, "PUT", path, Some(json!({"agent_id": "shared"}))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let (_, session) = http_json(&router, "POST", "/api/conversations", None).await;
+    assert_eq!(session["agent_display_name"], "General researcher");
+    let (_, topic) = http_json(
+        &router,
+        "POST",
+        "/api/topics",
+        Some(json!({"name": "Research"})),
+    )
+    .await;
+    let path = format!("/api/topics/{}/sessions", topic["id"].as_str().unwrap());
+    let (_, session) = http_json(&router, "POST", &path, None).await;
+    assert_eq!(session["agent_display_name"], "Global researcher");
+}
+
 /// A session started under a named agent of its topic says so on every
 /// read a client makes before the first message: the create response, the
 /// topic's session list, the session's detail and the recent list.

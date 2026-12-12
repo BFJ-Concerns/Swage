@@ -4,8 +4,16 @@ All notable changes to Swage are documented in this file.
 
 ## Unreleased
 
+## 0.0.6
+
+### Before upgrading
+
+- To let an agent change security settings, including its running session’s permission preset, grant `security_settings` by name or through a named bundle. A wildcard alone excludes it. Replace grants for `session_permission_preset` with `security_settings` only where the agent should also be able to edit installation and topic security settings.
+
 ### Added
 
+- New chats start with **Assistant**. Choose another starting agent in Settings → Agents or override it under a topic’s Agents tab. The chat picker still offers Assistant. If the chosen agent becomes unavailable, new chats use Assistant.
+- Browse folders on the gateway when attaching or relinking a topic workspace or selecting a local plugin package.
 - **Switch on** and **Switch off** above a provider's models in Settings
   switch its models together: all of them, or with a search typed, the ones
   the search found. A provider listing hundreds of models can be cut down
@@ -488,6 +496,9 @@ All notable changes to Swage are documented in this file.
 - The conversation socket's `cancel` frame; clients stop a turn through `POST /api/conversations/{id}/cancel`.
 
 ### Fixed
+
+- Chat Completions masks an echoed bearer key in non-streaming errors and identifies screenshot groups by their tool result’s position, including when calls share an ID.
+- Streaming providers finish at the end marker when a wrapper observes only the outgoing request.
 
 - On Linux, another account with read access to a Swage data root can no
   longer block gateway start or restart by locking the directory. Swage

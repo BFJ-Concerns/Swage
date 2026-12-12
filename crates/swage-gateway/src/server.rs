@@ -144,6 +144,10 @@ async fn registered_value_masking_middleware(
 /// - `*` - embedded frontend SPA (with fallback)
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .route(
+            "/api/directories",
+            get(handlers::directories::list_directories),
+        )
         // Topic CRUD
         .route(
             "/api/topics",
@@ -399,6 +403,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/topics/{topic_id}/agent-definitions",
             get(handlers::agent_definitions::list_effective_agent_definitions),
+        )
+        .route(
+            "/api/agent-definitions/default",
+            put(handlers::agent_definitions::set_default_agent),
         )
         .route(
             "/api/agent-definitions",

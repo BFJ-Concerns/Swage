@@ -1346,6 +1346,9 @@ pub struct ResolvedConfig {
     /// Tool grants and explicit denies still govern every call.
     #[serde(default)]
     pub dangerously_skip_permissions: bool,
+    /// The selectable agent new conversations start with in this scope.
+    #[serde(default)]
+    pub default_agent: Option<String>,
     /// The preset a new session in this scope starts under. A topic's
     /// setting overlays the install's; a session keeps the preset it
     /// started with, or the one the person switched it to, and a turn's

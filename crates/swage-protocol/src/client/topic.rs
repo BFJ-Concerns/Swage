@@ -6,6 +6,32 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
+/// Set a topic's starting agent, or the installation choice when topic_id is absent.
+/// A null agent_id clears this scope's choice.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[ts(optional_fields = nullable)]
+pub struct SetDefaultAgentRequest {
+    pub topic_id: Option<Uuid>,
+    pub agent_id: Option<String>,
+}
+
+/// Browse folders on the gateway host. An omitted path opens its home directory.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct DirectoryQuery {
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]
+#[ts(optional_fields = nullable)]
+pub struct DirectoryListing {
+    pub path: String,
+    pub parent: Option<String>,
+    /// Names of the child directories, relative to path.
+    pub directories: Vec<String>,
+}
+
 use super::security_settings::SecuritySettingsResponse;
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, JsonSchema)]

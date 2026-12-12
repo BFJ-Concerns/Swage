@@ -5,6 +5,8 @@
   shares is set on the pages of SettingsPage.
 -->
 <script lang="ts">
+  import AgentDefinitionsPanel from "./AgentDefinitionsPanel.svelte";
+  import DirectoryPicker from "./DirectoryPicker.svelte";
   import "./settings/controls.css";
   import { messagePreview } from "../message-preview";
   import { momentWords } from "../schedule-words";
@@ -47,6 +49,7 @@
 
   const tabs: { id: TopicSettingsTab; label: string }[] = [
     { id: "overview", label: "About" },
+    { id: "agents", label: "Agents" },
     { id: "workspaces", label: "Folders" },
     { id: "surfaces", label: "Surfaces" },
     { id: "sessions", label: "Sessions" },
@@ -447,6 +450,8 @@
           <button type="button" class="btn danger" onclick={() => (pendingDelete = true)}>Delete topic…</button>
         {/if}
       </section>
+    {:else if tab === "agents"}
+      <AgentDefinitionsPanel topicId={topic.id} />
     {:else if tab === "workspaces"}
       <section class="settings-group">
         <h2>Folders agents work in</h2>
@@ -465,13 +470,12 @@
                   <div class="missing-workspace">
                     <p class="notice warning"><span>This folder is no longer at that path. If it has moved, say where to.</span></p>
                     <div class="relink-row">
-                      <input
-                        type="text"
-                        class="input mono"
-                        value={relinkDrafts[workspace.id] ?? ""}
+                      <DirectoryPicker
+                        id={`relink-${workspace.id}`}
+                        bind:value={() => relinkDrafts[workspace.id] ?? "", (path) => setRelinkDraft(workspace.id, path)}
                         placeholder="/new/path/to/folder"
-                        aria-label={`Replacement path for ${workspace.label}`}
-                        oninput={(event) => setRelinkDraft(workspace.id, event.currentTarget.value)}
+                        label={`Replacement path for ${workspace.label}`}
+                        disabled={relinkingWorkspaceId === workspace.id}
                       />
                       <button
                         type="button"
@@ -510,7 +514,7 @@
             <small>The full path to the folder on the machine the gateway runs on.</small>
           </label>
           <div class="setting-control">
-            <input id="workspace-path" class="input mono" bind:value={workspacePath} required placeholder="/path/to/folder" disabled={isMutating} />
+            <DirectoryPicker id="workspace-path" bind:value={workspacePath} placeholder="/path/to/folder" disabled={isMutating} />
           </div>
         </div>
         <div class="setting">

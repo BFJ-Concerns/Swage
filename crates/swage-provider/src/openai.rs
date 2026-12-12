@@ -910,6 +910,7 @@ impl OpenAiProvider {
     /// that says whose they are; `None` where no result carries an image.
     fn tool_result_images_message(replay: &[ToolReplayPart]) -> Option<OpenAiMessage> {
         let mut parts = Vec::new();
+        let mut position = 0;
         for part in replay {
             let ToolReplayPart::ToolResult {
                 call_id, images, ..
@@ -917,6 +918,7 @@ impl OpenAiProvider {
             else {
                 continue;
             };
+            position += 1;
             let urls: Vec<String> = images
                 .iter()
                 .filter_map(swage_core::ToolResultImage::data_url)
@@ -925,7 +927,7 @@ impl OpenAiProvider {
                 continue;
             }
             parts.push(OpenAiContentPart::Text {
-                text: Self::tool_result_images_line(call_id, urls.len()),
+                text: Self::tool_result_images_line(call_id, position, urls.len()),
             });
             parts.extend(urls.into_iter().map(|url| OpenAiContentPart::ImageUrl {
                 image_url: OpenAiImageUrl { url },
@@ -953,16 +955,18 @@ impl OpenAiProvider {
     /// words in the user's turn that the person did not write them. Every
     /// later request sends the line again for as long as it carries the
     /// images.
-    fn tool_result_images_line(call_id: &str, count: usize) -> String {
+    fn tool_result_images_line(call_id: &str, position: usize, count: usize) -> String {
         let (images, them) = if count == 1 {
             (
-                format!("the next image is from the result of tool call {call_id}"),
+                format!(
+                    "the next image is from tool result {position} in the preceding group (call {call_id})"
+                ),
                 "it",
             )
         } else {
             (
                 format!(
-                    "the next {count} images are from the result of tool call {call_id}, in \
+                    "the next {count} images are from tool result {position} in the preceding group (call {call_id}), in \
                      the order that result lists them"
                 ),
                 "them",
@@ -1829,6 +1833,27 @@ mod tests {
         };
         assert!(message.contains("is not permitted"), "{message}");
         assert!(!message.contains("sk-echoed-1234"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_non_streaming_error_masks_the_requests_bearer_key() {
+        let server = crate::test_support::serve_http_once(
+            "422 Unprocessable Entity",
+            "text/plain",
+            "credential synthetic-test-key rejected".into(),
+        );
+        let provider = OpenAiProvider::from_config(ProviderConfig::new(
+            "synthetic-test-key",
+            "model",
+            server.base_url(),
+        ));
+        let error = provider
+            .complete(empty_completion_request())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ProviderError::HttpError { status: 422, body } if body == "credential REDACTED rejected")
+        );
     }
 
     #[tokio::test]
@@ -3064,7 +3089,7 @@ mod tests {
         assert_eq!(
             messages[3]["content"],
             serde_json::json!([
-                { "type": "text", "text": OpenAiProvider::tool_result_images_line("call-1", 1) },
+                { "type": "text", "text": OpenAiProvider::tool_result_images_line("call-1", 1, 1) },
                 { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{RESULT_IMAGE}") } },
             ])
         );
@@ -3097,15 +3122,15 @@ mod tests {
         };
         let mut messages = vec![ChatMessage::new(Role::User, "Click both.")];
         messages.extend(swage_core::build_tool_round_messages(
-            &[call("call-1"), call("call-2")],
-            &[result("call-1"), result("call-2")],
+            &[call("call-1"), call("call-1")],
+            &[result("call-1"), result("call-1")],
             "",
         ));
         let results = messages
             .pop()
             .expect("results")
-            .with_result_images("call-1", vec![image("/out/one.png", "b25l")])
-            .with_result_images("call-2", vec![image("/out/two.png", "dHdv")]);
+            .with_images_at_result(0, vec![image("/out/one.png", "b25l")])
+            .with_images_at_result(1, vec![image("/out/two.png", "dHdv")]);
         messages.push(results);
         let request = CompletionRequest {
             messages,
@@ -3125,9 +3150,9 @@ mod tests {
         assert_eq!(
             messages[4]["content"],
             serde_json::json!([
-                { "type": "text", "text": OpenAiProvider::tool_result_images_line("call-1", 1) },
+                { "type": "text", "text": OpenAiProvider::tool_result_images_line("call-1", 1, 1) },
                 { "type": "image_url", "image_url": { "url": "data:image/png;base64,b25l" } },
-                { "type": "text", "text": OpenAiProvider::tool_result_images_line("call-2", 1) },
+                { "type": "text", "text": OpenAiProvider::tool_result_images_line("call-1", 2, 1) },
                 { "type": "image_url", "image_url": { "url": "data:image/png;base64,dHdv" } },
             ])
         );

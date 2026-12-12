@@ -1320,7 +1320,6 @@ pub(crate) fn build_tool_dispatcher_with_browser(
         Arc::new(crate::tool::model_provider::ModelProviderTool),
         Arc::new(crate::tool::topic::TopicTool),
         Arc::new(crate::tool::security_settings::SecuritySettingsTool),
-        Arc::new(crate::tool::session_permission_preset::SessionPermissionPresetTool),
         Arc::new(crate::tool::plugin_package::PluginPackageTool),
         Arc::new(crate::tool::plugin_settings::PluginSettingsTool),
         Arc::new(TaskDefinitionTool),

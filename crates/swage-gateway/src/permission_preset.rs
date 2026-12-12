@@ -399,7 +399,7 @@ async fn publish_switch(
     record_config_change(
         state,
         ConfigChange {
-            entity_kind: swage_tool::configuration::SESSION_PERMISSION_PRESET.kind(),
+            entity_kind: "session_permission_preset",
             entity_id: &session_id.to_string(),
             action: "switch_permission_preset",
             source,
@@ -469,7 +469,7 @@ mod tests {
             call_id: None,
             turn_id: None,
         };
-        let source = swage_tool::configuration::SESSION_PERMISSION_PRESET.kind();
+        let source = swage_tool::configuration::SECURITY_SETTINGS.kind();
         let caller = ConfigChangeCaller::from_tool(source, &context).unwrap();
         let admission = state
             .session_authority

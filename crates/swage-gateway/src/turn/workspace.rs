@@ -62,7 +62,17 @@ pub(crate) async fn load_workspace_attachment_access(
         .list_workspace_attachments_by_topic(topic_id)
         .await?
         .into_iter()
-        .filter(|attachment| !attachment.is_missing)
+        .filter(|attachment| {
+            if !attachment.is_missing {
+                return true;
+            }
+            // A folder restored at its granted location is usable on the next turn.
+            let approved = Path::new(&attachment.canonical_path);
+            approved.is_dir()
+                && approved
+                    .canonicalize()
+                    .is_ok_and(|actual| actual == approved)
+        })
         .map(|attachment| {
             let grant = TrustedWorkspacePath {
                 path: PathBuf::from(if attachment.canonical_path.is_empty() {

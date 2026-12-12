@@ -1,7 +1,9 @@
 <script lang="ts">
   import "./settings/catalogue.css";
-  import { listEffectiveAgentDefinitions } from "../api/agent-definitions";
+  import { agentCatalogue, globalAgentDefinitions } from "../api/agent-definitions";
   import type { EffectiveAgentDefinitionResponse } from "../protocol/EffectiveAgentDefinitionResponse";
+
+  import { setDefaultAgent } from "../protocol/client";
 
   interface Props {
     // The scope whose effective definitions are shown: a topic, or null
@@ -11,6 +13,11 @@
 
   let { topicId }: Props = $props();
   let definitions = $state<EffectiveAgentDefinitionResponse[]>([]);
+  let defaultOptions = $state<Pick<EffectiveAgentDefinitionResponse, "id" | "display_name">[]>([]);
+  let defaultAgent = $state<string | null>(null);
+  const installationAssistant = $derived(!topicId && definitions.some((agent) => agent.id === defaultAgent && agent.is_builtin));
+  let saving = $state(false);
+  let saveError = $state("");
   let selectedId = $state("");
   let loading = $state(false);
   let error = $state<string | null>(null);
@@ -25,10 +32,17 @@
     selectedId = "";
     error = null;
     loading = true;
-    void listEffectiveAgentDefinitions(currentTopicId)
-      .then((loaded) => {
+    saving = false;
+    saveError = "";
+    void Promise.all([
+      agentCatalogue(currentTopicId),
+      currentTopicId ? null : globalAgentDefinitions(),
+    ])
+      .then(([loaded, global]) => {
         if (generation !== loadGeneration) return;
-        definitions = loaded.filter((definition) => definition.selectable || definition.is_builtin);
+        defaultAgent = loaded.default_agent ?? null;
+        definitions = loaded.definitions.filter((definition) => definition.selectable || definition.is_builtin);
+        defaultOptions = global?.definitions ?? definitions.filter((agent) => agent.selectable);
         selectedId = definitions[0]?.id ?? "";
       })
       .catch((err: unknown) => {
@@ -39,6 +53,24 @@
         if (generation === loadGeneration) loading = false;
       });
   });
+
+  async function changeDefault(control: HTMLSelectElement) {
+    const generation = loadGeneration;
+    const next = control.value || null;
+    saving = true;
+    saveError = "";
+    try {
+      await setDefaultAgent({ topic_id: topicId, agent_id: next });
+      if (generation === loadGeneration) defaultAgent = next;
+    } catch (cause) {
+      if (generation === loadGeneration) {
+        saveError = cause instanceof Error ? cause.message : "Could not save the default agent.";
+        control.value = installationAssistant ? "" : defaultAgent ?? "";
+      }
+    } finally {
+      if (generation === loadGeneration) saving = false;
+    }
+  }
 
   function sourceLabel(definition: EffectiveAgentDefinitionResponse): string {
     if (definition.source_scope === "built_in") return "Built in";
@@ -59,6 +91,19 @@
   {:else if definitions.length === 0}
     <p class="catalogue-state">No agents are defined for {topicId ? "this topic" : "sessions without a topic"}.</p>
   {:else}
+    <label class="setting">
+      <span>Default agent for new chats</span>
+      <select class="input" value={installationAssistant ? "" : defaultAgent ?? ""} disabled={saving} onchange={(event) => void changeDefault(event.currentTarget)}>
+        <option value="">{topicId ? "Use installation default" : "Assistant (built in)"}</option>
+        {#each defaultOptions as agent (agent.id)}
+          <option value={agent.id}>{agent.display_name}</option>
+        {/each}
+        {#if defaultAgent && !installationAssistant && !defaultOptions.some((agent) => agent.id === defaultAgent)}
+          <option value={defaultAgent}>Unavailable ({defaultAgent})</option>
+        {/if}
+      </select>
+    </label>
+    {#if saveError}<p role="alert">{saveError}</p>{/if}
     <div class="catalogue-list" role="list" aria-label="Effective agent definitions">
       {#each definitions as definition (definition.id)}
         <button

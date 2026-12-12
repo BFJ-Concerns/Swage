@@ -67,11 +67,6 @@ async fn configuration_bundle_switches_the_preset_and_refuses_further_calls_unde
                 "require_approval": [], "access_gate": "", "permission_preset": ""
             }),
         ),
-        (
-            "session_permission_preset",
-            json!({"action": "read"}),
-            json!({"action": "read", "preset": ""}),
-        ),
     ];
     let mut tool_round = Vec::new();
     for (tool, canonical, padded) in &reads {
@@ -119,24 +114,29 @@ async fn configuration_bundle_switches_the_preset_and_refuses_further_calls_unde
             arguments: json!({"action": "save", "scope": "topic", "topic_id": topic.id, "sandbox_enabled": false}),
         },
         StreamChunk::ToolUse {
+            call_id: "read-session".into(),
+            name: "security_settings".into(),
+            arguments: json!({"action": "read", "scope": "session"}),
+        },
+        StreamChunk::ToolUse {
             call_id: "same-preset".into(),
-            name: "session_permission_preset".into(),
-            arguments: json!({"action": "switch", "preset": "workspace"}),
+            name: "security_settings".into(),
+            arguments: json!({"action": "save", "scope": "session", "permission_preset": "workspace"}),
         },
         StreamChunk::ToolUse {
             call_id: "loosen".into(),
-            name: "session_permission_preset".into(),
-            arguments: json!({"action": "switch", "preset": "unrestricted"}),
+            name: "security_settings".into(),
+            arguments: json!({"action": "save", "scope": "session", "permission_preset": "unrestricted"}),
         },
         StreamChunk::ToolUse {
             call_id: "repeat-loosening".into(),
-            name: "session_permission_preset".into(),
-            arguments: json!({"action": "switch", "preset": "unrestricted"}),
+            name: "security_settings".into(),
+            arguments: json!({"action": "save", "scope": "session", "permission_preset": "unrestricted"}),
         },
         StreamChunk::ToolUse {
             call_id: "switch".into(),
-            name: "session_permission_preset".into(),
-            arguments: json!({"action": "switch", "preset": "read_only"}),
+            name: "security_settings".into(),
+            arguments: json!({"action": "save", "scope": "session", "permission_preset": "read_only"}),
         },
         StreamChunk::ToolUse {
             call_id: "later".into(),
@@ -247,6 +247,12 @@ async fn configuration_bundle_switches_the_preset_and_refuses_further_calls_unde
         assert_eq!(refused.status.as_deref(), Some("error"));
         assert!(refused.model_result.as_deref().unwrap().contains(guidance));
     }
+    let reading: swage_core::CompactToolReplay =
+        serde_json::from_str(call("read-session").model_result.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&reading.preview).unwrap()["permission_preset"],
+        "workspace"
+    );
     for (id, status, previous_preset, preset) in [
         ("same-preset", "unchanged", "workspace", "workspace"),
         ("loosen", "changed", "workspace", "unrestricted"),
@@ -264,7 +270,7 @@ async fn configuration_bundle_switches_the_preset_and_refuses_further_calls_unde
             serde_json::from_str(result.model_result.as_deref().unwrap()).unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&replay.preview).unwrap(),
-            json!({"status": status, "previous_preset": previous_preset, "preset": preset}),
+            json!({"status": status, "previous_preset": previous_preset, "permission_preset": preset}),
         );
     }
     let refused = call("later");
@@ -302,7 +308,7 @@ async fn configuration_bundle_switches_the_preset_and_refuses_further_calls_unde
             .find(|change| change.metadata["prior_state"]["preset"] == prior)
             .unwrap();
         assert_eq!(change.session_id, Some(session.id));
-        assert_eq!(change.metadata["source"], "session_permission_preset");
+        assert_eq!(change.metadata["source"], "security_settings");
         assert_eq!(change.metadata["new_state"]["preset"], next);
     }
 

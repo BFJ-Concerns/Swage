@@ -42,8 +42,6 @@ pub const PLUGIN_SETTINGS: ConfigurationResource = resource("plugin_settings");
 pub const SCHEDULE: ConfigurationResource = resource("schedule");
 /// The security checks of the install and of each topic.
 pub const SECURITY_SETTINGS: ConfigurationResource = resource("security_settings");
-/// The permission preset a session runs under.
-pub const SESSION_PERMISSION_PRESET: ConfigurationResource = resource("session_permission_preset");
 /// The values a session keeps for its own context.
 pub const SESSION_VALUES: ConfigurationResource = resource("session_values");
 /// The contracts a delegated child runs under.
@@ -58,7 +56,6 @@ pub const RESOURCES: &[ConfigurationResource] = &[
     PLUGIN_SETTINGS,
     SCHEDULE,
     SECURITY_SETTINGS,
-    SESSION_PERMISSION_PRESET,
     SESSION_VALUES,
     TASK_DEFINITION,
     TOPIC,

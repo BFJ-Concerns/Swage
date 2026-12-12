@@ -2082,6 +2082,7 @@ async fn run_host_commands_inner(
                 let _ = reply.send(result);
             }
             HostCommand::OpenHeldWorker { open, reply } => {
+                let requested_agent = open.agent.clone();
                 let current_seq = seq.load(Ordering::SeqCst);
                 // A refused open leaves no row. The next recorded open may
                 // belong to a later request naming a different agent.
@@ -2111,7 +2112,11 @@ async fn run_host_commands_inner(
                                     &recorded,
                                 ) =>
                             {
-                                recorded
+                                let mut creation = recorded;
+                                if let Some(id) = entry.request["resolved_agent"].as_str() {
+                                    creation.agent = Some(id.to_owned());
+                                }
+                                creation
                             }
                             Ok(_) => {
                                 let _ = reply.send(Err("NondeterministicReplayError".into()));
@@ -2131,10 +2136,15 @@ async fn run_host_commands_inner(
                         }
                     },
                 };
-                let request = serde_json::json!({
+                let mut request = serde_json::json!({
                     "action": "open",
                     "open": serde_json::to_value(&open).expect("held worker open serialises"),
                 });
+                if open.agent != requested_agent {
+                    // Match the script's selector on replay and keep the identity chosen at open.
+                    request["open"]["agent"] = serde_json::json!(requested_agent);
+                    request["resolved_agent"] = serde_json::json!(open.agent);
+                }
                 let hash = journal_args_hash(&request);
                 seq.fetch_add(1, Ordering::SeqCst);
                 let result = match journal_entry_at(&replay, current_seq) {

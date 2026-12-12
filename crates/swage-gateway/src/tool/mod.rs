@@ -27,7 +27,6 @@ pub(crate) mod result_images;
 pub mod run_event;
 pub mod schedule;
 pub mod security_settings;
-pub mod session_permission_preset;
 pub mod session_variable;
 pub mod shell;
 pub mod surface;
@@ -206,11 +205,6 @@ mod action_validation_tests {
                 &model_provider::ModelProviderTool,
                 json!({"action": "update", "provider": "demo"}),
                 "model",
-            ),
-            (
-                &session_permission_preset::SessionPermissionPresetTool,
-                json!({"action": "switch"}),
-                "preset",
             ),
             (browser_act.as_ref(), json!({"action": "click"}), "ref"),
             (

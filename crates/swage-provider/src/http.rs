@@ -327,6 +327,12 @@ impl HttpClient {
 
         if !response.status().is_success() {
             let body_text = failure_text(response, &self.base_url).await?;
+            let bearer = self
+                .default_headers
+                .get(reqwest::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.strip_prefix("Bearer "));
+            let body_text = crate::provider::without_key(&body_text, bearer);
             return Err(map_http_error(&self.provider_id, status, body_text, None));
         }
 
@@ -384,14 +390,14 @@ impl HttpClient {
 
         let request_id = reply_request_id(&response, &self.base_url);
         let wrapped = wrapped_reply(&response);
-        let is_wrapped = wrapped.is_some();
+        let reads_reply = reply_is_wrapped(&response);
         Ok((
             StreamResponseMetadata {
                 status,
                 request_id,
                 wrapped,
             },
-            sse_stream_from_bytes(response.bytes_stream(), is_wrapped, &self.base_url),
+            sse_stream_from_bytes(response.bytes_stream(), reads_reply, &self.base_url),
         ))
     }
 }
@@ -419,7 +425,7 @@ pub(crate) const END_OF_EVENTS: &str = "[DONE]";
 ///
 /// Frame events before decoding UTF-8, since network chunks can end anywhere.
 /// The [`END_OF_EVENTS`] event is passed on as the last event; after it, an
-/// unwrapped stream ends and a wrapped one goes on only to carry an error
+/// stream ends unless a reply-reading wrapper must finish and report any error
 /// that keeps the body from its end, a wrapper's stop among them.
 ///
 /// Any key the configured `address` carries is masked in each event's data,
@@ -427,7 +433,7 @@ pub(crate) const END_OF_EVENTS: &str = "[DONE]";
 /// no key on to what reads the events.
 pub(crate) fn sse_stream_from_bytes(
     byte_stream: impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
-    wrapped: bool,
+    reads_reply: bool,
     address: &str,
 ) -> impl Stream<Item = Result<SseEvent, ProviderError>> + Send + 'static {
     let credentials = crate::call_wrapper::address_secrets(address);
@@ -466,7 +472,7 @@ pub(crate) fn sse_stream_from_bytes(
                         let _ = tx.send(Err(ProviderError::StreamError(format!(
                             "invalid UTF-8 in stream: {error}"
                         ))));
-                        if wrapped {
+                        if reads_reply {
                             read_bytes_to_end(&mut byte_stream, &tx, &address).await;
                         }
                         break 'outer;
@@ -490,7 +496,7 @@ pub(crate) fn sse_stream_from_bytes(
                         if tx.send(Ok(event)).is_err() {
                             break 'outer;
                         }
-                        if wrapped {
+                        if reads_reply {
                             read_bytes_to_end(&mut byte_stream, &tx, &address).await;
                         }
                         break 'outer;

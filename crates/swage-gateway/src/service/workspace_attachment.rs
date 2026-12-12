@@ -254,6 +254,11 @@ fn canonical_workspace_path(requested: &str) -> Result<String, GatewayError> {
             "workspace path '{path}' does not exist on disk"
         )));
     }
+    if !Path::new(path).is_dir() {
+        return Err(GatewayError::ValidationError(format!(
+            "workspace path '{path}' must be a directory"
+        )));
+    }
     std::fs::canonicalize(path)
         .map(|path| path.to_string_lossy().into_owned())
         .map_err(|error| {

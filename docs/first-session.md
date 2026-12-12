@@ -17,7 +17,7 @@ start without either.
    [Provider setup](interfaces-and-tooling.md#provider-setup).
 2. Open the web UI. It opens on **Sessions** with a new session ready:
    leave **Topic** at **General (no topic)** above the page, and keep
-   **Swage default** as the agent in the composer.
+   **Assistant** as the agent in the composer.
 3. Send “Use the shell to print your working directory.” The first send
    creates the conversation. If Swage asks to run `shell`, review the
    command and approve it. The reply can now tell you which directory the
@@ -111,7 +111,7 @@ trust you revoke, has its next sandboxed command refused.
 
 ## Choose an agent
 
-The agent picker is in the composer of a new session. It lists **Swage default** and the authored
+Choose the starting agent under **Settings → Agents** in the general scope. The agent picker in the composer lets you choose a different agent for this session. It lists **Assistant** and the authored
 definitions visible in the selected scope. In a session without a topic,
 general-scope definitions hide global definitions with the same id.
 

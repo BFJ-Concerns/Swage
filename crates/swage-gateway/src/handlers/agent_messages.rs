@@ -19,7 +19,7 @@ pub use swage_protocol::client::turn::{MessageResponse, SendMessageRequest};
 /// ephemeral Notify. Returns the message ID and initial status.
 pub async fn send_agent_message(
     State(state): State<AppState>,
-    Json(req): Json<SendMessageRequest>,
+    Json(mut req): Json<SendMessageRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     use swage_core::MessageKind;
     use swage_storage::model::NewAgentMessage;
@@ -81,12 +81,9 @@ pub async fn send_agent_message(
         };
         // A delegate runs its recipient, so the recipient is admitted as any
         // named agent is, before the message is stored or any file is read.
-        crate::service::admit_named_agent(
-            state.storage.as_ref(),
-            &req.recipient_agent_id,
-            topic_id,
-        )
-        .await?;
+        req.recipient_agent_id =
+            crate::service::admitted_agent_selector(&state, topic_id, &req.recipient_agent_id)
+                .await?;
     }
 
     // Durable messages are persisted first; delegate messages then start
