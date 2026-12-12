@@ -187,7 +187,6 @@ fn default_tool_bundles() -> BTreeMap<String, Vec<String>> {
                 "model_provider",
                 "topic",
                 "security_settings",
-                "session_permission_preset",
             ],
         ),
         // Knowledge-base access at registry grain: reading the topic's

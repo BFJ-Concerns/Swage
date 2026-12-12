@@ -21,7 +21,7 @@ describe("AgentPicker", () => {
       target: document.body,
       props: {
         definitions: [
-          makeAgentDefinition("default", "global", { display_name: "Swage default", is_builtin: true }),
+          makeAgentDefinition("default", "global", { display_name: "Assistant", is_builtin: true }),
           makeAgentDefinition("reviewer", "global", { display_name: "Review companion", is_builtin: true }),
           makeAgentDefinition("project", "global", { display_name: "Project agent", is_builtin: false }),
         ],
@@ -32,7 +32,7 @@ describe("AgentPicker", () => {
     expect(picker).not.toBeNull();
     expect(picker!.value).toBe("");
     expect(Array.from(picker!.options, (option) => option.textContent)).toEqual([
-      "Swage default",
+      "Assistant",
       "Review companion",
       "Project agent",
     ]);
@@ -43,7 +43,7 @@ describe("AgentPicker", () => {
       target: document.body,
       props: {
         definitions: [
-          makeAgentDefinition("default", "built_in", { display_name: "Swage default" }),
+          makeAgentDefinition("default", "built_in", { display_name: "Assistant" }),
           makeAgentDefinition("memory-curator", "built_in", {
             display_name: "Memory curator",
             selectable: false,
@@ -55,9 +55,22 @@ describe("AgentPicker", () => {
 
     const picker = document.querySelector<HTMLSelectElement>('select[aria-label="Agent"]');
     expect(Array.from(picker!.options, (option) => option.textContent)).toEqual([
-      "Swage default",
+      "Assistant",
       "Project agent",
     ]);
+  });
+
+  it("starts on the configured agent and offers Assistant for this chat", () => {
+    component = mount(AgentPicker, {
+      target: document.body,
+      props: { definitions: [
+        makeAgentDefinition("gateway", "built_in", { display_name: "Assistant" }),
+        makeAgentDefinition("barry", "global", { display_name: "Barry", is_default: true }),
+      ] },
+    });
+    const picker = document.querySelector<HTMLSelectElement>('select[aria-label="Agent"]')!;
+    expect(picker.selectedOptions[0].textContent).toBe("Barry");
+    expect(Array.from(picker.options, (option) => option.textContent)).toEqual(["Barry", "Assistant"]);
   });
 
   it("addresses each definition by its own id and reports the chosen one", () => {
@@ -66,7 +79,7 @@ describe("AgentPicker", () => {
       target: document.body,
       props: {
         definitions: [
-          makeAgentDefinition("default", "global", { display_name: "Swage default", is_builtin: true }),
+          makeAgentDefinition("default", "global", { display_name: "Assistant", is_builtin: true }),
           makeAgentDefinition("reviewer", "global", { display_name: "Review companion", is_builtin: true }),
           makeAgentDefinition("project", "global", { display_name: "Project agent", is_builtin: false }),
         ],

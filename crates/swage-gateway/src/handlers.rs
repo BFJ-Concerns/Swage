@@ -19,6 +19,7 @@ pub mod attachments;
 pub mod channels;
 pub mod conversations;
 pub mod devices;
+pub mod directories;
 pub mod gateway;
 pub mod materials;
 pub mod memory;

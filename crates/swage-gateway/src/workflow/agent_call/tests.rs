@@ -3552,7 +3552,7 @@ async fn session_agent_names_cover_platform_and_topic_definitions() {
         session_agent_display_name(&storage, "gateway", first.id)
             .await
             .expect("default name"),
-        "Swage default"
+        "Assistant"
     );
     assert_eq!(
         session_agent_display_name(&storage, crate::memory::MEMORY_CURATOR_AGENT_ID, first.id)

@@ -952,6 +952,13 @@
     },
     "EffectiveAgentDefinitionListResponse": {
       "properties": {
+        "default_agent": {
+          "description": "The default explicitly set in this scope. Absent when it inherits.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "definitions": {
           "items": {
             "$ref": "#/$defs/EffectiveAgentDefinitionResponse"
@@ -980,6 +987,10 @@
           "type": "string"
         },
         "is_builtin": {
+          "type": "boolean"
+        },
+        "is_default": {
+          "description": "The agent chosen when a new conversation omits its agent selector.",
           "type": "boolean"
         },
         "model_catalogue": {

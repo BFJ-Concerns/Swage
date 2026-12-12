@@ -13,14 +13,15 @@
     disabled = false,
   }: Props = $props();
 
-  const builtin = $derived(definitions.find((definition) => definition.is_builtin));
+  const startingAgent = $derived(definitions.find((definition) => definition.is_default)
+    ?? definitions.find((definition) => definition.selectable && definition.is_builtin));
 </script>
 
 <label class="agent-picker">
   <span>Agent</span>
   <select bind:value={selectedAgentId} aria-label="Agent" {disabled}>
-    <option value="">{builtin?.display_name ?? "Swage default"}</option>
-    {#each definitions.filter((definition) => definition.id !== builtin?.id && definition.selectable) as definition (definition.id)}
+    <option value="">{startingAgent?.display_name ?? "Assistant"}</option>
+    {#each definitions.filter((definition) => definition.id !== startingAgent?.id && definition.selectable) as definition (definition.id)}
       <option value={definition.id}>{definition.display_name}</option>
     {/each}
   </select>

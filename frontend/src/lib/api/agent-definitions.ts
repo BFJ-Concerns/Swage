@@ -3,9 +3,9 @@ import type { EffectiveAgentDefinitionListResponse } from "../protocol/Effective
 import { ApiError } from "./error";
 
 /** The scope's effective definitions and model catalogues for existing sessions. */
-export async function listEffectiveAgentDefinitions(
+export async function agentCatalogue(
   topicId: string | null,
-): Promise<EffectiveAgentDefinitionResponse[]> {
+): Promise<EffectiveAgentDefinitionListResponse> {
   const path = topicId
     ? `/api/topics/${encodeURIComponent(topicId)}/agent-definitions`
     : "/api/agent-definitions";
@@ -14,5 +14,9 @@ export async function listEffectiveAgentDefinitions(
     throw await ApiError.fromResponse(response, "GET", path);
   }
   const body = (await response.json()) as EffectiveAgentDefinitionListResponse;
-  return body.definitions;
+  return body;
+}
+
+export async function listEffectiveAgentDefinitions(topicId: string | null): Promise<EffectiveAgentDefinitionResponse[]> {
+  return (await agentCatalogue(topicId)).definitions;
 }

@@ -87,6 +87,7 @@ pub mod record_durability;
 pub mod request_judge;
 pub mod same_origin;
 pub mod schedule;
+mod scope_config;
 pub mod secret;
 pub mod security_settings;
 pub mod server;

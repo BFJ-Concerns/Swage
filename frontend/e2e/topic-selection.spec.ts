@@ -42,3 +42,90 @@ test("keeps the session list and both topic pickers in view with a large catalog
     for (const topic of topics.reverse()) await request.delete(`/api/topics/${topic.id}`);
   }
 });
+
+test("new chats inherit the installation agent and respect topic choices", async ({ page, request }) => {
+  const agent = "starting-companion";
+  const topicResult = await request.post("/api/topics", { data: { name: "Starting agent choice" } });
+  await expect(topicResult).toBeOK();
+  const topic: TopicResponse = await topicResult.json();
+  try {
+    await expect(await request.post("/api/operator/agent-definitions", { data: {
+      id: agent, display_name: "Companion", description: "Helps with planning.", instructions: "Plan the work.",
+    } })).toBeOK();
+    await page.goto("/settings/agents");
+    const setting = page.getByRole("combobox", { name: "Default agent for new chats" });
+    await setting.selectOption(agent);
+    await expect(setting).toBeEnabled();
+    await page.goto("/");
+    const picker = page.getByRole("combobox", { name: "Agent", exact: true });
+    await expect(picker.locator("option:checked")).toHaveText("Companion");
+    await picker.selectOption({ label: "Assistant" });
+    await page.goto(`/settings/topic/${topic.slug}/agents`);
+    await setting.selectOption({ label: "Assistant" });
+    await expect(setting).toBeEnabled();
+    const create = () => request.post(`/api/topics/${topic.id}/sessions`, { data: {} });
+    const overridden = await create();
+    await expect(overridden).toBeOK();
+    expect((await overridden.json()).agent_display_name).toBe("Assistant");
+    await setting.selectOption({ label: "Use installation default" });
+    await expect(setting).toBeEnabled();
+    const inherited = await create();
+    await expect(inherited).toBeOK();
+    expect((await inherited.json()).agent_display_name).toBe("Companion");
+    await expect(await request.delete(`/api/operator/agent-definitions/${agent}`)).toBeOK();
+    const fallback = await create();
+    await expect(fallback).toBeOK();
+    expect((await fallback.json()).agent_display_name).toBe("Assistant");
+  } finally {
+    await request.put("/api/agent-definitions/default", { data: { agent_id: null } });
+    await request.delete(`/api/operator/agent-definitions/${agent}`);
+    await request.delete(`/api/topics/${topic.id}`);
+  }
+});
+
+test("browse, cancel, attach and relink a topic folder", async ({ page, request }) => {
+  const { mkdir, rename, rm, writeFile } = await import("node:fs/promises");
+  const { join } = await import("node:path");
+  const { makeScratchDir } = await import("./scratch-root.mjs");
+  const root = await makeScratchDir("topic-folder-");
+  const original = join(root, "original");
+  const moved = join(root, "moved");
+  const response = await request.post("/api/topics", { data: { name: "Picker workspace" } });
+  await expect(response).toBeOK();
+  const topic: TopicResponse = await response.json();
+  try {
+    await mkdir(original);
+    await writeFile(join(root, "notes.txt"), "a file");
+    await page.goto(`/settings/topic/${topic.slug}/workspaces`);
+    const form = page.locator("form").filter({ has: page.getByRole("heading", { name: "Attach a folder" }) });
+    const input = form.locator("#workspace-path");
+    await input.fill(root);
+    const browse = form.getByRole("button", { name: "Browse folders…" });
+    const dialog = page.getByRole("dialog", { name: "Choose a folder" });
+    await browse.click();
+    await dialog.getByRole("button", { name: "original", exact: true }).click();
+    await expect(dialog.getByText("No subfolders.")).toBeVisible();
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(input).toHaveValue(root);
+    await browse.click();
+    await dialog.getByRole("button", { name: "original", exact: true }).click();
+    await expect(dialog.getByText(original, { exact: true })).toBeVisible();
+    await dialog.getByRole("button", { name: "Choose this folder" }).click();
+    await expect(input).toHaveValue(original);
+    await form.getByRole("button", { name: "Attach the folder" }).click();
+    await expect(page.getByRole("listitem").getByText(original, { exact: true })).toBeVisible();
+    await rename(original, moved);
+    await page.reload();
+    const row = page.getByRole("listitem").filter({ hasText: original });
+    await row.getByRole("textbox").fill(root);
+    await row.getByRole("button", { name: "Browse folders…" }).click();
+    await dialog.getByRole("button", { name: "moved", exact: true }).click();
+    await expect(dialog.getByText(moved, { exact: true })).toBeVisible();
+    await dialog.getByRole("button", { name: "Choose this folder" }).click();
+    await row.getByRole("button", { name: "Use this path" }).click();
+    await expect(page.getByRole("listitem").getByText(moved, { exact: true })).toBeVisible();
+  } finally {
+    await request.delete(`/api/topics/${topic.id}`);
+    await rm(root, { recursive: true, force: true });
+  }
+});

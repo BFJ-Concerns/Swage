@@ -128,6 +128,14 @@ impl Drop for OneStreamServer {
 }
 
 pub(crate) fn serve_sse_once(body: String) -> OneStreamServer {
+    serve_http_once("200 OK", "text/event-stream", body)
+}
+
+pub(crate) fn serve_http_once(
+    status: &'static str,
+    content_type: &'static str,
+    body: String,
+) -> OneStreamServer {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -153,7 +161,7 @@ pub(crate) fn serve_sse_once(body: String) -> OneStreamServer {
         drop(reader);
         write!(
             socket,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
             body
         )

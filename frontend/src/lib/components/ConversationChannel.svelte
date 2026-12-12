@@ -212,9 +212,11 @@
     });
   }
 
-  const composerAgent = $derived(agentDefinitions.find(
-    (definition) => definition.id === (activeConversation?.agent_id ?? (selectedAgentId || "gateway")),
-  ));
+  const agentId = $derived(activeConversation?.agent_id ?? selectedAgentId);
+  const composerAgent = $derived(agentId
+    ? agentDefinitions.find((definition) => definition.id === agentId)
+    : agentDefinitions.find((definition) => definition.is_default)
+      ?? agentDefinitions.find((definition) => definition.is_builtin && definition.selectable));
   const catalogue = $derived(composerAgent?.model_catalogue);
   const offeredModels = $derived(scopedCatalogueError ? [] : catalogue ? Object.keys(catalogue.offered) : modelOptions);
   const composerModelNames = $derived(catalogue?.offered ?? modelNames);

@@ -18,6 +18,7 @@ export function makeAgentDefinition(
     output_max_retries: null,
     is_builtin: sourceScope === "built_in",
     selectable: true,
+    is_default: false,
     source_scope: sourceScope,
     ...overrides,
   };

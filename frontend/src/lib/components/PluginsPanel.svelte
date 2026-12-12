@@ -6,6 +6,7 @@
   declares.
 -->
 <script lang="ts">
+  import DirectoryPicker from "./DirectoryPicker.svelte";
   import "./settings/catalogue.css";
   import { ApiError } from "../api/error";
   import { installPlugin, listPlugins, setPluginEnablement, setPluginSecretBinding } from "../api/plugins";
@@ -452,15 +453,7 @@
     <div class="setting">
       <label class="setting-text" for="plugin-source">Package directory</label>
       <div class="setting-control">
-        <input
-          id="plugin-source"
-          class="input mono"
-          type="text"
-          bind:value={sourcePath}
-          placeholder="/path/to/plugin"
-          autocomplete="off"
-          spellcheck="false"
-        />
+        <DirectoryPicker id="plugin-source" bind:value={sourcePath} placeholder="/path/to/plugin" disabled={installing} />
       </div>
     </div>
     <div class="setting">

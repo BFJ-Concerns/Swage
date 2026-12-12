@@ -1733,7 +1733,7 @@
       },
       "CreateConversationRequest": {
         "additionalProperties": false,
-        "description": "Request body for the conversation and topic-session creation endpoints.\n\nEvery field is optional and the body itself may be omitted: an absent\n`agent_id` selects the default `\"gateway\"` agent, and an absent\n`selected_model_id` leaves the session's model unselected. A named\n`agent_id` must be `\"gateway\"` or an agent definition visible to the\ntarget topic; the gateway rejects anything else with a validation error.",
+        "description": "Request body for the conversation and topic-session creation endpoints.\n\nEvery field is optional and the body itself may be omitted: an absent\n`agent_id` selects the installation's configured default agent, and an absent\n`selected_model_id` leaves the session's model unselected. A named\n`agent_id` must be `\"gateway\"` or an agent definition visible to the\ntarget topic; the gateway rejects anything else with a validation error.",
         "properties": {
           "agent_id": {
             "type": [
@@ -2291,6 +2291,43 @@
           "signal",
           "walls"
         ],
+        "type": "object"
+      },
+      "DirectoryListing": {
+        "properties": {
+          "directories": {
+            "description": "Names of the child directories, relative to path.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "parent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "directories"
+        ],
+        "type": "object"
+      },
+      "DirectoryQuery": {
+        "description": "Browse folders on the gateway host. An omitted path opens its home directory.",
+        "properties": {
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "DiscoveredModel": {
@@ -10168,6 +10205,26 @@
         "x-settings-panel": "automation",
         "x-settings-save-route": "general"
       },
+      "SetDefaultAgentRequest": {
+        "additionalProperties": false,
+        "description": "Set a topic's starting agent, or the installation choice when topic_id is absent.\nA null agent_id clears this scope's choice.",
+        "properties": {
+          "agent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "topic_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "SetPluginSecretBinding": {
         "description": "Change one declaration on the revision shown in Settings. A grant can\nselect an active global secret or one scoped to this plugin. Each change\nand its audit record commit together. A new revision starts unbound.",
         "oneOf": [
@@ -16104,6 +16161,31 @@
         "summary": "Whether the gateway gates this connection and whether it is admitted."
       }
     },
+    "/api/agent-definitions/default": {
+      "put": {
+        "operationId": "set_default_agent",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetDefaultAgentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Success, no body."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Choose the starting agent for the installation or a topic."
+      }
+    },
     "/api/capabilities": {
       "get": {
         "operationId": "get_workflow_capabilities",
@@ -16637,6 +16719,37 @@
           }
         },
         "summary": "List turns in a conversation thread, optionally filtered by state or agent."
+      }
+    },
+    "/api/directories": {
+      "get": {
+        "operationId": "list_directories",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "path",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DirectoryListing"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Browse directories on the gateway host."
       }
     },
     "/api/docs": {

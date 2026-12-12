@@ -38,7 +38,7 @@ const RENAMED_SETTINGS_TABS: Readonly<Record<string, SettingsTab>> = {
 /** A place that spans every session: what is running, and what is scheduled. */
 export type Place = "activity" | "schedules";
 
-export type TopicSettingsTab = "overview" | "workspaces" | "sessions" | "surfaces" | "security";
+export type TopicSettingsTab = "agents" | "overview" | "workspaces" | "sessions" | "surfaces" | "security";
 
 export interface Route {
   path: string;
@@ -173,7 +173,7 @@ export function parseRoute(location: string): Route {
     };
   }
   const topicSettingsMatch = pathname.match(
-    /^\/settings\/topic\/([^/]+)(?:\/(overview|workspaces|sessions|surfaces|security))?$/,
+    /^\/settings\/topic\/([^/]+)(?:\/(overview|agents|workspaces|sessions|surfaces|security))?$/,
   );
   if (topicSettingsMatch) {
     return {

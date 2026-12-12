@@ -38,6 +38,20 @@ fn agent_definition_response(
     }
 }
 
+pub async fn set_default_agent(
+    State(state): State<AppState>,
+    Json(request): Json<swage_protocol::client::topic::SetDefaultAgentRequest>,
+) -> Result<axum::http::StatusCode, ApiError> {
+    crate::service::default_agent::save(
+        &state,
+        request.topic_id,
+        request.agent_id,
+        crate::config_change::ConfigChangeCaller::OPERATOR_HTTP,
+    )
+    .await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
 pub async fn list_agent_definitions(
     State(state): State<AppState>,
     Query(query): Query<AgentDefinitionScopeQuery>,
@@ -105,6 +119,10 @@ async fn effective_agent_definitions_for_scope(
                 )
             })
             .collect();
+    let choice = crate::service::default_agent::choice(state, &topic).await?;
+    for definition in &mut definitions {
+        definition.is_default = definition.selectable && definition.id == choice.effective;
+    }
     // A session can outlive its agent definition, and workflow workers
     // can have a session without one. Resolve their current file layers too.
     let mut known: HashSet<_> = definitions.iter().map(|agent| agent.id.clone()).collect();
@@ -136,6 +154,7 @@ async fn effective_agent_definitions_for_scope(
             output_max_retries: None,
             is_builtin: false,
             selectable: false,
+            is_default: false,
             source_scope: if scope.is_general() {
                 EffectiveAgentDefinitionSourceScope::Global
             } else {
@@ -144,7 +163,10 @@ async fn effective_agent_definitions_for_scope(
             model_catalogue: Some(conversation_model_catalogue(config)),
         });
     }
-    Ok(Json(EffectiveAgentDefinitionListResponse { definitions }))
+    Ok(Json(EffectiveAgentDefinitionListResponse {
+        definitions,
+        default_agent: choice.configured,
+    }))
 }
 
 fn effective_agent_definition_response(
@@ -171,6 +193,7 @@ fn effective_agent_definition_response(
         output_max_retries: definition.output_max_retries,
         is_builtin: effective.is_builtin,
         selectable: effective.selectable,
+        is_default: false,
         source_scope,
         model_catalogue,
     }

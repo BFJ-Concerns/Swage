@@ -16,7 +16,7 @@ use crate::test_support::{MultiRoundMockProvider, SwageHomeGuard};
 use crate::turn::process_turn;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn configuration_bundle_switches_the_preset_and_refuses_further_calls_under_the_old_one() {
+async fn configuration_bundle_edits_settings_but_cannot_switch_the_current_preset() {
     let home = SwageHomeGuard::new();
     let storage = Arc::new(swage_storage::SqliteStorage::in_memory().unwrap());
     let general = storage.general_scope().await.unwrap();
@@ -67,11 +67,6 @@ async fn configuration_bundle_switches_the_preset_and_refuses_further_calls_unde
                 "require_approval": [], "access_gate": "", "permission_preset": ""
             }),
         ),
-        (
-            "session_permission_preset",
-            json!({"action": "read"}),
-            json!({"action": "read", "preset": ""}),
-        ),
     ];
     let mut tool_round = Vec::new();
     for (tool, canonical, padded) in &reads {
@@ -119,29 +114,9 @@ async fn configuration_bundle_switches_the_preset_and_refuses_further_calls_unde
             arguments: json!({"action": "save", "scope": "topic", "topic_id": topic.id, "sandbox_enabled": false}),
         },
         StreamChunk::ToolUse {
-            call_id: "same-preset".into(),
-            name: "session_permission_preset".into(),
-            arguments: json!({"action": "switch", "preset": "workspace"}),
-        },
-        StreamChunk::ToolUse {
             call_id: "loosen".into(),
             name: "session_permission_preset".into(),
             arguments: json!({"action": "switch", "preset": "unrestricted"}),
-        },
-        StreamChunk::ToolUse {
-            call_id: "repeat-loosening".into(),
-            name: "session_permission_preset".into(),
-            arguments: json!({"action": "switch", "preset": "unrestricted"}),
-        },
-        StreamChunk::ToolUse {
-            call_id: "switch".into(),
-            name: "session_permission_preset".into(),
-            arguments: json!({"action": "switch", "preset": "read_only"}),
-        },
-        StreamChunk::ToolUse {
-            call_id: "later".into(),
-            name: "agent_definition".into(),
-            arguments: json!({"action": "list"}),
         },
         StreamChunk::Done {
             finish_reason: None,
@@ -151,7 +126,7 @@ async fn configuration_bundle_switches_the_preset_and_refuses_further_calls_unde
         tool_round,
         vec![
             StreamChunk::Delta {
-                content: "Preset switched.".into(),
+                content: "Finished.".into(),
             },
             StreamChunk::Done {
                 finish_reason: None,
@@ -247,38 +222,7 @@ async fn configuration_bundle_switches_the_preset_and_refuses_further_calls_unde
         assert_eq!(refused.status.as_deref(), Some("error"));
         assert!(refused.model_result.as_deref().unwrap().contains(guidance));
     }
-    for (id, status, previous_preset, preset) in [
-        ("same-preset", "unchanged", "workspace", "workspace"),
-        ("loosen", "changed", "workspace", "unrestricted"),
-        (
-            "repeat-loosening",
-            "unchanged",
-            "unrestricted",
-            "unrestricted",
-        ),
-        ("switch", "changed", "unrestricted", "read_only"),
-    ] {
-        let result = call(id);
-        assert_eq!(result.status.as_deref(), Some("success"));
-        let replay: swage_core::CompactToolReplay =
-            serde_json::from_str(result.model_result.as_deref().unwrap()).unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&replay.preview).unwrap(),
-            json!({"status": status, "previous_preset": previous_preset, "preset": preset}),
-        );
-    }
-    let refused = call("later");
-    assert_eq!(
-        serde_json::to_value(refused.execution).unwrap()["stage"],
-        "not_started"
-    );
-    assert!(
-        refused
-            .result
-            .as_deref()
-            .unwrap()
-            .contains("permission preset changed")
-    );
+    assert_eq!(call("loosen").status.as_deref(), Some("error"));
     assert_eq!(
         storage
             .get_session(session.id)
@@ -286,25 +230,8 @@ async fn configuration_bundle_switches_the_preset_and_refuses_further_calls_unde
             .unwrap()
             .unwrap()
             .permission_preset,
-        Some(swage_protocol::client::permission::PermissionPreset::ReadOnly),
+        Some(swage_protocol::client::permission::PermissionPreset::Workspace),
     );
-    let changes = storage
-        .list_audit_events_filtered(swage_storage::AuditEventFilter {
-            entity_kind: Some("session_permission_preset".into()),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(changes.len(), 2);
-    for (prior, next) in [("workspace", "unrestricted"), ("unrestricted", "read_only")] {
-        let change = changes
-            .iter()
-            .find(|change| change.metadata["prior_state"]["preset"] == prior)
-            .unwrap();
-        assert_eq!(change.session_id, Some(session.id));
-        assert_eq!(change.metadata["source"], "session_permission_preset");
-        assert_eq!(change.metadata["new_state"]["preset"], next);
-    }
 
     for (kind, setting, prior, new) in [
         (

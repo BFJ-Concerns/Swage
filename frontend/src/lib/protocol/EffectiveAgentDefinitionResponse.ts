@@ -10,4 +10,8 @@ export type EffectiveAgentDefinitionResponse = { id: string, display_name: strin
  * Whether the picker offers it for a new session; a platform agent that
  * runs only where the platform runs it is listed but not offered.
  */
-selectable: boolean, model_catalogue?: ConversationModelCatalogue | null, source_scope: EffectiveAgentDefinitionSourceScope, };
+selectable: boolean,
+/**
+ * The agent chosen when a new conversation omits its agent selector.
+ */
+is_default?: boolean, model_catalogue?: ConversationModelCatalogue | null, source_scope: EffectiveAgentDefinitionSourceScope, };

@@ -615,13 +615,21 @@ async fn resolve_session_policy(
     policy: SessionPolicy,
 ) -> Result<SessionPolicy, GatewayError> {
     match policy {
-        SessionPolicy::Fresh { topic_id, agent_id } => Ok(SessionPolicy::Fresh {
-            topic_id: Some(match topic_id {
-                Some(topic_id) => topic_id,
+        SessionPolicy::Fresh { topic_id, agent_id } => {
+            let topic_id = match topic_id {
+                Some(id) => id,
                 None => state.topic_store.general_scope().await?.id,
-            }),
-            agent_id,
-        }),
+            };
+            let agent_id = if matches!(agent_id.as_str(), "assistant" | "default") {
+                crate::service::admitted_agent_selector(state, topic_id, &agent_id).await?
+            } else {
+                agent_id
+            };
+            Ok(SessionPolicy::Fresh {
+                topic_id: Some(topic_id),
+                agent_id,
+            })
+        }
         continuation => Ok(continuation),
     }
 }

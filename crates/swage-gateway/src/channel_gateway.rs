@@ -349,7 +349,8 @@ async fn ensure_session_for_origin(
     }
 
     let topic = state.topic_store.general_scope().await?;
-    let session_id = create_channel_session(state, origin, topic.id, "gateway").await?;
+    let choice = crate::service::default_agent::choice(state, &topic).await?;
+    let session_id = create_channel_session(state, origin, topic.id, &choice.effective).await?;
 
     state
         .channel_routes

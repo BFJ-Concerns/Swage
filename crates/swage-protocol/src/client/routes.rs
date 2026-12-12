@@ -63,8 +63,9 @@ use super::{
         UpdateSurfaceAnnotationRequest, WriteSurfaceModuleRequest, WriteSurfaceModuleResponse,
     },
     topic::{
-        CreateTopicRequest, RelinkWorkspaceAttachmentRequest, TopicListResponse, TopicResponse,
-        UpdateTopicRequest, WorkspaceAttachmentResponse,
+        CreateTopicRequest, DirectoryListing, DirectoryQuery, RelinkWorkspaceAttachmentRequest,
+        SetDefaultAgentRequest, TopicListResponse, TopicResponse, UpdateTopicRequest,
+        WorkspaceAttachmentResponse,
     },
     turn::{TurnListQuery, TurnListResponse},
     turn_graph::{ProposeTurnGraphRequest, TurnGraphDiff, TurnGraphResponse, TurnGraphRevision},
@@ -342,6 +343,34 @@ pub fn routes() -> Vec<Route> {
             response: Response {
                 status: 201,
                 body: schema::<TopicResponse>(),
+            },
+        },
+        Route {
+            operation_id: "set_default_agent",
+            method: Method::Put,
+            path: "/api/agent-definitions/default",
+            path_parameters: vec![],
+            query_parameters: vec![],
+            summary: "Choose the starting agent for the installation or a topic.",
+            request: schema::<SetDefaultAgentRequest>(),
+            request_optional: false,
+            response: Response {
+                status: 204,
+                body: None,
+            },
+        },
+        Route {
+            operation_id: "list_directories",
+            method: Method::Get,
+            path: "/api/directories",
+            path_parameters: vec![],
+            query_parameters: query_parameters::<DirectoryQuery>(),
+            summary: "Browse directories on the gateway host.",
+            request: None,
+            request_optional: false,
+            response: Response {
+                status: 200,
+                body: schema::<DirectoryListing>(),
             },
         },
         Route {

@@ -32,7 +32,8 @@ const BRANCH_PREVIEW_CHARS: usize = 80;
 
 /// The built-in agent a session runs under when no definition is selected.
 /// It needs no agent-definition row, so selector validation always admits it.
-const DEFAULT_AGENT_ID: &str = "gateway";
+#[cfg(test)]
+const DEFAULT_AGENT_ID: &str = super::BUILTIN_ASSISTANT_ID;
 
 /// Conversation reads and live announcements use the same wire projection.
 /// A transcript-only row keeps its recorded role and author. Replay eligibility
@@ -609,10 +610,30 @@ impl ConversationService {
         topic_id: Uuid,
         requested: Option<String>,
     ) -> Result<String, GatewayError> {
-        let Some(agent_id) = requested else {
-            return Ok(DEFAULT_AGENT_ID.to_string());
+        let topic = self
+            .topic_store
+            .get(topic_id)
+            .await?
+            .ok_or(GatewayError::TopicNotFound { id: topic_id })?;
+        let default = if let Some((config, root)) = &self.config {
+            super::default_agent::configured(root, config, &topic, self.storage.as_ref())
+                .await?
+                .effective
+        } else {
+            super::BUILTIN_ASSISTANT_ID.into()
         };
-        let agent_id = agent_id.trim().to_string();
+        let agent_id = match requested {
+            None => default,
+            Some(agent) => {
+                super::agent_selector(
+                    self.storage.as_ref(),
+                    topic_id,
+                    agent.trim(),
+                    Some(&default),
+                )
+                .await?
+            }
+        };
         if agent_id.is_empty() {
             return Err(GatewayError::ValidationError(
                 "agent_id must not be empty".to_string(),
@@ -731,11 +752,12 @@ impl ConversationService {
         topic_id: Uuid,
         selected_model_id: Option<String>,
     ) -> Result<ConversationResponse, GatewayError> {
-        self.create_session_in_topic_for_agent(
+        self.create_session_in_topic_from_request(
             topic_id,
-            DEFAULT_AGENT_ID,
-            SessionOrigin::Direct,
-            selected_model_id,
+            CreateConversationRequest {
+                selected_model_id,
+                ..Default::default()
+            },
         )
         .await
     }
@@ -750,10 +772,6 @@ impl ConversationService {
         topic_id: Uuid,
         request: CreateConversationRequest,
     ) -> Result<ConversationResponse, GatewayError> {
-        self.topic_store
-            .get(topic_id)
-            .await?
-            .ok_or(GatewayError::TopicNotFound { id: topic_id })?;
         let agent_id = self.validated_agent_id(topic_id, request.agent_id).await?;
         self.create_session_in_topic_for_agent_with_effort(
             topic_id,

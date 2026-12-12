@@ -1190,12 +1190,9 @@ pub(super) async fn admitted_call_agent(
     agent: Option<&str>,
 ) -> Result<String, AgentCallRouteError> {
     match agent {
-        Some(agent) => {
-            crate::service::admit_named_agent(state.storage.as_ref(), agent, topic_id)
-                .await
-                .map_err(AgentCallRouteError::from)?;
-            Ok(agent.to_owned())
-        }
+        Some(agent) => crate::service::admitted_agent_selector(state, topic_id, agent)
+            .await
+            .map_err(AgentCallRouteError::from),
         None => Ok(BARE_WORKFLOW_AGENT_ID.to_owned()),
     }
 }

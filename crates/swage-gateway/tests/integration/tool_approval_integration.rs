@@ -2671,3 +2671,79 @@ async fn the_placement_around_provider_calls_is_never_written_by_a_file_tool() {
     }
     sink.close().await.unwrap();
 }
+
+/// Capture the actual Chat Completions body after each equal-sized file read.
+#[tokio::test(flavor = "multi_thread")]
+async fn successive_file_reads_grow_the_wire_request_by_one_result_each() {
+    use swage_provider::{openai::OpenAiProvider, provider::ProviderConfig};
+
+    let _home = SwageHomeGuard::isolate();
+    let project = crate::support::scratch_tempdir();
+    let page = "a line of file content\n".repeat(128);
+    for i in 0..16 {
+        std::fs::write(project.path().join(format!("page-{i:02}.txt")), &page).unwrap();
+    }
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let capture = Arc::clone(&requests);
+    let upstream = Router::new().route("/chat/completions", axum::routing::post(move |body: bytes::Bytes| {
+        let capture = Arc::clone(&capture);
+        async move {
+            let mut requests = capture.lock().unwrap();
+            let round = requests.len();
+            requests.push(body);
+            let choice = if round < 16 {
+                json!({"delta":{"tool_calls":[{"index":0,"id":format!("read-{round:02}"),"type":"function","function":{"name":"file_read","arguments":json!({"path":format!("page-{round:02}.txt")}).to_string()}}]},"finish_reason":"tool_calls"})
+            } else {
+                json!({"delta":{"content":"Read all pages."},"finish_reason":"stop"})
+            };
+            ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], format!("data: {}\n\ndata: [DONE]\n\n",json!({"choices":[choice]})))
+        }
+    }));
+    let (address, upstream) = start_live_server(upstream).await;
+    let provider = OpenAiProvider::from_config(ProviderConfig::new(
+        "test-key",
+        "mock-model",
+        format!("http://{address}"),
+    ));
+    let (router, addr, storage) = start_test_server_with_tools(
+        provider,
+        crate::support::unsandboxed_config_with_approvals(vec![]),
+        native_file_tools(),
+    )
+    .await;
+    let (_, conversation) = http(&router, "POST", "/api/conversations").await;
+    let id = conversation["id"].as_str().unwrap();
+    attach_native_workspace(&storage, id, project.path()).await;
+    let (mut sink, mut stream) = connect_ws(addr, id).await;
+    ws_send(
+        &mut sink,
+        json!({"type":"send_message","content":"Read the sixteen pages."}),
+    )
+    .await;
+    ws_wait_for_event(&mut stream, "turn_complete", WEBSOCKET_EVENT_DEADLINE)
+        .await
+        .expect("all file reads finish");
+    upstream.abort();
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 17);
+    let increment = requests[1].len() - requests[0].len();
+    for (round, body) in requests.iter().enumerate() {
+        let request: Value = serde_json::from_slice(body).unwrap();
+        let results: Vec<_> = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .collect();
+        assert_eq!(results.len(), round);
+        for result in results {
+            let payload: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+            assert_eq!(payload["output"], page.as_str());
+        }
+        assert_eq!(body.len(), requests[0].len() + round * increment);
+    }
+    eprintln!(
+        "Wire bytes after 1, 2, 4, 8 and 16 reads: {:?}",
+        [1, 2, 4, 8, 16].map(|i| requests[i].len())
+    );
+}

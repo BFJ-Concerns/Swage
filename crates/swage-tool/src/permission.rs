@@ -88,6 +88,24 @@ pub struct PermissionConfig {
 // check_permission
 // ---------------------------------------------------------------------------
 
+/// Security policy changes require a deliberate grant. Both the live check and
+/// intersections of worker grants use this list so narrowing cannot add authority.
+pub const EXPLICIT_GRANT_TOOLS: &[&str] = &[crate::configuration::SECURITY_SETTINGS.kind()];
+
+pub fn allows_name(
+    allow: &[String],
+    tool_name: &str,
+    bundle_contains: impl Fn(&str) -> bool,
+) -> bool {
+    allow.iter().any(|entry| {
+        if entry == "*" {
+            !EXPLICIT_GRANT_TOOLS.contains(&tool_name)
+        } else {
+            entry == tool_name || bundle_contains(entry)
+        }
+    })
+}
+
 /// Check whether `tool_name` is permitted by `config`.
 ///
 /// Returns `Ok(PermissionCheckResult)` if the tool is allowed (with or without
@@ -121,13 +139,11 @@ pub fn check_permission(
 
     // Rule 2: approval is subordinate to a grant, so establish the effective
     // allow before consulting require_approval.
-    let granted = config.allow.iter().any(|entry| {
-        entry == "*"
-            || entry == tool_name
-            || config
-                .bundles
-                .get(entry)
-                .is_some_and(|bundle_tools| bundle_tools.iter().any(|tool| tool == tool_name))
+    let granted = allows_name(&config.allow, tool_name, |entry| {
+        config
+            .bundles
+            .get(entry)
+            .is_some_and(|tools| tools.iter().any(|tool| tool == tool_name))
     });
     if !granted {
         return Err(ToolError::PermissionDenied {
@@ -217,7 +233,7 @@ mod tests {
     // -- Wildcard -------------------------------------------------------------
 
     #[test]
-    fn wildcard_allows_any_tool() {
+    fn wildcard_grants_ordinary_tools() {
         let cfg = PermissionConfig {
             allow: vec!["*".into()],
             deny: vec![],
@@ -227,6 +243,25 @@ mod tests {
         assert!(check_permission(&cfg, "shell").is_ok());
         assert!(check_permission(&cfg, "web_search").is_ok());
         assert!(check_permission(&cfg, "anything_at_all").is_ok());
+    }
+
+    #[test]
+    fn security_settings_requires_a_named_grant_and_honours_denials() {
+        let name = "security_settings";
+        let mut permissions = PermissionConfig {
+            allow: vec!["*".into()],
+            ..Default::default()
+        };
+        assert!(check_permission(&permissions, name).is_err());
+        permissions.allow.push(name.into());
+        assert!(check_permission(&permissions, name).is_ok());
+        permissions.allow = vec!["configuration".into()];
+        permissions
+            .bundles
+            .insert("configuration".into(), vec![name.into()]);
+        assert!(check_permission(&permissions, name).is_ok());
+        permissions.deny.push(name.into());
+        assert!(check_permission(&permissions, name).is_err());
     }
 
     #[test]

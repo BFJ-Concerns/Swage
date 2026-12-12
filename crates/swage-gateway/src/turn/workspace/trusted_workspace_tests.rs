@@ -7,6 +7,37 @@ use crate::test_support::MockStorage;
 use crate::turn::agent_workspace_from_policy;
 
 #[tokio::test]
+async fn a_restored_folder_is_used_without_reopening_settings() {
+    let storage: Arc<dyn swage_storage::store::Storage> = Arc::new(MockStorage::new());
+    let topic = Uuid::new_v4();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().canonicalize().unwrap().join("work");
+    let attachment = storage
+        .create_workspace_attachment(NewWorkspaceAttachment {
+            topic_id: topic,
+            label: "Work".into(),
+            path: path.to_str().unwrap().into(),
+            permissions: vec!["read".into()],
+            is_trusted: true,
+        })
+        .await
+        .unwrap();
+    storage
+        .set_workspace_missing_state(attachment.id, true)
+        .await
+        .unwrap();
+    assert!(
+        !summarise_trusted_workspace_permissions(&storage, topic)
+            .await
+            .has_read
+    );
+    std::fs::create_dir(&path).unwrap();
+    let restored = summarise_trusted_workspace_permissions(&storage, topic).await;
+    assert!(restored.has_read);
+    assert!(!restored.has_write);
+}
+
+#[tokio::test]
 async fn workspace_summary_is_empty_when_no_attachments_exist() {
     let storage: Arc<dyn swage_storage::store::Storage> = Arc::new(MockStorage::new());
     let topic_id = Uuid::new_v4();
