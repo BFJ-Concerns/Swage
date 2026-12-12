@@ -51,16 +51,21 @@ export function applyDisplayPreferences(preferences: DisplayPreferences): void {
 
 /**
  * Re-applies preferences that follow the system whenever the system's
- * setting changes. Returns the function that stops watching.
+ * setting changes, then calls `onChange`, for a caller that draws something
+ * from what the preferences resolve to. Returns the function that stops
+ * watching.
  */
-export function watchSystemPreferences(current: () => DisplayPreferences): () => void {
+export function watchSystemPreferences(current: () => DisplayPreferences, onChange?: () => void): () => void {
   if (typeof window === "undefined" || !window.matchMedia) return () => {};
   const queries = [
     "(prefers-color-scheme: light)",
     "(prefers-reduced-motion: reduce)",
     "(prefers-contrast: more)",
   ].map((query) => window.matchMedia(query));
-  const reapply = () => applyDisplayPreferences(current());
+  const reapply = () => {
+    applyDisplayPreferences(current());
+    onChange?.();
+  };
   for (const query of queries) query.addEventListener("change", reapply);
   return () => {
     for (const query of queries) query.removeEventListener("change", reapply);

@@ -578,14 +578,19 @@
   // them again when a preference that follows the system sees it change.
 
   let displayPreferences = $state<DisplayPreferences>(readDisplayPreferences());
-  const showBackgroundField = $derived(backgroundFieldShown(displayPreferences));
+  // Counted so that what follows the system is worked out again when the system changes.
+  let systemPreferenceChanges = $state(0);
+  const showBackgroundField = $derived.by(() => {
+    void systemPreferenceChanges;
+    return backgroundFieldShown(displayPreferences);
+  });
 
   onMount(() => {
     applyDisplayPreferences(displayPreferences);
     startMotion();
     const stopTracking = trackSurfaces(".reactive");
     const stopPress = press(".btn, .pressable");
-    const stopWatching = watchSystemPreferences(() => displayPreferences);
+    const stopWatching = watchSystemPreferences(() => displayPreferences, () => { systemPreferenceChanges += 1; });
     const onPreferencesChange = (event: Event) => {
       displayPreferences = (event as CustomEvent<DisplayPreferences>).detail;
       applyDisplayPreferences(displayPreferences);

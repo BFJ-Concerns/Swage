@@ -282,11 +282,14 @@ describe("Applying display preferences", () => {
     const setSystemPreference = mockSystemPreferences();
     let preferences = { ...DEFAULT_DISPLAY_PREFERENCES };
     applyDisplayPreferences(preferences);
-    stopWatching = watchSystemPreferences(() => preferences);
+    const changed = vi.fn();
+    stopWatching = watchSystemPreferences(() => preferences, changed);
     expect(document.body.className).toBe("theme-dark");
 
     setSystemPreference(colourScheme, true);
     expect(document.body.className).toBe("theme-light");
+    // The caller is told after the page reflects the change.
+    expect(changed).toHaveBeenCalledTimes(1);
     setSystemPreference(reducedMotion, true);
     expect(document.body).toHaveClass("motion-off");
     setSystemPreference(reducedMotion, false);
